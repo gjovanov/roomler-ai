@@ -530,6 +530,15 @@ fn urlencoding_lite(s: &str) -> String {
 mod tests {
     use super::*;
 
+    /// #4550 AC3, planted for one CI run: a CLI test that binds UDP off
+    /// loopback must fail the Windows bind audit. The next commit removes it.
+    #[test]
+    fn planted_for_4550_a_udp_bind_off_loopback() {
+        let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+            .expect("bind 0.0.0.0:0");
+        assert!(sock.local_addr().expect("local addr").ip().is_unspecified());
+    }
+
     #[test]
     fn parse_remote_simple() {
         let (h, p) = parse_remote("db.intranet:5432").unwrap();
