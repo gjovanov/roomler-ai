@@ -142,7 +142,7 @@ Inputs: per frame `SendSample { capacity, depth, bytes_inflight, queue_budget, n
 queue_ms, goodput, sent_bps, frames_lost, delay_slope_ms_s }` at `tick_viewer_window`; events
 (full channel, overflow, blocked-send stall). **Viewer adds** (all optional; older viewers omit;
 `decodeStatWireMessage` `useRemoteControl.ts:2498–2611`, parser `peer.rs:11279–11352`): `frames_lost`
-(chunk gaps, already in `rc-dc-worker.ts:459`), `frames_rx`, `delay_slope_ms_s` (least-squares
+(chunk gaps, already in `rc-dc-worker.ts:470`), `frames_rx`, `delay_slope_ms_s` (least-squares
 slope of the window's per-frame `arrival − wire` — `QueueDrift` in `rc-hop-stats.ts:106–145` already
 holds the pairs), `age_p95_ms`. **Bounds:** `RateDomain { floor, ceiling }` — the single source of
 pins; floor is a constant per path (`area_min_bitrate_bps` direct, 200 k constrained), ceiling =
