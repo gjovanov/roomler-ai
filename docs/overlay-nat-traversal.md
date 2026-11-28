@@ -476,7 +476,7 @@ cascade's guarantees while replacing its reactive counters:
   inbound payload between the WG and tunnel routes with `payload_is_wg_or_disco`
   ([`derp_frame.rs:39`](../crates/remote_control/src/derp_frame.rs#L39)), and the server's
   relay reads the same function to decide what its tunnel shaper applies to
-  ([`modules/network/src/derp.rs:711`](../crates/modules/network/src/derp.rs#L711)). It
+  ([`modules/network/src/derp.rs:859`](../crates/modules/network/src/derp.rs#L859)). It
   read the first byte only, 1..=4, and quinn **greases QUIC's fixed bit** by default
   (RFC 9287): an end whose peer advertised the parameter clears the bit on about half of
   what it sends, so a tunnel short header can open on any byte below 0x40. Measured over a
@@ -489,7 +489,7 @@ cascade's guarantees while replacing its reactive counters:
   and the DERP endpoints advertise no greasing, so nobody greases toward them
   (`derp_endpoint_config`, [`quic.rs:254`](../crates/tunnel-core/src/transport/quic.rs#L254);
   the measurement is `quic_over_derp_never_clears_the_fixed_bit`,
-  [`quic.rs:1197`](../crates/tunnel-core/src/transport/quic.rs#L1197)).
+  [`quic.rs:1281`](../crates/tunnel-core/src/transport/quic.rs#L1281)).
   ⚠️ During a rollout an old peer still advertises greasing, so a fixed build still
   greases toward it, and the old peer still reads by the first byte: the old-to-fixed
   direction is clean at once, the fixed-to-old one once the old end upgrades.
