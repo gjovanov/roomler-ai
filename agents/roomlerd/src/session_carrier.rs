@@ -1727,10 +1727,6 @@ mod tests {
     /// Before the candidate came nothing showed a relay, and the same pair
     /// read `direct`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[cfg_attr(
-        windows,
-        ignore = "its TURN client socket, which webrtc-ice binds on 0.0.0.0, raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_relay_learnt_as_prflx_before_its_candidate_reads_as_the_relay() {
         use crate::media_deadline::{CarrierClass, class_of};
         use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;

@@ -103,10 +103,21 @@
 #     (`cfg(test)`, which no dependent compiles), a gatherer opens no mDNS
 #     socket unless the test asks for mDNS candidates, and gathers host
 #     candidates on loopback unless the test set a filter or a vnet
-#     (`confined_for_tests`). The three tests that bind a non-loopback socket
-#     on purpose (a STUN server on the internet, mDNS gathering) are ignored
-#     on Windows, where that bind raises a firewall prompt for every new test
-#     binary. A build for any dependent is unchanged.
+#     (`confined_for_tests`). The test that gathers mDNS candidates binds a
+#     non-loopback socket on purpose and is ignored on Windows, where that
+#     bind raises a firewall prompt for every new test binary. A build for
+#     any dependent is unchanged.
+#   - src/api/setting_engine/mod.rs + src/ice_transport/ice_gatherer.rs
+#     (#4549): `SettingEngine::set_ice_server_socket_bind`, carried to the
+#     ICE agent's `AgentConfig::server_socket_bind` (the vendored
+#     webrtc-ice): where its server-reflexive and relay gathers bind their
+#     sockets. Unset, as a deployed agent's is, they bind `0.0.0.0` or `[::]`
+#     as upstream does; a test's confinement sets `Loopback`
+#     (tunnel-core's `confine_to_loopback`, and `confined_for_tests` here,
+#     whose two STUN tests ask a STUN server on loopback, not the internet:
+#     `peer_connection_test.rs`'s `loopback_stun`).
+#     src/api/setting_engine/setting_engine_test.rs's
+#     `test_ice_server_socket_bind_defaults_to_upstreams` pins the default.
 #
 # Default behaviour is unchanged — sctp_max_receive_buffer_size
 # defaults to 0, which preserves the upstream 1 MB fallback. Only
