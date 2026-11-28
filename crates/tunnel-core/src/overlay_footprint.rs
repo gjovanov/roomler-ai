@@ -21,6 +21,12 @@
 //! reader that hands the footprint on (the daemon to a macOS GUI worker)
 //! hears each growth at once ([`grown`]).
 //!
+//! #4591 — a process that runs no overlay holds only what one that does
+//! hands it. A supervised macOS GUI worker is pushed the daemon's blocks over
+//! its delegation channel. A two-row Mac's per-user half has no such channel:
+//! it asks the root half for them, over the root half's person socket, where
+//! a daemon's status serves them ([`v4_cidrs`]).
+//!
 //! **v6** needs no registry: every overlay v6 is derived into Roomler's fixed
 //! ULA `/96` (`fd72:6f6f:6d6c::/96`, `overlay::router::OVERLAY_ULA_V6_CIDR`).
 //!
@@ -56,8 +62,9 @@ fn in_overlay_ula(v6: Ipv6Addr) -> bool {
 }
 
 /// `"100.65.4.0/22"` → `(100.65.4.0, 22)`, masked to its network address.
-/// `None` for anything that is not a v4 CIDR.
-fn parse_v4_cidr(cidr: &str) -> Option<(Ipv4Addr, u8)> {
+/// `None` for anything that is not a v4 CIDR. #4591 — also how a two-row
+/// Mac's per-user half reads the blocks its root half's status names.
+pub fn parse_v4_cidr(cidr: &str) -> Option<(Ipv4Addr, u8)> {
     let (addr, plen) = cidr.trim().split_once('/')?;
     let addr: Ipv4Addr = addr.trim().parse().ok()?;
     let plen: u8 = plen.trim().parse().ok()?;
@@ -84,8 +91,10 @@ pub fn note_v4_nets(cidrs: &[String]) {
 /// runs NO overlay is handed by one that does. A supervised macOS worker
 /// serves its own enrollment's sessions from the user's GUI session, while
 /// the overlay lives in the root daemon; without this its footprint is empty
-/// and its own sessions would read the mesh as foreign (#1882). Each block is
-/// masked to its network address; a prefix over 32 is dropped.
+/// and its own sessions would read the mesh as foreign (#1882). A two-row
+/// Mac's per-user half is in the same place with no channel from the daemon,
+/// and records what it asked the root half for (#4591). Each block is masked
+/// to its network address; a prefix over 32 is dropped.
 pub fn note_v4_blocks(blocks: &[(Ipv4Addr, u8)]) {
     if blocks.is_empty() {
         return;
@@ -125,11 +134,23 @@ fn prefix_mask(plen: u8) -> u32 {
     }
 }
 
-/// Every v4 block noted so far in this process. Empty in a process that runs
-/// no overlay, such as a macOS GUI worker: that one is handed the daemon's
-/// snapshot instead.
+/// Every v4 block noted so far in this process. A process that runs no
+/// overlay holds only the blocks one that does handed it ([`note_v4_blocks`]):
+/// a supervised macOS GUI worker the daemon's push, a two-row Mac's per-user
+/// half what the root half's status named (#4591). Until then, and in a
+/// process nothing hands them to, it is empty.
 pub fn v4_nets() -> Vec<(Ipv4Addr, u8)> {
     V4_NETS.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// #4591 — [`v4_nets`] as CIDRs (`"100.65.4.0/22"`), in the order they were
+/// noted: what a daemon's status serves (`NodeStatus::overlay_v4_blocks`),
+/// so a process that runs no overlay can ask a daemon that does for them.
+pub fn v4_cidrs() -> Vec<String> {
+    v4_nets()
+        .into_iter()
+        .map(|(net, plen)| format!("{net}/{plen}"))
+        .collect()
 }
 
 /// Is `ip` an overlay address: inside one of `v4_nets`, or a derived overlay
@@ -275,5 +296,23 @@ mod tests {
             .collect();
         assert_eq!(ours, [&(Ipv4Addr::new(100, 67, 4, 0), 22)]);
         assert!(is_overlay_addr(&nets, ip("100.67.7.255")));
+    }
+
+    /// #4591 — what a daemon's status serves: each block as a CIDR a reader
+    /// parses back to the same block, masked, once.
+    #[test]
+    fn the_served_cidrs_read_back_as_the_same_blocks() {
+        // Process-global: assert only on a block this test owns.
+        note_v4_blocks(&[(Ipv4Addr::new(100, 76, 9, 9), 22)]);
+        note_v4_blocks(&[(Ipv4Addr::new(100, 76, 8, 0), 22)]);
+        let served: Vec<String> = v4_cidrs()
+            .into_iter()
+            .filter(|c| c.starts_with("100.76."))
+            .collect();
+        assert_eq!(served, ["100.76.8.0/22"]);
+        assert_eq!(
+            parse_v4_cidr(&served[0]),
+            Some((Ipv4Addr::new(100, 76, 8, 0), 22))
+        );
     }
 }
