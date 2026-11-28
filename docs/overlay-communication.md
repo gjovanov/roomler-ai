@@ -1817,7 +1817,7 @@ to a third, with a live SSH session on it, while `roomler peers` on each printed
 control socket was down, under a rule written before the runtime outlived it.
 
 Each org's list is now decided by that org's own control socket (`fn peers`,
-`agents/roomlerd/src/localapi_state.rs:1197`, through `Listing`, `:2567`):
+`agents/roomlerd/src/localapi_state.rs:1198`, through `Listing`, `:2568`):
 
 | That org's control socket | Its overlay runtime | Listed |
 |---|---|---|
