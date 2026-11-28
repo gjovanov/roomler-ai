@@ -4507,8 +4507,8 @@ mod tests {
             return;
         }
         assert!(
-            err.contains("roomler: account_mode `console_user`"),
-            "SFTP's refusal on stderr: {err:?}"
+            err.contains("roomler-ssh: account_mode `console_user`"),
+            "SFTP's refusal on stderr (#4229): {err:?}"
         );
     }
 
@@ -7557,6 +7557,266 @@ mod tests {
             "{log}"
         );
         assert!(log.contains("authorized_keys=1"), "{log}");
+    }
+
+    /// #4229, #4230 — the refusals #4168 left as they were end the way it
+    /// ends one: the reason on stderr as `roomler-ssh: …`, exit-status 1, EOF
+    /// and close, after the success. `sftp` refused after it was accepted
+    /// sent no exit status and no EOF, so the `ssh` under `sftp` exited 255,
+    /// and its reason started `roomler:`. A command whose bytes are not
+    /// UTF-8 got a bare failure, and `ssh` printed `exec request failed on
+    /// channel 0` and exited 255. At the end of the module, so no line above
+    /// moves.
+    mod refusal_ending_tests {
+        use super::*;
+        use crate::peer::files_log_tests::Logged;
+
+        /// The `sftp-server` the server on this thread starts
+        /// (`STAND_IN_SFTP_SERVER`), for the life of this guard: a path
+        /// where no file is, so it never starts.
+        struct NoSftpServer {
+            _dir: tempfile::TempDir,
+        }
+
+        impl NoSftpServer {
+            fn here() -> Self {
+                let dir = tempfile::tempdir().expect("a temp dir");
+                let nowhere = dir.path().join("no-sftp-server");
+                super::super::sshd::STAND_IN_SFTP_SERVER.with(|s| *s.borrow_mut() = Some(nowhere));
+                Self { _dir: dir }
+            }
+        }
+
+        impl Drop for NoSftpServer {
+            fn drop(&mut self) {
+                super::super::sshd::STAND_IN_SFTP_SERVER.with(|s| s.borrow_mut().take());
+            }
+        }
+
+        /// `sftp` on a new channel of `session`: what its client reads, in
+        /// order.
+        async fn sftp_reads(session: &russh::client::Handle<TestClient>) -> Vec<Read> {
+            let channel = session.channel_open_session().await.unwrap();
+            channel.request_subsystem(true, "sftp").await.unwrap();
+            read_in_order(channel).await
+        }
+
+        /// What `reads` held on stderr, run together.
+        fn stderr_of(reads: &[Read]) -> &str {
+            reads
+                .iter()
+                .find_map(|r| match r {
+                    Read::Stderr(said) => Some(said.as_str()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        }
+
+        /// The server's log shows that no `sftp-server` started.
+        fn assert_no_sftp_server(log: &str) {
+            assert!(
+                !log.contains("ssh: sftp session started"),
+                "an sftp-server started:\n{log}"
+            );
+        }
+
+        /// #4229 — `sftp` that the person at the device declines: the
+        /// success, the wait's note, then the reason, exit-status 1, EOF and
+        /// close. The note goes out before the reason, as it was written.
+        #[tokio::test]
+        async fn sftp_the_person_declines_ends_as_a_refusal() {
+            use roomler_ai_remote_control::models::ConsentMode;
+
+            let _lock = grant_test().await;
+            let log = Logged::start(tracing::Level::INFO);
+            let _sftp_server = NoSftpServer::here();
+            let (key, line) = client_key(200);
+            let (addr, broker) = serve_one_with(&cfg_with(Vec::new())).await;
+            grant_for_with_consent(&line, 30_000, Some(ConsentMode::Prompt)).unwrap();
+            let person = tokio::spawn(async move {
+                for _ in 0..250 {
+                    if questions_up(&broker)
+                        .iter()
+                        .any(|id| broker.record_decision(id, false))
+                    {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                false
+            });
+            let session = connect(addr, key).await;
+
+            let reads = sftp_reads(&session).await;
+            assert!(person.await.unwrap(), "the person was asked, and said no");
+            assert_refused_in_order(
+                &reads,
+                "roomler-ssh: the operator at this device denied this session",
+            );
+            let said = stderr_of(&reads);
+            let note = said.find("waiting up to").expect("the wait's note");
+            let reason = said.find("denied").expect("the reason");
+            assert!(note < reason, "the note, then the reason: {said:?}");
+            assert_no_sftp_server(&log.text());
+        }
+
+        /// #4229 — `sftp` whose account cannot be applied to `sftp-server`
+        /// (`apply_run_as_at_home`): a key-list session as an account this
+        /// host does not have.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn sftp_whose_account_cannot_be_applied_ends_as_a_refusal() {
+            const ACCOUNT: &str = "i4229-no-such-account";
+            let log = Logged::start(tracing::Level::INFO);
+            let _sftp_server = NoSftpServer::here();
+            let (key, line) = client_key(201);
+            let mode = format!("named:{ACCOUNT}");
+            let addr = serve_one(&cfg_with_mode(vec![line], Some(mode.as_str()))).await;
+            let session = connect(addr, key).await;
+
+            let reads = sftp_reads(&session).await;
+            assert_refused_in_order(&reads, ACCOUNT);
+            assert_no_sftp_server(&log.text());
+        }
+
+        /// #4229 — `sftp` whose `sftp-server` does not start.
+        #[tokio::test]
+        async fn sftp_whose_server_does_not_start_ends_as_a_refusal() {
+            let log = Logged::start(tracing::Level::INFO);
+            let _sftp_server = NoSftpServer::here();
+            let (key, line) = client_key(202);
+            let addr = serve_one(&cfg_with_mode(vec![line], Some("daemon"))).await;
+            let session = connect(addr, key).await;
+
+            let reads = sftp_reads(&session).await;
+            assert_refused_in_order(&reads, "roomler-ssh: could not start sftp-server: ");
+            assert_no_sftp_server(&log.text());
+        }
+
+        /// #4229 — on Windows, `sftp-server` as the person at the console
+        /// (FR-97 P4b) that cannot start. It never can here: the stand-in is
+        /// a path where no file is, and a process not running as SYSTEM
+        /// cannot take the person's token at all. The reason is the error
+        /// the server logs.
+        #[cfg(windows)]
+        #[tokio::test]
+        async fn sftp_as_the_console_user_that_cannot_start_ends_as_a_refusal() {
+            let log = Logged::start(tracing::Level::INFO);
+            let _sftp_server = NoSftpServer::here();
+            let (key, line) = client_key(203);
+            let addr = serve_one(&cfg_with_mode(vec![line], Some("console_user"))).await;
+            let session = connect(addr, key).await;
+
+            let reads = sftp_reads(&session).await;
+            assert_refused_in_order(&reads, "");
+            let text = log.text();
+            assert!(
+                text.contains("ssh: sftp session started (CreateProcessAsUserW)"),
+                "it took the console user's spawn:\n{text}"
+            );
+            let failed = text
+                .lines()
+                .find(|l| l.contains("ssh: sftp-server as the console user"))
+                .unwrap_or_else(|| panic!("no line for the spawn's error:\n{text}"));
+            let why = stderr_of(&reads)
+                .trim_end()
+                .trim_start_matches("roomler-ssh: ");
+            assert!(
+                failed.contains(why),
+                "the reason {why:?} is the error on {failed:?}"
+            );
+        }
+
+        /// #4230 — a command whose bytes are not UTF-8: the success, the
+        /// reason, exit-status 1, EOF and close. Its line in the log is as
+        /// before, and nothing runs: with its last byte replaced, the
+        /// command would leave the mark.
+        #[tokio::test]
+        async fn a_command_that_is_not_utf8_is_refused_with_a_reason() {
+            let _slot = exec_slot().await;
+            let log = Logged::start(tracing::Level::INFO);
+            let (key, line) = client_key(204);
+            let addr = serve_one(&cfg_with_mode(vec![line], Some("daemon"))).await;
+            let session = connect(addr, key).await;
+            let marks = tempfile::tempdir().expect("a temp dir");
+            let ran = marks.path().join("ran");
+            // The byte that is not UTF-8 ends a comment.
+            let mut command = if cfg!(windows) {
+                format!("Set-Content -LiteralPath '{}' -Value ran # ", ran.display())
+            } else {
+                format!(": > '{}' # ", ran.display())
+            }
+            .into_bytes();
+            command.push(0xff);
+
+            let channel = session.channel_open_session().await.unwrap();
+            channel.exec(true, command).await.unwrap();
+            assert_refused_in_order(
+                &read_in_order(channel).await,
+                "roomler-ssh: the command is not valid UTF-8",
+            );
+            let text = log.text();
+            assert!(
+                text.contains("ssh: exec payload is not valid UTF-8 — refused"),
+                "the refusal's line, as before:\n{text}"
+            );
+            for started in ["exec: streaming command", "ssh: exec finished"] {
+                assert!(
+                    !text.contains(started),
+                    "a command started ({started:?}):\n{text}"
+                );
+            }
+            assert!(!ran.exists(), "the command ran");
+        }
+
+        /// #4229 — a refused `sftp` channel takes nothing more while its
+        /// close waits, as a refused channel does (#4168). Its end goes out
+        /// through the session's handle, and russh sends nothing the handle
+        /// carries while another channel's data waits on the client's
+        /// window: here a shell's, refused for want of a terminal, with no
+        /// window to send its reason in. So the `sftp` channel's close waits
+        /// while none of its own data does, and a channel opened meanwhile
+        /// keeps it refused. A command asked for on it is refused, and does
+        /// not run.
+        #[tokio::test]
+        async fn a_refused_sftp_channel_takes_nothing_more_while_its_close_waits() {
+            let _slot = exec_slot().await;
+            let _sftp_server = NoSftpServer::here();
+            let (key, line) = client_key(205);
+            let addr = serve_one(&cfg_with_mode(vec![line], Some("daemon"))).await;
+            let no_window = russh::client::Config {
+                window_size: 0,
+                ..Default::default()
+            };
+            let session = connect_with(addr, key, no_window).await;
+            let marks = tempfile::tempdir().expect("a temp dir");
+            let ran = marks.path().join("ran");
+
+            let mut shell = session.channel_open_session().await.unwrap();
+            shell.request_shell(true).await.unwrap();
+            let answer = next_read_soon(&mut shell, "the shell's answer").await;
+            assert_eq!(answer, Some(Read::Success));
+
+            let mut sftp = session.channel_open_session().await.unwrap();
+            sftp.request_subsystem(true, "sftp").await.unwrap();
+            let answer = next_read_soon(&mut sftp, "sftp's answer").await;
+            assert_eq!(answer, Some(Read::Success));
+
+            let _another = session.channel_open_session().await.unwrap();
+
+            let touch = if cfg!(windows) {
+                format!("Set-Content -LiteralPath '{}' -Value ran", ran.display())
+            } else {
+                format!(": > '{}'", ran.display())
+            };
+            sftp.exec(true, touch.as_str()).await.unwrap();
+            assert_eq!(
+                next_read_soon(&mut sftp, "a command's answer").await,
+                Some(Read::Failure),
+                "a command on the refused sftp channel"
+            );
+            assert!(!ran.exists(), "a command on the refused sftp channel ran");
+        }
     }
 }
 
