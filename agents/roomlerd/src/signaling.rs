@@ -3954,11 +3954,11 @@ async fn handle_server_msg(
                 });
                 return Ok(());
             }
-            // #1882 — the device's overlay decision, resolved HERE, by the
-            // daemon: it is the process whose overlay knows the blocks, and a
-            // delegated session's worker gets this same value. FR-128: an
-            // `auto` policy rides along with its hints, and the session decides
-            // at its offer, in whichever process builds the peer.
+            // #1882 — the device's overlay decision, resolved HERE by the daemon;
+            // a delegated session's worker gets this same value. Its filters read
+            // this process's footprint (#3359), which a two-row Mac's per-user half
+            // learns from its root half (#4591). FR-128: an `auto` policy rides along
+            // with its hints, and decides at its offer, where the peer is built.
             let rc_overlay =
                 crate::rc_overlay::RcOverlay::resolve_mode(rc_overlay, rc_overlay_auto.as_ref());
             // FR-52 P4 — a controller from OUTSIDE the organization. Admitted

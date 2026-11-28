@@ -228,6 +228,8 @@ flowchart LR
     D -->|"delegated (macOS GUI worker)"| S["SessionParams.rc_overlay"]
     D -->|"OverlayFootprint frame<br/>(the worker's OWN sessions)"| R["worker's footprint<br/>registry"]
     R --> A
+    M["two-row Mac: the root half's Status<br/>on its person socket (overlay_v4_blocks)"] -->|"footprint feed (#4591)"| U["per-user half's footprint<br/>registry"]
+    U --> D
     D --> A["AgentPeer::new"]
     S --> A
     A --> F1["host candidates:<br/>SettingEngine IP filter"]
@@ -243,7 +245,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 | An **ICE server** on a mesh address: the loopback-TURN relay the Hub appends for a corp controller | Dropped from the session's servers (`RcOverlay::ice_servers`); the Hub also withholds it | `peer.rs:538`, `crates/modules/fleet/src/hub.rs:2459` |
 | A **remote** candidate on a mesh address. The agent's srflx and relay sockets are bound to `0.0.0.0`, so a check to it routes into the TUN even though the agent offered no overlay candidate | Dropped when trickled, again after an mDNS name resolves, and from the offer SDP | `peer.rs:1901`, `peer.rs:1940`, `peer.rs:1866` |
 
-"Overlay address" is **exact**: every v4 block this daemon's overlay routes (each org's `cidrs`, in the footprint registry `crates/tunnel-core/src/overlay_footprint.rs`), plus the derived-v6 ULA `fd72:6f6f:6d6c::/96`.
+"Overlay address" is **exact**: every v4 block in the process's footprint registry (`crates/tunnel-core/src/overlay_footprint.rs`), plus the derived-v6 ULA `fd72:6f6f:6d6c::/96`. A daemon's own overlay records each org's `cidrs` there; a process that runs no overlay holds what one that does hands it: a supervised Mac's GUI worker its daemon's push, a two-row Mac's per-user half its root half's status (both below).
 
 **The footprint is known before the address exists (#3359).** Each runtime records its org's blocks when the netmap that names them arrives, *before* it calls its TUN factory, so before the adapter holds an overlay address (`crates/tunnel-core/src/overlay/runtime.rs:2199`). A later full netmap records a block the org has grown since (`runtime.rs:4197`). That holds for the first runtime, a secondary org's and a rebuilt one.
 
@@ -262,6 +264,15 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 >
 > A frame from an older daemon carries none and reads **off**, with an empty footprint: the derived-v6 ULA is still caught, the v4 utun address is not.
 
+> ⚠️ **A two-row Mac's per-user half runs no overlay either (#4591)**, and it has no delegation channel: launchd starts it, not the daemon. Its own row's sessions are resolved and built in its own process, against its own footprint, which nothing filled before #4591: with `rc_overlay` off, its four filters kept the root half's `utunN` v4 as a host candidate and a viewer's mesh v4 as a remote one. The half now asks its root half for the machine's blocks over the root half's person socket (FR-97 P2g), in a feed of its own that needs no app and no `roomler status` (`person_socket::footprint_feed`, `agents/roomlerd/src/person_socket.rs:1081`):
+>
+> - **What it asks.** `Status`, which the person socket already serves the console person unchanged. A daemon's status names the blocks its own filters hold, `overlay_v4_blocks` (`crates/localapi/src/lib.rs:527`, filled at `agents/roomlerd/src/localapi_state.rs:941`), and the half records them as named (`person_socket.rs:1027`): never the whole `/10` by rule, never by an interface's name. The field is always the daemon's OWN: `with_machine_network` does not lend it, so the half's own status names the blocks its filters hold.
+> - **When.** At start; at the next 2 s tick after a new socket is at the root half's path (the root half started again, or serves this person again: one `lstat` a tick); a minute after an answer that named the machine's overlay; and while it learned none, after 2, 4, 8, 16 and 32 s, then each minute (`person_socket.rs:1045`, `person_socket.rs:1053`). Each ask is bounded as the half's other live reads are (1.5 s), and made only while the half holds no overlay address of its own. No session waits for it: the filters read the footprint as it stands.
+> - **An older root half** names no blocks, so the half holds that root half's `overlay_ip` alone, as a `/32` (`person_socket.rs:1004`): the machine's own address stays out, as a host candidate and as a remote one, and a viewer's address elsewhere on the mesh passes. An older root half closes the host side only. **An older per-user half** skips the field, as every reader of `NodeStatus` skips a key it does not know, and its sessions filter as before.
+> - **What is left.** A session in the half's first seconds, before the feed's first answer, and one that starts within the minute after the machine's overlay first comes up, while the half had learned no block. Either keeps what it gathered then for its whole life, as the remote-side window above does.
+>
+> A one-row Mac's screen worker runs the same feed beside its daemon's push and records the same blocks, which the footprint keeps once.
+
 **Compatibility.** Each half defaults to off on its own, so mixed versions never turn the overlay on by accident:
 
 | Server | Agent | Result |
@@ -273,7 +284,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 
 **What "off" does not cover.** It keeps overlay addresses out of the session; it does not override the host's own routing. A controller host using an **exit node**, or a route the mesh advertises for the browser's LAN (a **subnet router**), still sends ordinary internet or LAN traffic through the mesh. That traffic is the host's routing choice, not an overlay candidate.
 
-**Verify on a device.** Each session logs one line, `rc ICE: overlay excluded (device policy rc_overlay=off, the default)` (or `allowed …`), with `overlay_blocks=N`, the blocks its filters hold when the peer is built (the footprint as it stands, unioned with the session's copy), and `overlay_blocks_carried=N`, the copy taken at `rc:request`. `overlay_blocks` reads 0 on a device with no overlay; `overlay_blocks_carried=0` beside a non-zero `overlay_blocks` is a session requested before the first netmap, which filters all the same (#3359). A dropped remote candidate logs at DEBUG. With `rc_overlay` on, nothing is filtered beyond the name rule, which is the behaviour from before the switch existed.
+**Verify on a device.** Each session logs one line, `rc ICE: overlay excluded (device policy rc_overlay=off, the default)` (or `allowed …`), with `overlay_blocks=N`, the blocks its filters hold when the peer is built (the footprint as it stands, unioned with the session's copy), and `overlay_blocks_carried=N`, the copy taken at `rc:request`. `overlay_blocks` reads 0 on a device with no overlay; `overlay_blocks_carried=0` beside a non-zero `overlay_blocks` is a session requested before the first netmap, which filters all the same (#3359). On a two-row Mac's per-user half it counts the blocks the half learned from its root half, which read 0 there before #4591; the half's log names them once each time they change, `footprint: the machine's overlay blocks, from the root half (#4591)` with `blocks=`, or says why it holds none (`footprint: no answer from the root half`, `footprint: the root half holds no overlay address yet`), and an older root half's `/32` reads `footprint: the root half names no overlay blocks (older than #4591)` with `address=`. A dropped remote candidate logs at DEBUG. With `rc_overlay` on, nothing is filtered beyond the name rule, which is the behaviour from before the switch existed.
 
 #### `auto`: the session decides (FR-128)
 

@@ -577,6 +577,10 @@ sequenceDiagram
 
   A root half that is slow to answer (1.5 s) leaves the half's own answer on screen for that
   poll.
+- **And the machine's overlay blocks, with nobody asking (#4591).** The half's own
+  remote-desktop sessions keep the machine's mesh out by the blocks its root half's `Status`
+  names (`overlay_v4_blocks`), which a feed of the half's own asks for over the same socket,
+  with no app open: [remote-control.md §4.4](remote-control.md#44-whether-a-session-may-ride-the-overlay-1882).
 - **What the per-user half does NOT borrow: configuration (#2871).** The per-user half
   never forwards a config verb to the root half. Since design A the COMPANION asks the root
   half's person socket itself for the machine-side rows and sends their changes there
