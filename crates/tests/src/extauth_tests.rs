@@ -26,6 +26,7 @@ use roomlerd::external_access::{Suite, set_password};
 use roomlerd::{config::AgentConfig, encode::EncoderPreference, enrollment, signaling};
 use serde_json::{Value, json};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tunnel_core::transport::webrtc_dc::{Gather, confine_to_loopback};
 
 use crate::fixtures::seed::SeededTenant;
 use crate::fixtures::test_app::TestApp;
@@ -111,9 +112,11 @@ fn spawn_agent(
         .expect("consent broker init");
         let (exec_enabled, remote_config_enabled) = (cfg.exec_enabled, cfg.remote_config_enabled);
         let _ = signaling::run(
+            // #4611 — every session peer this loop builds gathers on loopback.
             signaling::OrgCtx::primary(roomlerd::token_slot::TokenSlot::new(
                 cfg.agent_token.clone(),
-            )),
+            ))
+            .with_rc_gather(Gather::LoopbackOnly),
             roomlerd::delegate::Delegation::Off,
             cfg,
             EncoderPreference::Software,
@@ -714,11 +717,18 @@ async fn browser_offer() -> (
 ) {
     use webrtc::api::APIBuilder;
     use webrtc::api::media_engine::MediaEngine;
+    use webrtc::api::setting_engine::SettingEngine;
     use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
     use webrtc::peer_connection::configuration::RTCConfiguration;
     let mut media = MediaEngine::default();
     media.register_default_codecs().unwrap();
-    let api = APIBuilder::new().with_media_engine(media).build();
+    // #4500, #4611 — host candidates on loopback only, and no mDNS socket.
+    let mut setting = SettingEngine::default();
+    confine_to_loopback(&mut setting);
+    let api = APIBuilder::new()
+        .with_media_engine(media)
+        .with_setting_engine(setting)
+        .build();
     let pc = std::sync::Arc::new(
         api.new_peer_connection(RTCConfiguration::default())
             .await

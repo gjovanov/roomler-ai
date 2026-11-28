@@ -22,9 +22,7 @@
 
 use crate::fixtures::seed::SeededTenant;
 use crate::fixtures::test_app::TestApp;
-use crate::session_carrier_tests::{
-    Ws, enrol_real, is_overlay_range, spawn_real_agent, urlencode, wait_online,
-};
+use crate::session_carrier_tests::{Ws, enrol_real, spawn_real_agent, urlencode, wait_online};
 use futures::{SinkExt, StreamExt};
 use roomlerd::config::AgentConfig;
 use serde_json::{Value, json};
@@ -32,6 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tunnel_core::transport::webrtc_dc::confine_to_loopback;
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::setting_engine::SettingEngine;
@@ -204,9 +203,10 @@ struct Viewer {
 async fn open_viewer(app: &TestApp, seeded: &SeededTenant, cfg: &AgentConfig) -> Viewer {
     let mut me = MediaEngine::default();
     me.register_default_codecs().unwrap();
-    // No host candidate on an overlay address (see `session_carrier_tests`).
+    // #4500, #4611 — host candidates on loopback only, and no mDNS socket, so
+    // no pair is on an overlay address (see `session_carrier_tests`).
     let mut setting = SettingEngine::default();
-    setting.set_ip_filter(Box::new(|ip| !is_overlay_range(ip)));
+    confine_to_loopback(&mut setting);
     let api = APIBuilder::new()
         .with_media_engine(me)
         .with_setting_engine(setting)

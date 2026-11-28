@@ -435,6 +435,10 @@ impl AgentPeer {
         // decided once by the signalling loop from `rc_media_legacy` and
         // `rc_media_canary` (`RemoteConfigServices::media_paths`).
         media_paths: crate::media_paths::MediaPaths,
+        // #4611 — where this session's peer gathers its host candidates. The
+        // daemon passes its loop's `OrgCtx` value, every interface; a test
+        // passes `Gather::LoopbackOnly` (#4500, `crate::test_net::rc_engine`).
+        gather: tunnel_core::transport::webrtc_dc::Gather,
     ) -> Result<Self> {
         let mut engine = MediaEngine::default();
         engine
@@ -519,7 +523,7 @@ impl AgentPeer {
         let api = APIBuilder::new()
             .with_media_engine(engine)
             .with_interceptor_registry(registry)
-            .with_setting_engine(crate::test_net::rc_engine(setting)) // #4500
+            .with_setting_engine(crate::test_net::rc_engine(setting, gather)) // #4500, #4611
             .build();
 
         // rc.162: hostile-NAT hosts (WSL2 + wsl-vpnkit, other userspace-VPN
