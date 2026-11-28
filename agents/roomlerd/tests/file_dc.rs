@@ -31,8 +31,10 @@ use bytes::Bytes;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc, oneshot};
+use tunnel_core::transport::webrtc_dc::confine_to_loopback;
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::peer_connection::RTCPeerConnection;
@@ -175,8 +177,9 @@ impl DcSide {
 /// agent dispatcher to one side, and surface the other side to the
 /// test body. Returns the browser-side `DcSide`.
 ///
-/// ICE config: empty `ice_servers` so gathering is loopback-only.
-/// Turn-key for tokio CI runners; no STUN/TURN traffic.
+/// ICE config: no ICE servers, so no STUN/TURN traffic, and both peers
+/// confined to loopback in [`mk_pc_pair`] (#4500). Empty `ice_servers`
+/// alone does not keep gathering on loopback.
 async fn open_files_dc() -> Result<DcSide> {
     let (browser_pc, agent_pc) = mk_pc_pair().await?;
     let stages = dc_stage::Stages::watch(&browser_pc, &agent_pc);
@@ -309,19 +312,37 @@ async fn open_files_dc() -> Result<DcSide> {
 }
 
 /// Build a pair of `RTCPeerConnection`s. No STUN / TURN — host-only
-/// candidates, instant gathering, all of them in the SDP.
+/// candidates, all of them in the SDP.
+///
+/// #4500: each peer gathers on loopback only (127.0.0.1 and ::1) and opens
+/// no mDNS socket. Left at its defaults, a peer gathers on every address
+/// the host has. On a host with eight, the parallel tests' peers took about
+/// 7 s each to gather, and their 15 s timeouts fired (#4598). On Windows each
+/// such bind also raises a firewall prompt.
 async fn mk_pc_pair() -> Result<(Arc<RTCPeerConnection>, Arc<RTCPeerConnection>)> {
+    let loopback = || {
+        let mut setting = SettingEngine::default();
+        confine_to_loopback(&mut setting);
+        setting
+    };
+
     let mut me_browser = MediaEngine::default();
     me_browser
         .register_default_codecs()
         .context("browser register codecs")?;
-    let api_browser = APIBuilder::new().with_media_engine(me_browser).build();
+    let api_browser = APIBuilder::new()
+        .with_media_engine(me_browser)
+        .with_setting_engine(loopback())
+        .build();
 
     let mut me_agent = MediaEngine::default();
     me_agent
         .register_default_codecs()
         .context("agent register codecs")?;
-    let api_agent = APIBuilder::new().with_media_engine(me_agent).build();
+    let api_agent = APIBuilder::new()
+        .with_media_engine(me_agent)
+        .with_setting_engine(loopback())
+        .build();
 
     let cfg = RTCConfiguration {
         ice_servers: vec![],

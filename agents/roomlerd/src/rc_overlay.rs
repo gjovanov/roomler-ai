@@ -16,9 +16,9 @@
 //! | a REMOTE candidate on a mesh address, when the controller's browser runs on an overlay node; the agent's srflx and relay sockets are bound to `0.0.0.0`, so a check to it routes into the TUN no matter which candidates the agent offered | [`RcOverlay::keeps_remote_candidate`] on every trickled candidate, [`RcOverlay::strip_sdp`] on the offer |
 //! | an ICE SERVER on a mesh address — the loopback-TURN relay the Hub appends for a corp controller | [`RcOverlay::ice_servers`] (the Hub also withholds it) |
 //!
-//! "Overlay address" is exact: the blocks this daemon's overlay routes as they stand when a
-//! filter judges the address (#3359, [`tunnel_core::overlay_footprint`]), and the derived-v6
-//! ULA — never the whole CGNAT `/10`, which LTE modems, cloud VPCs and other meshes use too.
+//! "Overlay address" is exact: the blocks this process's footprint holds as they stand when a
+//! filter judges the address (#3359; #4591: [`tunnel_core::overlay_footprint`]), and the
+//! derived-v6 ULA — never the whole CGNAT `/10`, which LTE modems, cloud VPCs and other meshes use.
 //!
 //! On, nothing is filtered beyond the name rule: the behaviour from before
 //! the switch existed.
@@ -68,9 +68,9 @@ pub struct RcOverlay {
     /// Decided at the offer, in the process that builds the peer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<IpAddr>,
-    /// The overlay's v4 blocks, snapshotted by the DAEMON when the session is
-    /// requested. Carried so a delegated session's GUI worker filters by them
-    /// too; the filters read them unioned with the footprint ([`Self::blocks`]).
+    /// The overlay's v4 blocks, snapshotted by the DAEMON when the session is requested: its
+    /// footprint (#4591 for a daemon with no overlay). Carried so a delegated session's GUI worker
+    /// filters by them too; the filters read them unioned with the footprint ([`Self::blocks`]).
     /// In rank mode they are carried when the mesh is allowed too: the rank
     /// needs them to know a mesh address.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
