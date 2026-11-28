@@ -584,7 +584,7 @@ index row.
 
 ## 8. Decisions taken
 
-D1 to D5 are the operator's, taken on 2026-11-16 with the plan. D6 to D71 are this FR's owner's.
+D1 to D5 are the operator's, taken on 2026-11-16 with the plan. D6 to D71 and D76 are this FR's owner's. D72 to D75 are held for steps 4b-3 and 4b-4 as built (#4623, #4624), and land once those merge.
 
 | # | Decision |
 |---|---|
