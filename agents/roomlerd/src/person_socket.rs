@@ -2034,3 +2034,56 @@ mod machine_reply_tests {
         eprintln!("machine-reply: as root, a silent root half is no answer and an answer is read");
     }
 }
+
+/// #4591 — what the sessions of a two-row Mac's per-user half keep out: the
+/// machine's overlay blocks, which only its root half holds. At the end of
+/// the file, so no line above moves.
+#[cfg(test)]
+mod footprint_tests {
+    use super::*;
+
+    fn status(j: &str) -> NodeStatus {
+        serde_json::from_str(j).unwrap()
+    }
+
+    /// #4591 — a two-row Mac's per-user half runs no overlay and is no
+    /// supervised worker, so nothing writes its footprint: #1910's push rides
+    /// the delegation channel, which a launchd-owned half never has. Once it
+    /// holds the machine's view from the root half, a session it keeps off the
+    /// mesh must keep the machine's mesh out too. `100.74.0.0/16`: no other
+    /// test records it (the registry is process-wide and only grows).
+    #[test]
+    fn a_node_less_half_keeps_the_machine_mesh_out_of_its_sessions() {
+        use crate::rc_overlay::{RcOverlay, four_filters};
+        let own = status(
+            r#"{"node_id":"u","name":"mac-u","version":"0.4.240","mode":"user","connected":true}"#,
+        );
+        let machine = status(
+            r#"{"node_id":"d","name":"mac-d","version":"0.4.240","mode":"service","connected":true,
+                "overlay_ip":"100.74.12.9","overlay_ip6":"fd72:6f6f:6d6c::644a:c09"}"#,
+        );
+        assert!(
+            network_view_wanted(own.overlay_ip.as_deref(), 501),
+            "the half this is about"
+        );
+        // The half takes the machine's view (on master: for display and
+        // netcheck only).
+        let _lent = with_machine_network(own, &machine);
+        let session = RcOverlay::resolve(false); // the device's rc_overlay: off
+        assert_eq!(
+            four_filters(&session, "100.74.12.9"),
+            [false; 4],
+            "the root half's mesh v4"
+        );
+        assert_eq!(
+            four_filters(&session, "fd72:6f6f:6d6c::644a:c09"),
+            [false; 4],
+            "the derived v6"
+        );
+        assert_eq!(
+            four_filters(&session, "100.80.1.2"),
+            [true; 4],
+            "CGNAT outside the machine's mesh"
+        );
+    }
+}
