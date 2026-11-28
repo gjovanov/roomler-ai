@@ -652,6 +652,7 @@ mod tests {
                 is_keyframe: key,
                 duration_us: 33_333,
                 qp: None,
+                discardable: false,
             }])
         }
         fn request_keyframe(&mut self) {
