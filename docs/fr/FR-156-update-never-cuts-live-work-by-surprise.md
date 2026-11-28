@@ -503,11 +503,10 @@ rule.
 
 ## Acceptance criteria
 
-- [x] **AC1** (P1 unit cells, each RED on master first): S1, S2 and T1, with B1, H1 and U1, are RED on the seam and
+- [ ] **AC1** (P1 unit cells, each RED on master first): S1, S2 and T1, with B1, H1 and U1, are RED on the seam and
   GREEN after it. An SSH connection whose client stops answering keepalives stops counting within the window; an idle
   SSH connection whose client answers keeps counting; a tunnel flow with bytes in the window counts, and an idle one
   does not.
-  Met 2026-11-28: RED on #4523's seam (CI run 46019516912; T1 in WSL), GREEN in CI runs 46026010028 and 46184547624.
 - [ ] **AC2** (P1 field, Windows and Linux): F1 and F1b. F1's RED, the hold taken, is read on the release before P1.
   On the candidate the update installs at the first look after the move's window, and #4457's hold is never taken;
   with a session that is still live, the update keeps waiting.
