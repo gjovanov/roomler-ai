@@ -478,14 +478,35 @@ learns. A remote-desktop session logs each of its local candidates with the sess
 address and port join the two lines.
 
 **The net under the rest:** `AgentPeer::close` and `TunnelPeer::close` run `pc.close()` through
-`agents/roomlerd/src/peer_close.rs:32`, on a task of its own, bounded by
-`PEER_CLOSE_CEILING` (60 s, `:26`). The caller still waits at most the 5 s budget. A close
+`agents/roomlerd/src/peer_close.rs:84`, on a task of its own, bounded by
+`PEER_CLOSE_CEILING` (60 s, `:28`). The caller still waits at most the 5 s budget. A close
 past the budget now goes on to its end, and logs `peer close finished in the background, past
 its budget` (or, at the ceiling, `peer close did not finish within its ceiling`). The overrun
 line now reads `peer close overran its budget — it goes on in the background (#3716)`. A close
 that panicked logs `peer close panicked` with its session and the panic from its own task, so
 the line comes even after the caller stopped waiting, and a caller still waiting gets an error,
 not a clean close.
+
+**The ceiling is spent in steps (#4593).** `within_steps`
+(`agents/roomlerd/src/peer_close.rs:54`) gives a close its 60 s one second at a time
+(`CEILING_STEP`, `:31`), on one tokio timer a step. One timer over the whole ceiling had run
+out at the first poll after a sleep, because on Windows the monotonic clock counts the sleep
+(#3530). A close the suspend caught was cut at the wake unless it finished in that very poll,
+however little of its ceiling it had used, and what it had not reached stayed alive. Spent in
+steps, a sleep costs the one step it landed in: that timer has run out at the wake, and the
+next one starts from the clock as it reads then. No clock of the OS's own is read, so the same
+holds for a hibernate, a paused VM and a frozen process, and on every OS. A close that never
+ends is still let go after 60 steps. `peer close finished in the background` carries `took_ms`,
+which is by the clock, and `steps`, which is what the close was given: hours of `took_ms`
+beside a few `steps` is a sleep that fell inside the close. The ceiling line carries `took_ms`
+beside its `ceiling_ms`.
+
+Its cells are in the module itself (`mod tests`, `:154`), under tokio's paused clock, where a
+sleep is one jump of the clock with nothing run in between.
+`a_peer_close_under_way_at_a_sleep_goes_on_at_the_wake` (`:268`) drives the peer's close
+(`close_with`, `:93`) across a three-hour jump and finds it still there; on one timer it is cut
+at the jump. `sleeps_do_not_lift_the_ceiling` (`:227`) counts sixty steps across two eight-hour
+jumps, and `a_peer_close_that_never_ends_is_let_go_at_its_ceiling` (`:298`) reads 60 s exactly.
 
 **Tests** (`agents/roomlerd/src/peer_close_tests.rs`, two plain webrtc-rs peers on a vnet,
 black-box: close time, the parked writer, packets on the wire, the agent's tasks alive on a
@@ -1043,18 +1064,20 @@ before it closes anything (`agents/roomlerd/src/signaling.rs:2363`), and that re
 what the sleep was being held for (`say_goodbye`,
 `agents/roomlerd/src/sleep_notice.rs:262`). The closes come after it, so the suspend
 can land inside one. Where the
-monotonic clock counts the sleep (Windows, #3530), such a close is past its ceiling
-(`PEER_CLOSE_CEILING`, 60 s, `agents/roomlerd/src/peer_close.rs:26`) when the computer
-wakes: it is cut there, and what it had not reached stays alive. Before P5-0 that could
-be one peer at most, and one close at a time keeps it so (#4593 is about the ceiling
-itself). The loop still does not wait:
+monotonic clock counts the sleep (Windows, #3530), such a close was past its ceiling
+(`PEER_CLOSE_CEILING`, 60 s, `agents/roomlerd/src/peer_close.rs:28`) when the computer
+woke: it was cut there, and what it had not reached stayed alive. Since #4593 the ceiling
+is spent in one-second steps (`within_steps`, `:54`), so the sleep costs that close one
+step and it goes on at the wake. The closes before a sleep still run one at a time, as
+P5-0 left them. That order is no longer what keeps a caught peer from leaking, and
+changing it was not part of #4593. The loop still does not wait:
 the next dial is held until the wake either way (`agents/roomlerd/src/signaling.rs:1264`),
 and after it the dial does not stand behind the closes that are left.
 
 ⚠️ **A task is what starts a close.** `AgentTunnelPeer::close`
 (`agents/roomlerd/src/tunnel/peer.rs:340`) does nothing until it is polled: it cancels
 the flows and spawns the peer connection's close at its first poll
-(`agents/roomlerd/src/peer_close.rs:37`). "Not waiting" must never be written as
+(`agents/roomlerd/src/peer_close.rs:98`). "Not waiting" must never be written as
 "dropping the future". An idle flow ends only when `close` cancels it (#2129), so a peer
 whose close never started keeps its flows and their sockets, and the `Drop` net under it
 is the best case. One way out of the loop still drops the map with no sweep at all, a
