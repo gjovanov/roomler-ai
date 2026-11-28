@@ -1109,7 +1109,7 @@ async fn a_tunnel_clients_open_asks_the_admission_rule() {
         );
         if told != refused {
             wrong.push(format!(
-                "{name}: the open is answered {answer}, not rc:error origin_revoked with the rule's reason {:?}",
+                "{name}: wants rc:error origin_revoked with {:?}",
                 want.reason()
             ));
         }
