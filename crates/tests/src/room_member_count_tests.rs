@@ -18,7 +18,7 @@ use bson::{Bson, Document, doc, oid::ObjectId};
 use roomler_ai_services::dao::room_member_count::{
     BATCH, CAP, CURSOR, MemberCountPass, MemberCountRepair,
 };
-use roomler_core::{Cadence, Module};
+use roomler_core::{Cadence, Module, PeriodicJobs};
 use serde_json::{Value, json};
 
 use crate::fixtures::seed::SeededTenant;
@@ -522,6 +522,65 @@ async fn the_member_count_job_runs_on_a_pod_without_the_lease_because_every_writ
     // A pod that does not hold the startup lease.
     app.state.modules.run_startup_jobs(false).await;
     assert_every_room_right(&app, "after a boot without the lease").await;
+}
+
+/// Every room's stored count equals its rows.
+async fn every_room_right(app: &TestApp) -> bool {
+    for room in all_rooms(app).await {
+        let room = room.to_hex();
+        if stored_count(app, &room).await != member_rows(app, &room).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// #4609: a sweep that a boot's pass stopped at its cap finishes on the
+/// periodic jobs alone, with no second boot. The boot's pass is played here
+/// with its cap lowered to one room, so it covers one room of several; then
+/// chat's periodic jobs run on the host's own scheduler, their first run at
+/// once, and nothing else runs a pass.
+#[tokio::test]
+async fn a_sweep_a_capped_pass_stopped_converges_on_the_periodic_jobs_with_no_second_boot() {
+    let app = TestApp::spawn().await;
+    let t = app.seed_tenant("mcsweep").await;
+    for name in ["s1", "s2", "s3"] {
+        new_room(&app, &t, name).await;
+    }
+    post_ok(&app, &t, &t.rooms[0].id, "join", &t.member.access_token).await;
+    let rooms = all_one_ahead(&app).await;
+    assert!(rooms.len() > 2, "{} rooms", rooms.len());
+
+    // The boot's pass, its cap lowered: it covers the first room only.
+    let boot = repair(&app).pass_with(1, 1, NO_BUDGET).await.unwrap();
+    assert_eq!(boot, pass_of(1, 1, 0, true));
+    assert_eq!(cursor(&app).await, Some(rooms[0]));
+    let last = rooms.last().expect("a room").to_hex();
+    assert_eq!(
+        stored_count(&app, &last).await,
+        member_rows(&app, &last).await + 1,
+        "a room past the cap waits"
+    );
+
+    let chat = app.state.modules.chat.as_ref().expect("chat is mounted");
+    let periodic = PeriodicJobs::spawn_with(chat.jobs(), |_| Duration::ZERO);
+    let names = periodic.names();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let converged = loop {
+        if every_room_right(&app).await {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    periodic.stop().await;
+    assert!(
+        converged,
+        "30 s of chat's periodic jobs {names:?} left a room's member_count off its rows"
+    );
+    assert_every_room_right(&app, "after the periodic jobs").await;
 }
 
 /// A measurement, run by hand: `--ignored --nocapture`. It prints one line a
