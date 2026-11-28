@@ -364,7 +364,7 @@ that a test builds gathers loopback candidates only.
 |---|---|---|
 | a webrtc-rs peer of its own | `test_net::api()` or `setting_engine()`: an IP filter that keeps loopback, `set_include_loopback_candidate(true)` and mDNS `Disabled` (`confine_to_loopback`) | [`test_net.rs:72`](../agents/roomlerd/src/test_net.rs#L72), [`webrtc_dc.rs:78`](../crates/tunnel-core/src/transport/webrtc_dc.rs#L78) |
 | a peer on a vnet | `test_net::vnet_setting_engine()`: mDNS off and no filter, since a vnet's addresses are virtual | [`test_net.rs:82`](../agents/roomlerd/src/test_net.rs#L82) |
-| a webrtc-rs pair of its own in an integration test: the DataChannel harnesses `file_dc`, `privacy_dc` and `control_dc_record` in `agents/roomlerd/tests/` (#4598) | `confine_to_loopback` on each peer's engine, called directly, since `test_net` is the lib's and `cfg(test)` (below) | [`file_dc.rs:325`](../agents/roomlerd/tests/file_dc.rs#L325), [`privacy_dc.rs:464`](../agents/roomlerd/tests/privacy_dc.rs#L464), [`control_dc_record.rs:778`](../agents/roomlerd/tests/control_dc_record.rs#L778) |
+| a webrtc-rs pair of its own in an integration test: the DataChannel harnesses `file_dc`, `privacy_dc` and `control_dc_record` in `agents/roomlerd/tests/` (#4598) | `confine_to_loopback` on each peer's engine, called directly, since `test_net` is out of an integration test's reach (below) | [`file_dc.rs:325`](../agents/roomlerd/tests/file_dc.rs#L325), [`privacy_dc.rs:464`](../agents/roomlerd/tests/privacy_dc.rs#L464), [`control_dc_record.rs:778`](../agents/roomlerd/tests/control_dc_record.rs#L778) |
 | production code: the session's peer, a tunnel's peer, the relay probe, the local TURN host | a switch that is the identity outside the lib's own tests (`cfg!(test)`): `rc_engine`, `GATHER`, `any_v4` | [`peer.rs:522`](../agents/roomlerd/src/peer.rs#L522), [`tunnel/peer.rs:99`](../agents/roomlerd/src/tunnel/peer.rs#L99), [`relay_probe.rs:90`](../agents/roomlerd/src/relay_probe.rs#L90), [`rc_local_turn.rs:205`](../agents/roomlerd/src/rc_local_turn.rs#L205) |
 | tunnel-core's `TunnelPeer` | `TunnelPeer::new` reads `cfg!(test)`, which holds only in tunnel-core's own tests; a test in another crate calls `new_with(.., Gather::LoopbackOnly)` | [`webrtc_dc.rs:109`](../crates/tunnel-core/src/transport/webrtc_dc.rs#L109) |
 | a peer in the vendored webrtc crate's own tests | under `cfg(test)`, `create_agent` confines an engine the test left at its defaults (no filter, no vnet) | [`ice_gatherer.rs:343`](../crates/vendored/webrtc/src/ice_transport/ice_gatherer.rs#L343) |
@@ -373,13 +373,14 @@ that a test builds gathers loopback candidates only.
 lives in the crate that binds, and why a caller in another crate passes `Gather`. Outside a test
 build every switch returns production's own value, so a daemon on a real host binds as before.
 
-An integration test is such a caller: the `roomlerd` it links is built without `cfg(test)`, so
-`test_net` is not there, and a production peer it drives gathers as a daemon does. Its own peers
-call `confine_to_loopback`. Left unconfined, `file_dc`'s peers gathered on all eight addresses of
-a WSL host in mirrored mode. With the tests in parallel, each peer took about 7 s to gather, and 9
-of 10 runs hit the 15 s per-test timeout (#4598). Not yet confined: `dc_throughput.rs`'s pair, an
-ignored measurement (loopback candidates and no mDNS, but no filter), and the peers that
-`dc_track_codec.rs`, `l4_latency.rs` and `crates/tests` build beside production's session peer.
+An integration test is such a caller. The `roomlerd` it links is built without `cfg(test)`, so a
+production peer it drives gathers as a daemon does, and `test_net` is out of its reach
+(`pub(crate)`, with its engines `cfg(test)`). Its own peers call `confine_to_loopback`. Left
+unconfined, `file_dc`'s peers gathered on all eight addresses of a WSL host in mirrored mode. With
+the tests in parallel, each peer took about 7 s to gather, and 9 of 10 runs hit the 15 s per-test
+timeout (#4598). Not yet confined: `dc_throughput.rs`'s pair, an ignored measurement (loopback
+candidates and no mDNS, but no filter), and the peers that `dc_track_codec.rs`, `l4_latency.rs`
+and `crates/tests` build beside production's session peer.
 
 A test whose subject needs a bind off loopback says so in `#[cfg_attr(windows, ignore = "...")]`.
 It runs on Linux CI and in no plain run on Windows:
