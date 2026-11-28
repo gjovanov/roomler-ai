@@ -938,6 +938,7 @@ impl LocalApiState for DaemonState {
             // so it's kept even across a brief disconnect.
             overlay_ip,
             overlay_ip6,
+            overlay_v4_blocks: tunnel_core::overlay_footprint::v4_cidrs(), // #4591, never lent
             // #2892 — its own, until `person_socket::with_machine_network`
             // lends a Mac's per-user half the root half's and says so.
             network_from: None,
