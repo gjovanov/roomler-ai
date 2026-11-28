@@ -251,8 +251,12 @@ leaves a warning with no ending.
       it unused, and records `T`, what the old socket then did, and whether the rule of § Part 5
       would have handed over. Over at least 7 days of fleet records, on every host class that
       produced a MAJOR change: of the changes where it would have handed over, **at most 1 in 20**
-      had an old socket that answered later, and no device would have handed over more than 3
-      times in any 10 minutes.
+      had an old socket that answered later, and no control loop would have handed over more
+      than 3 times in any 10 minutes. A device in several orgs runs one loop per org, and each
+      races on its own, so the count is a loop's (2026-11-28, before any record existed: one
+      change on a device in four orgs is four hand-overs). The read is
+      `scripts/handover-shadow-read.cjs` (`docs/production-mongo-reads.md` §9), which also says
+      what it takes a host class to be and where a record's own limits leave the bar weak.
 - [ ] **Part 5, the hand-over (P5b).** RED first, on a corporate laptop whose default route moves,
       with the key at `shadow`: the after-drop reconnect's `session_created → ready` from the
       part-4 records (`hidden:false`) reads 11–16 s. Then, with the key at `act`, the same read is
@@ -715,7 +719,7 @@ flowchart TD
 | Phase | What ships | Switch | Done when |
 |---|---|---|---|
 | P5-0 | a connection that ends no longer waits for its tunnel peers' closes: they start together and go on in the background, which #3716 made safe. A shutdown and a goodbye still wait, together, because the process may end next. Before a sleep the closes take turns, as before, but off the loop | none: it removes a wait, and every close still completes | **unit-locked 2026-11-28**; the read on a host with a webrtc-dc tunnel up is owed |
-| P5a, **shadow** | Server first, in two steps: an upgrade that closes before its hello and names the probe as its reason logs at debug (today it is a WARN, `crates/modules/fleet/src/socket.rs:94`), and a device that says `ws-handover` is told the level the server accepts. Agent: it says the verb, and on a connection that was told `shadow` or more it dials the replacement on every MAJOR change, **always closed unused**. One log line per change, which reaches `agent_logs` like any other: `T`, when the old socket answered or how it ended, and whether the rule would have handed over | the lower of two: `control_ws_handover` on the device (`off` or `shadow`, the default; `act` comes with P5b) and `rc.control_ws_handover` on the server (`off`, `shadow`, the default, or `act`) | 7 days of fleet records, read against the bar in the criteria above |
+| P5a, **shadow** | Server first, in two steps: an upgrade that closes before its hello and names the probe as its reason logs at debug (today it is a WARN, `crates/modules/fleet/src/socket.rs:94`), and a device that says `ws-handover` is told the level the server accepts. Agent: it says the verb, and on a connection that was told `shadow` or more it dials the replacement on every MAJOR change that starts a probe, **always closed unused**: one race at a time for a loop, and none within 60 s of the last one's start. One log line per race, which reaches `agent_logs` like any other: `T`, when the old socket answered or how it ended, and whether the rule would have handed over. The line's fields and what a record cannot see are in `docs/real-time.md`, § The control socket at a network change | the lower of two: `control_ws_handover` on the device (`off` or `shadow`, the default; `act` comes with P5b) and `rc.control_ws_handover` on the server (`off`, `shadow`, the default, or `act`) | 7 days of fleet records, read against the bar in the criteria above by `scripts/handover-shadow-read.cjs` (`docs/production-mongo-reads.md` §9) |
 | P5b, the hand-over | the hello on the replacement, the kept sessions' resume on it, the count of wrong hand-overs and its hold | the same key = `act`, per device, pushed by remote config | RED, then GREEN, on the corporate-laptop class (the criteria above) |
 | P5c | `act` becomes the default | the key stays as the way back | a clean week on the fleet |
 

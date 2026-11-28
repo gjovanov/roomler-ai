@@ -171,6 +171,7 @@ can prevent it:
 |---|---|---|
 | `scripts/rtp-reach-read.cjs` | how far the RTP path reaches (`docs/encoders.md`, "Reading RTP's reach") | `scripts/prod-mongo-read.sh --mars --yes scripts/rtp-reach-read.cjs \| grep -o 'OUT .*'` |
 | `scripts/resource-watch-read.cjs` | FR-134's hourly handle lines (`docs/resource-watch.md` §3) | the same, with `scripts/resource-watch-read.cjs` |
+| `scripts/handover-shadow-read.cjs` | FR-22 P5a's hand-over records, read against the bar (§9) | the same, with `scripts/handover-shadow-read.cjs`. `--env HANDOVER_TENANT=HEX` narrows it to one org's devices |
 | `scripts/fr65-stall-census.sh` + `.cjs` | FR-65's stall census (`docs/stall-watch.md` §7) | `--mars --yes` ships the census and the runner in one `roomler ssh`. `--kubectl` hands the census to the runner (`scripts/fr65-stall-census.sh:93`) |
 | `scripts/rc-shadow-report.sh` + `.cjs` | FR-63's shadow report and its verdict: the flip criterion's agreement, and FR-148's under-drive clause (per class, spent ≤ 1.25 × shadow in ≥ 90 % of the clean windows at the class's gate, 2 Mbit/s direct and 0.5 Mbit/s constrained, over ≥ 20 sessions), whose thresholds were published on 2026-11-02, before the seven-day read (`docs/rate-control.md`) | the same shape (`scripts/rc-shadow-report.sh:142`) |
 | `scripts/fr97-caps-census.sh` | FR-97's capability words by OS | on mars. The aggregation goes to the runner on stdin with `--db` (`scripts/fr97-caps-census.sh:78`). It no longer reads the app's database URL, which holds the password, from `roomler2` |
@@ -448,3 +449,108 @@ before any cut of the client's, equal the self-test's evaluation row for row and
 with no blocking SORT stage. That seed was written for the rehearsal: §8's seed
 (`rc-path-report.cjs --fixtures`) still has no /derp line and no `loss`, so a re-run needs them
 added to it. This read has not run against production.
+
+## 9. FR-22's hand-over records, read against the bar
+
+At a MAJOR network change a daemon also dials a replacement control socket, times it against
+the old one's answer, and closes it unused
+([real-time.md](real-time.md#the-control-socket-at-a-network-change-fr-22-part-5)). Each race
+leaves one line in `agent_logs`. `scripts/handover-shadow-read.cjs` reads up to 7 days of
+them and judges the bar of FR-22 P5a, which decides whether the hand-over may go on to act
+([the spec](fr/FR-22-time-to-first-frame.md)).
+
+```bash
+scripts/prod-mongo-read.sh --mars --yes scripts/handover-shadow-read.cjs | grep -o 'OUT .*'
+node scripts/handover-shadow-read.cjs --self-test          # the fold, the query's shape and the window, on invented races (37 checks)
+node scripts/handover-shadow-read.cjs --fixtures           # those races as `agent_logs` batches: a rehearsal's seed
+node scripts/handover-shadow-read.cjs --fixtures-agents    # and their devices' rows
+```
+
+**The query is the stall census's** (`scripts/fr65-stall-census.cjs:850`), with
+another pattern and other fields (`pipelineFor`, `scripts/handover-shadow-read.cjs:186`).
+
+```mermaid
+flowchart LR
+    W["the window<br/>8 days at most"] --> D["one query a day<br/>maxTimeMS 240 s, no disk use"]
+    D --> M["match and sort<br/>on created_at, its index"]
+    M --> F["filter: the lines whose msg<br/>starts with the phrase"]
+    F --> P["project: the record's<br/>16 fields and no other"]
+    P --> C["the client folds<br/>and judges"]
+```
+
+⚠️ **Never a `$text` phrase here.** Its index scan is an OR over the phrase's words (§5), and
+"control" alone is in enough lines to pull most of the collection through the cache. The
+self-test fails a pipeline that holds `$text` or a `$limit`.
+
+| Setting (`--env NAME=VALUE`) | What it does |
+|---|---|
+| `HANDOVER_SINCE`, `HANDOVER_UNTIL` | the window, by the batches' store time (ISO 8601). Default: the last 7 days. Over 8 days is refused (`windowOf`, `scripts/handover-shadow-read.cjs:204`) |
+| `HANDOVER_TENANT`, `HANDOVER_AGENTS` | one org (hex), and devices of it (hex, comma-separated): a lab cell's read |
+| `HANDOVER_URI`, `HANDOVER_DB` | another server and database: a rehearsal's. Never a production address, which holds a password and would sit in an argument list |
+
+| Line | What it says |
+|---|---|
+| `OUT day …` | one day's query: how many races it returned, and how long it took |
+| `OUT race …` | one race: its line's time, its device's id, the daemon's version, the device's class, then the record's own fields |
+| `OUT races … devices … stored …` | the window's size |
+| `OUT dial …` | how the replacements' dials ended, a failed one by its kind and an HTTP answer by its status |
+| `OUT dial_ms …` | `T`, over the dials that were ready |
+| `OUT old …` | what the old sockets did first |
+| `OUT hand-overs … wrong … cut-short … keeps …` | the races the rule would have handed over; how many of those the old socket answered after; how many were watched for less than the bar's 15 s; and how many had a session to keep |
+| `OUT saved_ms …` | the old connection's end less the look: how much sooner than today's rule a hand-over would have come |
+| `OUT bar-1 …` | the first verdict |
+| `OUT bar-2 …` | the second verdict, with the loop and the window that read highest |
+| `OUT by-device …` | the same count over a whole device, all its loops |
+| `OUT class …` | the first bar again, for each class of device |
+| `OUT version …` | the counts for each daemon version |
+
+A query that runs out of its `maxTimeMS` throws, and the read ends with no verdict. It never
+returns a part of a day as the whole.
+
+**The verdicts** (`verdictWrong`, `scripts/handover-shadow-read.cjs:96`).
+
+| Word | When |
+|---|---|
+| `HOLDS` | bar 1: 20 hand-overs or more, and at most 1 in 20 of them wrong. Bar 2: no loop over 3 hand-overs in the window |
+| `FAILS` | bar 1: more than 1 in 20 wrong, on any count. Bar 2: a loop over 3 |
+| `THIN` | bar 1 only: fewer than 20 hand-overs, none of them wrong. Too few to judge a 1-in-20 bar either way |
+| `NO VERDICT` | no hand-over in the window |
+
+**How it reads the bar, where the bar's words leave room.**
+
+- **Bar 2 counts a loop, not a device.** A device in several orgs runs one control loop per
+  org, and each races on its own, so one network change on a device in four orgs is four
+  hand-overs. `bar-2` counts a loop (the device and the record's `org`), and `by-device`
+  prints the count over all of a device's loops beside it.
+- **The window is 635 s, not 600** (`busiest`, `scripts/handover-shadow-read.cjs:83`).
+  A record's time is its line's, written when the race settled: within 35 s of its probe (the
+  30 s watch and one pong's 5 s grace). Hand-overs that lie inside 10 minutes can so have
+  lines up to 635 s apart. The read takes the wider window, and its count can only overstate.
+- **A class is what a device's row records:** its OS, and `+ephemeral` for a throwaway node. A
+  device whose row is gone reads `unknown`. A corporate desktop, a VM and a laptop behind a
+  full-tunnel VPN are not on a row, so the `race` lines name each device for a reader who
+  knows the fleet.
+- **`cut-short` is the bar's blind spot, counted.** In shadow the old socket still ends by
+  today's rule at about 20 s, so a look later than 5 s leaves less than 15 s to see an answer
+  in, and a wrong hand-over among those can read as right. A high `cut-short` beside a low
+  `wrong` is weak evidence.
+- **The window is by store time.** A device that was offline uploads its lines when it is back,
+  so a record can be stored well after its race. Its line's own time is what `race` prints and
+  what bar 2 counts by.
+
+**Held to the daemon by a test.** The read finds a record by the start of its message and
+reads it by its fields' names. A rename in the daemon alone would leave it with no race, and a
+verdict over nothing. `the_reader_reads_the_record_the_daemon_writes`
+(`agents/roomlerd/src/handover.rs:1288`) includes this script and fails unless its
+phrase starts the daemon's message, its field names are the record's in a line's order, and
+its three times are the rule's.
+
+**Self-tested, not rehearsed on a server, not run on production (2026-11-28).** The fold
+passes its checks on invented races: a wrong hand-over, a look too late for the bar's 15 s, a
+failed and a timed-out dial, one loop with four hand-overs in ten minutes, the window's edge
+at 634 s and 635 s, and an empty window. No fleet record exists before the release and the
+image that carry Part 5a. Before its first production read it runs once against a throwaway
+`mongo:7` that holds the fleet module's indexes and the seed
+(`HANDOVER_URI=mongodb://127.0.0.1:PORT mongosh --nodb --quiet --file scripts/handover-shadow-read.cjs`),
+with an `executionStats` explain of one day's pipeline, which must read an index scan on
+`created_at` and no blocking sort.
