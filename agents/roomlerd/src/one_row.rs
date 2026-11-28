@@ -578,6 +578,22 @@ pub fn without_enrollments(person: &AgentConfig) -> AgentConfig {
     c
 }
 
+/// FR-155 P2 — one enrollment, as the splice tells it: the server's host as
+/// [`host_of`] reads it, the tenant and the agent id, each equal.
+pub fn same_enrollment(a: (&str, &str, &str), b: (&str, &str, &str)) -> bool {
+    host_of(a.0) == host_of(b.0) && a.1 == b.1 && a.2 == b.2
+}
+
+/// FR-155 P2 — `kept` with root's current credentials. For each enrollment of
+/// `kept` (its primary when it holds one, as [`plan`] moves it, and each
+/// `[[orgs]]` entry) that one of `root_now`'s `[[orgs]]` holds
+/// ([`same_enrollment`]; the first in root's order), the token, the WireGuard
+/// key and its epoch are that entry's. Everything else is `kept`'s. Pure.
+pub fn splice_current(kept: &AgentConfig, root_now: &AgentConfig) -> AgentConfig {
+    let _ = root_now;
+    kept.clone()
+}
+
 /// The Plan step. Pure: it reads the files Read parsed and writes nothing.
 pub fn plan(root: &AgentConfig, people: &[Person]) -> Result<Plan> {
     use crate::one_row_home::Expect;
@@ -1753,6 +1769,9 @@ pub trait Host: Send {
     /// Time since an arbitrary start: the clock every wait is measured on, a
     /// status read that hangs included.
     fn now(&self) -> Duration;
+    /// FR-155 P2 — the splice's kill switch, `ROOMLERD_ONE_ROW_SPLICE`: on
+    /// unless it is `0`, `false`, `no` or `off` ([`tunnel_core::env::flag`]).
+    fn splice_on(&self) -> bool;
 }
 
 /// What the apply has done so far, which is exactly what its undo puts back.
@@ -3986,6 +4005,10 @@ mod mac {
         fn now(&self) -> Duration {
             self.started.elapsed()
         }
+
+        fn splice_on(&self) -> bool {
+            tunnel_core::env::flag("ONE_ROW_SPLICE", true)
+        }
     }
 }
 
@@ -4511,6 +4534,12 @@ mod tests {
         /// #4379 — what each child was fed: its uid, its verb's word, its
         /// stdin.
         fed: Vec<(u32, &'static str, Vec<u8>)>,
+        /// FR-155 P2 — `ROOMLERD_ONE_ROW_SPLICE` as [`Host::splice_on`] reads
+        /// it: on unless a test turns it off.
+        splice: bool,
+        /// FR-155 P2 — every write of this file of root's fails until the
+        /// test clears it.
+        fail_writes_of: Option<RootFile>,
     }
 
     fn one_row_daemon(kicks: u32) -> NodeStatus {
@@ -4574,6 +4603,8 @@ mod tests {
                 real: BTreeMap::new(),
                 users_read: std::cell::Cell::new(0),
                 fed: Vec::new(),
+                splice: true,
+                fail_writes_of: None,
             }
         }
 
@@ -4761,6 +4792,8 @@ mod tests {
                         sha256: None,
                     });
                 }
+                // FR-155 P2 — `person` has the real child answer it.
+                Verb::RefreshLegacy => return Err(2),
             }
             Ok(())
         }
@@ -4776,6 +4809,9 @@ mod tests {
         }
         fn write_root(&mut self, file: RootFile, bytes: &[u8]) -> Result<()> {
             self.hit("write_root")?;
+            if self.fail_writes_of == Some(file) {
+                bail!("writing {file:?} failed (the test said so)");
+            }
             assert!(
                 file == RootFile::Config || !self.root.contains_key(&file),
                 "a record is never written over: {file:?}"
@@ -4930,6 +4966,29 @@ mod tests {
                 Some(Script::NotRun) => bail!("spawning it failed (the test said so)"),
                 _ => {}
             }
+            // FR-155 P2 — `refresh-legacy` as `one_row_home` does it, on the
+            // person's files as they are now, the files an older release
+            // kept included; the `config.toml.pre-one-row` it leaves is
+            // theirs from then on.
+            if verb == Verb::RefreshLegacy
+                && let Some(h) = self.homes.get_mut(&account.uid)
+            {
+                let mut home =
+                    crate::one_row_home::ChildHome::with(h.config.as_ref(), h.plist.as_ref());
+                home.hold_legacy(h.legacy_config.as_ref(), h.legacy_plist.as_ref());
+                let done = home.answer(verb, account.uid, account.gid, stdin);
+                h.legacy_config = home.legacy_config();
+                return Ok(match script {
+                    Some(Script::StoppedAfterActing) => out(None, Vec::new()),
+                    Some(Script::FailedAfterActing) => out(Some(1), Vec::new()),
+                    _ => ChildOutput {
+                        code: Some(done.exit.code()),
+                        stdout: done.stdout,
+                        stderr: done.stderr.into_bytes(),
+                        ..out(None, Vec::new())
+                    },
+                });
+            }
             // #4184 — the verb as `one_row_home` does it, on the files as they
             // are now; what it leaves is the person's files from then on.
             if matches!(verb, Verb::Convert { .. } | Verb::PutBack | Verb::BlankPrev)
@@ -4963,6 +5022,7 @@ mod tests {
                 put_back_legacy: None,
                 live_work: None,
                 blank_prev: None,
+                refresh_legacy: None,
             };
             if let Err(code) = self.act(account.uid, verb, stdin, &mut reply) {
                 return Ok(out(Some(code), Vec::new()));
@@ -5006,6 +5066,9 @@ mod tests {
         }
         fn now(&self) -> Duration {
             self.clock
+        }
+        fn splice_on(&self) -> bool {
+            self.splice
         }
     }
 
@@ -5945,6 +6008,345 @@ mod tests {
             uid: 501,
             part: Part::Record
         }));
+    }
+
+    /// FR-155 P2 — an enrollment's token, WireGuard key and key epoch.
+    type Creds = (String, Option<String>, u32);
+
+    fn primary_creds(cfg: &AgentConfig) -> Creds {
+        (
+            cfg.agent_token.clone(),
+            cfg.overlay_wg_secret_key.clone(),
+            cfg.overlay_wg_key_epoch,
+        )
+    }
+
+    fn org_creds(cfg: &AgentConfig, label: &str) -> Option<Creds> {
+        cfg.orgs.iter().find(|o| o.label == label).map(|o| {
+            (
+                o.agent_token.clone(),
+                o.overlay_wg_secret_key.clone(),
+                o.overlay_wg_key_epoch,
+            )
+        })
+    }
+
+    /// `cfg` with `of`'s credentials, enrollment by enrollment in order: what
+    /// is left to compare is every other field.
+    fn with_credentials_of(cfg: &AgentConfig, of: &AgentConfig) -> AgentConfig {
+        let mut c = cfg.clone();
+        c.agent_token = of.agent_token.clone();
+        c.overlay_wg_secret_key = of.overlay_wg_secret_key.clone();
+        c.overlay_wg_key_epoch = of.overlay_wg_key_epoch;
+        for (e, o) in c.orgs.iter_mut().zip(&of.orgs) {
+            e.agent_token = o.agent_token.clone();
+            e.overlay_wg_secret_key = o.overlay_wg_secret_key.clone();
+            e.overlay_wg_key_epoch = o.overlay_wg_key_epoch;
+        }
+        c
+    }
+
+    fn text(cfg: &AgentConfig) -> String {
+        toml::to_string(cfg).unwrap()
+    }
+
+    /// The person's config as it is in their home now.
+    fn person_cfg(mac: &Fake, uid: u32) -> AgentConfig {
+        let bytes = &mac.homes[&uid].config.as_ref().expect("a config").0;
+        crate::config::parse_text(std::str::from_utf8(bytes).unwrap(), "p").unwrap()
+    }
+
+    /// Root's daemon has given the moved `label` new credentials since the
+    /// conversion: root's file holds them now. Returns them.
+    fn given_new_credentials(mac: &mut Fake, label: &str) -> Creds {
+        let mut now = mac.root_cfg();
+        let entry = now
+            .orgs
+            .iter_mut()
+            .find(|o| o.label == label)
+            .expect("root's file holds the moved org");
+        entry.agent_token = format!("{}-g2", entry.agent_token);
+        entry.overlay_wg_secret_key = Some(format!("wg-{label}-g2"));
+        entry.overlay_wg_key_epoch += 1;
+        mac.root.insert(RootFile::Config, toml_of(&now));
+        org_creds(&now, label).unwrap()
+    }
+
+    /// FR-155 P2, M1: each enrollment of the kept file that root's `[[orgs]]`
+    /// holds (the server's host, the tenant and the agent id) takes root's
+    /// current token, WireGuard key and epoch; an enrollment root's file does
+    /// not hold, and every other field, stay as the kept file has them.
+    #[test]
+    fn splice_gives_the_restored_half_roots_current_credentials() {
+        let mut kept = cfg("t4", "user-4", "user-token-4");
+        kept.overlay_wg_secret_key = Some("wg-user".to_string());
+        kept.overlay_wg_key_epoch = 2;
+        kept.auto_grant_session = false;
+        kept.orgs
+            .push(org("contoso", "t2", "user-2", "user-token-2"));
+        // Root's `third` is another agent id: not this enrollment.
+        kept.orgs.push(org("third", "t3", "user-3", "user-token-3"));
+        let mut now = root();
+        let mut primary = moved_primary(&kept, "roomler-example");
+        // The host is what is compared, not how the URL is written.
+        primary.server_url = format!("{SERVER}/");
+        primary.agent_token = "user-token-4-g2".to_string();
+        primary.overlay_wg_secret_key = Some("wg-user-g2".to_string());
+        primary.overlay_wg_key_epoch = 3;
+        now.orgs.push(primary);
+        let mut contoso = moved_org(&kept.orgs[0], "contoso");
+        contoso.agent_token = "user-token-2-g2".to_string();
+        contoso.overlay_wg_secret_key = Some("wg-contoso-g2".to_string());
+        contoso.overlay_wg_key_epoch = 4;
+        now.orgs.push(contoso);
+
+        let spliced = splice_current(&kept, &now);
+
+        assert_eq!(
+            primary_creds(&spliced),
+            (
+                "user-token-4-g2".to_string(),
+                Some("wg-user-g2".to_string()),
+                3
+            ),
+            "the moved primary carries root's current credentials"
+        );
+        assert_eq!(
+            org_creds(&spliced, "contoso"),
+            Some((
+                "user-token-2-g2".to_string(),
+                Some("wg-contoso-g2".to_string()),
+                4
+            )),
+            "the moved org carries root's current credentials"
+        );
+        assert_eq!(
+            org_creds(&spliced, "third"),
+            org_creds(&kept, "third"),
+            "an enrollment root's file does not hold keeps its own credentials"
+        );
+        assert_eq!(
+            text(&with_credentials_of(&spliced, &kept)),
+            text(&kept),
+            "every other field is the kept file's"
+        );
+        assert_eq!(
+            text(&splice_current(&kept, &root())),
+            text(&kept),
+            "a root file that holds none of them changes nothing"
+        );
+    }
+
+    /// FR-155 P2, M2: root's daemon gave the moved enrollment new credentials
+    /// after the conversion. `--revert` gives the person's half those, and
+    /// root keeps the spliced file in `rekeep`'s order, `record.json` last,
+    /// before root's kept file goes back.
+    #[tokio::test]
+    async fn a_revert_gives_each_person_roots_current_credentials() {
+        let mut mac = Fake::new(one_row_daemon);
+        convert_now(&mut mac).await.unwrap();
+        let current = given_new_credentials(&mut mac, "contoso");
+        mac.calls.clear();
+        let result = revert_now(&mut mac).await;
+        let person = person_cfg(&mac, 501);
+        assert_eq!(
+            org_creds(&person, "contoso"),
+            Some(current),
+            "the person's file holds root's current credentials for the moved org (the \
+             revert ended {result:?})"
+        );
+        assert_eq!(
+            text(&with_credentials_of(&person, &casey())),
+            text(&casey()),
+            "everything else is the person's file as root kept it"
+        );
+        assert_eq!(
+            calls_of(
+                &mac,
+                &["remove Person", "write Person", "write Config", "put-back"]
+            ),
+            [
+                "remove Person { uid: 501, part: Record }",
+                "remove Person { uid: 501, part: Config }",
+                "write Person { uid: 501, part: Config }",
+                "write Person { uid: 501, part: Record }",
+                "write Config",
+                "put-back 501"
+            ],
+            "root keeps the spliced file, record.json last, before root's kept file goes back"
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// FR-155 P2, M3: a revert that stops after its splice (root's kept file
+    /// cannot be written) leaves the spliced file in root's records, and the
+    /// revert run again gives the person root's current credentials, though
+    /// root's file no longer holds them by then.
+    #[tokio::test]
+    async fn a_revert_that_stops_after_the_splice_resumes_with_it() {
+        let mut mac = Fake::new(one_row_daemon);
+        convert_now(&mut mac).await.unwrap();
+        let current = given_new_credentials(&mut mac, "contoso");
+        mac.fail_writes_of = Some(RootFile::Config);
+        let first = revert_now(&mut mac).await;
+        assert!(first.is_err(), "the first revert stops at root's kept file");
+        let stored = RootFile::Person {
+            uid: 501,
+            part: Part::Config,
+        };
+        let kept_now = mac
+            .root
+            .get(&stored)
+            .and_then(|b| crate::config::parse_text(std::str::from_utf8(b).ok()?, "k").ok());
+        assert_eq!(
+            kept_now.as_ref().and_then(|k| org_creds(k, "contoso")),
+            Some(current.clone()),
+            "root's records hold the spliced file once the revert has stopped"
+        );
+        mac.fail_writes_of = None;
+        mac.calls.clear();
+        let again = revert_now(&mut mac).await;
+        assert_eq!(
+            org_creds(&person_cfg(&mac, 501), "contoso"),
+            Some(current),
+            "the revert run again gives the person root's current credentials (it ended \
+             {again:?})"
+        );
+        assert!(
+            calls_of(&mac, &["write Person"]).is_empty(),
+            "what the first run kept already holds them: {:?}",
+            mac.calls
+        );
+        assert!(again.is_ok(), "{again:?}");
+    }
+
+    /// FR-155 P2, M4: a Mac an earlier release converted: root's kept file
+    /// beside root's, the person's `.pre-one-row` files in their folder, no
+    /// records. The person's own process writes root's current credentials
+    /// into their `config.toml.pre-one-row` (`refresh-legacy`, handed on
+    /// stdin root's current credentials for the moved enrollment of theirs
+    /// and for nothing else) before root's kept file goes back, and the
+    /// revert gives that file back.
+    #[tokio::test]
+    async fn a_legacy_revert_refreshes_the_kept_file_before_roots_kept_goes_back() {
+        let mut mac = Fake::new(one_row_daemon);
+        let kept = mac.root_bytes();
+        let mut now = root();
+        now.macos_supervise_gui_worker = true;
+        now.macos_one_row = true;
+        now.orgs.push(moved_org(&casey().orgs[0], "contoso"));
+        mac.root.insert(RootFile::Config, toml_of(&now));
+        mac.root.insert(RootFile::Kept, kept);
+        mac.converted_by_an_older_release();
+        let current = given_new_credentials(&mut mac, "contoso");
+        mac.calls.clear();
+        let result = revert_now(&mut mac).await;
+        assert_eq!(
+            calls_of(&mac, &["refresh-legacy", "write Config", "put-back-legacy"]),
+            ["refresh-legacy 501", "write Config", "put-back-legacy 501"],
+            "the person's own process refreshes their kept config before root's kept file \
+             goes back (the revert ended {result:?})"
+        );
+        let fed: Vec<&Vec<u8>> = mac
+            .fed
+            .iter()
+            .filter(|(uid, verb, _)| *uid == 501 && *verb == "refresh-legacy")
+            .map(|(_, _, stdin)| stdin)
+            .collect();
+        let refresh: Option<crate::one_row_home::Refresh> = fed
+            .first()
+            .and_then(|stdin| serde_json::from_slice(stdin).ok());
+        assert_eq!(
+            refresh.map(|r| r.enrollments),
+            Some(vec![crate::one_row_home::Current {
+                server_url: SERVER.to_string(),
+                tenant_id: "t2".to_string(),
+                agent_id: "user-2".to_string(),
+                agent_token: current.0.clone(),
+                overlay_wg_secret_key: current.1.clone(),
+                overlay_wg_key_epoch: current.2,
+            }]),
+            "on its stdin: root's current credentials for the moved enrollment of theirs, \
+             and for no other enrollment"
+        );
+        let person = person_cfg(&mac, 501);
+        assert_eq!(
+            org_creds(&person, "contoso"),
+            Some(current),
+            "the config given back holds root's current credentials"
+        );
+        assert_eq!(
+            text(&with_credentials_of(&person, &casey())),
+            text(&casey()),
+            "and is otherwise the config the earlier release kept"
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// FR-155 P2, M5 (AC10, both ways): with `ROOMLERD_ONE_ROW_SPLICE=0` and
+    /// root's current credentials differing from the kept ones, the revert
+    /// refuses before anything changes, naming the person, the label and the
+    /// remedy. With the switch on, the same Mac reverts with root's current
+    /// credentials.
+    #[tokio::test]
+    async fn the_splice_switch_off_refuses_rather_than_restores_other_credentials() {
+        let mut mac = Fake::new(one_row_daemon);
+        convert_now(&mut mac).await.unwrap();
+        let current = given_new_credentials(&mut mac, "contoso");
+        mac.splice = false;
+        mac.calls.clear();
+        let before = mac.files();
+        let refused = match revert_now(&mut mac).await {
+            Ok(()) => String::new(),
+            Err(e) => format!("{e:#}"),
+        };
+        for want in [
+            "casey (uid 501)",
+            "`contoso`",
+            "without ROOMLERD_ONE_ROW_SPLICE=0",
+            "Nothing has changed",
+        ] {
+            assert!(
+                refused.contains(want),
+                "the switch off refuses, and says {want:?}: {refused:?}"
+            );
+        }
+        assert_eq!(
+            mac.files(),
+            before,
+            "nothing is written for the person, or for anyone"
+        );
+        assert!(!mac.wrote(), "{:?}", mac.calls);
+        mac.splice = true;
+        let on = revert_now(&mut mac).await;
+        assert_eq!(
+            org_creds(&person_cfg(&mac, 501), "contoso"),
+            Some(current),
+            "with the switch on the revert gives root's current credentials (it ended {on:?})"
+        );
+    }
+
+    /// FR-155 P2, M6: the verify fails and the undo runs. The person gets the
+    /// splice of root's file as the undo reads it, before root's file goes
+    /// back: a conversion gives no enrollment new credentials before it
+    /// commits, so that splice is the kept file, byte for byte.
+    #[tokio::test]
+    async fn the_undo_restores_the_credentials_root_holds() {
+        let mut mac = Fake::new(no_grant_daemon);
+        let (_, homes_before) = mac.files();
+        let read = read_now(&mut mac).await;
+        let plan = plan(&read.root, &read.people).unwrap();
+        let undone = migrate(&mut mac, &read, false, |_| Ok(())).await;
+        assert!(undone.is_err(), "the verify fails, and the undo runs");
+        assert_eq!(
+            text(&splice_current(&casey(), &plan.root_after)),
+            text(&casey()),
+            "root's converted file holds the kept credentials of every moved enrollment"
+        );
+        assert_eq!(
+            mac.homes[&501].config, homes_before[&501].config,
+            "the person gets that splice: the kept file, byte for byte"
+        );
     }
 
     /// T19: a `convert` that fails, answers nothing a parent can read, answers

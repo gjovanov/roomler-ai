@@ -20,6 +20,7 @@
 //! | `put-back-legacy` | none | `put_back_legacy`: which old copies it renamed back | 0; 3 when anything but a file is at an old copy's name; 4, naming the roomler folder, when an old copy's name could not be looked at, and as `put-back`; 3 and that first 4 before anything is renamed |
 //! | `live-work` (FR-151) | none | `live_work`: how the person's own daemon answered `live_work` over the person's own socket, in the folder `confstr(_CS_DARWIN_USER_TEMP_DIR)` names: `answered` with its counts and ask age, `not_running`, `older` or `no_answer`. No file is read or written | 0 |
 //! | `blank-prev` (#4379) | [`HeldOrgs`]: the server and tenant of each enrollment root's file holds | `blank_prev`: whether the config's `.prev` held one of them, and the sha256 of the `.prev` it wrote in its place (none when it wrote none). The config is never written | 0; 4 when the roomler folder is not writable, before anything is written |
+//! | `refresh-legacy` (FR-155 P2) | [`Refresh`]: root's current credentials for enrollments of the `config.toml.pre-one-row` an older release kept | `refresh_legacy`: the sha256 of the `config.toml.pre-one-row` it wrote (none when no credential changed, and then it wrote none). Only that file is written, and in it only the token, WireGuard key and key epoch of each enrollment the input names | 0; 3 when no file is at that name; 4 when the roomler folder is not writable; 1 when that file cannot be read or does not parse; each before anything is written |
 //! | every verb | | | 2: usage, a failed check of itself, or another version; 4: not writable (stderr: the path, its owner and mode); 1: any other error |
 //!
 //! The reply is one JSON line on stdout, written only with exit 0: `"v":1`,
@@ -81,13 +82,15 @@ use crate::one_row::{AGENT_PLIST, kept_path, without_enrollments};
 pub const VERB: &str = "one-row-home";
 /// The version the child answers for, and the one root passes in `--version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// The format of the reply and of `put-back`'s and `blank-prev`'s stdin.
+/// The format of the reply and of `put-back`'s, `blank-prev`'s and
+/// `refresh-legacy`'s stdin.
 pub const FORMAT: u32 = 1;
 /// The largest config the child reads or writes.
 pub const CONFIG_BOUND: usize = 256 * 1024;
 /// The largest LaunchAgent plist the child reads or writes.
 pub const PLIST_BOUND: usize = 64 * 1024;
-/// The most stdin the child reads (`put-back`, `blank-prev`).
+/// The most stdin the child reads (`put-back`, `blank-prev`,
+/// `refresh-legacy`).
 pub const STDIN_BOUND: usize = 1024 * 1024;
 /// The config's name in the roomler folder.
 const CONFIG: &str = "config.toml";
@@ -172,7 +175,7 @@ impl Expect {
     }
 }
 
-/// The six verbs.
+/// The seven verbs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verb {
     Read,
@@ -188,6 +191,10 @@ pub enum Verb {
     /// #4379 — the root daemon's sweep: the config's `.prev`, when it holds
     /// an enrollment root's file holds, replaced ([`HeldOrgs`] on stdin).
     BlankPrev,
+    /// FR-155 P2 — `--revert`'s step 2 for a conversion by an older release:
+    /// root's current credentials written into the `config.toml.pre-one-row`
+    /// that release kept, for the enrollments [`Refresh`] names on stdin.
+    RefreshLegacy,
 }
 
 impl Verb {
@@ -199,6 +206,7 @@ impl Verb {
             Verb::PutBackLegacy => "put-back-legacy",
             Verb::LiveWork => "live-work",
             Verb::BlankPrev => "blank-prev",
+            Verb::RefreshLegacy => "refresh-legacy",
         }
     }
 }
@@ -301,6 +309,7 @@ fn verb(args: &[String]) -> Result<Verb, String> {
         "put-back-legacy" => (Verb::PutBackLegacy, &[]),
         "live-work" => (Verb::LiveWork, &[]),
         "blank-prev" => (Verb::BlankPrev, &[]),
+        "refresh-legacy" => (Verb::RefreshLegacy, &[]),
         _ => return Err(format!("`{word}` is not a verb of {VERB}")),
     };
     for (name, _) in &pairs {
@@ -574,6 +583,9 @@ pub struct Reply {
     /// #4379.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blank_prev: Option<BlankPrevAnswer>,
+    /// FR-155 P2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_legacy: Option<RefreshAnswer>,
 }
 
 impl Reply {
@@ -612,6 +624,10 @@ impl Reply {
             ),
             (reply.live_work.is_some(), matches!(verb, Verb::LiveWork)),
             (reply.blank_prev.is_some(), matches!(verb, Verb::BlankPrev)),
+            (
+                reply.refresh_legacy.is_some(),
+                matches!(verb, Verb::RefreshLegacy),
+            ),
         ];
         if answers.iter().any(|(has, wanted)| has != wanted) {
             return Err(format!("the reply does not answer `{}` alone", verb.word()));
@@ -741,6 +757,60 @@ pub struct HeldOrg {
 #[serde(deny_unknown_fields)]
 pub struct BlankPrevAnswer {
     pub found: bool,
+    pub sha256: Option<String>,
+}
+
+/// FR-155 P2 — `refresh-legacy`'s stdin: root's current credentials for
+/// enrollments of the `config.toml.pre-one-row` an older release kept, each
+/// by its identity (`one_row::same_enrollment`). Root names only enrollments
+/// that file holds, as the person's own `read` read it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Refresh {
+    pub v: u32,
+    pub enrollments: Vec<Current>,
+}
+
+/// FR-155 P2 — one enrollment's identity, and root's current credentials
+/// for it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Current {
+    pub server_url: String,
+    pub tenant_id: String,
+    pub agent_id: String,
+    pub agent_token: String,
+    pub overlay_wg_secret_key: Option<String>,
+    pub overlay_wg_key_epoch: u32,
+}
+
+/// Never the token or the key, as [`Held`].
+impl std::fmt::Debug for Current {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Current {{ server_url: {:?}, tenant_id: {:?}, agent_id: {:?}, key epoch: {} }}",
+            self.server_url, self.tenant_id, self.agent_id, self.overlay_wg_key_epoch
+        )
+    }
+}
+
+/// Never the tokens or the keys.
+impl std::fmt::Debug for Refresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Refresh")
+            .field("v", &self.v)
+            .field("enrollments", &self.enrollments)
+            .finish()
+    }
+}
+
+/// FR-155 P2 — `refresh-legacy`'s answer: the sha256 of the
+/// `config.toml.pre-one-row` it wrote; `None` when no credential changed,
+/// and then it wrote nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshAnswer {
     pub sha256: Option<String>,
 }
 
@@ -884,6 +954,7 @@ impl Outcome {
             put_back_legacy: None,
             live_work: None,
             blank_prev: None,
+            refresh_legacy: None,
         };
         match answer {
             Answer::Read(a) => reply.read = Some(*a),
@@ -892,6 +963,7 @@ impl Outcome {
             Answer::PutBackLegacy(a) => reply.put_back_legacy = Some(a),
             Answer::LiveWork(a) => reply.live_work = Some(a),
             Answer::BlankPrev(a) => reply.blank_prev = Some(a),
+            Answer::RefreshLegacy(a) => reply.refresh_legacy = Some(a),
         }
         match serde_json::to_vec(&reply) {
             Ok(mut stdout) => {
@@ -925,6 +997,7 @@ enum Answer {
     PutBackLegacy(Legacy),
     LiveWork(LiveWorkAnswer),
     BlankPrev(BlankPrevAnswer),
+    RefreshLegacy(RefreshAnswer),
 }
 
 /// The child: its check of itself, then the verb. `args` is what follows
@@ -987,7 +1060,7 @@ fn run(args: &[OsString], me: &mut impl Me, fs: &mut impl Fs) -> Outcome {
         return Outcome::reply(&creds, Answer::LiveWork(me.live_work()));
     }
     let stdin = match verb {
-        Verb::PutBack | Verb::BlankPrev => match me.stdin(STDIN_BOUND) {
+        Verb::PutBack | Verb::BlankPrev | Verb::RefreshLegacy => match me.stdin(STDIN_BOUND) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 return Outcome::failed(Fail::Error(format!(
@@ -1018,6 +1091,7 @@ fn answer(verb: Verb, home: &Path, me: &Creds, stdin: &[u8], fs: &mut impl Fs) -
         // `run` answers it before the home is looked at.
         Verb::LiveWork => Err(Fail::Error("live-work is answered before the home".into())),
         Verb::BlankPrev => blank_prev(&at, stdin, fs, &mut said).map(Answer::BlankPrev),
+        Verb::RefreshLegacy => refresh_legacy(&at, stdin, fs, &mut said).map(Answer::RefreshLegacy),
     };
     match answered {
         Ok(answer) => Outcome::reply(me, answer).saying(&said),
@@ -1529,6 +1603,39 @@ fn put_back_legacy(at: &Places, fs: &mut impl Fs) -> Result<Legacy, Fail> {
         moved.plist = true;
     }
     Ok(moved)
+}
+
+/// FR-155 P2 — `refresh-legacy`: root's current credentials written into the
+/// `config.toml.pre-one-row` an older release kept, before `put-back-legacy`
+/// renames it back. Its input ([`Refresh`]) is checked first (exit 2). The
+/// file is read once, within [`CONFIG_BOUND`]. In each of its enrollments
+/// that the input names (`one_row::same_enrollment`) the token, the
+/// WireGuard key and its epoch become the input's, and nothing else changes.
+/// When none changes, nothing is written. Otherwise the file is written as
+/// `convert` writes, from the bytes it read (`config::serialise_over`), with
+/// the owner bits of its mode, once the folder is checked writable.
+fn refresh_legacy(
+    at: &Places,
+    stdin: &[u8],
+    fs: &mut impl Fs,
+    said: &mut Vec<String>,
+) -> Result<RefreshAnswer, Fail> {
+    let refresh: Refresh = serde_json::from_slice(stdin).map_err(|e| {
+        Fail::Usage(format!(
+            "its input does not parse ({:?} at line {}, column {})",
+            e.classify(),
+            e.line(),
+            e.column()
+        ))
+    })?;
+    if refresh.v != FORMAT {
+        return Err(Fail::Usage(format!(
+            "its input is of format {}, not {FORMAT}",
+            refresh.v
+        )));
+    }
+    let _ = (at, fs, said, refresh.enrollments);
+    Ok(RefreshAnswer { sha256: None })
 }
 
 /// Answer `roomlerd one-row-home …` and exit; return at once, having read
@@ -2228,6 +2335,7 @@ mod tests {
             Verb::PutBack,
             Verb::PutBackLegacy,
             Verb::BlankPrev,
+            Verb::RefreshLegacy,
         ] {
             let args = child_args(UID, GID, verb);
             assert_eq!(args[0], VERB);
@@ -2264,6 +2372,27 @@ mod tests {
         assert_eq!(
             super::verb(&extra),
             Err("blank-prev takes no --org".to_string())
+        );
+        // FR-155 P2 — `refresh-legacy` too: its credentials come on stdin, and
+        // no token or key is ever on its command line.
+        assert_eq!(
+            child_args(UID, GID, Verb::RefreshLegacy),
+            [
+                "one-row-home",
+                "refresh-legacy",
+                "--uid",
+                "501",
+                "--gid",
+                "20",
+                "--version",
+                VERSION
+            ]
+        );
+        let mut extra = child_args(UID, GID, Verb::RefreshLegacy)[1..].to_vec();
+        extra.extend(["--token".to_string(), "t".to_string()]);
+        assert_eq!(
+            super::verb(&extra),
+            Err("refresh-legacy takes no --token".to_string())
         );
     }
 
@@ -3388,6 +3517,27 @@ mod tests {
             }
         }
 
+        /// FR-155 P2 — the copies an older release kept in the roomler folder
+        /// made `config` and `plist`, and taken away where they are not given.
+        pub(crate) fn hold_legacy(
+            &mut self,
+            config: Option<&(Vec<u8>, u32)>,
+            plist: Option<&(Vec<u8>, u32)>,
+        ) {
+            let at = self.at();
+            for (path, file) in [(&at.legacy_config, config), (&at.legacy_plist, plist)] {
+                self.fs.nodes.remove(path);
+                if let Some((bytes, mode)) = file {
+                    self.fs.file(path, bytes, *mode);
+                }
+            }
+        }
+
+        /// FR-155 P2 — the `config.toml.pre-one-row` an older release kept.
+        pub(crate) fn legacy_config(&self) -> Option<(Vec<u8>, u32)> {
+            self.held(&self.at().legacy_config)
+        }
+
         /// #4379 — from now on the person may not write the roomler folder.
         pub(crate) fn folder_not_writable(&mut self) {
             let folder = self.at().folder;
@@ -3798,6 +3948,128 @@ mod tests {
                 assert!(fs.changes().is_empty(), "{:?}", fs.changes());
             }
         }
+    }
+
+    /// A `config.toml.pre-one-row` with a primary and two orgs, as an older
+    /// release kept it.
+    fn an_older_releases_kept_config() -> String {
+        format!(
+            "{ENROLLED}overlay_wg_secret_key = \"wg-person\"\noverlay_wg_key_epoch = 2\n\
+             rc_max_sessions = 2\n\n\
+             [[orgs]]\nlabel = \"moved\"\nserver_url = \"https://roomler.example\"\n\
+             agent_token = \"tok-moved\"\nagent_id = \"a-2\"\ntenant_id = \"t-2\"\n\
+             overlay_wg_secret_key = \"wg-moved\"\noverlay_wg_key_epoch = 3\n\n\
+             [[orgs]]\nlabel = \"other\"\nserver_url = \"https://roomler.example\"\n\
+             agent_token = \"tok-other\"\nagent_id = \"a-3\"\ntenant_id = \"t-3\"\n"
+        )
+    }
+
+    fn current(server: &str, tenant: &str, agent: &str, token: &str, epoch: u32) -> Current {
+        Current {
+            server_url: server.to_string(),
+            tenant_id: tenant.to_string(),
+            agent_id: agent.to_string(),
+            agent_token: token.to_string(),
+            overlay_wg_secret_key: Some(format!("wg-{token}")),
+            overlay_wg_key_epoch: epoch,
+        }
+    }
+
+    /// FR-155 P2, M4's own part in the child: `refresh-legacy` writes root's
+    /// current credentials into the `config.toml.pre-one-row` an older
+    /// release kept, for the enrollments its input names, and nothing else
+    /// changes: not an enrollment it does not name, not another key of that
+    /// file, not the live config, not the plist an older release kept.
+    #[test]
+    fn refresh_legacy_changes_only_the_credentials_of_the_enrollments_named() {
+        let (mut fs, at) = a_home();
+        let kept = an_older_releases_kept_config();
+        fs.file(&at.legacy_config, kept.as_bytes(), 0o600);
+        fs.file(&at.legacy_plist, PLIST, 0o644);
+        let live = fs.nodes[&at.config].bytes.clone();
+        let refresh = Refresh {
+            v: FORMAT,
+            enrollments: vec![
+                // The primary, its server written with a path: the host is
+                // what is compared.
+                current("https://roomler.example/", "t-1", "a-1", "tok-person-g2", 3),
+                current("https://roomler.example", "t-2", "a-2", "tok-moved-g2", 4),
+                // Not one of the file's: `other`'s tenant, another agent id.
+                current("https://roomler.example", "t-3", "a-9", "tok-not-theirs", 9),
+            ],
+        };
+        let stdin = serde_json::to_vec(&refresh).unwrap();
+        let out = answer(Verb::RefreshLegacy, &at.home, &creds(), &stdin, &mut fs);
+        assert_eq!(out.exit, Exit::Done, "{}", out.stderr);
+        let written = Reply::parse(&out.stdout, UID, GID, Verb::RefreshLegacy)
+            .expect("the reply parses")
+            .refresh_legacy
+            .expect("the reply answers refresh-legacy");
+        let now = fs.nodes[&at.legacy_config].clone();
+        let cfg = crate::config::parse_text(std::str::from_utf8(&now.bytes).unwrap(), "kept")
+            .expect("the file still parses");
+        let creds_of = |token: &str, key: Option<&str>, epoch: u32| {
+            (token.to_string(), key.map(str::to_string), epoch)
+        };
+        assert_eq!(
+            creds_of(
+                &cfg.agent_token,
+                cfg.overlay_wg_secret_key.as_deref(),
+                cfg.overlay_wg_key_epoch
+            ),
+            creds_of("tok-person-g2", Some("wg-tok-person-g2"), 3),
+            "the primary the input names carries root's current credentials"
+        );
+        let org = |label: &str| cfg.orgs.iter().find(|o| o.label == label).unwrap();
+        let moved = org("moved");
+        assert_eq!(
+            creds_of(
+                &moved.agent_token,
+                moved.overlay_wg_secret_key.as_deref(),
+                moved.overlay_wg_key_epoch
+            ),
+            creds_of("tok-moved-g2", Some("wg-tok-moved-g2"), 4),
+            "the org the input names carries root's current credentials"
+        );
+        let other = org("other");
+        assert_eq!(
+            creds_of(
+                &other.agent_token,
+                other.overlay_wg_secret_key.as_deref(),
+                other.overlay_wg_key_epoch
+            ),
+            creds_of("tok-other", None, 0),
+            "an enrollment the input does not name keeps its credentials"
+        );
+        let was = crate::config::parse_text(&kept, "kept").unwrap();
+        let mut back = cfg.clone();
+        back.agent_token = was.agent_token.clone();
+        back.overlay_wg_secret_key = was.overlay_wg_secret_key.clone();
+        back.overlay_wg_key_epoch = was.overlay_wg_key_epoch;
+        for (b, w) in back.orgs.iter_mut().zip(&was.orgs) {
+            b.agent_token = w.agent_token.clone();
+            b.overlay_wg_secret_key = w.overlay_wg_secret_key.clone();
+            b.overlay_wg_key_epoch = w.overlay_wg_key_epoch;
+        }
+        assert_eq!(
+            toml::to_string(&back).unwrap(),
+            toml::to_string(&was).unwrap(),
+            "nothing but the credentials changed in the file"
+        );
+        assert_eq!(
+            written.sha256,
+            Some(sha256_hex(&now.bytes)),
+            "the answer names the bytes it wrote"
+        );
+        assert_eq!(now.mode, 0o600, "the file keeps its mode");
+        assert_eq!(
+            fs.nodes[&at.config].bytes, live,
+            "the live config is not written"
+        );
+        assert_eq!(
+            fs.nodes[&at.legacy_plist].bytes, PLIST,
+            "the plist an older release kept is not written"
+        );
     }
 
     /// A verb that fails still says what it noted before: here a key of the
@@ -4425,6 +4697,7 @@ mod tests {
                 put_back_legacy: None,
                 live_work,
                 blank_prev: None,
+                refresh_legacy: None,
             };
             if read {
                 let (fs, at) = a_home();
