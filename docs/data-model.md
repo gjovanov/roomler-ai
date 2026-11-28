@@ -39,7 +39,7 @@ erDiagram
 | `tenant_members` | Membership + role assignment. Unique `(tenant_id, user_id)` |
 | `roles` | Permission bitfield (`u64`; 35 bits defined, of which 32–34 are reserved and never reused: parked FR-90's `HIVE_RUN`, `KNOWHOW_VIEW` and `KNOWHOW_EDIT`, still set in stored masks — [permissions.md](permissions.md#reserved-bits-32-34-fr-137)). Unique `(tenant_id, name)`, ordered by `position` |
 | `rooms` | Hierarchical tree (text + voice/video): `parent_id`, unique `(tenant_id, path)`, sparse-unique `meeting_code`; text index on `name`+`purpose`+`tags`. Optional `binding {module, ref}` — another module owns what the room *means*; chat stores it and never interprets it. No module sets it now: the rooms parked FR-90 bound (`secret`, path `hive-<session id>`) still carry it and open as plain Secret rooms (FR-137). `member_count` is the number of its `room_members` rows, moved by the code that writes a row ([below](#a-rooms-member_count-is-its-member-rows-4409)). `message_count` is the number of its live messages, moved by `MessageDao`, the one writer of `messages`, and kept right by a sweep ([below](#a-rooms-message_count-is-its-live-messages-4448)) |
-| `room_members` | Per-room membership: one row per member, unique `(room_id, user_id)` (`crates/modules/chat/src/lib.rs:259`). A leave deletes the row, so the rows with a room's `room_id` are its members: what the member route lists and counts as its `total`, and what `rooms.member_count` counts |
+| `room_members` | Per-room membership: one row per member, unique `(room_id, user_id)` (`crates/modules/chat/src/lib.rs:276`). A leave deletes the row, so the rows with a room's `room_id` are its members: what the member route lists and counts as its `total`, and what `rooms.member_count` counts |
 | `messages` | Chat. Thread via `thread_id`, pins, embeds; text index on `content`. `author_type` `user` (default) · `bot` · `webhook` · `system`; a non-user author carries its own `author_display`, which is read **only** when `author_type` is not `user` — a person cannot rename themselves through it. Optional `binding`, set by no module now (parked FR-90's turn stubs still carry both fields). `MessageDao` is its only writer (#4448), and `(room_id, deleted_at)` is the index the room's `message_count` is counted through ([below](#a-rooms-message_count-is-its-live-messages-4448)) |
 | `reactions` | Unicode + custom-emoji reactions, keyed by `message_id` |
 | `recordings` | Call-recording rows, metadata only: nothing records a call (#4163). A row's file names a storage provider (`S3`/`MinIO`/`Local`) and holds no media. `created_by`: who started it (absent on older rows) |
@@ -51,7 +51,7 @@ erDiagram
 | `notifications` | @mention & system notifications; `is_read`. ⚠️ A `notification_type` a build does not know reads as `other` — one new kind must not fail a user's whole list on an older pod mid-roll. Parked FR-90's stored `approval_request` rows read so too (`crates/db/src/models/notification.rs:42`) |
 | `push_subscriptions` | Web-push endpoints (VAPID) |
 | `background_tasks` | Export/processing pipeline; TTL-expired |
-| `locks` | Server-wide coordination documents, one per `_id`; no index beyond `_id`, no TTL. `startup_maintenance`: the 120 s startup lease (`expires_at`) that one pod wins at boot and the leader-gated startup jobs run under (`crates/api/src/main.rs:235-252`). `room_member_count`: where the last member-count pass that stopped early stopped — `after` (the last room `_id` of the last batch it finished) and `at`; absent once a pass reaches the last room ([below](#a-rooms-member_count-is-its-member-rows-4409)). `room_message_count`: where the message-count sweep stands — `after` (the last room of the last batch a pass finished; null when a sweep begins at the first room; absent when no sweep is under way), `swept_at` (when the last sweep finished), `begun_at`, `at` ([below](#a-rooms-message_count-is-its-live-messages-4448)) |
+| `locks` | Server-wide coordination documents, one per `_id`; no index beyond `_id`, no TTL. `startup_maintenance`: the 120 s startup lease (`expires_at`) that one pod wins at boot and the leader-gated startup jobs run under (`crates/api/src/main.rs:235-252`). `room_member_count`: where the member-count sweep stands — `after` (the last room `_id` of the last batch a pass that stopped early finished; absent when no sweep is under way), `at`, and `swept_at` (when the last sweep finished, which the periodic job reads to begin the next a day later) ([below](#a-rooms-member_count-is-its-member-rows-4409)). `room_message_count`: where the message-count sweep stands — `after` (the last room of the last batch a pass finished; null when a sweep begins at the first room; absent when no sweep is under way), `swept_at` (when the last sweep finished), `begun_at`, `at` ([below](#a-rooms-message_count-is-its-live-messages-4448)) |
 | `activation_codes` | Email activation. One row per account, replaced by every new link; TTL on `valid_to`. ⚠️ So nothing that must outlive the link can live here: the resend cooldown's stamp is `users.activation_resent_at` (#3199) |
 | `stripe_events` | Stripe webhook dedupe/audit. **FR-102 P4**: an event whose processing failed is un-marked, so Stripe's retry is processed rather than skipped |
 | `billing_events` | FR-102 P4 (`saas`): what Stripe billed — one row per webhook event of the six billing kinds (`subscription_created` · `subscription_updated` · `subscription_deleted` · `invoice_paid` · `invoice_payment_failed` · `trial_will_end`) and one per paid invoice the operator's backfill read: `tenant_id`, `kind`, `plan`, `seats`, `amount_cents` (invoices: what was billed, after coupons, before tax; `null` on a subscription event, never 0), `recurring_cents` (the non-proration subscription lines — the basis of billed MRR), `interval_months`, `currency`, `period_start` / `period_end`, `stripe_id` (`in_…` / `sub_…`), `subscription_id`, `status`, `reason`, `cancel_at_period_end`, `event_id` (absent on a backfilled row), `source` (`webhook` · `backfill`), `ts`, `recorded_at`. **Never a card, an address or a name.** Indexes: sparse-unique `event_id`; unique `(kind, stripe_id)` partial on `kind: invoice_paid` (the webhook and the backfill meet on it); `(tenant_id, ts)`; `(kind, ts)`. No TTL — **kept with the org**: `roomler_core::growth::purge_tenant` takes them; the monthly totals frozen into `growth_daily` carry no org and stay ([growth-observability.md](growth-observability.md#revenue-what-stripe-billed-p4)) |
@@ -94,19 +94,33 @@ writes a row moves the count in the same call, and nothing else writes it:
 Until #4409 the constructor stored 1 and the creator's join added another, so every room
 made before the fix read one member ahead of its rows.
 
-**The repair.** Chat's startup job `room-member-count` (`crates/modules/chat/src/lib.rs:205`)
-runs one pass of `MemberCountRepair` (`crates/services/src/dao/room_member_count.rs:117`) at
-every boot of every pod, on the boot path before the listener binds
-(`crates/api/src/main.rs:263`, `:350`). Once the stored counts are right a pass reads and
-changes nothing.
+**The repair.** `MemberCountRepair` (`crates/services/src/dao/room_member_count.rs`) sets
+each room's count back to its rows, in sweeps over every room, each made of bounded passes
+(`pass`, `:125`). The count **converges without a boot** (#4609): chat runs passes on two
+clocks, neither leader-gated.
+
+- At every boot of every pod, the startup job `room-member-count`
+  (`crates/modules/chat/src/lib.rs:213`, `crates/modules/chat/src/member_count.rs:45`) runs
+  one pass, on the boot path before the listener binds (`crates/api/src/main.rs:263`,
+  `:350`). It goes on with a sweep under way, or begins one at the first room.
+- On every pod, the periodic job `room-member-count-sweep`
+  (`crates/modules/chat/src/lib.rs:217`, `crates/modules/chat/src/member_count.rs:53`) asks
+  every 10 minutes whether a pass is due (`due`,
+  `crates/services/src/dao/room_member_count.rs:208`): a sweep is under way, or the last one
+  finished 24 h ago or more (`TICK`, `RESWEEP`, `:87-89`). So a sweep that a pass's cap or
+  budget stopped finishes without waiting for a deploy, and a count a lost join or leave left
+  off its rows is set right within a day, boots or not. The host runs it on `PeriodicJobs`,
+  as it runs the message count's sweep [below](#a-rooms-message_count-is-its-live-messages-4448).
+
+Once the stored counts are right a pass reads and changes nothing.
 
 | What a pass holds | How |
 |---|---|
-| Reads are bounded, on the primary | rooms in `_id` order, 500 at a time, with a projection of `_id` and `member_count`; one `$group` on `room_members` per batch. All three reads (the rooms, the `$group`, the cursor) go to the primary whatever the connection string prefers (`on_the_primary`, `crates/services/src/dao/room_member_count.rs:257`): the order below holds only on one member, and with a `readPreference` naming a secondary in a replica set the rows could come from a member that has not yet applied a join, so a right count would be written one behind |
-| A join or a leave is never lost | the rows are counted **after** the batch's counts are read; each write is an `update_many` per pair of (count read, rows), filtered on `member_count` still the count read (`crates/services/src/dao/room_member_count.rs:194`), so a count that moved fails the compare and waits for the next pass (`skipped`) |
+| Reads are bounded, on the primary | rooms in `_id` order, 500 at a time, with a projection of `_id` and `member_count`; one `$group` on `room_members` per batch. All three reads (the rooms, the `$group`, the cursor) go to the primary whatever the connection string prefers (`on_the_primary`, `crates/services/src/dao/room_member_count.rs:298`): the order below holds only on one member, and with a `readPreference` naming a secondary in a replica set the rows could come from a member that has not yet applied a join, so a right count would be written one behind |
+| A join or a leave is never lost | the rows are counted **after** the batch's counts are read; each write is an `update_many` per pair of (count read, rows), filtered on `member_count` still the count read (`crates/services/src/dao/room_member_count.rs:227`), so a count that moved fails the compare and waits for the next pass (`skipped`) |
 | It writes nothing else | only `member_count`, only where it differs from the rows, on the raw collection (no `updated_at` stamp) |
-| A pass is bounded | at most 20,000 rooms, and no new batch after 10 s (`crates/services/src/dao/room_member_count.rs:68-74`); a pass that stops early keeps the last room of its last finished batch in `locks` `room_member_count`, the next pass begins after it, and the pass that reaches the last room deletes it |
-| One line a pass | `room member counts: a pass` with `job`, `rooms_read`, `changed`, `skipped`, `more`, `ms` (`crates/modules/chat/src/member_count.rs:33`), then the host's `startup job done` |
+| A pass is bounded | at most 20,000 rooms, and no new batch after 10 s (`crates/services/src/dao/room_member_count.rs:78-82`); a pass that stops early keeps the last room of its last finished batch as `after` in `locks` `room_member_count` (a sweep under way), the next pass begins after it, and the pass that reaches the last room removes `after` and stamps `swept_at` (`keep_cursor`, `:268`) |
+| One line a pass | `room member counts: a pass` with `job` (`room-member-count` at boot, `room-member-count-sweep` on a tick), `rooms_read`, `changed`, `skipped`, `more`, `ms` (`crates/modules/chat/src/member_count.rs:67`); a tick with no pass due logs at debug only |
 
 Measured on 20,000 rooms in a local MongoDB 7.0, over three runs: rooms one ahead, 0.05 to
 0.07 ms a room (1.1 to 1.3 s a pass); the worst shape, every room its own (count read, rows)
@@ -164,11 +178,11 @@ flowchart LR
 ```
 
 - At every boot of every pod, the startup job `room-message-count`
-  (`crates/modules/chat/src/lib.rs:214`, `crates/modules/chat/src/message_count.rs:38`)
+  (`crates/modules/chat/src/lib.rs:226`, `crates/modules/chat/src/message_count.rs:38`)
   begins a new sweep and runs one pass. A roll's last pod to boot begins a sweep after the
   last process of the old code is gone, so it also counts what a pod of the old code wrote
   with no count beside it. It is not leader-gated, on the member count's grounds above.
-- On every pod, the periodic job `room-message-count-sweep` (`crates/modules/chat/src/lib.rs:218`,
+- On every pod, the periodic job `room-message-count-sweep` (`crates/modules/chat/src/lib.rs:230`,
   `crates/modules/chat/src/message_count.rs:48`) asks every 10 minutes whether a pass is due
   (`due`, `crates/services/src/dao/room_message_count.rs:189`). So a sweep a pass's budget
   stopped finishes without waiting for a deploy, and a count a lost `$inc` left wrong is set
@@ -177,7 +191,7 @@ flowchart LR
 
 | What a pass holds | How |
 |---|---|
-| Reads are bounded, on the primary | rooms in `_id` order, 100 at a time, with a projection of `_id` and `message_count`; one `$group` per batch over the batch's live messages (`live_pipeline`, `crates/services/src/dao/room_message_count.rs:95`), hinted on the index `room_id_1_deleted_at_1` (`:91`, `:334`; declared in chat's `index_plan`, `crates/modules/chat/src/lib.rs:274`). A missing `deleted_at` and a null one are both keyed null, so it examines one index key per live message of the batch's rooms and none of a deleted message, whatever the size of `messages`. Every read goes to the primary, as the member count's do |
+| Reads are bounded, on the primary | rooms in `_id` order, 100 at a time, with a projection of `_id` and `message_count`; one `$group` per batch over the batch's live messages (`live_pipeline`, `crates/services/src/dao/room_message_count.rs:95`), hinted on the index `room_id_1_deleted_at_1` (`:91`, `:334`; declared in chat's `index_plan`, `crates/modules/chat/src/lib.rs:291`). A missing `deleted_at` and a null one are both keyed null, so it examines one index key per live message of the batch's rooms and none of a deleted message, whatever the size of `messages`. Every read goes to the primary, as the member count's do |
 | A post or a delete is never lost | the live messages are counted **after** the batch's counts are read, and each write is filtered on `message_count` still the count read (`set_if`, `:314`): a count that moved fails the compare and waits for the next pass (`skipped`) |
 | It writes nothing else | only `message_count`, only where it differs from the live messages |
 | A pass is bounded | at most 20,000 rooms, and no new batch after 5 s (`:78-82`) |
