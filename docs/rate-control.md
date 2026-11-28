@@ -2184,7 +2184,7 @@ and at 8 Mbit/s with 20 ms. At 2 Mbit/s and 80 ms and at 8 Mbit/s and 20 ms that
 floor at the link's rate, ended by the deadline and the budget. Everywhere else it reads
 a floor below the link, and the floor is the association's own ramp, not the path's: a
 session that opens on path C cannot send faster at first either. The ignored
-measurement `path_c_ramp_to_the_link_rate` (`agents/roomlerd/src/media_train.rs:2125`)
+measurement `path_c_ramp_to_the_link_rate` (`agents/roomlerd/src/media_train.rs:2129`)
 keeps 16 messages waiting and records when the last round trip, of 200 ms at least,
 first carried 80 % of the link's payload rate:
 
@@ -2254,7 +2254,7 @@ threshold at the first write is 0 on path C and not 0 on path I.
 | **P-d** | no delay stop while every round's least queueing delay is under 10 ms; a link with room ends on budget or deadline | every cell (a delay stop where no packet of the daemon's waited 10 ms), the room cells at 50 Mbit/s and 250 ms (`room_is_not_push_back`, `:2051`), and `a_round_under_ten_ms_above_the_least_is_no_delay_stop` | a packet waited 21.5 ms or more in every cell that stopped on delay; the room cells ended on `budget` (path I) and `deadline` (path C) | a packet waited 19.3 ms or more in every cell that stopped on delay; the room cells ended on `budget` (path I) and `deadline` (path C), and the named one on path I twice in five runs on `deadline` at 0.02, after a stall capped it |
 | **P-e** | a peak queue of at most the round trip or 50 ms, whichever is longer, at most 512 KiB written, at most 2.5 s, and everything written acknowledged | every cell | peak queues up to 190.6 ms at 250 ms (202.1 ms in a noise cell), 74.2 ms at 80 ms and 49.1 ms at 20 ms; 523,200 bytes; 2,478 ms (2,485 ms in a noise cell) | peak queues up to 187.9 ms at 250 ms (172.8 ms in a noise cell), 68.2 ms at 80 ms and 49.1 ms at 20 ms; 523,200 bytes; 2,477 ms (2,479 ms in a noise cell) |
 | **P-f** | at 0.4 Mbit/s, at most 64 KB written | the six 0.4 Mbit/s cells and the two 0.4 Mbit/s noise cells | 44,400 bytes at most (250 ms, both paths, and under noise), where it was 61,200 before the write budget | 43,200 bytes at most (80 ms, path C), and 39,600 under noise |
-| **P-g** | a first frame ready at 0.3 s ends the train with a floor | four cells, 8 Mbit/s at 80 and 250 ms on both paths (`ready_is_a_floor`, `:2085`) | `ready` at 300 to 302 ms, a floor every time | `ready` at 300 to 307 ms, a floor in all twenty |
+| **P-g** | a first frame ready at 0.3 s ends the train with a floor | four cells, 8 Mbit/s at 80 and 250 ms on both paths (`ready_is_a_floor`, `:2085`), run as measurements (D44); the gate is `a_ready_frame_ends_it_with_a_floor` | `ready` at 300 to 302 ms, a floor every time | `ready` at 300 to 307 ms, a floor in all twenty |
 
 At 0.4 Mbit/s and 20 ms the 49.1 ms is SCTP's own initial window: three packets go at
 once, and the third waits two serialisations of 24.6 ms. The paced column is 4a-3b's
@@ -3100,7 +3100,7 @@ the quiet grid cell at 8 Mbit/s and 80 ms, and three of 240 noisy runs broke P-a
 Each break went through the rate estimate, whose limits stand as found (above). So
 `cargo test` runs only what timing cannot flip:
 - the forty-one machine tests, which drive the rules on readings made up by hand;
-- the nine named cells, which ended on a floor (`budget`, `deadline` or `ready`) and broke
+- the five named cells, which ended on a floor (`budget` or `deadline`) and broke
   nothing in eleven unpaced runs, six of them inside the loaded lib suite. Paced, each run
   alone, they held in four runs of five; in the fifth the two viewer's window cells
   failed, when a stall started the cap (above). With the cap on trial they held in five
@@ -3119,8 +3119,20 @@ readings made up by hand: twenty-two of them fail on 4a-3b's rule, and four on 4
 each on an item 4a-3c's rule left standing; each mechanism of either step, undone alone,
 turns at least one of them red.
 
-The 24 grid cells, the four noise cells and the twelve stall cells are ignored. They are
-run alone before a change to the train merges, and their numbers are recorded here:
+The four ready cells, a first frame ready at 0.3 s (P-g), are measurements too. Each
+checks a ready floor, and a bound on the reading's time: at most 300 ms and ten of the
+writer's 1 ms steps from the first step to the stop (`ready_is_a_floor`,
+`agents/roomlerd/src/media_train.rs:2085`). That time is the runner's, not the machine's.
+A busy runner takes its step late and breaks the bound, as a full lib run did on
+2026-11-28 at 310.1 ms and 4a-3d's first pass on a busy host did at 339 ms (above), and a
+SACK it delivers late can end the train on `delay` before the frame is ready. The gate for
+P-g is the machine test `a_ready_frame_ends_it_with_a_floor`
+(`:2296`): on readings made up by hand, a step that reads the frame ready stops the train
+at that step, on `ready`, a floor with no high edge.
+
+The 24 grid cells, the four noise cells, the twelve stall cells and the four ready cells
+are ignored. They are run alone before a change to the train merges, and their numbers
+are recorded here:
 
 ```
 cargo test -p roomlerd --lib media_train::cells -- --ignored --skip shallow_buffer_stops_on_loss --skip grid_under_noise --skip ramp
@@ -3130,8 +3142,9 @@ cargo test -p roomlerd --lib media_train::cells -- --ignored --skip shallow_buff
 |---|---|
 | `cells::path_{i,c}_{0_4,2,8,50}_mbps_{20,80,250}_ms` | ignored, a measurement (D44): the 24 grid cells |
 | `cells::path_{i,c}_{0_4,2}_mbps_250_ms_under_noise` | ignored, a measurement (D44): the four noise cells, a busy runner's seeded noise on the slow links at 250 ms |
-| `cells::path_c_a_shallow_buffer_reads_a_floor_or_stops_on_loss`, `cells::path_{i,c}_a_peer_window_limit_is_a_floor`, `cells::path_{i,c}_a_link_with_room_ends_on_budget_or_deadline`, `cells::path_{i,c}_a_window_of_0_3_s_at_{80,250}_ms_reads_a_floor` | the named cells, run by `cargo test` |
+| `cells::path_c_a_shallow_buffer_reads_a_floor_or_stops_on_loss`, `cells::path_{i,c}_a_peer_window_limit_is_a_floor`, `cells::path_{i,c}_a_link_with_room_ends_on_budget_or_deadline` | the named cells, run by `cargo test` |
 | `cells::path_i_a_shallow_buffer_stops_on_loss` | ignored, a measurement (D44): D43's cell, green paced, run with `--ignored` |
+| `cells::path_{i,c}_a_window_of_0_3_s_at_{80,250}_ms_reads_a_floor` | ignored, a measurement (D44): the four ready cells, a first frame ready at 0.3 s (P-g), each a ready floor within 300 ms and ten steps; the gate is `machine::a_ready_frame_ends_it_with_a_floor` |
 | `cells::path_i_8_mbps_20_ms_stalls_{in_the_first_round,mid_climb,before_the_cap}`, `cells::path_i_a_shallow_buffer_stalls_{in_the_first_round,mid_climb,before_the_cap}`, `cells::path_{i,c}_a_peer_window_stalls_{in_the_first_round,mid_climb,before_the_stop}` | ignored, a measurement (D44): the twelve stall cells, each a cell above with a host stall of 40 ms; each must read as its cell does without it |
 | `cells::grid_under_noise` | ignored: the 24 grid cells under five seeds of the noise, about four minutes, run with `--ignored --nocapture`; it fails when any run breaks a property, as three of 240 did (above) |
 | `cells::path_c_ramp_to_the_link_rate` | ignored: the ramp, about 40 s, run with `--ignored --nocapture` |
