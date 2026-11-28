@@ -327,7 +327,7 @@ pub unsafe fn spawn_in_session(token: HANDLE, exe: &Path, args: &[&str]) -> Resu
     // a usable interactive desktop. Without this CreateProcessAsUserW
     // attaches to a noninteractive desktop and any GUI APIs
     // (including MessageBox) silently no-op.
-    let mut desktop_w = encode_wide(OsStr::new("winsta0\\default"));
+    let mut desktop_w = encode_wide(OsStr::new(WORKER_DESKTOP));
     si.lpDesktop = desktop_w.as_mut_ptr();
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -350,7 +350,7 @@ pub unsafe fn spawn_in_session(token: HANDLE, exe: &Path, args: &[&str]) -> Resu
             // desktop attach for GUI (`winsta0\default` in STARTUPINFO above,
             // for the consent tray / MessageBox) is independent of console
             // allocation, so hiding the console keeps those working.
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            WORKER_CREATION_FLAGS,
             env.raw,
             std::ptr::null(), // current directory — let the user's profile decide
             &si,
@@ -2087,11 +2087,11 @@ pub fn run(
                         spawn_args.extend(pin_args.iter().map(String::as_str));
                         spawn_args.extend(end_args.iter().map(String::as_str));
                         spawn_args.extend(wait_args.iter().map(String::as_str));
-                        // FR-156 P1c — a live-work switch this service reads
-                        // from a value set in its own environment goes to the
-                        // worker too, which runs in the person's environment.
-                        // None set, every host today: today's spawn.
-                        let env = worker_env(|name| std::env::var(name).ok());
+                        // FR-156 P1c — a live-work switch this service reads a
+                        // value for, as `flag` reads it, goes to the worker
+                        // too, which runs in the person's environment. None
+                        // set, every host today: today's spawn.
+                        let env = worker_env(tunnel_core::env::node_env);
                         for (name, value) in &env {
                             tracing::info!(
                                 name = %name.to_string_lossy(),
@@ -3084,10 +3084,12 @@ pub unsafe fn spawn_into_job(
 }
 
 /// FR-156 P1c — the variables laid over the person's own block for the worker
-/// this service starts as the person: each live-work switch the service reads
-/// from a value set in its own environment (its `Environment`, or the machine
-/// environment it was started with), under the current spelling, with the value
-/// the service's own read gives it ([`tunnel_core::env::worker_switches`]).
+/// this service starts as the person: each live-work switch the service reads a
+/// value for (its `Environment`, or the machine environment it was started
+/// with), under the current spelling, with the value the service's own read
+/// gives it ([`tunnel_core::env::worker_switches`]). `read` answers for a
+/// suffix; the service passes `tunnel_core::env::node_env`, the read `flag`
+/// makes, so what is handed on is what the service acts on.
 ///
 /// The person's block ([`EnvBlock::for_token`]) holds none of the service's
 /// environment. Without this, `set-service-env-var` turning a switch off would
@@ -3107,6 +3109,14 @@ fn worker_env(read: impl Fn(&str) -> Option<String>) -> Vec<(OsString, OsString)
         .map(|(name, value)| (OsString::from(name), OsString::from(value)))
         .collect()
 }
+
+/// The flags the worker is created with, by [`spawn_in_session`] and
+/// [`spawn_in_session_env`] alike, so the two cannot drift
+/// (`spawn_in_session` says why).
+const WORKER_CREATION_FLAGS: u32 = CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+
+/// The desktop both attach the worker to (`spawn_in_session` says why).
+const WORKER_DESKTOP: &str = "winsta0\\default";
 
 /// FR-156 P1c — [`spawn_in_session`] with `env` laid over the person's own
 /// block: the worker this service starts as the person, handed the live-work
@@ -3151,7 +3161,7 @@ pub(crate) unsafe fn spawn_in_session_env(
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     // The interactive desktop (`spawn_in_session` says why).
-    let mut desktop_w = encode_wide(OsStr::new("winsta0\\default"));
+    let mut desktop_w = encode_wide(OsStr::new(WORKER_DESKTOP));
     si.lpDesktop = desktop_w.as_mut_ptr();
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
@@ -3167,7 +3177,7 @@ pub(crate) unsafe fn spawn_in_session_env(
             std::ptr::null_mut(), // process security attributes
             std::ptr::null_mut(), // thread security attributes
             FALSE,                // inherit handles
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            WORKER_CREATION_FLAGS,
             block.as_ptr() as *const c_void,
             std::ptr::null(), // current directory — let the user's profile decide
             &si,
@@ -4236,7 +4246,8 @@ mod tests {
     /// so the worker's block holds one entry of it: the service's.
     #[test]
     fn the_services_live_work_switch_replaces_the_persons_own() {
-        let env = worker_env(|name| (name == "ROOMLERD_LIVE_WORK_PROOF").then(|| "0".to_string()));
+        let env =
+            worker_env(|suffix| (suffix == tunnel_core::liveness::SWITCH).then(|| "0".to_string()));
         let base = vec![wide(r"Path=C:\Windows"), wide("roomlerd_live_work_proof=1")];
         let block = merge_env_block(base, &env).unwrap();
         let named: Vec<String> = entries_of(&block)

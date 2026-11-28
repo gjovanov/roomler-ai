@@ -297,38 +297,34 @@ pub fn flag_value(value: Option<&str>, default: bool) -> bool {
     }
 }
 
-/// FR-156's device switches, by suffix: P1's `LIVE_WORK_PROOF`, and P2-P4 add
-/// theirs here. Each is a default-ON kill switch, read with
-/// [`flag`]`(suffix, true)` and turned off by `ROOMLERD_<suffix>=0`.
+/// FR-156's device switches, by suffix: P1's [`crate::liveness::SWITCH`]
+/// (`LIVE_WORK_PROOF`), and P2-P4 add theirs here. Each is a default-ON kill
+/// switch, read with [`flag`]`(suffix, true)` and turned off by
+/// `ROOMLERD_<suffix>=0`.
 ///
 /// Each process reads them from its own environment, and on Windows the worker
 /// a service starts as the person runs in the person's environment, which holds
 /// none of the service's. So the service hands each one it reads on to that
 /// worker ([`worker_switches`]), and the two read the same.
-pub const LIVE_WORK_SWITCHES: &[&str] = &["LIVE_WORK_PROOF"];
+pub const LIVE_WORK_SWITCHES: &[&str] = &[crate::liveness::SWITCH];
 
-/// FR-156 P1c — the [`LIVE_WORK_SWITCHES`] this process reads from a value set
-/// in its environment, as the variables a child it starts needs to read them
-/// the same way: each under the current spelling, `ROOMLERD_<suffix>`, with
-/// `1` or `0` for what [`flag`] makes of the value. `read` answers for a full
-/// variable name; the Windows service passes its own environment.
+/// FR-156 P1c — the [`LIVE_WORK_SWITCHES`] this process reads a value for, as
+/// the variables a child it starts needs to read them the same way: each under
+/// the current spelling, `ROOMLERD_<suffix>`, with `1` or `0` for what [`flag`]
+/// makes of the value. `read` answers for a suffix as [`node_env`] does, and the
+/// Windows service passes `node_env` itself, the read [`flag`] makes: what is
+/// handed on is what the service acts on, from whichever spelling it was set
+/// under, or from a config fallback should the service ever register one.
 ///
-/// A switch is set when [`node_env`]'s chain finds a value under one of
-/// [`PREFIXES`], the first found winning as there. A retired spelling is not
-/// read, so it is not handed on, and neither is a config-backed fallback, which
-/// is not an environment value. A switch set nowhere is left out, so a host that
-/// sets none hands on nothing and starts its child as before.
-///
-/// The current spelling is the first arm of the child's own chain, so a value
-/// the child already has under an older spelling cannot outrank it.
+/// A switch read nowhere is left out, so a host that sets none hands on nothing
+/// and starts its child as before. The current spelling is the first arm of the
+/// child's own chain, so a value the child already has under an older spelling
+/// cannot outrank it.
 pub fn worker_switches(read: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
     LIVE_WORK_SWITCHES
         .iter()
         .filter_map(|suffix| {
-            let value = PREFIXES
-                .iter()
-                .find_map(|p| read(&format!("{p}{suffix}")))?;
-            let on = flag_value(Some(&value), true);
+            let on = flag_value(Some(&read(suffix)?), true);
             let handed = if on { "1" } else { "0" };
             Some((format!("{}{suffix}", PREFIXES[0]), handed.to_string()))
         })
@@ -847,15 +843,22 @@ mod tests {
 
     // ── FR-156 P1c: the switches a Windows service hands to its worker ───────
 
-    /// A process environment holding `vars` and nothing else, as the reader
-    /// [`worker_switches`] takes. These cells never `set_var`: they run in
-    /// parallel, and edition 2024 makes it unsafe.
-    fn env_of(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+    /// A process whose reads give `vars`, by suffix, and nothing else: the
+    /// reader [`worker_switches`] takes, which the service gives it as
+    /// [`node_env`]. Which spelling a value is read under, or a config
+    /// fallback, is `node_env`'s own, with its own cells:
+    /// `prefers_roomlerd_then_falls_back_to_node_then_none` (an older spelling
+    /// read, the current one winning where both are set; P1c-3 and P1c-3b in
+    /// phase A), `roomlerd_prefix_wins_and_the_retired_spelling_is_ignored_but_reported`
+    /// (a retired spelling not read; P1c-2b) and
+    /// `config_fallback_loses_to_env_and_beats_unset`. These cells never
+    /// `set_var`: they run in parallel, and edition 2024 makes it unsafe.
+    fn reads(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let vars: HashMap<String, String> = vars
             .iter()
-            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .map(|(suffix, value)| (suffix.to_string(), value.to_string()))
             .collect();
-        move |name: &str| vars.get(name).cloned()
+        move |suffix: &str| vars.get(suffix).cloned()
     }
 
     /// The variable the live-work switch is handed on as.
@@ -864,57 +867,25 @@ mod tests {
     }
 
     /// FR-156 P1c-1 — a service that reads the switch off hands it on off,
-    /// whichever off word it was set with.
+    /// under the current spelling, whichever off word it was set with.
     #[test]
     fn a_switch_the_service_reads_off_is_handed_on_off() {
         for off in ["0", "false", "Off", " no "] {
-            let got = worker_switches(env_of(&[("ROOMLERD_LIVE_WORK_PROOF", off)]));
+            let got = worker_switches(reads(&[("LIVE_WORK_PROOF", off)]));
             assert_eq!(got, [handed("0")], "{off:?}");
         }
     }
 
-    /// FR-156 P1c-2 — a service that sets no switch hands on nothing, and so
+    /// FR-156 P1c-2 — a service that reads no switch hands on nothing, and so
     /// starts its worker as before: every host today. Its other knobs are not
     /// handed on either.
     #[test]
     fn a_service_that_sets_no_switch_hands_on_nothing() {
-        let got = worker_switches(env_of(&[]));
+        let got = worker_switches(reads(&[]));
         assert!(got.is_empty(), "{got:?}");
-        let others = env_of(&[("ROOMLERD_ELEVATE_WORKER", "0"), ("PATH", r"C:\Windows")]);
+        let others = reads(&[("ELEVATE_WORKER", "0"), ("VP9_FPS", "60")]);
         let got = worker_switches(others);
         assert!(got.is_empty(), "{got:?}");
-    }
-
-    /// FR-156 P1c-2b — a retired spelling is not read, so it switches nothing
-    /// off in the service, and nothing is handed on.
-    #[test]
-    fn a_retired_spelling_alone_hands_on_nothing() {
-        let retired = format!("{}LIVE_WORK_PROOF", RETIRED_PREFIXES[0]);
-        let got = worker_switches(env_of(&[(retired.as_str(), "0")]));
-        assert!(got.is_empty(), "{got:?}");
-    }
-
-    /// FR-156 P1c-3 — set under an older spelling the chain still reads, the
-    /// switch is handed on under the current one, which the worker reads first.
-    #[test]
-    fn an_older_spelling_is_handed_on_under_the_current_one() {
-        let older = format!("{}LIVE_WORK_PROOF", PREFIXES[1]);
-        let got = worker_switches(env_of(&[(older.as_str(), "0")]));
-        assert_eq!(got, [handed("0")]);
-    }
-
-    /// FR-156 P1c-3b — with both spellings set, the value handed on is the one
-    /// the service itself reads: the current spelling's, as in [`node_env`].
-    #[test]
-    fn with_both_spellings_set_the_current_ones_value_is_handed_on() {
-        let older = format!("{}LIVE_WORK_PROOF", PREFIXES[1]);
-        for (current, old, want) in [("1", "0", "1"), ("0", "1", "0")] {
-            let got = worker_switches(env_of(&[
-                ("ROOMLERD_LIVE_WORK_PROOF", current),
-                (older.as_str(), old),
-            ]));
-            assert_eq!(got, [handed(want)], "current {current}, older {old}");
-        }
     }
 
     /// FR-156 P1c-4 — any value but an off word keeps a default-ON switch on, in
@@ -922,9 +893,18 @@ mod tests {
     #[test]
     fn any_value_but_an_off_word_is_handed_on_as_on() {
         for on in ["yes", "1", "TRUE", "on", "", "weird"] {
-            let got = worker_switches(env_of(&[("ROOMLERD_LIVE_WORK_PROOF", on)]));
+            let got = worker_switches(reads(&[("LIVE_WORK_PROOF", on)]));
             assert_eq!(got, [handed("1")], "{on:?}");
         }
+    }
+
+    /// FR-156 P1c-10 — the switches handed on include P1's, by its own constant,
+    /// so the switch the 2223 server and the update gate read is the one the
+    /// worker is handed.
+    #[test]
+    fn the_switches_handed_on_include_p1s() {
+        assert!(LIVE_WORK_SWITCHES.contains(&crate::liveness::SWITCH));
+        assert_eq!(crate::liveness::SWITCH, "LIVE_WORK_PROOF");
     }
 
     // ── FR-156 P1c: the worker starts, even when the hand-on fails ───────────
