@@ -927,6 +927,14 @@ land a secondary org's reap in the primary's maps.
 | `pc_closed` | same handler | — | reachable only through a local `close()`; the net under any close that skipped the map |
 | `quic_conn_ended` | the accept task's end, `spawn_accept_loop` (`agents/roomlerd/src/tunnel/quic_peer.rs`) | ms after a close; ≤ 30 s after silence | the ONE connection the peer serves is over — closed by the client, or idle-timed out by quinn once the client's 8 s keepalives stopped |
 
+**One bad stream costs only that stream** (#4501, FR-158 P1). The accept loop awaits only
+`accept_bi` and reads each stream's 4-byte `flow_id` preamble on a task of its own,
+within the forward's 10 s wait for its stream, so a stream reset, finished or stalled
+before its preamble is dropped alone, with one `info!` naming the session and the error,
+and `quic_conn_ended` fires only on the connection's end. On the client, a flow whose
+local side fails before its first byte finishes its stream instead of resetting it, so
+its preamble still reaches the exit.
+
 ⚠️ **Not `Disconnected`.** That is five seconds without a packet — a relay hiccup, a
 laptop's Wi-Fi roam, a CGNAT rebind — and ICE recovers from it on its own. Reaping there
 would tear down healthy tunnels, which is the one thing this pillar must never do. The
@@ -1080,7 +1088,7 @@ sequenceDiagram
 (`agents/roomlerd/src/signaling.rs:5647`) hands the QUIC half to
 `terminate_quic_session` (`:6735`):
 
-- **with the flag**, `AgentQuicPeer::end` (`agents/roomlerd/src/tunnel/quic_peer.rs:590`):
+- **with the flag**, `AgentQuicPeer::end` (`agents/roomlerd/src/tunnel/quic_peer.rs:639`):
   the connection closes with application code `2` (`SESSION_END_CODE`, `:58`, reason
   `session ended`, distinct from a failed auth's `1`); then every flow stops, its two
   halves aborted, which drops its destination socket and its streams. The close goes
@@ -1096,18 +1104,19 @@ sequenceDiagram
 
 A `SessionLink` (`agents/roomlerd/src/tunnel/quic_peer.rs:87`) holds a `Weak` to the
 connection and the stop every flow runs under (`run_flow_quic_until`,
-`crates/tunnel-core/src/forward.rs:763`, for TCP; a `select` for UDP,
+`crates/tunnel-core/src/forward.rs:777`, for TCP; a `select` for UDP,
 `agents/roomlerd/src/tunnel/acceptor.rs:519`), so a kept link holds no socket. A
 forward still waiting for its stream (`take_flow`,
-`agents/roomlerd/src/tunnel/quic_peer.rs:546` and `:559`) returns when the session
+`agents/roomlerd/src/tunnel/quic_peer.rs:595` and `:608`) returns when the session
 ends.
 
 **The reap.** A #1754 reap (`ReapSignal::QuicConnEnded`) goes through `reap_quic_peer`
 (`agents/roomlerd/src/signaling.rs:6767`, from the reap arm at `:3113`) to
-`AgentQuicPeer::reap` (`agents/roomlerd/src/tunnel/quic_peer.rs:602`): when the
+`AgentQuicPeer::reap` (`agents/roomlerd/src/tunnel/quic_peer.rs:651`): when the
 connection itself has ended (`close_reason()` is set), it ends the session as above.
-When the accept loop ended on a connection that is still up, it only closes the peer
-and keeps the session's link. A reap never closes a connection that is up.
+When the connection is still up, it only closes the peer and keeps the session's link.
+Since FR-158 P1 the accept loop ends only with its connection (#4501), so that branch is
+a guard. A reap never closes a connection that is up.
 
 Locked by lib tests: `a_tunnel_terminate_without_close_connection_decodes_unset` and
 `a_tunnel_terminate_that_asks_to_close_decodes_on_an_agent_without_the_field`
@@ -1735,8 +1744,8 @@ the admin's state: `online` and `offline` both mean active, and `quarantined` en
 the socket at its next 60 s check. Whether the client is connected is derived on
 every read from its live tunnel socket, the way an agent's presence is derived from
 its hub registration (Phase A-1). ONE function does it,
-`derive_tunnel_client_presence` (`crates/modules/fleet/src/agent.rs:2850`), beside
-`derive_agent_presence` (`:2648`), and every list that shows a tunnel client calls
+`derive_tunnel_client_presence` (`crates/modules/fleet/src/agent.rs:2838`), beside
+`derive_agent_presence` (`:2636`), and every list that shows a tunnel client calls
 it: the unified device list and a device's own listing
 (`crates/api/src/routes/device.rs:226`, `crates/api/src/routes/agent_self.rs`), and
 `GET …/tunnel-client` with the PUT's answer
@@ -1757,8 +1766,8 @@ flowchart TD
 
 | What the read finds | `presence` | `is_online` |
 |---|---|---|
-| a socket of the client is live on this pod (`TunnelClientSockets`, `agent.rs:2688`) | `online` | `true` |
-| else, a fresh record of it from any pod (`tunnel_client_presence_batch`, `agent.rs:2816`) | `online` | `true` |
+| a socket of the client is live on this pod (`TunnelClientSockets`, `agent.rs:2676`) | `online` | `true` |
+| else, a fresh record of it from any pod (`tunnel_client_presence_batch`, `agent.rs:2804`) | `online` | `true` |
 | else, the directory answered | `offline` | `false` |
 | else (no Redis, an error, or the 200 ms budget spent), and `last_seen_at` is fresh | `stale` | `false` |
 | else | `offline` | `false` |
@@ -1772,7 +1781,7 @@ after a clean close, so read on its own it would show every client that just clo
 or just enrolled, as `stale`. A directory that answered knows the sockets; the trail
 stands in only for one that did not, and then it is never green: with Redis down, a
 pod reads a client connected to the other pod as `stale` (`tunnel_client_presence`,
-`agent.rs:2880`, and its table test).
+`agent.rs:2868`, and its table test).
 
 ### The record its sockets write
 
@@ -1791,12 +1800,12 @@ live client nor its trail.
 | pod shutdown | every token this pod holds is taken, so no refresh writes it back, then released | `NetworkState::shutdown` (`crates/modules/network/src/lib.rs:994`) |
 
 - ⚠️ **The client's sockets on one pod share one token**, as an agent's hub slot holds
-  one (`TunnelClientSockets::sit`, `agent.rs:2706`). Two `roomler` processes on one
+  one (`TunnelClientSockets::sit`, `agent.rs:2694`). Two `roomler` processes on one
   machine hold two sockets, and the newer one often closes first (a short `roomler
   ssh` beside a long-lived forward). With a token per socket, that close would delete
   the record the other socket stands behind, and every other pod would read the client
   offline until the next refresh, up to 60 s. Shared, the first close releases nothing;
-  the last one releases the record (`leave`, `:2766`).
+  the last one releases the record (`leave`, `:2754`).
 - ⚠️ **The release waits for the check.** `refresh_if_mine` writes a missing key back:
   that is how a record lost to a Redis blip heals within one check. A refresh still in
   flight after the release would bring the record back for its whole TTL, so the
