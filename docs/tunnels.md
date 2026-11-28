@@ -1069,8 +1069,9 @@ monotonic clock counts the sleep (Windows, #3530), such a close was past its cei
 woke: it was cut there, and what it had not reached stayed alive. Since #4593 the ceiling
 is spent in one-second steps (`within_steps`, `:54`), so the sleep costs that close one
 step and it goes on at the wake. The closes before a sleep still run one at a time, as
-P5-0 left them. That order is no longer what keeps a caught peer from leaking, and
-changing it was not part of #4593. The loop still does not wait:
+P5-0 left them. That order is no longer what keeps a caught peer from leaking, and it
+did not change with #4593 (which is about the ceiling
+itself). The loop still does not wait:
 the next dial is held until the wake either way (`agents/roomlerd/src/signaling.rs:1264`),
 and after it the dial does not stand behind the closes that are left.
 
