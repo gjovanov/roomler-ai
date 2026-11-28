@@ -348,7 +348,7 @@ give.
 A tunnel policy names who may reach which `host:port` through which of the org's
 devices, so writing one is granting access. Every `…/tunnel-policy` route needs
 **`MANAGE_AGENTS` in the path org**, the bit the overlay ACL beside it sits behind
-(`tunnel_policy_manager`, `crates/modules/network/src/routes/tunnel.rs:1000`; the
+(`tunnel_policy_manager`, `crates/modules/network/src/routes/tunnel.rs:991`; the
 overlay twin is `gate`, `crates/modules/network/src/routes/overlay_policy.rs:157`).
 The org's owner and admins hold it; the managed `moderator`, `member` and `guest`
 roles do not.
@@ -379,7 +379,7 @@ roles do not.
   The rest of the network module's gated writes followed in #4218, and a guard now
   holds the order in every module ([below](#a-gated-write-decides-its-gate-before-it-reads-its-body)).
 - ⚠️ **The forward itself reads no permission bit, and must not.**
-  `handle_forward_request` (`crates/modules/network/src/tunnel.rs:1099`) asks only
+  `handle_forward_request` (`crates/modules/network/src/tunnel.rs:1118`) asks only
   the policies: default deny, first match. The policy IS the grant. It exists to let
   people who hold no management bit reach what a holder named them for, so a bit on
   the forward would either defeat it or repeat it. When a policy names a role, the
@@ -1037,9 +1037,10 @@ person's membership of the org, as a call seat and a room membership do
   the way a device manager's `DELETE …/tunnel-client/{cid}` removes one
   (`end_tunnel_client`, `crates/modules/network/src/routes/tunnel.rs`): the row is
   tombstoned and its `token_gen` advanced, THEN the overlay node is released (the peers
-  hear `removes`, the address is pooled). From the tombstone on, a reconnect, a renewal,
-  the agent roster and an overlay join refuse it, and its open socket closes at the next
-  60 s poll ([below](#a-removed-thing-answers-nothing-1821-1829)). This is `network`'s
+  hear `removes`, the address is pooled). From the tombstone on, a reconnect, an
+  `rc:tunnel.open`, a renewal, the agent roster and an overlay join refuse it, and its
+  open socket closes at the next 60 s poll
+  ([below](#a-removed-thing-answers-nothing-1821-1829)). This is `network`'s
   `MembershipLifecycle` hook (`crates/modules/network/src/membership.rs`), first in
   `HOOK_ORDER`.
 - **That hook never stops the cascade.** The cascade stops on a failing holder because
@@ -1182,7 +1183,7 @@ Readers that keep the tombstone, and why:
 
 | Reader | Why it must see one |
 |---|---|
-| `auth_agent`, the agent socket upgrade, `/derp`, the token rotation (`POST /api/agent/self/rotate`, FR-155), `accepted_tunnel_client`, the tunnel socket's connect and its 60 s poll | they say **why** a device is refused. A removed device is told `rc:goodbye AgentDeleted` or `rc:tunnel.revoked` and stops; a bare `NotFound` would read as a network fault and it would reconnect forever. On any of them a lookup **failure** stays apart from a removal: 500 or a kept socket, never a revocation |
+| `auth_agent`, the agent socket upgrade, `/derp`, the token rotation (`POST /api/agent/self/rotate`, FR-155), `accepted_tunnel_client`, the tunnel socket's connect, its 60 s poll and each `rc:tunnel.open` it carries | they say **why** a device is refused. A removed device is told `rc:goodbye AgentDeleted` or `rc:tunnel.revoked` and stops, and an open it sends is answered `origin_revoked`; a bare `NotFound` would read as a network fault and it would reconnect forever. On any of them a lookup **failure** stays apart from a removal: 500, a kept socket or an open answered `origin_lookup_failed`, never a revocation |
 | `recording-activity`, `transfer-activity`, `privacy-activity`, `…/logs`, `…/crash` (both read under `MANAGE_AGENTS`, [below](#device-diagnostics-manage_agents-and-a-second-scrub)), the External access decision log and people list | an audit view of a removed device. Removing a device must not be the way to hide what it did |
 | External access's re-read of its gates as a session opens (`extauth::org_gates_open`) | a removed device is its removal's to end (`removal::kick`), not this read's, and a tombstone answering here keeps a removal that raced the open from reading as a failed read. It reached through `base` until #3327, and reads through `AgentDao::find_any_in_tenant` now |
 | `find_by_tenant_and_machine` on agents and tunnel clients, at enrollment | the unique `(tenant_id, machine_id)` index covers tombstones, so a known machine must revive its row or it could never enroll again. Revival advances nothing that a removal ended: old tokens stay dead (`token_gen`) and the exec anchor stays gone, and a device's row comes back with a new device's settings, everything else it was allowed staying with the removal ([#3627](device-credentials.md#a-revived-device-starts-from-a-new-devices-settings-3627)). A tunnel client's tombstone revives only through a holder of `MANAGE_AGENTS` ([above](#an-enrollment-token-is-spent-once-through-one-owner-3328)) |
