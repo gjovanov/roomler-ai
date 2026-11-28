@@ -141,7 +141,7 @@ const DELAYED_ACK: Duration = Duration::from_millis(200);
 
 /// SCTP's common header and a DATA chunk's header: what each packet of a
 /// message that fills one chunk adds to it.
-const PACKET_OVERHEAD: u64 = 12 + 16;
+pub(crate) const PACKET_OVERHEAD: u64 = 12 + 16;
 
 /// The share of P-e's bound, max(the least round trip, [`QUEUE_FLOOR`]),
 /// that [`pace_share`]'s derivation leaves out: the queue it predicts stays
@@ -1260,7 +1260,7 @@ impl Train {
             unit: Unit::SctpPayloadBps,
             rounds: self.rounds,
             written_bytes: self.written,
-            wire_bytes: self.written + self.written.div_ceil(self.msg) * PACKET_OVERHEAD,
+            wire_bytes: wire_bytes(self.written, self.msg),
             min_rtt: self.min,
             ssthresh_at_start: start.ssthresh,
             fast_retransmits: gauges
@@ -1272,6 +1272,23 @@ impl Train {
         self.stopped = Some(reading.clone());
         Step::Stopped(reading)
     }
+}
+
+impl Unit {
+    /// The unit's word on the train's line (FR-148 P0 4b-4, D42).
+    pub fn word(self) -> &'static str {
+        match self {
+            Unit::SctpPayloadBps => "sctp_payload_bps",
+        }
+    }
+}
+
+/// The SCTP packets that carry `written` bytes of payload, written as messages
+/// of `message_len` bytes that each fill one DATA chunk, once each: a
+/// reading's `wire_bytes`, and the train's line's (FR-148 P0 4b-4), from this
+/// one formula.
+pub(crate) fn wire_bytes(written: u64, message_len: u64) -> u64 {
+    written + written.div_ceil(message_len.max(1)) * PACKET_OVERHEAD
 }
 
 /// The cells: the train over the real vendored SCTP, through the shaped link

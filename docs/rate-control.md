@@ -2184,7 +2184,7 @@ and at 8 Mbit/s with 20 ms. At 2 Mbit/s and 80 ms and at 8 Mbit/s and 20 ms that
 floor at the link's rate, ended by the deadline and the budget. Everywhere else it reads
 a floor below the link, and the floor is the association's own ramp, not the path's: a
 session that opens on path C cannot send faster at first either. The ignored
-measurement `path_c_ramp_to_the_link_rate` (`agents/roomlerd/src/media_train.rs:2125`)
+measurement `path_c_ramp_to_the_link_rate` (`agents/roomlerd/src/media_train.rs:2142`)
 keeps 16 messages waiting and records when the last round trip, of 200 ms at least,
 first carried 80 % of the link's payload rate:
 
@@ -2240,9 +2240,9 @@ vendored SCTP over `media_delivery`'s shaped link (`shaped`,
 after the stop waits for every byte written to be acknowledged. A grid cell's link
 serialises each direction at its rate, adds half the round trip to every packet, and
 queues up to a second, deeper than anything the train can fill (`Cell::grid`,
-`agents/roomlerd/src/media_train.rs:1331`). The shaper records the longest any packet of
+`agents/roomlerd/src/media_train.rs:1348`). The shaper records the longest any packet of
 the agent's waited for the wire (`peak_wait`, `agents/roomlerd/src/media_delivery.rs:4987`)
-and its tail drops (`:4992`). `broken` (`agents/roomlerd/src/media_train.rs:1668`) checks
+and its tail drops (`:4992`). `broken` (`agents/roomlerd/src/media_train.rs:1685`) checks
 every cell; it also checks that `floor_only` matches the stop, and that the slow start
 threshold at the first write is 0 on path C and not 0 on path I.
 
@@ -2332,8 +2332,8 @@ on trial (4a-3c, below) is the answer.
 
 | Named cell | Path I | Path C |
 |---|---|---|
-| A shallow buffer: 8 Mbit/s, 80 ms, a queue of 20 ms (`shallow`, `agents/roomlerd/src/media_train.rs:1910`) | paced: `loss` at 1.00 in five runs of five of the code as merged, and 0.84 to 1.02 over ten with E-pace-3's; with the cap on trial, `loss` at 0.86 to 1.02 in five of five. Unpaced RED: `loss` in every run, the low edge 0.14 to 0.52 over twelve | paced: `deadline`, 0.28 to 0.29; on trial, 0.27 to 0.29 in five of five. Unpaced `deadline`, 0.35 (0.33 to 0.36): congestion avoidance never fills the queue, so nothing is lost |
-| The viewer's window of 64 KiB, at 50 Mbit/s and 80 ms (`peer_window`, `:1969`) | paced: `budget`, 0.12 to 0.13, a floor, in four runs of five; in one, a stall capped it at 255 ms and it read a plateau at 0.00, and failed. On trial, `budget` at 0.12 to 0.13 in five of five. Unpaced `budget`, 0.15 (0.14 to 0.16), a floor; the gauges showed the peer's window holding the sender at 149 to 220 steps | paced: `deadline`, 0.05, a floor, in four runs of five; in the same one, a stall capped it at 568 ms and it read a plateau at 0.00, and failed. On trial, `deadline` at 0.05 in five of five. Unpaced `deadline`, 0.07 (0.07 to 0.08), a floor; held by the window at 118 to 120 steps |
+| A shallow buffer: 8 Mbit/s, 80 ms, a queue of 20 ms (`shallow`, `agents/roomlerd/src/media_train.rs:1927`) | paced: `loss` at 1.00 in five runs of five of the code as merged, and 0.84 to 1.02 over ten with E-pace-3's; with the cap on trial, `loss` at 0.86 to 1.02 in five of five. Unpaced RED: `loss` in every run, the low edge 0.14 to 0.52 over twelve | paced: `deadline`, 0.28 to 0.29; on trial, 0.27 to 0.29 in five of five. Unpaced `deadline`, 0.35 (0.33 to 0.36): congestion avoidance never fills the queue, so nothing is lost |
+| The viewer's window of 64 KiB, at 50 Mbit/s and 80 ms (`peer_window`, `:1986`) | paced: `budget`, 0.12 to 0.13, a floor, in four runs of five; in one, a stall capped it at 255 ms and it read a plateau at 0.00, and failed. On trial, `budget` at 0.12 to 0.13 in five of five. Unpaced `budget`, 0.15 (0.14 to 0.16), a floor; the gauges showed the peer's window holding the sender at 149 to 220 steps | paced: `deadline`, 0.05, a floor, in four runs of five; in the same one, a stall capped it at 568 ms and it read a plateau at 0.00, and failed. On trial, `deadline` at 0.05 in five of five. Unpaced `deadline`, 0.07 (0.07 to 0.08), a floor; held by the window at 118 to 120 steps |
 | A link with room: 50 Mbit/s at 250 ms (P-d) | paced: `budget` at 0.05 in three runs of five, and `deadline` at 0.02 in two, after a stall capped it with no queue on the link. On trial, `budget` at 0.05 to 0.08 in five of five. Unpaced `budget` | `deadline`; on trial, at 0.00 in five of five |
 | The first frame ready at 0.3 s: 8 Mbit/s at 80 and 250 ms (P-g) | `ready`, a floor; on trial, at 300 to 302 ms in five of five | `ready`, a floor; on trial, at 300 to 303 ms in five of five |
 
@@ -2988,7 +2988,7 @@ burst, not from what was in flight. Paced (above), a flight leaves spread over i
 trip, the queue builds only once a round carries more than the link, and the round before
 the loss carries the link: 1.00 in each of five runs of the code as merged, and 0.84 to
 1.02 over ten with E-pace-3's. The cell stays ignored, as a measurement
-(`agents/roomlerd/src/media_train.rs:1943`): it ends on a push-back, whose low edge a busy
+(`agents/roomlerd/src/media_train.rs:1960`): it ends on a push-back, whose low edge a busy
 runner moves, and its least reading so far sits 0.04 above P-a's bound.
 
 **Under a busy runner's noise.** CI run 44383834538, on PR #4034, broke P-f in the
@@ -3024,12 +3024,12 @@ A few milliseconds of noise moved the judgment one SACK later and spent them. Th
 budget (above) is the rule that holds however late the judgment comes, and the run of
 samples in a row lets a dip start the count again instead of sinking a round.
 
-The cells' noise (`runner_noise`, `agents/roomlerd/src/media_train.rs:1848`) is 2 ms of
+The cells' noise (`runner_noise`, `agents/roomlerd/src/media_train.rs:1865`) is 2 ms of
 jitter on every packet each way and on every step of the writer, and a stall of up to
 20 ms about every half second on each of the three. Four standing cells run under it
-(`noisy!`, `:1857`, seeds 1 to 4): 0.4 and 2 Mbit/s at 250 ms on both paths,
+(`noisy!`, `:1874`, seeds 1 to 4): 0.4 and 2 Mbit/s at 250 ms on both paths,
 where a judgment that comes late writes the most. The ignored measurement
-`grid_under_noise` (`:1885`) runs the 24 grid cells under five seeds each. It has not run
+`grid_under_noise` (`:1902`) runs the 24 grid cells under five seeds each. It has not run
 paced. In its two runs on these rules before the pacer, P-f held in all 240 runs, at 44,400 bytes at most, and the four
 standing cells' links broke nothing under any seed. Three runs broke another property,
 each in a cell the write budget does not touch:
@@ -3080,13 +3080,13 @@ session the train's receiver is the browser's SCTP, which shares none of this co
   SCTP.
 
 **The tests** (`cargo test -p roomlerd --lib -- media_train`). The cells run in real
-time and one at a time (`TURN`, `agents/roomlerd/src/media_train.rs:1307`), and ask
+time and one at a time (`TURN`, `agents/roomlerd/src/media_train.rs:1324`), and ask
 Windows for 1 ms timers. Windows 11 stops honouring that request from a background
 process after a few seconds: on the dev box a probe's 1 ms sleeps took 15.4 ms from its
 sixth second on, and two module runs broke seven and nine cells, every 20 ms cell
 reading a least round trip of 30 to 60 ms with the steps 15.6 ms apart. So each cell
 first takes the timer resolution out of the power throttling's hands
-(`keep_timer_resolution`, `:1508`), as Microsoft documents it for a process that needs
+(`keep_timer_resolution`, `:1525`), as Microsoft documents it for a process that needs
 its timers. In five runs on a Windows box the cells took 75.7 to 76.4 s, 12.5 s of it
 the four noise cells. Paced, the 24 grid cells and the four noise cells took 61.8 to
 63.5 s in four runs, and the nine named cells 16.0 to 19.0 s in five. On the rule before
@@ -3142,9 +3142,10 @@ cargo test -p roomlerd --lib media_train::cells -- --ignored --skip shallow_buff
 
 FR-148 P0, step 4b (#3953). Step 4b runs the train in a real session, at its open, in
 nine steps. **Built so far, and run by no session**: the vendored handles onto the
-association's windows and pacer (4b-1, 4b-2), the task (4b-3), and the task's side of the
-window: its snapshot, its lowering and its restore (4b-4's first part). Nothing a session
-sends, reads or logs changes until 4b-7 and 4b-8 start the task, behind a switch.
+association's windows and pacer (4b-1, 4b-2), the task (4b-3), the task's side of the
+window: its snapshot, its lowering and its restore (4b-4's first part), and the train's line,
+ran or skipped (4b-4's second part). Nothing a session sends, reads or logs changes until 4b-7
+and 4b-8 start the task, behind a switch.
 
 #### The task and its ends
 
@@ -3315,8 +3316,8 @@ grows the association's window while its pacer holds the sender: slow start adds
 window several times the flight it let out (D66). A first frame written into that window would
 leave at once, at the sender's line rate, and once it is written the restore, which needs
 nothing pending or in flight, may never run. So the task hands the association back as it
-found it, or as near as the flight allows, and records what it did for the line, which 4b-4's
-second part writes.
+found it, or as near as the flight allows, and records what it did for the line ("The line",
+below).
 
 **The snapshot.** Once `rc-probe` is open, and before the pacer goes on, `train` takes the
 window's snapshot (`media_probe.rs:1123`): the congestion window, the slow start
@@ -3446,6 +3447,125 @@ from the stop to the span's end (`losses_after_stop` 0 and 0). They take 4a's tu
 
 ```
 cargo test -p roomlerd --lib -- --include-ignored --nocapture --test-threads=1 a_train_that_ends_first_and_drains_is_restored a_budget_stop_with_a_window_out_is_restored_after_it_drains
+```
+
+#### The line
+
+FR-148 P0, step 4b-4's second part (#3953): C11's line, as the rulings amend it (`reset` takes
+`lowered`, and `cwnd_at_handoff` sits beside `losses_after_stop`). **One line a session under
+`open`, ran or skipped**, at INFO: `path train (FR-148 P0, 4b)` (`TRAIN_LINE`,
+`agents/roomlerd/src/media_probe.rs:1315`). **No session writes it yet**: 4b-7's wrappers will
+write their skip lines, and 4b-8's leader the rest, once its task has ended. 4b-5 lands before
+them and fills the fields that print `none` today.
+
+The line is a value before it is a line. `TrainLine` (`media_probe.rs:1418`) holds the
+session's context and the line's form, ran or skipped. The context, `LineContext`
+(`media_probe.rs:1349`), is the caller's: 4b-7's `Entry` and 4b-8's leader fill it with the
+session's id, the pump, the entry (`EntryKind`, `media_probe.rs:1324`: `open`, `spilled` or
+`redispatch`), the carrier, and the two switches the pump read, the in-flight budget's and the
+deadline lane's. `TrainLine::of` (`media_probe.rs:1498`) builds the line from the task's state
+once `run` has returned: one read of the bytes written, and the rest under the state's lock. A
+state with no outcome gives no line, since that is a caller's error. An end before the train's
+first write gives that end's skip line, and any other end a ran line. `TrainLine::skipped`
+(`media_probe.rs:1485`) builds a skip line for the wrappers and the leader. `emit_train`
+(`media_probe.rs:1557`) writes either, and it is the one place where the names and their order
+live.
+
+**The ran line**, in this order. A duration is in whole milliseconds, rounded down.
+
+| Field | Source | Note |
+|---|---|---|
+| `session_id`, `pump`, `entry` | the context | |
+| `ran` | `true` | |
+| `end` | the task's outcome, `End::as_str` | the ends' table, above |
+| `stop` | the reading, `Stop::as_str` | |
+| `low_bps`, `high_bps`, `floor_only`, `unit` | the reading | `unit` is `sctp_payload_bps` (D42; `Unit::word`, `agents/roomlerd/src/media_train.rs:1279`) |
+| `provenance` | the word `probe` | D39: a provenance of its own, and never the floor |
+| `carrier` | the context, `CarrierClass::word` | D31, D42 |
+| `open_path` | O10's classifier (`OpenedBy::of`, `agents/roomlerd/src/media_delivery.rs:1627`) on the gauges read with the snapshot, before the train's first write | `cookie_echo`, `init_ack`, `unknown` or `unread`. Read before the train, it keeps O10's count right: a train that stops on `loss` makes the first media write read `unknown` |
+| `ssthresh_at_start` | the snapshot's threshold | exact: nothing of the train's was sent yet |
+| `rwnd_start` | the gauges read with the snapshot | |
+| `rwnd_min` | 4b-5's read at each step | |
+| `min_rtt_ms`, `rounds`, `duration_ms` | the reading | |
+| `message_len` | `Train::message_len`, in the facts | |
+| `written` | `ProbeState::written` (`agents/roomlerd/src/media_probe.rs:680`): the bytes the task's writes queued | never the reading's `written_bytes`, which counts what the train asked for: at a `ready` stop the last step's bytes were never written |
+| `wire_bytes` | `written`, by the reading's own formula: `media_train::wire_bytes` (`agents/roomlerd/src/media_train.rs:1290`), which the reading's build calls too | the SCTP packets that carry it, once each (D38) |
+| `fast_retransmits`, `t3_expiries` | the reading: from the train's start to its stop | D31 |
+| `trials` | the facts: `(engaged,confirmed,lifted,claimed,refuted,long,grown)` | D68, 4a-3d |
+| `inflight_at_stop`, `pending_at_stop` | the gauges read at the stop | D68 |
+| `losses_after_stop` | `(fast_retransmits,t3_expiries)` from the stop to the span's end | the loss that D35's reason fears on the first frame (C4) |
+| `cwnd_at_handoff` | the window at the first frame's release | ruling C4, item 6 |
+| `reset`, `reset_refusal` | the task's end (the table above) | |
+| `first_frame_after_ms` | the hand-off less the stop: positive after it, negative before it, with no `+` | its size is rounded down, so a frame less than a millisecond before the stop reads `0` (`signed_ms`, `agents/roomlerd/src/media_probe.rs:1668`) |
+| `others_bytes`, `control_wait_max_ms` | 4b-5's: the other streams' bytes beside the train (C2), and the longest a control message waited (C3) | |
+| `budget`, `lane` | the context: the switches the pump read | C6, C7 |
+| `acks`, `ack_gap_max_ms`, `step_gap_max_ms` | 4b-5's (read 2, C12) | |
+| `span_ms` | the span's end less the first write | |
+
+**The skip line** carries `session_id`, `pump`, `entry`, `ran=false`, `why`, `carrier`, `budget`
+and `lane`, in that order, and nothing of the train's: no `end`, `stop` or `reset`. `why` is one
+enum, `Why` (`agents/roomlerd/src/media_probe.rs:1363`):
+
+| `why` | Written by | When |
+|---|---|---|
+| `follower` | the FFmpeg wrapper (4b-7) | the session joined another's pipeline as a follower, and has no pump of its own (D40) |
+| `vp9_444` | the VP9-444 wrapper (4b-7) | libvpx's short open: tens of milliseconds between the association and the first frame (D36, ruling Q9) |
+| `spilled` | the leader (4b-8), from the wrapper's `Entry` | a follower that spilled into a pump of its own (D40) |
+| `redispatch` | the leader (4b-8), from the wrapper's `Entry` | a session re-dispatched into a pump of its own after its shared pipeline closed: no open (ruling Q11) |
+| `stats_path` | the leader (4b-8) | the legacy stats path, where the first frame's signal never fires (D40, ruling Q20) |
+| `mesh_relay` | the leader (4b-8) | the mesh relay carrier (D40, O8) |
+| `carrier_unknown` | the leader (4b-8) | a carrier the class reads as unknown: a mesh path the overlay said nothing about, which may be the relay, or the far end's relay (ruling Q10) |
+| `budget_on` | the leader (4b-8) | the in-flight budget acts on the session: `on`, on a relay (ruling Q6) |
+| `deadline_on` | the leader (4b-8) | the deadline lane is `on` (ruling Q7) |
+| `path_model_off` | the leader (4b-8) | `PATH_MODEL=off`, which forces the probe off (ruling Q8) |
+| `first_frame_first`, `no_association`, `no_channel`, `no_snapshot`, `gone`, `session_end`, `pump_ended` | the task, through `TrainLine::of`, at 4b-8's call | the task ended before the train's first write, and its end is the `why` (`Why::Ended`). The first step always writes, so `stopped` never comes first, and `send_failed` and `send_timeout` need a write |
+
+A hand-off that comes while the first write waits ends the train `first_frame_first` after its
+first write began. That end is a ran line, with `written=0` and `reset=not_tried`.
+
+**`none`** says that a value does not exist, never that it is 0. On a ran line, once `run` has
+returned:
+
+| Field | `none` when |
+|---|---|
+| `stop`, `low_bps`, `floor_only`, `unit`, `rounds`, `duration_ms`, `fast_retransmits`, `t3_expiries` | there is no reading. Only `stopped` carries one, so every other end after the first write has none: `session_end`, `pump_ended`, `send_failed`, `send_timeout`, `gone`, or a `first_frame_first` that came while the first write waited |
+| `high_bps` | no reading, or the reading's own `None`: no round pushed back with a standing queue, the reading is only a floor, or the rate would sit below the low edge |
+| `min_rtt_ms` | no reading, or no sample in it |
+| `cwnd_at_handoff`, `first_frame_after_ms` | no hand-off before the task's end |
+| `reset_refusal` | no refusal recorded: always at `restored` and `not_tried`, at `lowered` when the restore was never tried, and at `skipped_busy` or `gave_up` when the task met none |
+| `rwnd_min`, `others_bytes`, `control_wait_max_ms`, `acks`, `ack_gap_max_ms`, `step_gap_max_ms` | always, until 4b-5 fills them. Their names and places are pinned now, so 4b-5 only fills values, and no session writes the line before it lands |
+| `reset`, `losses_after_stop`, `span_ms` | never. Only a call of `of` between the exit and the task's end would find them unwritten |
+| `ssthresh_at_start`, `rwnd_start`, `message_len`, `wire_bytes`, `trials`, `inflight_at_stop`, `pending_at_stop` | never: the snapshot's facts and the train's are recorded before its first write, and the stop's gauges at the exit, which every end passes through with the pacer on |
+
+**The cost.** One line a session. The ran line the first cell logs, with every field set, is 759
+bytes, its time, level and newline included, and the cell holds it under 1,024. The skip line the
+second cell logs is 188:
+
+```
+2026-11-28T16:19:48.376836Z  INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=ffmpeg-dc entry=open ran=true end=stopped stop=delay low_bps=7663200 high_bps=9216000 floor_only=false unit=sctp_payload_bps provenance=probe carrier=turn_udp open_path=init_ack ssthresh_at_start=1048576 rwnd_start=1048576 rwnd_min=921600 min_rtt_ms=81 rounds=6 duration_ms=1204 message_len=1200 written=114000 wire_bytes=116660 fast_retransmits=0 t3_expiries=0 trials=(1,1,0,1,0,0,0) inflight_at_stop=21600 pending_at_stop=2400 losses_after_stop=(0,1) cwnd_at_handoff=4380 reset=lowered reset_refusal=inflight first_frame_after_ms=219 others_bytes=2404 control_wait_max_ms=12 budget=shadow lane=off acks=57 ack_gap_max_ms=41 step_gap_max_ms=2 span_ms=1576
+2026-11-28T16:19:48.301754Z  INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=ffmpeg-dc entry=open ran=false why=mesh_relay carrier=turn_udp budget=shadow lane=off
+```
+
+**No field can carry an address.** Every value is a number, a tuple of counts, `true` or `false`,
+`none`, the session's id (24 hex digits), or a word. `TrainLine` and its types hold no `String`
+and no `&str`, so every word is a `&'static str` that an enum's `word()` or `as_str()` returns,
+or the constant `probe`, and a host name, an address or a path has nowhere to go (D42: the line
+states the unit and the carrier kind, never an address). A source pin holds that by type. A cell
+checks every value of lines built at the extremes, and with every variant of every word field,
+against the pattern and against its field's closed set.
+
+| Test | Shows |
+|---|---|
+| `media_probe::line_tests::the_train_line_names_its_fields_in_order` | a ran line with every field set: each `name=value` in its order, those names and no other, one line at INFO, under 1,024 bytes |
+| `…::a_skip_line_carries_ran_false_and_its_why` | the ten skip words and the seven ends before the first write: `ran=false why=<word>` after the context, in its order, with no `end`, `stop` or `reset`. A ran line has no `why`. A state whose task ended before its first write gives that end's skip line, and one with no outcome gives no line |
+| `…::no_field_can_carry_an_address` | lines at zero, at the maxima, with no values, with the first frame before the stop and at the edges of its rounding, and with every variant of every word field: each value matches `^(none\|true\|false\|-?[0-9]+\|\([0-9]+(,[0-9]+)*\)\|[0-9a-f]{24}\|[a-z][a-z0-9_-]*)$` and its field's closed set. The line's types name no `String` and no `str` |
+| `…::wire_bytes_is_one_formula` | the reading's `wire_bytes` and the line's agree at three message lengths, and `media_train.rs` spells the formula once, in the function the reading's build calls |
+| `media_probe::tests::the_line_reads_the_state_as_recorded` | on the stand-in: a `budget` stop with bytes out and the hand-off after it gives `reset=lowered`, `reset_refusal=inflight`, the window at the release, the bytes the task wrote and a positive `first_frame_after_ms`. A `ready` stop gives `first_frame_after_ms` of at most 0, and `written` below the reading's `written_bytes`. `first_frame_first` gives a skip line |
+
+The first two print their lines:
+
+```
+cargo test -p roomlerd --lib media_probe::line_tests -- --nocapture --test-threads=1
 ```
 
 ## Path numbers and their provenance (FR-148 P0) — how each was obtained, and how old it is
