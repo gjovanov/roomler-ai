@@ -3934,19 +3934,24 @@ flowchart TD
   environment. On Linux it goes in `/etc/default/roomlerd`, the system unit's
   `EnvironmentFile` (`agents/roomlerd/packaging/linux/roomlerd.service:47`),
   or in a drop-in of the per-user `roomler.service`. On macOS it goes in each
-  half's own launchd plist, under `EnvironmentVariables`
-  (`agents/roomlerd/packaging/macos/com.roomler.daemon.plist:77` for the root
-  daemon, `com.roomler.agent.plist:53` for the person's), since each half
-  reads its own; a package update writes both plists anew
+  half's own launchd plist, under `EnvironmentVariables`, since each half
+  reads its own: the root daemon's
+  (`agents/roomlerd/packaging/macos/com.roomler.daemon.plist:77`) and the
+  person's LaunchAgent's
+  (`agents/roomlerd/packaging/macos/com.roomler.agent.plist:53`). A package
+  update writes both plists anew
   (`agents/roomlerd/packaging/macos/postinstall:433`, `:628`), so set it again
   after one. On Windows `roomlerd set-service-env-var` and `restart-service`
   set it for the `Roomler` service and for its worker: a SystemContext worker
   inherits the service's environment, and one started as the person is handed
   the switch ([FR-156 P1c](fr/FR-156-update-never-cuts-live-work-by-surprise.md#kill-switches),
-  `start_handing_on`, `crates/tunnel-core/src/env.rs:348`), so the 2223 server
-  and the worker's count agree. A machine-wide value reaches the person's
-  worker at its next start, but the service and a SystemContext worker only
-  after a reboot. A Fleet RPC command for as long as
+  `worker_switches`, `crates/tunnel-core/src/env.rs:323`), so the 2223 server
+  and the worker's count agree. If the worker cannot be started with it, it
+  is started without it, and the service's log says so in a WARN that names
+  FR-156 P1c. A machine-wide value reaches the service and a SystemContext
+  worker only after a reboot; the person's worker reads one at its next start
+  where the service reads none, since a value the service reads is the one
+  handed on. A Fleet RPC command for as long as
   it runs, 5 min at most, counted by the exec engine for each run
   (`agents/roomlerd/src/exec.rs:2350`); a command an SSH session runs
   belongs to that connection and is not counted twice. On a Windows device

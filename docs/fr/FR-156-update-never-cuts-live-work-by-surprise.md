@@ -392,9 +392,9 @@ On Windows each process reads its own environment, and the service hands each of
 it starts as the person (P1c). The list is `tunnel_core::env::LIVE_WORK_SWITCHES`, which P2–P4 extend, and
 `worker_switches` hands each one on with the value the service's own `flag` reads, through `node_env`. So
 `roomlerd set-service-env-var`, with `roomlerd restart-service` after it, sets one for both. A machine-wide value
-reaches the person's worker at its next start, but the service and a SystemContext worker only after a reboot. A
-start that hands the switches on and fails is followed by today's start, with a WARN that says so
-(`start_handing_on`).
+reaches the service and a SystemContext worker only after a reboot. The person's worker reads one at its next start
+where the service reads none, since a value the service reads is the one handed on. A start that hands the switches
+on and fails is followed by today's start, with a WARN that says so (`start_handing_on`).
 
 ### Security
 
@@ -505,8 +505,8 @@ rule.
 |---|---|---|---|
 | P0 | this spec and its row in `docs/fr/README.md` | none | this pull request |
 | P1 | proven liveness: the keepalives and the read stamp, the connections' registry and its window; the flows' stamps, the process-wide list and the SOCKS front's counting copy; `Busy.tunnel_flows`, `LiveWorkInfo.tunnel_flows` and the helper's mapping; S1–S4, T1–T3, B1, U1, H1, L1 | `ROOMLERD_LIVE_WORK_PROOF=0` | PR [#4523](https://github.com/gjovanov/roomler-ai/pull/4523), not yet field-verified |
-| P1c | the Windows service hands the live-work switch it reads to the worker it starts as the person, and starts it as before if that fails; P1c-1–P1c-11 | the old binary (no switch of its own) | PR [#4588](https://github.com/gjovanov/roomler-ai/pull/4588) |
 | P1b | D4: #4457's hold retired or kept, once F1 is GREEN on Windows and Linux | the hold's own code, kept until then | — |
+| P1c | the Windows service hands the live-work switch it reads to the worker it starts as the person, and starts it as before if that fails; P1c-1–P1c-11 | the old binary (no switch of its own) | PR [#4588](https://github.com/gjovanov/roomler-ai/pull/4588) |
 | P2 | the push's deadline: the wire, the daemon's push arm, the wedge rule on every path and the cap, the Mac helper's deadline rule, the server's routes and the row's report, the dashboard; W1–W14 | `ROOMLERD_UPDATE_DEADLINE=0`; `rc.update_wait` | — |
 | P3 | the notice and the update end: the arm, the viewer's countdown and its retry rule, the host's surfaces, SSH's line and disconnect with the Windows carry's frame, the Mac's verb, the hub's `update` limit and its announcement; N1–N8 | `ROOMLERD_UPDATE_NOTICE=0`; `rc.update_end` | — |
 | P4 | the rejoin: the viewer's pause and `continues`, the server's admission, the device's record and consent as D3 decides, the audit's link, the maximum length; R1–R4 | `ROOMLERD_UPDATE_REJOIN=0`; `rc.update_rejoin` | — |

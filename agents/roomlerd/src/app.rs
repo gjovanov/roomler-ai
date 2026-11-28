@@ -842,8 +842,8 @@ enum Command {
     /// uninstall removes it; an update decides the SystemContext switch itself.
     ///
     /// The service and a SystemContext worker read every entry; a worker the service starts as
-    /// the person reads only FR-156's live-work switches from it (P1c). Typical use:
-    /// `set-service-env-var --name ROOMLERD_VP9_FPS --value 60`, then `restart-service`.
+    /// the person reads only FR-156's live-work switches from it (P1c). On a SystemContext
+    /// host, say: `set-service-env-var --name ROOMLERD_VP9_FPS --value 60`, then `restart-service`.
     #[command(name = "set-service-env-var")]
     SetServiceEnvVar {
         /// Env var name (e.g. `ROOMLERD_VP9_FPS`,
