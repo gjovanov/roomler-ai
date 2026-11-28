@@ -702,10 +702,6 @@ mod tests {
     /// `take_flow` rendezvous yields the stream and the bytes arrive.
     /// Covers BOTH rendezvous orderings via the stash + waiter paths.
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn agent_quic_rendezvous_delivers_authed_flow() {
         let session_id = ObjectId::new();
         let token = "session-token-xyz";
