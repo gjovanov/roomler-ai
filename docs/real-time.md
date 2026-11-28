@@ -394,8 +394,8 @@ sequenceDiagram
   for the members-only rooms only, `room_members` by `$in` lists of their orgs, the rooms and
   the people, the three fields `RoomDao::is_member` names
   (`crates/services/src/dao/room.rs:565`), served by the unique `(room_id, user_id)` index
-  (`crates/modules/chat/src/lib.rs:240`) with the org checked on the rows it fetches, or by
-  `(user_id, tenant_id)` (`:241`); no index is new. Each query has a projection and reads the
+  (`crates/modules/chat/src/lib.rs:276`) with the org checked on the rows it fetches, or by
+  `(user_id, tenant_id)` (`:260`); no index is new. Each query has a projection and reads the
   primary whatever the connection string says (`seat_check.rs:951`), so a person added a
   moment ago reads as a member, as the join's own gate read them; all three together within
   `READ_TIMEOUT` = 5 s (`:117`). A pod with 300 seats in 20 rooms makes three indexed queries
@@ -889,7 +889,7 @@ more packets than one worker carries without it.
 
 **Reading it.** `GET /api/cluster/status` gains `local.media_video_paused` — the video
 consumers held back by their viewers' views, never the owner's FR-30 pause
-(`crates/api/src/cluster/metrics.rs:98`, from `MediaGauges::video_paused_total`,
+(`crates/api/src/cluster/metrics.rs:100`, from `MediaGauges::video_paused_total`,
 `crates/modules/conference/src/lib.rs:128`) — and each row of `media_rooms_detail` its
 `video_paused`. With `RUST_LOG=roomler_ai_mod_conference=debug` every applied report logs
 `view applied` with `resumed` and `paused` counts. What this lever buys in packets, and the
@@ -918,7 +918,7 @@ tag is a deliberate wire break.
 | Relay / DERP | `rc:relay.regions` · `.probe_report` · `.derp_ticket_request`/`.derp_ticket` | Multi-region PoP selection + ticket auth for standalone DERP relays |
 | Fleet RPC | `rc:rpc.exec` · `.cancel` · `.result` · `.request` · `.response` | Remote command execution over the control WS (see [fleet-rpc.md](fleet-rpc.md)) — capability-gated via `AgentCaps.rpc` |
 | Overlay key rotation | `rc:agent.key_rotate` → `rc:agent.key_rotated` | An **order** to re-mint the device's overlay key, never a delivery: the order carries no key material (test-locked), the report carries public keys only and is sent on every outcome, refusals included, then re-sent on the next session (see [overlay-key-rotation.md](overlay-key-rotation.md)) — capability-gated via `AgentCaps.rpc` (`key-rotate`), never sent blind |
-| Retired with FR-90 (FR-137) | `rc:hive.*` · `rc:vault.*` · `rc:knowhow.*`, and the user socket's `hive:*` | **Reserved, never reused.** A 0.4.199 agent, or a tab opened before FR-90 was parked, still sends and expects frames under them, so a new tag named into one would feed a build that means something else by it. The same holds for FR-90's 21 `RpcCap` spellings, which such an agent keeps advertising and which match by equality, and for the module ids `hive`, `vault`, `knowhow`. The lists are `RETIRED_RPC_VERBS` (`crates/remote_control/src/models.rs:1327`), `RETIRED_RC_TAG_FAMILIES` (`:1356`), `RETIRED_USER_WS_NAMESPACES` (`:1361`) and `RETIRED_MODULE_IDS` (`:1365`), locked by `retired_rpc_verbs_are_never_reused` (`:8974`), `retired_wire_families_and_module_ids_are_never_reused` (`:9043`) and a frozen 0.4.199 hello (`a_0_4_199_hello_with_the_retired_words_still_parses`, `crates/remote_control/src/signaling.rs:5325`). The checklist: [retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137) |
+| Retired with FR-90 (FR-137) | `rc:hive.*` · `rc:vault.*` · `rc:knowhow.*`, and the user socket's `hive:*` | **Reserved, never reused.** A 0.4.199 agent, or a tab opened before FR-90 was parked, still sends and expects frames under them, so a new tag named into one would feed a build that means something else by it. The same holds for FR-90's 21 `RpcCap` spellings, which such an agent keeps advertising and which match by equality, and for the module ids `hive`, `vault`, `knowhow`. The lists are `RETIRED_RPC_VERBS` (`crates/remote_control/src/models.rs:1327`), `RETIRED_RC_TAG_FAMILIES` (`:1356`), `RETIRED_USER_WS_NAMESPACES` (`:1361`) and `RETIRED_MODULE_IDS` (`:1365`), locked by `retired_rpc_verbs_are_never_reused` (`:8980`), `retired_wire_families_and_module_ids_are_never_reused` (`:9049`) and a frozen 0.4.199 hello (`a_0_4_199_hello_with_the_retired_words_still_parses`, `crates/remote_control/src/signaling.rs:5325`). The checklist: [retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137) |
 
 ### Remote-desktop session setup
 
@@ -1064,7 +1064,7 @@ INFO roomler_ai_mod_fleet::socket: remote-control agent WS disconnected agent_id
 ```
 
 Each exit of the read loop (`socket.rs:581`) breaks with a `SocketEnd`
-(`crates/modules/fleet/src/socket_end.rs:25`), so an exit added later does not compile
+(`crates/modules/fleet/src/socket_end.rs:33`), so an exit added later does not compile
 until it names its cause. `cause` is always on the line. Every other field appears only
 with the cause it belongs to, so the line never carries a field that means nothing for
 its end. Before #3517 the line carried the agent id alone, and a close frame or a reset
@@ -1107,7 +1107,7 @@ read-loop`, carries the same `by`.
 | `rotated` | the device's token rotated (FR-155), and this connection was admitted below the new generation (`Hub::end_below_generation`, `crates/modules/fleet/src/hub/rotation.rs:244`): on the pod the rotation reached, on another through the control channel's `end_below_generation` (`ctrl.rs:284`), or, while the rotation is on, in any pod's own check of its entries against their rows' generations, once a period of `rc.presence_sweep_secs` (`generation_check::run`, `crates/modules/fleet/src/generation_check.rs:57`, FR-155 P1c). Nothing is sent to the device first |
 | `unknown` | a cancel with no trigger recorded. Nothing fires one today |
 
-`kind`, for `cause=error` (`error_kind`, `socket_end.rs:138`):
+`kind`, for `cause=error` (`error_kind`, `socket_end.rs:184`):
 
 | `kind` | what the transport under the socket said |
 |---|---|
@@ -1134,6 +1134,18 @@ so it gets no disconnect line. The hello wait (`read_next_rc`, `socket.rs:1402`)
 how it ended on its own warn line, `agent opened WS without rc:agent.hello — closing`,
 with the same `cause`, `code`, `reason`, `kind` and `error`. Before #3517 that line read
 `other=None` for every end.
+
+One end before the hello is expected, and writes no warning (FR-22 P5a). At a network
+change a device opens a replacement control socket beside the one it has, up to the
+upgrade's answer, and says no hello on it. When it does not need the replacement, because
+the socket it had answered first, it closes it with the reason `handover-probe-unused`
+(`UNUSED_HANDOVER_PROBE`, `crates/remote_control/src/ws_close.rs:18`). That end is one
+debug line, `agent WS closed before its hello: an unused hand-over probe`, with `cause`,
+`code` and `reason`, under the same target as the warning
+(`SocketEnd::log_before_hello`, `crates/modules/fleet/src/socket_end.rs:152`). The reason
+is compared whole, so a text that only starts like it is still the warning. ⚠️ Until a
+daemon that sends the probe is released, no device closes with that reason, and the debug
+line never appears.
 
 **At the registration (FR-155).** A socket refused at its registration registered nothing
 either, and gets no disconnect line; its own line says why. `refusing agent WS: below the

@@ -9,9 +9,18 @@
 //! [`RoomDao::join_participant`], [`RoomDao::leave`]), and a new room is
 //! stored at 0 because its creator's join counts them. Before #4409 a new
 //! room was stored at 1 as well, so every room made until then reads one
-//! ahead. [`MemberCountRepair::pass`] sets each room's count to its rows;
-//! chat runs one pass at every boot of every pod (`room-member-count`, a
-//! startup job that is not leader-gated).
+//! ahead. [`MemberCountRepair::pass`] sets each room's count to its rows, in
+//! SWEEPS over every room, each sweep made of bounded passes. Chat runs passes
+//! on two clocks, neither of them leader-gated:
+//!
+//! - at every boot of every pod, one pass (`room-member-count`, a startup
+//!   job): it goes on with a sweep under way, or begins one at the first room;
+//! - on every pod's periodic job (`room-member-count-sweep`, every [`TICK`],
+//!   #4609), one pass whenever [`MemberCountRepair::due`]: a sweep is under
+//!   way, or the last one finished more than [`RESWEEP`] ago. So a sweep that a
+//!   pass's cap or budget stopped finishes without waiting for a deploy, and a
+//!   count a lost join or leave left one off is set right within a day, boots
+//!   or not.
 //!
 //! A pass is bounded, and it ends with the same rows when it runs twice or on
 //! two pods at once, beside a pod that is serving joins and leaves:
@@ -19,8 +28,9 @@
 //! - It reads rooms in `_id` order, [`BATCH`] at a time with only `_id` and
 //!   `member_count`. It stops after [`CAP`] rooms, or at the first batch
 //!   boundary past [`BUDGET`]. A pass that stops early leaves the last room of
-//!   the last batch it finished in the `locks` document [`CURSOR`], and the
-//!   next pass begins after it; the pass that reaches the last room removes it.
+//!   the last batch it finished as `after` in the `locks` document [`CURSOR`],
+//!   and the next pass begins after it; the pass that reaches the last room
+//!   removes `after` and stamps `swept_at`, when the sweep finished.
 //! - It counts a batch's member rows with one `$group` on `room_id`, after it
 //!   has read the batch's counts.
 //! - It writes only where a count differs from the rows, only
@@ -70,8 +80,13 @@ pub const BATCH: usize = 500;
 pub const CAP: usize = 20_000;
 /// A pass starts no new batch after this long.
 pub const BUDGET: Duration = Duration::from_secs(10);
-/// The `locks` document that holds where a pass that stopped early stopped.
+/// The `locks` document that holds where a pass that stopped early stopped,
+/// and when the last sweep finished.
 pub const CURSOR: &str = "room_member_count";
+/// How often each pod asks whether a pass is due.
+pub const TICK: Duration = Duration::from_secs(10 * 60);
+/// A finished sweep is begun again after this long.
+pub const RESWEEP: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What one pass did: the counts its one log line carries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -182,10 +197,28 @@ impl MemberCountRepair {
         }
         if out.more {
             self.keep_cursor(after).await?;
-        } else if started_after.is_some() {
+        } else {
             self.keep_cursor(None).await?;
         }
         Ok(out)
+    }
+
+    /// A pass is due at `now`: a sweep is under way (a pass stopped early), no
+    /// sweep ever finished, or the last one finished [`RESWEEP`] or more ago.
+    pub async fn due(&self, now: DateTime) -> DaoResult<bool> {
+        let held = self.locks.find_one(doc! { "_id": CURSOR }).await?;
+        let Some(held) = held else {
+            return Ok(true);
+        };
+        // Anything as `after`, an id or what a hand left there: a pass is due,
+        // and it begins at the first room unless it is an id.
+        if held.contains_key("after") {
+            return Ok(true);
+        }
+        Ok(match held.get_datetime("swept_at") {
+            Ok(at) => now.timestamp_millis() - at.timestamp_millis() >= RESWEEP.as_millis() as i64,
+            Err(_) => true,
+        })
     }
 
     /// Set `member_count` to `rows` in each room of `ids` that still holds
@@ -243,8 +276,16 @@ impl MemberCountRepair {
                     .upsert(true)
                     .await?;
             }
+            // The sweep finished: no sweep under way, and when it finished
+            // (what `due` reads).
             None => {
-                self.locks.delete_one(doc! { "_id": CURSOR }).await?;
+                self.locks
+                    .update_one(
+                        doc! { "_id": CURSOR },
+                        doc! { "$unset": { "after": "" }, "$set": { "swept_at": DateTime::now() } },
+                    )
+                    .upsert(true)
+                    .await?;
             }
         }
         Ok(())
@@ -254,7 +295,7 @@ impl MemberCountRepair {
 /// `db`'s collection `name`, reading the primary whatever the connection
 /// string prefers: a `readPreference` in it moves `db`'s default, and the
 /// collection would inherit it. Its write and read concerns stay `db`'s.
-fn on_the_primary(db: &Database, name: &str) -> Collection<Document> {
+pub(super) fn on_the_primary(db: &Database, name: &str) -> Collection<Document> {
     db.collection_with_options(
         name,
         CollectionOptions::builder()
@@ -266,7 +307,7 @@ fn on_the_primary(db: &Database, name: &str) -> Collection<Document> {
 /// A stored count as a whole number: an integer, or a double with no fraction.
 /// Anything else (missing, a fraction, a string) is no count, so it differs
 /// from every number of rows and a pass sets it.
-fn count_of(v: Option<&Bson>) -> Option<i64> {
+pub(super) fn count_of(v: Option<&Bson>) -> Option<i64> {
     match v? {
         Bson::Int32(n) => Some(i64::from(*n)),
         Bson::Int64(n) => Some(*n),
