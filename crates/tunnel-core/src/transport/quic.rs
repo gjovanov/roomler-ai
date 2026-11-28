@@ -1078,9 +1078,11 @@ mod tests {
     /// on this platform and that the flow_id preamble correlates.
     #[tokio::test(flavor = "multi_thread")]
     async fn quic_loopback_flow_roundtrips_4mib() {
-        let (server, fingerprint) = QuicPeer::server(loopback()).expect("server endpoint");
+        let (server, fingerprint) =
+            QuicPeer::server_with(loopback(), QuicSocket::Loopback).expect("server endpoint");
         let server_addr = server.local_addr().unwrap();
-        let client = QuicPeer::client(loopback(), &fingerprint).expect("client endpoint");
+        let client = QuicPeer::client_with(loopback(), &fingerprint, QuicSocket::Loopback)
+            .expect("client endpoint");
 
         let srv = tokio::spawn(async move {
             let conn = server.accept().await.expect("incoming").expect("handshake");
@@ -1198,7 +1200,8 @@ mod tests {
             ("new", vec![ALPN.to_vec()]),
             ("legacy", vec![ALPN_LEGACY.to_vec()]),
         ] {
-            let (server, fingerprint) = QuicPeer::server(loopback()).expect("server endpoint");
+            let (server, fingerprint) =
+                QuicPeer::server_with(loopback(), QuicSocket::Loopback).expect("server endpoint");
             let server_addr = server.local_addr().unwrap();
             let srv = tokio::spawn(async move {
                 server
@@ -1208,7 +1211,7 @@ mod tests {
                     .expect("handshake must complete")
             });
 
-            let mut endpoint = Endpoint::client(loopback()).expect("client endpoint");
+            let mut endpoint = loopback_endpoint(loopback(), None).expect("client endpoint");
             endpoint.set_default_client_config(
                 build_client_config_with_alpn(&fingerprint, offered).expect("client config"),
             );
@@ -1234,7 +1237,8 @@ mod tests {
     /// this by name; so would a server that quietly preferred its legacy arm.
     #[tokio::test]
     async fn the_default_client_settles_on_the_current_alpn() {
-        let (server, fingerprint) = QuicPeer::server(loopback()).expect("server endpoint");
+        let (server, fingerprint) =
+            QuicPeer::server_with(loopback(), QuicSocket::Loopback).expect("server endpoint");
         let server_addr = server.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             server
@@ -1244,7 +1248,8 @@ mod tests {
                 .expect("handshake must complete")
         });
 
-        let client = QuicPeer::client(loopback(), &fingerprint).expect("client endpoint");
+        let client = QuicPeer::client_with(loopback(), &fingerprint, QuicSocket::Loopback)
+            .expect("client endpoint");
         let conn = client.connect(server_addr).await.expect("connect");
         assert_eq!(negotiated_alpn(&conn), "roomlerd-quic-v1", "client side");
 
@@ -1262,11 +1267,13 @@ mod tests {
     /// thing standing between us and trusting an impostor at that IP).
     #[tokio::test(flavor = "multi_thread")]
     async fn quic_wrong_fingerprint_is_rejected() {
-        let (server, _real_fp) = QuicPeer::server(loopback()).expect("server endpoint");
+        let (server, _real_fp) =
+            QuicPeer::server_with(loopback(), QuicSocket::Loopback).expect("server endpoint");
         let server_addr = server.local_addr().unwrap();
         // Pin a bogus (but well-formed) fingerprint.
         let bogus = hex::encode([0x11u8; 32]);
-        let client = QuicPeer::client(loopback(), &bogus).expect("client endpoint");
+        let client = QuicPeer::client_with(loopback(), &bogus, QuicSocket::Loopback)
+            .expect("client endpoint");
 
         tokio::spawn(async move {
             // Server may or may not see the attempt; just keep it alive.
@@ -1293,9 +1300,9 @@ mod tests {
         use tokio::net::{TcpListener, TcpStream};
 
         // QUIC connection (client dials, agent accepts).
-        let (server, fp) = QuicPeer::server(loopback()).unwrap();
+        let (server, fp) = QuicPeer::server_with(loopback(), QuicSocket::Loopback).unwrap();
         let server_addr = server.local_addr().unwrap();
-        let client = QuicPeer::client(loopback(), &fp).unwrap();
+        let client = QuicPeer::client_with(loopback(), &fp, QuicSocket::Loopback).unwrap();
         let agent_accept = tokio::spawn(async move { server.accept().await.unwrap().unwrap() });
         let client_conn = client.connect(server_addr).await.unwrap();
         let agent_conn = agent_accept.await.unwrap();
@@ -1363,9 +1370,9 @@ mod tests {
         use std::time::Duration;
         use tokio::net::{TcpListener, TcpStream};
 
-        let (server, fp) = QuicPeer::server(loopback()).unwrap();
+        let (server, fp) = QuicPeer::server_with(loopback(), QuicSocket::Loopback).unwrap();
         let server_addr = server.local_addr().unwrap();
-        let client = QuicPeer::client(loopback(), &fp).unwrap();
+        let client = QuicPeer::client_with(loopback(), &fp, QuicSocket::Loopback).unwrap();
         let exit_accept = tokio::spawn(async move { server.accept().await.unwrap().unwrap() });
         let client_conn = client.connect(server_addr).await.unwrap();
         let exit_conn = exit_accept.await.unwrap();
@@ -1443,9 +1450,9 @@ mod tests {
         });
 
         // QUIC pair + one flow stream.
-        let (server, fp) = QuicPeer::server(loopback()).unwrap();
+        let (server, fp) = QuicPeer::server_with(loopback(), QuicSocket::Loopback).unwrap();
         let server_addr = server.local_addr().unwrap();
-        let client = QuicPeer::client(loopback(), &fp).unwrap();
+        let client = QuicPeer::client_with(loopback(), &fp, QuicSocket::Loopback).unwrap();
         let agent_accept = tokio::spawn(async move { server.accept().await.unwrap().unwrap() });
         let client_conn = client.connect(server_addr).await.unwrap();
         let agent_conn = agent_accept.await.unwrap();
@@ -1485,9 +1492,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn quic_token_auth_accepts_matching() {
-        let (server, fp) = QuicPeer::server(loopback()).unwrap();
+        let (server, fp) = QuicPeer::server_with(loopback(), QuicSocket::Loopback).unwrap();
         let addr = server.local_addr().unwrap();
-        let client = QuicPeer::client(loopback(), &fp).unwrap();
+        let client = QuicPeer::client_with(loopback(), &fp, QuicSocket::Loopback).unwrap();
         let srv = tokio::spawn(async move {
             let conn = server.accept().await.unwrap().unwrap();
             server_authenticate(&conn, "sekret-token").await
@@ -1503,9 +1510,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn quic_token_auth_rejects_mismatch() {
-        let (server, fp) = QuicPeer::server(loopback()).unwrap();
+        let (server, fp) = QuicPeer::server_with(loopback(), QuicSocket::Loopback).unwrap();
         let addr = server.local_addr().unwrap();
-        let client = QuicPeer::client(loopback(), &fp).unwrap();
+        let client = QuicPeer::client_with(loopback(), &fp, QuicSocket::Loopback).unwrap();
         let srv = tokio::spawn(async move {
             let conn = server.accept().await.unwrap().unwrap();
             server_authenticate(&conn, "the-right-token").await
