@@ -28,7 +28,10 @@
 //     `allowDiskUse: false`;
 //   - an index-backed `$match` and `$sort` on `created_at`, then streaming stages
 //     only, so the server holds no result set;
-//   - only the matching lines leave the server, and only the record's fields of them.
+//   - only the matching lines leave the server, and only the record's fields of them;
+//   - a day's read ends one race past `MAX_RACES_A_DAY`, and the read then STOPS and
+//     says so: a daemon writing records without end is a finding of its own, and a
+//     day read short would be a verdict over part of it.
 // ⚠️ Never a `$text` phrase: its index scan is an OR over the phrase's words, and
 // "control" alone pulls most of the collection through the cache (§5 of that doc).
 //
@@ -40,6 +43,11 @@
 // today's rule ends its connection, at about 20 s. A look later than 5 s leaves less
 // than the bar's 15 s to see an answer in. `cut-short` counts those hand-overs, and a
 // wrong one among them may read as right.
+//
+// A control loop is a device's row and the org's label on the record. A daemon
+// uploads its whole log on one row, its first enrollment's, so the row names the
+// device and the label names the loop. Never the host name's hash: two devices that
+// share a host name (clones, or an image's default) would read as one loop.
 //
 // The agent's test `the_reader_reads_the_record_the_daemon_writes` pins this file's
 // phrase, its field names and its three rule constants to the daemon's own.
@@ -56,6 +64,15 @@ const SETTLES_WITHIN_MS = 35000;
 const BAR_WRONG_ONE_IN = 20;
 const BAR_PER_LOOP = 3;
 const BAR_WINDOW_MS = 600000;
+// The most races one day's read takes. A loop starts one a minute at the most, so
+// this is some seventy loops racing through a whole day without a pause.
+const MAX_RACES_A_DAY = 100000;
+const AGENT_ROWS_A_READ = 500;
+// What a race's device is counted under: its row, and the host name's hash only for
+// a batch that names no row.
+function keyOf(agent, host) {
+  return agent !== '-' ? agent : host || '-';
+}
 // A stored int64 reaches mongosh as a Long, which no arithmetic reads.
 function num(x) {
   if (x === null || x === undefined) return null;
@@ -198,6 +215,7 @@ function pipelineFor(t0, t1, env, oid) {
     { $project: { _id: 0, a: '$agent_id', v: '$agent_version', h: '$host_id_hash', lines: { $filter: { input: '$lines', as: 'l', cond: { $regexMatch: { input: { $ifNull: ['$$l.msg', ''] }, regex: '^' + PHRASE } } } } } },
     { $unwind: '$lines' },
     { $project: { a: 1, v: 1, h: 1, t: '$lines.ts', f: fields } },
+    { $limit: MAX_RACES_A_DAY + 1 },
   ];
 }
 
@@ -230,8 +248,12 @@ function mongoMain() {
     let n = 0;
     coll.aggregate(pipelineFor(t0, Math.min(t0 + DAY, window.until), env, (hex) => ObjectId(hex)), { maxTimeMS: 240000, allowDiskUse: false }).forEach((row) => {
       n++;
+      if (n > MAX_RACES_A_DAY) {
+        print('OUT STOPPED day ' + new Date(t0).toISOString().slice(0, 16) + ' holds over ' + MAX_RACES_A_DAY + ' races: not read, and no verdict. Narrow it with HANDOVER_TENANT or HANDOVER_AGENTS and find what writes them');
+        throw new Error('over ' + MAX_RACES_A_DAY + ' races in one day');
+      }
       const a = row.a ? row.a.toHexString() : '-';
-      rows.push({ t: new Date(row.t), a, k: row.h || a, v: row.v || '-', c: 'unknown', f: row.f || {} });
+      rows.push({ t: new Date(row.t), a, k: keyOf(a, row.h), v: row.v || '-', c: 'unknown', f: row.f || {} });
     });
     print('OUT day ' + new Date(t0).toISOString().slice(0, 16) + ' ' + n + ' races in ' + (Date.now() - started) + ' ms');
   }
@@ -239,9 +261,12 @@ function mongoMain() {
   // What the devices behind those records are, as their rows say it.
   const ids = [...new Set(rows.map((r) => r.a).filter((a) => a !== '-'))];
   const classes = {};
-  database.getCollection('agents').find({ _id: { $in: ids.map((id) => ObjectId(id)) } }, { os: 1, ephemeral: 1 }).limit(1000).maxTimeMS(60000).forEach((row) => {
-    classes[row._id.toHexString()] = String(row.os || 'unknown').toLowerCase() + (row.ephemeral ? '+ephemeral' : '');
-  });
+  for (let i = 0; i < ids.length; i += AGENT_ROWS_A_READ) {
+    const some = ids.slice(i, i + AGENT_ROWS_A_READ).map((id) => ObjectId(id));
+    database.getCollection('agents').find({ _id: { $in: some } }, { os: 1, ephemeral: 1 }).limit(AGENT_ROWS_A_READ).maxTimeMS(60000).forEach((row) => {
+      classes[row._id.toHexString()] = String(row.os || 'unknown').toLowerCase() + (row.ephemeral ? '+ephemeral' : '');
+    });
+  }
   rows.forEach((r) => {
     r.c = classes[r.a] || 'unknown';
   });
@@ -280,7 +305,7 @@ const RACES = [
 ];
 
 function fixtureRows(races) {
-  return races.map(([d, secs, f]) => ({ t: new Date(T0 + secs * 1000), a: DEVICES[d].id, k: DEVICES[d].host || DEVICES[d].id, v: DEVICES[d].v, c: DEVICES[d].c, f }));
+  return races.map(([d, secs, f]) => ({ t: new Date(T0 + secs * 1000), a: DEVICES[d].id, k: keyOf(DEVICES[d].id, DEVICES[d].host), v: DEVICES[d].v, c: DEVICES[d].c, f }));
 }
 
 // The invented races as `agent_logs` batches, one a race, stamped from `base`.
@@ -343,6 +368,12 @@ function selfTest() {
   check('634 s is inside', lineOf(four(634), 'bar-2 ').split(': ').pop(), 'FAILS');
   check('635 s is outside', lineOf(four(635), 'bar-2 ').split(': ').pop(), 'HOLDS');
 
+  // A loop is a device's row and an org's label. Two devices that share a host name are two loops: two hand-overs each hold, where their sum would fail.
+  const twins = ['e', 'f'].flatMap((d) => [0, 200].map((s) => ({ t: new Date(T0 + s * 1000), a: d.repeat(24), k: keyOf(d.repeat(24), 'one-host-name'), v: '0.4.241', c: 'linux', f: one(0, false)[2] })));
+  check('two devices with one host name are two loops', lineOf(fold(twins, WINDOW), 'bar-2 ').split(': ').pop(), 'HOLDS');
+  check('a device is its row', keyOf(a, 'one-host-name'), a);
+  check('a batch with no row is its host', keyOf('-', 'one-host-name') + ' ' + keyOf('-', ''), 'one-host-name -');
+
   const none = fold([], WINDOW);
   check('no race, no verdict 1', lineOf(none, 'bar-1 '), 'bar-1 wrong 0 of 0 hand-overs, at most 1 in 20: NO VERDICT (no hand-over)');
   check('no race, no verdict 2', lineOf(none, 'bar-2 '), 'bar-2 most hand-overs by one loop in 635 s: 0, at most 3: NO VERDICT (no hand-over)');
@@ -351,7 +382,8 @@ function selfTest() {
   const day = pipelineFor(T0, T0 + DAY, {}, hex);
   check('a day is matched by store time alone', JSON.stringify(day[0]), JSON.stringify({ $match: { created_at: { $gte: new Date(T0), $lt: new Date(T0 + DAY) } } }));
   check('and read in the index order', JSON.stringify(day[1]), '{"$sort":{"created_at":1}}');
-  check('no text search and no limit', String(JSON.stringify(day).includes('$text') || JSON.stringify(day).includes('$limit')), 'false');
+  check('no text search', String(JSON.stringify(day).includes('$text')), 'false');
+  check('a day ends one race past the cap, which the read refuses', JSON.stringify(day[day.length - 1]), '{"$limit":' + (MAX_RACES_A_DAY + 1) + '}');
   check('the filter is anchored on the phrase', day[2].$project.lines.$filter.cond.$regexMatch.regex, '^control socket hand-over, shadow');
   check('only the record fields leave', Object.keys(day[4].$project.f).join(','), FIELDS.join(','));
   const narrowed = pipelineFor(T0, T0 + DAY, { HANDOVER_TENANT: 't', HANDOVER_AGENTS: 'x,y' }, hex)[0].$match;

@@ -33,9 +33,15 @@ use crate::session_media_plan_tests::Logged;
 
 const HANDOVER: &str = "rc:agent.handover";
 
-/// What the server says in the first `quiet` after a hello with these verbs:
-/// every frame's JSON.
-async fn said_after_hello(app: &TestApp, token: &str, rpc: &[&str]) -> Vec<Value> {
+/// How long a hello's answer may take on a loaded runner: the server writes
+/// the device's row between the hello and what it says next.
+const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+
+/// What the server says after a hello with these verbs: every frame's JSON,
+/// until none comes for `quiet`. Where the hand-over's message is `awaited`,
+/// the read first waits for it as long as [`ANSWER_WITHIN`], so a slow answer
+/// is not read as none. The quiet after it then shows it was said once.
+async fn said_after_hello(app: &TestApp, token: &str, rpc: &[&str], awaited: bool) -> Vec<Value> {
     let mut ws = open_agent_socket(app, token).await;
     let hello = json!({
         "t": "rc:agent.hello",
@@ -58,14 +64,23 @@ async fn said_after_hello(app: &TestApp, token: &str, rpc: &[&str]) -> Vec<Value
         .expect("send hello");
     let mut out = Vec::new();
     let quiet = Duration::from_millis(700);
-    while let Ok(Some(Ok(frame))) = tokio::time::timeout(quiet, ws.next()).await {
+    let by = tokio::time::Instant::now() + ANSWER_WITHIN;
+    loop {
+        let told = out.iter().any(|f: &Value| f["t"] == HANDOVER);
+        let read = if awaited && !told {
+            tokio::time::timeout_at(by, ws.next()).await
+        } else {
+            tokio::time::timeout(quiet, ws.next()).await
+        };
+        let Ok(Some(Ok(frame))) = read else {
+            return out;
+        };
         if let Message::Text(text) = frame
             && let Ok(v) = serde_json::from_str::<Value>(&text)
         {
             out.push(v);
         }
     }
-    out
 }
 
 /// The levels the server named, one per `rc:agent.handover` frame.
@@ -88,12 +103,13 @@ async fn a_device_that_asks_is_told_the_servers_level_and_no_other_is() {
 
     // It asks: one message, with the setting's level.
     let (_asks, asks_token) = enroll(&app, &seeded, "mach-fr22-asks").await;
-    let frames = said_after_hello(&app, &asks_token, &["ws-handover"]).await;
+    let frames = said_after_hello(&app, &asks_token, &["ws-handover"], true).await;
     assert_eq!(levels(&frames), ["shadow"], "told once: {frames:?}");
 
     // It asks among other verbs: the same.
     let (_both, both_token) = enroll(&app, &seeded, "mach-fr22-both").await;
-    let frames = said_after_hello(&app, &both_token, &["exec", "ws-handover", "rc-resume"]).await;
+    let verbs = ["exec", "ws-handover", "rc-resume"];
+    let frames = said_after_hello(&app, &both_token, &verbs, true).await;
     assert_eq!(levels(&frames), ["shadow"], "told once: {frames:?}");
 
     // It does not ask, or says a near spelling: nothing. An older agent would
@@ -104,7 +120,7 @@ async fn a_device_that_asks_is_told_the_servers_level_and_no_other_is() {
         ("mach-fr22-near", &["ws-handover-x", "ws", "handover"][..]),
     ] {
         let (_id, token) = enroll(&app, &seeded, machine).await;
-        let frames = said_after_hello(&app, &token, rpc).await;
+        let frames = said_after_hello(&app, &token, rpc, false).await;
         assert!(
             levels(&frames).is_empty(),
             "{machine} ({rpc:?}) must be told nothing: {frames:?}"
@@ -118,14 +134,14 @@ async fn the_setting_is_the_fleet_wide_switch() {
     let off = TestApp::spawn_with_settings(|s| s.rc.control_ws_handover = "off".into()).await;
     let seeded = off.seed_tenant("fr22p5off").await;
     let (_id, token) = enroll(&off, &seeded, "mach-fr22-off").await;
-    let frames = said_after_hello(&off, &token, &["ws-handover"]).await;
+    let frames = said_after_hello(&off, &token, &["ws-handover"], false).await;
     assert!(levels(&frames).is_empty(), "nothing at off: {frames:?}");
 
     // A word that names no level is off too: a typo never turns a fleet on.
     let typo = TestApp::spawn_with_settings(|s| s.rc.control_ws_handover = "shadows".into()).await;
     let seeded = typo.seed_tenant("fr22p5typo").await;
     let (_id, token) = enroll(&typo, &seeded, "mach-fr22-typo").await;
-    let frames = said_after_hello(&typo, &token, &["ws-handover"]).await;
+    let frames = said_after_hello(&typo, &token, &["ws-handover"], false).await;
     assert!(levels(&frames).is_empty(), "nothing at a typo: {frames:?}");
 
     // `act`: the level is told as its word. The device does the lower of this
@@ -133,7 +149,7 @@ async fn the_setting_is_the_fleet_wide_switch() {
     let act = TestApp::spawn_with_settings(|s| s.rc.control_ws_handover = "act".into()).await;
     let seeded = act.seed_tenant("fr22p5act").await;
     let (_id, token) = enroll(&act, &seeded, "mach-fr22-act").await;
-    let frames = said_after_hello(&act, &token, &["ws-handover"]).await;
+    let frames = said_after_hello(&act, &token, &["ws-handover"], true).await;
     assert_eq!(levels(&frames), ["act"], "told once: {frames:?}");
 }
 

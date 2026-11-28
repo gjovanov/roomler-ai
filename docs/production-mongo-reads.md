@@ -461,13 +461,13 @@ them and judges the bar of FR-22 P5a, which decides whether the hand-over may go
 
 ```bash
 scripts/prod-mongo-read.sh --mars --yes scripts/handover-shadow-read.cjs | grep -o 'OUT .*'
-node scripts/handover-shadow-read.cjs --self-test          # the fold, the query's shape and the window, on invented races (37 checks)
+node scripts/handover-shadow-read.cjs --self-test          # the fold, the query's shape and the window, on invented races (41 checks)
 node scripts/handover-shadow-read.cjs --fixtures           # those races as `agent_logs` batches: a rehearsal's seed
 node scripts/handover-shadow-read.cjs --fixtures-agents    # and their devices' rows
 ```
 
 **The query is the stall census's** (`scripts/fr65-stall-census.cjs:850`), with
-another pattern and other fields (`pipelineFor`, `scripts/handover-shadow-read.cjs:186`).
+another pattern and other fields (`pipelineFor`, `scripts/handover-shadow-read.cjs:203`).
 
 ```mermaid
 flowchart LR
@@ -475,22 +475,32 @@ flowchart LR
     D --> M["match and sort<br/>on created_at, its index"]
     M --> F["filter: the lines whose msg<br/>starts with the phrase"]
     F --> P["project: the record's<br/>16 fields and no other"]
-    P --> C["the client folds<br/>and judges"]
+    P --> K["limit: one race past<br/>the day's cap"]
+    K --> C["the client folds and judges,<br/>or refuses a day over the cap"]
 ```
 
 ⚠️ **Never a `$text` phrase here.** Its index scan is an OR over the phrase's words (§5), and
 "control" alone is in enough lines to pull most of the collection through the cache. The
-self-test fails a pipeline that holds `$text` or a `$limit`.
+self-test fails a pipeline that holds `$text`.
+
+⚠️ **A day over the cap is refused, never read short.** A day's pipeline ends one race past
+`MAX_RACES_A_DAY` (`scripts/handover-shadow-read.cjs:69`; 100 000: a loop starts one race a minute at the most, so this is some
+seventy loops racing through a whole day). When a day returns more, the read prints
+`OUT STOPPED day …` and ends with an error and no verdict. A daemon that writes records
+without end is a finding of its own, and a day cut at the cap would be a verdict over part
+of it. Narrow the read with `HANDOVER_TENANT` or `HANDOVER_AGENTS` to find what writes them.
+The devices' rows are read 500 at a time.
 
 | Setting (`--env NAME=VALUE`) | What it does |
 |---|---|
-| `HANDOVER_SINCE`, `HANDOVER_UNTIL` | the window, by the batches' store time (ISO 8601). Default: the last 7 days. Over 8 days is refused (`windowOf`, `scripts/handover-shadow-read.cjs:204`) |
+| `HANDOVER_SINCE`, `HANDOVER_UNTIL` | the window, by the batches' store time (ISO 8601). Default: the last 7 days. Over 8 days is refused (`windowOf`, `scripts/handover-shadow-read.cjs:222`) |
 | `HANDOVER_TENANT`, `HANDOVER_AGENTS` | one org (hex), and devices of it (hex, comma-separated): a lab cell's read |
 | `HANDOVER_URI`, `HANDOVER_DB` | another server and database: a rehearsal's. Never a production address, which holds a password and would sit in an argument list |
 
 | Line | What it says |
 |---|---|
 | `OUT day …` | one day's query: how many races it returned, and how long it took |
+| `OUT STOPPED day …` | a day over the cap: nothing is judged, and the read ends with an error |
 | `OUT race …` | one race: its line's time, its device's id, the daemon's version, the device's class, then the record's own fields |
 | `OUT races … devices … stored …` | the window's size |
 | `OUT dial …` | how the replacements' dials ended, a failed one by its kind and an HTTP answer by its status |
@@ -507,7 +517,7 @@ self-test fails a pipeline that holds `$text` or a `$limit`.
 A query that runs out of its `maxTimeMS` throws, and the read ends with no verdict. It never
 returns a part of a day as the whole.
 
-**The verdicts** (`verdictWrong`, `scripts/handover-shadow-read.cjs:96`).
+**The verdicts** (`verdictWrong`, `scripts/handover-shadow-read.cjs:113`).
 
 | Word | When |
 |---|---|
@@ -520,9 +530,12 @@ returns a part of a day as the whole.
 
 - **Bar 2 counts a loop, not a device.** A device in several orgs runs one control loop per
   org, and each races on its own, so one network change on a device in four orgs is four
-  hand-overs. `bar-2` counts a loop (the device and the record's `org`), and `by-device`
-  prints the count over all of a device's loops beside it.
-- **The window is 635 s, not 600** (`busiest`, `scripts/handover-shadow-read.cjs:83`).
+  hand-overs. `bar-2` counts a loop (the device's row and the record's `org`; `keyOf`, `:73`), and
+  `by-device` prints the count over all of a device's loops beside it. A daemon uploads its
+  whole log on one row, its first enrollment's, so the row names the device. The host
+  name's hash is used only for a batch that names no row: two devices that share a host
+  name, clones or an image's default, would otherwise read as one loop.
+- **The window is 635 s, not 600** (`busiest`, `scripts/handover-shadow-read.cjs:100`).
   A record's time is its line's, written when the race settled: within 35 s of its probe (the
   30 s watch and one pong's 5 s grace). Hand-overs that lie inside 10 minutes can so have
   lines up to 635 s apart. The read takes the wider window, and its count can only overstate.
@@ -541,7 +554,7 @@ returns a part of a day as the whole.
 **Held to the daemon by a test.** The read finds a record by the start of its message and
 reads it by its fields' names. A rename in the daemon alone would leave it with no race, and a
 verdict over nothing. `the_reader_reads_the_record_the_daemon_writes`
-(`agents/roomlerd/src/handover.rs:1288`) includes this script and fails unless its
+(`agents/roomlerd/src/handover.rs:1420`) includes this script and fails unless its
 phrase starts the daemon's message, its field names are the record's in a line's order, and
 its three times are the rule's.
 

@@ -719,7 +719,7 @@ flowchart TD
 | Phase | What ships | Switch | Done when |
 |---|---|---|---|
 | P5-0 | a connection that ends no longer waits for its tunnel peers' closes: they start together and go on in the background, which #3716 made safe. A shutdown and a goodbye still wait, together, because the process may end next. Before a sleep the closes take turns, as before, but off the loop | none: it removes a wait, and every close still completes | **unit-locked 2026-11-28**; the read on a host with a webrtc-dc tunnel up is owed |
-| P5a, **shadow** | Server first, in two steps: an upgrade that closes before its hello and names the probe as its reason logs at debug (today it is a WARN, `crates/modules/fleet/src/socket.rs:94`), and a device that says `ws-handover` is told the level the server accepts. Agent: it says the verb, and on a connection that was told `shadow` or more it dials the replacement on every MAJOR change that starts a probe, **always closed unused**: one race at a time for a loop, and none within 60 s of the last one's start. One log line per race, which reaches `agent_logs` like any other: `T`, when the old socket answered or how it ended, and whether the rule would have handed over. The line's fields and what a record cannot see are in `docs/real-time.md`, § The control socket at a network change | the lower of two: `control_ws_handover` on the device (`off` or `shadow`, the default; `act` comes with P5b) and `rc.control_ws_handover` on the server (`off`, `shadow`, the default, or `act`) | 7 days of fleet records, read against the bar in the criteria above by `scripts/handover-shadow-read.cjs` (`docs/production-mongo-reads.md` §9) |
+| P5a, **shadow** | Server first, in two steps: an upgrade that closes before its hello and names the probe as its reason logs at debug (today it is a WARN, `crates/modules/fleet/src/socket.rs:94`), a device that says `ws-handover` is told the level the server accepts, and a control socket that says no hello within 120 s is closed. Agent: it says the verb, and on a connection that was told `shadow` or more it dials the replacement on every MAJOR change that starts a probe, **always closed unused**: one race at a time for a loop, and none within 60 s of the last one's start. One log line per race, which reaches `agent_logs` like any other: `T`, when the old socket answered or how it ended, and whether the rule would have handed over. The line's fields and what a record cannot see are in `docs/real-time.md`, § The control socket at a network change | the lower of two: `control_ws_handover` on the device (`off` or `shadow`, the default; `act` comes with P5b) and `rc.control_ws_handover` on the server (`off`, `shadow`, the default, or `act`) | 7 days of fleet records, read against the bar in the criteria above by `scripts/handover-shadow-read.cjs` (`docs/production-mongo-reads.md` §9) |
 | P5b, the hand-over | the hello on the replacement, the kept sessions' resume on it, the count of wrong hand-overs and its hold | the same key = `act`, per device, pushed by remote config | RED, then GREEN, on the corporate-laptop class (the criteria above) |
 | P5c | `act` becomes the default | the key stays as the way back | a clean week on the fleet |
 
@@ -746,8 +746,11 @@ and counts what it would have done before it can move anything.
   normally means a second daemon. After a hand-over the main loop no longer reads the old socket,
   so its goodbye reaches only the counter.
 - **Sessions.** FR-138 keeps them across the hand-over, as across any network-change exit. There
-  is no hand-over on a connection that keeps none (`keeps_sessions()`,
-  `agents/roomlerd/src/session_table.rs:1356`).
+  is no hand-over on a connection that keeps none: one whose server has no resume window
+  open (`window_open()`, `agents/roomlerd/src/session_table.rs:1375`).
 - **The server.** The hand-over itself asks nothing new of it: a hello on a second socket while
   the first is still registered is what every reconnect after a half-open socket is today. It is
   asked for its say (above), and to read an unused probe's close as the expected end it is.
+  Since P5a it also ends a control socket that has said no hello for 120 s (`HELLO_WAIT`,
+  `crates/modules/fleet/src/socket.rs:1708`): a hand-over probe whose path went
+  away before its close frame was read is one, and it says nothing more.

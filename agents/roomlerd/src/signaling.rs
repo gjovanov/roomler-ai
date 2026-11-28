@@ -1970,8 +1970,7 @@ async fn connect_once(
     // hand-over yet, which reads `off`. The hello says the verb where the
     // device's own key allows one (`control_ws_handover`), read once here
     // like the switch above: the same word for the connection's whole life.
-    ctx.handover.began();
-    let handover_word = ctx.handover.says_verb(remote_cfg.control_ws_handover());
+    let handover_word = ctx.handover.began(remote_cfg.control_ws_handover());
     // #3992 — the hello says every word the heartbeat would: one read
     // (`Announcer::now`) and one builder (`Announcer::caps`) for both. So a
     // supervised Mac's hello carries what its attached worker has already
@@ -2634,8 +2633,11 @@ async fn connect_once(
                 // covers this change.
                 if netchange_probe.is_none() {
                     info!(change = %summary, "MAJOR network change — probing the control WS now");
+                    // FR-22 P5a — this ping's stamp tells its pong from the
+                    // pong of a keepalive sent before the change.
+                    let probe_ping = ping_stamp(ws_epoch);
                     if let Err(e) =
-                        send_frame(&mut ws, Message::Ping(ping_payload(ws_epoch).into())).await
+                        send_frame(&mut ws, Message::Ping(stamped_ping(probe_ping).into())).await
                     {
                         warn!(%e, "net-change probe ping failed — reconnecting");
                         peers.end_connection(ConnExit::NetChangePingFailed).await;
@@ -2656,7 +2658,8 @@ async fn connect_once(
                     // and the verdict at the ticks is today's, unchanged.
                     ctx.handover.probe(
                         remote_cfg.control_ws_handover(),
-                        peers.keeps_sessions(),
+                        peers.window_open(),
+                        probe_ping,
                         &ctx.label,
                         |budget| {
                             let replacement =
@@ -3368,7 +3371,7 @@ async fn connect_once(
                 Some(Ok(Message::Text(text))) => {
                     let _stage = watchdog::enter(ctx.pump, "ws.text");
                     last_rx = std::time::Instant::now();
-                    ctx.handover.frame(false);
+                    ctx.handover.frame(None);
                     watchdog::tick(ctx.pump);
                     // FR-43 P3a — the stand-in sends none, so a text frame here
                     // is something else on its port. This process holds the
@@ -3495,7 +3498,7 @@ async fn connect_once(
                 Some(Ok(Message::Ping(data))) => {
                     let _stage = watchdog::enter(ctx.pump, "ws.ping");
                     last_rx = std::time::Instant::now();
-                    ctx.handover.frame(false);
+                    ctx.handover.frame(None);
                     if let Err(e) = send_frame(&mut ws, Message::Pong(data)).await {
                         warn!(%e, "pong reply failed — will reconnect");
                         peers.end_connection(ConnExit::PongReplyFailed).await;
@@ -3531,7 +3534,7 @@ async fn connect_once(
                 Some(Ok(Message::Pong(payload))) => {
                     let _stage = watchdog::enter(ctx.pump, "ws.pong");
                     last_rx = std::time::Instant::now();
-                    ctx.handover.frame(true);
+                    ctx.handover.frame(pong_stamp(&payload));
                     outstanding_ping = None;
                     // Zombie-slow WS detector (see [`WS_PONG_RTT_DEGRADED`]):
                     // a pong echoing one of OUR stamped pings measures the
@@ -3584,7 +3587,7 @@ async fn connect_once(
                 Some(Ok(_)) => {
                     let _stage = watchdog::enter(ctx.pump, "ws.other");
                     last_rx = std::time::Instant::now();
-                    ctx.handover.frame(false);
+                    ctx.handover.frame(None);
                 }
             }
         }
@@ -7295,18 +7298,33 @@ async fn send_msg(ws: &mut Ws, msg: &ClientMsg) -> Result<()> {
     send_frame(ws, Message::text(json)).await
 }
 
+/// A ping's stamp: its `ws_epoch`-relative send time in millis.
+fn ping_stamp(epoch: std::time::Instant) -> u64 {
+    epoch.elapsed().as_millis() as u64
+}
+
+/// A ping's payload for a stamp: 8 bytes BE.
+fn stamped_ping(stamp: u64) -> Vec<u8> {
+    stamp.to_be_bytes().to_vec()
+}
+
 /// Keepalive ping payload: `ws_epoch`-relative send time in millis, 8 bytes
 /// BE. RFC 6455 §5.5.3 makes the peer echo it verbatim in the pong, turning
 /// every keepalive into an application-level RTT probe for free.
 fn ping_payload(epoch: std::time::Instant) -> Vec<u8> {
-    (epoch.elapsed().as_millis() as u64).to_be_bytes().to_vec()
+    stamped_ping(ping_stamp(epoch))
+}
+
+/// The stamp a pong echoes. `None` for foreign shapes (an unsolicited server
+/// pong, or a pre-upgrade peer that strips payloads).
+fn pong_stamp(payload: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(payload.try_into().ok()?))
 }
 
 /// Decode a pong payload stamped by [`ping_payload`] into the measured
-/// round trip. `None` for foreign shapes (an unsolicited server pong, or a
-/// pre-upgrade peer that strips payloads) — those simply don't vote.
+/// round trip. `None` for foreign shapes — those simply don't vote.
 fn pong_rtt(payload: &[u8], epoch: std::time::Instant) -> Option<Duration> {
-    let ms = u64::from_be_bytes(payload.try_into().ok()?);
+    let ms = pong_stamp(payload)?;
     let now = epoch.elapsed().as_millis() as u64;
     Some(Duration::from_millis(now.saturating_sub(ms)))
 }

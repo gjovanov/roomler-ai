@@ -88,6 +88,9 @@ pub(crate) struct Rule {
     /// Nor before this many times the replacement's dial. The dial took about
     /// three round trips of this path and a pong takes one, so twice the dial
     /// gives the old socket about six, at whatever speed the path has now.
+    /// The dial's time also holds the server's check of the token before it
+    /// answers the upgrade (one database read), so a loaded server moves the
+    /// look later and never earlier.
     pub dial_factor: u32,
     /// Today's first window. A decision that would fall later than this is
     /// today's rule's to make, so nothing is handed over.
@@ -176,8 +179,9 @@ pub(crate) struct Facts {
     /// The old socket's first frame since the probe, of any kind. This is
     /// what today's rule reads as life.
     pub frame: Option<Duration>,
-    /// Its first pong: the one frame that cannot have been on its way before
-    /// the change.
+    /// Its first pong that answers the ping sent at the probe, or a later one:
+    /// the one frame that cannot have been on its way before the change. The
+    /// pong of a keepalive sent before it can, and is a frame like any other.
     pub pong: Option<Duration>,
     /// The old connection's end, and the exit that ended it.
     pub ended: Option<(Duration, &'static str)>,
@@ -379,9 +383,14 @@ async fn until(at: Option<Instant>) {
 /// time this takes is the upgrade's and not the goodbye's.
 ///
 /// ⚠️ It touches no credential state. A refusal here is a fact for the record,
-/// and only the loop's own dial marks a token refused or accepted.
+/// and only the loop's own dial marks a token refused or accepted. It carries
+/// the token the way this endpoint's dials carry it now and in no other
+/// ([`crate::ws_connect::dial_as_noted`]): a dial nothing depends on never
+/// moves a token into a URL, and never notes that an endpoint needs it there.
+/// A failed dial asks the address cache to look again, as every failed dial
+/// does, and the remembered address stays until a lookup finds another.
 pub(crate) async fn dial_unused(dial: Dial, budget: Duration) -> Dialled {
-    match crate::ws_connect::dial(&dial, budget).await {
+    match crate::ws_connect::dial_as_noted(&dial, budget).await {
         Ok(Ok((ws, _answer))) => {
             tokio::spawn(close_unused(ws));
             Dialled::Ready
@@ -442,6 +451,10 @@ struct State {
     /// What this connection's server said. `Off` from the connection's start
     /// until the server says otherwise, and again from its end.
     server: Level,
+    /// This connection's hello said the verb. A level from the server is
+    /// stored only then: the hello's word is the connection's for its whole
+    /// life, so a key turned on later waits for the next one.
+    asked: bool,
     race: Option<Race>,
     races: u64,
     last: Option<Instant>,
@@ -449,6 +462,8 @@ struct State {
 
 struct Race {
     id: u64,
+    /// The stamp of the ping the loop sent at this race's probe.
+    ping: u64,
     seen: mpsc::Sender<Seen>,
     told_frame: bool,
     told_pong: bool,
@@ -471,6 +486,7 @@ impl Handover {
             listening: AtomicBool::new(false),
             state: Mutex::new(State {
                 server: Level::Off,
+                asked: false,
                 race: None,
                 races: 0,
                 last: None,
@@ -484,16 +500,16 @@ impl Handover {
         self.0.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Whether this loop's hello says `ws-handover`, for a device whose key
-    /// reads `device`. The server announces its level only to a hello that
-    /// says it.
-    pub(crate) fn says_verb(&self, device: Level) -> bool {
-        !self.0.never && device > Level::Off
-    }
-
-    /// A connection is up. Its server has said nothing yet, which reads `off`.
-    pub(crate) fn began(&self) {
-        self.state().server = Level::Off;
+    /// A connection is up, for a device whose key reads `device`. Its server
+    /// has said nothing yet, which reads `off`. Returns whether this
+    /// connection's hello says `ws-handover`: the server announces its level
+    /// only to a hello that says it, and only such a connection stores one.
+    pub(crate) fn began(&self, device: Level) -> bool {
+        let asked = !self.0.never && device > Level::Off;
+        let mut state = self.state();
+        state.server = Level::Off;
+        state.asked = asked;
+        asked
     }
 
     /// `rc:agent.handover`: how far this connection's server accepts a
@@ -503,7 +519,18 @@ impl Handover {
             return;
         }
         let server = Level::heard(word);
-        self.state().server = server;
+        {
+            let mut state = self.state();
+            if !state.asked {
+                debug!(
+                    server = server.wire(),
+                    "control socket hand-over: a level from a server this connection's hello \
+                     did not ask; not stored"
+                );
+                return;
+            }
+            state.server = server;
+        }
         info!(
             server = server.wire(),
             device = device.wire(),
@@ -513,9 +540,13 @@ impl Handover {
         );
     }
 
-    /// A frame arrived on the loop's socket. A race is told its first frame
-    /// and its first pong, and nothing after them.
-    pub(crate) fn frame(&self, pong: bool) {
+    /// A frame arrived on the loop's socket: `pong` is the stamp a pong
+    /// echoes, and `None` for any other frame and for a pong that echoes none
+    /// of ours. A race is told its first frame and its first pong, and
+    /// nothing after them. Its pong answers the probe's own ping or a later
+    /// one: an earlier keepalive's pong may have been on its way before the
+    /// change, so it is a frame and no more.
+    pub(crate) fn frame(&self, pong: Option<u64>) {
         if !self.0.listening.load(Ordering::Relaxed) {
             return;
         }
@@ -524,6 +555,7 @@ impl Handover {
             self.0.listening.store(false, Ordering::Relaxed);
             return;
         };
+        let pong = pong.is_some_and(|stamp| stamp >= race.ping);
         if !race.told_frame || (pong && !race.told_pong) {
             let at = Instant::now();
             let _ = race.seen.try_send(Seen::Frame { at, pong });
@@ -542,6 +574,7 @@ impl Handover {
     pub(crate) fn ended(&self, how: Option<(&'static str, Instant)>) {
         let mut state = self.state();
         state.server = Level::Off;
+        state.asked = false;
         self.0.listening.store(false, Ordering::Relaxed);
         if let Some(race) = state.race.take() {
             let (how, at) = how.unwrap_or((UNNAMED, Instant::now()));
@@ -553,19 +586,22 @@ impl Handover {
     /// device's key and this connection's server both say `shadow` or more, a
     /// race starts: `dial` makes the replacement's dial, given its budget.
     /// `keeps` is whether this connection keeps its sessions through its loss
-    /// (FR-138), which is where P5b will act.
+    /// (FR-138: its server's window is open now), which is where P5b will
+    /// act. `ping` is the stamp of the ping the loop just sent: the race's
+    /// pong is the one that answers it, or a later one ([`Self::frame`]).
     ///
     /// One race at a time for a loop, and [`Rule::min_gap`] between two starts.
     pub(crate) fn probe<D>(
         &self,
         device: Level,
         keeps: bool,
+        ping: u64,
         org: &str,
         dial: impl FnOnce(Duration) -> D,
     ) where
         D: Future<Output = Dialled> + Send + 'static,
     {
-        self.probe_under(Rule::FIRST, device, keeps, org, dial);
+        self.probe_under(Rule::FIRST, device, keeps, ping, org, dial);
     }
 
     fn probe_under<D>(
@@ -573,6 +609,7 @@ impl Handover {
         rule: Rule,
         device: Level,
         keeps: bool,
+        ping: u64,
         org: &str,
         dial: impl FnOnce(Duration) -> D,
     ) where
@@ -610,6 +647,7 @@ impl Handover {
             let id = state.races;
             state.race = Some(Race {
                 id,
+                ping,
                 seen: tell,
                 told_frame: false,
                 told_pong: false,
@@ -1019,17 +1057,21 @@ mod tests {
         }
     }
 
-    /// A loop whose connection is up and whose server said `word`.
+    /// A loop whose connection is up, whose hello asked, and whose server
+    /// said `word`.
     fn told(word: &str) -> Handover {
         let loop_ = Handover::new();
-        loop_.began();
+        assert!(loop_.began(Level::Shadow));
         loop_.server_said(word, Level::Shadow);
         loop_
     }
 
+    /// The stamp of the ping every test race's probe sent.
+    const PING: u64 = 5_000;
+
     /// `probe`, under the first rule, for a connection that keeps its sessions.
     fn probe(loop_: &Handover, device: Level, starts: &Arc<AtomicUsize>) {
-        loop_.probe_under(RULE, device, true, "primary", counted(starts));
+        loop_.probe_under(RULE, device, true, PING, "primary", counted(starts));
     }
 
     /// Let a race that has all it needs write its record.
@@ -1042,7 +1084,7 @@ mod tests {
         let starts = Arc::new(AtomicUsize::new(0));
         // The server said nothing, which is off.
         let silent = Handover::new();
-        silent.began();
+        silent.began(Level::Shadow);
         probe(&silent, Level::Shadow, &starts);
         // The server said off, or a word this build does not know.
         probe(&told("off"), Level::Shadow, &starts);
@@ -1065,9 +1107,28 @@ mod tests {
         probe(&loop_, Level::Shadow, &starts);
         // And a connection starts with none, whatever the last one left.
         let loop_ = told("shadow");
-        loop_.began();
+        loop_.began(Level::Shadow);
         probe(&loop_, Level::Shadow, &starts);
         assert_eq!(starts.load(Ordering::Relaxed), 0);
+    }
+
+    /// The hello's word is the connection's for its whole life. A level the
+    /// server names to a connection whose hello did not ask is not stored, so
+    /// a key turned on after the hello starts no race before the next one.
+    #[tokio::test(start_paused = true)]
+    async fn a_level_nobody_asked_for_is_not_stored() {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let loop_ = Handover::new();
+        assert!(!loop_.began(Level::Off), "a key at off says no verb");
+        loop_.server_said("shadow", Level::Off);
+        // The key now reads shadow, on the same connection.
+        probe(&loop_, Level::Shadow, &starts);
+        assert_eq!(starts.load(Ordering::Relaxed), 0);
+        // The next connection's hello asks, and its server answers.
+        assert!(loop_.began(Level::Shadow));
+        loop_.server_said("shadow", Level::Shadow);
+        probe(&loop_, Level::Shadow, &starts);
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
     }
 
     /// The minute between two races is not what keeps them apart: a race
@@ -1080,7 +1141,16 @@ mod tests {
         };
         let starts = Arc::new(AtomicUsize::new(0));
         let loop_ = told("shadow");
-        let probe = || loop_.probe_under(quick, Level::Shadow, true, "primary", counted(&starts));
+        let probe = || {
+            loop_.probe_under(
+                quick,
+                Level::Shadow,
+                true,
+                PING,
+                "primary",
+                counted(&starts),
+            )
+        };
         probe();
         tokio::time::sleep(secs(10)).await;
         probe();
@@ -1116,11 +1186,11 @@ mod tests {
         let loop_ = told("shadow");
         probe(&loop_, Level::Shadow, &starts);
         tokio::time::sleep(ms(700)).await;
-        loop_.frame(false);
-        loop_.frame(false);
+        loop_.frame(None);
+        loop_.frame(None);
         tokio::time::sleep(ms(200)).await;
-        loop_.frame(true);
-        loop_.frame(true);
+        loop_.frame(Some(PING));
+        loop_.frame(Some(PING + 10_000));
         settle().await;
         let records = loop_.records();
         assert_eq!(records.len(), 1);
@@ -1132,9 +1202,34 @@ mod tests {
         );
         assert!(!r.handover);
         // Frames after the race are nobody's.
-        loop_.frame(true);
+        loop_.frame(Some(PING));
         settle().await;
         assert_eq!(loop_.records().len(), 1);
+    }
+
+    /// The pong of a keepalive sent before the change was on its way when the
+    /// network moved: it is a frame, and the race goes on waiting for the pong
+    /// of its own ping. So is a pong that echoes no stamp of ours.
+    #[tokio::test(start_paused = true)]
+    async fn a_pong_for_an_earlier_ping_is_a_frame_and_not_the_races_pong() {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let loop_ = told("shadow");
+        probe(&loop_, Level::Shadow, &starts);
+        tokio::time::sleep(ms(400)).await;
+        loop_.frame(Some(PING - 1));
+        tokio::time::sleep(ms(100)).await;
+        // Not settled by it: the race is still listening for its pong.
+        assert!(loop_.records().is_empty());
+        loop_.frame(None);
+        tokio::time::sleep(ms(400)).await;
+        loop_.frame(Some(PING));
+        settle().await;
+        let records = loop_.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            (records[0].old, records[0].answer_ms, records[0].pong_ms),
+            ("answered", Some(400), Some(900))
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1175,17 +1270,16 @@ mod tests {
     #[test]
     fn the_verb_follows_the_devices_key() {
         let loop_ = Handover::new();
-        assert!(!loop_.says_verb(Level::Off));
-        assert!(loop_.says_verb(Level::Shadow));
-        assert!(loop_.says_verb(Level::Act));
+        assert!(!loop_.began(Level::Off));
+        assert!(loop_.began(Level::Shadow));
+        assert!(loop_.began(Level::Act));
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_stand_in_loop_says_no_verb_and_races_nothing() {
         let starts = Arc::new(AtomicUsize::new(0));
         let loop_ = Handover::never();
-        assert!(!loop_.says_verb(Level::Shadow));
-        loop_.began();
+        assert!(!loop_.began(Level::Shadow));
         loop_.server_said("shadow", Level::Shadow);
         probe(&loop_, Level::Shadow, &starts);
         assert_eq!(starts.load(Ordering::Relaxed), 0);
@@ -1250,6 +1344,44 @@ mod tests {
             }
         );
         assert_eq!(test_front::seen(&log).len(), 1);
+    }
+
+    /// A path that drops the header answers a bare 401, and the loop's own
+    /// dial would then try once more with the token in the URL. A replacement
+    /// nothing depends on does not: one dial, the token never in a URL, the
+    /// refusal in the record, and no note for the loop's next dial to read.
+    #[tokio::test]
+    async fn a_replacement_never_moves_the_token_into_a_url() {
+        use crate::ws_connect::test_front::{self, Verdict};
+        use roomler_ai_remote_control::upgrade_auth::{self, Carrier};
+        let (base, log) = test_front::start(|seen| {
+            if seen.uri.contains("token=") {
+                Verdict::Accept
+            } else {
+                Verdict::Refuse(401, None)
+            }
+        })
+        .await;
+        let dial = Dial {
+            url: format!("{base}/ws?role=agent"),
+            credential: Credential::token("not-a-real-token"),
+        };
+        assert_eq!(
+            dial_unused(dial, secs(10)).await,
+            Dialled::Failed {
+                word: "http",
+                http: Some(401),
+                io: None,
+            }
+        );
+        let seen = test_front::seen(&log);
+        assert_eq!(seen.len(), 1, "one dial, and no redial: {seen:?}");
+        assert!(!seen[0].uri.contains("token="), "{seen:?}");
+        assert_eq!(
+            upgrade_auth::query_form_notes().carrier_for(&format!("{base}/ws")),
+            Carrier::Header,
+            "and nothing noted"
+        );
     }
 
     /// The names the lines `f` writes can carry, read off their events.

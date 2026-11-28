@@ -249,6 +249,20 @@ pub async fn dial(
     again
 }
 
+/// FR-22 P5a — one dial, with the credential where this endpoint's dials
+/// carry it now, and nothing after it: no redial in the query form and no
+/// note. For a dial nothing depends on (a hand-over probe): a header dropped
+/// on the way is then a refusal for its record, and only a dial the daemon
+/// needs ever moves a credential into a URL.
+pub async fn dial_as_noted(
+    dial: &Dial,
+    per_dial: Duration,
+) -> Result<Result<(Ws, Response), tungstenite::Error>, Elapsed> {
+    let endpoint = upgrade_auth::endpoint_of(&dial.url);
+    let carrier = upgrade_auth::query_form_notes().carrier_for(endpoint);
+    dial_with(dial, carrier, per_dial).await
+}
+
 async fn dial_with(
     dial: &Dial,
     carrier: Carrier,
@@ -726,6 +740,49 @@ mod tests {
                 Carrier::Header
             );
         }
+    }
+
+    /// FR-22 P5a — a dial nothing depends on carries the credential where
+    /// this endpoint's dials carry it now, and nowhere else. On a path that
+    /// drops the header it is refused once: no redial in the query form and
+    /// no note. After the daemon's own dial has noted the endpoint, it takes
+    /// the query form as every dial of that endpoint does.
+    #[tokio::test]
+    async fn a_dial_as_noted_redials_nothing_and_notes_nothing() {
+        use test_front::Verdict;
+        let (base, log) = test_front::start(|seen| {
+            if seen.uri.contains("token=") {
+                Verdict::Accept
+            } else {
+                Verdict::Refuse(401, None)
+            }
+        })
+        .await;
+        let control = control_dial(&base);
+        assert_eq!(refused_with(dial_as_noted(&control, PER_DIAL).await), 401);
+        let seen = test_front::seen(&log);
+        assert_eq!(seen.len(), 1, "one dial, and no redial: {seen:?}");
+        assert_eq!(seen[0].uri, "/ws?role=agent&tid=t1");
+        assert_eq!(seen[0].authorization.as_deref(), Some("Bearer tok/en"));
+        assert_eq!(
+            upgrade_auth::query_form_notes().carrier_for(&format!("{base}/ws")),
+            Carrier::Header,
+            "and nothing noted"
+        );
+
+        // The daemon's own dial needs the query form here, and notes it.
+        dial(&control, PER_DIAL)
+            .await
+            .unwrap()
+            .expect("the query form upgrades");
+        dial_as_noted(&control, PER_DIAL)
+            .await
+            .unwrap()
+            .expect("as noted, in the query form");
+        let seen = test_front::seen(&log);
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!(seen[3].authorization, None);
+        assert!(seen[3].uri.ends_with("&token=tok%2Fen"), "{seen:?}");
     }
 
     /// #3656 — a redial refused too notes nothing, and its answer is the one
