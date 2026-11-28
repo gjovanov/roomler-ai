@@ -52,6 +52,24 @@ The Pack & Clear sweep after the change raced the queued prompts:
   tick paid the re-read the clear was meant to save;
 - another cleared a fresh resume, already warm under the new login, 14 s after hub-guard had made it.
 
+### The baseline by cause (P0's ledger, 2026-11-21 to 11-28)
+
+Re-reads of 150k or more, the week before the installs. Each cell: re-reads · tokens re-read · input cost.
+
+| Cause | Coordinator | Worker | Agent | Normal | All |
+|---|---|---|---|---|---|
+| the clock | | 10 · 2223k · $16.00 | 57 · 16635k · $79.05 | 10 · 2675k · $19.55 | 77 · 21533k · $114.60 |
+| tools (a first browser-tools load) | 1 · 244k · $1.72 | 3 · 683k · $4.63 | 7 · 1349k · $6.06 | 13 · 2884k · $19.89 | 24 · 5161k · $32.30 |
+| rebuilt (a compaction) | | | 7 · 1080k · $4.71 | 12 · 1913k · $12.41 | 19 · 2993k · $17.13 |
+| the clock and a login change | | 4 · 813k · $5.74 | | 3 · 668k · $4.86 | 7 · 1481k · $10.60 |
+| a login change | | 3 · 904k · $6.54 | | 1 · 301k · $2.16 | 4 · 1205k · $8.71 |
+| unknown | | | | 1 · 238k · $1.65 | 1 · 238k · $1.65 |
+| **all** | 1 | 20 | 71 | 40 | **132 · 32610k · $184.99** |
+
+None was a person's prompt. The cold set (the clock or the login) is 88 re-reads, $133.90, of which $74.06 is above
+what continuing from a pack would have cost. The agents' clock row is P10's bucket; the tools row is P8's; the rebuilt
+row is P9's.
+
 ## Key design
 
 One warmth rule, one gate for each prompt, acting lazily in each session, and no sweeps.
@@ -122,6 +140,74 @@ by default, never by a full resume.
 A PreToolUse hook on SendMessage refuses a message that would wake an Agent-tool agent whose cache is cold and whose
 context is 150k or more, with the advice to start a fresh agent from its notes. A message to a warm agent goes through.
 
+### P7: the main thread's cache lives an hour, in overage too
+
+Claude Code 2.1.332 gives a subscriber's main conversation a 1-hour cache within the usage limits and a 5-minute one
+in overage, and the change of TTL breaks the cache at both ends. The user setting `promptCacheTtl: "1h"` keeps the main
+thread at an hour in overage too. Within the limits it changes nothing.
+
+The ledger's what-if over the baseline week:
+
+| Scenario | Cost against the week as it was |
+|---|---|
+| main threads at 5 minutes (overage) | +$1,378.85 (+25.9 %); one TTL flip about +$13 going in, +$22 coming out |
+| every subagent at an hour | +$473.56 (+12.3 %) |
+| an hour for the 55 agents that waited over 5 minutes | +$53.30 |
+| each agent at its cheaper TTL, in hindsight | −$30.95, the best any agent policy could do |
+
+So the main thread's hour is pinned and subagents stay at 5 minutes. A kit writes the one key, keeps every other byte
+of the settings file, and its rollback removes it. In overage, `-p` and SDK one-shot runs also keep the hour's write
+price.
+
+### P8: a fresh context loads the browser tools in its first call
+
+The first ToolSearch load of the claude-in-chrome tools in a context writes the whole context to the cache again: 44 of
+44 first loads in the baseline week, $37.42 (main threads $28.66, agents $8.77). A later load in the same context never
+did (0 of 15), and no other family's load did (0 of 921: the built-in deferred tools and every other MCP server). The
+cause is inside Claude Code. Pinning the tools would cost more than it saves: $173 a week for the browser tools alone.
+
+So a context that continues a session is told which of those tools the session had loaded, with the one ToolSearch
+query that loads them all, to run in its first call while the context is small, and only if its next steps need them.
+It carries:
+
+- acct-sync's pack, and through it Pack & Clear and crestore's restores;
+- the hub's prompt to a rotated worker's next generation;
+- the hub-handoff skill's document.
+
+A brief for browser work says the same. Expected saving: about $5.88 a week, at most $11.69.
+
+### P9: compaction
+
+The 19 compaction re-reads of 150k or more in the baseline week all ran on a warm cache: a compaction rewrites the
+context by design. Their $18.45 a week stays. No change.
+
+### P10: resumes, and the agents' long waits
+
+**Resumes.** A resume in a new process sends the previous request's prefix byte for byte: 93 of 94 resumes on disk
+(2026-10-30 to 11-28). Of 32 resumes of 150k or more inside the TTL on the same login, 31 read 94-99.8 % from the cache.
+All 54 past the TTL missed. The warmth rule predicts both, and acct-sync and crestore already route by it, so nothing
+changes there. The exception is a login that cannot be compared: acct-sync's warm test now counts it as the same login,
+as the rule says.
+
+**The agents' long waits.** An Agent-tool agent's cache lives 5 minutes. In the baseline week, 56 cold re-reads of 150k
+or more ($73.17) came from agents whose own wait outlived it:
+
+- 25 were one foreground call longer than 5 minutes;
+- 31 were agents that had ended their turn and were woken by their own background task. Claude Code delivers a
+  task's notification to the agent that started it, never to its parent.
+
+A TTL change cannot pay (P7). Rotating the agent before the wait (its notes, then a fresh agent) would save $34.58 a
+week. Polling the wait saves about $52 a week and keeps the agent's context: one poll at 300k is a cache read of about
+$0.06.
+
+So every brief for a background agent carries the rule:
+
+1. Run a long wait in the background, with an end marker in its log.
+2. Wait for it in bounded foreground calls (the `waitfor` helper, at most 170 s each, under the Bash tool's 180 s).
+3. Never end the turn while waiting.
+4. Stop your own background tasks before the final turn end.
+5. Hand a wait longer than 90 minutes to the parent with a `WAIT:` line.
+
 ### P0: the ledger
 
 A read-only scan of every transcript, subagents' included, lists each cold re-read of 150k or more, and the
@@ -142,13 +228,17 @@ dated backup for a rollback.
 
 | Phase | Scope | Status | Kill switch |
 |---|---|---|---|
-| P0 | The ledger, and its baseline from 2026-11-21 | being built (2026-11-28) | it only reads |
-| P1 | Warmth knows the login: Cache Keeper's snapshot, strip, warning and hold | being built (2026-11-28) | Cache Keeper's off file |
-| P2 | The gate for normal sessions and its replay, Pack & Clear's queue, crestore's cold restores | being built (2026-11-28) | Cache Keeper's off file |
-| P3 | hub-guard 0.7.0, on top of 0.6.1: the rotation aware of the login, no idle handoff on a cold cache, the logged quiet path, a cold worker's mail through the hub | being built; installs after 2026-11-30 18:17Z | hub-guard's off file |
-| P4 | A message that would wake a cold subagent or agent is refused | being built | hub-guard's off file |
-| P5 | Field: a real login change, the cold prompts of each kind of session, and seven days of the ledger | after the installs | - |
+| P0 | The ledger, and its baseline from 2026-11-21 | built: ledger 1.1.0 (2026-11-28), with a TTL what-if | it only reads |
+| P1 | Warmth knows the login: Cache Keeper's snapshot, strip, warning and hold | installed 2026-11-28 13:17Z (Cache Keeper 0.5.0) | Cache Keeper's off file |
+| P2 | The gate for normal sessions and its replay, Pack & Clear's queue, crestore's cold restores | installed 2026-11-28 13:17Z (Cache Keeper 0.5.0, acct-sync, crestore). 0.5.1 is built and being fixed after its review; it installs when the fixes pass. It fails open when the queue cannot be written, counts a replay the engine refuses as a failure, backs a failing replay off and then hands the prompt to the person (a parked prompt never stops the session), holds only origins nobody types, and names itself in the replay | Cache Keeper's off file |
+| P3 | hub-guard 0.7.0, on top of 0.6.1: the rotation aware of the login, no idle handoff on a cold cache, the logged quiet path, a cold worker's mail through the hub | built; installs after FR-152 closes on 2026-11-30 | hub-guard's off file |
+| P4 | A message that would wake a cold subagent or agent is refused | built; installs with P3 | hub-guard's off file |
+| P5 | Field: a real login change, the cold prompts of each kind of session, and seven days of the ledger | started 2026-11-28 | - |
 | P6 | Docs: the session-tools section of `agent-hub.md` §12, and links from FR-152 and FR-154 | not started | - |
+| P7 | The main thread's cache at an hour in overage too: the user setting `promptCacheTtl` | installed 2026-11-28 13:41Z | the kit's rollback removes the key |
+| P8 | A fresh context loads the browser tools in its first call: acct-sync's pack, the hub-handoff document, the hub's rotation | acct-sync and hub-handoff installed 2026-11-28 16:04Z; the hub's part installs with P3 | each kit's rollback |
+| P9 | Compaction re-reads | measured 2026-11-28: by design, no change | - |
+| P10 | Resumes: no change but the unknown login (installed with P8). The agents' long waits: polled with the `waitfor` helper and a rule in every brief | `waitfor` installed 2026-11-28 16:09Z; the rule in the briefs from 2026-11-28; the hub's copy installs with P3 | the brief lines' removal |
 
 ## Acceptance criteria
 
@@ -167,6 +257,12 @@ dated backup for a rollback.
   choice or carries its logged reason. None is unexplained.
 - [ ] **AC9** Docs: the session-tools section, with the warmth rule, the gate for each kind of session and a flowchart,
   written before the close.
+- [ ] **AC10** (P7) In the first week with overage, the ledger shows no main-thread request written at 5 minutes and
+  no TTL flip.
+- [ ] **AC11** (P8) Seven days after the installs, the first browser-tools load of a session started from a pack, a
+  rotation or a handoff document happens at about 95k or less.
+- [ ] **AC12** (P10) Seven and fourteen days after the waits rule is in the briefs, the agents' cold re-reads of 150k
+  or more from their own waits cost $50 a week or less, against $73.17.
 
 ## Open decisions
 
@@ -178,7 +274,8 @@ dated backup for a rollback.
 
 ## Out of scope
 
-- Claude Code itself, and the 5-minute TTL in overage.
+- Claude Code itself. Its 5-minute TTL in overage stays; P7 only sets the user setting that keeps the main thread at an
+  hour.
 - A person who chooses to send on a cold cache: Cache Keeper's hold offers that choice.
 - roomler's product code.
 
@@ -195,6 +292,10 @@ FR-152 and FR-154. `agent-hub.md` already has its `docs/README.md` row.
 | 2026-11-24 to 11-27 | FR-152's AC8 audit, read-only, and its buckets outside FR-152's scope | Outside FR-152's path: 11 cold workers woken by mail (165k-247k each); 6 ticks and 17 task notifications that re-read cold contexts in normal sessions; 3 idle handoffs on a cold cache. |
 | 2026-11-28 | A login change at about 09:44Z, read from the journals and the transcripts | A hub tick 58 min after its last request re-read 249k at 11 % from the cache, while Cache Keeper's warning and hub-guard's condition 4 both said warm. The sweep after the change lost one clear to a queued tick, and cleared a fresh, warm resume 14 s after it was made. |
 | 2026-11-28 | The issue; work started on P0 to P4 | - |
+| 2026-11-28 | P1 and P2 installed: Cache Keeper 0.5.0, with acct-sync's cold restore and crestore's `auto` (13:17Z) | 28 of 30 running sessions loaded 0.5.0 within 33 min; the other two were in a turn that had begun before the install. In the first 65 min the gate had nothing to hold (0.08 holds expected at the baseline's rate). |
+| 2026-11-28 | P7 installed (13:41Z) | No cache break without a cause (the clock, a login change, tools, a compaction or the model) in the next 41 min. |
+| 2026-11-28 | P10 measured: 94 resumes on disk, and the agents' 56 cold waits of the baseline week | Warm resumes hit (31 of 32 at 150k or more); the rule for the agents' waits decided. |
+| 2026-11-28 | P8 (acct-sync, hub-handoff) and the `waitfor` helper installed (16:04Z, 16:09Z) | Each kit's checks passed in place. |
 
 ## Related
 
