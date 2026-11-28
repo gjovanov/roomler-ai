@@ -68,6 +68,7 @@ import {
 } from './rc-fsr-render'
 import {
   createChunkFraming,
+  dropPartials,
   stripChunkPrefix,
   type ChunkFramingResult,
   type ChunkFramingState,
@@ -176,6 +177,10 @@ type MediaHoldMessage = { type: 'media-hold' }
 /** FR-138 — the page started to hold its session: the cut `rc.resume`'s
  *  `gap_ms` is measured across (`rc-paint-gap.ts`). */
 type PaintGapMarkMessage = { type: typeof PAINT_GAP_MARK }
+/** FR-148 P4b-6 step 6b — the page's watchdog read a decode stall, or the
+ *  decoder failed past R1's budget: restart the decode path in place
+ *  (`restartDecode`). `why` is the page's, for its own line. */
+type RestartDecodeMessage = { type: 'restart-decode'; why?: 'error' | 'stall' }
 type CloseMessage = { type: 'close' }
 type IncomingMessage =
   | InitCanvasMessage
@@ -189,6 +194,7 @@ type IncomingMessage =
   | BenchArmMessage
   | MediaHoldMessage
   | PaintGapMarkMessage
+  | RestartDecodeMessage
   | CloseMessage
 
 const HEADER_BYTES = 13
@@ -239,6 +245,8 @@ let ctx: OffscreenCanvasRenderingContext2D | null = null
 let decoder: VideoDecoder | null = null
 let configured = false
 let framesDecoded = 0
+// FR-148 P4b-6 step 6b — restarts in place since the last frame out.
+let restartsSinceOutput = 0
 let framesReceived = 0
 // rc.103 — leading-delta gate. A VideoDecoder rejects a delta as its FIRST
 // input after configure()/flush() ("A key frame is required"). The agent's
@@ -623,6 +631,8 @@ workerScope.onmessage = (e) => {
     if (msg.sharpness !== undefined) sharpness = normalizeSharpness(msg.sharpness)
   } else if (msg.type === 'chunk') {
     onChunk(msg.bytes, msg.sentAt, msg.deadline === true)
+  } else if (msg.type === 'restart-decode') {
+    restartDecode()
   } else if (msg.type === 'video-channel') {
     // FR-135 R3 — the page moved the channel itself here, and keeps no copy
     // of it, so it waits to hear the channel arrived (`video-channel-attached`).
@@ -778,8 +788,11 @@ function detachVideoChannel(): void {
  *  as after configure() (the leading-delta gate drops the deltas meanwhile and
  *  keeps asking for one). FR-130 P2 calls this when a decoder told the colour
  *  space fails before its first frame (`initDecoder` then configures without
- *  it), and FR-135 R1 when any decoder fails after it. */
-function rebuildDecoder(): void {
+ *  it), FR-135 R1 when any decoder fails after it, and FR-148 P4b-6 step 6b,
+ *  with `restart`, when the page restarts the decode path in place
+ *  (`restartDecode`): close() and never flush(), so nothing waits on a decoder
+ *  that may hang, and every frame in flight is written off as well. */
+function rebuildDecoder(restart = false): void {
   try {
     decoder?.close()
   } catch {
@@ -787,9 +800,13 @@ function rebuildDecoder(): void {
   }
   decoder = null
   configured = false
-  sawKeyframe = false
+  if (restart) {
+    for (const st of framingStates) dropPartials(st)
+    frameOrder.restart()
+    decodeRecovery.onRestart()
+  }
   // FR-135 R0 (N12) — the picture waits from here (R1's recovery is this case).
-  mediaWindow.onGateArmed(performance.now())
+  closeGate()
   framesSkippedAwaitingKey = 0
   // The failed decoder's submissions will never come out; left in, they
   // would read as a growing backlog and shed the new decoder's deltas.
@@ -815,7 +832,29 @@ function onDecoderFailure(type: 'decoder-error' | 'decode-error', err: unknown):
     rebuildDecoder()
     return
   }
+  // FR-148 P4b-6 step 6b — nothing more goes to the dead decoder, so it reports
+  // once: the page keeps the path and restarts it in place (`restartDecode`),
+  // or takes it down as before.
+  configured = false
   workerScope.postMessage({ type, error })
+}
+
+/** FR-148 P4b-6 step 6b — the page restarts the decode path in place: a new
+ *  decoder, the leading-delta gate closed, every frame in flight written off
+ *  (both assemblers' partials, the frame order's held frames, the backlog) and
+ *  one key frame asked, with the channels, the peer and the session kept. R1's
+ *  budget is left as it is. The answer carries what the page's ladder reads:
+ *  the restarts since the last frame out, the frames out, and the whole key
+ *  frames per channel (null on a session that never framed). */
+function restartDecode(): void {
+  restartsSinceOutput++
+  rebuildDecoder(true)
+  workerScope.postMessage({
+    type: 'decode-restarted',
+    attempt: restartsSinceOutput,
+    framesDecoded,
+    kfWhole: chunkFraming ? [keyFramesWhole[0], keyFramesWhole[1]] : null,
+  })
 }
 
 function initDecoder() {
@@ -823,6 +862,7 @@ function initDecoder() {
   decoder = new VideoDecoder({
     output: (frame) => {
       framesDecoded++
+      restartsSinceOutput = 0
       // FR-135 R2 — the first picture means the page is up, so its rAF ticks.
       if (framesDecoded === 1) startViewerHzBursts((hz) => workerScope.postMessage({ type: 'viewer-hz', hz }))
       statsFramesInWindow++
@@ -1335,6 +1375,7 @@ function teardown(): void {
   // FR-135 R3 — a moved channel stops being read with the session.
   detachVideoChannel()
   framesDecoded = 0
+  restartsSinceOutput = 0
   framesReceived = 0
   lastPostedW = 0
   lastPostedH = 0

@@ -145,6 +145,12 @@ export interface FrameOrder<T> {
   counts(): OrderCounts
   /** A new session: nothing handed over, nothing held, nothing counted. */
   reset(): void
+  /** FR-148 P4b-6 step 6b — the decode path restarts in place: what is held
+   *  is dropped, each counted in `late_discardable`, and the chain is broken
+   *  until a key frame. `last` stays, so a frame no newer than one already
+   *  handed over is still late and a restart never paints an older picture;
+   *  the switch, rule 5's inference and the counts stay the session's. */
+  restart(): void
 }
 
 interface Held<T> {
@@ -272,6 +278,11 @@ export function createFrameOrder<T>(): FrameOrder<T> {
       sawDiscardable = false
       held = []
       counts = zero()
+    },
+    restart(): void {
+      counts.late_discardable += held.length
+      held = []
+      broken = true
     },
   }
 }
