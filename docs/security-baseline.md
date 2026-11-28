@@ -1199,8 +1199,10 @@ tombstoned identity, and any identity in an archived org. A tunnel client's `DEL
 tombstones before it releases, so the window is the join already past that check; an
 agent's removal keeps its own load-bearing order (`crates/modules/fleet/src/removal.rs`).
 
-What stays open by design: an **already admitted** tunnel-client socket can keep
-opening tunnels and forwards until that 60 s poll closes it. Those flows end with the
+What stays open by design: an **already admitted** tunnel-client socket keeps the
+tunnel session it has open, and the flows it asks for inside it, until that 60 s poll
+closes it; each new `rc:tunnel.open` asks
+[the rule](tunnels.md#one-rule-admits-a-tunnel-client-4574). Those flows end with the
 socket and leave nothing behind, so the lag is bounded; a push on removal would need a
 cross-pod channel the tunnel socket does not have.
 
