@@ -21,7 +21,7 @@
 //!
 //! | Step | Root | The person's process | If it fails |
 //! |---|---|---|---|
-//! | Read | root, macOS, the root half enrolled and connected, a person at the console; lists `/Users`, `stat`s each entry, reads each owner's account and UUID | `read`, one per uid, in uid order, 30 s each: owners, modes and kinds, the config's and the plist's bytes, any old copy's name | stops; nothing has changed. R1 to R5 refuse here |
+//! | Read | root, macOS, the root half enrolled and connected, a person at the console; lists `/Users`, `stat`s each entry, reads each owner's account and UUID | `read`, one per uid, in uid order, 30 s each: owners, modes and kinds, the config's and the plist's bytes, any old copy's name, and the bytes of the config an older release kept (FR-155 P2) | stops; nothing has changed. R1 to R5 refuse here |
 //! | Plan | retired or moved, for each enrollment; `--dry-run` stops here | | stops; nothing has changed. An ephemeral enrollment refuses here (#4312): a person's, and the root half's where one-row would restart; `--revert` refuses an ephemeral root file before its restart |
 //! | Keep | root's kept copy, `root.json`, then one folder per uid under [`RECORDS`], its `record.json` last | | puts back what it did, and stops |
 //! | LaunchAgent | booted out by label | | the same |
@@ -40,6 +40,17 @@
 //! older release converted. One who fails is named and keeps their record, the
 //! others go on, and it exits 1; when nobody's `read` answers and nothing else
 //! is left, it exits 1 before it asks and restarts nothing.
+//!
+//! FR-155 P2 — the half `--revert` gives back holds root's current
+//! credentials: before root's file goes back, each kept config takes the
+//! token, WireGuard key and key epoch root's file holds for each of its
+//! enrollments ([`splice_current`]: the same server host, tenant and agent
+//! id), made durable first. Root keeps a spliced config again, `record.json`
+//! last ([`keep_again`]); on a Mac an older release converted, the person's
+//! own process writes theirs (`refresh-legacy`). With
+//! `ROOMLERD_ONE_ROW_SPLICE=0`, a revert that would splice is refused before
+//! anything changes. The undo gives the same splice, from root's file as it
+//! reads it before that file goes back.
 //!
 //! The command cannot delete a row: a device holds no user credential, and
 //! `POST /api/agent/self/unenroll` refuses a permanent row on purpose. A row it
@@ -590,8 +601,201 @@ pub fn same_enrollment(a: (&str, &str, &str), b: (&str, &str, &str)) -> bool {
 /// ([`same_enrollment`]; the first in root's order), the token, the WireGuard
 /// key and its epoch are that entry's. Everything else is `kept`'s. Pure.
 pub fn splice_current(kept: &AgentConfig, root_now: &AgentConfig) -> AgentConfig {
-    let _ = root_now;
-    kept.clone()
+    splice_with(kept, |server, tenant, agent| {
+        current_for(root_now, server, tenant, agent).map(|(_, now)| now)
+    })
+    .0
+}
+
+/// FR-155 P2 — an enrollment's credentials as the splice gives them: its
+/// token, its WireGuard key and that key's epoch.
+pub(crate) type Credentials = (String, Option<String>, u32);
+
+/// FR-155 P2 — `cfg` with `current`'s credentials for each enrollment it
+/// has: its primary when it holds one ([`AgentConfig::has_primary_enrollment`])
+/// and each `[[orgs]]` entry. `current` answers for an enrollment's server,
+/// tenant and agent id; one it gives nothing for keeps its own. The second
+/// value: whether any credential changed. Root's splice ([`splice_current`])
+/// and the person's own process (`refresh-legacy`) both splice through it.
+pub(crate) fn splice_with(
+    cfg: &AgentConfig,
+    current: impl Fn(&str, &str, &str) -> Option<Credentials>,
+) -> (AgentConfig, bool) {
+    fn take(
+        token: &mut String,
+        key: &mut Option<String>,
+        epoch: &mut u32,
+        now: Credentials,
+    ) -> bool {
+        let changed = (&*token, &*key, *epoch) != (&now.0, &now.1, now.2);
+        (*token, *key, *epoch) = now;
+        changed
+    }
+    let mut out = cfg.clone();
+    let mut changed = false;
+    if cfg.has_primary_enrollment()
+        && let Some(now) = current(&cfg.server_url, &cfg.tenant_id, &cfg.agent_id)
+    {
+        changed |= take(
+            &mut out.agent_token,
+            &mut out.overlay_wg_secret_key,
+            &mut out.overlay_wg_key_epoch,
+            now,
+        );
+    }
+    for org in &mut out.orgs {
+        if let Some(now) = current(&org.server_url, &org.tenant_id, &org.agent_id) {
+            changed |= take(
+                &mut org.agent_token,
+                &mut org.overlay_wg_secret_key,
+                &mut org.overlay_wg_key_epoch,
+                now,
+            );
+        }
+    }
+    (out, changed)
+}
+
+/// FR-155 P2 — the first of `root_now`'s `[[orgs]]` that is the enrollment
+/// `(server, tenant, agent)` ([`same_enrollment`]): its label, and its
+/// credentials.
+fn current_for<'a>(
+    root_now: &'a AgentConfig,
+    server: &str,
+    tenant: &str,
+    agent: &str,
+) -> Option<(&'a str, Credentials)> {
+    root_now
+        .orgs
+        .iter()
+        .find(|o| {
+            same_enrollment(
+                (&o.server_url, &o.tenant_id, &o.agent_id),
+                (server, tenant, agent),
+            )
+        })
+        .map(|o| {
+            (
+                o.label.as_str(),
+                (
+                    o.agent_token.clone(),
+                    o.overlay_wg_secret_key.clone(),
+                    o.overlay_wg_key_epoch,
+                ),
+            )
+        })
+}
+
+/// FR-155 P2 — one enrollment of a kept file whose credentials root's file
+/// holds otherwise: its identity as the kept file writes it, root's label for
+/// it, and root's credentials.
+struct Differing {
+    server_url: String,
+    tenant_id: String,
+    agent_id: String,
+    label: String,
+    now: Credentials,
+}
+
+/// FR-155 P2 — each enrollment of `kept` that [`splice_current`] gives other
+/// credentials, in `kept`'s order: its primary first, then its `[[orgs]]`.
+fn differing(kept: &AgentConfig, root_now: &AgentConfig) -> Vec<Differing> {
+    let mut out = Vec::new();
+    let mut look = |server: &str, tenant: &str, agent: &str, has: Credentials| {
+        if let Some((label, now)) = current_for(root_now, server, tenant, agent)
+            && now != has
+        {
+            out.push(Differing {
+                server_url: server.to_string(),
+                tenant_id: tenant.to_string(),
+                agent_id: agent.to_string(),
+                label: label.to_string(),
+                now,
+            });
+        }
+    };
+    if kept.has_primary_enrollment() {
+        look(
+            &kept.server_url,
+            &kept.tenant_id,
+            &kept.agent_id,
+            (
+                kept.agent_token.clone(),
+                kept.overlay_wg_secret_key.clone(),
+                kept.overlay_wg_key_epoch,
+            ),
+        );
+    }
+    for o in &kept.orgs {
+        look(
+            &o.server_url,
+            &o.tenant_id,
+            &o.agent_id,
+            (
+                o.agent_token.clone(),
+                o.overlay_wg_secret_key.clone(),
+                o.overlay_wg_key_epoch,
+            ),
+        );
+    }
+    out
+}
+
+/// FR-155 P2 — root's labels of `kept`'s enrollments that [`splice_current`]
+/// gives other credentials, each once.
+pub fn spliced_labels(kept: &AgentConfig, root_now: &AgentConfig) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::new();
+    for d in differing(kept, root_now) {
+        if !labels.contains(&d.label) {
+            labels.push(d.label);
+        }
+    }
+    labels
+}
+
+/// FR-155 P2 — a kept config spliced: its bytes, root's labels of what
+/// changed ([`spliced_labels`]), and the keys of the kept file this build
+/// could not keep.
+#[derive(Clone, PartialEq, Eq)]
+struct Spliced {
+    bytes: Vec<u8>,
+    labels: Vec<String>,
+    lost: Vec<String>,
+}
+
+/// FR-155 P2 — the kept config `kept` with root's current credentials.
+/// `None` when its credentials stay as they are, and when it is not UTF-8 or
+/// does not parse: a conversion moved nothing out of a file that did not
+/// parse. A file that changes is written as a save writes it, from the bytes
+/// kept (`config::serialise_over`, which keeps the keys this build does not
+/// know where it can); one that does not goes back byte for byte.
+fn splice_kept(kept: &[u8], root_now: &AgentConfig, origin: &Path) -> Result<Option<Spliced>> {
+    let Ok(text) = std::str::from_utf8(kept) else {
+        return Ok(None);
+    };
+    let Ok(cfg) = crate::config::parse_text(text, &origin.display().to_string()) else {
+        return Ok(None);
+    };
+    let labels = spliced_labels(&cfg, root_now);
+    if labels.is_empty() {
+        return Ok(None);
+    }
+    let (spliced, lost) =
+        crate::config::serialise_over(&splice_current(&cfg, root_now), text, origin)?;
+    Ok(Some(Spliced {
+        bytes: spliced.into_bytes(),
+        labels,
+        lost,
+    }))
+}
+
+/// FR-155 P2 — labels as the lines name them: each in backticks.
+fn labels_words(labels: &[String]) -> String {
+    labels
+        .iter()
+        .map(|l| format!("`{l}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The Plan step. Pure: it reads the files Read parsed and writes nothing.
@@ -1231,6 +1435,15 @@ pub const CHILD_DEADLINE: Duration = Duration::from_secs(30);
 /// FR-147 — the most stdout root reads of a child, and the most stdin it
 /// sends one.
 pub const CHILD_CAP: usize = 1024 * 1024;
+
+// FR-155 P2 — `read`'s reply carries three files in base64, each within its
+// bound (the config, the plist and the config an earlier release kept), and
+// the rest of the answer: it fits within what root reads.
+const _: () = assert!(
+    4 * (2 * crate::one_row_home::CONFIG_BOUND + crate::one_row_home::PLIST_BOUND).div_ceil(3)
+        + 64 * 1024
+        <= CHILD_CAP
+);
 
 /// FR-147 D1 — how root starts a person's child: the package's binary, the
 /// child's arguments, no environment, `/` as its folder, and the account's
@@ -1965,6 +2178,16 @@ pub fn revert_digest(r: &Revert) -> u64 {
             Back::Legacy => "legacy".hash(&mut h),
         }
     }
+    // FR-155 P2 — what each half takes of root's file as the plan read it:
+    // root's file changed after the plan was said is another plan.
+    for s in &r.splices {
+        (s.uid, &s.labels).hash(&mut h);
+        match &s.how {
+            SpliceHow::Record { config, .. } => ("record", sha256_hex(config)).hash(&mut h),
+            SpliceHow::Legacy { stdin, .. } => ("legacy", sha256_hex(stdin)).hash(&mut h),
+        }
+    }
+    r.splice_stop.is_some().hash(&mut h);
     h.finish()
 }
 
@@ -2222,6 +2445,10 @@ pub fn since_read(
             then.legacy == now.legacy,
             "an old copy's name in their roomler folder changed",
         ),
+        (
+            then.legacy_config == now.legacy_config,
+            "the config an earlier release kept in their roomler folder changed",
+        ),
     ];
     if let Some((_, what)) = rest.into_iter().find(|(same, _)| !same) {
         return Since::Changed(what);
@@ -2272,17 +2499,31 @@ fn rekeep<H: Host>(
     release: &str,
     at: &str,
 ) -> Result<()> {
-    let uid = account.uid;
+    keep_again(
+        host,
+        account.uid,
+        present(&now.config).map(|(bytes, _)| bytes),
+        &person_record(account, now, release, at),
+    )
+}
+
+/// #4097, FR-155 P2 — the config root keeps of `uid` replaced by `config`, in
+/// [`rekeep`]'s order: `record.json` removed, then the config, the new config
+/// written, and `record` written last. `--revert`'s step 2 keeps a spliced
+/// config this way, so the check in [`give_back`] holds for its bytes.
+fn keep_again<H: Host>(
+    host: &mut H,
+    uid: u32,
+    config: Option<&[u8]>,
+    record: &PersonRecord,
+) -> Result<()> {
     let file = |part| RootFile::Person { uid, part };
     host.remove_root(file(Part::Record))?;
     host.remove_root(file(Part::Config))?;
-    if let Some((bytes, _)) = present(&now.config) {
+    if let Some(bytes) = config {
         host.write_root(file(Part::Config), bytes)?;
     }
-    host.write_root(
-        file(Part::Record),
-        &json(&person_record(account, now, release, at))?,
-    )
+    host.write_root(file(Part::Record), &json(record)?)
 }
 
 /// #4097 — the line a person kept again is said with.
@@ -2324,9 +2565,27 @@ pub fn before_any_change(exit: crate::one_row_home::Exit) -> bool {
 /// rather than holding each moved enrollment twice, in root's file and in a
 /// person's put back. Where it had not, a person may be half converted: their
 /// files still go back, and nothing restarts.
+///
+/// FR-155 P2 — each person's config goes back with the splice of root's file
+/// as the undo reads it, before root's file goes back ([`splice_kept`]). A
+/// conversion gives no enrollment other credentials before it commits, so
+/// that splice is the kept bytes, and the undo's result does not rest on the
+/// order of its steps.
 async fn undo<H: Host>(host: &mut H, read: &Read, done: &Done) -> Vec<String> {
     let mut problems = Vec::new();
     let mut root_back = true;
+    // FR-155 P2 — root's file as the undo reads it, before it goes back: each
+    // person put back gets the splice of it, as `--revert` gives. One that is
+    // not there or does not parse gives nothing.
+    let root_now = match done.wrote_root {
+        true => host
+            .read_root(RootFile::Config)
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|text| crate::config::parse_text(&text, ROOT_CONFIG).ok()),
+        false => None,
+    };
     if done.wrote_root {
         let back = match host.read_root(RootFile::Kept) {
             Ok(Some(kept)) => host.write_root(RootFile::Config, &kept),
@@ -2370,7 +2629,29 @@ async fn undo<H: Host>(host: &mut H, read: &Read, done: &Done) -> Vec<String> {
             ));
             continue;
         }
-        let stdin = match serde_json::to_vec(&kept_of(done.kept(read, index))) {
+        let mut kept = kept_of(done.kept(read, index));
+        if let (Some(root_now), Some(config)) = (&root_now, &kept.config) {
+            let origin = root_path(RootFile::Person {
+                uid: p.account.uid,
+                part: Part::Config,
+            });
+            match splice_kept(config, root_now, &origin) {
+                Ok(Some(s)) => {
+                    host.say(&format!(
+                        "{}'s config goes back with root's current credentials for {}",
+                        p.account.name,
+                        labels_words(&s.labels)
+                    ));
+                    kept.config = Some(s.bytes);
+                }
+                Ok(None) => {}
+                Err(e) => problems.push(format!(
+                    "{}'s config with root's current credentials: {e:#}",
+                    p.account.name
+                )),
+            }
+        }
+        let stdin = match serde_json::to_vec(&kept) {
             Ok(stdin) => stdin,
             Err(e) => {
                 problems.push(format!("{}'s files: {e}", p.account.name));
@@ -2756,6 +3037,56 @@ pub struct Revert {
     /// release kept in their folder, so a revert without it is not complete.
     pub unread: Vec<(u32, String, String)>,
     pub console_uid: Option<u32>,
+    /// FR-155 P2 — step 2: each half whose kept files take root's current
+    /// credentials, in uid order, made durable before anything else changes.
+    pub splices: Vec<Splice>,
+    /// FR-155 P2 — the line that stops the revert before anything changes:
+    /// root's current credentials could not be read, or a file a half takes
+    /// them into cannot be.
+    pub splice_stop: Option<String>,
+}
+
+/// FR-155 P2 — one person's kept files with root's current credentials.
+#[derive(Clone)]
+pub struct Splice {
+    pub uid: u32,
+    /// The account's name now, else the record's.
+    pub name: String,
+    /// Root's labels of the enrollments whose credentials change.
+    pub labels: Vec<String>,
+    /// The keys of the kept config this build could not keep.
+    pub lost: Vec<String>,
+    pub how: SpliceHow,
+}
+
+/// FR-155 P2 — where a half's kept files take root's current credentials.
+#[derive(Clone)]
+pub enum SpliceHow {
+    /// Root's records: the spliced config, which root keeps again with
+    /// `record.json` last ([`keep_again`]), and the record it replaces.
+    Record {
+        config: Vec<u8>,
+        record: Box<PersonRecord>,
+    },
+    /// A conversion by an earlier release: `refresh-legacy`'s stdin, for the
+    /// person's own process.
+    Legacy { account: Account, stdin: Vec<u8> },
+}
+
+/// Never the bytes: a config and `refresh-legacy`'s stdin hold tokens and
+/// keys.
+impl std::fmt::Debug for Splice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let how = match &self.how {
+            SpliceHow::Record { config, .. } => format!("record ({} bytes)", config.len()),
+            SpliceHow::Legacy { stdin, .. } => format!("refresh-legacy ({} bytes)", stdin.len()),
+        };
+        write!(
+            f,
+            "Splice {{ uid: {}, name: {:?}, labels: {:?}, lost: {:?}, how: {how} }}",
+            self.uid, self.name, self.labels, self.lost
+        )
+    }
 }
 
 impl Revert {
@@ -2771,7 +3102,9 @@ impl Revert {
 
 /// `None` when nothing is left to revert: no kept copy, no `root.json`, no
 /// uid folder or other entry under [`RECORDS`], no old copy any person's
-/// child reports, and nobody whose child gave no answer.
+/// child reports, and nobody whose child gave no answer. FR-155 P2: the plan
+/// holds the splice of each half too ([`splice_plan`]), so `--dry-run` says
+/// it and the plan's digest covers it.
 pub async fn revert_plan<H: Host>(host: &mut H) -> Result<Option<Revert>> {
     let root_kept = host.read_root(RootFile::Kept)?;
     let root_record = match host.read_root(RootFile::RootRecord)? {
@@ -2811,10 +3144,14 @@ pub async fn revert_plan<H: Host>(host: &mut H) -> Result<Option<Revert>> {
         .map(|(a, why)| (a.uid, a.name, why))
         .collect();
     let mut people = Vec::new();
+    // FR-155 P2 — the records of people whose own process gave no answer:
+    // root's own, so root's step 2 splices them all the same.
+    let mut unread_records = Vec::new();
     for (record, after) in records {
         let uid = record.uid;
-        if unread.iter().any(|(u, ..)| *u == uid) {
+        if let Some((_, name, _)) = unread.iter().find(|(u, ..)| *u == uid) {
             // Their record stays: they fail, and the next run tries again.
+            unread_records.push((name.clone(), record));
             continue;
         }
         let seen = found
@@ -2894,6 +3231,7 @@ pub async fn revert_plan<H: Host>(host: &mut H) -> Result<Option<Revert>> {
     let agent_loaded = bootstrap_after_revert(supervised, console_uid)
         .filter(|uid| people.iter().any(|p| p.uid == *uid))
         .is_some_and(|uid| host.agent_loaded(uid));
+    let (splices, splice_stop) = splice_plan(host, &people, &unread_records)?;
     Ok(Some(Revert {
         root_kept,
         root_record,
@@ -2906,7 +3244,222 @@ pub async fn revert_plan<H: Host>(host: &mut H) -> Result<Option<Revert>> {
         strays,
         unread,
         console_uid,
+        splices,
+        splice_stop,
     }))
+}
+
+/// FR-155 P2 — a kept config one of the revert's halves gives back, before
+/// its splice: root's record of it, or the `config.toml.pre-one-row` an
+/// earlier release kept, as the person's own `read` read it.
+enum Candidate<'a> {
+    Record {
+        uid: u32,
+        name: &'a str,
+        record: &'a PersonRecord,
+        stored: Vec<u8>,
+    },
+    Legacy {
+        account: &'a Account,
+        bytes: &'a [u8],
+    },
+}
+
+/// FR-155 P2 — the revert's step 1 and the plan of its step 2. Root's file as
+/// it is now, read as bytes before anything changes and parsed by load's
+/// rules ([`Host::load_root`] may repair a file), and each kept config whose
+/// enrollments it holds with other credentials, spliced ([`splice_kept`]).
+/// Root's records are spliced whether or not their person's own process
+/// answered: they are root's. A record whose stored config is not the one
+/// `record.json` names is left to [`give_back`], which refuses it. The second
+/// value: the line that stops the revert before anything changes. Root's file
+/// is read only when there is a kept config to splice.
+fn splice_plan<H: Host>(
+    host: &H,
+    people: &[RevertPerson],
+    unread_records: &[(String, PersonRecord)],
+) -> Result<(Vec<Splice>, Option<String>)> {
+    use crate::one_row_home::{Held, ReadError};
+    let mut candidates = Vec::new();
+    let mut unreadable = Vec::new();
+    let records = people
+        .iter()
+        .filter_map(|p| match &p.back {
+            Back::Record { record, .. } => Some((p.name.as_str(), &**record)),
+            Back::Legacy => None,
+        })
+        .chain(unread_records.iter().map(|(name, r)| (name.as_str(), r)));
+    for (name, record) in records {
+        let uid = record.uid;
+        let stored = host.read_root(RootFile::Person {
+            uid,
+            part: Part::Config,
+        })?;
+        if let Some(stored) = stored
+            && record.config.matches(Some(&stored))
+        {
+            candidates.push(Candidate::Record {
+                uid,
+                name,
+                record,
+                stored,
+            });
+        }
+    }
+    for p in people {
+        let (Back::Legacy, Some(account), Some(seen)) = (&p.back, &p.account, &p.seen) else {
+            continue;
+        };
+        match &seen.legacy_config {
+            Held::Present { bytes, .. } => candidates.push(Candidate::Legacy { account, bytes }),
+            // `put-back-legacy` refuses what is not a file, before anything.
+            Held::Absent
+            | Held::Unreadable {
+                error: ReadError::NotRegular,
+                ..
+            } => {}
+            Held::Unreadable { error, uid, mode } => {
+                unreadable.push((p, account, seen, *error, *uid, *mode));
+            }
+        }
+    }
+    if let Some((p, account, seen, error, uid, mode)) = unreadable.first() {
+        let path = format!(
+            "{}/config.toml.{KEPT_EXT}",
+            folder_display(&account.home, seen.segment)
+        );
+        let owner = match (uid, mode) {
+            (Some(u), Some(m)) => format!(", owner uid {u}, mode {m:03o}"),
+            _ => String::new(),
+        };
+        let why = match error {
+            ReadError::Eacces => "it may not read it",
+            ReadError::TooLarge => "it is over the size a config may have",
+            ReadError::NotRegular => "it is not a file",
+            ReadError::Other => "the read failed",
+        };
+        return Ok((
+            Vec::new(),
+            Some(format!(
+                "--revert is refused: {} (uid {})'s own process cannot read {path} ({why}{owner}), \
+                 and --revert gives that file root's current credentials before it goes back. \
+                 Make it a file of {}'s that they can read, then run this again. Nothing has \
+                 changed",
+                p.name, p.uid, p.name
+            )),
+        ));
+    }
+    if candidates.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    // Step 1: root's current credentials, before anything changes.
+    let root_now = match host.read_root(RootFile::Config)? {
+        None => Err("is not there".to_string()),
+        Some(bytes) => match std::str::from_utf8(&bytes) {
+            Err(_) => Err("is not UTF-8".to_string()),
+            Ok(text) => crate::config::parse_text(text, ROOT_CONFIG)
+                .map_err(|e| format!("does not parse ({e:#})")),
+        },
+    };
+    let root_now = match root_now {
+        Ok(cfg) => cfg,
+        Err(why) => {
+            return Ok((
+                Vec::new(),
+                Some(format!(
+                    "--revert is refused: {ROOT_CONFIG} {why}, and --revert gives each half it \
+                     puts back root's current credentials from it. Put {ROOT_CONFIG} right, then \
+                     run this again. Nothing has changed"
+                )),
+            ));
+        }
+    };
+    let mut splices = Vec::new();
+    for c in candidates {
+        match c {
+            Candidate::Record {
+                uid,
+                name,
+                record,
+                stored,
+            } => {
+                let origin = root_path(RootFile::Person {
+                    uid,
+                    part: Part::Config,
+                });
+                let Some(s) = splice_kept(&stored, &root_now, &origin)? else {
+                    continue;
+                };
+                if s.bytes.len() > crate::one_row_home::CONFIG_BOUND {
+                    return Ok((
+                        Vec::new(),
+                        Some(format!(
+                            "--revert is refused: {name} (uid {uid})'s config with root's current \
+                             credentials would be over {} bytes, which their own process does not \
+                             write. Nothing has changed",
+                            crate::one_row_home::CONFIG_BOUND
+                        )),
+                    ));
+                }
+                splices.push(Splice {
+                    uid,
+                    name: name.to_string(),
+                    labels: s.labels,
+                    lost: s.lost,
+                    how: SpliceHow::Record {
+                        config: s.bytes,
+                        record: Box::new(record.clone()),
+                    },
+                });
+            }
+            Candidate::Legacy { account, bytes } => {
+                let Ok(text) = std::str::from_utf8(bytes) else {
+                    continue;
+                };
+                let origin = format!("{}'s config.toml.{KEPT_EXT}", account.name);
+                let Ok(cfg) = crate::config::parse_text(text, &origin) else {
+                    continue;
+                };
+                let found = differing(&cfg, &root_now);
+                if found.is_empty() {
+                    continue;
+                }
+                let mut labels: Vec<String> = Vec::new();
+                for d in &found {
+                    if !labels.contains(&d.label) {
+                        labels.push(d.label.clone());
+                    }
+                }
+                let refresh = crate::one_row_home::Refresh {
+                    v: crate::one_row_home::FORMAT,
+                    enrollments: found
+                        .into_iter()
+                        .map(|d| crate::one_row_home::Current {
+                            server_url: d.server_url,
+                            tenant_id: d.tenant_id,
+                            agent_id: d.agent_id,
+                            agent_token: d.now.0,
+                            overlay_wg_secret_key: d.now.1,
+                            overlay_wg_key_epoch: d.now.2,
+                        })
+                        .collect(),
+                };
+                splices.push(Splice {
+                    uid: account.uid,
+                    name: account.name.clone(),
+                    labels,
+                    lost: Vec::new(),
+                    how: SpliceHow::Legacy {
+                        account: account.clone(),
+                        stdin: serde_json::to_vec(&refresh)
+                            .context("writing refresh-legacy's input")?,
+                    },
+                });
+            }
+        }
+    }
+    splices.sort_by_key(|s| s.uid);
+    Ok((splices, None))
 }
 
 /// Whose LaunchAgent `--revert` bootstraps again: the console user's, when the
@@ -2948,6 +3501,25 @@ pub fn describe_revert(r: &Revert) -> Vec<String> {
     for name in &r.strays {
         out.push(format!(
             "{RECORDS}/{name} is removed: a temporary file an interrupted write left"
+        ));
+    }
+    // FR-155 P2 — step 2, before root's kept file.
+    for s in &r.splices {
+        let into = match &s.how {
+            SpliceHow::Record { .. } => {
+                format!("in what root keeps in {RECORDS}/{}, by root", s.uid)
+            }
+            SpliceHow::Legacy { .. } => format!(
+                "in the config.toml.{KEPT_EXT} an earlier release kept in their folder, by their \
+                 own process"
+            ),
+        };
+        out.push(format!(
+            "{} (uid {}): root's current credentials for {} go into their kept config first, \
+             {into}",
+            s.name,
+            s.uid,
+            labels_words(&s.labels)
         ));
     }
     if r.root_kept.is_some() {
@@ -2993,8 +3565,14 @@ pub fn describe_revert(r: &Revert) -> Vec<String> {
 
 /// One person's files back, by their own process. `Ok`: whether their plist
 /// went back, which [`revert`] loads only after the restart (#4092). `Err`:
-/// why not, said with that person's name; the record stays.
-async fn give_back<H: Host>(host: &mut H, p: &RevertPerson) -> std::result::Result<bool, String> {
+/// why not, said with that person's name; the record stays. `refreshed`:
+/// their own process wrote their `config.toml.pre-one-row` in step 2
+/// (FR-155 P2), so it is theirs now, whoever owned it before.
+async fn give_back<H: Host>(
+    host: &mut H,
+    p: &RevertPerson,
+    refreshed: bool,
+) -> std::result::Result<bool, String> {
     let Some(account) = &p.account else {
         return Err(format!(
             "no account has uid {} now; root keeps their files in {RECORDS}/{}",
@@ -3078,6 +3656,7 @@ async fn give_back<H: Host>(host: &mut H, p: &RevertPerson) -> std::result::Resu
                 if let Some(seen) = &p.seen
                     && back.is_some_and(|b| b.config)
                     && seen.legacy.config.uid == Some(0)
+                    && !refreshed
                 {
                     // Renamed back, still root's: the person's agent cannot read it.
                     let mut now = seen.clone();
@@ -3107,7 +3686,8 @@ async fn give_back<H: Host>(host: &mut H, p: &RevertPerson) -> std::result::Resu
     Ok(plist_back)
 }
 
-/// `--revert` (the spec's six steps): unfinished uid folders removed; root's
+/// `--revert` (the spec's six steps), after FR-155 P2's splice made durable
+/// ([`Revert::splices`]): unfinished uid folders removed; root's
 /// file back first, as a copy of its kept bytes checked against `root.json`;
 /// each person in uid order, one who fails named and the others going on;
 /// the restart; then, only once it answered, the console person's LaunchAgent
@@ -3115,6 +3695,76 @@ async fn give_back<H: Host>(host: &mut H, p: &RevertPerson) -> std::result::Resu
 /// with their plist or their keep unfinished (#4122), the records of those
 /// given back, and `root.json` and the kept copy if nobody failed.
 pub async fn revert<H: Host>(host: &mut H, r: &Revert) -> Result<()> {
+    // FR-155 P2 — step 2, before anything else changes: each half's kept
+    // config with root's current credentials, made durable. Root keeps a
+    // spliced config again with `record.json` last ([`keep_again`]); an
+    // earlier release's conversion is spliced by the person's own process
+    // (`refresh-legacy`). One that fails stops the revert here, before root's
+    // kept file goes back, and a run again goes on from what is kept.
+    let (release, at) = written_by();
+    let mut people = r.people.clone();
+    let mut refreshed = Vec::new();
+    for s in &r.splices {
+        match &s.how {
+            SpliceHow::Record { config, record } => {
+                let kept = PersonRecord {
+                    config: FileRecord {
+                        existed: true,
+                        sha256: Some(sha256_hex(config)),
+                        len: Some(config.len() as u64),
+                        mode: record.config.mode,
+                    },
+                    release: release.clone(),
+                    at: at.clone(),
+                    ..(**record).clone()
+                };
+                keep_again(host, s.uid, Some(config.as_slice()), &kept).with_context(|| {
+                    format!(
+                        "keeping {}'s config with root's current credentials: nothing more has \
+                         changed, and `sudo roomlerd one-row --revert` tries again",
+                        s.name
+                    )
+                })?;
+                // What `give_back` checks root's stored files against.
+                if let Some(Back::Record { record, .. }) = people
+                    .iter_mut()
+                    .find(|p| p.uid == s.uid && matches!(p.back, Back::Record { .. }))
+                    .map(|p| &mut p.back)
+                {
+                    **record = kept;
+                }
+            }
+            SpliceHow::Legacy { account, stdin } => {
+                if let Err(f) = ask(host, account, Verb::RefreshLegacy, stdin).await {
+                    bail!(
+                        "{}'s config.toml.{KEPT_EXT} did not take root's current credentials: \
+                         {}. Nothing more has changed; `sudo roomlerd one-row --revert` tries \
+                         again",
+                        s.name,
+                        f.why
+                    );
+                }
+                refreshed.push(s.uid);
+            }
+        }
+        if !s.lost.is_empty() {
+            let lost: Vec<String> = s
+                .lost
+                .iter()
+                .map(|k| k.escape_debug().to_string())
+                .collect();
+            host.say(&format!(
+                "keys of {}'s kept config this build does not know were not kept: {}",
+                s.name,
+                lost.join(", ")
+            ));
+        }
+        host.say(&format!(
+            "kept: {}'s config with root's current credentials for {}",
+            s.name,
+            labels_words(&s.labels)
+        ));
+    }
     for &uid in &r.unfinished {
         host.remove_records_of(uid)
             .with_context(|| format!("removing {RECORDS}/{uid}"))?;
@@ -3155,8 +3805,8 @@ pub async fn revert<H: Host>(host: &mut H, r: &Revert) -> Result<()> {
     // #4092 — `(uid, home)` of the person whose LaunchAgent loads after the
     // restart: given back, their plist back, and `bootstrap_for`.
     let mut agent = None;
-    for p in &r.people {
-        match give_back(host, p).await {
+    for p in &people {
+        match give_back(host, p, refreshed.contains(&p.uid)).await {
             Ok(plist_back) => {
                 if matches!(p.back, Back::Record { .. }) {
                     given_back.push(p.uid);
@@ -3317,12 +3967,37 @@ pub async fn revert_main<H: Host>(
     if let Some(line) = ephemeral_revert(host, &r)? {
         bail!("{line}");
     }
+    // FR-155 P2 — each refusal of the splice's, before anything changes.
+    if let Some(line) = &r.splice_stop {
+        bail!("{line}");
+    }
+    if !r.splices.is_empty() && !host.splice_on() {
+        bail!("{}", splice_off_refusal(&r.splices));
+    }
     if dry_run {
         host.say("--dry-run: nothing has changed");
         return Ok(());
     }
     confirm(&r)?;
     revert(host, &r).await
+}
+
+/// FR-155 P2 — with `ROOMLERD_ONE_ROW_SPLICE=0`, a revert that would give a
+/// half root's current credentials is refused as a whole, before anything
+/// changes, so root's file still holds them for the run without the switch.
+/// The line names each person and label, and the remedy.
+fn splice_off_refusal(splices: &[Splice]) -> String {
+    let who: Vec<String> = splices
+        .iter()
+        .map(|s| format!("{} (uid {}): {}", s.name, s.uid, labels_words(&s.labels)))
+        .collect();
+    format!(
+        "--revert is refused: ROOMLERD_ONE_ROW_SPLICE=0 turns off the splice of root's current \
+         credentials, and root's file holds other credentials than the ones kept for {}. Run \
+         `sudo roomlerd one-row --revert` again without ROOMLERD_ONE_ROW_SPLICE=0: it gives each \
+         half root's current credentials. Nothing has changed",
+        who.join("; ")
+    )
 }
 
 /// `roomlerd one-row`. Refused off macOS, and without root.
@@ -4468,6 +5143,9 @@ mod tests {
         legacy_plist: Option<(Vec<u8>, u32)>,
         /// `~/Library/LaunchAgents` is root's (#3763).
         agents_locked: bool,
+        /// FR-155 P2 — the config an older release kept is root's, 0600:
+        /// the person's process reads it as `eacces`.
+        legacy_roots: bool,
     }
 
     /// How a scripted child ends instead of doing its verb.
@@ -4540,6 +5218,10 @@ mod tests {
         /// FR-155 P2 — every write of this file of root's fails until the
         /// test clears it.
         fail_writes_of: Option<RootFile>,
+        /// FR-155 P2 — at the first restart, root's daemon gives this moved
+        /// org new credentials ([`renew`]); `renewed` holds them then.
+        renews_at_kick: Option<&'static str>,
+        renewed: Option<Creds>,
     }
 
     fn one_row_daemon(kicks: u32) -> NodeStatus {
@@ -4605,6 +5287,8 @@ mod tests {
                 fed: Vec::new(),
                 splice: true,
                 fail_writes_of: None,
+                renews_at_kick: None,
+                renewed: None,
             }
         }
 
@@ -4723,6 +5407,20 @@ mod tests {
                         config: entry(&h.legacy_config),
                         plist: entry(&h.legacy_plist),
                     };
+                    s.legacy_config = held(&h.legacy_config);
+                    if h.legacy_roots && h.legacy_config.is_some() {
+                        s.legacy.config = Entry {
+                            kind: Kind::File,
+                            uid: Some(0),
+                            mode: Some(0o600),
+                            writable: false,
+                        };
+                        s.legacy_config = Held::Unreadable {
+                            error: ReadError::Eacces,
+                            uid: Some(0),
+                            mode: Some(0o600),
+                        };
+                    }
                     if h.agents_locked {
                         s.agents_dir = Entry {
                             writable: false,
@@ -5059,6 +5757,9 @@ mod tests {
             self.kicks += 1;
             self.polls_since_kick = 0;
             self.calls.push("kickstart".to_string());
+            if let Some(label) = self.renews_at_kick.take() {
+                self.renewed = Some(renew(&mut self.root, label));
+            }
             Ok(())
         }
         async fn sleep(&mut self, d: Duration) {
@@ -6059,7 +6760,14 @@ mod tests {
     /// Root's daemon has given the moved `label` new credentials since the
     /// conversion: root's file holds them now. Returns them.
     fn given_new_credentials(mac: &mut Fake, label: &str) -> Creds {
-        let mut now = mac.root_cfg();
+        renew(&mut mac.root, label)
+    }
+
+    /// Root's file in `root` with new credentials for its org `label`.
+    fn renew(root: &mut BTreeMap<RootFile, Vec<u8>>, label: &str) -> Creds {
+        let bytes = &root[&RootFile::Config];
+        let mut now = crate::config::parse_text(std::str::from_utf8(bytes).unwrap(), "root")
+            .expect("root's file parses");
         let entry = now
             .orgs
             .iter_mut()
@@ -6068,7 +6776,7 @@ mod tests {
         entry.agent_token = format!("{}-g2", entry.agent_token);
         entry.overlay_wg_secret_key = Some(format!("wg-{label}-g2"));
         entry.overlay_wg_key_epoch += 1;
-        mac.root.insert(RootFile::Config, toml_of(&now));
+        root.insert(RootFile::Config, toml_of(&now));
         org_creds(&now, label).unwrap()
     }
 
@@ -6347,6 +7055,150 @@ mod tests {
             mac.homes[&501].config, homes_before[&501].config,
             "the person gets that splice: the kept file, byte for byte"
         );
+    }
+
+    /// FR-155 P2 — the undo reads root's file before it goes back: where root's
+    /// daemon gave a moved org new credentials after the conversion's restart,
+    /// the person's config goes back with those, and is otherwise the kept one.
+    #[tokio::test]
+    async fn an_undo_gives_a_moved_org_the_credentials_root_holds_then() {
+        let mut mac = Fake::new(no_grant_daemon);
+        mac.renews_at_kick = Some("contoso");
+        let read = read_now(&mut mac).await;
+        let undone = migrate(&mut mac, &read, false, |_| Ok(())).await;
+        assert!(undone.is_err(), "the verify fails, and the undo runs");
+        let renewed = mac
+            .renewed
+            .clone()
+            .expect("root's daemon renewed at its restart");
+        let person = person_cfg(&mac, 501);
+        assert_eq!(org_creds(&person, "contoso"), Some(renewed));
+        assert_eq!(
+            text(&with_credentials_of(&person, &casey())),
+            text(&casey())
+        );
+        assert!(
+            mac.said()
+                .contains("casey's config goes back with root's current credentials for `contoso`"),
+            "{}",
+            mac.said()
+        );
+    }
+
+    /// FR-155 P2 — the switch off refuses only a revert that would splice:
+    /// where root's file holds the kept credentials, the revert goes on.
+    #[tokio::test]
+    async fn the_splice_switch_off_lets_through_a_revert_that_changes_no_credential() {
+        let mut mac = Fake::new(one_row_daemon);
+        convert_now(&mut mac).await.unwrap();
+        mac.splice = false;
+        let result = revert_now(&mut mac).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(text(&person_cfg(&mac, 501)), text(&casey()));
+    }
+
+    /// FR-155 P2 — the config an earlier release kept that its person's own
+    /// process cannot read (root's, 0600) stops the revert before anything
+    /// changes, and says what to do; made theirs, the revert goes on.
+    #[tokio::test]
+    async fn a_kept_config_its_person_cannot_read_stops_the_revert_before_anything_changes() {
+        let mut mac = Fake::new(one_row_daemon);
+        let kept = mac.root_bytes();
+        let mut now = root();
+        now.macos_one_row = true;
+        now.orgs.push(moved_org(&casey().orgs[0], "contoso"));
+        mac.root.insert(RootFile::Config, toml_of(&now));
+        mac.root.insert(RootFile::Kept, kept);
+        mac.converted_by_an_older_release();
+        mac.homes.get_mut(&501).unwrap().legacy_roots = true;
+        let before = mac.files();
+        mac.calls.clear();
+        let refused = revert_now(&mut mac).await.unwrap_err().to_string();
+        for want in [
+            "casey (uid 501)'s own process cannot read",
+            "config.toml.pre-one-row (it may not read it, owner uid 0, mode 600)",
+            "Make it a file of casey's that they can read",
+            "Nothing has changed",
+        ] {
+            assert!(refused.contains(want), "{want:?}: {refused}");
+        }
+        assert_eq!(mac.files(), before);
+        assert!(!mac.wrote(), "{:?}", mac.calls);
+        mac.homes.get_mut(&501).unwrap().legacy_roots = false;
+        let result = revert_now(&mut mac).await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// FR-155 P2 — a `refresh-legacy` that fails stops the revert before
+    /// root's kept file goes back, and the revert run again goes on.
+    #[tokio::test]
+    async fn a_refresh_that_fails_stops_the_revert_before_roots_kept_goes_back() {
+        let mut mac = Fake::new(one_row_daemon);
+        let kept = mac.root_bytes();
+        let mut now = root();
+        now.macos_one_row = true;
+        now.orgs.push(moved_org(&casey().orgs[0], "contoso"));
+        mac.root.insert(RootFile::Config, toml_of(&now));
+        mac.root.insert(RootFile::Kept, kept);
+        mac.converted_by_an_older_release();
+        let current = given_new_credentials(&mut mac, "contoso");
+        let root_then = mac.root_bytes();
+        mac.scripts.insert((501, "refresh-legacy"), Script::Exit(4));
+        let stopped = revert_now(&mut mac).await;
+        assert!(stopped.is_err());
+        assert_eq!(mac.root_bytes(), root_then, "root's file is as it was");
+        assert!(calls_of(&mac, &["write Config", "put-back-legacy"]).is_empty());
+        mac.scripts.clear();
+        let again = revert_now(&mut mac).await;
+        assert_eq!(org_creds(&person_cfg(&mac, 501), "contoso"), Some(current));
+        assert!(again.is_ok(), "{again:?}");
+    }
+
+    /// FR-155 P2 — root's file that does not parse at the revert stops it
+    /// before anything changes: the splice reads root's current credentials
+    /// there.
+    #[tokio::test]
+    async fn a_root_file_that_does_not_parse_stops_the_revert_before_anything_changes() {
+        let mut mac = Fake::new(one_row_daemon);
+        convert_now(&mut mac).await.unwrap();
+        mac.root.insert(RootFile::Config, b"orgs = [".to_vec());
+        let before = mac.files();
+        mac.calls.clear();
+        let refused = revert_now(&mut mac).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("/etc/roomler/config.toml does not parse")
+                && refused.contains("Nothing has changed"),
+            "{refused}"
+        );
+        assert_eq!(mac.files(), before);
+        assert!(!mac.wrote(), "{:?}", mac.calls);
+    }
+
+    /// FR-155 P2 — a person whose own process gives no answer fails the
+    /// revert (D5), and root's record of them takes root's current
+    /// credentials all the same: the run once they answer gives them those,
+    /// though root's file no longer holds them then.
+    #[tokio::test]
+    async fn a_person_who_gives_no_answer_keeps_roots_current_credentials_for_the_next_run() {
+        let mut mac = Fake::new(one_row_daemon);
+        convert_now(&mut mac).await.unwrap();
+        let current = given_new_credentials(&mut mac, "contoso");
+        mac.scripts.insert((501, "read"), Script::Exit(1));
+        mac.calls.clear();
+        let first = revert_now(&mut mac).await;
+        assert!(first.is_err(), "casey is not given back");
+        assert_eq!(
+            calls_of(&mac, &["write Person"]),
+            [
+                "write Person { uid: 501, part: Config }",
+                "write Person { uid: 501, part: Record }"
+            ],
+            "root keeps casey's config again"
+        );
+        mac.scripts.clear();
+        let again = revert_now(&mut mac).await;
+        assert_eq!(org_creds(&person_cfg(&mac, 501), "contoso"), Some(current));
+        assert!(again.is_ok(), "{again:?}");
     }
 
     /// T19: a `convert` that fails, answers nothing a parent can read, answers
@@ -7389,7 +8241,7 @@ mod tests {
         );
         assert_eq!(since_read(&then_0644, &then), Since::RunState(vec![]));
         type Change<'a> = Box<dyn Fn(&mut ReadAnswer) + 'a>;
-        let changed: [(&str, Change<'_>); 13] = [
+        let changed: [(&str, Change<'_>); 14] = [
             (
                 "a mode no save writes",
                 Box::new(|n| n.config = config(&stopped, 501, 0o640)),
@@ -7426,6 +8278,16 @@ mod tests {
                     n.legacy.config = Entry {
                         kind: Kind::File,
                         ..ABSENT
+                    }
+                }),
+            ),
+            (
+                "the config an earlier release kept",
+                Box::new(|n| {
+                    n.legacy_config = Held::Present {
+                        bytes: b"x = 2\n".to_vec(),
+                        uid: 501,
+                        mode: 0o600,
                     }
                 }),
             ),
@@ -7560,6 +8422,8 @@ mod tests {
             strays: Vec::new(),
             unread: Vec::new(),
             console_uid: Some(501),
+            splices: Vec::new(),
+            splice_stop: None,
         };
         let mut r2 = r.clone();
         assert_eq!(revert_digest(&r), revert_digest(&r2));
@@ -7568,6 +8432,33 @@ mod tests {
         let mut r3 = r.clone();
         r3.strays.push(".root.json.tmp".to_string());
         assert_ne!(revert_digest(&r), revert_digest(&r3));
+        // FR-155 P2 — what a half takes of root's file is part of the plan.
+        let spliced = |config: &[u8]| Splice {
+            uid: 501,
+            name: "casey".to_string(),
+            labels: vec!["contoso".to_string()],
+            lost: Vec::new(),
+            how: SpliceHow::Record {
+                config: config.to_vec(),
+                record: Box::new(PersonRecord {
+                    v: RECORD_FORMAT,
+                    uid: 501,
+                    uuid: "U".to_string(),
+                    name: "casey".to_string(),
+                    segment: Segment::Current,
+                    config: FileRecord::of(Some((b"kept", 0o600))),
+                    plist: FileRecord::of(None),
+                    release: "r".to_string(),
+                    at: "t".to_string(),
+                }),
+            },
+        };
+        let mut r4 = r.clone();
+        r4.splices.push(spliced(b"one"));
+        assert_ne!(revert_digest(&r), revert_digest(&r4));
+        let mut r5 = r.clone();
+        r5.splices.push(spliced(b"two"));
+        assert_ne!(revert_digest(&r4), revert_digest(&r5));
     }
 
     #[test]
@@ -7667,6 +8558,7 @@ mod tests {
                 config: ABSENT,
                 plist: ABSENT,
             },
+            legacy_config: Held::Absent,
         }
     }
 

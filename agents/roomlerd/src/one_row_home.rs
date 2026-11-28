@@ -14,7 +14,7 @@
 //!
 //! | Verb | stdin | The reply's answer | Exit |
 //! |---|---|---|---|
-//! | `read` | none | `read`: the kind, owner and mode of the home (whether it is a plain absolute path, its device and inode), of `~/Library`, `~/Library/Application Support`, `~/Library/LaunchAgents` and the roomler folder (each also whether it can write there); the folder's segment; the config's and the LaunchAgent plist's bytes, owner and mode, or why not (a link reads as `not_regular`); the kind of what is at each name an older release kept a copy under | 0 |
+//! | `read` | none | `read`: the kind, owner and mode of the home (whether it is a plain absolute path, its device and inode), of `~/Library`, `~/Library/Application Support`, `~/Library/LaunchAgents` and the roomler folder (each also whether it can write there); the folder's segment; the config's and the LaunchAgent plist's bytes, owner and mode, or why not (a link reads as `not_regular`); the kind of what is at each name an older release kept a copy under; FR-155 P2: the `config.toml.pre-one-row` one's bytes, owner and mode, as the config's | 0 |
 //! | `convert --expect-config <sha256\|none> --expect-plist <sha256\|none>` | none | `convert`: the new config's sha256 (of the bytes it wrote), whether the plist was removed | 0; 3 when either live file is not the bytes named, or is no longer a regular file (both are checked before either changes) |
 //! | `put-back` | [`Kept`]: the kept bytes and modes of both files | `put_back`: the sha256 of each file written | 0; 4 when a folder it writes is not writable |
 //! | `put-back-legacy` | none | `put_back_legacy`: which old copies it renamed back | 0; 3 when anything but a file is at an old copy's name; 4, naming the roomler folder, when an old copy's name could not be looked at, and as `put-back`; 3 and that first 4 before anything is renamed |
@@ -659,6 +659,10 @@ pub struct ReadAnswer {
     pub config: Held,
     pub plist: Held,
     pub legacy: LegacyEntries,
+    /// FR-155 P2 — the `config.toml.pre-one-row` an earlier release kept,
+    /// read as the config is: `--revert` gives it root's current credentials
+    /// through `refresh-legacy` before it goes back.
+    pub legacy_config: Held,
 }
 
 /// The home itself.
@@ -1194,6 +1198,7 @@ fn read(at: &Places, fs: &impl Fs) -> ReadAnswer {
             config: entry(fs, &at.legacy_config),
             plist: entry(fs, &at.legacy_plist),
         },
+        legacy_config: fs.read(&at.legacy_config, CONFIG_BOUND),
     }
 }
 
@@ -1634,8 +1639,77 @@ fn refresh_legacy(
             refresh.v
         )));
     }
-    let _ = (at, fs, said, refresh.enrollments);
-    Ok(RefreshAnswer { sha256: None })
+    let path = &at.legacy_config;
+    let origin = path.display().to_string();
+    let st = fs.lstat(path);
+    match st.kind {
+        Kind::File => {}
+        // It could not be looked at: the folder it is in does not let the
+        // person through.
+        Kind::Other if st.uid.is_none() => return Err(not_writable(&*fs, &at.folder)),
+        Kind::Absent => return Err(Fail::Changed(format!("{origin} is not there"))),
+        Kind::Dir | Kind::Link | Kind::Other => {
+            return Err(Fail::Changed(format!("{origin} is not a file")));
+        }
+    }
+    let (bytes, mode) = match fs.read(path, CONFIG_BOUND) {
+        Held::Present { bytes, mode, .. } => (bytes, mode),
+        Held::Absent => return Err(Fail::Changed(format!("{origin} is gone"))),
+        Held::Unreadable {
+            error: ReadError::NotRegular,
+            ..
+        } => return Err(Fail::Changed(format!("{origin} is not a file"))),
+        unreadable => return Err(Fail::Error(format!("{origin}: {unreadable:?}"))),
+    };
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| Fail::Error(format!("{origin} is not UTF-8")))?;
+    let cfg =
+        crate::config::parse_text(text, &origin).map_err(|e| Fail::Error(format!("{e:#}")))?;
+    let (refreshed, changed) = crate::one_row::splice_with(&cfg, |server, tenant, agent| {
+        refresh
+            .enrollments
+            .iter()
+            .find(|c| {
+                crate::one_row::same_enrollment(
+                    (&c.server_url, &c.tenant_id, &c.agent_id),
+                    (server, tenant, agent),
+                )
+            })
+            .map(|c| {
+                (
+                    c.agent_token.clone(),
+                    c.overlay_wg_secret_key.clone(),
+                    c.overlay_wg_key_epoch,
+                )
+            })
+    });
+    if !changed {
+        return Ok(RefreshAnswer { sha256: None });
+    }
+    let (new, lost) = crate::config::serialise_over(&refreshed, text, path)
+        .map_err(|e| Fail::Error(format!("{e:#}")))?;
+    // Within the bound root reads, before anything changes.
+    if new.len() > CONFIG_BOUND {
+        return Err(Fail::Error(format!(
+            "the new {origin} would be over {CONFIG_BOUND} bytes"
+        )));
+    }
+    if !fs.writable(&at.folder) {
+        return Err(not_writable(&*fs, &at.folder));
+    }
+    if !lost.is_empty() {
+        // Each name as data, as `convert` says them.
+        let lost: Vec<String> = lost.iter().map(|k| k.escape_debug().to_string()).collect();
+        said.push(format!(
+            "keys of {origin} this build does not know were not kept: {}",
+            lost.join(", ")
+        ));
+    }
+    fs.write(path, new.as_bytes(), config_mode(Some(mode)))
+        .map_err(|e| Fail::Error(format!("writing {origin}: {e}")))?;
+    Ok(RefreshAnswer {
+        sha256: Some(sha256_hex(new.as_bytes())),
+    })
 }
 
 /// Answer `roomlerd one-row-home …` and exit; return at once, having read
@@ -4070,6 +4144,82 @@ mod tests {
             fs.nodes[&at.legacy_plist].bytes, PLIST,
             "the plist an older release kept is not written"
         );
+    }
+
+    /// FR-155 P2 — `refresh-legacy` whose input changes no credential of the
+    /// file writes nothing, and says so with no sha256.
+    #[test]
+    fn refresh_legacy_writes_nothing_when_no_credential_changes() {
+        let (mut fs, at) = a_home();
+        fs.file(
+            &at.legacy_config,
+            an_older_releases_kept_config().as_bytes(),
+            0o600,
+        );
+        let refresh = Refresh {
+            v: FORMAT,
+            enrollments: vec![
+                Current {
+                    overlay_wg_secret_key: Some("wg-moved".to_string()),
+                    ..current("https://roomler.example", "t-2", "a-2", "tok-moved", 3)
+                },
+                current("https://elsewhere.example", "t-1", "a-1", "tok-new", 9),
+            ],
+        };
+        let stdin = serde_json::to_vec(&refresh).unwrap();
+        fs.calls.borrow_mut().clear();
+        let out = answer(Verb::RefreshLegacy, &at.home, &creds(), &stdin, &mut fs);
+        assert_eq!(out.exit, Exit::Done, "{}", out.stderr);
+        let reply = Reply::parse(&out.stdout, UID, GID, Verb::RefreshLegacy).unwrap();
+        assert_eq!(reply.refresh_legacy, Some(RefreshAnswer { sha256: None }));
+        assert!(fs.changes().is_empty(), "{:?}", fs.changes());
+    }
+
+    /// FR-155 P2 — `refresh-legacy` refuses before anything is written: no
+    /// file at its name is 3, a roomler folder the person may not write is 4,
+    /// and a file that does not parse is 1.
+    #[test]
+    fn refresh_legacy_refuses_before_anything_is_written() {
+        let stdin = serde_json::to_vec(&Refresh {
+            v: FORMAT,
+            enrollments: vec![current(
+                "https://roomler.example",
+                "t-2",
+                "a-2",
+                "tok-g2",
+                4,
+            )],
+        })
+        .unwrap();
+        type Arrange = fn(&mut FakeFs, &Places);
+        let cases: [(&str, Arrange, Exit); 3] = [
+            ("no file", |_, _| {}, Exit::Changed),
+            (
+                "a folder it may not write",
+                |fs, at| {
+                    fs.file(
+                        &at.legacy_config,
+                        an_older_releases_kept_config().as_bytes(),
+                        0o600,
+                    );
+                    fs.nodes.get_mut(&at.folder).unwrap().writable = false;
+                },
+                Exit::NotWritable,
+            ),
+            (
+                "a file that does not parse",
+                |fs, at| fs.file(&at.legacy_config, b"orgs = [", 0o600),
+                Exit::Error,
+            ),
+        ];
+        for (what, set, exit) in cases {
+            let (mut fs, at) = a_home();
+            set(&mut fs, &at);
+            fs.calls.borrow_mut().clear();
+            let out = answer(Verb::RefreshLegacy, &at.home, &creds(), &stdin, &mut fs);
+            assert_eq!(out.exit, exit, "{what}: {}", out.stderr);
+            assert!(fs.changes().is_empty(), "{what}: {:?}", fs.changes());
+        }
     }
 
     /// A verb that fails still says what it noted before: here a key of the
