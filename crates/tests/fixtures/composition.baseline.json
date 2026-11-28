@@ -1758,6 +1758,12 @@
           },
           {
             "key": {
+              "room_id": 1,
+              "deleted_at": 1
+            }
+          },
+          {
+            "key": {
               "content": "text"
             }
           }
@@ -3761,6 +3767,12 @@
           {
             "key": {
               "mentions.users": 1
+            }
+          },
+          {
+            "key": {
+              "room_id": 1,
+              "deleted_at": 1
             }
           },
           {
