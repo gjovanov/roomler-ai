@@ -476,7 +476,7 @@ Each lab cell's RED is read before its phase asks for its merge, and the GREEN a
 ticked only with its log lines in the field log.
 
 Until a release newer than the candidate is published, no newer real package can be offered: an artifact carries
-its version inside its signed bytes (`agents/roomlerd/src/updater.rs`, `verify_artifact_version`), so a package
+its version inside its signed bytes (`agents/roomlerd/src/artifact_version.rs`, `verify_artifact_version`), so a package
 relabelled as newer is refused. A cell's feed is therefore a lab feed on the guest's loopback
 (`ROOMLERD_UPDATE_URL`) that offers a fake newer release whose package nothing serves. The gate's go-ahead reads as
 that download refused, followed by the early recheck. A hold reads as the gate's defer line. Nothing installs. P1
