@@ -508,6 +508,23 @@ pub struct NodeStatus {
     /// an older CLI ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_too_old: Option<CompanionTooOld>,
+    /// #4591 — the overlay's v4 blocks this daemon's remote-desktop filters
+    /// hold (`tunnel_core::overlay_footprint::v4_cidrs`), as CIDRs
+    /// (`100.65.4.0/22`): every block of every org its overlay routes, or what
+    /// a daemon that runs no overlay was handed. Always this daemon's OWN, never
+    /// lent (`network_from` does not cover it).
+    ///
+    /// A two-row Mac's per-user half runs no overlay and has no channel from
+    /// its root half's daemon, so it asks the root half's person socket for
+    /// this status and records these blocks (`person_socket::footprint_feed`);
+    /// its sessions with `rc_overlay` off then keep the machine's mesh out.
+    ///
+    /// Additive: a daemon with no blocks sends no key, and an older reader
+    /// skips the key. Empty is "no overlay yet" or "a daemon older than the
+    /// field", which a reader cannot tell apart: that half then records the
+    /// daemon's `overlay_ip` as a `/32` instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_v4_blocks: Vec<String>,
 }
 
 /// #3781 — what [`NodeStatus::companion_too_old`] reports.
@@ -7392,6 +7409,7 @@ mod tests {
                 macos_grants: None,
                 gui_worker: None,
                 companion_too_old: None,
+                overlay_v4_blocks: Vec::new(),
             }
         }
         fn peers(&self) -> Vec<PeerInfo> {
@@ -14445,5 +14463,60 @@ mod tests {
                 "a change that did not happen must be an error, got {r:?}"
             );
         }
+    }
+
+    /// #4591 — `overlay_v4_blocks` is additive both ways. A daemon older than
+    /// the field sends no key, which reads as no blocks (a two-row Mac's
+    /// per-user half then records the root half's `overlay_ip` as a `/32`). A
+    /// daemon with no blocks sends no key either, so its JSON is unchanged. And
+    /// a reader older than the field, a per-user half from before #4591 among
+    /// them, skips the key: `NodeStatus` has never refused an unknown one. At
+    /// the end of the file, so no line above moves.
+    #[test]
+    fn overlay_v4_blocks_is_additive_both_ways() {
+        let old = r#"{"node_id":"d","name":"mac-d","version":"0.4.240","mode":"service","connected":true,"overlay_ip":"100.65.4.34"}"#;
+        let st: NodeStatus = serde_json::from_str(old).unwrap();
+        assert!(st.overlay_v4_blocks.is_empty(), "an older root: no blocks");
+        assert_eq!(st.overlay_ip.as_deref(), Some("100.65.4.34"));
+        assert!(
+            !serde_json::to_string(&st)
+                .unwrap()
+                .contains("overlay_v4_blocks"),
+            "no blocks, no key"
+        );
+
+        let served = NodeStatus {
+            overlay_v4_blocks: vec!["100.65.4.0/22".into(), "100.65.8.0/22".into()],
+            ..st
+        };
+        let wire = serde_json::to_string(&served).unwrap();
+        assert!(
+            wire.contains(r#""overlay_v4_blocks":["100.65.4.0/22","100.65.8.0/22"]"#),
+            "{wire}"
+        );
+        let back: NodeStatus = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back.overlay_v4_blocks, served.overlay_v4_blocks);
+
+        /// `NodeStatus` as a per-user half from before #4591 reads its root
+        /// half's: the fields `with_machine_network` lends.
+        #[derive(Deserialize)]
+        struct Before4591 {
+            node_id: String,
+            overlay_ip: Option<String>,
+            connected: bool,
+        }
+        let older: Before4591 = serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            (
+                older.node_id.as_str(),
+                older.overlay_ip.as_deref(),
+                older.connected
+            ),
+            ("d", Some("100.65.4.34"), true)
+        );
+        // And this version skips a key from a later one the same way.
+        let later = wire.replacen('{', r#"{"a_key_from_a_later_daemon":[1,2],"#, 1);
+        let read: NodeStatus = serde_json::from_str(&later).unwrap();
+        assert_eq!(read.overlay_v4_blocks, served.overlay_v4_blocks);
     }
 }

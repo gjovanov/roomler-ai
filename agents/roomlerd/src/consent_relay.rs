@@ -893,9 +893,9 @@ fn doubled(wait: &mut Duration) -> Duration {
     pause
 }
 
-/// Ends when `shutdown` is true, or its sender is gone.
+/// Ends when `shutdown` is true, or its sender is gone (`footprint_feed` too, #4591).
 #[cfg(any(target_os = "macos", test))]
-async fn stopping(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+pub(crate) async fn stopping(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
     loop {
         if *shutdown.borrow_and_update() {
             return;
