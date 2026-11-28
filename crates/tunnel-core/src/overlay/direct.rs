@@ -2125,6 +2125,10 @@ mod tests {
     /// The connect()-trick resolves a plausible source IP for a routable dst on
     /// any platform (no packet is sent; we only read the bound local address).
     #[tokio::test]
+    #[cfg_attr(
+        windows,
+        ignore = "its subject, os_src_ip_for, binds the socket of its connect() trick on 0.0.0.0, which raises a firewall prompt on Windows (#4500)"
+    )]
     async fn os_src_ip_for_returns_a_source_on_a_routable_dst() {
         // 8.8.8.8 resolves via the default route on any host with networking;
         // loopback is the fallback that always works in a sandbox.

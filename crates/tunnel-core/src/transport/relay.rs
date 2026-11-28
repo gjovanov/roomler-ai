@@ -1492,13 +1492,19 @@ mod turn_tests {
     async fn quinn_runs_over_two_turn_allocations() {
         let (_server, turn_addr) = loopback_turn_server().await;
 
-        // Agent side + client side each allocate a relay on the server.
-        let agent_relay = allocate_turn_relay(turn_addr, USER.into(), PASS.into(), REALM.into())
-            .await
-            .expect("agent TURN allocate");
-        let client_relay = allocate_turn_relay(turn_addr, USER.into(), PASS.into(), REALM.into())
-            .await
-            .expect("client TURN allocate");
+        // Agent side + client side each allocate a relay on the server. Each
+        // TURN client socket binds loopback, where the server is: unpinned, it
+        // would bind 0.0.0.0, and on Windows that raises a firewall prompt
+        // (#4500, docs/testing.md "How tests bind").
+        let loopback = Some((Ipv4Addr::LOCALHOST, None));
+        let agent_relay =
+            allocate_turn_relay_from(turn_addr, USER.into(), PASS.into(), REALM.into(), loopback)
+                .await
+                .expect("agent TURN allocate");
+        let client_relay =
+            allocate_turn_relay_from(turn_addr, USER.into(), PASS.into(), REALM.into(), loopback)
+                .await
+                .expect("client TURN allocate");
 
         let r_agent = agent_relay.local_addr().unwrap();
         let r_client = client_relay.local_addr().unwrap();
@@ -1569,12 +1575,22 @@ mod turn_tests {
     /// so a DataChannel message arriving == the self-hosted relay path worked.
     /// A loopback relay address stands in for the agent's overlay IP (routing
     /// to the overlay IP is proven separately by the netstack UDP mesh).
+    ///
+    /// Both peers are confined to loopback, which turns their mDNS sockets
+    /// off (#4500). The TURN client socket stays where webrtc-ice binds it,
+    /// on 0.0.0.0, so this cell does not run on Windows until #4549 binds it
+    /// under the confinement.
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        windows,
+        ignore = "its TURN client socket, which webrtc-ice binds on 0.0.0.0, raises a firewall prompt on Windows (#4500, #4549)"
+    )]
     async fn webrtc_peers_relay_through_self_hosted_turn() {
         use tokio::sync::mpsc;
         use webrtc::api::APIBuilder;
         use webrtc::api::interceptor_registry::register_default_interceptors;
         use webrtc::api::media_engine::MediaEngine;
+        use webrtc::api::setting_engine::SettingEngine;
         use webrtc::data_channel::data_channel_message::DataChannelMessage;
         use webrtc::ice_transport::ice_candidate::RTCIceCandidate;
         use webrtc::ice_transport::ice_server::RTCIceServer;
@@ -1589,9 +1605,12 @@ mod turn_tests {
             engine.register_default_codecs().unwrap();
             let mut registry = webrtc::interceptor::registry::Registry::new();
             registry = register_default_interceptors(registry, &mut engine).unwrap();
+            let mut setting_engine = SettingEngine::default();
+            crate::transport::webrtc_dc::confine_to_loopback(&mut setting_engine);
             let api = APIBuilder::new()
                 .with_media_engine(engine)
                 .with_interceptor_registry(registry)
+                .with_setting_engine(setting_engine)
                 .build();
             let config = RTCConfiguration {
                 ice_servers: vec![RTCIceServer {

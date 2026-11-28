@@ -6829,6 +6829,10 @@ mod tests {
     /// leaves the probe map, and the tier's accumulated strikes clear. The relay
     /// was held the entire time (no stall).
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        windows,
+        ignore = "it back-dates a strike by an hour, and Instant::now() - 3600 s panics on a Windows host up for less than an hour, as a CI runner is (#4634)"
+    )]
     async fn mbb_promotes_probe_on_handshake_latch() {
         let (rt, mut wg, tun, mut by_node, mut upgrade_probes, nid, pk) =
             mbb_fixture(DirectTier::Srflx, Instant::now()).await;
@@ -7389,6 +7393,10 @@ mod tests {
     /// loopback source, `classify_egress` says `Use`, and the matching socket is
     /// returned — exercising the OS-routed selection path end to end.
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        windows,
+        ignore = "its subject with the gate on, the OS-routed pick, asks os_src_ip_for, whose connect() trick binds on 0.0.0.0, which raises a firewall prompt on Windows (#4500)"
+    )]
     async fn lan_egress_socket_gate_off_then_on_selects_socket() {
         let n = "ROOMLERD_OVERLAY_BIND_BY_ROUTE";
         let a = "ROOMLERD_OVERLAY_BIND_BY_ROUTE";
