@@ -258,7 +258,7 @@ the floors, keyed by the registry's own key, the overlay network and the WireGua
 | Part | Where | What it does |
 |---|---|---|
 | **The ticket's generation** | the claim `gen` (`DerpTicketClaims::generation`, `crates/remote_control/src/derp_ticket.rs`), minted by `DerpTicketSigner::mint_at` in the ticket arm (`handle_derp_ticket_request`, `crates/modules/network/src/agent_arms.rs`) | a ticket carries the generation of the control socket that asked for it (`AgentCtx::generation`, its Hub entry's), never the row's. While the switch is on, the arm mints only to a socket the row admits, read on the primary as the DERP registration reads it (`registration_generation`, within 10 s), and that read is the last await before the mint. A relay before P1e ignores the claim, as serde ignores a field it does not know |
-| **The floors** (B) | the hook's step 3 (`hold_relays_below`, `crates/modules/network/src/credential_rotation.rs`) and `RelayFloors::commit` (`crates/core/src/relay_floors.rs`) | at the commit, a floor at G+1 for each key a ticket below G+1 can name: the node's key, and each key it retired within `DERP_TICKET_TTL`, `DERP_TICKET_LEEWAY_SECS` and `FLOOR_MARGIN_SECS` (`floors_for`; the margin covers here what it covers at the floor's end, below). Each lasts until `floor_until` (below). It is stored in a Redis hash that every pod reads (`roomler:relay_floors:<db>`, merged by a script by the higher generation and the later `until`), and in the pod's own map, so a pod without Redis pushes what it committed. A floor the store refuses is the hook's error |
+| **The floors** (B) | the hook's step 3 (`hold_relays_below`, `crates/modules/network/src/credential_rotation.rs`) and `RelayFloors::commit` (`crates/core/src/relay_floors.rs`) | at the commit, a floor at G+1 for each key a ticket below G+1 can name: the node's key, and each key it retired within `DERP_TICKET_TTL`, `DERP_TICKET_LEEWAY_SECS` and `FLOOR_MARGIN_SECS` (`floors_for`; the margin covers here what it covers at the floor's end, below). Each lasts until `floor_until` (below). It is stored in a Redis hash that every pod reads (`roomler:relay_floors:<db>`, merged by a script by the higher generation and the later `until`), and in the pod's own map, so a pod without Redis pushes what it committed. A node that cannot be read is the hook's error, as a floor the store refuses is |
 | **The push at the commit** (B) | `RelayFloors::push`, from the commit | signs the live floors as one set (`FloorSetClaims`, audience `derp-floors`, with the ticket key) and posts it to `/stats/floors` on every relay that takes floors, all at once: 3 s each (`FLOOR_PUSH_SECS`), 4 s for all. It runs in the hook, before the route answers. A relay the push does not reach has the floor on the next poll |
 | **Every poll** (B) | `spawn_poller` (`crates/core/src/relay_load.rs`) | after each poll's reads of the relays' `/stats`, pushes every live floor again, as one set, to every relay whose last answered `GET /stats` reports `floors` (`takes_floor_push`), also when there is none. A relay counts a set live for its `ttl`, three polls |
 | **The relay's floors** (A) | `Floors`, `derp_upgrade` and `admit` (`crates/derp-relay/src/main.rs`) | merges each set that verifies entry by entry, by the higher generation and the later `until`, so an older, repeated or partial set lowers no floor and ends none sooner. A ticket below its key's floor is refused at the upgrade, with the 401 of a ticket that does not verify, and at the registration, under the key's registry entry; a refusal writes nothing, and the registration in place stays and keeps relaying. A floor holds while `now <= until` on the relay's clock. A ticket without the generation ranks below every generation |
@@ -319,8 +319,9 @@ runs every module's hook, also after one fails, and names each that failed. The 
    (`DerpGenerations::end_below_generation`, above); every other pod ends its own when it applies the control event.
 3. **Every regional relay holds a floor at G+1** for the node's keys (P1e, `hold_relays_below`; "Every regional relay
    holds A and B for the device's generation", above): stored where every pod reads it, and pushed to every relay
-   that takes floors before the route answers. A relay the push does not reach has it on the next poll. A floor the
-   store refuses is the hook's error, after the order ran.
+   that takes floors before the route answers. A relay the push does not reach has it on the next poll. A node that
+   cannot be read is the hook's error, as a floor the store refuses is, after the order ran
+   (`a_node_that_cannot_be_read_is_the_hooks_error`).
 4. **An FR-40 order** with the trigger `credential_rotation`, a new constant beside `key_retired`
    (`crates/remote_control/src/models.rs:3345`; `KEY_ROTATION_TRIGGER_CREDENTIAL_ROTATION`): `place_order(..,
    OrderedBy::Server(..), public_key_before = the node's key, else the key of the row's `overlay_identity`)`
@@ -802,6 +803,15 @@ Decided by the coordinator on 2026-11-25, before this spec was written:
 - **For P3, a replay near the token's expiry:** a rotation's answer can be lost close to the expiry of the token that
   asked for it, and a replay needs that token unexpired. Before P3, the device either rotates only with ample life
   left on its token, or the route admits a replay within `RENEWAL_GRACE_SECS`.
+- **For P3, every relay takes the live floor set at fleet scale:** a push sends the set as one signed body, which a
+  PoP's nginx takes up to its default 1 MB (`scripts/relay-pop/nginx-pop.conf.tpl` sets no `client_max_body_size`),
+  about 6800 floors, and the relay up to axum's default 2 MiB. Before rotation runs at fleet scale, the set goes in
+  parts under both limits or both limits are raised, and a push a relay refuses is logged at `warn`.
+- **A relay's `kept` follows its last write:** `/stats` reports `kept: file` whenever `DERP_FLOORS_FILE` is set, and
+  the PoP roll's check reads it (`scripts/relay-pop/README.md`). It is to report the outcome of the relay's last
+  write of its floors.
+- **T25's promptness on another pod:** an answer asked again there is given once the work's mark is written, without
+  waiting for the bound. T25's cross-pod case passes also when the mark is never written; a later PR pins it.
 
 ## Out of scope
 

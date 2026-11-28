@@ -69,7 +69,8 @@ pub trait Effects: Send + Sync {
     /// The agent's DERP registrations below `generation` end on this pod.
     fn end_derp_below(&self, tenant_id: ObjectId, agent_id: ObjectId, generation: u32) -> usize;
     /// P1e — the regional relays hold the device's floor at `generation`. An
-    /// error is the shared store's; a push a relay misses is not one.
+    /// error is a node that cannot be read, or the shared store's; a push a
+    /// relay misses is not one.
     async fn hold_relays_below(
         &self,
         tenant_id: ObjectId,
@@ -88,8 +89,9 @@ pub trait Effects: Send + Sync {
 
 /// The hook: the effects, in order. An order that cannot be written is the
 /// hook's error, after the other effects ran. An order the limiter refuses is
-/// not: it is placed once more later. A floor the shared store refuses is the
-/// hook's error too, once the order ran.
+/// not: it is placed once more later. A node the floor step cannot read, or a
+/// floor the shared store refuses, is the hook's error too, once the order
+/// ran.
 pub async fn run(
     effects: &impl Effects,
     tenant_id: ObjectId,
@@ -153,25 +155,38 @@ pub fn floors_for<'a>(
 }
 
 /// P1e — what the floor step makes of its read of the device's live node:
-/// the node whose keys its floors name, or none, which is no floor.
+/// the node whose keys its floors name, or none, which is no floor (no live
+/// node, so no key a ticket can name). A node that cannot be read is the
+/// hook's error, as a floor the store refuses is.
 fn node_for_floors<N, E: std::fmt::Display>(
     read: Result<Option<N>, E>,
 ) -> anyhow::Result<Option<N>> {
-    Ok(read.ok().flatten())
+    read.map_err(|e| anyhow::anyhow!("relay floors: the device's node could not be read: {e}"))
 }
 
 /// P1e — the floor step's read of the device's live node, as
-/// [`current_node`] finds it: the agent row, then the live node of its
-/// machine.
-async fn live_node(state: &NetworkState, agent_id: ObjectId) -> DaoResult<Option<OverlayNode>> {
-    let agent = match state.fleet.agents.base.find_by_id(agent_id).await {
+/// [`current_node`] finds it (the agent row, tombstone included, then the
+/// live node of its machine), each read on the primary as the rotation reads
+/// its row, and each keeping its error. `Ok(None)`: no live node. No row is
+/// none too: a removal releases the node before it deletes a row.
+async fn live_node_on_the_primary(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+) -> DaoResult<Option<OverlayNode>> {
+    let agent = match state
+        .fleet
+        .agents
+        .find_any_in_tenant_on_the_primary(tenant_id, agent_id)
+        .await
+    {
         Ok(agent) => agent,
         Err(DaoError::NotFound) => return Ok(None),
         Err(e) => return Err(e),
     };
     Ok(state
         .overlay_nodes
-        .find_live_by_tenant_and_machine(agent.tenant_id, &agent.machine_id)
+        .find_live_by_tenant_and_machine_on_the_primary(agent.tenant_id, &agent.machine_id)
         .await?
         .filter(|n| n.deleted_at.is_none()))
 }
@@ -197,8 +212,11 @@ impl Effects for NetworkState {
         let Some(relay_floors) = &self.core.relay_floors else {
             return Ok(());
         };
-        // No node, no key a ticket can name: a ticket is minted only for a node.
-        let Some(node) = node_for_floors(live_node(self, agent_id).await)? else {
+        // No node, no key a ticket can name: a ticket is minted only for a
+        // node. A node that cannot be read is the hook's error.
+        let Some(node) =
+            node_for_floors(live_node_on_the_primary(self, tenant_id, agent_id).await)?
+        else {
             return Ok(());
         };
         let now = std::time::SystemTime::now()

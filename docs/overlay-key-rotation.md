@@ -296,7 +296,7 @@ sequenceDiagram
 an **accepted join under a different key**, the verified identity change P1c made the
 proof — in the same write that installs the new key: a compare-and-set on
 `{_id, wg_public_key: <old>, retired_keys.public_key ≠ <old>}` that `$push`es the old key
-and keeps the newest 64 (`crates/services/src/dao/overlay_node.rs:365-391`,
+and keeps the newest 64 (`crates/services/src/dao/overlay_node.rs:387-413`,
 `crates/modules/network/src/overlay.rs:444-475`). Never on a device's report, which is a
 claim. `reason` is `rotate` when the join is the one that satisfies the device's standing
 order and `rejoin` otherwise; it is forensic, and nothing acts on it. Tombstones keep
@@ -305,7 +305,7 @@ included, so it is full before anything enforces it.
 
 **The check** is network-wide: a join presenting a key found in ANY row's ledger of the
 org's network, live or tombstoned, is presenting a retired key
-(`dao/overlay_node.rs:148`, one read on the multikey
+(`dao/overlay_node.rs:170`, one read on the multikey
 `(network_id, retired_keys.public_key)` index). A config copied to another machine of the
 org cannot make a key live again. It is still per org, because a network is: another org's
 node for the same machine holds its own key (`AgentConfig::for_org`). The check runs after
@@ -455,7 +455,7 @@ The server cannot see the device switch, so a switched-off device is still order
 | P2 join: the check · the refusal · the ledger write · detail · reason · the self-heal | `crates/modules/network/src/overlay.rs:381-423`, `:444-475`, `:813`, `:834`, `:883` |
 | P2 order path: `OrderedBy` · `place_order` · the switch route | `crates/modules/network/src/routes/overlay_key.rs:114`, `:156`, `:353`, `:383`; nest `crates/modules/network/src/lib.rs:568`, `:626` |
 | P2 DERP | `crates/modules/network/src/derp.rs:451`, `:592-628` |
-| P2 DAO: the check · the CAS write · the switch | `crates/services/src/dao/overlay_node.rs:148`, `:365-391`; `crates/services/src/dao/overlay_network.rs:326` |
+| P2 DAO: the check · the CAS write · the switch | `crates/services/src/dao/overlay_node.rs:170`, `:387-413`; `crates/services/src/dao/overlay_network.rs:326` |
 | P2 indexes | `crates/modules/network/src/lib.rs:825-829` |
 | P2 integration tests | `crates/tests/src/retired_key_tests.rs` |
 
