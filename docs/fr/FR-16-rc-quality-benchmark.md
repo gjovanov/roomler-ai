@@ -247,7 +247,9 @@ competitors". Engineering may use the numbers; the public pages never print them
       first REPRODUCE the field results, or it is measuring something else.
 - [ ] Two consecutive runs of the same cell agree within a stated tolerance
       (repeatability, without which nothing can be A/B'd).
-- [ ] The FR-17 before/after is reported as a distribution from this harness.
+- Moved on 2026-11-28: "The FR-17 before/after is reported as a distribution from this
+      harness." FR-17 closed into FR-148 (#3953) on 2026-11-16, and its relay-pair criterion is
+      FR-148's AC23, read under this FR's fast-motion profile (FR-148 §12).
 - [x] **L0** runs in CI as a named `--test`. It is green on clean links, and **red** under
       the planted 50 ms capture gate (the run that proves it can fail is linked).
       Evidence: CI's recorder job names `--test l4_latency` since #2097 (`67d3ca9e8`); green
@@ -345,7 +347,7 @@ Linux runs were `nice -n 10`, and their `clock=` reads `clamped`. The Windows ru
   `codecs`, yet `rtp:av1` opened `noop`. FFmpeg's AV1 probe adds the codec
   (`agents/roomlerd/src/encode/caps.rs:4359`), the RTP path tries only Media Foundation
   (`agents/roomlerd/src/encode/mod.rs:1768`), and `pick_best_codec` ranks AV1 first with no
-  per-path filter (`agents/roomlerd/src/signaling.rs:3542`,
+  per-path filter (`agents/roomlerd/src/signaling.rs:3560`,
   `agents/roomlerd/src/encode/caps.rs:4998`). The code logs `Session will have no video until
   reconnect` there. `agent_logs` holds that line 14 times in the org in 7 days, all on
   CORPLAP-3, whose hello has the same shape, the last on 2026-10-30. None of those batches
