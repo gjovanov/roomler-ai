@@ -335,6 +335,34 @@ pub fn worker_switches(read: impl Fn(&str) -> Option<String>) -> Vec<(String, St
         .collect()
 }
 
+/// FR-156 P1c — start the worker this process hands its [`worker_switches`]
+/// to: `handing_on` starts it with `handed` laid over its own environment, and
+/// `as_before` starts it the way it was always started. With nothing handed,
+/// every host that sets none of the switches, it is `as_before` and nothing
+/// else is tried.
+///
+/// A start that hands the switches on and fails does not end the attempt. The
+/// worker is started `as_before` at once, after one WARN, because it must
+/// start: a Windows service's worker is the host's remote desktop, overlay and
+/// SSH, and a supervisor that backed off and tried the failing start again
+/// would keep the operator off the box for as long as it failed, which is far
+/// worse than the case the hand-on closes. The WARN names the error, what the
+/// worker then reads, and the way out. When both starts fail, the error is
+/// `as_before`'s, the one the supervisor backed off on before P1c.
+pub fn start_handing_on<P>(
+    handed: &[(std::ffi::OsString, std::ffi::OsString)],
+    handing_on: impl FnOnce() -> anyhow::Result<P>,
+    as_before: impl FnOnce() -> anyhow::Result<P>,
+) -> anyhow::Result<P> {
+    // The seam: phase A's start, which gives a failed hand-on's error back to
+    // the supervisor, whose back-off then tries the same start again.
+    if handed.is_empty() {
+        as_before()
+    } else {
+        handing_on()
+    }
+}
+
 /// OsString twin of [`node_env`] for reads that must tolerate non-Unicode
 /// values (`std::env::var_os` semantics). Same precedence, and it MUST stay the
 /// same: two readers of one knob that disagree about which prefix wins is a
@@ -882,6 +910,137 @@ mod tests {
             let got = worker_switches(env_of(&[("ROOMLERD_LIVE_WORK_PROOF", on)]));
             assert_eq!(got, [handed("1")], "{on:?}");
         }
+    }
+
+    // ── FR-156 P1c: the worker starts, even when the hand-on fails ───────────
+
+    /// Every line at INFO and above that THIS thread logs while the guard
+    /// lives: the WARN is what an operator reads, so the cells assert the line.
+    #[derive(Clone, Default)]
+    struct Logs(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+        type Writer = Logs;
+        fn make_writer(&'a self) -> Logs {
+            self.clone()
+        }
+    }
+
+    impl Logs {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test's own log capture, never a console (root clippy.toml, #3938)"
+        )]
+        fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+            let logs = Self::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            (logs, tracing::subscriber::set_default(subscriber))
+        }
+
+        /// The WARN lines.
+        fn warns(&self) -> Vec<String> {
+            String::from_utf8_lossy(&self.0.lock().unwrap())
+                .lines()
+                .filter(|l| l.contains("WARN"))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    /// The live-work switch, handed on off, as the supervisor holds it.
+    fn handing_off() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        vec![("ROOMLERD_LIVE_WORK_PROOF".into(), "0".into())]
+    }
+
+    /// FR-156 P1c-6 — a start that hands the switches on gives its worker, and
+    /// the plain start is never tried.
+    #[test]
+    fn a_worker_handed_the_switches_is_started_once_with_them() {
+        let (logs, _guard) = Logs::start();
+        let tried_as_before = std::cell::Cell::new(false);
+        let got = start_handing_on(
+            &handing_off(),
+            || Ok("handed"),
+            || {
+                tried_as_before.set(true);
+                Ok("as before")
+            },
+        );
+        assert_eq!(got.unwrap(), "handed");
+        assert!(!tried_as_before.get(), "the plain start was tried too");
+        assert_eq!(logs.warns(), Vec::<String>::new());
+    }
+
+    /// FR-156 P1c-7 — a start that hands the switches on and fails does not
+    /// keep the worker down: it is started as before in the same attempt, after
+    /// one WARN that names the error, what was not handed on, what that costs
+    /// and the way out.
+    #[test]
+    fn a_worker_the_switches_cannot_be_handed_to_is_started_as_before() {
+        let (logs, _guard) = Logs::start();
+        let got = start_handing_on(
+            &handing_off(),
+            || Err(anyhow::anyhow!("CreateEnvironmentBlock failed (err 8)")),
+            || Ok("as before"),
+        );
+        assert_eq!(got.unwrap(), "as before");
+        let warns = logs.warns();
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        for said in [
+            "CreateEnvironmentBlock failed (err 8)",
+            "ROOMLERD_LIVE_WORK_PROOF=0",
+            "port 2223",
+            "machine environment too, or unset it in the service",
+        ] {
+            assert!(warns[0].contains(said), "{said:?} in {:?}", warns[0]);
+        }
+    }
+
+    /// FR-156 P1c-8 — when both starts fail, the attempt fails with the plain
+    /// start's error, the one the supervisor backed off on before P1c.
+    #[test]
+    fn when_both_starts_fail_the_error_is_the_plain_starts() {
+        let (logs, _guard) = Logs::start();
+        let got: anyhow::Result<&str> = start_handing_on(
+            &handing_off(),
+            || Err(anyhow::anyhow!("handing on")),
+            || Err(anyhow::anyhow!("as before")),
+        );
+        assert_eq!(got.unwrap_err().to_string(), "as before");
+        assert_eq!(logs.warns().len(), 1);
+    }
+
+    /// FR-156 P1c-9 — with nothing to hand on, every host that sets none of the
+    /// switches, the worker is started as before and nothing else is tried.
+    #[test]
+    fn with_nothing_to_hand_on_the_worker_is_started_as_before() {
+        let (logs, _guard) = Logs::start();
+        let tried_handing_on = std::cell::Cell::new(false);
+        let got = start_handing_on(
+            &[],
+            || {
+                tried_handing_on.set(true);
+                Ok("handed")
+            },
+            || Ok("as before"),
+        );
+        assert_eq!(got.unwrap(), "as before");
+        assert!(!tried_handing_on.get(), "a start with nothing to hand on");
+        assert_eq!(logs.warns(), Vec::<String>::new());
     }
 }
 
