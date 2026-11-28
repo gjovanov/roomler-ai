@@ -69,6 +69,10 @@ mod room_access_tests;
 /// from its creation on, and the repair of the counts stored wrong.
 #[cfg(test)]
 mod room_member_count_tests;
+/// #4448 — a room's message count is the number of its live messages: a post
+/// counts one, a delete takes its one away, on every room route.
+#[cfg(test)]
+mod room_message_count_tests;
 /// A reply's thread and quote are live messages of its own room, a thread
 /// lists its own room's replies, and a mention reaches the room's members.
 #[cfg(test)]
@@ -464,6 +468,10 @@ mod tombstone_tests;
 mod touch_preset_tests;
 #[cfg(test)]
 mod transfer_activity_tests;
+/// #4553 — a tunnel client's presence comes from its live socket, on either
+/// pod, and from the heartbeat trail only when there is no directory to ask.
+#[cfg(test)]
+mod tunnel_client_presence_tests;
 /// #3328 — a tunnel enrollment token enrolls once, and re-enrolling a machine
 /// id that already has a tunnel client revives it only for its owner or a
 /// holder of `MANAGE_AGENTS`.
@@ -478,6 +486,10 @@ mod tunnel_policy_permission_tests;
 /// hold that role in the policy's org, read on every forward request.
 #[cfg(test)]
 mod tunnel_role_subject_tests;
+/// #4501 — an in-flight tunnel connection across a pod roll and across its
+/// exit's control socket cycling, on two pods.
+#[cfg(test)]
+mod tunnel_survival_tests;
 #[cfg(test)]
 mod tunnel_tests;
 /// FR-115 P4b — coturn's per-allocation totals into `turn_bytes`, for the

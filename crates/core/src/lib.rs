@@ -79,7 +79,7 @@ pub mod ws;
 
 pub use agent_socket::{
     AgentCtx, AgentMsgHandler, AgentResume, AgentSocketHooks, AgentSocketLifecycle,
-    AgentSocketRegistry,
+    AgentSocketRegistry, ServerEnded,
 };
 pub use capabilities::{Capabilities, TenantCtx};
 pub use error::ApiError;
@@ -87,7 +87,7 @@ pub use hooks::{
     FleetLifecycle, HookRegistry, Hooks, MembershipLifecycle, ReleasedLease, RenamePropagation,
     TenantLifecycle,
 };
-pub use job::{Cadence, Job, JobFuture};
+pub use job::{Cadence, Job, JobFuture, PeriodicJobs};
 pub use module::Module;
 pub use roomler_ai_db::indexes::{IndexOp, IndexPlan, IndexSet};
 pub use state::Core;

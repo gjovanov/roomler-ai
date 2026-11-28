@@ -1966,6 +1966,13 @@ async fn connect_once(
         multi_org_tun: cfg.overlay_multi_org,
         is_primary: ctx.is_primary,
         survive,
+        // FR-157 P1 (D1) — a Mac's daemon says the screen-worker word on every
+        // loop, the worker none, and no other platform one.
+        gui_worker: crate::macos_supervisor::word_without_host(
+            cfg!(target_os = "macos"),
+            crate::supervision::current(),
+            cfg.macos_one_row,
+        ),
     };
     let announced::Hello {
         caps: hello_caps,
@@ -2329,7 +2336,7 @@ async fn connect_once(
                     info!("shutdown signalled; closing ws");
                     peers.end_connection(ConnExit::Shutdown).await;
                     close_side(side, ConnExit::Shutdown.label()).await;
-                    close_all_tunnel_peers(&mut tunnel_peers).await;
+                    close_all_tunnel_peers(&mut tunnel_peers, ConnExit::Shutdown).await;
                     // Terminal: a daemon shutdown must tear peers down, never
                     // stash them (the process is going away).
                     close_all_tunnel_quic_peers(&mut tunnel_quic_peers).await;
@@ -2359,7 +2366,7 @@ async fn connect_once(
                 }
                 peers.end_connection(ConnExit::Sleep).await;
                 close_side(side, ConnExit::Sleep.label()).await;
-                close_all_tunnel_peers(&mut tunnel_peers).await;
+                close_all_tunnel_peers(&mut tunnel_peers, ConnExit::Sleep).await;
                 park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
                 let _ = send_frame(&mut ws, Message::Close(None)).await;
                 return Ok(());
@@ -2415,7 +2422,7 @@ async fn connect_once(
                     );
                     peers.end_connection(ConnExit::ResumeFromSuspend).await;
                     close_side(side, ConnExit::ResumeFromSuspend.label()).await;
-                    close_all_tunnel_peers(&mut tunnel_peers).await;
+                    close_all_tunnel_peers(&mut tunnel_peers, ConnExit::ResumeFromSuspend).await;
                     park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
                     return Err(ConnectError::Transient(anyhow::Error::new(AgentDidNotRun(
                         format!(
@@ -2454,7 +2461,8 @@ async fn connect_once(
                     if ConnExit::after_rx_deadline(paused) == ConnExit::ResumeFromSuspend {
                         close_side(side, ConnExit::ResumeFromSuspend.label()).await;
                     }
-                    close_all_tunnel_peers(&mut tunnel_peers).await;
+                    close_all_tunnel_peers(&mut tunnel_peers, ConnExit::after_rx_deadline(paused))
+                        .await;
                     park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
                     let why = format!("ws rx deadline: no inbound frames for {} s", silent.as_secs());
                     return Err(ConnectError::Transient(match paused {
@@ -2468,10 +2476,13 @@ async fn connect_once(
                 // netstate PR-2 — the net-change probe verdict. Answered =
                 // its pong cleared `outstanding_ping`, or ANY frame arrived
                 // after the probe went out (both prove the socket survived
-                // the transition). Unanswered past the tight deadline =
-                // cycle NOW, single strike — the network moved under the
-                // socket and every second of blind trust stalls the whole
-                // grants/netmap plane behind a dead WS.
+                // the transition). Unanswered for
+                // `WS_NETCHANGE_PROBE_STRIKES` windows of
+                // `WS_NETCHANGE_PROBE_DEADLINE` (2 × 10 s) = cycle: the
+                // network moved under the socket, and every second of blind
+                // trust stalls the whole grants/netmap plane behind a dead
+                // WS. One window is no verdict: a throttled corporate path
+                // answers in 6-15 s (the deadline's own comment).
                 if let Some((probed, misses)) = netchange_probe {
                     if outstanding_ping.is_none() || last_rx.elapsed() < probed.elapsed() {
                         netchange_probe = None;
@@ -2484,7 +2495,8 @@ async fn connect_once(
                                 "control WS unresponsive after a MAJOR network change — cycling now"
                             );
                             peers.end_connection(ConnExit::NetChangeProbe).await;
-                            close_all_tunnel_peers(&mut tunnel_peers).await;
+                            close_all_tunnel_peers(&mut tunnel_peers, ConnExit::NetChangeProbe)
+                                .await;
                             park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
                             return Err(ConnectError::Transient(anyhow::anyhow!(
                                 "net-change probe: {} windows of {} s unanswered after a \
@@ -2504,7 +2516,8 @@ async fn connect_once(
                         {
                             warn!(%e, "net-change re-probe ping failed — reconnecting");
                             peers.end_connection(ConnExit::NetChangeReprobe).await;
-                            close_all_tunnel_peers(&mut tunnel_peers).await;
+                            close_all_tunnel_peers(&mut tunnel_peers, ConnExit::NetChangeReprobe)
+                                .await;
                             park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
                             return Err(ConnectError::Transient(e.context("net-change re-probe")));
                         }
@@ -2538,7 +2551,11 @@ async fn connect_once(
                                 slow_pongs = 0;
                             } else {
                                 peers.end_connection(ConnExit::KeepaliveUnanswered).await;
-                                close_all_tunnel_peers(&mut tunnel_peers).await;
+                                close_all_tunnel_peers(
+                                    &mut tunnel_peers,
+                                    ConnExit::KeepaliveUnanswered,
+                                )
+                                .await;
                                 park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
                                 return Err(ConnectError::Transient(anyhow::anyhow!(
                                     "control WS degraded: keepalive ping unanswered for {} s \
@@ -2559,7 +2576,8 @@ async fn connect_once(
                     {
                         warn!(%e, "keepalive ping failed — will reconnect");
                         peers.end_connection(ConnExit::KeepaliveSendFailed).await;
-                        close_all_tunnel_peers(&mut tunnel_peers).await;
+                        close_all_tunnel_peers(&mut tunnel_peers, ConnExit::KeepaliveSendFailed)
+                            .await;
                         park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
                         return Err(ConnectError::Transient(e.context("ws ping")));
                     }
@@ -2586,10 +2604,12 @@ async fn connect_once(
                 // re-earns its hold verdict from scratch.
                 *slowness_cycles = 0;
                 // netstate PR-2 — the network materially moved. Probe the
-                // WS immediately (one ping, 5 s verdict at the pulled-
-                // forward keepalive tick) instead of trusting a socket the
-                // transition may have killed for another 45-90 s. A probe
-                // already in flight rides — its verdict covers this change.
+                // WS immediately (one ping now, its verdict at the pulled-
+                // forward keepalive ticks, two windows of
+                // `WS_NETCHANGE_PROBE_DEADLINE`) instead of trusting a
+                // socket the transition may have killed for another
+                // 45-90 s. A probe already in flight rides — its verdict
+                // covers this change.
                 if netchange_probe.is_none() {
                     info!(change = %summary, "MAJOR network change — probing the control WS now");
                     if let Err(e) =
@@ -2597,7 +2617,8 @@ async fn connect_once(
                     {
                         warn!(%e, "net-change probe ping failed — reconnecting");
                         peers.end_connection(ConnExit::NetChangePingFailed).await;
-                        close_all_tunnel_peers(&mut tunnel_peers).await;
+                        close_all_tunnel_peers(&mut tunnel_peers, ConnExit::NetChangePingFailed)
+                            .await;
                         park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
                         return Err(ConnectError::Transient(e.context("net-change probe ping")));
                     }
@@ -2657,10 +2678,12 @@ async fn connect_once(
                 watchdog::tick(ctx.pump);
             }
             // #3992 — the attached worker said a word after the hello: its caps,
-            // the person's floor, or its leaving. The heartbeat announces it
-            // now, not within its 30 s. The beat decides what is sent, so a
-            // word that changes nothing the row says costs no caps. Never on a
-            // loop that does not hold the host.
+            // the person's floor, or its leaving. FR-157 P1 — or the
+            // screen-worker word moved: the channel attached or ended, or the
+            // supervisor decided anew. The heartbeat announces it now, not
+            // within its 30 s. The beat decides what is sent, so a word that
+            // changes nothing the row says costs no caps. Never on a loop that
+            // does not hold the host.
             Ok(()) = next_worker_news(&mut worker_news) => {
                 let _stage = watchdog::enter(ctx.pump, "worker.news");
                 debug!("the worker said a word after the hello; the heartbeat announces it now");
@@ -2726,7 +2749,11 @@ async fn connect_once(
                             apps = ?c.apps,
                             audio = ?c.audio,
                             desktop = ?c.desktop,
+                            // FR-157 P1 — the screen-worker word it carries.
+                            gui_worker = ?c.gui_worker,
                             video_cells = c.video_cells.len(),
+                            last_install = c.last_install.as_ref().map_or("-", |w| w.status.as_str()),
+                            crash_health = c.crash_health.as_ref().map_or("-", |w| w.state.as_str()),
                             "announcing changed capabilities on the heartbeat (FR-43 P2c)"
                         );
                         Box::new(c)
@@ -2755,7 +2782,7 @@ async fn connect_once(
                 if let Err(e) = send_msg(&mut ws, &hb).await {
                     warn!(%e, "heartbeat send failed — will reconnect");
                     peers.end_connection(ConnExit::HeartbeatSendFailed).await;
-                    close_all_tunnel_peers(&mut tunnel_peers).await;
+                    close_all_tunnel_peers(&mut tunnel_peers, ConnExit::HeartbeatSendFailed).await;
                     park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
                     return Err(ConnectError::Transient(session_ended(
                         "heartbeat send",
@@ -2828,7 +2855,7 @@ async fn connect_once(
                     // teardown as every other fatal arm.
                     warn!(%e, "failed to flush peer-originated message — will reconnect");
                     peers.end_connection(ConnExit::OutboundFlushFailed).await;
-                    close_all_tunnel_peers(&mut tunnel_peers).await;
+                    close_all_tunnel_peers(&mut tunnel_peers, ConnExit::OutboundFlushFailed).await;
                     park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
                     return Err(ConnectError::Transient(e.context("outbound flush")));
                 }
@@ -3097,7 +3124,7 @@ async fn connect_once(
                         // loop into the watchdog.
                         close_within_budget(peer.close(), sid, "tunnel_remote_gone").await;
                     }
-                    ReapedTunnelPeer::Quic(peer) => peer.close(),
+                    ReapedTunnelPeer::Quic(peer) => reap_quic_peer(&cfg.tenant_id, sid, &peer),
                 }
                 // Tell the server, which relays it to the client if one is
                 // somehow still registered (the server does not clean the
@@ -3433,7 +3460,7 @@ async fn connect_once(
                     if let Err(e) = send_frame(&mut ws, Message::Pong(data)).await {
                         warn!(%e, "pong reply failed — will reconnect");
                         peers.end_connection(ConnExit::PongReplyFailed).await;
-                        close_all_tunnel_peers(&mut tunnel_peers).await;
+                        close_all_tunnel_peers(&mut tunnel_peers, ConnExit::PongReplyFailed).await;
                         park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
                         return Err(ConnectError::Transient(e.context("ws pong")));
                     }
@@ -3443,7 +3470,7 @@ async fn connect_once(
                     let _stage = watchdog::enter(ctx.pump, "ws.close");
                     info!("ws closed by peer");
                     peers.end_connection(ConnExit::ServerClosed).await;
-                    close_all_tunnel_peers(&mut tunnel_peers).await;
+                    close_all_tunnel_peers(&mut tunnel_peers, ConnExit::ServerClosed).await;
                     park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
                     return Ok(());
                 }
@@ -3452,7 +3479,7 @@ async fn connect_once(
                     let (silent, since_keepalive) = (last_rx.elapsed(), skew_mono.elapsed());
                     let _stage = watchdog::enter(ctx.pump, "ws.error");
                     peers.end_connection(ConnExit::ReadError).await;
-                    close_all_tunnel_peers(&mut tunnel_peers).await;
+                    close_all_tunnel_peers(&mut tunnel_peers, ConnExit::ReadError).await;
                     park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
                     return Err(ConnectError::Transient(session_ended(
                         "ws read",
@@ -3491,7 +3518,11 @@ async fn connect_once(
                                     slow_pongs = 0;
                                 } else {
                                     peers.end_connection(ConnExit::PongRttDegraded).await;
-                                    close_all_tunnel_peers(&mut tunnel_peers).await;
+                                    close_all_tunnel_peers(
+                                        &mut tunnel_peers,
+                                        ConnExit::PongRttDegraded,
+                                    )
+                                    .await;
                                     park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
                                     return Err(ConnectError::Transient(anyhow::anyhow!(
                                         "control WS degraded: pong rtt {} s ({} consecutive over \
@@ -3888,6 +3919,11 @@ async fn handle_server_msg(
             peers.cross_offer(*session_id, offer_generation);
         }
         return Ok(());
+    }
+    // #4543 — the daemon serves it here: a session held for its offer whose
+    // offer this is, or that ended, is let go, so it never crosses later.
+    if let Some(delegate) = delegate {
+        delegate.served_here(crate::delegate::org_key(ctx.is_primary, &ctx.label), &msg);
     }
 
     match msg {
@@ -4314,7 +4350,9 @@ async fn handle_server_msg(
                 if !sent {
                     // No worker, or its queue is full. Not fatal — the daemon
                     // still serves the session itself, which on macOS means a
-                    // blank screen but a working, terminable session.
+                    // blank screen but a working, terminable session. #4543 —
+                    // with no worker, a one-row Mac's daemon holds them: they
+                    // cross with the offer if one has attached by then.
                     tracing::debug!(%session_id, "no worker to hand session params to");
                 }
             }
@@ -5150,7 +5188,7 @@ async fn handle_server_msg(
                 );
             }
             peers.end_connection(ConnExit::Goodbye).await;
-            close_all_tunnel_peers(tunnel_peers).await;
+            close_all_tunnel_peers(tunnel_peers, ConnExit::Goodbye).await;
             close_all_tunnel_quic_peers(tunnel_quic_peers).await;
             // Drop pending codec / transport entries too; they're tied
             // to in-flight session_ids that no longer have peers.
@@ -5609,8 +5647,12 @@ async fn handle_server_msg(
 
         // rc:tunnel.terminate from the server (relayed from the
         // client or admin-side teardown). Tear down our peer state.
-        ServerMsg::TunnelTerminate { session_id, reason } => {
-            info!(%session_id, ?reason, "rc:tunnel.terminate — closing peer");
+        ServerMsg::TunnelTerminate {
+            session_id,
+            reason,
+            close_connection,
+        } => {
+            info!(%session_id, ?reason, close_connection, "rc:tunnel.terminate — closing peer");
             // #1761 — a setup still in flight for this session: its result,
             // when it lands, is closed rather than inserted.
             if pending_quic_setups.cancel(session_id) {
@@ -5620,11 +5662,7 @@ async fn handle_server_msg(
                 close_within_budget(peer.close(), session_id, "tunnel_terminate").await;
             }
             // The session may instead be on the QUIC data plane.
-            // `AgentQuicPeer::close` is synchronous (aborts the accept
-            // task; the endpoint drops with the last Arc).
-            if let Some(quic_peer) = tunnel_quic_peers.remove(&session_id) {
-                quic_peer.close();
-            }
+            terminate_quic_session(tunnel_quic_peers, tenant_id, session_id, close_connection);
         }
 
         // S1a — operator-triggered forced self-update from the web UI.
@@ -6467,7 +6505,7 @@ async fn handle_server_msg(
                 // would otherwise skip it and leave peers to a 10–30 s
                 // silence-detect instead of a clean close.
                 peers.end_connection(ConnExit::KeyRotated).await;
-                close_all_tunnel_peers(tunnel_peers).await;
+                close_all_tunnel_peers(tunnel_peers, ConnExit::KeyRotated).await;
                 close_all_tunnel_quic_peers(tunnel_quic_peers).await;
                 pending_codecs.clear();
                 pending_transports.clear();
@@ -6607,22 +6645,155 @@ fn undecodable_frame_tag(text: &str) -> Option<String> {
         .and_then(|v| v.get("t")?.as_str().map(str::to_string))
 }
 
-/// T2.10d: tear down every tunnel peer on WS disconnect. Cheap
-/// no-op when the map is empty (normal for agents that never serve
-/// a tunnel).
-async fn close_all_tunnel_peers(
-    tunnel_peers: &mut HashMap<bson::oid::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>>,
+/// What a control connection's end needs of a tunnel peer: its close.
+/// [`crate::tunnel::peer::AgentTunnelPeer`] in the daemon, a counting
+/// stand-in in the tests.
+pub(crate) trait TunnelPeerClose: Send + Sync + 'static {
+    /// Close the peer, and every socket its ICE agent owns with it.
+    fn close(&self) -> impl std::future::Future<Output = ()> + Send + '_;
+}
+
+impl TunnelPeerClose for crate::tunnel::peer::AgentTunnelPeer {
+    fn close(&self) -> impl std::future::Future<Output = ()> + Send + '_ {
+        crate::tunnel::peer::AgentTunnelPeer::close(self)
+    }
+}
+
+/// FR-22 P5-0 — how a control connection's end runs its tunnel peers' closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunnelSweep {
+    /// Every close at once, and the loop waits for them all.
+    Waited,
+    /// One close at a time, on a task the loop does not wait for.
+    InTurn,
+    /// Every close at once, on tasks the loop does not wait for.
+    Together,
+}
+
+/// FR-22 P5-0 — the sweep each exit gets. No wildcard arm: an exit added later
+/// does not compile until it is placed here.
+///
+/// **The process may end next** (a shutdown, and a goodbye that removes the
+/// primary org's install: `FatalGoodbye`, exit 7): the loop waits. A close
+/// left to a task of its own there would be cut with the runtime, and the
+/// tunnel's client would learn of the end by silence. The wait holds where the
+/// stop waits for this loop: the primary org's, on a stop the daemon decided
+/// itself (an update, a rollback, a requested restart) and before exit 7. A
+/// stop from the operating system (a signal, a service stop) waits 200 ms for
+/// the loops and goes on to end the runtime whatever a loop is still doing
+/// (`app.rs`, the signal arms of the daemon's wait for a stop), and no wait
+/// here extends that. There, every close having started at once is what gets
+/// each the most of that time.
+///
+/// **The computer may suspend next** (the goodbye before a sleep): one close
+/// at a time, as before P5-0, on a task the loop does not wait for. A close
+/// the suspend lands in is cut at its ceiling when the computer wakes,
+/// wherever the monotonic clock counts the sleep (Windows, #3530), and what it
+/// had not reached stays alive ([`crate::peer_close`]). In turn keeps that to
+/// one peer. `run` holds the next dial until the wake either way.
+///
+/// **Every other exit**: the daemon lives on and a dial follows, and a dial
+/// does not wait for a close.
+fn tunnel_sweep_at(exit: ConnExit) -> TunnelSweep {
+    match exit {
+        ConnExit::Shutdown | ConnExit::Goodbye => TunnelSweep::Waited,
+        ConnExit::Sleep => TunnelSweep::InTurn,
+        ConnExit::ResumeFromSuspend
+        | ConnExit::RxDeadline
+        | ConnExit::NetChangeProbe
+        | ConnExit::NetChangeReprobe
+        | ConnExit::KeepaliveUnanswered
+        | ConnExit::KeepaliveSendFailed
+        | ConnExit::NetChangePingFailed
+        | ConnExit::HeartbeatSendFailed
+        | ConnExit::OutboundFlushFailed
+        | ConnExit::PongReplyFailed
+        | ConnExit::ServerClosed
+        | ConnExit::ReadError
+        | ConnExit::PongRttDegraded
+        | ConnExit::KeyRotated => TunnelSweep::Together,
+    }
+}
+
+/// T2.10d: tear down every tunnel peer when the control connection ends by
+/// `exit`. Cheap no-op when the map is empty (normal for agents that never
+/// serve a tunnel).
+///
+/// FR-22 P5-0 — the closes run off the loop, on tasks of their own, each
+/// through [`close_within_budget`] so that an overrun still says so.
+/// [`tunnel_sweep_at`] says how at each exit: all at once or, before a sleep,
+/// in turn, and whether the loop waits for them. Before, the closes ran one
+/// after the other and every exit waited for each, so the dial after a
+/// network change could start N budgets late, with the device unreachable
+/// meanwhile.
+///
+/// ⚠️ A task is what starts a close. `AgentTunnelPeer::close` does nothing
+/// until it is polled, so "not waiting" must never become "dropping the
+/// future". An idle flow ends only when `close` cancels it (#2129): a peer
+/// whose close never started keeps its flows and their sockets, and the `Drop`
+/// net under it is the best case.
+///
+/// The tasks carry the caller's span. On a daemon with several orgs an overrun
+/// and the count name their org, as the loop's own lines do.
+async fn close_all_tunnel_peers<P: TunnelPeerClose>(
+    tunnel_peers: &mut HashMap<bson::oid::ObjectId, Arc<P>>,
+    exit: ConnExit,
 ) {
     if tunnel_peers.is_empty() {
         return;
     }
     let count = tunnel_peers.len();
-    for (session_id, peer) in tunnel_peers.drain() {
-        // Same bound as the session table's — a webrtc close on a captured
-        // network must not stall the signaling loop into the watchdog.
-        close_within_budget(peer.close(), session_id, "tunnel_ws_disconnect").await;
+    let started = tokio::time::Instant::now();
+    let sweep = tunnel_sweep_at(exit);
+    let span = tracing::Span::current();
+    let closes: Vec<tokio::task::JoinHandle<()>> = match sweep {
+        TunnelSweep::InTurn => {
+            let peers: Vec<(bson::oid::ObjectId, Arc<P>)> = tunnel_peers.drain().collect();
+            let in_turn = async move {
+                for (session_id, peer) in peers {
+                    close_tunnel_peer(session_id, peer).await;
+                }
+            };
+            vec![tokio::spawn(tracing::Instrument::instrument(
+                in_turn,
+                span.clone(),
+            ))]
+        }
+        TunnelSweep::Waited | TunnelSweep::Together => tunnel_peers
+            .drain()
+            .map(|(session_id, peer)| {
+                tokio::spawn(tracing::Instrument::instrument(
+                    close_tunnel_peer(session_id, peer),
+                    span.clone(),
+                ))
+            })
+            .collect(),
+    };
+    let all_closed = async move {
+        for close in closes {
+            // The peer's own close catches its panics (`peer_close`), so this
+            // is the rest of it: a flow's cancel, or the runtime going away.
+            if let Err(e) = close.await {
+                warn!(%e, "a tunnel peer's close did not run to its end");
+            }
+        }
+        info!(
+            count,
+            exit = exit.label(),
+            took_ms = started.elapsed().as_millis() as u64,
+            "torn down agent tunnel peers on ws disconnect"
+        );
+    };
+    if sweep == TunnelSweep::Waited {
+        all_closed.await;
+    } else {
+        tokio::spawn(tracing::Instrument::instrument(all_closed, span));
     }
-    info!(count, "torn down agent tunnel peers on ws disconnect");
+}
+
+/// One tunnel peer's close, within the same bound as the session table's.
+async fn close_tunnel_peer<P: TunnelPeerClose>(session_id: bson::oid::ObjectId, peer: Arc<P>) {
+    close_within_budget(peer.close(), session_id, "tunnel_ws_disconnect").await;
 }
 
 /// #1754 — what the reap arm took out of the session maps for a session
@@ -6679,6 +6850,81 @@ async fn close_all_tunnel_quic_peers(tunnel_quic_peers: &mut TunnelQuicPeers) {
     info!(count, "torn down agent QUIC tunnel peers on ws disconnect");
 }
 
+/// Per tenant, the QUIC sessions a terminate or a reap took out of the map
+/// without closing their connection, each by its link for
+/// [`crate::tunnel::quic_peer::ENDED_SESSION_TTL`]: a terminate that asks to
+/// close the connection reaches the session whichever order the frames
+/// arrive in. Process-wide, like [`TUNNEL_QUIC_SURVIVAL`], so a control-WS
+/// reconnect between the two frames keeps it. A kept link holds no
+/// socket.
+static ENDED_QUIC_SESSIONS: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::BTreeMap<String, crate::tunnel::quic_peer::EndedQuicSessions>,
+    >,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+
+/// Keep `link` for `session_id` in [`ENDED_QUIC_SESSIONS`].
+fn keep_ended_quic_session(
+    tenant: &str,
+    session_id: bson::oid::ObjectId,
+    link: crate::tunnel::quic_peer::SessionLink,
+) {
+    ENDED_QUIC_SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(tenant.to_string())
+        .or_default()
+        .record(session_id, link);
+}
+
+/// `rc:tunnel.terminate` on the QUIC data plane. One that asks to close the
+/// connection ends the session ([`crate::tunnel::quic_peer::AgentQuicPeer::end`]):
+/// the peer in the map, or else the one an earlier terminate or reap took
+/// out of it ([`ENDED_QUIC_SESSIONS`]). Any other closes the peer, which
+/// stops its accept loop (the endpoint drops with the last `Arc`), and keeps
+/// its link. Returns whether a session was ended.
+fn terminate_quic_session(
+    tunnel_quic_peers: &mut TunnelQuicPeers,
+    tenant: &str,
+    session_id: bson::oid::ObjectId,
+    close_connection: bool,
+) -> bool {
+    let peer = tunnel_quic_peers.remove(&session_id);
+    if close_connection {
+        if let Some(peer) = peer {
+            peer.end();
+            return true;
+        }
+        let ended = ENDED_QUIC_SESSIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(tenant)
+            .is_some_and(|sessions| sessions.end(session_id));
+        if ended {
+            info!(%session_id, "tunnel quic: session ended after an earlier terminate");
+        }
+        return ended;
+    }
+    if let Some(peer) = peer {
+        peer.close();
+        keep_ended_quic_session(tenant, session_id, peer.link());
+    }
+    false
+}
+
+/// #1754 — the reap arm's QUIC half: [`crate::tunnel::quic_peer::AgentQuicPeer::reap`].
+/// A connection still up keeps its link, as after a terminate that does not
+/// ask to close it.
+fn reap_quic_peer(
+    tenant: &str,
+    session_id: bson::oid::ObjectId,
+    peer: &crate::tunnel::quic_peer::AgentQuicPeer,
+) {
+    if !peer.reap() {
+        keep_ended_quic_session(tenant, session_id, peer.link());
+    }
+}
+
 /// R3 — per-tenant stash of QUIC tunnel peers that SURVIVE a transient
 /// control-WS reattach. QUIC flows self-signal over their own streams (no
 /// welded control-WS sender — see `tunnel_core::forward::run_flow_quic`), so
@@ -6708,7 +6954,12 @@ fn tunnel_peers_survive_enabled() -> bool {
 /// Reclaim the tenant's stashed QUIC peers at the start of a control-WS
 /// session. Empty when the flag is off — pre-R3 behaviour byte-identical.
 fn reclaim_survived_quic_peers(tenant: &str) -> TunnelQuicPeers {
-    if !tunnel_peers_survive_enabled() {
+    reclaim_quic_peers(tenant, tunnel_peers_survive_enabled())
+}
+
+/// [`reclaim_survived_quic_peers`], with the R3 gate read by the caller.
+fn reclaim_quic_peers(tenant: &str, survive: bool) -> TunnelQuicPeers {
+    if !survive {
         return HashMap::new();
     }
     let mut map = TUNNEL_QUIC_SURVIVAL
@@ -6716,7 +6967,7 @@ fn reclaim_survived_quic_peers(tenant: &str) -> TunnelQuicPeers {
         .unwrap_or_else(|e| e.into_inner())
         .remove(tenant)
         .unwrap_or_default();
-    drop_parked_quic_corpses(&mut map);
+    drop_parked_quic_corpses(&mut map, tenant);
     if !map.is_empty() {
         info!(
             count = map.len(),
@@ -6731,14 +6982,15 @@ fn reclaim_survived_quic_peers(tenant: &str) -> TunnelQuicPeers {
 /// outage). Such a peer is a corpse: re-adopted into the new session's map,
 /// its endpoint socket and, on the relayed flavours, its TURN allocation
 /// would live until a terminate that a client already gone never sends.
-/// Its own report on the reap channel is answered by an empty map. Returns
-/// how many were dropped.
-fn drop_parked_quic_corpses(map: &mut TunnelQuicPeers) -> usize {
+/// Its own report on the reap channel is answered by an empty map. Each is
+/// reaped as the reap arm does ([`reap_quic_peer`]). Returns how many were
+/// dropped.
+fn drop_parked_quic_corpses(map: &mut TunnelQuicPeers, tenant: &str) -> usize {
     let before = map.len();
     map.retain(|sid, peer| {
         if peer.accept_ended() {
             info!(session_id = %sid, "R3: dropping a parked QUIC tunnel peer whose client left during the reattach (#1754)");
-            peer.close();
+            reap_quic_peer(tenant, *sid, peer);
             false
         } else {
             true
@@ -6753,7 +7005,12 @@ fn drop_parked_quic_corpses(map: &mut TunnelQuicPeers) -> usize {
 /// exits — shutdown and `Goodbye` — call [`close_all_tunnel_quic_peers`]
 /// directly instead (a re-registration or a delete must not keep peers).
 async fn park_survived_quic_peers(tunnel_quic_peers: &mut TunnelQuicPeers, tenant: &str) {
-    if !tunnel_peers_survive_enabled() {
+    park_quic_peers(tunnel_quic_peers, tenant, tunnel_peers_survive_enabled()).await;
+}
+
+/// [`park_survived_quic_peers`], with the R3 gate read by the caller.
+async fn park_quic_peers(tunnel_quic_peers: &mut TunnelQuicPeers, tenant: &str, survive: bool) {
+    if !survive {
         close_all_tunnel_quic_peers(tunnel_quic_peers).await;
         return;
     }
@@ -7121,6 +7378,21 @@ struct Announced {
     /// FR-138 — `rc-resume`: the switch as this connection read it, the same
     /// for its whole life.
     resume: bool,
+    /// FR-157 P1 — a Mac's screen-worker word
+    /// ([`DelegateHost::gui_worker_word`](crate::delegate::DelegateHost::gui_worker_word)):
+    /// the channel's attach and end, or a new decision of the supervisor,
+    /// reaches the server at once. `None` in the worker and on every other
+    /// platform.
+    gui_worker: Option<roomler_ai_remote_control::models::GuiWorkerBrief>,
+    /// FR-67 P5 — the last install's verdict, from the refresher's cache
+    /// ([`crate::health_words`]), never a read of the record on this loop. On
+    /// Windows the first hello after an update says `InProgress`, and the
+    /// verdict landing is news on the next beat.
+    last_install: Option<roomler_ai_remote_control::models::LastInstallWord>,
+    /// #3332 — the crash ladder's state, from the same cache: the clean-run
+    /// promotion clearing a count is news on the next beat. Host-wide, so
+    /// every org's connection says the same.
+    crash_health: Option<roomler_ai_remote_control::models::CrashHealth>,
 }
 
 /// #3992 — what a connection's announcements are built from and that stays the
@@ -7137,6 +7409,12 @@ struct Announcer<'a> {
     is_primary: bool,
     /// FR-138 — the switch, read once for this connection.
     survive: bool,
+    /// FR-157 P1 — the screen-worker word this connection says while it holds
+    /// no delegate host ([`crate::macos_supervisor::word_without_host`]):
+    /// `unsupervised` on a Mac's daemon, and `None` in the worker itself and
+    /// on every other platform, where no connection says one (D1). A
+    /// connection that holds the host says the host's word instead.
+    gui_worker: Option<roomler_ai_remote_control::models::GuiWorkerBrief>,
 }
 
 impl Announcer<'_> {
@@ -7160,6 +7438,9 @@ impl Announcer<'_> {
             ),
             None => (None, None, None, None),
         };
+        // FR-67 P5 / #3332 — the host's two health words, one hold of the
+        // refresher's cache, so the pair is always one read's.
+        let health = crate::health_words::current();
         Announced {
             caps_generation,
             permissions,
@@ -7184,6 +7465,14 @@ impl Announcer<'_> {
                 ),
             ),
             resume: self.survive,
+            // FR-157 P1 — the host's word on a loop that holds it; the word
+            // without one on a loop that does not; none where this process
+            // says none.
+            gui_worker: self.gui_worker.clone().map(|without_host| {
+                delegate.map_or(without_host, crate::delegate::DelegateHost::gui_worker_word)
+            }),
+            last_install: health.last_install,
+            crash_health: health.crash_health,
         }
     }
 
@@ -7311,6 +7600,13 @@ fn stub_caps(multi_org_tun: bool, is_primary: bool, words: &Announced) -> AgentC
     // re-announce REPLACES the stored caps, so a hello-only word would be gone
     // at the first login.
     caps.update_mode = Some(crate::updater::update_mode(is_primary).to_string());
+    // FR-67 P5 / #3332 — the last install's verdict and the crash ladder's
+    // state, stamped here for the same reason: a beat's caps replace the row's,
+    // so a word written only into the hello would be gone at the first beat
+    // that carries caps. Both come from the refresher's cache through
+    // `Announcer::now`, never from disk on this loop.
+    caps.last_install = words.last_install.clone();
+    caps.crash_health = words.crash_health.clone();
     // `detect()` is memoized and config-blind, so the one capability that
     // depends on the host's config gets appended here: `tun` says "this
     // daemon's TUN is already muxed — a second org can join the mesh
@@ -7366,6 +7662,9 @@ fn stub_caps(multi_org_tun: bool, is_primary: bool, words: &Announced) -> AgentC
     // refresher's cache (never logind on this path). Live, like the words
     // above: the heartbeat re-announces when it changes.
     caps.desktop = words.desktop.clone();
+    // FR-157 P1 — a Mac's screen-worker word, live the same way. A claim, read
+    // by no decision: off the wire where this process says none.
+    caps.gui_worker = words.gui_worker.clone();
     // FR-99 P1b — `privacy-available` where a curtain is possible here, and
     // `privacy-mode` only while the owner allows it too. Live like the record
     // words: the owner's switch moves the second, and the overlay coming up
@@ -9016,10 +9315,411 @@ mod tests {
         assert!(!live.accept_ended(), "the live one has not");
 
         let mut map: TunnelQuicPeers = HashMap::from([(live_sid, live), (dead_sid, dead)]);
-        assert_eq!(drop_parked_quic_corpses(&mut map), 1, "one corpse dropped");
+        assert_eq!(
+            drop_parked_quic_corpses(&mut map, &bson::oid::ObjectId::new().to_hex()),
+            1,
+            "one corpse dropped"
+        );
         assert!(map.contains_key(&live_sid), "the live peer is re-adopted");
         assert!(!map.contains_key(&dead_sid), "the corpse is not");
         map[&live_sid].close();
+    }
+
+    // ─── #4542: what a terminate closes at the exit ─────────────────────
+
+    /// How long a cell below waits for anything it expects.
+    const EXIT_WITHIN: Duration = Duration::from_secs(10);
+
+    /// A relay conn that records when its last `Arc` drops.
+    struct DropFlagged(relay::UdpRelayConn, Arc<AtomicBool>);
+
+    #[async_trait::async_trait]
+    impl relay::RelayConn for DropFlagged {
+        async fn send_to(&self, buf: &[u8], dst: std::net::SocketAddr) -> std::io::Result<usize> {
+            self.0.send_to(buf, dst).await
+        }
+        async fn recv_from(
+            &self,
+            buf: &mut [u8],
+        ) -> std::io::Result<(usize, std::net::SocketAddr)> {
+            self.0.recv_from(buf).await
+        }
+        fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+            self.0.local_addr()
+        }
+    }
+
+    impl Drop for DropFlagged {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// One QUIC session on loopback with one TCP flow in service, as the exit
+    /// runs it: the acceptor dialed `dst` and the client opened the flow.
+    struct ExitRig {
+        sid: bson::oid::ObjectId,
+        tenant: String,
+        map: TunnelQuicPeers,
+        /// The UDP port the exit's endpoint (or its relay conn) holds.
+        port: u16,
+        /// Set when the relay conn under the exit's endpoint dropped.
+        relay_dropped: Option<Arc<AtomicBool>>,
+        conn: tunnel_core::transport::quic::QuicConnection,
+        send: tunnel_core::transport::quic::SendStream,
+        recv: tunnel_core::transport::quic::RecvStream,
+        dst: tokio::net::TcpStream,
+        replies: mpsc::Receiver<ClientMsg>,
+        reaps: mpsc::Receiver<crate::tunnel::reap::TunnelReap>,
+        _client: tunnel_core::transport::quic::QuicPeer,
+    }
+
+    async fn exit_rig(over_relay: bool) -> ExitRig {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tunnel_core::transport::quic::{self, QuicPeer};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst_port = listener.local_addr().unwrap().port();
+        let sid = bson::oid::ObjectId::new();
+        let (reap_tx, reaps) = mpsc::channel(8);
+        let (peer, client, addr, relay_dropped) = if over_relay {
+            let agent_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = agent_sock.local_addr().unwrap();
+            let client_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let client_addr = client_sock.local_addr().unwrap();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let agent_relay: Arc<dyn relay::RelayConn> = Arc::new(DropFlagged(
+                relay::UdpRelayConn(agent_sock),
+                Arc::clone(&dropped),
+            ));
+            let peer = Arc::new(
+                crate::tunnel::quic_peer::AgentQuicPeer::setup_over_relay(
+                    sid,
+                    "tok".to_string(),
+                    agent_relay,
+                    reap_tx,
+                )
+                .unwrap(),
+            );
+            peer.permit(client_addr).await.unwrap();
+            let client_relay: Arc<dyn relay::RelayConn> =
+                Arc::new(relay::UdpRelayConn(client_sock));
+            let csock = Arc::new(relay::RelayUdpSocket::new(client_relay).unwrap());
+            let client =
+                QuicPeer::client_over_abstract_socket(csock, peer.cert_fingerprint()).unwrap();
+            (peer, client, addr, Some(dropped))
+        } else {
+            let peer = quic_peer_for(sid, &reap_tx);
+            let addr: std::net::SocketAddr = peer.addrs()[0].parse().unwrap();
+            let client =
+                QuicPeer::client("127.0.0.1:0".parse().unwrap(), peer.cert_fingerprint()).unwrap();
+            (peer, client, addr, None)
+        };
+        let conn = client.connect(addr).await.unwrap();
+        quic::client_authenticate(&conn, "tok").await.unwrap();
+
+        let (tx, mut replies) = mpsc::channel(16);
+        let forward = Arc::clone(&peer);
+        tokio::spawn(async move {
+            let acl = crate::tunnel::acl::AgentForwardAcl {
+                enabled: true,
+                allowlist: vec![],
+            };
+            crate::tunnel::acceptor::handle_forward_request_quic(
+                sid,
+                1,
+                "127.0.0.1",
+                dst_port,
+                &acl,
+                Duration::from_secs(2),
+                &forward,
+                tx,
+            )
+            .await;
+        });
+        let (mut dst, _) = listener.accept().await.unwrap();
+        assert!(matches!(
+            replies.recv().await,
+            Some(ClientMsg::TcpForwardAccept { .. })
+        ));
+        let (mut send, mut recv) = quic::open_flow(&conn, 1).await.unwrap();
+        // One round trip, so the flow is in service end to end.
+        let mut buf = [0u8; 4];
+        send.write_all(b"ping").await.unwrap();
+        dst.read_exact(&mut buf).await.unwrap();
+        dst.write_all(b"pong").await.unwrap();
+        recv.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+
+        ExitRig {
+            sid,
+            tenant: bson::oid::ObjectId::new().to_hex(),
+            map: HashMap::from([(sid, peer)]),
+            port: addr.port(),
+            relay_dropped,
+            conn,
+            send,
+            recv,
+            dst,
+            replies,
+            reaps,
+            _client: client,
+        }
+    }
+
+    impl ExitRig {
+        /// An `rc:tunnel.terminate` for this session, from the wire, through
+        /// the arm's QUIC half. `close_connection: None` leaves the field out.
+        fn terminate(&mut self, reason: &str, close_connection: Option<bool>) {
+            let field = close_connection
+                .map(|c| format!(r#","close_connection":{c}"#))
+                .unwrap_or_default();
+            let frame = format!(
+                r#"{{"t":"rc:tunnel.terminate","session_id":"{}","reason":"{reason}"{field}}}"#,
+                self.sid.to_hex()
+            );
+            let ServerMsg::TunnelTerminate {
+                session_id,
+                close_connection,
+                ..
+            } = serde_json::from_str(&frame).expect("the frame decodes")
+            else {
+                panic!("not a terminate: {frame}");
+            };
+            terminate_quic_session(&mut self.map, &self.tenant, session_id, close_connection);
+        }
+
+        /// The reap arm takes the peer while the connection is up, as it would
+        /// on the accept loop's report. Nothing on the wire ends the loop while
+        /// the connection lives: a stream without its preamble costs only that
+        /// stream (#4501).
+        fn reap_while_up(&mut self) {
+            let peer = self.map.remove(&self.sid).expect("the map holds the peer");
+            reap_quic_peer(&self.tenant, self.sid, &peer);
+        }
+
+        /// The accept loop's report arrives and the reap arm takes the peer.
+        async fn reap(&mut self) {
+            let report = tokio::time::timeout(EXIT_WITHIN, self.reaps.recv())
+                .await
+                .expect("the accept loop reports its end")
+                .expect("reap channel open");
+            assert_eq!(report.session_id, self.sid);
+            let peer = self.map.remove(&self.sid).expect("the map holds the peer");
+            reap_quic_peer(&self.tenant, self.sid, &peer);
+        }
+
+        /// Bytes still cross the flow both ways, and the connection is up.
+        async fn flow_runs(&mut self) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = [0u8; 4];
+            tokio::time::timeout(EXIT_WITHIN, async {
+                self.send.write_all(b"more").await.unwrap();
+                self.dst.read_exact(&mut buf).await.unwrap();
+                self.dst.write_all(b"back").await.unwrap();
+                self.recv.read_exact(&mut buf).await.unwrap();
+            })
+            .await
+            .expect("the flow still carries bytes both ways");
+            assert!(
+                self.conn.close_reason().is_none(),
+                "the connection is still up"
+            );
+        }
+
+        /// The exit's flow ended, and why.
+        async fn flow_end_at_exit(&mut self) -> CloseReason {
+            tokio::time::timeout(EXIT_WITHIN, async {
+                loop {
+                    match self.replies.recv().await {
+                        Some(ClientMsg::TcpClosed { reason, .. }) => break reason,
+                        Some(_) => continue,
+                        None => panic!("the acceptor's replies closed without TcpClosed"),
+                    }
+                }
+            })
+            .await
+            .expect("the exit's flow ends")
+        }
+
+        /// The destination's socket closed under it.
+        async fn dst_closed(&mut self) {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 16];
+            let read = tokio::time::timeout(EXIT_WITHIN, self.dst.read(&mut buf))
+                .await
+                .expect("the destination's socket closes");
+            assert_eq!(read.unwrap_or(0), 0, "the destination reads its end");
+        }
+
+        /// The connection closed with the session's end code, a stream opened
+        /// before reads closed, the exit's flow ended and the destination's
+        /// socket closed.
+        async fn closed_by_session_end(&mut self) {
+            use crate::tunnel::quic_peer::{SESSION_END_CODE, SESSION_END_REASON};
+            use tunnel_core::transport::quic::ConnectionError;
+            match tokio::time::timeout(EXIT_WITHIN, self.conn.closed())
+                .await
+                .expect("the connection closes")
+            {
+                ConnectionError::ApplicationClosed(close) => {
+                    assert_eq!(u64::from(close.error_code), u64::from(SESSION_END_CODE));
+                    assert_eq!(&close.reason[..], SESSION_END_REASON);
+                }
+                other => panic!("expected the session's end code, got {other:?}"),
+            }
+            let mut buf = [0u8; 16];
+            assert!(
+                tokio::time::timeout(EXIT_WITHIN, self.recv.read(&mut buf))
+                    .await
+                    .expect("the stream answers")
+                    .is_err(),
+                "a stream opened before the end reads closed"
+            );
+            assert_eq!(self.flow_end_at_exit().await, CloseReason::ServerTerminated);
+            self.dst_closed().await;
+            assert!(!self.map.contains_key(&self.sid));
+        }
+
+        /// What the exit held for the session is gone: the UDP port under its
+        /// endpoint binds again, and a relay conn under it dropped.
+        async fn released(self) {
+            let ExitRig {
+                port,
+                relay_dropped,
+                map,
+                ..
+            } = self;
+            drop(map);
+            let freed = tokio::time::timeout(EXIT_WITHIN, async {
+                while std::net::UdpSocket::bind(("127.0.0.1", port)).is_err() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await;
+            assert!(freed.is_ok(), "the exit's UDP port binds again");
+            if let Some(dropped) = relay_dropped {
+                assert!(
+                    dropped.load(Ordering::SeqCst),
+                    "the relay conn under the endpoint dropped"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        windows,
+        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
+    )]
+    async fn a_terminate_that_asks_to_close_closes_the_connection_and_what_runs_on_it() {
+        for reason in ["server_terminated", "client_shutdown"] {
+            let mut rig = exit_rig(false).await;
+            rig.terminate(reason, Some(true));
+            rig.closed_by_session_end().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        windows,
+        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
+    )]
+    async fn terminates_that_do_not_ask_and_a_control_socket_drop_keep_the_connection_open() {
+        for reason in ["server_terminated", "client_shutdown"] {
+            for field in [None, Some(false)] {
+                let mut rig = exit_rig(false).await;
+                rig.terminate(reason, field);
+                rig.flow_runs().await;
+            }
+        }
+        for survive in [false, true] {
+            let mut rig = exit_rig(false).await;
+            park_quic_peers(&mut rig.map, &rig.tenant, survive).await;
+            rig.flow_runs().await;
+            if survive {
+                rig.map = reclaim_quic_peers(&rig.tenant, true);
+                assert!(rig.map.contains_key(&rig.sid), "R3 re-adopts the peer");
+                rig.flow_runs().await;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        windows,
+        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
+    )]
+    async fn a_terminate_that_asks_to_close_closes_a_peer_r3_kept() {
+        let mut rig = exit_rig(false).await;
+        park_quic_peers(&mut rig.map, &rig.tenant, true).await;
+        rig.map = reclaim_quic_peers(&rig.tenant, true);
+        rig.terminate("client_shutdown", Some(true));
+        rig.closed_by_session_end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        windows,
+        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
+    )]
+    async fn a_terminate_that_asks_to_close_after_one_that_did_not_still_closes() {
+        let mut rig = exit_rig(false).await;
+        rig.terminate("server_terminated", None);
+        rig.flow_runs().await;
+        rig.terminate("client_shutdown", Some(true));
+        rig.closed_by_session_end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        windows,
+        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
+    )]
+    async fn a_reap_on_a_live_connection_does_not_close_it() {
+        let mut rig = exit_rig(false).await;
+        rig.reap_while_up();
+        rig.flow_runs().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        windows,
+        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
+    )]
+    async fn a_terminate_that_asks_to_close_after_a_reap_of_a_live_connection_still_closes() {
+        let mut rig = exit_rig(false).await;
+        rig.reap_while_up();
+        rig.terminate("client_shutdown", Some(true));
+        rig.closed_by_session_end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        windows,
+        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
+    )]
+    async fn a_reap_of_a_connection_that_ended_stops_its_flows() {
+        let mut rig = exit_rig(false).await;
+        rig.conn.close(0u32.into(), b"done");
+        rig.reap().await;
+        assert_eq!(rig.flow_end_at_exit().await, CloseReason::ServerTerminated);
+        rig.dst_closed().await;
+        rig.released().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        windows,
+        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
+    )]
+    async fn a_session_end_releases_what_the_exit_held_for_it() {
+        for over_relay in [false, true] {
+            let mut rig = exit_rig(over_relay).await;
+            rig.terminate("client_shutdown", Some(true));
+            rig.closed_by_session_end().await;
+            rig.released().await;
+        }
     }
 
     /// #2416 — a prompt whose control socket closes before an answer is
@@ -9981,6 +10681,262 @@ mod tests {
         assert_eq!(prompt_org(false, Some("Grox"), true, "primary"), None);
         assert_eq!(prompt_org(false, None, true, "primary"), None);
     }
+
+    /// FR-22 P5-0 — a tunnel peer whose close takes `takes`, counted at its
+    /// start and at its end.
+    struct SlowTunnelPeer {
+        takes: Duration,
+        closes: Arc<TunnelCloses>,
+    }
+
+    #[derive(Default)]
+    struct TunnelCloses {
+        started: std::sync::atomic::AtomicUsize,
+        ended: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TunnelCloses {
+        fn started(&self) -> usize {
+            self.started.load(Ordering::SeqCst)
+        }
+        fn ended(&self) -> usize {
+            self.ended.load(Ordering::SeqCst)
+        }
+    }
+
+    impl TunnelPeerClose for SlowTunnelPeer {
+        async fn close(&self) {
+            self.closes.started.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.takes).await;
+            self.closes.ended.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// `n` tunnel peers whose close takes `takes`, and what their closes did.
+    fn slow_tunnel_peers(
+        n: usize,
+        takes: Duration,
+    ) -> (
+        HashMap<bson::oid::ObjectId, Arc<SlowTunnelPeer>>,
+        Arc<TunnelCloses>,
+    ) {
+        let closes = Arc::new(TunnelCloses::default());
+        let peers = (0..n)
+            .map(|_| {
+                let peer = SlowTunnelPeer {
+                    takes,
+                    closes: closes.clone(),
+                };
+                (bson::oid::ObjectId::new(), Arc::new(peer))
+            })
+            .collect();
+        (peers, closes)
+    }
+
+    const TUNNELS_TORN_DOWN: &str = "torn down agent tunnel peers on ws disconnect";
+    const CLOSE_OVERRAN: &str = "peer close overran its budget";
+
+    /// A paused clock moves in whole timer ticks: `elapsed` is `want`, give
+    /// or take a few of them.
+    fn took_about(elapsed: Duration, want: Duration) -> bool {
+        elapsed >= want && elapsed < want + Duration::from_millis(20)
+    }
+
+    /// FR-22 P5-0 — an exit a dial follows does not wait for its tunnel
+    /// peers. Three peers on a path that is gone, each close outlasting its
+    /// budget: the caller is not held at all, every close is under way at
+    /// once, each overrun says so, and the one line counts them when the
+    /// budget they share has run out.
+    ///
+    /// Red before P5-0: the closes ran one after the other and the caller
+    /// waited for each, three budgets (15 s) before the dial could start.
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_a_dial_follows_does_not_wait_for_its_tunnel_peers() {
+        let logs = Logged::start();
+        let (mut peers, closes) = slow_tunnel_peers(3, PEER_CLOSE_BUDGET * 4);
+        let before = tokio::time::Instant::now();
+
+        close_all_tunnel_peers(&mut peers, ConnExit::NetChangeProbe).await;
+
+        assert_eq!(
+            before.elapsed(),
+            Duration::ZERO,
+            "the caller waited for a close"
+        );
+        assert!(peers.is_empty(), "the map still holds a peer");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(closes.started(), 3, "every close is under way, together");
+        assert!(
+            logs.lines_with(TUNNELS_TORN_DOWN).is_empty(),
+            "said before they closed"
+        );
+
+        tokio::time::sleep(PEER_CLOSE_BUDGET).await;
+        let overran = logs.lines_with(CLOSE_OVERRAN);
+        assert_eq!(overran.len(), 3, "{overran:?}");
+        let torn_down = logs.lines_with(TUNNELS_TORN_DOWN);
+        assert_eq!(torn_down.len(), 1, "{torn_down:?}");
+        assert!(
+            torn_down[0].contains("count=3") && torn_down[0].contains(r#"exit="netchange_probe""#),
+            "{torn_down:?}"
+        );
+    }
+
+    /// FR-22 P5-0 — "does not wait" is not "does not close". Closes that end
+    /// inside their budget all end, together and in the background, with no
+    /// overrun line.
+    #[tokio::test(start_paused = true)]
+    async fn tunnel_peers_left_behind_by_an_exit_still_close() {
+        let logs = Logged::start();
+        let took = Duration::from_secs(1);
+        let (mut peers, closes) = slow_tunnel_peers(3, took);
+
+        close_all_tunnel_peers(&mut peers, ConnExit::ReadError).await;
+        assert_eq!(closes.ended(), 0, "a close was waited for");
+
+        tokio::time::sleep(took + Duration::from_millis(1)).await;
+        assert_eq!(
+            (closes.started(), closes.ended()),
+            (3, 3),
+            "one close's time, not three"
+        );
+        assert!(logs.lines_with(CLOSE_OVERRAN).is_empty());
+        assert_eq!(logs.lines_with(TUNNELS_TORN_DOWN).len(), 1);
+    }
+
+    /// FR-22 P5-0 — before a sleep the closes take turns, as they did before
+    /// P5-0, and the loop does not wait for them. A close the suspend lands in
+    /// is cut at its ceiling when the computer wakes, where the monotonic
+    /// clock counts the sleep, and what it had not reached stays alive: in
+    /// turn keeps that to one peer.
+    ///
+    /// Red on P5-0's first cut: all three closes were under way at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_sleep_closes_its_tunnel_peers_in_turn_and_does_not_wait() {
+        let logs = Logged::start();
+        let took = Duration::from_secs(1);
+        let (mut peers, closes) = slow_tunnel_peers(3, took);
+        let before = tokio::time::Instant::now();
+
+        close_all_tunnel_peers(&mut peers, ConnExit::Sleep).await;
+
+        assert_eq!(
+            before.elapsed(),
+            Duration::ZERO,
+            "the caller waited for a close"
+        );
+        assert!(peers.is_empty(), "the map still holds a peer");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(
+            (closes.started(), closes.ended()),
+            (1, 0),
+            "one close at a time"
+        );
+        tokio::time::sleep(took).await;
+        assert_eq!(
+            (closes.started(), closes.ended()),
+            (2, 1),
+            "the next starts when one ends"
+        );
+        tokio::time::sleep(took * 2).await;
+        assert_eq!((closes.started(), closes.ended()), (3, 3));
+        let torn_down = logs.lines_with(TUNNELS_TORN_DOWN);
+        assert_eq!(torn_down.len(), 1, "{torn_down:?}");
+        assert!(
+            torn_down[0].contains("count=3") && torn_down[0].contains(r#"exit="sleep""#),
+            "{torn_down:?}"
+        );
+    }
+
+    /// FR-22 P5-0 — the closes' tasks carry their loop's span. On a daemon
+    /// with several orgs an overrun and the count name their org, as they did
+    /// when the loop wrote them itself.
+    ///
+    /// Red on P5-0's first cut: a spawned task starts with no span.
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_closes_lines_name_their_loops_org() {
+        let logs = Logged::start();
+        let (mut peers, _closes) = slow_tunnel_peers(1, PEER_CLOSE_BUDGET * 4);
+        let org = tracing::info_span!("org", label = %"second");
+
+        tracing::Instrument::instrument(
+            close_all_tunnel_peers(&mut peers, ConnExit::ReadError),
+            org,
+        )
+        .await;
+
+        tokio::time::sleep(PEER_CLOSE_BUDGET + Duration::from_millis(1)).await;
+        for line in [CLOSE_OVERRAN, TUNNELS_TORN_DOWN] {
+            let found = logs.lines_with(line);
+            assert_eq!(found.len(), 1, "{line}: {found:?}");
+            assert!(found[0].contains("org{label=second}"), "{line}: {found:?}");
+        }
+    }
+
+    /// FR-22 P5-0 — a shutdown and a goodbye wait, because the process may end
+    /// next, and they wait for all the closes together: one close's time, and
+    /// one budget at most where every close overruns.
+    ///
+    /// Red before P5-0: three closes of 1 s held a shutdown for 3 s, and three
+    /// that overran held it for three budgets.
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_waits_for_its_tunnel_peers_together() {
+        for exit in [ConnExit::Shutdown, ConnExit::Goodbye] {
+            let took = Duration::from_secs(1);
+            let (mut peers, closes) = slow_tunnel_peers(3, took);
+            let before = tokio::time::Instant::now();
+            close_all_tunnel_peers(&mut peers, exit).await;
+            let waited = before.elapsed();
+            assert!(took_about(waited, took), "{exit:?}: {waited:?}");
+            assert_eq!(
+                closes.ended(),
+                3,
+                "{exit:?}: closed before the process ends"
+            );
+
+            let (mut gone, closes) = slow_tunnel_peers(3, PEER_CLOSE_BUDGET * 4);
+            let before = tokio::time::Instant::now();
+            close_all_tunnel_peers(&mut gone, exit).await;
+            let waited = before.elapsed();
+            assert!(
+                took_about(waited, PEER_CLOSE_BUDGET),
+                "{exit:?}: {waited:?}"
+            );
+            assert_eq!(closes.started(), 3, "{exit:?}");
+        }
+    }
+
+    /// FR-22 P5-0 — the rule itself, over every exit. Only the two after which
+    /// the process may end are waited for, and only the goodbye before a sleep
+    /// closes in turn. `tunnel_sweep_at` has no wildcard arm, so a new exit
+    /// compiles only once it is placed there, and it is one a dial follows
+    /// unless this test is changed on purpose.
+    #[test]
+    fn each_exit_says_how_its_tunnel_closes_run() {
+        for exit in ConnExit::ALL {
+            let want = match exit {
+                ConnExit::Shutdown | ConnExit::Goodbye => TunnelSweep::Waited,
+                ConnExit::Sleep => TunnelSweep::InTurn,
+                _ => TunnelSweep::Together,
+            };
+            assert_eq!(tunnel_sweep_at(exit), want, "{exit:?}");
+        }
+    }
+
+    /// An agent that serves no tunnel: no work, no line and no wait, at any
+    /// exit.
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_with_no_tunnel_peers_does_nothing() {
+        let logs = Logged::start();
+        let before = tokio::time::Instant::now();
+        for exit in ConnExit::ALL {
+            let (mut peers, _closes) = slow_tunnel_peers(0, Duration::from_secs(1));
+            close_all_tunnel_peers(&mut peers, exit).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(took_about(before.elapsed(), Duration::from_millis(1)));
+        assert!(logs.lines_with(TUNNELS_TORN_DOWN).is_empty());
+    }
 }
 
 /// #3857 — FR-93 P6f's notification for an RC prompt, off the WS loop, with
@@ -10413,10 +11369,14 @@ mod exec_answer_tests {
 mod announce_tests {
     use super::Announcer;
     use crate::delegate::{DelegateHost, PersonFloor};
-    use roomler_ai_remote_control::models::{AgentCaps, FeaturePolicy, SessionPolicy, VideoCell};
+    use crate::macos_supervisor::{Action, WordConfig};
+    use roomler_ai_remote_control::models::{
+        AgentCaps, FeaturePolicy, GuiWorkerBrief, SessionPolicy, VideoCell,
+    };
     use std::time::Duration;
 
-    /// A primary org's loop. No SYSTEM service is anchored for this id.
+    /// A primary org's loop. No SYSTEM service is anchored for this id. Its
+    /// process says no screen-worker word, as every process off macOS.
     fn primary() -> Announcer<'static> {
         Announcer {
             agent_id: "000000000000000000003992",
@@ -10424,7 +11384,35 @@ mod announce_tests {
             multi_org_tun: false,
             is_primary: true,
             survive: false,
+            gui_worker: None,
         }
+    }
+
+    /// FR-157 P1 — the primary loop of a Mac's one-row daemon, as
+    /// `connect_once` builds it there: it says the screen-worker word.
+    fn mac_daemon() -> Announcer<'static> {
+        Announcer {
+            gui_worker: crate::macos_supervisor::word_without_host(true, None, true),
+            ..primary()
+        }
+    }
+
+    /// FR-157 P1 — a one-row Mac's root daemon, with the supervisor on.
+    fn one_row_host() -> DelegateHost {
+        let host = DelegateHost::new();
+        host.set_word_config(WordConfig {
+            is_root: true,
+            supervise: true,
+            one_row: true,
+        });
+        host
+    }
+
+    /// FR-157 P1 — the word some caps carry, as `(state, reason, one_row)`.
+    fn said(caps: &AgentCaps) -> Option<(&str, Option<&str>, bool)> {
+        caps.gui_worker
+            .as_ref()
+            .map(|w| (w.state.as_str(), w.reason.as_deref(), w.one_row))
     }
 
     /// A daemon whose worker has announced this permission pair.
@@ -10780,6 +11768,274 @@ mod announce_tests {
             announcer.beat(&mut hello.last, Some(&host)).is_none(),
             "nothing the row says changed"
         );
+    }
+
+    /// FR-157 P1 — a Mac daemon's hello carries the screen-worker word: the
+    /// host's on a loop that holds it, and `unsupervised` on one that holds
+    /// none, which never hands a session to the worker.
+    #[test]
+    fn a_macs_hello_carries_the_screen_worker_word() {
+        let _probe = crate::encode::caps::loop_fixture();
+        let host = one_row_host();
+        host.note_supervisor(Action::GaveUp);
+        let hello = mac_daemon().hello(Some(&host)).caps;
+        assert_eq!(
+            said(&hello),
+            Some((
+                GuiWorkerBrief::NOT_ATTACHED,
+                Some(GuiWorkerBrief::GAVE_UP),
+                true
+            )),
+            "#3802's state, on the row"
+        );
+        assert_eq!(hello.gui_worker, Some(host.gui_worker_word()), "the host's");
+        let without_host = mac_daemon().hello(None).caps;
+        assert_eq!(
+            said(&without_host),
+            Some((GuiWorkerBrief::UNSUPERVISED, None, true))
+        );
+    }
+
+    /// FR-157 P1 (AC3) — a beat on which only the word changed announces caps
+    /// that carry it, with the permissions the hello had; and the beat after
+    /// it nothing.
+    #[test]
+    fn a_beat_on_which_only_the_word_changed_announces_caps_that_carry_it() {
+        let _probe = crate::encode::caps::loop_fixture();
+        let host = one_row_host();
+        host.note_supervisor(Action::NoGuiSession);
+        let announcer = mac_daemon();
+        let hello = announcer.hello(Some(&host));
+        let hello_caps = hello.caps;
+        let mut last = hello.last;
+        assert!(
+            announcer.beat(&mut last, Some(&host)).is_none(),
+            "nothing new"
+        );
+        host.note_supervisor(Action::Spawn(501));
+        let beat = announcer
+            .beat(&mut last, Some(&host))
+            .expect("the word alone is news");
+        assert_eq!(
+            said(&beat),
+            Some((
+                GuiWorkerBrief::NOT_ATTACHED,
+                Some(GuiWorkerBrief::STARTING),
+                true
+            ))
+        );
+        assert_eq!(beat.permissions, hello_caps.permissions, "as they were");
+        assert_eq!(beat.has_input_permission, hello_caps.has_input_permission);
+        assert!(announcer.beat(&mut last, Some(&host)).is_none(), "once");
+    }
+
+    /// FR-157 P1 — a change of the supervisor's state wakes a loop that holds
+    /// the host, and the woken beat carries the word, as the attach's does.
+    #[tokio::test]
+    async fn a_supervisor_move_wakes_the_loop_and_its_beat_carries_the_word() {
+        let _probe = crate::encode::caps::loop_fixture();
+        let host = one_row_host();
+        let announcer = mac_daemon();
+        let mut hello = announcer.hello(Some(&host));
+        host.note_supervisor(Action::NoGuiSession);
+        woken(&mut hello.worker_news).await;
+        let beat = announcer
+            .beat(&mut hello.last, Some(&host))
+            .expect("the woken beat carries the word");
+        assert_eq!(
+            said(&beat),
+            Some((
+                GuiWorkerBrief::NOT_ATTACHED,
+                Some(GuiWorkerBrief::NO_CONSOLE_USER),
+                true
+            ))
+        );
+    }
+
+    /// FR-157 P1 (D1) — the `--supervised` worker and every other platform
+    /// announce no word, with a host or without, in the hello and on a beat,
+    /// and their caps carry no `gui_worker` key. The same host on a Mac
+    /// daemon's loop announces one, so the silence is the process's.
+    #[test]
+    fn the_worker_and_other_platforms_announce_no_word() {
+        use crate::supervision::Supervision;
+        let _probe = crate::encode::caps::loop_fixture();
+        let host = one_row_host();
+        host.note_supervisor(Action::Healthy);
+        let worker = Announcer {
+            gui_worker: crate::macos_supervisor::word_without_host(
+                true,
+                Some(Supervision::MacosSupervisor),
+                true,
+            ),
+            ..primary()
+        };
+        let other_os = Announcer {
+            gui_worker: crate::macos_supervisor::word_without_host(false, None, false),
+            ..primary()
+        };
+        for (who, announcer) in [("the worker", worker), ("another OS", other_os)] {
+            for caps in [
+                announcer.hello(Some(&host)).caps,
+                announcer.hello(None).caps,
+            ] {
+                assert_eq!(caps.gui_worker, None, "{who}");
+                let wire = serde_json::to_string(&caps).unwrap();
+                assert!(!wire.contains("gui_worker"), "{who}: {wire}");
+            }
+            let mut last = announcer.hello(Some(&host)).last;
+            host.note_supervisor(Action::GaveUp);
+            assert!(
+                announcer.beat(&mut last, Some(&host)).is_none(),
+                "{who}: the word's move is no news where none is said"
+            );
+            host.note_supervisor(Action::Healthy);
+        }
+        assert!(
+            mac_daemon().hello(Some(&host)).caps.gui_worker.is_some(),
+            "a Mac's daemon says it"
+        );
+    }
+
+    /// FR-157 P1 (AC4) — the word leaves `permissions` as they were in every
+    /// cell: with no worker, and with a worker that holds both, under each of
+    /// the supervisor's states, the caps a Mac's daemon announces carry the
+    /// permissions a loop that says no word announces with the same host.
+    #[test]
+    fn the_word_leaves_the_permissions_as_they_were_in_every_cell() {
+        let _probe = crate::encode::caps::loop_fixture();
+        let lasts = [
+            None,
+            Some(Action::NoGuiSession),
+            Some(Action::LaunchdOwns),
+            Some(Action::Spawn(501)),
+            Some(Action::Healthy),
+            Some(Action::GaveUp),
+        ];
+        for worker in [false, true] {
+            for last in lasts {
+                let host = if worker {
+                    worker_said(&["screen-capture", "input"], true)
+                } else {
+                    DelegateHost::new()
+                };
+                host.set_word_config(WordConfig {
+                    is_root: true,
+                    supervise: true,
+                    one_row: true,
+                });
+                if let Some(action) = last {
+                    host.note_supervisor(action);
+                }
+                let with = mac_daemon().hello(Some(&host)).caps;
+                let without = primary().hello(Some(&host)).caps;
+                assert!(with.gui_worker.is_some(), "worker={worker} {last:?}");
+                assert_eq!(
+                    with.permissions, without.permissions,
+                    "worker={worker} {last:?}"
+                );
+                assert_eq!(
+                    with.has_input_permission, without.has_input_permission,
+                    "worker={worker} {last:?}"
+                );
+            }
+        }
+        // A loop that holds no host keeps our own pair beside its word.
+        let with = mac_daemon().hello(None).caps;
+        let without = primary().hello(None).caps;
+        assert!(with.gui_worker.is_some());
+        assert_eq!(with.permissions, without.permissions);
+        assert_eq!(with.has_input_permission, without.has_input_permission);
+    }
+
+    /// FR-67 P5 / #3332 — the two health words ride the hello, and a change in
+    /// either is news on the next beat, once. On Windows the first hello after
+    /// an update carries `InProgress`, because the verdict lands after the new
+    /// service started (`docs/update-outcome.md` §3), and the clean-run
+    /// promotion clears a crash count five minutes into a run. Each
+    /// re-announces the caps, and a beat with no change carries none. A
+    /// secondary org's loop says the same words: they are the host's.
+    #[test]
+    fn a_changed_health_word_is_news_on_the_next_beat_once() {
+        use crate::health_words::{Words, restore_after_test, set_for_test};
+        use roomler_ai_remote_control::models::{CrashHealth, LastInstallWord};
+        let _probe = crate::encode::caps::loop_fixture();
+        let _restore = restore_after_test();
+        let at_work = LastInstallWord {
+            status: LastInstallWord::IN_PROGRESS.into(),
+            never_reported: false,
+            expected_version: Some("agent-v0.4.240".into()),
+            new_binary_version: None,
+            started_unix: Some(1_795_000_000),
+            finished_unix: None,
+        };
+        let crashing = CrashHealth {
+            state: CrashHealth::CRASHING.into(),
+            crashes: 2,
+            window_secs: 600,
+            last_crash_unix: Some(1_794_999_990),
+            accused_version: None,
+            last_known_good: Some("0.4.239".into()),
+        };
+        set_for_test(Words {
+            last_install: Some(at_work.clone()),
+            crash_health: Some(crashing.clone()),
+        });
+        let announcer = primary();
+        let mut hello = announcer.hello(None);
+        assert_eq!(hello.caps.last_install.as_ref(), Some(&at_work));
+        assert_eq!(hello.caps.crash_health.as_ref(), Some(&crashing));
+        assert!(
+            announcer.beat(&mut hello.last, None).is_none(),
+            "no change, no caps"
+        );
+        let secondary = Announcer {
+            is_primary: false,
+            ..primary()
+        };
+        let other = secondary.hello(None).caps;
+        assert_eq!(other.last_install.as_ref(), Some(&at_work));
+        assert_eq!(other.crash_health.as_ref(), Some(&crashing));
+
+        // The verdict lands.
+        let verified = LastInstallWord {
+            status: LastInstallWord::SUCCEEDED_VERIFIED.into(),
+            new_binary_version: Some("0.4.240".into()),
+            finished_unix: Some(1_795_000_020),
+            ..at_work.clone()
+        };
+        set_for_test(Words {
+            last_install: Some(verified.clone()),
+            crash_health: Some(crashing.clone()),
+        });
+        let beat = announcer
+            .beat(&mut hello.last, None)
+            .expect("the verdict is news");
+        assert_eq!(beat.last_install.as_ref(), Some(&verified));
+        assert_eq!(
+            beat.crash_health.as_ref(),
+            Some(&crashing),
+            "the other word rides along: a beat's caps replace the row's"
+        );
+        assert!(announcer.beat(&mut hello.last, None).is_none(), "once");
+
+        // The clean-run promotion.
+        let ok = CrashHealth {
+            state: CrashHealth::OK.into(),
+            crashes: 0,
+            last_crash_unix: None,
+            last_known_good: Some("0.4.240".into()),
+            ..crashing.clone()
+        };
+        set_for_test(Words {
+            last_install: Some(verified.clone()),
+            crash_health: Some(ok.clone()),
+        });
+        let beat = announcer
+            .beat(&mut hello.last, None)
+            .expect("the promotion is news");
+        assert_eq!(beat.crash_health.as_ref(), Some(&ok));
+        assert!(announcer.beat(&mut hello.last, None).is_none(), "once");
     }
 }
 #[cfg(test)]

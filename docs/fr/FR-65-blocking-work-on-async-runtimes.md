@@ -1,6 +1,6 @@
 # FR-65 — Blocking work on async runtimes: measure first, then remove
 
-**Issue:** [#1255](https://github.com/gjovanov/roomler-ai/issues/1255) · **Status:** **P0 complete in code and field-read (AC7, 2026-11-20)** — the watch (0.4.55, 100 ms bar, #1259), `open_ms`/`other_ms` (#1279), the `work_us` decision + off-thread encoder open (#1284), the verdict as a pure tested type (#1304), and (#3138, 2026-10-30) its bookkeeping as one tested type, `PassWatch`, with the two defects a 14-day census of its own output found fixed — the heartbeat's window reset blinded it to every stall longer than 2 s, and the FR-79 gate lost the heartbeat pass's own stall — six more regions named, and **its own cost measured: 0.035 % of the frame budget on NEO16 (AC1)**. **5 of 8 criteria ticked** — AC1, AC2, AC5 (forced rekeys bounded on the release that carries P3's gate, read 2026-11-10), AC6 (the caps-probe respawn, measured gone on four hosts) and AC7 (#3138's after-read, 2026-11-20: `reset` and `untimed` at 0 on CORPLAP-1/-2/-3 over 7 days) — AC8 (docs) `[~]`. AC4's read (2026-11-10) shows the runtime starved at times, so AC4 waits for attribution and a fix. The census is a fleet-wide server read since 2026-11-03 (#3372). Next: AC4's attribution, then AC3, which [the plan](https://github.com/gjovanov/roomler-ai/issues/1255#issuecomment-7027613602) proposes to FR-148's P2. Manual: [`docs/stall-watch.md`](../stall-watch.md). · **Parent:** the FR-62/63/64 rate-control arc (plan `immutable-doodling-neumann`)
+**Issue:** [#1255](https://github.com/gjovanov/roomler-ai/issues/1255) · **Status:** **P0 complete in code and field-read (AC7, 2026-11-20)** — the watch (0.4.55, 100 ms bar, #1259), `open_ms`/`other_ms` (#1279), the `work_us` decision + off-thread encoder open (#1284), the verdict as a pure tested type (#1304), and (#3138, 2026-10-30) its bookkeeping as one tested type, `PassWatch`, with the two defects a 14-day census of its own output found fixed — the heartbeat's window reset blinded it to every stall longer than 2 s, and the FR-79 gate lost the heartbeat pass's own stall — six more regions named, and **its own cost measured: 0.035 % of the frame budget on NEO16 (AC1)**. **5 of 7 criteria ticked** — AC1, AC2, AC5 (forced rekeys bounded on the release that carries P3's gate, read 2026-11-10), AC6 (the caps-probe respawn, measured gone on four hosts) and AC7 (#3138's after-read, 2026-11-20: `reset` and `untimed` at 0 on CORPLAP-1/-2/-3 over 7 days) — AC8 (docs) `[~]`. AC4's read (2026-11-10) shows the runtime starved at times, so AC4 waits for attribution and a fix. The census is a fleet-wide server read since 2026-11-03 (#3372). Next: AC4's attribution. AC3 moved to FR-148's AC12 on 2026-11-28, as [the plan](https://github.com/gjovanov/roomler-ai/issues/1255#issuecomment-7027613602) proposed. Manual: [`docs/stall-watch.md`](../stall-watch.md). · **Parent:** the FR-62/63/64 rate-control arc (plan `immutable-doodling-neumann`)
 
 ## Goal
 
@@ -145,8 +145,8 @@ speculatively.
 > section designed was built under FR-70 (M2, "make-before-break, as designed
 > and built", 2026-09-05) and field-verified as M2a on 0.4.75 the next day: a
 > dims change opens the replacement off the frame path while the pump serves
-> at the old dims (`peer.rs:8737`, "FR-70 M2: dims change"), adopts it in one
-> pass (`peer.rs:7553`, "dims swap adopted — the picture never froze"), and
+> at the old dims (`peer.rs:8814`, "FR-70 M2: dims change"), adopts it in one
+> pass (`peer.rs:7601`, "dims swap adopted — the picture never froze"), and
 > counts it in the heartbeat's `dims_swaps`. On CORPLAP-3 (`av1_qsv`, direct)
 > both moves adopted in 252–285 ms off-path with an in-path adoption of
 > `apply=15 ms`; on CORPLAP-2 (`av1_nvenc`, relay) four moves, `apply=41–44 ms`,
@@ -409,7 +409,8 @@ of each is to produce a number.
       tested through it: `a_window_reset_mid_pass_keeps_the_pass_whole`, with
       `without_the_rebase_the_reset_reproduces_the_field_line` as its negative
       control (**26 `encode::stall` tests**, 2026-10-30).
-- [ ] **AC3** — no pump iteration exceeds 250 ms across a downscale-tier change on
+- **AC3**, moved to FR-148 (#3953) on 2026-11-28 as the second sentence of its AC12 —
+      no pump iteration exceeds 250 ms across a downscale-tier change on
       a constrained QSV session; recorded **before and after** P1.
       *Before: the 2026-09-04 read in P1's status (the session encoder-less for
       0.62–0.73 s per rebuild). After, read 2026-11-03 from production
