@@ -871,8 +871,8 @@ jobs:
       - name: Test the recorder (FR-85) — unit tests + the recorder integration binary
         # ⚠️ Named explicitly, twice, on purpose. Every other roomlerd test
         # step is `--lib`, so `agents/roomlerd/tests/*.rs` runs only when a
-        # step NAMES it — `tests/file_dc.rs` has never run in CI for exactly
-        # that reason. And `recording` is not in any other feature set here,
+        # step NAMES it: `tests/file_dc.rs` ran in no lane until #4598 named it
+        # below. And `recording` is not in any other feature set here,
         # so its unit tests would not run under the `--lib` step above either.
         # `synthetic-frame-source` lets the `roomlerd record` process tests
         # capture on a runner with no display; openh264 is both the encoder and
@@ -929,6 +929,20 @@ jobs:
         # lane. It needs no feature; it is built with the step above's so it
         # reuses that build instead of compiling the agent a third time.
         run: cargo test -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --test privacy_dc
+
+      - name: The files channel (#4598) — the production handler over a loopback pair
+        # `tests/file_dc.rs`: the `files` DataChannel's wire format end to end,
+        # `peer::attach_files_handler` on the agent's side. An upload, five in
+        # a row, the 2 GiB cap, a resume of an id the agent never saw; a
+        # download and a missing path; a folder's listing and its zip, a file
+        # refused as a folder, names that must not leave the zip's root; an
+        # upload and a download on one channel; a cancel mid-download. The
+        # third copy of the harness #3166 fixed, beside `control_dc_record`
+        # and `privacy_dc`.
+        # ⚠️ Named explicitly: until #4598 no step named it, so it ran in no
+        # lane. It needs no feature; it is built with the recorder step's so
+        # it reuses that build.
+        run: cargo test -p roomlerd --features recording,openh264-encoder,synthetic-frame-source --test file_dc
 
       - name: A DataChannel session answers an offer without H.264 (#2231)
         # The production AgentPeer on the VP9 DataChannel transport against a

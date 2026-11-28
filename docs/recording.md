@@ -1979,5 +1979,5 @@ the music in the preview.
 | `agents/roomler-desktop` editor unit tests (P5c) | the event prefix is the recorder's; the probe's answer skips log lines and keeps a refusal; an export folded from the engine's events; a run that ends without an answer is `engine_failed` with its exit (red without the fallback) and a refusal the engine said is kept as said; the stderr tail reads everything and keeps the end; an edit list round-trips under roomlerd's name with no temporary file left; it names its own recording and nothing else, and needs one (red without the check); a directory at a recording's name is not one | `ci.yml` "Test the desktop companion (roomler-desktop)" |
 
 ⚠️ `agents/roomlerd/tests/*.rs` runs only when a step **names** it. Every other
-roomlerd test step is `--lib`, which is why `tests/file_dc.rs` has never run in
-CI.
+roomlerd test step is `--lib`, which is why `tests/file_dc.rs` ran in no lane
+until #4598 gave it a step of its own in the recorder job.
