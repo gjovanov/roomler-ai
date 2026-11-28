@@ -8,17 +8,20 @@
 //! leave, an org membership that ends, and a first call join by someone who
 //! was not a member yet.
 //!
-//! The counts stored before the fix are set right by chat's startup job
-//! `room-member-count` (`MemberCountRepair`): bounded, on a compare with the
-//! count it read, and right when it runs twice or on two pods at once.
+//! The counts stored before the fix, and any a lost write leaves wrong, are
+//! set right by `MemberCountRepair`'s passes: one at every boot (chat's
+//! startup job `room-member-count`) and one whenever a pass is due on every
+//! pod's periodic job (`room-member-count-sweep`, #4609), bounded, on a
+//! compare with the count it read, and right when it runs twice or on two
+//! pods at once.
 
 use std::time::{Duration, Instant};
 
-use bson::{Bson, Document, doc, oid::ObjectId};
+use bson::{Bson, DateTime, Document, doc, oid::ObjectId};
 use roomler_ai_services::dao::room_member_count::{
-    BATCH, CAP, CURSOR, MemberCountPass, MemberCountRepair,
+    BATCH, CAP, CURSOR, MemberCountPass, MemberCountRepair, RESWEEP, TICK,
 };
-use roomler_core::{Cadence, Module};
+use roomler_core::{Cadence, Module, PeriodicJobs};
 use serde_json::{Value, json};
 
 use crate::fixtures::seed::SeededTenant;
@@ -522,6 +525,180 @@ async fn the_member_count_job_runs_on_a_pod_without_the_lease_because_every_writ
     // A pod that does not hold the startup lease.
     app.state.modules.run_startup_jobs(false).await;
     assert_every_room_right(&app, "after a boot without the lease").await;
+}
+
+/// Every room's stored count equals its rows.
+async fn every_room_right(app: &TestApp) -> bool {
+    for room in all_rooms(app).await {
+        let room = room.to_hex();
+        if stored_count(app, &room).await != member_rows(app, &room).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// #4609: a sweep that a boot's pass stopped at its cap finishes on the
+/// periodic jobs alone, with no second boot. The boot's pass is played here
+/// with its cap lowered to one room, so it covers one room of several; then
+/// chat's periodic jobs run on the host's own scheduler, their first run at
+/// once, and nothing else runs a pass.
+#[tokio::test]
+async fn a_sweep_a_capped_pass_stopped_converges_on_the_periodic_jobs_with_no_second_boot() {
+    let app = TestApp::spawn().await;
+    let t = app.seed_tenant("mcsweep").await;
+    for name in ["s1", "s2", "s3"] {
+        new_room(&app, &t, name).await;
+    }
+    post_ok(&app, &t, &t.rooms[0].id, "join", &t.member.access_token).await;
+    let rooms = all_one_ahead(&app).await;
+    assert!(rooms.len() > 2, "{} rooms", rooms.len());
+
+    // The boot's pass, its cap lowered: it covers the first room only.
+    let boot = repair(&app).pass_with(1, 1, NO_BUDGET).await.unwrap();
+    assert_eq!(boot, pass_of(1, 1, 0, true));
+    assert_eq!(cursor(&app).await, Some(rooms[0]));
+    let last = rooms.last().expect("a room").to_hex();
+    assert_eq!(
+        stored_count(&app, &last).await,
+        member_rows(&app, &last).await + 1,
+        "a room past the cap waits"
+    );
+
+    let chat = app.state.modules.chat.as_ref().expect("chat is mounted");
+    let periodic = PeriodicJobs::spawn_with(chat.jobs(), |_| Duration::ZERO);
+    let names = periodic.names();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let converged = loop {
+        if every_room_right(&app).await {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    periodic.stop().await;
+    assert!(
+        converged,
+        "30 s of chat's periodic jobs {names:?} left a room's member_count off its rows"
+    );
+    assert_every_room_right(&app, "after the periodic jobs").await;
+}
+
+/// The `locks` document's `swept_at`, when the last sweep finished.
+async fn swept_at(app: &TestApp) -> Option<DateTime> {
+    app.db
+        .collection::<Document>("locks")
+        .find_one(doc! { "_id": CURSOR })
+        .await
+        .unwrap()
+        .and_then(|d| d.get_datetime("swept_at").ok().copied())
+}
+
+fn sweep_job(app: &TestApp) -> roomler_core::Job {
+    app.state
+        .modules
+        .chat
+        .as_ref()
+        .expect("chat is mounted")
+        .jobs()
+        .into_iter()
+        .find(|j| j.name == "room-member-count-sweep")
+        .expect("chat declares room-member-count-sweep")
+}
+
+#[tokio::test]
+async fn a_member_pass_is_due_while_a_sweep_is_under_way_or_a_day_after_the_last_one() {
+    let app = TestApp::spawn().await;
+    let t = app.seed_tenant("mcdue").await;
+    new_room(&app, &t, "due1").await;
+    let rooms = all_one_ahead(&app).await;
+    assert!(rooms.len() > 1, "{} rooms", rooms.len());
+    let r = repair(&app);
+    let now = DateTime::now();
+    assert!(r.due(now).await.unwrap(), "no sweep ever finished");
+
+    // A pass its cap stopped: a sweep is under way.
+    let stopped = r.pass_with(1, 1, NO_BUDGET).await.unwrap();
+    assert!(stopped.more);
+    assert_eq!(swept_at(&app).await, None);
+    assert!(r.due(DateTime::now()).await.unwrap(), "a sweep under way");
+
+    let rest = r.pass_with(1, 100, NO_BUDGET).await.unwrap();
+    assert!(!rest.more);
+    assert_eq!(cursor(&app).await, None);
+    let at = swept_at(&app).await.expect("a finished sweep is stamped");
+    assert!(
+        !r.due(DateTime::now()).await.unwrap(),
+        "a sweep just finished"
+    );
+    let almost = DateTime::from_millis(at.timestamp_millis() + RESWEEP.as_millis() as i64 - 1_000);
+    assert!(!r.due(almost).await.unwrap(), "less than a day after it");
+    let later = DateTime::from_millis(at.timestamp_millis() + RESWEEP.as_millis() as i64 + 1_000);
+    assert!(r.due(later).await.unwrap(), "a day after the last sweep");
+}
+
+/// The periodic job is the host's kind (ungated: the host runs no other), and
+/// a tick with no pass due changes nothing.
+#[tokio::test]
+async fn the_periodic_member_job_is_ungated_and_runs_no_pass_when_none_is_due() {
+    let app = TestApp::spawn().await;
+    let job = sweep_job(&app);
+    assert_eq!(job.cadence, Cadence::Every(TICK));
+    assert!(
+        !job.leader_gated,
+        "the host runs only ungated periodic jobs"
+    );
+
+    let t = app.seed_tenant("mcidle").await;
+    new_room(&app, &t, "idle1").await;
+    let rooms = all_one_ahead(&app).await;
+    (job.run)().await.expect("a tick");
+    assert_every_room_right(&app, "after a tick with no sweep ever finished").await;
+    let at = swept_at(&app).await.expect("the tick's sweep finished");
+
+    // A count a lost join left off, right after a finished sweep: not due.
+    store_count(&app, &rooms[0], 99).await;
+    (job.run)().await.expect("a tick");
+    assert_eq!(stored_count(&app, &rooms[0].to_hex()).await, 99);
+    assert_eq!(swept_at(&app).await, Some(at), "no pass ran");
+}
+
+/// A finished sweep starts again a day later, on the periodic job alone.
+#[tokio::test]
+async fn a_finished_member_sweep_starts_again_a_day_later_on_the_periodic_job() {
+    let app = TestApp::spawn().await;
+    let job = sweep_job(&app);
+    let t = app.seed_tenant("mcday").await;
+    new_room(&app, &t, "day1").await;
+    let rooms = all_one_ahead(&app).await;
+    (job.run)().await.expect("a tick");
+    assert_every_room_right(&app, "after the first sweep").await;
+
+    // A count a lost leave left one ahead, and the last sweep a day and a
+    // minute ago.
+    let rows = member_rows(&app, &rooms[0].to_hex()).await;
+    store_count(&app, &rooms[0], rows + 1).await;
+    let then = DateTime::from_millis(
+        DateTime::now().timestamp_millis() - RESWEEP.as_millis() as i64 - 60_000,
+    );
+    app.db
+        .collection::<Document>("locks")
+        .update_one(
+            doc! { "_id": CURSOR },
+            doc! { "$set": { "swept_at": then } },
+        )
+        .await
+        .unwrap();
+
+    (job.run)().await.expect("a tick");
+    assert_every_room_right(&app, "after the next day's tick").await;
+    let at = swept_at(&app).await.expect("stamped");
+    assert!(
+        at.timestamp_millis() > then.timestamp_millis(),
+        "the new sweep finished"
+    );
 }
 
 /// A measurement, run by hand: `--ignored --nocapture`. It prints one line a
