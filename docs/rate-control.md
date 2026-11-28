@@ -3125,12 +3125,12 @@ turns at least one of them red.
 The four ready cells, a first frame ready at 0.3 s (P-g), are measurements too. Each
 checks a ready floor, and a bound on the reading's time: at most 300 ms and ten of the
 writer's 1 ms steps from the first step to the stop (`ready_is_a_floor`,
-`agents/roomlerd/src/media_train.rs:2085`). That time is the runner's, not the machine's.
+`agents/roomlerd/src/media_train.rs:2102`). That time is the runner's, not the machine's.
 A busy runner takes its step late and breaks the bound, as a full lib run did on
 2026-11-28 at 310.1 ms and 4a-3d's first pass on a busy host did at 339 ms (above), and a
 SACK it delivers late can end the train on `delay` before the frame is ready. The gate for
 P-g is the machine test `a_ready_frame_ends_it_with_a_floor`
-(`:2296`): on readings made up by hand, a step that reads the frame ready stops the train
+(`:2313`): on readings made up by hand, a step that reads the frame ready stops the train
 at that step, on `ready`, a floor with no high edge.
 
 The 24 grid cells, the four noise cells, the twelve stall cells and the four ready cells
