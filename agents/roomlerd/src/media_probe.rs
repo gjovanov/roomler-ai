@@ -1725,8 +1725,10 @@ mod tests {
     /// tick. In a write (the third, parked at a gate), it ends `send_failed`:
     /// a peer's `close()` closes its data channels first, so the write fails
     /// before the task's next tick could find the peer gone.
+    /// It takes 4a's turn: no timed cell may run beside its peers.
     #[tokio::test]
     async fn the_task_holds_no_strong_peer() {
+        let _turn = crate::media_train::cells::TURN.lock().await;
         let (viewer, device) = (peer().await, peer().await);
         let state = Arc::new(ProbeState::default());
         let session_end = CancellationToken::new();
@@ -1784,8 +1786,10 @@ mod tests {
 
     /// D34: `rc-probe` is ordered and reliable at both ends, and every
     /// message the task's writer writes arrives once, in the order written.
+    /// It takes 4a's turn: no timed cell may run beside its peers.
     #[tokio::test]
     async fn the_probe_channel_is_ordered_and_reliable() {
+        let _turn = crate::media_train::cells::TURN.lock().await;
         let (viewer, device, mut opened) = connected().await;
         let probe =
             tokio::time::timeout(Duration::from_secs(10), PeerLink::new(&device).open_probe())
@@ -1907,7 +1911,7 @@ mod tests {
         use crate::media_delivery::shaped_link::{self, HostStall, OpenPath, StallSlot};
 
         /// 4a's host stall (`media_train::cells::STALL`).
-        const STALL: Duration = Duration::from_millis(40);
+        const STALL: Duration = Duration::from_millis(crate::media_train::cells::STALL);
 
         /// One of 4a's cells (`media_train::cells::Cell`), without its noise.
         #[derive(Debug, Clone, Copy)]
@@ -2083,38 +2087,10 @@ mod tests {
             }
         }
 
-        /// 4a's runner's timer fix (`media_train::cells::keep_timer_resolution`):
-        /// Windows 11 stops honouring a background process's 1 ms timer
-        /// request after a few seconds unless the process takes the timer
-        /// resolution out of the power throttling's hands.
-        #[cfg(target_os = "windows")]
-        fn keep_timer_resolution() {
-            use windows_sys::Win32::System::Threading::{
-                GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-                ProcessPowerThrottling, SetProcessInformation,
-            };
-            let state = PROCESS_POWER_THROTTLING_STATE {
-                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-                StateMask: 0,
-            };
-            // SAFETY: `state` is a valid `PROCESS_POWER_THROTTLING_STATE` and
-            // the size passed is its own; the pseudo-handle names this process
-            // and needs no closing. The call only reads `state`.
-            unsafe {
-                SetProcessInformation(
-                    GetCurrentProcess(),
-                    ProcessPowerThrottling,
-                    (&raw const state).cast(),
-                    std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-                );
-            }
-        }
-
         async fn measure(cell: &Cell) -> Measured {
+            let _turn = crate::media_train::cells::TURN.lock().await;
             #[cfg(target_os = "windows")]
-            keep_timer_resolution();
+            crate::media_train::cells::keep_timer_resolution();
             #[cfg(target_os = "windows")]
             let _timer = crate::win_timer::TimerResolutionGuard::request_1ms();
             let slot = Arc::new(StallSlot::default());

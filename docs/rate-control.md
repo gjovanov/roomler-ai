@@ -3289,7 +3289,7 @@ cell's own check. In one run beside 4a's twelve, on a Windows box, every cell re
 | `path_i_a_shallow_buffer_stalls_before_the_cap` | `loss` at 0.86 | `loss` at 0.99 |
 | `path_c_a_peer_window_stalls_in_the_first_round` | `budget` at 0.00, 9 rounds | `budget` at 0.00, 9 rounds |
 
-It is run beside 4a's cells, one at a time:
+It takes 4a's turn (`TURN`), as the two cells on a real pair do, and is run beside 4a's cells, one at a time:
 
 ```
 cargo test -p roomlerd --lib -- --include-ignored --nocapture --test-threads=1 media_probe::tests::beside_4a <4a's twelve cell names>
