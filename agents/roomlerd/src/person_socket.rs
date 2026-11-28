@@ -742,10 +742,10 @@ impl Listener {
 
 /// Run until `shutdown`. Inert unless this is a root daemon with the switch on.
 ///
-/// #3967 — on a Mac, the other side of the same socket: a two-row Mac's
-/// per-user half (`LocalApiState::announces_consent_relay`) tells its root
-/// half here, for as long as it runs, that it lists the root half's consent
-/// questions to its person's app (`consent_relay::tell_the_root_half`).
+/// #3967, #4591 — on a Mac, the other side of the same socket: a two-row Mac's
+/// per-user half tells its root half here, for as long as it runs, that it
+/// lists the root half's consent questions to its person's app, and a daemon
+/// that is not root learns the machine's overlay blocks from it (`not_root`).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub async fn run(state: Arc<dyn LocalApiState>, shutdown: watch::Receiver<bool>) {
     if !enabled_by_env(std::env::var("ROOMLERD_PERSON_SOCKET").ok().as_deref()) {
@@ -755,9 +755,9 @@ pub async fn run(state: Arc<dyn LocalApiState>, shutdown: watch::Receiver<bool>)
     // SAFETY: geteuid never fails.
     if unsafe { libc::geteuid() } != 0 {
         #[cfg(target_os = "macos")]
-        if state.announces_consent_relay() {
-            crate::consent_relay::tell_the_root_half(shutdown).await;
-        }
+        not_root(state, shutdown).await;
+        // Off a Mac, a daemon that is not root serves its person's socket
+        // itself, and asks no root half for anything.
         return;
     }
     follow_the_seat(state, shutdown, Following::the_daemons()).await
@@ -975,6 +975,261 @@ async fn follow_the_seat(
     set_served(None);
     if let Some(l) = current.take() {
         l.stop().await;
+    }
+}
+
+/// #4591 — what a root half's status says of the machine's overlay, as a
+/// node-less per-user half records it ([`machine_footprint`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineFootprint {
+    /// The blocks the root half's own filters hold (`overlay_v4_blocks`):
+    /// every block of every org its overlay routes.
+    Blocks(Vec<(std::net::Ipv4Addr, u8)>),
+    /// A root half that names no blocks and holds an overlay address: one
+    /// older than the field, or one whose overlay noted none yet. Its address
+    /// is recorded as a `/32`, which keeps the machine's own candidate out of
+    /// a session and lets a viewer's on the same mesh through: the host side
+    /// only.
+    OwnAddress(std::net::Ipv4Addr),
+    /// No overlay v4 on the machine: nothing to record.
+    Nothing,
+}
+
+/// #4591 — pure: what a node-less half records from its root half's status.
+/// The blocks it names, read as the footprint reads a netmap's (an entry that
+/// is not a v4 CIDR is skipped); with none, its overlay address as a `/32`
+/// (an older root half, the skew bridge); with neither, nothing. A block is
+/// recorded only because the root half's own filters hold it: never the
+/// CGNAT `/10` by rule, and never by an interface's name.
+pub fn machine_footprint(machine: &NodeStatus) -> MachineFootprint {
+    let blocks: Vec<_> = machine
+        .overlay_v4_blocks
+        .iter()
+        .filter_map(|cidr| tunnel_core::overlay_footprint::parse_v4_cidr(cidr))
+        .collect();
+    if !blocks.is_empty() {
+        return MachineFootprint::Blocks(blocks);
+    }
+    match machine
+        .overlay_ip
+        .as_deref()
+        .map(str::parse::<std::net::Ipv4Addr>)
+    {
+        Some(Ok(own)) => MachineFootprint::OwnAddress(own),
+        _ => MachineFootprint::Nothing,
+    }
+}
+
+/// #4591 — [`machine_footprint`], recorded in this process's footprint, which
+/// a session's four filters read as it stands (`rc_overlay`). It only grows:
+/// a block the root half stops naming stays, as one its overlay left stays in
+/// its own. Returns what it read, for the log.
+pub fn record_machine_footprint(machine: &NodeStatus) -> MachineFootprint {
+    let footprint = machine_footprint(machine);
+    match &footprint {
+        MachineFootprint::Blocks(blocks) => {
+            tunnel_core::overlay_footprint::note_v4_blocks(blocks);
+        }
+        MachineFootprint::OwnAddress(own) => {
+            tunnel_core::overlay_footprint::note_v4_blocks(&[(*own, 32)]);
+        }
+        MachineFootprint::Nothing => {}
+    }
+    footprint
+}
+
+/// #4591 — how often [`footprint_feed`] looks at the root half's person
+/// socket (one `lstat`), so a socket served again is asked within this; and
+/// its first wait after an ask that learned no overlay.
+#[cfg(any(target_os = "macos", test))]
+const FOOTPRINT_TICK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// #4591 — [`footprint_feed`]'s slow cadence: its wait after an answer that
+/// named the machine's overlay, and the most its wait grows to after one that
+/// did not, or after no answer. A root half notes a block when its overlay
+/// joins an org, which is rare, and a session reads the footprint as it
+/// stands, never a copy.
+#[cfg(any(target_os = "macos", test))]
+const FOOTPRINT_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// #4591 — what [`footprint_feed`] heard last, so each change is logged once
+/// and a retry never is.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Heard {
+    Footprint(MachineFootprint),
+    NoAnswer,
+}
+
+/// #4591 — a two-row Mac's per-user half runs no overlay, and nothing hands it
+/// the machine's blocks the way a one-row Mac's root daemon hands its screen
+/// worker them (#1910's push rides the delegation channel, which a half that
+/// launchd starts never has). So, for as long as it runs, it asks its root
+/// half for its status over the person socket and records the blocks named
+/// there ([`record_machine_footprint`]): at start; at the next tick after a
+/// new socket is at the path (the root half started again, or serves this
+/// person again); and on a slow cadence ([`FOOTPRINT_AGAIN`]), sooner while it
+/// learned no overlay. It asks only while this process holds no overlay
+/// address of its own ([`network_view_wanted`]). It needs no app and no
+/// `roomler status`, and no session waits for it.
+///
+/// `ask` is one bounded ask of the root half's status, `own_overlay_ip` this
+/// process's own address, and `socket` the root half's socket as it stands
+/// (its device and inode). One line in the log for each change in what the
+/// root half said.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) async fn footprint_feed<A, F>(
+    euid: u32,
+    mut ask: A,
+    mut own_overlay_ip: impl FnMut() -> Option<String>,
+    mut socket: impl FnMut() -> Option<(u64, u64)>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) where
+    A: FnMut() -> F,
+    F: std::future::Future<Output = crate::consent_relay::RootReply>,
+{
+    use crate::consent_relay::{RootReply, stopping};
+    use tokio::time::Instant;
+    let mut heard: Option<Heard> = None;
+    // The root half's socket as it stood at the last look: a new one there
+    // is asked at once, whatever the wait.
+    let mut looked_at: Option<Option<(u64, u64)>> = None;
+    let mut wait = FOOTPRINT_TICK;
+    let mut next = Instant::now();
+    loop {
+        let at = socket();
+        let new_socket = at.is_some() && looked_at.is_some_and(|looked| looked != at);
+        if new_socket || Instant::now() >= next {
+            looked_at = Some(at);
+            if new_socket {
+                wait = FOOTPRINT_TICK;
+            }
+            let pause = if network_view_wanted(own_overlay_ip().as_deref(), euid) {
+                let reply = tokio::select! {
+                    reply = ask() => reply,
+                    () = stopping(&mut shutdown) => return,
+                };
+                let (said, why) = match reply {
+                    RootReply::Answer(answer) => match *answer {
+                        Response::Status(machine) => {
+                            (Heard::Footprint(record_machine_footprint(&machine)), None)
+                        }
+                        other => (
+                            Heard::NoAnswer,
+                            Some(format!("it answered a status with {other:?}")),
+                        ),
+                    },
+                    RootReply::Gone => (
+                        Heard::NoAnswer,
+                        Some("no person socket from the root half for this account".into()),
+                    ),
+                    RootReply::NoAnswer(why) => (Heard::NoAnswer, Some(why)),
+                };
+                if heard.as_ref() != Some(&said) {
+                    log_heard(&said, why.as_deref());
+                }
+                let named = matches!(
+                    said,
+                    Heard::Footprint(MachineFootprint::Blocks(_) | MachineFootprint::OwnAddress(_))
+                );
+                heard = Some(said);
+                if named {
+                    wait = FOOTPRINT_TICK;
+                    FOOTPRINT_AGAIN
+                } else {
+                    let pause = wait;
+                    wait = (wait * 2).min(FOOTPRINT_AGAIN);
+                    pause
+                }
+            } else {
+                // An overlay of its own: its footprint is its own runtime's.
+                FOOTPRINT_AGAIN
+            };
+            next = Instant::now() + pause;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(FOOTPRINT_TICK) => {}
+            () = stopping(&mut shutdown) => return,
+        }
+    }
+}
+
+/// #4591 — [`footprint_feed`]'s line for a change in what the root half said.
+/// `held` is every block this process's sessions now keep out.
+#[cfg(any(target_os = "macos", test))]
+fn log_heard(heard: &Heard, why: Option<&str>) {
+    let held = tunnel_core::overlay_footprint::v4_nets().len();
+    match heard {
+        Heard::Footprint(MachineFootprint::Blocks(blocks)) => {
+            let blocks: Vec<String> = blocks.iter().map(|(n, p)| format!("{n}/{p}")).collect();
+            tracing::info!(
+                blocks = %blocks.join(","),
+                held,
+                "footprint: the machine's overlay blocks, from the root half (#4591)"
+            );
+        }
+        Heard::Footprint(MachineFootprint::OwnAddress(own)) => tracing::info!(
+            address = %format!("{own}/32"),
+            held,
+            "footprint: the root half names no overlay blocks (older than #4591), so its \
+             overlay address alone is held: sessions keep it out, and not a viewer's address \
+             on the same mesh"
+        ),
+        Heard::Footprint(MachineFootprint::Nothing) => tracing::info!(
+            held,
+            "footprint: the root half holds no overlay address yet (#4591)"
+        ),
+        Heard::NoAnswer => tracing::info!(
+            why = why.unwrap_or("none"),
+            held,
+            "footprint: no answer from the root half; sessions keep the blocks held, and it is \
+             asked again (#4591)"
+        ),
+    }
+}
+
+/// #4591 — [`footprint_feed`] as the daemon runs it: the root half's person
+/// socket for this account, each ask within [`LIVE_ANSWER`] as the other
+/// live reads, and this process's own overlay address from its own status.
+#[cfg(target_os = "macos")]
+async fn feed_the_footprint(
+    state: Arc<dyn LocalApiState>,
+    euid: u32,
+    shutdown: watch::Receiver<bool>,
+) {
+    use std::os::unix::fs::MetadataExt;
+    let path = localapi::person_socket_path(euid);
+    footprint_feed(
+        euid,
+        || async move {
+            machine_reply(euid, &tunnel_core::localapi::Request::Status, LIVE_ANSWER).await
+        },
+        || state.status().overlay_ip,
+        || {
+            std::fs::symlink_metadata(&path)
+                .ok()
+                .map(|m| (m.dev(), m.ino()))
+        },
+        shutdown,
+    )
+    .await
+}
+
+/// #3967, #4591 — what a daemon on a Mac that is not root runs beside its root
+/// half, until `shutdown`: the machine's overlay blocks, learned from the root
+/// half while it holds no overlay address of its own ([`footprint_feed`]); and,
+/// on a two-row Mac's per-user half (`LocalApiState::announces_consent_relay`),
+/// the word that it lists the root half's consent questions to its person's
+/// app (`consent_relay::tell_the_root_half`).
+#[cfg(target_os = "macos")]
+async fn not_root(state: Arc<dyn LocalApiState>, shutdown: watch::Receiver<bool>) {
+    // SAFETY: geteuid never fails.
+    let euid = unsafe { libc::geteuid() };
+    let feed = feed_the_footprint(state.clone(), euid, shutdown.clone());
+    if state.announces_consent_relay() {
+        tokio::join!(feed, crate::consent_relay::tell_the_root_half(shutdown));
+    } else {
+        feed.await;
     }
 }
 
@@ -2032,5 +2287,291 @@ mod machine_reply_tests {
         );
         answering.abort();
         eprintln!("machine-reply: as root, a silent root half is no answer and an answer is read");
+    }
+}
+
+/// #4591 — what the sessions of a two-row Mac's per-user half keep out: the
+/// machine's overlay blocks, which only its root half holds. At the end of
+/// the file, so no line above moves.
+#[cfg(test)]
+mod footprint_tests {
+    use super::*;
+
+    fn status(j: &str) -> NodeStatus {
+        serde_json::from_str(j).unwrap()
+    }
+
+    /// #4591 — a two-row Mac's per-user half runs no overlay and is no
+    /// supervised worker, so nothing writes its footprint: #1910's push rides
+    /// the delegation channel, which a launchd-owned half never has. Once it
+    /// holds the machine's view from the root half, a session it keeps off the
+    /// mesh must keep the machine's mesh out too. `100.74.0.0/16`: no other
+    /// test records it (the registry is process-wide and only grows).
+    #[test]
+    fn a_node_less_half_keeps_the_machine_mesh_out_of_its_sessions() {
+        use crate::rc_overlay::{RcOverlay, four_filters};
+        let own = status(
+            r#"{"node_id":"u","name":"mac-u","version":"0.4.240","mode":"user","connected":true}"#,
+        );
+        let machine = status(
+            r#"{"node_id":"d","name":"mac-d","version":"0.4.240","mode":"service","connected":true,
+                "overlay_ip":"100.74.12.9","overlay_ip6":"fd72:6f6f:6d6c::644a:c09"}"#,
+        );
+        assert!(
+            network_view_wanted(own.overlay_ip.as_deref(), 501),
+            "the half this is about"
+        );
+        // The half records the machine's answer, as its feed does
+        // (`footprint_feed`). This one names no blocks, as a root half from
+        // before #4591 answers: its overlay address is held as a /32.
+        record_machine_footprint(&machine);
+        let session = RcOverlay::resolve(false); // the device's rc_overlay: off
+        assert_eq!(
+            four_filters(&session, "100.74.12.9"),
+            [false; 4],
+            "the root half's mesh v4"
+        );
+        assert_eq!(
+            four_filters(&session, "fd72:6f6f:6d6c::644a:c09"),
+            [false; 4],
+            "the derived v6"
+        );
+        assert_eq!(
+            four_filters(&session, "100.80.1.2"),
+            [true; 4],
+            "CGNAT outside the machine's mesh"
+        );
+    }
+
+    /// #4591 — a root half's status, as the feed's ask brings it back.
+    fn answered(machine: &NodeStatus) -> crate::consent_relay::RootReply {
+        crate::consent_relay::RootReply::Answer(Box::new(Response::Status(Box::new(
+            machine.clone(),
+        ))))
+    }
+
+    /// #4591 — a scripted root half for [`footprint_feed`]: it answers
+    /// `machine` while a socket is at the path, and is gone while none is.
+    /// Each ask is noted at its time from the start, in whole seconds.
+    #[derive(Clone)]
+    struct ScriptedRoot {
+        machine: NodeStatus,
+        socket: std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+        asked: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+        start: tokio::time::Instant,
+    }
+
+    impl ScriptedRoot {
+        fn new(machine: NodeStatus, socket: Option<(u64, u64)>) -> Self {
+            Self {
+                machine,
+                socket: std::sync::Arc::new(std::sync::Mutex::new(socket)),
+                asked: std::sync::Arc::default(),
+                start: tokio::time::Instant::now(),
+            }
+        }
+
+        /// The feed of a node-less half (euid 501) that asks this root half.
+        fn feed(
+            &self,
+            own_overlay_ip: Option<&str>,
+            shutdown: tokio::sync::watch::Receiver<bool>,
+        ) -> tokio::task::JoinHandle<()> {
+            let (ask, socket) = (self.clone(), self.clone());
+            let own = own_overlay_ip.map(str::to_owned);
+            tokio::spawn(footprint_feed(
+                501,
+                move || {
+                    ask.asked
+                        .lock()
+                        .unwrap()
+                        .push(ask.start.elapsed().as_secs());
+                    let reply = match *ask.socket.lock().unwrap() {
+                        Some(_) => answered(&ask.machine),
+                        None => crate::consent_relay::RootReply::Gone,
+                    };
+                    async move { reply }
+                },
+                move || own.clone(),
+                move || *socket.socket.lock().unwrap(),
+                shutdown,
+            ))
+        }
+
+        fn serve_at(&self, socket: Option<(u64, u64)>) {
+            *self.socket.lock().unwrap() = socket;
+        }
+
+        fn asked(&self) -> Vec<u64> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    /// #4591 R2 — the half learns the machine's blocks with nobody asking it:
+    /// no app, no `roomler status`, only its own feed, which asks at start. A
+    /// session it then keeps off the mesh refuses a viewer's address on the
+    /// machine's mesh too (the remote side), not only the root half's own,
+    /// and keeps an address outside the machine's blocks. `100.75.0.0/16`: no
+    /// other test records it.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_less_half_learns_the_machine_footprint_with_nobody_asking() {
+        use crate::rc_overlay::{RcOverlay, four_filters};
+        let machine = status(
+            r#"{"node_id":"d","name":"mac-d","version":"0.4.241","mode":"service","connected":true,
+                "overlay_ip":"100.75.12.9","overlay_v4_blocks":["100.75.0.0/16"]}"#,
+        );
+        let grown = tunnel_core::overlay_footprint::grown();
+        let root = ScriptedRoot::new(machine, Some((1, 1)));
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let feed = root.feed(None, shutdown);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(root.asked(), [0], "asked once, at start");
+        assert!(grown.has_changed().unwrap(), "the footprint grew");
+        let session = RcOverlay::resolve(false); // the device's rc_overlay: off
+        for (addr, what) in [
+            ("100.75.12.9", "the root half's own mesh v4"),
+            ("100.75.200.1", "a viewer's address on the machine's mesh"),
+        ] {
+            assert_eq!(four_filters(&session, addr), [false; 4], "{what}");
+        }
+        assert_eq!(
+            four_filters(&session, "100.80.1.2"),
+            [true; 4],
+            "CGNAT outside the machine's mesh"
+        );
+        stop.send(true).unwrap();
+        feed.await.unwrap();
+    }
+
+    /// #4591 — the skew bridge. A root half older than the field names no
+    /// blocks, so its overlay address is held alone, as a `/32`: the
+    /// machine's own address stays out (the host side, and a candidate on
+    /// it), and a viewer's address on the same mesh passes. An older root
+    /// half closes the host side only. An entry that is no v4 CIDR is
+    /// skipped, as a netmap's is, and a root half with no overlay lends
+    /// nothing. `100.77.0.0/16`: no other test records it.
+    #[test]
+    fn a_root_half_older_than_the_field_lends_its_own_address_alone() {
+        use crate::rc_overlay::{RcOverlay, four_filters};
+        use std::net::Ipv4Addr;
+        let older = status(
+            r#"{"node_id":"d","name":"mac-d","version":"0.4.240","mode":"service","connected":true,
+                "overlay_ip":"100.77.3.4"}"#,
+        );
+        let own = Ipv4Addr::new(100, 77, 3, 4);
+        assert_eq!(
+            record_machine_footprint(&older),
+            MachineFootprint::OwnAddress(own)
+        );
+        let session = RcOverlay::resolve(false);
+        assert_eq!(
+            four_filters(&session, "100.77.3.4"),
+            [false; 4],
+            "the root half's own address"
+        );
+        assert_eq!(
+            four_filters(&session, "100.77.200.1"),
+            [true; 4],
+            "a viewer's address on the same mesh: the host side only"
+        );
+
+        // Read, never recorded, from here on.
+        let junk = NodeStatus {
+            overlay_v4_blocks: vec!["junk".into(), "fd72:6f6f:6d6c::/96".into()],
+            ..older.clone()
+        };
+        assert_eq!(
+            machine_footprint(&junk),
+            MachineFootprint::OwnAddress(own),
+            "no v4 CIDR among them"
+        );
+        let no_overlay = NodeStatus {
+            overlay_ip: None,
+            ..older.clone()
+        };
+        assert_eq!(machine_footprint(&no_overlay), MachineFootprint::Nothing);
+        let newer = NodeStatus {
+            overlay_v4_blocks: vec!["100.77.0.0/16".into(), "junk".into()],
+            ..older
+        };
+        assert_eq!(
+            machine_footprint(&newer),
+            MachineFootprint::Blocks(vec![(Ipv4Addr::new(100, 77, 0, 0), 16)]),
+            "a newer root half's blocks, over its address"
+        );
+    }
+
+    /// #4591 — the feed's cadence. An answer that names the machine's
+    /// overlay is asked again a minute on. While nothing answers it asks at
+    /// 2, 4, 8, 16 and 32 s, then each minute. A socket that comes to the
+    /// path (the person socket served again: the root half started, or
+    /// serves this person again) is asked at the next tick, whatever the
+    /// wait. Each change in what the root half said is logged once, and no
+    /// retry is. `100.78.0.0/16`: no other test records it.
+    #[tokio::test(start_paused = true)]
+    async fn the_feed_asks_at_start_on_a_slow_cadence_and_at_a_new_socket() {
+        const LEARNED: &str = "footprint: the machine's overlay blocks, from the root half";
+        const NO_ANSWER: &str = "footprint: no answer from the root half";
+        let logged = crate::peer::files_log_tests::Logged::start(tracing::Level::INFO);
+        let machine = status(
+            r#"{"node_id":"d","name":"mac-d","version":"0.4.241","mode":"service","connected":true,
+                "overlay_ip":"100.78.0.5","overlay_v4_blocks":["100.78.0.0/16"]}"#,
+        );
+        let sleep = |s| tokio::time::sleep(std::time::Duration::from_secs(s));
+
+        // No socket yet: the root half is not up, or serves nobody here.
+        let root = ScriptedRoot::new(machine.clone(), None);
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let feed = root.feed(None, shutdown);
+        sleep(7).await;
+        assert_eq!(root.asked(), [0, 2, 6], "backing off while gone");
+        root.serve_at(Some((7, 7)));
+        sleep(64).await; // t = 71
+        assert_eq!(
+            root.asked(),
+            [0, 2, 6, 8, 68],
+            "a new socket at once, then a minute on"
+        );
+        root.serve_at(Some((9, 9))); // the root half started again
+        sleep(2).await; // t = 73
+        assert_eq!(
+            root.asked(),
+            [0, 2, 6, 8, 68, 72],
+            "its new socket at the next tick"
+        );
+        let text = logged.text();
+        assert_eq!(text.matches(NO_ANSWER).count(), 1, "{text}");
+        assert_eq!(text.matches(LEARNED).count(), 1, "{text}");
+        assert!(text.contains("blocks=100.78.0.0/16"), "{text}");
+        stop.send(true).unwrap();
+        feed.await.unwrap();
+
+        // Answered from the start: a minute between asks, all along.
+        let root = ScriptedRoot::new(machine, Some((1, 1)));
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let feed = root.feed(None, shutdown);
+        sleep(181).await;
+        assert_eq!(root.asked(), [0, 60, 120, 180]);
+        stop.send(true).unwrap();
+        feed.await.unwrap();
+    }
+
+    /// #4591 — the feed asks only from a half that holds no overlay address
+    /// of its own (`network_view_wanted`): one with an overlay records its own
+    /// runtime's blocks, and root is the machine's half itself.
+    #[tokio::test(start_paused = true)]
+    async fn a_half_with_an_overlay_of_its_own_never_asks() {
+        let machine = status(
+            r#"{"node_id":"d","name":"mac-d","version":"0.4.241","mode":"service","connected":true,
+                "overlay_ip":"100.78.0.5","overlay_v4_blocks":["100.78.0.0/16"]}"#,
+        );
+        let root = ScriptedRoot::new(machine, Some((1, 1)));
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let feed = root.feed(Some("100.64.0.9"), shutdown);
+        tokio::time::sleep(std::time::Duration::from_secs(130)).await;
+        assert_eq!(root.asked(), Vec::<u64>::new());
+        stop.send(true).unwrap();
+        feed.await.unwrap();
+        assert!(!network_view_wanted(None, 0), "root asks nobody");
     }
 }
