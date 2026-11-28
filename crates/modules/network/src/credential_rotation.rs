@@ -37,7 +37,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bson::oid::ObjectId;
-use roomler_ai_remote_control::models::KEY_ROTATION_TRIGGER_CREDENTIAL_ROTATION;
+use roomler_ai_remote_control::models::{KEY_ROTATION_TRIGGER_CREDENTIAL_ROTATION, OverlayNode};
+use roomler_ai_services::dao::base::{DaoError, DaoResult};
 use tracing::{info, warn};
 
 use crate::NetworkState;
@@ -151,6 +152,30 @@ pub fn floors_for<'a>(
         .collect()
 }
 
+/// P1e — what the floor step makes of its read of the device's live node:
+/// the node whose keys its floors name, or none, which is no floor.
+fn node_for_floors<N, E: std::fmt::Display>(
+    read: Result<Option<N>, E>,
+) -> anyhow::Result<Option<N>> {
+    Ok(read.ok().flatten())
+}
+
+/// P1e — the floor step's read of the device's live node, as
+/// [`current_node`] finds it: the agent row, then the live node of its
+/// machine.
+async fn live_node(state: &NetworkState, agent_id: ObjectId) -> DaoResult<Option<OverlayNode>> {
+    let agent = match state.fleet.agents.base.find_by_id(agent_id).await {
+        Ok(agent) => agent,
+        Err(DaoError::NotFound) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(state
+        .overlay_nodes
+        .find_live_by_tenant_and_machine(agent.tenant_id, &agent.machine_id)
+        .await?
+        .filter(|n| n.deleted_at.is_none()))
+}
+
 #[async_trait]
 impl Effects for NetworkState {
     async fn take_offline(&self, _tenant_id: ObjectId, agent_id: ObjectId) {
@@ -173,7 +198,7 @@ impl Effects for NetworkState {
             return Ok(());
         };
         // No node, no key a ticket can name: a ticket is minted only for a node.
-        let Some(node) = current_node(self, NodeIdentity::Agent(agent_id)).await else {
+        let Some(node) = node_for_floors(live_node(self, agent_id).await)? else {
             return Ok(());
         };
         let now = std::time::SystemTime::now()
@@ -286,10 +311,13 @@ mod tests {
         OrderAgainLater,
     }
 
-    /// Records each effect, and answers the order with `answer`.
+    /// Records each effect, and answers the order with `answer`. Its floor
+    /// step takes the read of the node that `node` answers, as the hook's
+    /// floor step takes its own ([`node_for_floors`]).
     struct StandIn {
         steps: Mutex<Vec<Step>>,
         answer: fn() -> anyhow::Result<Ordered>,
+        node: fn() -> Result<Option<()>, &'static str>,
     }
 
     impl StandIn {
@@ -297,7 +325,13 @@ mod tests {
             Self {
                 steps: Mutex::new(Vec::new()),
                 answer,
+                node: || Ok(Some(())),
             }
+        }
+
+        /// Its floor step's read of the node answers `node`.
+        fn reading(self, node: fn() -> Result<Option<()>, &'static str>) -> Self {
+            Self { node, ..self }
         }
 
         fn note(&self, step: Step) {
@@ -327,6 +361,7 @@ mod tests {
             generation: u32,
         ) -> anyhow::Result<()> {
             self.note(Step::Floors(generation));
+            node_for_floors((self.node)())?;
             Ok(())
         }
 
@@ -424,5 +459,45 @@ mod tests {
         assert!(floors.iter().all(|f| f.generation == 8
             && f.until == roomler_core::relay_floors::floor_until(now)
             && f.net == "6a54bf440b4fd609a7356f97"));
+    }
+
+    /// P1e: the floor step's read of the device's node. A node that cannot be
+    /// read is the hook's error, after the order ran, as a floor the store
+    /// refuses is. No live node, so no key a ticket can name, is no floor and
+    /// no error.
+    #[tokio::test]
+    async fn a_node_that_cannot_be_read_is_the_hooks_error() {
+        assert!(
+            node_for_floors(Err::<Option<&str>, _>("the read failed")).is_err(),
+            "a node that cannot be read is the hook's error, as a floor the store refuses is"
+        );
+        assert!(
+            matches!(node_for_floors(Ok::<Option<&str>, &str>(None)), Ok(None)),
+            "no live node: no floor, and not the hook's error"
+        );
+        assert!(
+            matches!(
+                node_for_floors(Ok::<Option<&str>, &str>(Some("node"))),
+                Ok(Some("node"))
+            ),
+            "a live node: the floors name its keys"
+        );
+
+        let (tenant, agent) = (ObjectId::new(), ObjectId::new());
+        let unreadable = StandIn::new(|| Ok(Ordered::Placed)).reading(|| Err("the read failed"));
+        assert!(
+            run(&unreadable, tenant, agent, 7).await.is_err(),
+            "the hook answers the floor step's error"
+        );
+        assert_eq!(
+            unreadable.steps(),
+            vec![
+                Step::Offline,
+                Step::DerpEnd(7),
+                Step::Floors(7),
+                Step::Order
+            ],
+            "after the order ran"
+        );
     }
 }
