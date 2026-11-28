@@ -23,8 +23,10 @@ use roomlerd::host_mute::{HostMute, Speakers};
 use roomlerd::privacy::{self, CurtainHost, PrivacyCtx};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, oneshot};
+use tunnel_core::transport::webrtc_dc::confine_to_loopback;
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::peer_connection::RTCPeerConnection;
@@ -455,7 +457,15 @@ async fn mk_pc_pair() -> Result<(Arc<RTCPeerConnection>, Arc<RTCPeerConnection>)
     let api = || -> Result<_> {
         let mut me = MediaEngine::default();
         me.register_default_codecs()?;
-        Ok(APIBuilder::new().with_media_engine(me).build())
+        // #4500: host candidates on loopback only, and no mDNS socket. Left
+        // at its defaults, a peer gathers on every address the host has
+        // (#4598).
+        let mut setting = SettingEngine::default();
+        confine_to_loopback(&mut setting);
+        Ok(APIBuilder::new()
+            .with_media_engine(me)
+            .with_setting_engine(setting)
+            .build())
     };
     let cfg = RTCConfiguration {
         ice_servers: vec![],
