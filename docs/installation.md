@@ -1626,7 +1626,7 @@ The merge rule (`agents/roomler-msi-ca/src/carry.rs:190`, `merge`): a carried
 entry replaces an entry of the same name, compared without regard to case as
 Windows compares environment names, and is added where there is none. The
 exceptions are `ROOMLERD_ENABLE_SYSTEM_SWAP` and `ROOMLER_NODE_ENABLE_SYSTEM_SWAP`,
-both spellings the daemon reads (`crates/tunnel-core/src/env.rs:197`,
+both spellings the daemon reads (`crates/tunnel-core/src/env.rs:177`,
 `carry.rs:37`). The installer decides the switch: the updater passes
 `ENABLE_SYSTEM_CONTEXT=1` while it is on (`agents/roomlerd/src/updater.rs:2246`;
 it reads the service's environment for a per-Machine install only, so a per-user
@@ -3006,8 +3006,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:7275`](../agents/roomlerd/src/signaling.rs#L7275)), built
-into the caps by one function ([`:7334`](../agents/roomlerd/src/signaling.rs#L7334)).
+`rc_*` floor ([`signaling.rs:7426`](../agents/roomlerd/src/signaling.rs#L7426)), built
+into the caps by one function ([`:7485`](../agents/roomlerd/src/signaling.rs#L7485)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
