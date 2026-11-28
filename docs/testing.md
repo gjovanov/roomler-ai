@@ -231,7 +231,7 @@ Flakes fixed on 2026-10-30, and what each one teaches:
 > description (`ErrNoRemoteDescription`), and a test that ignores the refusal and loses every
 > candidate both ways never connects. `privacy_dc` (10-30) and `control_dc_record` (10-28) hit
 > their 30 s `on_data_channel` timeout that way in CI. The pattern: `exchange` in
-> [`privacy_dc.rs:424`](../agents/roomlerd/tests/privacy_dc.rs#L424), as `dc_throughput.rs`'s
+> [`privacy_dc.rs:426`](../agents/roomlerd/tests/privacy_dc.rs#L426), as `dc_throughput.rs`'s
 > `connect` always did; `control_dc_record` and `file_dc` follow it too.
 >
 > All three run in `ci.yml`'s recorder job, "Recorder tests (FR-85)", on every push to master
@@ -286,17 +286,17 @@ Fixed since:
 > `record` channel's open. Nothing bounded it, a loaded host took seconds, and once in 76 runs the
 > grace stopped the recording first (`session_ended`), so the cell read `idle` with an empty id.
 > Each cell now sets its next session up before the drop and attaches it after
-> ([`control_dc_record.rs:609`](../agents/roomlerd/tests/control_dc_record.rs#L609)), so only
+> ([`control_dc_record.rs:611`](../agents/roomlerd/tests/control_dc_record.rs#L611)), so only
 > the status crosses the drop. Attach after, not before: `peer_replaced` marks every live handler
 > of the session, so a next session attached before a re-offer would be marked with the old one.
 > A cell that needs the drop seen before it asks now waits for that itself (the channel watch
 > looks every 500 ms), because the setup no longer hides the wait. A failed pick-up prints when
 > the status was asked and answered, counted from the drop, the grace and the recorder's last
-> stop reason and detail ([`:853`](../agents/roomlerd/tests/control_dc_record.rs#L853)), which
+> stop reason and detail ([`:863`](../agents/roomlerd/tests/control_dc_record.rs#L863)), which
 > tells the grace's stop from a recorder that ended by itself. A longer grace, a longer sleep or
 > a retry would have kept the dependency. To falsify the cells by hand,
 > `ROOMLERD_TEST_NEXT_SESSION_DELAY_MS=15000` sets each next session up 15 s later
-> ([`:826`](../agents/roomlerd/tests/control_dc_record.rs#L826)). Set up after the drop, eight
+> ([`:836`](../agents/roomlerd/tests/control_dc_record.rs#L836)). Set up after the drop, eight
 > cells fail: six read `idle` with an empty id, and the two grace-poll cells say they prove
 > nothing, because the grace looked again first. Set up before it, they pass.
 
@@ -364,6 +364,7 @@ that a test builds gathers loopback candidates only.
 |---|---|---|
 | a webrtc-rs peer of its own | `test_net::api()` or `setting_engine()`: an IP filter that keeps loopback, `set_include_loopback_candidate(true)` and mDNS `Disabled` (`confine_to_loopback`) | [`test_net.rs:72`](../agents/roomlerd/src/test_net.rs#L72), [`webrtc_dc.rs:78`](../crates/tunnel-core/src/transport/webrtc_dc.rs#L78) |
 | a peer on a vnet | `test_net::vnet_setting_engine()`: mDNS off and no filter, since a vnet's addresses are virtual | [`test_net.rs:82`](../agents/roomlerd/src/test_net.rs#L82) |
+| a webrtc-rs pair of its own in an integration test: the DataChannel harnesses `file_dc`, `privacy_dc` and `control_dc_record` in `agents/roomlerd/tests/` (#4598) | `confine_to_loopback` on each peer's engine, called directly, since `test_net` is the lib's and `cfg(test)` (below) | [`file_dc.rs:325`](../agents/roomlerd/tests/file_dc.rs#L325), [`privacy_dc.rs:464`](../agents/roomlerd/tests/privacy_dc.rs#L464), [`control_dc_record.rs:778`](../agents/roomlerd/tests/control_dc_record.rs#L778) |
 | production code: the session's peer, a tunnel's peer, the relay probe, the local TURN host | a switch that is the identity outside the lib's own tests (`cfg!(test)`): `rc_engine`, `GATHER`, `any_v4` | [`peer.rs:522`](../agents/roomlerd/src/peer.rs#L522), [`tunnel/peer.rs:99`](../agents/roomlerd/src/tunnel/peer.rs#L99), [`relay_probe.rs:90`](../agents/roomlerd/src/relay_probe.rs#L90), [`rc_local_turn.rs:205`](../agents/roomlerd/src/rc_local_turn.rs#L205) |
 | tunnel-core's `TunnelPeer` | `TunnelPeer::new` reads `cfg!(test)`, which holds only in tunnel-core's own tests; a test in another crate calls `new_with(.., Gather::LoopbackOnly)` | [`webrtc_dc.rs:109`](../crates/tunnel-core/src/transport/webrtc_dc.rs#L109) |
 | a peer in the vendored webrtc crate's own tests | under `cfg(test)`, `create_agent` confines an engine the test left at its defaults (no filter, no vnet) | [`ice_gatherer.rs:343`](../crates/vendored/webrtc/src/ice_transport/ice_gatherer.rs#L343) |
@@ -371,6 +372,14 @@ that a test builds gathers loopback candidates only.
 `cfg!(test)` is true only in the build of the crate whose tests run. That is why each switch
 lives in the crate that binds, and why a caller in another crate passes `Gather`. Outside a test
 build every switch returns production's own value, so a daemon on a real host binds as before.
+
+An integration test is such a caller: the `roomlerd` it links is built without `cfg(test)`, so
+`test_net` is not there, and a production peer it drives gathers as a daemon does. Its own peers
+call `confine_to_loopback`. Left unconfined, `file_dc`'s peers gathered on all eight addresses of
+a WSL host in mirrored mode. With the tests in parallel, each peer took about 7 s to gather, and 9
+of 10 runs hit the 15 s per-test timeout (#4598). Not yet confined: `dc_throughput.rs`'s pair, an
+ignored measurement (loopback candidates and no mDNS, but no filter), and the peers that
+`dc_track_codec.rs`, `l4_latency.rs` and `crates/tests` build beside production's session peer.
 
 A test whose subject needs a bind off loopback says so in `#[cfg_attr(windows, ignore = "...")]`.
 It runs on Linux CI and in no plain run on Windows:
