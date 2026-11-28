@@ -19,6 +19,8 @@
 //   HANDOVER_SINCE, HANDOVER_UNTIL   the window, by the batches' store time (ISO 8601). Default: the last 7 days.
 //   HANDOVER_TENANT, HANDOVER_AGENTS one org (hex), and devices of it (hex, comma-separated)
 //   HANDOVER_URI, HANDOVER_DB        another server and database: a rehearsal's
+//   HANDOVER_EXPLAIN                 `1` prints the plan of one day's query and reads nothing; `stats` also runs
+//                                    that one day and prints what it examined, on a rehearsal's server only
 //
 // Its client runs OUTSIDE the Mongo container, through scripts/prod-mongo-read.sh, so
 // its memory never counts against the database's own limit
@@ -26,8 +28,8 @@
 // so it is bounded by construction, the way scripts/fr65-stall-census.cjs is:
 //   - a window of at most 8 days, read one day a query, each with `maxTimeMS` and
 //     `allowDiskUse: false`;
-//   - an index-backed `$match` and `$sort` on `created_at`, then streaming stages
-//     only, so the server holds no result set;
+//   - a `$match` and a `$sort` on `created_at` over a pinned index (`hintFor`), then
+//     streaming stages only, so the server holds no result set and sorts nothing;
 //   - only the matching lines leave the server, and only the record's fields of them;
 //   - a day's read ends one race past `MAX_RACES_A_DAY`, and the read then STOPS and
 //     says so: a daemon writing records without end is a finding of its own, and a
@@ -199,12 +201,18 @@ function fold(rows, window) {
 }
 
 // ------------------------------------------------------------------ mongosh
-// One day of the window. `oid` makes an id of its hex.
+function agentsOf(env) {
+  return (env.HANDOVER_AGENTS || '').split(',').filter(Boolean);
+}
+
+// One day of the window. `oid` makes an id of its hex. A daemon uploads its own log
+// as `agent` batches (`LogSource::Agent`), and the record is the daemon's line.
 function pipelineFor(t0, t1, env, oid) {
-  const match = { created_at: { $gte: new Date(t0), $lt: new Date(t1) } };
+  const match = { source: 'agent', created_at: { $gte: new Date(t0), $lt: new Date(t1) } };
   if (env.HANDOVER_TENANT) match.tenant_id = oid(env.HANDOVER_TENANT);
-  const agents = (env.HANDOVER_AGENTS || '').split(',').filter(Boolean);
-  if (agents.length) match.agent_id = { $in: agents.map(oid) };
+  const agents = agentsOf(env);
+  if (agents.length === 1) match.agent_id = oid(agents[0]);
+  else if (agents.length > 1) match.agent_id = { $in: agents.map(oid) };
   const fields = {};
   FIELDS.forEach((n) => {
     fields[n] = '$lines.fields.' + n;
@@ -217,6 +225,56 @@ function pipelineFor(t0, t1, env, oid) {
     { $project: { a: 1, v: 1, h: 1, t: '$lines.ts', f: fields } },
     { $limit: MAX_RACES_A_DAY + 1 },
   ];
+}
+
+// The index is pinned, never left to the planner, as scripts/rc-path-report.cjs pins
+// its own. Each of the three hands the matched batches over in `created_at` order:
+// every key before `created_at` is an equality of the match. So the `$sort` is the
+// index's own order and never a blocking SORT stage. All three are the fleet module's
+// (`agent_logs` in its index plan). A read of one device of one org has an index of
+// its own; several devices would need a merge on it, so they take the org's.
+function hintFor(env) {
+  if (!env.HANDOVER_TENANT) return { created_at: 1 };
+  return agentsOf(env).length === 1 ? { tenant_id: 1, agent_id: 1, created_at: -1 } : { tenant_id: 1, source: 1, created_at: -1 };
+}
+
+// The stages of an explain, the outermost first, without the plans the planner rejected.
+function planStages(plan) {
+  const out = [];
+  const walk = (o) => {
+    if (!o || typeof o !== 'object') return;
+    if (typeof o.stage === 'string') out.push(o.stage + (o.indexName ? '(' + o.indexName + (o.direction ? ', ' + o.direction : '') + ')' : ''));
+    Object.keys(o).forEach((k) => {
+      if (k !== 'rejectedPlans') walk(o[k]);
+    });
+  };
+  walk(plan);
+  return out;
+}
+
+// What ran, of an `executionStats` explain: the first counts it holds.
+function examinedOf(plan) {
+  let found = null;
+  const walk = (o) => {
+    if (found || !o || typeof o !== 'object') return;
+    if (o.totalKeysExamined !== undefined && o.totalDocsExamined !== undefined) found = o;
+    else Object.keys(o).forEach((k) => walk(o[k]));
+  };
+  walk(plan);
+  return found;
+}
+
+// What an explain says of one day's query. A sort blocks as a SORT stage of the
+// plan, and as a `$sort` the server left in the pipeline instead of the plan.
+function planLines(plan, stats) {
+  const stages = planStages(plan);
+  const left = Array.isArray(plan.stages) && plan.stages.some((s) => s && Object.prototype.hasOwnProperty.call(s, '$sort'));
+  const out = ['plan ' + (stages.length ? stages.join(' <- ') : 'none read'), 'blocking-sort ' + (left || stages.some((x) => /^SORT\b/.test(x)) ? 'YES' : 'none')];
+  if (stats) {
+    const ran = examinedOf(plan);
+    out.push(ran ? 'examined keys ' + ran.totalKeysExamined + ' docs ' + ran.totalDocsExamined + ' returned ' + ran.nReturned : 'examined none read');
+  }
+  return out;
 }
 
 function windowOf(env, now) {
@@ -241,12 +299,24 @@ function mongoMain() {
   const database = connectDb(env.HANDOVER_DB || 'roomler2', env);
   const coll = database.getCollection('agent_logs');
   print('OUT est-batches ' + coll.estimatedDocumentCount());
+  const options = { maxTimeMS: 240000, allowDiskUse: false, hint: hintFor(env) };
+  const oid = (hex) => ObjectId(hex);
+
+  if (env.HANDOVER_EXPLAIN) {
+    // `1`: the plan is chosen and nothing is read. `stats` runs that one day as well,
+    // so it is a rehearsal's: refused where no HANDOVER_URI names another server.
+    const stats = env.HANDOVER_EXPLAIN === 'stats';
+    if (stats && !env.HANDOVER_URI) throw new Error('HANDOVER_EXPLAIN=stats runs the query: on a rehearsal only (HANDOVER_URI)');
+    const day = pipelineFor(window.since, Math.min(window.since + DAY, window.until), env, oid);
+    planLines(coll.explain(stats ? 'executionStats' : 'queryPlanner').aggregate(day, options), stats).forEach((line) => print('OUT ' + line));
+    return;
+  }
 
   const rows = [];
   for (let t0 = window.since; t0 < window.until; t0 += DAY) {
     const started = Date.now();
     let n = 0;
-    coll.aggregate(pipelineFor(t0, Math.min(t0 + DAY, window.until), env, (hex) => ObjectId(hex)), { maxTimeMS: 240000, allowDiskUse: false }).forEach((row) => {
+    coll.aggregate(pipelineFor(t0, Math.min(t0 + DAY, window.until), env, oid), options).forEach((row) => {
       n++;
       if (n > MAX_RACES_A_DAY) {
         print('OUT STOPPED day ' + new Date(t0).toISOString().slice(0, 16) + ' holds over ' + MAX_RACES_A_DAY + ' races: not read, and no verdict. Narrow it with HANDOVER_TENANT or HANDOVER_AGENTS and find what writes them');
@@ -380,7 +450,7 @@ function selfTest() {
   // The query: one day on the store-time index, never the text index, and only the record's lines and fields.
   const hex = (h) => 'oid:' + h;
   const day = pipelineFor(T0, T0 + DAY, {}, hex);
-  check('a day is matched by store time alone', JSON.stringify(day[0]), JSON.stringify({ $match: { created_at: { $gte: new Date(T0), $lt: new Date(T0 + DAY) } } }));
+  check('a day is the daemons batches of that day by store time', JSON.stringify(day[0]), JSON.stringify({ $match: { source: 'agent', created_at: { $gte: new Date(T0), $lt: new Date(T0 + DAY) } } }));
   check('and read in the index order', JSON.stringify(day[1]), '{"$sort":{"created_at":1}}');
   check('no text search', String(JSON.stringify(day).includes('$text')), 'false');
   check('a day ends one race past the cap, which the read refuses', JSON.stringify(day[day.length - 1]), '{"$limit":' + (MAX_RACES_A_DAY + 1) + '}');
@@ -388,6 +458,32 @@ function selfTest() {
   check('only the record fields leave', Object.keys(day[4].$project.f).join(','), FIELDS.join(','));
   const narrowed = pipelineFor(T0, T0 + DAY, { HANDOVER_TENANT: 't', HANDOVER_AGENTS: 'x,y' }, hex)[0].$match;
   check('an org and its devices narrow the match', JSON.stringify(narrowed.tenant_id) + ' ' + JSON.stringify(narrowed.agent_id), '"oid:t" {"$in":["oid:x","oid:y"]}');
+  check('one device is an equality', JSON.stringify(pipelineFor(T0, T0 + DAY, { HANDOVER_TENANT: 't', HANDOVER_AGENTS: 'x' }, hex)[0].$match.agent_id), '"oid:x"');
+
+  // The pinned index: one a shape of read, and each returns a day in store-time order.
+  const reads = { fleet: {}, org: { HANDOVER_TENANT: 't' }, 'one device': { HANDOVER_TENANT: 't', HANDOVER_AGENTS: 'x' }, 'two devices': { HANDOVER_TENANT: 't', HANDOVER_AGENTS: 'x,y' }, 'devices of no org': { HANDOVER_AGENTS: 'x' } };
+  const pinned = Object.keys(reads).map((name) => name + ' ' + Object.keys(hintFor(reads[name])).join('+'));
+  check('each read has its index', pinned.join(', '), 'fleet created_at, org tenant_id+source+created_at, one device tenant_id+agent_id+created_at, two devices tenant_id+source+created_at, devices of no org created_at');
+  // An index hands a day over in `created_at` order only when every key before it is an equality of the match.
+  const sorted = Object.keys(reads).filter((name) => {
+    const keys = Object.keys(hintFor(reads[name]));
+    const match = pipelineFor(T0, T0 + DAY, reads[name], hex)[0].$match;
+    return keys[keys.length - 1] === 'created_at' && keys.slice(0, -1).every((k) => typeof match[k] === 'string');
+  });
+  check('and no read sorts', sorted.join(', '), Object.keys(reads).join(', '));
+
+  // An explain, as the server answers one: the plan's stages, and a sort that blocks.
+  const scan = { stage: 'FETCH', filter: {}, inputStage: { stage: 'IXSCAN', indexName: 'created_at_1', direction: 'forward' } };
+  const rejected = [{ stage: 'SORT', inputStage: { stage: 'COLLSCAN' } }];
+  const cursor = (winningPlan, more) => ({ stages: [{ $cursor: { queryPlanner: { winningPlan, rejectedPlans: rejected }, executionStats: { nReturned: 9, totalKeysExamined: 12, totalDocsExamined: 12 } } }, { $project: {} }].concat(more || []) });
+  check('a plan on the index', planLines(cursor(scan), false).join(' | '), 'plan FETCH <- IXSCAN(created_at_1, forward) | blocking-sort none');
+  check('a sort in the plan blocks', planLines(cursor({ stage: 'SORT', inputStage: scan }), false)[1], 'blocking-sort YES');
+  check('a sort left in the pipeline blocks', planLines(cursor(scan, [{ $sort: { sortKey: { created_at: 1 } } }]), false)[1], 'blocking-sort YES');
+  check('a rehearsal says what ran', planLines(cursor(scan), true)[2], 'examined keys 12 docs 12 returned 9');
+  // The other shape: the whole pipeline in the plan, its tree under `queryPlan` and the slot plan a string.
+  const whole = { queryPlanner: { winningPlan: { queryPlan: scan, slotBasedPlan: { slots: '$$RESULT=s5', stages: '[2] nlj inner [] [s1]' } }, rejectedPlans: rejected } };
+  check('a plan that holds the whole pipeline', planLines(whole, false).join(' | '), 'plan FETCH <- IXSCAN(created_at_1, forward) | blocking-sort none');
+  check('an answer with no plan says so', planLines({ ok: 1 }, true).join(' | '), 'plan none read | blocking-sort none | examined none read');
 
   // The window: 7 days by default, 8 at the most, and since before until.
   const taken = (env) => {

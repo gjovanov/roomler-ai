@@ -460,31 +460,56 @@ them and judges the bar of FR-22 P5a, which decides whether the hand-over may go
 ([the spec](fr/FR-22-time-to-first-frame.md)).
 
 ```bash
+scripts/prod-mongo-read.sh --mars --yes --env HANDOVER_EXPLAIN=1 scripts/handover-shadow-read.cjs | grep -o 'OUT .*'   # one day's plan; reads nothing
 scripts/prod-mongo-read.sh --mars --yes scripts/handover-shadow-read.cjs | grep -o 'OUT .*'
-node scripts/handover-shadow-read.cjs --self-test          # the fold, the query's shape and the window, on invented races (41 checks)
+node scripts/handover-shadow-read.cjs --self-test          # the fold, the query's shape, index and plan, and the window, on invented races (50 checks)
 node scripts/handover-shadow-read.cjs --fixtures           # those races as `agent_logs` batches: a rehearsal's seed
 node scripts/handover-shadow-read.cjs --fixtures-agents    # and their devices' rows
 ```
 
 **The query is the stall census's** (`scripts/fr65-stall-census.cjs:850`), with
-another pattern and other fields (`pipelineFor`, `scripts/handover-shadow-read.cjs:203`).
+another pattern and other fields (`pipelineFor`, `scripts/handover-shadow-read.cjs:210`).
+Unlike the census it pins its index (`hintFor`, `scripts/handover-shadow-read.cjs:236`), as
+`scripts/rc-path-report.cjs` pins its own (§8). And it matches only the batches a daemon
+uploads (`source: agent`): the record is the daemon's own line.
 
 ```mermaid
 flowchart LR
     W["the window<br/>8 days at most"] --> D["one query a day<br/>maxTimeMS 240 s, no disk use"]
-    D --> M["match and sort<br/>on created_at, its index"]
+    D --> M["match and sort on created_at<br/>over a pinned index"]
     M --> F["filter: the lines whose msg<br/>starts with the phrase"]
     F --> P["project: the record's<br/>16 fields and no other"]
     P --> K["limit: one race past<br/>the day's cap"]
     K --> C["the client folds and judges,<br/>or refuses a day over the cap"]
 ```
 
+**Which index a read is pinned to.** Every key before `created_at` is an equality of the
+match, so each index returns a day in store-time order and the `$sort` never blocks. All
+three are the fleet module's (`crates/modules/fleet/src/lib.rs:921`).
+
+| The read | Its index |
+|---|---|
+| the fleet (no `HANDOVER_TENANT`), with or without `HANDOVER_AGENTS` | `created_at_1`, the collection's TTL index |
+| one org | `tenant_id_1_source_1_created_at_-1` |
+| one device of one org | `tenant_id_1_agent_id_1_created_at_-1` |
+| several devices of one org | the org's: on the device index they would need a merge |
+
+A hint the server does not hold fails the read with an error and no verdict. That is the
+wanted end: on another index the day would be sorted in memory.
+
+**The plan before the read.** `HANDOVER_EXPLAIN=1` prints the collection's size and the plan
+the server chooses for the window's first day, and reads nothing (`queryPlanner`). The
+wanted answer is an `IXSCAN` on the pinned index and `OUT blocking-sort none`. A first read
+of production, and any read after an index change, starts with it. `HANDOVER_EXPLAIN=stats`
+also runs that one day and prints what it examined. It is refused without `HANDOVER_URI`, so
+it is a rehearsal's and never production's.
+
 ⚠️ **Never a `$text` phrase here.** Its index scan is an OR over the phrase's words (§5), and
 "control" alone is in enough lines to pull most of the collection through the cache. The
 self-test fails a pipeline that holds `$text`.
 
 ⚠️ **A day over the cap is refused, never read short.** A day's pipeline ends one race past
-`MAX_RACES_A_DAY` (`scripts/handover-shadow-read.cjs:69`; 100 000: a loop starts one race a minute at the most, so this is some
+`MAX_RACES_A_DAY` (`scripts/handover-shadow-read.cjs:71`; 100 000: a loop starts one race a minute at the most, so this is some
 seventy loops racing through a whole day). When a day returns more, the read prints
 `OUT STOPPED day …` and ends with an error and no verdict. A daemon that writes records
 without end is a finding of its own, and a day cut at the cap would be a verdict over part
@@ -493,12 +518,17 @@ The devices' rows are read 500 at a time.
 
 | Setting (`--env NAME=VALUE`) | What it does |
 |---|---|
-| `HANDOVER_SINCE`, `HANDOVER_UNTIL` | the window, by the batches' store time (ISO 8601). Default: the last 7 days. Over 8 days is refused (`windowOf`, `scripts/handover-shadow-read.cjs:222`) |
+| `HANDOVER_SINCE`, `HANDOVER_UNTIL` | the window, by the batches' store time (ISO 8601). Default: the last 7 days. Over 8 days is refused (`windowOf`, `scripts/handover-shadow-read.cjs:280`) |
 | `HANDOVER_TENANT`, `HANDOVER_AGENTS` | one org (hex), and devices of it (hex, comma-separated): a lab cell's read |
 | `HANDOVER_URI`, `HANDOVER_DB` | another server and database: a rehearsal's. Never a production address, which holds a password and would sit in an argument list |
+| `HANDOVER_EXPLAIN` | `1`: the plan of the window's first day, and no read. `stats`: that day is also run and what it examined is printed; refused without `HANDOVER_URI` |
 
 | Line | What it says |
 |---|---|
+| `OUT est-batches …` | the collection's size, from its metadata |
+| `OUT plan …` | with `HANDOVER_EXPLAIN`: the stages of one day's query, the outermost first |
+| `OUT blocking-sort …` | with `HANDOVER_EXPLAIN`: `none`, or `YES` for a `SORT` stage in the plan or a `$sort` the server left in the pipeline. `YES` is a finding: the read is not run |
+| `OUT examined …` | with `HANDOVER_EXPLAIN=stats`: the index keys and the batches that one day's plan examined, and how many it handed on (batches, where the plan ends before the pipeline's own stages) |
 | `OUT day …` | one day's query: how many races it returned, and how long it took |
 | `OUT STOPPED day …` | a day over the cap: nothing is judged, and the read ends with an error |
 | `OUT race …` | one race: its line's time, its device's id, the daemon's version, the device's class, then the record's own fields |
@@ -517,7 +547,7 @@ The devices' rows are read 500 at a time.
 A query that runs out of its `maxTimeMS` throws, and the read ends with no verdict. It never
 returns a part of a day as the whole.
 
-**The verdicts** (`verdictWrong`, `scripts/handover-shadow-read.cjs:113`).
+**The verdicts** (`verdictWrong`, `scripts/handover-shadow-read.cjs:115`).
 
 | Word | When |
 |---|---|
@@ -530,12 +560,12 @@ returns a part of a day as the whole.
 
 - **Bar 2 counts a loop, not a device.** A device in several orgs runs one control loop per
   org, and each races on its own, so one network change on a device in four orgs is four
-  hand-overs. `bar-2` counts a loop (the device's row and the record's `org`; `keyOf`, `:73`), and
+  hand-overs. `bar-2` counts a loop (the device's row and the record's `org`; `keyOf`, `:75`), and
   `by-device` prints the count over all of a device's loops beside it. A daemon uploads its
   whole log on one row, its first enrollment's, so the row names the device. The host
   name's hash is used only for a batch that names no row: two devices that share a host
   name, clones or an image's default, would otherwise read as one loop.
-- **The window is 635 s, not 600** (`busiest`, `scripts/handover-shadow-read.cjs:100`).
+- **The window is 635 s, not 600** (`busiest`, `scripts/handover-shadow-read.cjs:102`).
   A record's time is its line's, written when the race settled: within 35 s of its probe (the
   30 s watch and one pong's 5 s grace). Hand-overs that lie inside 10 minutes can so have
   lines up to 635 s apart. The read takes the wider window, and its count can only overstate.
@@ -564,6 +594,8 @@ failed and a timed-out dial, one loop with four hand-overs in ten minutes, the w
 at 634 s and 635 s, and an empty window. No fleet record exists before the release and the
 image that carry Part 5a. Before its first production read it runs once against a throwaway
 `mongo:7` that holds the fleet module's indexes and the seed
-(`HANDOVER_URI=mongodb://127.0.0.1:PORT mongosh --nodb --quiet --file scripts/handover-shadow-read.cjs`),
-with an `executionStats` explain of one day's pipeline, which must read an index scan on
-`created_at` and no blocking sort.
+(`HANDOVER_URI=mongodb://127.0.0.1:PORT mongosh --nodb --quiet --file scripts/handover-shadow-read.cjs`):
+first with `HANDOVER_EXPLAIN=stats`, which must read an index scan on the pinned index and
+`blocking-sort none`, and then the read itself. The plan lines are checked against explains
+written by hand, in both shapes a server answers in. A real server's answer is first read at
+that rehearsal. On production the first run is `HANDOVER_EXPLAIN=1`.
