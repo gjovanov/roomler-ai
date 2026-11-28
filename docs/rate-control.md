@@ -2242,7 +2242,7 @@ serialises each direction at its rate, adds half the round trip to every packet,
 queues up to a second, deeper than anything the train can fill (`Cell::grid`,
 `agents/roomlerd/src/media_train.rs:1331`). The shaper records the longest any packet of
 the agent's waited for the wire (`peak_wait`, `agents/roomlerd/src/media_delivery.rs:4966`)
-and its tail drops (`:4992`). `broken` (`agents/roomlerd/src/media_train.rs:1668`) checks
+and its tail drops (`:4971`). `broken` (`agents/roomlerd/src/media_train.rs:1668`) checks
 every cell; it also checks that `floor_only` matches the stop, and that the slow start
 threshold at the first write is 0 on path C and not 0 on path I.
 

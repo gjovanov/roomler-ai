@@ -322,7 +322,7 @@ logged on the same path (`saw`, or a count), then reads the absence from that sa
 media-plan test asserts `heard` before `!hz=5000`
 ([`session_media_plan_tests.rs:358`](../crates/tests/src/session_media_plan_tests.rs#L358)), and the
 agent-socket test asserts one line found before it reads the absent fields from it
-([`agent_socket_end_tests.rs:64`](../crates/tests/src/agent_socket_end_tests.rs#L64)).
+([`agent_socket_end_tests.rs:66`](../crates/tests/src/agent_socket_end_tests.rs#L66)).
 
 **The lint.** The root `clippy.toml` lists six `disallowed-methods` for the scoped default:
 `tracing::subscriber::{set_default, with_default}`, `tracing::dispatcher::{set_default,
