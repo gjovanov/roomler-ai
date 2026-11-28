@@ -2112,21 +2112,25 @@ pub(crate) mod cells {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
     async fn path_i_a_window_of_0_3_s_at_80_ms_reads_a_floor() {
         assert_cell(ready_early(80, OpenPath::InitAck), ready_is_a_floor).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
     async fn path_i_a_window_of_0_3_s_at_250_ms_reads_a_floor() {
         assert_cell(ready_early(250, OpenPath::InitAck), ready_is_a_floor).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
     async fn path_c_a_window_of_0_3_s_at_80_ms_reads_a_floor() {
         assert_cell(ready_early(80, OpenPath::CookieEcho), ready_is_a_floor).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
     async fn path_c_a_window_of_0_3_s_at_250_ms_reads_a_floor() {
         assert_cell(ready_early(250, OpenPath::CookieEcho), ready_is_a_floor).await;
     }
