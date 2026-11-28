@@ -3377,7 +3377,7 @@ panel connects to its display once, when the daemon starts, and keeps that conne
    nothing or did not answer (#3967; `docs/desktop-companion.md` §10.8). An exec question reads it
    from `ensure_running_verdict` ([`:1181`](../agents/roomlerd/src/companion.rs#L1181)), an SSH
    question from `Companion::verdict` ([`:1462`](../agents/roomlerd/src/companion.rs#L1462)), in
-   `ask_here` ([`ssh.rs:2696`](../agents/roomlerd/src/ssh.rs#L2696)). `TrayVerdict::why_not_shown`
+   `ask_here` ([`ssh.rs:2736`](../agents/roomlerd/src/ssh.rs#L2736)). `TrayVerdict::why_not_shown`
    ([`companion.rs:1227`](../agents/roomlerd/src/companion.rs#L1227)) picks the closed road's
    sentence only where the tray was up with the question's marker to read, and FR-27's sentence
    otherwise. Until #4140 both causes were one `false` (`tray_up() && reaches_the_tray()`), so on a
@@ -3411,7 +3411,7 @@ panel connects to its display once, when the daemon starts, and keeps that conne
    Busy wins over the app's cause (`Prompted::why_not_shown`,
    [`:470`](../agents/roomlerd/src/indicator/session_panel.rs#L470), read by exec at
    [`signaling.rs:8330`](../agents/roomlerd/src/signaling.rs#L8330) and by SSH at
-   [`ssh.rs:2716`](../agents/roomlerd/src/ssh.rs#L2716)): the panel took no question because it
+   [`ssh.rs:2756`](../agents/roomlerd/src/ssh.rs#L2756)): the panel took no question because it
    showed another, and that is what kept this one from the person. Its sentence
    (`NoSurface::PanelBusy`, [`consent.rs:1093`](../agents/roomlerd/src/consent.rs#L1093)) says that
    the device's consent panel was showing another question. It never says that nobody is at the

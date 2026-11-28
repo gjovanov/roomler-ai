@@ -1060,12 +1060,14 @@ mod sshd {
         /// Who asks the person before anything runs: this process, or
         /// (FR-105) the worker that carried this connection.
         asker: Asker,
-        /// #4168 — refused channels ([`answer_refusal`](Self::answer_refusal))
-        /// whose close russh still holds behind the reason: the client's
-        /// window had no room for all of it, or a key exchange was running.
-        /// Until that close goes out, russh still delivers what the client
-        /// sends on the channel; here a request on it is answered with a
-        /// failure, and its data, EOF and window changes are dropped. A
+        /// #4168 — refused channels whose close russh still holds: one
+        /// [`answer_refusal`](Self::answer_refusal) closed behind a reason the
+        /// client's window had no room for, or during a key exchange, and
+        /// (#4229) one [`end_accepted_refusal`](Self::end_accepted_refusal)
+        /// ends through the session's handle, whose close waits in that
+        /// queue. Until that close goes out, russh still delivers what the
+        /// client sends on the channel; here a request on it is answered with
+        /// a failure, and its data, EOF and window changes are dropped. A
         /// channel whose close went out at once is not kept: russh drops what
         /// arrives after it.
         refused: std::collections::HashSet<ChannelId>,
@@ -1279,10 +1281,7 @@ mod sshd {
                 )
                 .await
             {
-                let _ = handle
-                    .extended_data(channel, 1, format!("roomler: {why}\r\n").into_bytes())
-                    .await;
-                let _ = handle.close(channel).await;
+                self.end_accepted_refusal(&handle, channel, &why);
                 return Ok(());
             }
 
@@ -1301,10 +1300,7 @@ mod sshd {
             // FR-97 P5b — in the person's home, where sshd starts `sftp-server`:
             // a client resolves every relative path against it.
             if let Err(why) = crate::exec::apply_run_as_at_home(&mut cmd, &run_as).await {
-                let _ = handle
-                    .extended_data(channel, 1, format!("roomler: {why}\r\n").into_bytes())
-                    .await;
-                let _ = handle.close(channel).await;
+                self.end_accepted_refusal(&handle, channel, &why);
                 return Ok(());
             }
             // It keeps its three pipes and nothing else, as every program a
@@ -1315,14 +1311,8 @@ mod sshd {
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = handle
-                        .extended_data(
-                            channel,
-                            1,
-                            format!("roomler: could not start sftp-server: {e}\r\n").into_bytes(),
-                        )
-                        .await;
-                    let _ = handle.close(channel).await;
+                    let why = format!("could not start sftp-server: {e}");
+                    self.end_accepted_refusal(&handle, channel, &why);
                     return Ok(());
                 }
             };
@@ -1492,9 +1482,10 @@ mod sshd {
                 if let Some(e) = &outcome.error {
                     warn!(%peer, error = %e, "ssh: sftp-server as the console user");
                     // The stderr stream, beside the binary one: the client
-                    // prints it, and the transfer was over anyway.
+                    // prints it, and the transfer was over anyway. Prefixed
+                    // as every refusal's reason is (#4229).
                     let _ = handle
-                        .extended_data(channel, 1, format!("roomler: {e}\r\n").into_bytes())
+                        .extended_data(channel, 1, format!("roomler-ssh: {e}\r\n").into_bytes())
                         .await;
                 }
                 let status = outcome.exit_code.map(|c| c.max(0) as u32).unwrap_or(1);
@@ -1768,7 +1759,11 @@ mod sshd {
             // #4168 — a refused channel whose close has gone out since is let
             // go, so `refused` never holds more than the channels russh itself
             // still holds, and an id russh hands out again starts clean.
-            self.refused.retain(|&c| session.has_pending_data(c));
+            // "Holds" is the packet size, as in `channel_opens`, not data
+            // waiting (#4229): a refusal ended through the handle has its
+            // close in the handle's queue, which can wait behind another
+            // channel's data while none of its own waits.
+            self.refused.retain(|c| session.max_packet_size(c) > 0);
             self.channel_opens(session);
             reply.accept().await;
             self.arm_session_deadline(session);
@@ -1918,10 +1913,16 @@ mod sshd {
             // The SSH exec payload is bytes, not necessarily UTF-8. Refuse
             // rather than lossily convert: a command with replacement
             // characters in it is not the command the caller asked for.
+            // #4230 — refused as #4168 refuses, so `ssh` shows the reason; a
+            // bare failure made it print `exec request failed` and exit 255.
             let Ok(command) = std::str::from_utf8(data) else {
                 warn!(peer = %self.peer, "ssh: exec payload is not valid UTF-8 — refused");
-                session.channel_failure(channel)?;
-                return Ok(());
+                return self.answer_refusal(
+                    session,
+                    channel,
+                    "the command is not valid UTF-8, so it was not run: with its invalid \
+                     bytes replaced it would not be the command that was sent.",
+                );
             };
             let command = command.to_string();
             session.channel_success(channel)?;
@@ -2405,6 +2406,45 @@ mod sshd {
                 self.refused.insert(channel);
             }
             Ok(())
+        }
+
+        /// #4229 — the end of a request this channel accepted and then could
+        /// not serve, after the success that has gone out already: `why` on
+        /// stderr, [`REFUSED_EXIT_STATUS`], EOF and the close, the end
+        /// [`answer_refusal`](Self::answer_refusal) gives a refusal (#4168).
+        /// Before it, `sftp` refused here got no exit status, so the `ssh`
+        /// under it exited 255.
+        ///
+        /// Sent through the session's `handle`, never the [`Session`]: what
+        /// the request said through the handle already (the consent wait's
+        /// note) is queued there, and what a handler writes on the `Session`
+        /// goes out as the handler returns, ahead of that queue, so the
+        /// reason would overtake the note. Sent from a task of its own, never
+        /// awaited here: russh takes the handle's queue (10 messages) only
+        /// between handlers, so a handler that waits on a full queue waits
+        /// for good, and the connection with it (#4620).
+        ///
+        /// Until the close goes out, russh still delivers what the client
+        /// sends on the channel, and the close can wait in the queue behind
+        /// another channel's data. So `refused` keeps the channel, and the
+        /// handlers turn away what arrives on it.
+        fn end_accepted_refusal(
+            &mut self,
+            handle: &russh::server::Handle,
+            channel: ChannelId,
+            why: &str,
+        ) {
+            self.refused.insert(channel);
+            let handle = handle.clone();
+            let reason = format!("roomler-ssh: {why}\r\n").into_bytes();
+            tokio::spawn(async move {
+                let _ = handle.extended_data(channel, 1, reason).await;
+                let _ = handle
+                    .exit_status_request(channel, REFUSED_EXIT_STATUS)
+                    .await;
+                let _ = handle.eof(channel).await;
+                let _ = handle.close(channel).await;
+            });
         }
     }
 
