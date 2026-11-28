@@ -3088,6 +3088,48 @@ mod tests {
         drop(stray);
     }
 
+    /// #3361 — the same for a Roomler SSH session's command, whose shell leads
+    /// the session's process group and is collected only after `finish`
+    /// (`session_job::exited` waits with `WNOWAIT`): its output and its own
+    /// exit status still come back. The name extends the test above on
+    /// purpose: the macOS lane's filter (`exec::tests::a_command_keeps_only_its_standard_streams`
+    /// in ci.yml) runs both, and no other test runs this path on a Mac.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_keeps_only_its_standard_streams_in_its_session() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // SAFETY: a NUL-terminated path; the result is checked before use.
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
+        assert!(
+            fd >= 0,
+            "open /dev/null: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: `fd` was just returned by open and is owned by nothing else.
+        let stray = unsafe { OwnedFd::from_raw_fd(fd) };
+        let n = stray.as_raw_fd();
+
+        let out = engine()
+            .run(
+                ExecRequest {
+                    session_owned: true,
+                    ..req(&format!(
+                        "if [ -e /dev/fd/{n} ]; then echo FD-OPEN; else echo FD-CLOSED; fi; exit 7"
+                    ))
+                },
+                &Redactor::default(),
+            )
+            .await;
+        assert_eq!(out.error, None, "stderr was: {}", out.stderr);
+        assert_eq!(out.stdout.trim(), "FD-CLOSED", "the command held fd {n}");
+        assert_eq!(
+            out.exit_code,
+            Some(7),
+            "the shell's own status, collected after its group was settled"
+        );
+        drop(stray);
+    }
+
     /// The control, and Fleet RPC's contract: with no feed the command reads
     /// NUL, sees end-of-input at once and prints nothing.
     #[tokio::test]
