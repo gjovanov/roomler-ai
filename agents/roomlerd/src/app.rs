@@ -841,9 +841,9 @@ enum Command {
     /// write). An entry stays through updates (from 0.4.200 on, #3375) and repairs, and an
     /// uninstall removes it; an update decides the SystemContext switch itself.
     ///
-    /// Typical use:
-    ///   roomlerd set-service-env-var --name ROOMLERD_VP9_FPS --value 60
-    ///   roomlerd restart-service
+    /// The service and a SystemContext worker read every entry; a worker the service starts as
+    /// the person reads only FR-156's live-work switches from it (P1c). Typical use:
+    /// `set-service-env-var --name ROOMLERD_VP9_FPS --value 60`, then `restart-service`.
     #[command(name = "set-service-env-var")]
     SetServiceEnvVar {
         /// Env var name (e.g. `ROOMLERD_VP9_FPS`,
@@ -4214,8 +4214,8 @@ async fn run_cmd(
     // tunnel-core's `node_env` — dependency cycle), so the config fallback
     // map above never reaches them. Bridge config → process env here, but
     // only when the operator hasn't set the var (machine/user env wins —
-    // note: per-service SCM Environment-block vars do NOT reach the default
-    // user-context worker's token env block, only SystemContext workers, so
+    // note: the service's SCM Environment block reaches a SystemContext worker
+    // but not the default user-context one (FR-156's switches aside, P1c), so
     // on default hosts these config keys are effectively authoritative).
     // SAFETY: same precedent as the DISPLAY/ICE_RELAY_TCP set_var block in
     // virtual-desktop startup — runs before any session/ICE task exists.

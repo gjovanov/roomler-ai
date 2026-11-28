@@ -388,6 +388,14 @@ sequenceDiagram
 The device's switches read through `tunnel_core::env::flag` (`crates/tunnel-core/src/env.rs:272`, with the prefixes
 `ROOMLERD_` and `ROOMLER_NODE_`, `:197`); the server's are fields of `RcSettings` (`crates/config/src/settings.rs:967`).
 
+On Windows each process reads its own environment, and the service hands each of these device switches to a worker
+it starts as the person (P1c). The list is `tunnel_core::env::LIVE_WORK_SWITCHES`, which P2–P4 extend, and
+`worker_switches` hands each one on with the value the service's own `flag` reads, through `node_env`. So
+`roomlerd set-service-env-var`, with `roomlerd restart-service` after it, sets one for both. A machine-wide value
+reaches the person's worker at its next start, but the service and a SystemContext worker only after a reboot. A
+start that hands the switches on and fails is followed by today's start, with a WARN that says so
+(`start_handing_on`).
+
 ### Security
 
 | A local user or a party tries to | They get |
@@ -422,6 +430,17 @@ GREEN. The wire pins arrive with the types, and each kill-switch cell is green o
 | S5 | `ssh::a_connection_leaves_the_registry_however_it_ends` | a connection leaves the registry when its client closes it, and when its task is aborted |
 | C1 | tunnel-core `liveness::the_host_clock_keeps_real_time_and_counts_the_hosts_sleep` | the host clock keeps real time in milliseconds and never runs back; on Linux it reads no less than `CLOCK_MONOTONIC`, on macOS no less than `CLOCK_UPTIME_RAW` less 1 % (macOS's `CLOCK_MONOTONIC` follows the clock's frequency adjustments, which the RAW clocks do not): it is the clock that counts the host's sleep (P1 design, "The clock"). It runs on Linux in the agent lane, and on macOS in the macOS lane's route-monitor step |
 | C2 | tunnel-core `liveness::a_stamp_on_a_test_clock_ages_with_the_paused_runtime` | the clock's seam: a stamp on a test's clock ages only as a paused runtime moves, which S1, S2, T1 and U1 run on |
+| P1c-1 | tunnel-core `env::a_switch_the_service_reads_off_is_handed_on_off` (off Windows) | a switch the service reads off, under any off word, is handed on as `ROOMLERD_LIVE_WORK_PROOF=0` |
+| P1c-2 | tunnel-core `env::a_service_that_sets_no_switch_hands_on_nothing` (off Windows) | a service that reads none hands on nothing, so its worker starts as before, and no other knob is handed on |
+| P1c-3 | tunnel-core `env::prefers_roomlerd_then_falls_back_to_node_then_none`, `node_env`'s own (off Windows) | a switch set only under `ROOMLER_NODE_` is read, and where both spellings are set the current one wins, so what the service hands on is what it acts on. Phase A's P1c-3 and P1c-3b asserted it of the hand-on's own walk of the prefixes. Since the hand-on reads through `node_env` (phase B), they are `node_env`'s cells, and so is P1c-2b, a retired spelling read nowhere (`roomlerd_prefix_wins_and_the_retired_spelling_is_ignored_but_reported`) |
+| P1c-4 | tunnel-core `env::any_value_but_an_off_word_is_handed_on_as_on` (off Windows) | any other value, an empty one too, is handed on as `1` |
+| P1c-5 | `win_service::supervisor::the_services_live_work_switch_replaces_the_persons_own` (Windows CI) | the switch handed on replaces the person's own of that name however it is cased, so the worker's block holds one entry of it: the service's |
+| P1c-6 | tunnel-core `env::a_worker_handed_the_switches_is_started_once_with_them` (off Windows) | a start that hands the switches on gives its worker, and the plain start is never tried |
+| P1c-7 | tunnel-core `env::a_worker_the_switches_cannot_be_handed_to_is_started_as_before` (off Windows) | a start that hands them on and fails is followed by the plain start in the same attempt, after one WARN that names the error, the switch, what it costs and the way out |
+| P1c-8 | tunnel-core `env::when_both_starts_fail_the_error_is_the_plain_starts` (off Windows) | the attempt's error is the plain start's, the one the supervisor backed off on before P1c |
+| P1c-9 | tunnel-core `env::with_nothing_to_hand_on_the_worker_is_started_as_before` (off Windows) | with nothing to hand on, the plain start alone |
+| P1c-10 | tunnel-core `env::the_switches_handed_on_include_p1s` (off Windows) | the switches handed on name P1's by its constant, `liveness::SWITCH` |
+| P1c-11 | `win_service::supervisor::crash_sweep::every_worker_start_asks_for_the_sweep_first` (Windows CI) | both of the person's spawn calls follow the crash sweep, and every place each spawn call is written is checked, not only its first |
 | W1 | `updater::a_push_with_nothing_live_installs_at_once` | `Busy::IDLE`: install, no notice |
 | W2 | `updater::a_push_waits_for_live_work_and_installs_when_it_ends` | a session: wait, a look in 60 s; the next look idle: install |
 | W3 | `updater::a_push_at_its_deadline_notices_then_installs` | a session at the deadline: the notice arm, then the install 60 s later, with the warning |
@@ -486,6 +505,7 @@ rule.
 |---|---|---|---|
 | P0 | this spec and its row in `docs/fr/README.md` | none | this pull request |
 | P1 | proven liveness: the keepalives and the read stamp, the connections' registry and its window; the flows' stamps, the process-wide list and the SOCKS front's counting copy; `Busy.tunnel_flows`, `LiveWorkInfo.tunnel_flows` and the helper's mapping; S1–S4, T1–T3, B1, U1, H1, L1 | `ROOMLERD_LIVE_WORK_PROOF=0` | PR [#4523](https://github.com/gjovanov/roomler-ai/pull/4523), not yet field-verified |
+| P1c | the Windows service hands the live-work switch it reads to the worker it starts as the person, and starts it as before if that fails; P1c-1–P1c-11 | the old binary (no switch of its own) | PR [#4588](https://github.com/gjovanov/roomler-ai/pull/4588) |
 | P1b | D4: #4457's hold retired or kept, once F1 is GREEN on Windows and Linux | the hold's own code, kept until then | — |
 | P2 | the push's deadline: the wire, the daemon's push arm, the wedge rule on every path and the cap, the Mac helper's deadline rule, the server's routes and the row's report, the dashboard; W1–W14 | `ROOMLERD_UPDATE_DEADLINE=0`; `rc.update_wait` | — |
 | P3 | the notice and the update end: the arm, the viewer's countdown and its retry rule, the host's surfaces, SSH's line and disconnect with the Windows carry's frame, the Mac's verb, the hub's `update` limit and its announcement; N1–N8 | `ROOMLERD_UPDATE_NOTICE=0`; `rc.update_end` | — |
@@ -495,7 +515,8 @@ rule.
 ## Acceptance criteria
 
 - [ ] **AC1** (P1 unit cells, each RED on master first): S1, S2 and T1, with B1, H1 and U1, are RED on the seam and
-  GREEN after it. An SSH connection whose client stops answering keepalives stops counting within the window; an idle
+  GREEN after it, and P1c-1, P1c-3 and P1c-4 RED on the seam (WSL), GREEN after, as P1c-7 and P1c-8 are on phase B's
+  seam (WSL). An SSH connection whose client stops answering keepalives stops counting within the window; an idle
   SSH connection whose client answers keeps counting; a tunnel flow with bytes in the window counts, and an idle one
   does not.
 - [ ] **AC2** (P1 field, Windows and Linux): F1 and F1b. F1's RED, the hold taken, is read on the release before P1.
@@ -574,6 +595,7 @@ P1's design note on D1, not part of the ruling: a liveness age counts the time t
 | D7 | a per-user Linux daemon that a root helper updates, under a push's deadline | the deadline bounds the replaced-binary watch: it cuts at the deadline, with the notice, never over a wedge |
 | D8 | how the Mac helper asks the person's half to send the notice | a second verb of FR-147's child, beside `live_work` |
 | D9 | the same session id, or a linked new session | a linked new session. FR-138 keeps a row only while the device keeps its peer, and the same id would need a new peer inside a held row, with its slot, its consent and its audit |
+| D10 | should the Windows service hand on EVERY `ROOMLERD_*` value of its environment to the worker it starts as the person, the class the ICE bridge's note in `app.rs`'s `run_cmd` describes? | not taken in P1c, which hands on FR-156's switches only: it would change the behaviour of every knob an operator ever set that way on such a host, all of which have had no effect so far |
 
 ## Out of scope
 
