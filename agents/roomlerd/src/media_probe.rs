@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
 
-//! FR-148 P0, step 4b-3: the open-time train's task beside a session, and
-//! every way it ends. **No session calls it yet**: 4b-7 and 4b-8 start it at
-//! a session's open, behind a switch. 4b-4 adds the window's snapshot, its
-//! restore and its lowering, and the line; 4b-5 adds what the task counts in
-//! a session (`docs/rate-control.md`, "In a session (4b)").
+//! FR-148 P0, steps 4b-3 and 4b-4: the open-time train's task beside a
+//! session, every way it ends, and the association's window: its snapshot at
+//! the train's start, its lowering as the flight drains, and its restore
+//! before the first frame. **No session calls it yet**: 4b-7 and 4b-8 start
+//! it at a session's open, behind a switch. 4b-4's second part writes the
+//! line from [`Facts`]; 4b-5 adds what the task counts in a session
+//! (`docs/rate-control.md`, "In a session (4b)").
 //!
 //! **What the task holds (R11).** The association's clock, gauges and pacer,
 //! which are atomics and keep no association alive; its [`WindowHandle`], a
-//! `Weak`, which 4b-4 uses; the probe channel, which holds its transport as a
-//! `Weak`; and a `Weak` of the session's connection and of its SCTP
-//! transport. Each handle comes from the transport's accessors, which never
-//! wait: one that answers `None` (no association yet, or a slot `stop()`
-//! holds) is asked again each tick, within [`NO_ASSOCIATION`]. The
-//! connection is upgraded to create `rc-probe` (R2), inside [`NO_CHANNEL`],
-//! and 4b-5 upgrades it for the two pair reads. Nothing else is strong.
+//! `Weak`, upgraded for each call on the window alone; the probe channel,
+//! which holds its transport as a `Weak`; and a `Weak` of the session's
+//! connection and of its SCTP transport. Each handle comes from the
+//! transport's accessors, which never wait: one that answers `None` (no
+//! association yet, or a slot `stop()` holds) is asked again each tick,
+//! within [`NO_ASSOCIATION`]. The connection is upgraded to create
+//! `rc-probe` (R2), inside [`NO_CHANNEL`], and 4b-5 upgrades it for the two
+//! pair reads. The snapshot holds the association's state while it waits for
+//! the association's lock, inside [`NO_SNAPSHOT`]; the lowering and the
+//! restore never wait. Nothing else is strong.
 //!
 //! **Every end** is an [`End`], each with its bound (C8). The token is a
 //! child of the session's `session_end` that the pump's guard also cancels
@@ -31,11 +36,23 @@
 //! is the least of the train's and the seam's, whatever the interleaving.
 //!
 //! **One exit.** Every end but a panic leaves through `one_exit::exit`:
-//! first the exit's work (4b-4: the window lowered), then `Pacing` dropped,
-//! which turns the pacer off. Only `one_exit` can make or drop the task's
-//! `Pacing`, and the call that drops it takes a receipt only the work gives,
-//! so the order is the types'. The task never calls `Pacing::follow(None)`.
-//! On a panic the unwind drops `Pacing`, and nothing is recorded.
+//! first the exit's work, the window lowered toward the snapshot, then
+//! `Pacing` dropped, which turns the pacer off. Only `one_exit` can make or
+//! drop the task's `Pacing`, and the call that drops it takes a receipt only
+//! the work gives, so the order is the types'. The task never calls
+//! `Pacing::follow(None)`. On a panic the unwind drops `Pacing`, and nothing
+//! is recorded.
+//!
+//! **The window (D35, ruling C4).** Once `rc-probe` is open, and before the
+//! pacer goes on, the task takes the window's snapshot: the association as
+//! the train finds it. The exit lowers the window toward it, or to what is in
+//! flight where that is more, before the pacer goes off, so the window the
+//! train grew lets nothing leave at once. For an end that drains, the restore
+//! loop runs beside the span: each tick until the hand-off it tries to write
+//! the snapshot back, and at each refusal lowers the window again as the
+//! flight drains. Every write to the window is made under the state's lock,
+//! as every write to the pacer is, after the pacer's start: none follows the
+//! first frame's release. What the window came to is `reset` ([`Facts`]).
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -53,10 +70,10 @@ use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::sctp::association::delivery::{Delivery, DeliveryClock};
 use webrtc::sctp::association::gauges::{GaugeReader, Gauges};
 use webrtc::sctp::association::pacer::PaceSwitch;
-use webrtc::sctp::association::windows::WindowHandle;
+use webrtc::sctp::association::windows::{Lowered, RestoreRefusal, WindowHandle, Windows};
 use webrtc::sctp_transport::RTCSctpTransport;
 
-use crate::media_train::{DEADLINE, Pace, Pacing, Reading, Step, Stop, Train};
+use crate::media_train::{DEADLINE, Pace, Pacing, Reading, Step, Stop, Train, Trials};
 
 pub use self::one_exit::run;
 
@@ -66,8 +83,16 @@ pub const TICK: Duration = Duration::from_millis(1);
 pub const NO_ASSOCIATION: Duration = Duration::from_secs(5);
 /// How long `rc-probe` may take to open: `no_channel`.
 pub const NO_CHANNEL: Duration = Duration::from_secs(1);
+/// How long the window's snapshot may wait for the association's lock:
+/// `no_snapshot`.
+pub const NO_SNAPSHOT: Duration = Duration::from_millis(100);
 /// The span's bound: twice D38's 2.5 s (the plan's §0).
 pub const SPAN: Duration = Duration::from_millis(2 * DEADLINE.as_millis() as u64);
+/// How long the exit tries again a lowering that found the association's
+/// lock held, a try a tick, before it turns the pacer off all the same.
+pub const LOWER_WAIT: Duration = Duration::from_millis(10);
+/// How long after the stop the restore is tried: `gave_up` at its end.
+pub const RESTORE_FOR: Duration = Duration::from_secs(5);
 /// The probe channel's label (D31).
 pub const PROBE_LABEL: &str = "rc-probe";
 
@@ -91,9 +116,12 @@ pub enum End {
     NoAssociation,
     /// `rc-probe` was refused, or not open within [`NO_CHANNEL`].
     NoChannel,
+    /// The window's snapshot waited past [`NO_SNAPSHOT`] for the
+    /// association's lock.
+    NoSnapshot,
     /// The pair at the stop is not the start's (D31).
     PathChanged,
-    /// The session's connection, or its transport, is gone.
+    /// The session's connection, its transport or its association is gone.
     Gone,
     /// The first frame was handed over before the train wrote a byte: it
     /// writes nothing.
@@ -111,6 +139,7 @@ impl End {
             End::SendTimeout => "send_timeout",
             End::NoAssociation => "no_association",
             End::NoChannel => "no_channel",
+            End::NoSnapshot => "no_snapshot",
             End::PathChanged => "path_changed",
             End::Gone => "gone",
             End::FirstFrameFirst => "first_frame_first",
@@ -199,8 +228,45 @@ impl Meters for SctpMeters {
 pub struct Handles<W> {
     pub meters: Arc<dyn Meters>,
     pub pacer: PaceSwitch,
-    /// 4b-4's.
+    /// The window's handle: the snapshot, the lowering and the restore.
     pub windows: W,
+}
+
+/// The three calls the task makes on the association's window: the vendored
+/// [`WindowHandle`]'s, and in the cells a stand-in's.
+pub trait WindowCalls: Send + Sync {
+    /// The congestion window, slow start threshold and `partial_bytes_acked`
+    /// as they stand, read under the association's lock, which it waits
+    /// for; `None` once the association is gone.
+    fn snapshot(&self) -> impl Future<Output = Option<Windows>> + Send;
+    /// Writes `to` back, under the association's lock, only with nothing
+    /// pending or in flight, outside fast recovery, and with `may`, asked
+    /// last, agreeing. It never waits for the lock.
+    fn try_restore(&self, to: &Windows, may: impl FnOnce() -> bool) -> Result<(), RestoreRefusal>;
+    /// Lowers the congestion window toward `to`'s, never below what is in
+    /// flight or one MTU, and never raises it. It never waits for the lock.
+    fn try_lower(&self, to: &Windows) -> Result<Lowered, RestoreRefusal>;
+}
+
+impl WindowCalls for WindowHandle {
+    fn snapshot(&self) -> impl Future<Output = Option<Windows>> + Send {
+        WindowHandle::snapshot(self)
+    }
+
+    fn try_restore(&self, to: &Windows, may: impl FnOnce() -> bool) -> Result<(), RestoreRefusal> {
+        WindowHandle::try_restore(self, to, may)
+    }
+
+    fn try_lower(&self, to: &Windows) -> Result<Lowered, RestoreRefusal> {
+        WindowHandle::try_lower(self, to)
+    }
+}
+
+/// The window's handle and the snapshot taken with it: what the exit and the
+/// restore loop lower the window toward, and what the restore writes back.
+struct Snapped<W> {
+    handle: W,
+    snapshot: Windows,
 }
 
 /// What a handle's reach answers.
@@ -224,7 +290,7 @@ pub enum Unopened {
 /// the cells a stand-in or `shaped_link`'s association.
 pub trait Link: Send + Sync {
     type Writer: ProbeWriter;
-    type Windows: Send + Sync;
+    type Windows: WindowCalls;
     /// The association's handles, from accessors that never wait.
     fn handles(&self) -> Reach<Handles<Self::Windows>>;
     /// Opens `rc-probe`, ordered and reliable (D34).
@@ -353,7 +419,8 @@ impl Link for PeerLink {
     }
 }
 
-/// What the task and the pump share: the hand-off, the span and the outcome.
+/// What the task and the pump share: the hand-off, the span, the outcome and
+/// the facts for the line.
 #[derive(Default)]
 pub struct ProbeState {
     /// The hand-off's flag, for a read without the lock. It is set under the
@@ -370,18 +437,140 @@ pub struct ProbeState {
 #[derive(Default)]
 struct Inner {
     /// The pacer the task turned on, from then until its exit turns it off.
-    live: Option<Live>,
+    live: Option<PaceSwitch>,
+    /// The association's gauges, from the pacer's start, and kept after the
+    /// exit: the stop's read, the seam's read of the window, and the span's
+    /// of the losses. Atomics, which keep no association alive (R11).
+    meters: Option<Arc<dyn Meters>>,
     handoff: Option<Handoff>,
     paced_at: Option<Instant>,
     first_write: Option<Instant>,
     span_end: Option<(Instant, SpanEnd)>,
     outcome: Option<End>,
     reading: Option<Reading>,
+    facts: Facts,
+    /// The restore's last refusal, and the last refusal seen: the exit's
+    /// lowering's, then each restore's. `reset_refusal` is one of the two.
+    restore_refusal: Option<RestoreRefusal>,
+    refusal: Option<RestoreRefusal>,
+    /// The task has ended: a hand-off after it records nothing for the line.
+    over: bool,
 }
 
-struct Live {
-    switch: PaceSwitch,
-    meters: Arc<dyn Meters>,
+/// What the task records for the train's line (C11), each fact complete once
+/// [`run`] has returned. A fact the task never reached stays `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// The window as the train found it: taken once `rc-probe` opened, before
+    /// the pacer went on and before the train's first write. Its `ssthresh`
+    /// is the line's `ssthresh_at_start`.
+    pub snapshot: Option<Windows>,
+    /// The gauges, read with the snapshot: the open path and the peer's
+    /// window at the start.
+    pub start: Option<Gauges>,
+    /// The length of the train's messages (`Train::message_len`).
+    pub message_len: Option<usize>,
+    /// What the cap's trials came to at the stop (`Train::trials`).
+    pub trials: Option<Trials>,
+    /// The stop, as the exit found it.
+    pub stop: Option<AtStop>,
+    /// The exit's lowering: its last answer.
+    pub exit_lowering: Option<Result<Lowered, RestoreRefusal>>,
+    /// The lowerings the task wrote, the exit's and the loop's, and the last.
+    pub lowerings: u32,
+    pub last_lowered: Option<Lowered>,
+    /// When the exit turned the pacer off.
+    pub unpaced_at: Option<Instant>,
+    /// When the restore wrote the snapshot back.
+    pub restored_at: Option<Instant>,
+    /// What the first frame met, and why: `None` for an end before the
+    /// train's first write, the skip line's.
+    pub reset: Option<Reset>,
+    pub reset_refusal: Option<RestoreRefusal>,
+    /// The congestion window at the first frame's release: the hand-off with
+    /// the pacer off, the exit's `off` with it on (its cap held the frame).
+    pub cwnd_at_handoff: Option<u32>,
+    /// The hand-off's instant less the stop's.
+    pub first_frame_after: Option<Offset>,
+    /// Fast retransmissions and T3-rtx expiries from the stop to the span's
+    /// end, or its cut.
+    pub losses_after_stop: Option<(u64, u64)>,
+    /// The span's end less the first write.
+    pub span: Option<Duration>,
+}
+
+/// The stop: the train's end, as the exit found it before its lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtStop {
+    pub at: Instant,
+    /// One read of the gauges: the line's `inflight_at_stop` and
+    /// `pending_at_stop`, and where `losses_after_stop` starts. `None` before
+    /// the pacer went on.
+    pub gauges: Option<Gauges>,
+}
+
+/// The first frame's hand-off against the stop: after it, or before it, as
+/// at a `ready` stop, where the frame came first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offset {
+    /// At the stop, or this long after it.
+    After(Duration),
+    /// This long before it.
+    Before(Duration),
+}
+
+impl Offset {
+    fn between(stop: Instant, handoff: Instant) -> Self {
+        match handoff.checked_duration_since(stop) {
+            Some(after) => Self::After(after),
+            None => Self::Before(stop.duration_since(handoff)),
+        }
+    }
+}
+
+/// What the first frame met (D35, ruling C4): the line's `reset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reset {
+    /// The restore wrote the snapshot back before the hand-off.
+    Restored,
+    /// The frame was handed over with no restore, and the window had been
+    /// lowered before its release.
+    Lowered,
+    /// The frame was handed over with no restore, and no lowering written
+    /// before its release.
+    SkippedBusy,
+    /// The loop ended with neither a restore nor a hand-off.
+    GaveUp,
+    /// An end that cuts the span, after the first write: no loop ran.
+    NotTried,
+}
+
+impl Reset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reset::Restored => "restored",
+            Reset::Lowered => "lowered",
+            Reset::SkippedBusy => "skipped_busy",
+            Reset::GaveUp => "gave_up",
+            Reset::NotTried => "not_tried",
+        }
+    }
+}
+
+/// How the restore loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Followed {
+    Restored,
+    Handed,
+    GaveUp,
+}
+
+/// One try of the restore loop.
+enum Tried {
+    Restored,
+    Handed,
+    Refused,
+    Gone,
 }
 
 /// The hand-off, and the cap the seam set if the pacer was on.
@@ -432,32 +621,40 @@ impl ProbeState {
     /// already was below that. It takes no lock of the association's and
     /// never turns the pacer off (ruling C4): the gauges and `PaceSwitch` are
     /// atomics, and the lock it takes is this state's, which no await holds.
-    /// The task's exit turns the pacer off within a tick. Called again, it
-    /// writes nothing.
+    /// The task's exit turns the pacer off within a tick. With the pacer off
+    /// the frame is released here, and the same read of the gauges gives the
+    /// window it meets. Called again, it writes nothing.
     pub fn handoff(&self) {
         if self.handed.load(Ordering::SeqCst) {
             return;
         }
-        let mut inner = self.lock();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
         if inner.handoff.is_some() {
             return;
         }
-        let capped = inner
-            .live
-            .as_ref()
-            .filter(|live| live.switch.is_on())
-            .map(|live| {
-                let inflight = live.meters.peek().inflight_bytes;
-                let cap = live.switch.cap().map_or(inflight, |c| c.min(inflight));
-                live.switch.steer(live.switch.share(), Some(cap));
-                SeamCap { inflight, cap }
-            });
-        inner.handoff = Some(Handoff {
-            at: Instant::now(),
-            capped,
-        });
+        let at = Instant::now();
+        let gauges = inner.meters.as_ref().map(|meters| meters.peek());
+        let capped = match (&inner.live, gauges) {
+            (Some(switch), Some(gauges)) if switch.is_on() => {
+                let inflight = gauges.inflight_bytes;
+                let cap = switch.cap().map_or(inflight, |c| c.min(inflight));
+                switch.steer(switch.share(), Some(cap));
+                Some(SeamCap { inflight, cap })
+            }
+            _ => None,
+        };
+        if !inner.over {
+            if capped.is_none() {
+                inner.facts.cwnd_at_handoff = gauges.map(|gauges| gauges.cwnd);
+            }
+            if let Some(stop) = inner.facts.stop {
+                inner.facts.first_frame_after = Some(Offset::between(stop.at, at));
+            }
+        }
+        inner.handoff = Some(Handoff { at, capped });
         self.handed.store(true, Ordering::SeqCst);
-        drop(inner);
+        drop(guard);
         self.wake.notify_waiters();
     }
 
@@ -509,6 +706,11 @@ impl ProbeState {
         self.lock().reading.clone()
     }
 
+    /// What the task recorded for the line: complete once [`run`] returned.
+    pub fn facts(&self) -> Facts {
+        self.lock().facts
+    }
+
     /// Waits for the hand-off. A `Notified` hears `notify_waiters` from the
     /// moment it is made, so a hand-off between the check and the wait
     /// still wakes it.
@@ -530,10 +732,121 @@ impl ProbeState {
         self.written.fetch_add(bytes, Ordering::SeqCst);
     }
 
-    fn close_span(&self, how: SpanEnd) {
+    fn note_snapshot(&self, snapshot: Windows, start: Gauges) {
         let mut inner = self.lock();
+        inner.facts.snapshot = Some(snapshot);
+        inner.facts.start = Some(start);
+    }
+
+    /// The train's message length, and its trials so far: after its start
+    /// and after each step, so they are the stop's at any end.
+    fn note_train(&self, train: &Train) {
+        let mut inner = self.lock();
+        inner.facts.message_len = Some(train.message_len());
+        inner.facts.trials = Some(train.trials());
+    }
+
+    /// The stop, at the exit's start and before its lowering: its instant and
+    /// one read of the gauges. A hand-off already made came before it.
+    fn note_stop(&self) {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let at = Instant::now();
+        let gauges = inner.meters.as_ref().map(|meters| meters.peek());
+        inner.facts.stop = Some(AtStop { at, gauges });
+        if let Some(handoff) = inner.handoff {
+            inner.facts.first_frame_after = Some(Offset::between(at, handoff.at));
+        }
+    }
+
+    fn stopped_at(&self) -> Option<Instant> {
+        self.lock().facts.stop.map(|stop| stop.at)
+    }
+
+    /// One lowering, under the state's lock, as every write of the task's to
+    /// the window is: it never waits, so no await holds the lock, and the
+    /// seam's hand-off is ordered against it.
+    fn lower<W: WindowCalls>(&self, window: &Snapped<W>) -> Result<Lowered, RestoreRefusal> {
+        let mut inner = self.lock();
+        let answer = window.handle.try_lower(&window.snapshot);
+        if let Ok(lowered) = answer {
+            inner.facts.lowerings += 1;
+            inner.facts.last_lowered = Some(lowered);
+        }
+        answer
+    }
+
+    /// The exit's lowering, once it has ended: its last answer.
+    fn note_exit_lowering(&self, answer: Result<Lowered, RestoreRefusal>) {
+        let mut inner = self.lock();
+        inner.facts.exit_lowering = Some(answer);
+        if let Err(refusal) = answer {
+            inner.refusal = Some(refusal);
+        }
+    }
+
+    /// One try of the restore loop, under the state's lock: none once the
+    /// hand-off has come. The restore asks its gate, D35's third condition,
+    /// last and under the association's lock. On a refusal the window is
+    /// lowered toward the snapshot, following the drain down, and the
+    /// restore's refusal stays the last one: a lowering's adds nothing but
+    /// `gone`.
+    fn restore<W: WindowCalls>(&self, window: &Snapped<W>) -> Tried {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        if inner.handoff.is_some() {
+            return Tried::Handed;
+        }
+        match window
+            .handle
+            .try_restore(&window.snapshot, || !self.is_handed())
+        {
+            Ok(()) => {
+                inner.facts.restored_at = Some(Instant::now());
+                Tried::Restored
+            }
+            // The hand-off came under the association's lock: as the hand-off.
+            Err(RestoreRefusal::Gate) => Tried::Handed,
+            Err(refusal) => {
+                inner.restore_refusal = Some(refusal);
+                inner.refusal = Some(refusal);
+                if refusal == RestoreRefusal::Gone {
+                    return Tried::Gone;
+                }
+                match window.handle.try_lower(&window.snapshot) {
+                    Ok(lowered) => {
+                        inner.facts.lowerings += 1;
+                        inner.facts.last_lowered = Some(lowered);
+                        Tried::Refused
+                    }
+                    Err(RestoreRefusal::Gone) => {
+                        inner.refusal = Some(RestoreRefusal::Gone);
+                        Tried::Gone
+                    }
+                    Err(_) => Tried::Refused,
+                }
+            }
+        }
+    }
+
+    /// The span's end, with its losses since the stop (C4: the burst's cost,
+    /// if the first frame met one) and its length.
+    fn close_span(&self, how: SpanEnd) {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
         if let (Some(first), None) = (inner.first_write, inner.span_end) {
-            inner.span_end = Some((Instant::now().min(first + SPAN), how));
+            let at = Instant::now().min(first + SPAN);
+            inner.span_end = Some((at, how));
+            inner.facts.span = Some(at.duration_since(first));
+            let stopped = inner.facts.stop.and_then(|stop| stop.gauges);
+            if let (Some(meters), Some(stopped)) = (&inner.meters, stopped) {
+                let now = meters.peek();
+                inner.facts.losses_after_stop = Some((
+                    now.fast_retransmits
+                        .saturating_sub(stopped.fast_retransmits),
+                    now.t3_expiries.saturating_sub(stopped.t3_expiries),
+                ));
+            }
         }
     }
 
@@ -544,11 +857,37 @@ impl ProbeState {
         inner.reading = reading;
     }
 
+    /// The task's end: the line's `reset` and its refusal, from how the loop
+    /// ended. An end before the first write has none: it is the skip line's.
+    /// Every lowering the task wrote came before the first frame's release:
+    /// the exit's before its `off`, the loop's before the hand-off, each
+    /// under the lock the seam takes.
+    fn finish(&self, followed: Option<Followed>) {
+        let mut inner = self.lock();
+        inner.over = true;
+        if inner.first_write.is_none() {
+            return;
+        }
+        let (reset, refusal) = match followed {
+            None => (Reset::NotTried, None),
+            Some(Followed::Restored) => (Reset::Restored, None),
+            Some(Followed::Handed) if inner.facts.lowerings > 0 => {
+                (Reset::Lowered, inner.restore_refusal)
+            }
+            Some(Followed::Handed) => (Reset::SkippedBusy, inner.refusal),
+            Some(Followed::GaveUp) => (Reset::GaveUp, inner.refusal),
+        };
+        inner.facts.reset = Some(reset);
+        inner.facts.reset_refusal = refusal;
+    }
+
     #[cfg(test)]
     fn see_exit(&self, end: End) {
-        let (pacer_on, cap) = self.lock().live.as_ref().map_or((false, None), |live| {
-            (live.switch.is_on(), live.switch.cap())
-        });
+        let (pacer_on, cap) = self
+            .lock()
+            .live
+            .as_ref()
+            .map_or((false, None), |switch| (switch.is_on(), switch.cap()));
         self.exits
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -598,10 +937,8 @@ mod one_exit {
             if inner.handoff.is_some() {
                 return false;
             }
-            inner.live = Some(Live {
-                switch: pacer.clone(),
-                meters: Arc::clone(meters),
-            });
+            inner.live = Some(pacer.clone());
+            inner.meters = Some(Arc::clone(meters));
             inner.paced_at = Some(Instant::now());
             self.0 = Some(Pacing::on(pacer.clone()));
             true
@@ -621,39 +958,45 @@ mod one_exit {
                 pacing.follow(Some(pace));
                 return;
             }
-            if let (Some(cap), Some(live)) = (pace.cap, &inner.live)
-                && live.switch.cap().is_none_or(|held| cap < held)
+            if let (Some(cap), Some(switch)) = (pace.cap, &inner.live)
+                && switch.cap().is_none_or(|held| cap < held)
             {
-                live.switch.steer(live.switch.share(), Some(cap));
+                switch.steer(switch.share(), Some(cap));
             }
         }
     }
 
     /// Runs a train beside a session until one of its ends, and returns it.
     /// Every end but a panic leaves the train through [`exit`]. After the
-    /// exit the task waits out the span (4b-4's restore runs there too).
+    /// exit the task waits out the span and, beside it, the restore loop.
     /// `life` is the session's: [`Lifetime::new`] makes it, and the pump
     /// holds its guard.
     pub async fn run<L: Link>(link: L, state: Arc<ProbeState>, life: Lifetime) -> End {
         let mut paced = Paced(None);
         let mut probe = None;
-        let (end, reading) = train(&link, &state, &life, &mut paced, &mut probe).await;
-        let end = exit(&state, paced, end, reading);
-        settle(&link, &state, &life, probe.as_ref(), end).await;
+        let mut window = None;
+        let (end, reading) = train(&link, &state, &life, &mut paced, &mut probe, &mut window).await;
+        let end = exit(&state, &life, paced, window.as_ref(), end, reading).await;
+        let followed = settle(&link, &state, &life, probe.as_ref(), window.as_ref(), end).await;
+        state.finish(followed);
         end
     }
 
-    /// The one exit. Its order is the code's, not a convention: [`off`]
-    /// drops `Pacing`, and takes the receipt only [`work`] gives.
-    pub(super) fn exit(
+    /// The one exit. Its order is the code's, not a convention: it reads the
+    /// stop, then [`work`] lowers the window, then [`off`] drops `Pacing`,
+    /// and takes the receipt only [`work`] gives.
+    pub(super) async fn exit<W: WindowCalls>(
         state: &ProbeState,
+        life: &Lifetime,
         paced: Paced,
+        window: Option<&Snapped<W>>,
         end: End,
         reading: Option<Reading>,
     ) -> End {
         #[cfg(test)]
         state.see_exit(end);
-        let done = work(state);
+        state.note_stop();
+        let done = work(state, life, window).await;
         off(state, paced, done);
         state.record(end, reading);
         end
@@ -662,38 +1005,81 @@ mod one_exit {
     /// The exit's work is done: the receipt [`off`] takes.
     struct ExitWork(());
 
-    /// The exit's work, before the pacer goes off. 4b-4: the window is
-    /// lowered to what is in flight here (ruling C4, item 3).
-    fn work(_state: &ProbeState) -> ExitWork {
+    /// The exit's work, before the pacer goes off (ruling C4, items 2 and
+    /// 3): the window lowered toward the snapshot, never below what is in
+    /// flight. A lowering that finds the association's lock held is tried
+    /// again each tick, within [`LOWER_WAIT`], and a fired token ends the
+    /// retries, so a session's end has still tried once. Any other answer
+    /// ends the work: written, fast recovery (whose loss response owns the
+    /// window), or gone. An end before the pacer's start has no window, and
+    /// the work does nothing. No await holds the state's lock, and until
+    /// [`off`] the pacer stays on at the cap it had, the train's or the seam's.
+    async fn work<W: WindowCalls>(
+        state: &ProbeState,
+        life: &Lifetime,
+        window: Option<&Snapped<W>>,
+    ) -> ExitWork {
+        if let Some(window) = window {
+            let until = Instant::now() + LOWER_WAIT;
+            loop {
+                let answer = state.lower(window);
+                let next = Instant::now() + TICK;
+                if answer != Err(RestoreRefusal::Busy) || next > until || life.ended().is_some() {
+                    state.note_exit_lowering(answer);
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = life.cancelled() => {
+                        state.note_exit_lowering(answer);
+                        break;
+                    }
+                    () = tokio::time::sleep_until(next) => {}
+                }
+            }
+        }
         ExitWork(())
     }
 
     /// The pacer off: `Pacing` dropped, under the lock the seam takes, so
-    /// the seam writes nothing to it after.
+    /// the seam writes nothing to it after. A frame handed over while the
+    /// pacer was on is released here, its cap gone: the window it meets is
+    /// read here, under the same lock.
     fn off(state: &ProbeState, paced: Paced, _done: ExitWork) {
         let mut inner = state.lock();
-        inner.live = None;
+        if inner.live.take().is_some() {
+            inner.facts.unpaced_at = Some(Instant::now());
+            if inner
+                .handoff
+                .is_some_and(|handoff| handoff.capped.is_some())
+            {
+                let cwnd = inner.meters.as_ref().map(|meters| meters.peek().cwnd);
+                inner.facts.cwnd_at_handoff = cwnd;
+            }
+        }
         drop(paced);
         drop(inner);
     }
 }
 
-/// The train: the association's handles, `rc-probe`, then a step each tick
-/// until an end. It turns the pacer on and steers it through `paced`, and
-/// never off: it answers its end, and [`run`] takes every end to the exit.
+/// The train: the association's handles, `rc-probe`, the window's snapshot,
+/// then a step each tick until an end. It turns the pacer on and steers it
+/// through `paced`, and never off: it answers its end, and [`run`] takes
+/// every end to the exit. The probe channel goes out through `probe` and,
+/// once the pacer is on, the snapshot and its handle through `window`.
 async fn train<L: Link>(
     link: &L,
     state: &ProbeState,
     life: &Lifetime,
     paced: &mut one_exit::Paced,
     probe: &mut Option<L::Writer>,
+    window: &mut Option<Snapped<L::Windows>>,
 ) -> (End, Option<Reading>) {
     let asked = Instant::now();
-    // 4b-4: the window handle's snapshot is taken at the first write.
     let Handles {
         meters,
         pacer,
-        windows: _windows,
+        windows,
     } = loop {
         if let Some(end) = life.ended() {
             return (end, None);
@@ -730,10 +1116,33 @@ async fn train<L: Link>(
         },
         () = tokio::time::sleep(NO_CHANNEL) => return (End::NoChannel, None),
     };
+    // The window as the train finds it, once, before the pacer goes on and
+    // before the train's size is read: nothing of the train's is sent yet.
+    // The snapshot waits for the association's lock, so it races the token,
+    // the hand-off and its bound, as every wait does.
+    let snapshot = tokio::select! {
+        biased;
+        end = life.cancelled() => return (end, None),
+        () = state.handed_wait() => return (End::FirstFrameFirst, None),
+        snapped = windows.snapshot() => match snapped {
+            Some(snapshot) => snapshot,
+            None => return (End::Gone, None),
+        },
+        () = tokio::time::sleep(NO_SNAPSHOT) => return (End::NoSnapshot, None),
+    };
+    state.note_snapshot(snapshot, meters.peek());
     let mut train = Train::new(meters.take().max_payload);
+    state.note_train(&train);
     if !paced.on(state, &pacer, &meters) {
         return (End::FirstFrameFirst, None);
     }
+    // The window goes out with the pacer on, and only then: a hand-off before
+    // it released the first frame at once, with nothing of the train's sent,
+    // so no lowering may follow it, and none is needed.
+    *window = Some(Snapped {
+        handle: windows,
+        snapshot,
+    });
     let message = Bytes::from(vec![0x7e; train.message_len()]);
     let msg = message.len() as u64;
     let t0 = Instant::now();
@@ -749,7 +1158,9 @@ async fn train<L: Link>(
         let gauges = meters.take();
         let delivery = meters.delivery();
         // 4b-5: `yield` (C3) and `path_changed` (D31) are read here.
-        let n = match train.step(t0.elapsed(), &delivery, &gauges, ready) {
+        let step = train.step(t0.elapsed(), &delivery, &gauges, ready);
+        state.note_train(&train);
+        let n = match step {
             Step::Write(n) => n,
             Step::Stopped(reading) => return (End::Stopped(reading.stop), Some(reading)),
         };
@@ -792,50 +1203,109 @@ async fn train<L: Link>(
 
 /// After the exit, the span: from the first write until `rc-probe`'s
 /// buffered amount reads 0, every byte the train wrote acknowledged, or the
-/// bound passes. An end that took the channel or the session with it cuts
-/// it at once. 4b-4's restore loop runs here.
+/// bound passes. Beside it, for the same ends, the restore loop
+/// ([`follow`]); the task ends once both have, and either can outlive the
+/// other. An end that took the channel or the session with it cuts the span
+/// at once and runs no loop: it answers `None`, as an end before the first
+/// write does.
 async fn settle<L: Link>(
     link: &L,
     state: &ProbeState,
     life: &Lifetime,
     probe: Option<&L::Writer>,
+    window: Option<&Snapped<L::Windows>>,
     end: End,
-) {
-    let Some(first) = state.first_write() else {
-        return;
-    };
+) -> Option<Followed> {
+    let first = state.first_write()?;
     let drains = matches!(
         end,
         End::Stopped(_) | End::Yield | End::PathChanged | End::SendTimeout
     );
     let Some(probe) = probe.filter(|_| drains) else {
         state.close_span(SpanEnd::Cut);
-        return;
+        return None;
     };
-    let until = first + SPAN;
-    let how = loop {
-        if Instant::now() >= until {
-            break SpanEnd::Bound;
-        }
-        let left = tokio::select! {
-            biased;
-            _ = life.cancelled() => break SpanEnd::Cut,
-            left = probe.buffered() => left,
-            () = tokio::time::sleep_until(until) => break SpanEnd::Bound,
+    let span = async {
+        let until = first + SPAN;
+        let how = loop {
+            if Instant::now() >= until {
+                break SpanEnd::Bound;
+            }
+            let left = tokio::select! {
+                biased;
+                _ = life.cancelled() => break SpanEnd::Cut,
+                left = probe.buffered() => left,
+                () = tokio::time::sleep_until(until) => break SpanEnd::Bound,
+            };
+            if left == 0 {
+                break SpanEnd::Drained;
+            }
+            if !link.alive() {
+                break SpanEnd::Cut;
+            }
+            tokio::select! {
+                biased;
+                _ = life.cancelled() => break SpanEnd::Cut,
+                () = tokio::time::sleep(TICK) => {}
+            }
         };
-        if left == 0 {
-            break SpanEnd::Drained;
+        state.close_span(how);
+    };
+    let restore = async {
+        match window {
+            Some(window) => Some(follow(state, life, window).await),
+            None => None,
         }
-        if !link.alive() {
-            break SpanEnd::Cut;
+    };
+    let ((), followed) = tokio::join!(span, restore);
+    followed
+}
+
+/// The restore loop (D35, ruling C4): one try a tick from the exit
+/// ([`ProbeState::restore`]), until the hand-off, [`RESTORE_FOR`] after the
+/// stop (`gave_up`), a gone association, or the token (`gave_up`, with the
+/// last refusal). After a restore it tries nothing more and waits for the
+/// hand-off, on its notify, within the same bound: D31 puts the time from
+/// the stop to the first frame on the line, and the frame often comes after
+/// the restore. The span has no part in it: a drained span says nothing of
+/// the other streams' bytes in flight.
+async fn follow<W: WindowCalls>(
+    state: &ProbeState,
+    life: &Lifetime,
+    window: &Snapped<W>,
+) -> Followed {
+    let until = state.stopped_at().unwrap_or_else(Instant::now) + RESTORE_FOR;
+    loop {
+        if life.ended().is_some() {
+            return Followed::GaveUp;
         }
+        if state.is_handed() {
+            return Followed::Handed;
+        }
+        if Instant::now() >= until {
+            return Followed::GaveUp;
+        }
+        match state.restore(window) {
+            Tried::Restored => break,
+            Tried::Handed => return Followed::Handed,
+            Tried::Gone => return Followed::GaveUp,
+            Tried::Refused => {}
+        }
+        let next = until.min(Instant::now() + TICK);
         tokio::select! {
             biased;
-            _ = life.cancelled() => break SpanEnd::Cut,
-            () = tokio::time::sleep(TICK) => {}
+            _ = life.cancelled() => return Followed::GaveUp,
+            () = state.handed_wait() => {}
+            () = tokio::time::sleep_until(next) => {}
         }
-    };
-    state.close_span(how);
+    }
+    tokio::select! {
+        biased;
+        _ = life.cancelled() => {}
+        () = state.handed_wait() => {}
+        () = tokio::time::sleep_until(until) => {}
+    }
+    Followed::Restored
 }
 
 #[cfg(test)]
@@ -889,12 +1359,52 @@ mod tests {
         Gone,
     }
 
+    /// How the stand-in's window answers the snapshot.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SnapAs {
+        Comes,
+        /// The association's lock stays held: it never answers.
+        Never,
+        /// The association is gone.
+        Gone,
+    }
+
+    /// The window the stand-in's association has when the train finds it:
+    /// the window and threshold its gauges say (`Stand::gauges`).
+    const SNAP: Windows = Windows {
+        cwnd: 4_380,
+        ssthresh: 1 << 20,
+        partial_bytes_acked: 0,
+    };
+    /// The window the train grows it to, from its first write: slow start
+    /// grows it at every acknowledgement while the pacer holds the sender.
+    const GROWN: u32 = 48_000;
+    /// The floor of every window the association writes: one MTU.
+    const MTU: u32 = 1_228;
+
+    /// One call the task made on the stand-in's window: its instant, its
+    /// answer, and whether the pacer was on then.
+    #[derive(Debug, Clone, Copy)]
+    struct Call {
+        at: Instant,
+        asked: Asked,
+        pacer_on: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Asked {
+        Snapshot,
+        Restore(Result<(), RestoreRefusal>),
+        Lower(Result<Lowered, RestoreRefusal>),
+    }
+
     /// The stand-in: an association, the link to it and the probe's writer,
     /// all scripted, and what the task did to each.
     struct Stand {
         path: Path,
         reach: ReachAs,
         open: OpenAs,
+        snap: SnapAs,
         /// The write of this number fails, or waits past its bound.
         fail_at: Option<u32>,
         block_at: Option<u32>,
@@ -904,8 +1414,25 @@ mod tests {
         panic_at: Option<u32>,
         pacer: PaceSwitch,
         alive: AtomicBool,
-        /// What the seam reads in flight.
+        /// What is in flight: the seam's read, and the window's.
         inflight: AtomicU64,
+        /// The window's model, as the vendored handle reads and writes it:
+        /// the congestion window, what is pending, fast recovery, and the
+        /// association gone.
+        cwnd: AtomicU32,
+        pending: AtomicU64,
+        recovery: AtomicBool,
+        dropped: AtomicBool,
+        /// The next this many restores or lowerings find the association's
+        /// lock held.
+        busy: AtomicU32,
+        /// What leaves flight before each restore: a tick's acknowledgements.
+        drain: u64,
+        /// The loss counts the gauges read.
+        fast_retransmits: AtomicU64,
+        t3_expiries: AtomicU64,
+        /// Every call on the window, in order.
+        calls: Mutex<Vec<Call>>,
         sent: AtomicU64,
         sends: AtomicU32,
         takes: AtomicU32,
@@ -924,11 +1451,16 @@ mod tests {
     /// A take's number, and what the stand-in calls inside it.
     type AtTake = (u32, Box<dyn FnOnce() + Send>);
 
+    /// A wait before the pacer's start: its name, a stand-in that holds the
+    /// task there, and how a cell sees the task waiting in it.
+    type Wait = (&'static str, Stand, fn(&Stand) -> bool);
+
     fn stand(path: Path) -> Stand {
         Stand {
             path,
             reach: ReachAs::Ready,
             open: OpenAs::Opens,
+            snap: SnapAs::Comes,
             fail_at: None,
             block_at: None,
             buffered_hangs: false,
@@ -936,6 +1468,15 @@ mod tests {
             pacer: PaceSwitch::default(),
             alive: AtomicBool::new(true),
             inflight: AtomicU64::new(0),
+            cwnd: AtomicU32::new(SNAP.cwnd),
+            pending: AtomicU64::new(0),
+            recovery: AtomicBool::new(false),
+            dropped: AtomicBool::new(false),
+            busy: AtomicU32::new(0),
+            drain: 0,
+            fast_retransmits: AtomicU64::new(0),
+            t3_expiries: AtomicU64::new(0),
+            calls: Mutex::default(),
             sent: AtomicU64::new(0),
             sends: AtomicU32::new(0),
             takes: AtomicU32::new(0),
@@ -952,6 +1493,39 @@ mod tests {
     impl Stand {
         fn sent(&self) -> u64 {
             self.sent.load(Ordering::SeqCst)
+        }
+
+        fn call(&self, asked: Asked) {
+            self.calls.lock().unwrap().push(Call {
+                at: Instant::now(),
+                asked,
+                pacer_on: self.pacer.is_on(),
+            });
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn restores(&self) -> Vec<Call> {
+            let calls = self.calls().into_iter();
+            calls
+                .filter(|c| matches!(c.asked, Asked::Restore(_)))
+                .collect()
+        }
+
+        fn lowers(&self) -> Vec<Call> {
+            let calls = self.calls().into_iter();
+            calls
+                .filter(|c| matches!(c.asked, Asked::Lower(_)))
+                .collect()
+        }
+
+        /// Whether this try finds the association's lock held.
+        fn held(&self) -> bool {
+            self.busy
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
         }
 
         fn acked(&self) -> u64 {
@@ -1025,11 +1599,87 @@ mod tests {
             self.gauges(take)
         }
 
+        /// The window's model as the gauges store it, beside the take's
+        /// readings.
         fn peek(&self) -> Gauges {
             Gauges {
+                cwnd: self.cwnd.load(Ordering::SeqCst),
                 inflight_bytes: self.inflight.load(Ordering::SeqCst),
+                pending_bytes: self.pending.load(Ordering::SeqCst),
+                fast_retransmits: self.fast_retransmits.load(Ordering::SeqCst),
+                t3_expiries: self.t3_expiries.load(Ordering::SeqCst),
                 ..self.gauges(self.takes.load(Ordering::SeqCst))
             }
+        }
+    }
+
+    /// The stand-in's window handle: the vendored handle's rules
+    /// (`windows.rs`) on the stand-in's model, each call recorded.
+    struct StandWindows(Arc<Stand>);
+
+    impl WindowCalls for StandWindows {
+        async fn snapshot(&self) -> Option<Windows> {
+            let s = &self.0;
+            s.call(Asked::Snapshot);
+            match s.snap {
+                SnapAs::Comes => Some(Windows {
+                    cwnd: s.cwnd.load(Ordering::SeqCst),
+                    ..SNAP
+                }),
+                SnapAs::Never => std::future::pending().await,
+                SnapAs::Gone => None,
+            }
+        }
+
+        fn try_restore(
+            &self,
+            to: &Windows,
+            may: impl FnOnce() -> bool,
+        ) -> Result<(), RestoreRefusal> {
+            let s = &self.0;
+            let _ = s
+                .inflight
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    Some(n.saturating_sub(s.drain))
+                });
+            let answer = if s.dropped.load(Ordering::SeqCst) {
+                Err(RestoreRefusal::Gone)
+            } else if s.held() {
+                Err(RestoreRefusal::Busy)
+            } else if s.pending.load(Ordering::SeqCst) > 0 {
+                Err(RestoreRefusal::Pending)
+            } else if s.inflight.load(Ordering::SeqCst) > 0 {
+                Err(RestoreRefusal::InFlight)
+            } else if s.recovery.load(Ordering::SeqCst) {
+                Err(RestoreRefusal::FastRecovery)
+            } else if !may() {
+                Err(RestoreRefusal::Gate)
+            } else {
+                s.cwnd.store(to.cwnd.max(MTU), Ordering::SeqCst);
+                Ok(())
+            };
+            s.call(Asked::Restore(answer));
+            answer
+        }
+
+        fn try_lower(&self, to: &Windows) -> Result<Lowered, RestoreRefusal> {
+            let s = &self.0;
+            let answer = if s.dropped.load(Ordering::SeqCst) {
+                Err(RestoreRefusal::Gone)
+            } else if s.held() {
+                Err(RestoreRefusal::Busy)
+            } else if s.recovery.load(Ordering::SeqCst) {
+                Err(RestoreRefusal::FastRecovery)
+            } else {
+                let before = s.cwnd.load(Ordering::SeqCst);
+                let in_flight =
+                    u32::try_from(s.inflight.load(Ordering::SeqCst)).unwrap_or(u32::MAX);
+                let after = before.min(to.cwnd.max(in_flight).max(MTU));
+                s.cwnd.store(after, Ordering::SeqCst);
+                Ok(Lowered { before, after })
+            };
+            s.call(Asked::Lower(answer));
+            answer
         }
     }
 
@@ -1039,15 +1689,15 @@ mod tests {
 
     impl Link for StandLink {
         type Writer = StandWriter;
-        type Windows = ();
+        type Windows = StandWindows;
 
-        fn handles(&self) -> Reach<Handles<()>> {
+        fn handles(&self) -> Reach<Handles<StandWindows>> {
             self.0.asks.fetch_add(1, Ordering::SeqCst);
             match self.0.reach {
                 ReachAs::Ready => Reach::Ready(Handles {
                     meters: Arc::clone(&self.0) as Arc<dyn Meters>,
                     pacer: self.0.pacer.clone(),
-                    windows: (),
+                    windows: StandWindows(Arc::clone(&self.0)),
                 }),
                 ReachAs::Never => Reach::NotYet,
                 ReachAs::Gone => Reach::Gone,
@@ -1086,6 +1736,7 @@ mod tests {
                 return Err(Unsent::Timeout);
             }
             s.sent.fetch_add(message.len() as u64, Ordering::SeqCst);
+            s.cwnd.fetch_max(GROWN, Ordering::SeqCst);
             Ok(())
         }
 
@@ -1181,8 +1832,8 @@ mod tests {
     /// Every end 4b-3 reaches leaves the pacer off and exactly one outcome,
     /// through the one exit, and a panic leaves it off with none. `yield` and
     /// `path_changed` have their ends and no detection yet: their cells are
-    /// 4b-5's. 4b-4 makes this cell "every end lowers the window before the
-    /// pacer goes off".
+    /// 4b-5's. `every_end_lowers_before_the_pacer_goes_off` reads the
+    /// window's lowering at the same ends.
     #[tokio::test(start_paused = true)]
     async fn every_end_turns_the_pacer_off() {
         for (path, stop) in STOPS {
@@ -1478,7 +2129,17 @@ mod tests {
             assert_eq!(pacer.cap(), Some(want * MSG), "a step's cap {cap:?}");
             assert_eq!(pacer.share(), 500, "and the share stays the seam's");
         }
-        one_exit::exit(&state, paced, End::Stopped(Stop::Ready), None);
+        let (life, _guard) = Lifetime::new(&CancellationToken::new());
+        let no_window = None::<&Snapped<StandWindows>>;
+        one_exit::exit(
+            &state,
+            &life,
+            paced,
+            no_window,
+            End::Stopped(Stop::Ready),
+            None,
+        )
+        .await;
         assert!(!pacer.is_on());
     }
 
@@ -1598,6 +2259,537 @@ mod tests {
             .await;
         assert!(state.exits()[0].pacer_on);
         assert_eq!(stand.takes_unpaced.load(Ordering::SeqCst), 0);
+    }
+
+    /// D35's loop (ruling C4): a `budget` stop with bytes in flight tries
+    /// the restore once a tick from the stop, and lowers the window at each
+    /// refusal, until the hand-off, and tries nothing after it. The frame met
+    /// a lowered window, and the restore's last refusal was `inflight`.
+    #[tokio::test(start_paused = true)]
+    async fn the_restore_is_tried_every_tick_until_the_handoff() {
+        let rig = start(Stand {
+            inflight: AtomicU64::new(3 * MSG),
+            ..stand(Path::Instant)
+        });
+        rig.until("twenty tries", |r| r.stand.restores().len() >= 20)
+            .await;
+        // The count, then the hand-off, with no await between: the task
+        // cannot run between them.
+        let tried = rig.stand.restores().len();
+        rig.state.handoff();
+        let (stand, state) = rig.ends(End::Stopped(Stop::Budget)).await;
+        let facts = state.facts();
+        let stop = facts.stop.expect("the stop").at;
+        let restores = stand.restores();
+        assert_eq!(restores.len(), tried, "no restore after the hand-off");
+        assert_eq!(
+            stand.lowers().len(),
+            tried + 1,
+            "the exit's lowering, one at each refusal, and none after"
+        );
+        for (k, call) in restores.iter().enumerate() {
+            assert_eq!(call.at, stop + TICK * k as u32, "try {k}: one a tick");
+            let inflight = Asked::Restore(Err(RestoreRefusal::InFlight));
+            assert_eq!(call.asked, inflight, "try {k}");
+        }
+        assert_eq!(facts.reset, Some(Reset::Lowered));
+        assert_eq!(facts.reset_refusal, Some(RestoreRefusal::InFlight));
+        assert_eq!(facts.restored_at, None);
+    }
+
+    /// With bytes in flight for good and no hand-off, the loop gives up at
+    /// its bound: the last try within a tick of the stop and `RESTORE_FOR`,
+    /// the task ended there, and the refusal is the restore's last.
+    #[tokio::test(start_paused = true)]
+    async fn the_restore_gives_up_at_its_bound() {
+        let (stand, state) = start(Stand {
+            inflight: AtomicU64::new(3 * MSG),
+            ..stand(Path::Instant)
+        })
+        .ends(End::Stopped(Stop::Budget))
+        .await;
+        let ended = Instant::now();
+        let facts = state.facts();
+        let bound = facts.stop.expect("the stop").at + RESTORE_FOR;
+        assert_eq!(facts.reset, Some(Reset::GaveUp));
+        assert_eq!(facts.reset_refusal, Some(RestoreRefusal::InFlight));
+        let last = stand.restores().last().expect("tries").at;
+        assert!(
+            (bound - TICK..bound).contains(&last),
+            "the last try {:?} before the bound",
+            bound - last
+        );
+        assert_eq!(ended, bound, "the task ended at the bound");
+        assert_eq!(state.handed(), None);
+    }
+
+    /// Ruling C4, item 3: at each end that comes after the pacer's start
+    /// (C8's table, as `every_end_turns_the_pacer_off` reaches it), the exit
+    /// writes its lowering with the pacer still on, then turns the pacer off.
+    /// At each end before it no lowering is tried, and the pacer never went
+    /// on: before the snapshot, and at a hand-off between the snapshot and
+    /// the pacer's start, which met the window with the pacer off.
+    #[tokio::test(start_paused = true)]
+    async fn every_end_lowers_before_the_pacer_goes_off() {
+        let mut after = Vec::new();
+        for (path, stop) in STOPS {
+            after.push(start(stand(path)).ends(End::Stopped(stop)).await);
+        }
+        let rig = start(stand(Path::Silent));
+        rig.until("the first write", rig.first_write()).await;
+        rig.state.handoff();
+        after.push(rig.ends(End::Stopped(Stop::Ready)).await);
+        let rig = start(stand(Path::Silent));
+        rig.until("the first write", rig.first_write()).await;
+        rig.session_end.cancel();
+        after.push(rig.ends(End::SessionEnd).await);
+        let mut rig = start(stand(Path::Silent));
+        rig.until("the first write", rig.first_write()).await;
+        drop(rig.guard.take());
+        after.push(rig.ends(End::PumpEnded).await);
+        let failing = Stand {
+            fail_at: Some(3),
+            ..stand(Path::Instant)
+        };
+        after.push(start(failing).ends(End::SendFailed).await);
+        let waiting = Stand {
+            block_at: Some(3),
+            ..stand(Path::Instant)
+        };
+        after.push(start(waiting).ends(End::SendTimeout).await);
+        let rig = start(stand(Path::Silent));
+        rig.until("the first write", rig.first_write()).await;
+        rig.stand.alive.store(false, Ordering::SeqCst);
+        after.push(rig.ends(End::Gone).await);
+        // Take 2 is the first step's: after the snapshot and the pacer's start.
+        let handed = start_handing_at(stand(Path::Instant), 2);
+        after.push(handed.ends(End::FirstFrameFirst).await);
+        for (s, state) in &after {
+            let end = state.outcome();
+            let first = s.calls().into_iter().find(|c| c.asked != Asked::Snapshot);
+            let first = first.unwrap_or_else(|| panic!("{end:?}: no lowering"));
+            let Asked::Lower(Ok(lowered)) = first.asked else {
+                panic!("{end:?}: the exit's lowering is the first write: {first:?}");
+            };
+            assert!(first.pacer_on, "{end:?}: written with the pacer on");
+            assert!(lowered.after <= lowered.before, "{end:?}: never raised");
+            assert_eq!(state.facts().exit_lowering, Some(Ok(lowered)), "{end:?}");
+            let off = state.facts().unpaced_at.expect("the pacer went off");
+            assert!(first.at <= off, "{end:?}: then the pacer off");
+        }
+
+        let mut before = Vec::new();
+        let never = Stand {
+            reach: ReachAs::Never,
+            ..stand(Path::Instant)
+        };
+        before.push(start(never).ends(End::NoAssociation).await);
+        for open in [OpenAs::Never, OpenAs::Refused] {
+            let closed = Stand {
+                open,
+                ..stand(Path::Instant)
+            };
+            before.push(start(closed).ends(End::NoChannel).await);
+        }
+        let held = Stand {
+            snap: SnapAs::Never,
+            ..stand(Path::Instant)
+        };
+        before.push(start(held).ends(End::NoSnapshot).await);
+        let gone = [
+            Stand {
+                reach: ReachAs::Gone,
+                ..stand(Path::Instant)
+            },
+            Stand {
+                open: OpenAs::Gone,
+                ..stand(Path::Instant)
+            },
+            Stand {
+                snap: SnapAs::Gone,
+                ..stand(Path::Instant)
+            },
+        ];
+        for s in gone {
+            before.push(start(s).ends(End::Gone).await);
+        }
+        let waits: [Wait; 3] = [
+            (
+                "the handles' wait",
+                Stand {
+                    reach: ReachAs::Never,
+                    ..stand(Path::Instant)
+                },
+                |s| s.asks.load(Ordering::SeqCst) >= 3,
+            ),
+            (
+                "the open",
+                Stand {
+                    open: OpenAs::Never,
+                    ..stand(Path::Instant)
+                },
+                |s| s.opening.load(Ordering::SeqCst),
+            ),
+            (
+                "the snapshot's wait",
+                Stand {
+                    snap: SnapAs::Never,
+                    ..stand(Path::Instant)
+                },
+                |s| !s.calls().is_empty(),
+            ),
+        ];
+        for (wait, s, waiting) in waits {
+            let rig = start(s);
+            rig.until(wait, |r| waiting(&r.stand)).await;
+            rig.state.handoff();
+            before.push(rig.ends(End::FirstFrameFirst).await);
+        }
+        let rig = start(Stand {
+            snap: SnapAs::Never,
+            ..stand(Path::Instant)
+        });
+        rig.until("the snapshot's wait", |r| !r.stand.calls().is_empty())
+            .await;
+        rig.session_end.cancel();
+        before.push(rig.ends(End::SessionEnd).await);
+        // Take 1 is the train's size: after the snapshot, before the pacer's
+        // start. A hand-off there met the window with the pacer off.
+        let handed = start_handing_at(stand(Path::Instant), 1);
+        before.push(handed.ends(End::FirstFrameFirst).await);
+        for (s, state) in &before {
+            let end = state.outcome();
+            let calls = s.calls();
+            assert!(
+                calls.iter().all(|c| c.asked == Asked::Snapshot),
+                "{end:?}: no lowering tried: {calls:?}"
+            );
+            assert_eq!(state.paced_at(), None, "{end:?}: the pacer never went on");
+            let facts = state.facts();
+            assert_eq!(
+                (facts.exit_lowering, facts.unpaced_at),
+                (None, None),
+                "{end:?}"
+            );
+        }
+    }
+
+    /// D35: a stop that drains before the hand-off is restored, one try a
+    /// tick and the window lowered at each refusal. The task then waits for
+    /// the hand-off and tries nothing, so the line can time the first frame
+    /// against the stop. With the pacer off the seam writes nothing to it,
+    /// and reads the window the restore wrote.
+    #[tokio::test(start_paused = true)]
+    async fn a_drained_stop_before_the_handoff_restores() {
+        let rig = start(Stand {
+            inflight: AtomicU64::new(3 * MSG),
+            drain: MSG,
+            ..stand(Path::Instant)
+        });
+        rig.until("the restore", |r| r.state.facts().restored_at.is_some())
+            .await;
+        tokio::time::sleep(ms(40)).await;
+        let calls = rig.stand.calls().len();
+        rig.state.handoff();
+        let handed = Instant::now();
+        let untouched = |p: &PaceSwitch| !p.is_on() && p.cap().is_none() && p.share() == WHOLE;
+        assert!(
+            untouched(&rig.stand.pacer),
+            "the seam wrote nothing to the pacer"
+        );
+        let (stand, state) = rig.ends(End::Stopped(Stop::Budget)).await;
+        assert_eq!(Instant::now(), handed, "the task ended at the hand-off");
+        assert_eq!(
+            stand.calls().len(),
+            calls,
+            "nothing tried after the restore"
+        );
+        let facts = state.facts();
+        let stop = facts.stop.expect("the stop").at;
+        let restores: Vec<_> = stand
+            .restores()
+            .iter()
+            .map(|c| (c.at - stop, c.asked))
+            .collect();
+        let inflight = Asked::Restore(Err(RestoreRefusal::InFlight));
+        let restored = Asked::Restore(Ok(()));
+        assert_eq!(
+            restores,
+            [(ms(0), inflight), (ms(1), inflight), (ms(2), restored)]
+        );
+        assert_eq!(facts.restored_at, Some(stop + ms(2)));
+        assert_eq!(
+            (facts.reset, facts.reset_refusal),
+            (Some(Reset::Restored), None)
+        );
+        assert_eq!(state.handed().map(|h| h.capped), Some(None));
+        assert_eq!(facts.first_frame_after, Some(Offset::After(handed - stop)));
+        let window = Some(SNAP.cwnd);
+        assert_eq!(
+            facts.cwnd_at_handoff, window,
+            "the window the restore wrote"
+        );
+        assert_eq!(facts.snapshot, Some(SNAP));
+        assert_eq!(facts.start.map(|g| g.ssthresh), Some(SNAP.ssthresh));
+        assert_eq!(facts.message_len, Some(MSG as usize));
+        assert!(facts.trials.is_some());
+    }
+
+    /// Ruling C4, item 2: the window follows the drain down. With what is in
+    /// flight falling two messages a tick, each lowering leaves the least of
+    /// the last one and what is in flight, never under the snapshot's; once
+    /// nothing is in flight the window is the snapshot's, and the restore
+    /// runs.
+    #[tokio::test(start_paused = true)]
+    async fn the_window_follows_the_drain() {
+        let (stand, state) = start(Stand {
+            inflight: AtomicU64::new(20 * MSG),
+            drain: 2 * MSG,
+            ..stand(Path::Instant)
+        })
+        .ends(End::Stopped(Stop::Budget))
+        .await;
+        let lowered: Vec<u32> = stand
+            .lowers()
+            .iter()
+            .map(|c| match c.asked {
+                Asked::Lower(Ok(lowered)) => lowered.after,
+                other => panic!("a lowering refused: {other:?}"),
+            })
+            .collect();
+        // The exit's at 20 messages in flight, then the loop's at 18, 16, ...
+        // and 2, which is under the snapshot's window.
+        let msg = MSG as u32;
+        let want: Vec<u32> = (1..=10)
+            .rev()
+            .map(|k| (2 * k * msg).max(SNAP.cwnd))
+            .collect();
+        assert_eq!(lowered, want);
+        assert!(lowered.windows(2).all(|w| w[1] <= w[0]), "{lowered:?}");
+        let calls = stand.calls();
+        let restored = calls
+            .iter()
+            .position(|c| c.asked == Asked::Restore(Ok(())))
+            .expect("the restore");
+        let last = Asked::Lower(Ok(Lowered {
+            before: 2 * 2 * msg,
+            after: SNAP.cwnd,
+        }));
+        assert_eq!(
+            calls[restored - 1].asked,
+            last,
+            "the snapshot's window, then"
+        );
+        assert_eq!(stand.cwnd.load(Ordering::SeqCst), SNAP.cwnd);
+        assert_eq!(state.facts().reset, Some(Reset::Restored));
+    }
+
+    /// Ruling C4, item 2: a lowering that finds the association's lock held
+    /// is tried again each tick, within `LOWER_WAIT`, the pacer on until it
+    /// ends. Held three ticks, it is written at the fourth, and the pacer
+    /// goes off at once; held past the bound, nothing is written and the
+    /// pacer goes off at the bound, which with the frame handed over is
+    /// `skipped_busy`. A session's end stops the retries after one try.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_lowering_is_tried_each_tick_within_its_bound() {
+        let busy = Asked::Lower(Err(RestoreRefusal::Busy));
+        // Take 4 is the third step's: the frame is handed over with the
+        // pacer on, and the train stops `ready`.
+        {
+            let s = Stand {
+                busy: AtomicU32::new(3),
+                ..stand(Path::Instant)
+            };
+            let (s, state) = start_handing_at(s, 4).ends(End::Stopped(Stop::Ready)).await;
+            let facts = state.facts();
+            let stop = facts.stop.expect("the stop").at;
+            let lowers: Vec<_> = s
+                .lowers()
+                .iter()
+                .map(|c| (c.at - stop, c.asked, c.pacer_on))
+                .collect();
+            let wrote = Asked::Lower(Ok(Lowered {
+                before: GROWN,
+                after: SNAP.cwnd,
+            }));
+            assert_eq!(
+                lowers,
+                [
+                    (ms(0), busy, true),
+                    (ms(1), busy, true),
+                    (ms(2), busy, true),
+                    (ms(3), wrote, true)
+                ]
+            );
+            assert_eq!(facts.unpaced_at, Some(stop + ms(3)), "off right after");
+            assert_eq!(
+                (facts.reset, facts.reset_refusal),
+                (Some(Reset::Lowered), None)
+            );
+        }
+        {
+            let s = Stand {
+                busy: AtomicU32::new(u32::MAX),
+                ..stand(Path::Instant)
+            };
+            let (s, state) = start_handing_at(s, 4).ends(End::Stopped(Stop::Ready)).await;
+            let facts = state.facts();
+            let stop = facts.stop.expect("the stop").at;
+            let lowers: Vec<_> = s
+                .lowers()
+                .iter()
+                .map(|c| (c.at - stop, c.asked, c.pacer_on))
+                .collect();
+            let want: Vec<_> = (0..=10).map(|k| (ms(k), busy, true)).collect();
+            assert_eq!(lowers, want, "one a tick, to the bound");
+            assert_eq!(
+                facts.unpaced_at,
+                Some(stop + LOWER_WAIT),
+                "off at the bound"
+            );
+            assert_eq!(facts.lowerings, 0, "nothing written");
+            assert_eq!(facts.exit_lowering, Some(Err(RestoreRefusal::Busy)));
+            assert_eq!(
+                (facts.reset, facts.reset_refusal),
+                (Some(Reset::SkippedBusy), Some(RestoreRefusal::Busy))
+            );
+            let grown = Some(GROWN);
+            assert_eq!(
+                facts.cwnd_at_handoff, grown,
+                "the train's window, at the off"
+            );
+        }
+        let rig = start(Stand {
+            busy: AtomicU32::new(u32::MAX),
+            ..stand(Path::Silent)
+        });
+        rig.until("the first write", rig.first_write()).await;
+        rig.session_end.cancel();
+        let (s, state) = rig.ends(End::SessionEnd).await;
+        let lowers = s.lowers();
+        assert_eq!(lowers.len(), 1, "a session's end has still tried once");
+        let facts = state.facts();
+        assert_eq!(facts.unpaced_at, Some(lowers[0].at));
+        assert_eq!(
+            (facts.reset, facts.reset_refusal),
+            (Some(Reset::NotTried), None)
+        );
+    }
+
+    /// The snapshot's wait races the token, the hand-off and its bound: a
+    /// lock held throughout ends `no_snapshot` at `NO_SNAPSHOT`, a gone
+    /// association `gone`, a hand-off in the wait `first_frame_first`, and a
+    /// session's end `session_end`, at once. In each the pacer never went on
+    /// and nothing was written. A snapshot that comes is taken once, before
+    /// the train's first write.
+    #[tokio::test(start_paused = true)]
+    async fn the_snapshot_is_bounded() {
+        let held = || Stand {
+            snap: SnapAs::Never,
+            ..stand(Path::Instant)
+        };
+        let mut ended = Vec::new();
+        {
+            let (s, state) = start(held()).ends(End::NoSnapshot).await;
+            let asked = s.calls()[0];
+            assert_eq!(asked.asked, Asked::Snapshot);
+            let after = state.exits()[0].at - asked.at;
+            assert_eq!(after, NO_SNAPSHOT, "at its bound");
+            ended.push((s, state));
+        }
+        let gone = Stand {
+            snap: SnapAs::Gone,
+            ..stand(Path::Instant)
+        };
+        ended.push(start(gone).ends(End::Gone).await);
+        let rig = start(held());
+        rig.until("the snapshot's wait", |r| !r.stand.calls().is_empty())
+            .await;
+        rig.state.handoff();
+        ended.push(rig.ends(End::FirstFrameFirst).await);
+        let rig = start(held());
+        rig.until("the snapshot's wait", |r| !r.stand.calls().is_empty())
+            .await;
+        rig.session_end.cancel();
+        let at = Instant::now();
+        ended.push(rig.ends(End::SessionEnd).await);
+        assert_eq!(Instant::now(), at, "at once");
+        for (s, state) in &ended {
+            let end = state.outcome();
+            assert_eq!(state.paced_at(), None, "{end:?}: the pacer never went on");
+            let wrote = (state.written(), s.sends.load(Ordering::SeqCst));
+            assert_eq!(wrote, (0, 0), "{end:?}");
+            assert_eq!(state.facts().snapshot, None, "{end:?}");
+            assert_eq!(s.calls().len(), 1, "{end:?}: the snapshot's call alone");
+        }
+        let (s, state) = start(stand(Path::Instant))
+            .ends(End::Stopped(Stop::Budget))
+            .await;
+        let calls = s.calls();
+        let snapshots = calls.iter().filter(|c| c.asked == Asked::Snapshot);
+        assert_eq!(snapshots.count(), 1, "one snapshot");
+        assert_eq!(calls[0].asked, Asked::Snapshot, "before any other call");
+        let found = state.facts().snapshot;
+        assert_eq!(found, Some(SNAP), "before the first write grew the window");
+    }
+
+    /// `cwnd_at_handoff`, the window the first frame meets at its release:
+    /// with the pacer on at the hand-off, the window at the exit's `off`,
+    /// which its lowering left; with the pacer off, the seam's own read; and
+    /// none without a hand-off before the task's end, after which a hand-off
+    /// records nothing. Beside it, the losses from the stop to the span's
+    /// end, and the span.
+    #[tokio::test(start_paused = true)]
+    async fn the_window_at_the_release_is_recorded() {
+        {
+            let rig = start(Stand {
+                inflight: AtomicU64::new(5 * MSG),
+                ..stand(Path::Silent)
+            });
+            rig.until("the first write", rig.first_write()).await;
+            rig.state.handoff();
+            let handed = rig.state.handed().expect("handed");
+            assert!(handed.capped.is_some(), "the pacer was on");
+            let (_, state) = rig.ends(End::Stopped(Stop::Ready)).await;
+            let facts = state.facts();
+            let lowered = Lowered {
+                before: GROWN,
+                after: 5 * MSG as u32,
+            };
+            assert_eq!(facts.exit_lowering, Some(Ok(lowered)));
+            let at_off = Some(lowered.after);
+            assert_eq!(facts.cwnd_at_handoff, at_off, "the window at the off");
+            let stop = facts.stop.expect("the stop").at;
+            assert!(handed.at <= stop, "the frame came first");
+            let first_frame = Some(Offset::between(stop, handed.at));
+            assert_eq!(facts.first_frame_after, first_frame);
+        }
+        {
+            let rig = start(stand(Path::Instant));
+            rig.until("the restore", |r| r.state.facts().restored_at.is_some())
+                .await;
+            // The window moved after the restore: the seam reads it as it is.
+            rig.stand.cwnd.store(7_777, Ordering::SeqCst);
+            rig.state.handoff();
+            let (_, state) = rig.ends(End::Stopped(Stop::Budget)).await;
+            assert_eq!(state.facts().cwnd_at_handoff, Some(7_777));
+            assert_eq!(state.handed().map(|h| h.capped), Some(None));
+        }
+        let rig = start(stand(Path::Silent));
+        rig.until("the exit", |r| r.state.outcome().is_some()).await;
+        rig.stand.fast_retransmits.fetch_add(2, Ordering::SeqCst);
+        rig.stand.t3_expiries.fetch_add(1, Ordering::SeqCst);
+        let (_, state) = rig.ends(End::Stopped(Stop::Deadline)).await;
+        let facts = state.facts();
+        assert_eq!(facts.reset, Some(Reset::Restored));
+        assert_eq!(facts.cwnd_at_handoff, None, "no hand-off");
+        assert_eq!(facts.first_frame_after, None);
+        assert_eq!(facts.losses_after_stop, Some((2, 1)), "from the stop on");
+        assert_eq!(facts.span, Some(SPAN), "the span's bound");
+        state.handoff();
+        let facts = state.facts();
+        let after_end = (facts.cwnd_at_handoff, facts.first_frame_after);
+        assert_eq!(after_end, (None, None), "a hand-off after the end");
     }
 
     async fn peer() -> Arc<RTCPeerConnection> {
@@ -2413,6 +3605,215 @@ mod tests {
                 }
             }
             assert!(broke.is_empty(), "{broke:?}");
+        }
+
+        fn counted(agent: &Association) -> Arc<Counted> {
+            Arc::new(Counted {
+                meters: SctpMeters::new(agent.delivery_clock(), agent.gauges()),
+                takes: AtomicU32::new(0),
+                window: AtomicU32::new(0),
+                cwnd: AtomicU32::new(0),
+            })
+        }
+
+        /// Ruling C4 on a real association, short: the first frame is handed
+        /// over while the train has bytes out, so the train stops `ready`,
+        /// and the exit lowers the window to what is in flight then, never
+        /// raising it, before the pacer goes off: `lowered`. The viewer's
+        /// acknowledgements are held from the hand-off on (a stall on the
+        /// agent's host), so what is in flight, and the window, stay as the
+        /// lowering left them while the cell reads the gauges. Its
+        /// assertions are outcomes, never wall-clock bounds. It takes 4a's
+        /// turn: no timed cell may run beside its peers.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_ready_stop_with_bytes_out_is_lowered() {
+            let _turn = crate::media_train::cells::TURN.lock().await;
+            #[cfg(target_os = "windows")]
+            crate::media_train::cells::keep_timer_resolution();
+            #[cfg(target_os = "windows")]
+            let _timer = crate::win_timer::TimerResolutionGuard::request_1ms();
+            let cell = Cell::ready_early(80, OpenPath::InitAck);
+            let slot = Arc::new(StallSlot::default());
+            let (a, b) =
+                shaped_link::shaped_stalled(cell.bps, cell.rtt / 2, cell.queue, Arc::clone(&slot));
+            let taken = Arc::new(AtomicU64::new(0));
+            let (agent, viewer) =
+                shaped_link::pair_opened(Arc::new(a), Arc::new(b), cell.window, cell.path, taken)
+                    .await;
+            let agent = Arc::new(agent);
+            let link = Shaped {
+                agent: Arc::clone(&agent),
+                meters: counted(&agent),
+                stall: None,
+            };
+            let state = Arc::new(ProbeState::default());
+            let session_end = CancellationToken::new();
+            let (life, _guard) = Lifetime::new(&session_end);
+            let task = tokio::spawn(run(link, Arc::clone(&state), life));
+            let first = loop {
+                if let Some(first) = state.first_write() {
+                    break first;
+                }
+                tokio::time::sleep(TICK).await;
+            };
+            tokio::time::sleep_until(first + cell.ready_after.expect("a first frame")).await;
+            slot.arm(HostStall {
+                from: std::time::Instant::now(),
+                len: ms(500),
+            });
+            state.handoff();
+            while state.outcome().is_none() {
+                tokio::time::sleep(TICK).await;
+            }
+            let held = agent.gauges().peek();
+            let end = tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .expect("the task ended")
+                .expect("the task did not panic");
+            let facts = state.facts();
+            let _ = agent.close().await;
+            let _ = viewer.close().await;
+            assert_eq!(end, End::Stopped(Stop::Ready));
+            let snap = facts.snapshot.expect("the snapshot");
+            let Some(Ok(lowered)) = facts.exit_lowering else {
+                panic!("the exit's lowering: {:?}", facts.exit_lowering);
+            };
+            assert!(
+                held.inflight_bytes > u64::from(snap.cwnd),
+                "bytes out past the window the train found: {held:?}"
+            );
+            let inflight = u32::try_from(held.inflight_bytes).unwrap_or(u32::MAX);
+            let bound = snap.cwnd.max(inflight).max(MTU);
+            assert_eq!(
+                lowered.after,
+                bound.min(lowered.before),
+                "{lowered:?} {held:?}"
+            );
+            assert!(lowered.after <= lowered.before, "never raised: {lowered:?}");
+            assert_eq!(held.cwnd, lowered.after, "nothing moved the window since");
+            let at_off = Some(lowered.after);
+            assert_eq!(facts.cwnd_at_handoff, at_off, "the window at the off");
+            assert_eq!(
+                (facts.reset, facts.reset_refusal),
+                (Some(Reset::Lowered), None)
+            );
+            let raised = (facts.lowerings, facts.restored_at);
+            assert_eq!(raised, (1, None), "the exit's lowering alone, no restore");
+        }
+
+        /// The restore on a cell, as the line will read it: the task's end,
+        /// its facts, and the association's window read again after the
+        /// restore. The first frame comes 100 ms after the restore.
+        async fn restore_on(name: &str, cell: &Cell) -> (End, Facts, Option<Windows>) {
+            let _turn = crate::media_train::cells::TURN.lock().await;
+            #[cfg(target_os = "windows")]
+            crate::media_train::cells::keep_timer_resolution();
+            #[cfg(target_os = "windows")]
+            let _timer = crate::win_timer::TimerResolutionGuard::request_1ms();
+            let (a, b) = shaped_link::shaped(cell.bps, cell.rtt / 2, cell.queue);
+            let taken = Arc::new(AtomicU64::new(0));
+            let (agent, viewer) =
+                shaped_link::pair_opened(Arc::new(a), Arc::new(b), cell.window, cell.path, taken)
+                    .await;
+            let agent = Arc::new(agent);
+            let link = Shaped {
+                agent: Arc::clone(&agent),
+                meters: counted(&agent),
+                stall: None,
+            };
+            let state = Arc::new(ProbeState::default());
+            let again = {
+                let state = Arc::clone(&state);
+                let windows = agent.windows();
+                tokio::spawn(async move {
+                    loop {
+                        if let Some(at) = state.facts().restored_at {
+                            let again = windows.snapshot().await;
+                            tokio::time::sleep_until(at + ms(100)).await;
+                            state.handoff();
+                            return again;
+                        }
+                        tokio::time::sleep(TICK).await;
+                    }
+                })
+            };
+            let session_end = CancellationToken::new();
+            let (life, _guard) = Lifetime::new(&session_end);
+            let end = run(link, Arc::clone(&state), life).await;
+            let facts = state.facts();
+            let again = if facts.restored_at.is_some() {
+                let read = tokio::time::timeout(Duration::from_secs(5), again).await;
+                read.ok().and_then(Result::ok).flatten()
+            } else {
+                again.abort();
+                None
+            };
+            let stop = facts.stop.map(|stop| stop.at);
+            let after_stop = |at: Option<Instant>| match (stop, at) {
+                (Some(stop), Some(at)) => format!("{} ms", at.duration_since(stop).as_millis()),
+                _ => "-".to_owned(),
+            };
+            let at_stop = facts.stop.and_then(|stop| stop.gauges);
+            println!(
+                "restore {name}: end {} ({}) reset {} refusal {} lowerings {} exit {:?}; \
+                 inflight_at_stop {} pending_at_stop {}; restored {} and the pacer off {} \
+                 after the stop; first frame after {:?}, cwnd_at_handoff {:?}; \
+                 snapshot {:?}, read again {:?}; losses_after_stop {:?}, span {:?}",
+                end.as_str(),
+                state.reading().map_or("-", |reading| reading.stop.as_str()),
+                facts.reset.map_or("-", Reset::as_str),
+                facts.reset_refusal.map_or("-", |r| r.as_str()),
+                facts.lowerings,
+                facts.exit_lowering,
+                at_stop.map_or(0, |g| g.inflight_bytes),
+                at_stop.map_or(0, |g| g.pending_bytes),
+                after_stop(facts.restored_at),
+                after_stop(facts.unpaced_at),
+                facts.first_frame_after,
+                facts.cwnd_at_handoff,
+                facts.snapshot,
+                again,
+                facts.losses_after_stop,
+                facts.span,
+            );
+            let _ = agent.close().await;
+            let _ = viewer.close().await;
+            (end, facts, again)
+        }
+
+        /// D35's case, measured (D44): a train that ends before the first
+        /// frame and drains is restored, and the association's window,
+        /// threshold and `partial_bytes_acked`, read again, are the
+        /// snapshot's.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+        async fn a_train_that_ends_first_and_drains_is_restored() {
+            let cell = Cell::grid(8_000_000, 80, OpenPath::InitAck);
+            let (end, facts, again) = restore_on("8 Mbit/s 80 ms path I", &cell).await;
+            assert!(
+                matches!(end, End::Stopped(stop) if stop != Stop::Ready),
+                "{end:?}"
+            );
+            assert_eq!(facts.reset, Some(Reset::Restored));
+            assert!(again.is_some(), "read again");
+            assert_eq!(again, facts.snapshot, "the snapshot, written back");
+        }
+
+        /// A `budget` stop with a window out: what is in flight at the stop
+        /// drains, the window lowered as it does, and the restore writes the
+        /// snapshot back once nothing is out (D44, measured).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+        async fn a_budget_stop_with_a_window_out_is_restored_after_it_drains() {
+            let cell = Cell::grid(50_000_000, 80, OpenPath::InitAck);
+            let (end, facts, again) = restore_on("50 Mbit/s 80 ms path I", &cell).await;
+            assert_eq!(end, End::Stopped(Stop::Budget));
+            let at_stop = facts.stop.and_then(|stop| stop.gauges);
+            let out = at_stop.map_or(0, |g| g.inflight_bytes);
+            assert!(out > 0, "a window out at the stop");
+            assert_eq!(facts.reset, Some(Reset::Restored));
+            assert!(again.is_some(), "read again");
+            assert_eq!(again, facts.snapshot, "the snapshot, written back");
         }
     }
 }

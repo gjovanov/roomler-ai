@@ -3142,34 +3142,39 @@ cargo test -p roomlerd --lib media_train::cells -- --ignored --skip shallow_buff
 
 FR-148 P0, step 4b (#3953). Step 4b runs the train in a real session, at its open, in
 nine steps. **Built so far, and run by no session**: the vendored handles onto the
-association's windows and pacer (4b-1, 4b-2) and the task (4b-3). Nothing a session sends,
-reads or logs changes until 4b-7 and 4b-8 start the task, behind a switch.
+association's windows and pacer (4b-1, 4b-2), the task (4b-3), and the task's side of the
+window: its snapshot, its lowering and its restore (4b-4's first part). Nothing a session
+sends, reads or logs changes until 4b-7 and 4b-8 start the task, behind a switch.
 
 #### The task and its ends
 
-**What runs.** `media_probe::run` (`agents/roomlerd/src/media_probe.rs:637`) runs one train
-beside a session. It reaches the association's handles, opens `rc-probe`, turns the pacer on,
-and steps the machine every millisecond (`TICK`, `:64`), as 4a's runner does: it writes
-what each step asks on `rc-probe`, as messages of the machine's length, and steers the pacer to
-each step's pace (`train`, `:684`). It ends at the first of the ends below. After its exit
-it waits out **the span**: from the train's first write until `rc-probe`'s buffered amount reads
-0, every byte it wrote acknowledged, or until twice D38's 2.5 s has passed (`SPAN`, `:70`;
-`settle`, `:797`). Only `stopped`, `yield`, `path_changed` and `send_timeout` wait it out:
-any other end closes it at once, and the token closes it at any of its waits. `ProbeState`
-(`:358`) carries the hand-off, the span and the outcome, for the pump and for 4b-6's fences.
+**What runs.** `media_probe::run` (`agents/roomlerd/src/media_probe.rs:974`) runs one train
+beside a session. It reaches the association's handles, opens `rc-probe`, takes the window's
+snapshot, turns the pacer on, and steps the machine every millisecond (`TICK`, `:81`), as
+4a's runner does: it writes what each step asks on `rc-probe`, as messages of the machine's
+length, and steers the pacer to each step's pace (`train`, `:1070`). It ends at the first of
+the ends below. After its exit it waits out **the span**: from the train's first write until
+`rc-probe`'s buffered amount reads 0, every byte it wrote acknowledged, or until twice D38's
+2.5 s has passed (`SPAN`, `:90`; `settle`, `:1211`). Only `stopped`, `yield`,
+`path_changed` and `send_timeout` wait it out, with the restore loop beside it (below): any
+other end closes it at once, and the token closes it at any of its waits. `ProbeState`
+(`:425`) carries the hand-off, the span, the outcome and the facts for the line, for
+the pump and for 4b-6's fences.
 
 **What it holds (R11).** The association's clock, gauges and pacer are atomics, and keep no
-association alive. Its window handle, which 4b-4 uses, is a `Weak`. `rc-probe` holds its
+association alive. Its window handle is a `Weak`, upgraded for each call on the window alone:
+the snapshot holds the association's state while it waits for the association's lock, within
+its bound, and the lowering and the restore never wait. `rc-probe` holds its
 transport as a `Weak`. And the task holds a `Weak` of the session's connection and one of its
-SCTP transport (`PeerLink`, `:288`). It upgrades the connection for one call, the
-creation of `rc-probe` (R2), inside the open's bound (`:329`); 4b-5 adds the two pair
+SCTP transport (`PeerLink`, `media_probe.rs:354`). It upgrades the connection for one call, the
+creation of `rc-probe` (R2), inside the open's bound (`:395`); 4b-5 adds the two pair
 reads. Each handle comes from the transport's accessors, which never wait
 (`crates/vendored/webrtc/src/sctp_transport/mod.rs:478`, `:486`, `:534`, `:545`): they answer
 `None` before the association exists or while `stop()` holds its slot, and the task asks again
 every tick, within `no_association`'s bound. The task never closes `rc-probe` and sets no handler
 on it: it stays open until the connection closes (ruling Q12).
 
-**Its lifetime (C8, ruling Q13).** `Lifetime::new` (`:132`) makes the task's token a
+**Its lifetime (C8, ruling Q13).** `Lifetime::new` (`media_probe.rs:161`) makes the task's token a
 child of the session's `session_end`, and hands the pump a guard that cancels it. So the
 session's stop, close or drop ends the task, and so does a pump that returns, is aborted or
 panics. Every wait races the token first, and so does every wait of the span. The pump threads
@@ -3182,11 +3187,12 @@ panics. Every wait races the token first, and so does every wait of the span. Th
 | `session_end` | `session_end` fired: the session's stop, close or drop | at the wait it fired in |
 | `pump_ended` | the pump's guard dropped | the same |
 | `send_failed` | a write erred: the channel or the association closed | — |
-| `send_timeout` | a write waited past what was left of D38's 2.5 s (`:767`) | the deadline's remainder |
-| `no_association` | the handles answered none | 5 s (`NO_ASSOCIATION`, `:66`) |
-| `no_channel` | `rc-probe` was refused, or did not open | 1 s (`NO_CHANNEL`, `:68`) |
+| `send_timeout` | a write waited past what was left of D38's 2.5 s (`media_probe.rs:1178`) | the deadline's remainder |
+| `no_association` | the handles answered none | 5 s (`NO_ASSOCIATION`, `media_probe.rs:83`) |
+| `no_channel` | `rc-probe` was refused, or did not open | 1 s (`NO_CHANNEL`, `media_probe.rs:85`) |
+| `no_snapshot` | the window's snapshot waited for the association's lock, which its read and write loops and its close hold | 100 ms (`NO_SNAPSHOT`, `media_probe.rs:88`) |
 | `path_changed` | the pair at the stop is not the start's (D31); 4b-5 reads it | one pair read, 100 ms (4b-5) |
-| `gone` | the session dropped its connection, or its transport is gone | the next tick |
+| `gone` | the session dropped its connection, or its transport is gone, or the snapshot found the association gone | the next tick |
 | `first_frame_first` | the first frame was handed over before the train wrote a byte: it writes nothing | the next tick |
 | (a panic) | the unwind drops `Pacing`, which turns the pacer off; nothing is recorded | — |
 
@@ -3199,7 +3205,10 @@ flowchart TD
   H -- "the connection dropped" --> G["gone"]
   H -- yes --> O{"rc-probe open within 1 s?"}
   O -- "refused, or not in 1 s" --> NC["no_channel"]
-  O -- yes --> P["the pacer on"]
+  O -- yes --> N{"the window's snapshot<br/>within 100 ms?"}
+  N -- "not in 100 ms" --> NS["no_snapshot"]
+  N -- "the association gone" --> G
+  N -- yes --> P["the pacer on"]
   P --> S["a step: the hand-off read,<br/>then the clock and the gauges"]
   S -- "a stop: delay, plateau, loss,<br/>budget, deadline, stall, ready" --> X
   S -- "write n" --> W["steer the pacer, then write each message<br/>within what is left of 2.5 s"]
@@ -3209,16 +3218,17 @@ flowchart TD
   W --> T["a tick"] --> S
   NA --> X
   NC --> X
+  NS --> X
   G --> X
   SF --> X
   ST --> X
-  X["the one exit: its work (4b-4: the window lowered),<br/>then Pacing dropped, the pacer off"] --> SP["the span: until rc-probe drains,<br/>or 5 s from the first write"]
+  X["the one exit: the stop read, the window lowered,<br/>then Pacing dropped, the pacer off"] --> SP["the span: until rc-probe drains,<br/>or 5 s from the first write;<br/>beside it, the restore loop"]
   K["session_end or the pump's guard,<br/>at any wait"] -.-> X
   F["the seam's hand-off:<br/>the pacer capped at what is in flight"] -.-> S
 ```
 
 **The hand-off (ruling C4).** At the seam the pump calls `ProbeState::handoff`
-(`:437`). It records the hand-off and its instant and, if the pacer is on, caps it at
+(`media_probe.rs:627`). It records the hand-off and its instant and, if the pacer is on, caps it at
 the bytes in flight now (the gauges' `inflight_bytes`), or at the train's cap where that is
 lower, with `PaceSwitch::steer`, which is lock-free. It never turns the pacer off and never
 takes the association's lock: the lock it takes is the state's, which no await holds. So the
@@ -3228,11 +3238,12 @@ while a write waits ends that wait at once, and the message is never queued: SCT
 small message at its last step, with no await after it
 (`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:355`). Called with the pacer off, after
 the exit or before the pacer went on, the seam writes nothing to it; called again, it writes
-nothing either.
+nothing either. With the pacer off the frame is released at the seam, and the same read of the
+gauges gives the window it meets (`cwnd_at_handoff`, below).
 
 **The cap is a minimum, whatever the interleaving.** Every write to the pacer, the task's and
-the seam's, is made under the state's one lock: the pacer on (`Paced::on`, `:591`), a step's
-steer (`Paced::steer`, `:615`), the seam's cap, and the pacer off (`off`, `:673`). The
+the seam's, is made under the state's one lock: the pacer on (`Paced::on`, `media_probe.rs:930`),
+a step's steer (`Paced::steer`, `:952`), the seam's cap, and the pacer off (`off`, `:1048`). The
 seam sets the hand-off under the same lock as its cap. A step reads the hand-off's flag without
 the lock, before it steps, so a step can read "not handed" just before the seam caps. But it
 steers under the lock and reads the hand-off again there, and after the seam's cap a step only
@@ -3241,9 +3252,10 @@ the least of; a steer after it can only lower it. So the cap after the seam is t
 train's and the seam's, and nothing the task does raises it.
 
 **One exit (ruling C4, item 3).** Every end but a panic leaves through `one_exit::exit`
-(`:648`): first the exit's work, where 4b-4 lowers the window (`work`, `:667`), then
-`Pacing` dropped, which turns the pacer off. The order is the code's, not a convention. Only
-`one_exit` can make, steer or drop the task's `Pacing` (`Paced`, `:579`), and `off` takes
+(`media_probe.rs:988`): first the stop's read, then the exit's work, which lowers the window
+(`work`, `:1017`; "The restore and the lowering", below), then `Pacing` dropped, which turns the
+pacer off. The order is the code's, not a convention. Only
+`one_exit` can make, steer or drop the task's `Pacing` (`Paced`, `:918`), and `off` takes
 the receipt that only `work` gives. The task never calls `Pacing::follow(None)`, which turns the
 pacer off at once: a stop goes to the exit like every other end.
 
@@ -3293,6 +3305,147 @@ It takes 4a's turn (`TURN`), as the two cells on a real pair do, and is run besi
 
 ```
 cargo test -p roomlerd --lib -- --include-ignored --nocapture --test-threads=1 media_probe::tests::beside_4a <4a's twelve cell names>
+```
+
+#### The restore and the lowering
+
+FR-148 P0, step 4b-4's first part (#3953): D35's restore, as ruling C4 amends it. The train
+grows the association's window while its pacer holds the sender: slow start adds
+`min(acked, cwnd)` at every SACK while chunks wait in the pending queue, so a train ends with a
+window several times the flight it let out (D66). A first frame written into that window would
+leave at once, at the sender's line rate, and once it is written the restore, which needs
+nothing pending or in flight, may never run. So the task hands the association back as it
+found it, or as near as the flight allows, and records what it did for the line, which 4b-4's
+second part writes.
+
+**The snapshot.** Once `rc-probe` is open, and before the pacer goes on, `train` takes the
+window's snapshot (`media_probe.rs:1123`): the congestion window, the slow start
+threshold and `partial_bytes_acked`, read under the association's lock (`WindowHandle::snapshot`,
+`crates/vendored/webrtc-sctp/src/association/windows.rs:113`). Nothing of the train's is sent
+yet, so it is the association as the train finds it, and its threshold is the line's
+`ssthresh_at_start`. The snapshot waits for the lock, so it races what every wait races: the
+token, the hand-off (`first_frame_first`) and its bound of 100 ms (`no_snapshot`). A snapshot
+that finds the association gone ends `gone`. None of these turns the pacer on. While it waits
+it holds the association's state; no other call of the task's does. The task keeps the
+snapshot and its handle as it keeps `rc-probe`, in its own frame (`Snapped`, handed from
+`train` to the exit and the span once the pacer is on), and the snapshot's three values in
+`ProbeState` for the line.
+
+**Lower first, then the pacer off (ruling C4, items 2 and 3).** The exit reads the stop, its
+instant and one read of the gauges (`note_stop`, `media_probe.rs:751`), then its work lowers
+the window toward the snapshot's, or to what is in flight where that is more, never below one
+MTU and never up (`WindowHandle::try_lower`,
+`crates/vendored/webrtc-sctp/src/association/windows.rs:183`; `work`, `media_probe.rs:1017`).
+With the window at what is in flight nothing leaves at once when the pacer goes off, and each
+SACK then lets out at most twice what it acknowledged, slow start's own pace. A lowering that
+finds the association's lock held is tried again each tick, within 10 ms (`LOWER_WAIT`,
+`media_probe.rs:93`); any other answer ends the work: written, fast recovery (whose loss
+response owns the window), or gone. A fired token ends the retries, so a session's end has
+still tried once. Until `off` the pacer stays on at the cap it had, the train's or the seam's.
+An end before the pacer's start lowers nothing: before the snapshot there is nothing to lower
+toward, and a hand-off between the snapshot and the pacer's start released the first frame at
+once, with nothing of the train's sent.
+
+**The restore loop (D35).** For the ends that drain (`stopped`, `yield`, `path_changed`,
+`send_timeout`), `follow` (`media_probe.rs:1272`) runs beside the span from the exit on, one
+try a tick (`ProbeState::restore`, `:794`):
+
+```mermaid
+flowchart TD
+  E["the exit: the stop read,<br/>the window lowered, the pacer off"] --> L{"the token, or the hand-off?"}
+  L -- "the token" --> GU["gave_up, the last refusal"]
+  L -- "the hand-off" --> HD["handed over: lowered,<br/>or skipped_busy"]
+  L -- "neither" --> B{"5 s after the stop?"}
+  B -- yes --> GU
+  B -- no --> TR["under the state's lock: try_restore,<br/>its gate, not handed, asked last"]
+  TR -- "written" --> RS["restored: wait for the hand-off,<br/>trying nothing, within the same 5 s"]
+  TR -- "gate" --> HD
+  TR -- "gone" --> GU
+  TR -- "busy, pending, inflight, recovery" --> LW["the refusal kept;<br/>try_lower: the window follows the drain down"]
+  LW --> TK["a tick, or the hand-off"] --> L
+```
+
+The span and the loop end on their own: the span when `rc-probe` drains, the loop at the
+hand-off, its bound or the token, and its restore only once every stream of the association has
+drained. So either can outlive the other, and the task ends once both have. After a restore the
+loop tries nothing more and waits on the hand-off's notify, within the same bound, so the line
+can time the first frame against the stop (D31). The ends that cut the span
+(`session_end`, `pump_ended`, `send_failed`, `gone`) run no loop and no wait: their `reset` is
+`not_tried`, and their exit still lowered the window if it could.
+
+**Under the state's lock.** Each write to the window, the exit's lowering and every try of the
+loop, is made under the state's lock, as every write to the pacer is, and the seam takes that
+lock to hand over. None waits: the vendored calls take the association's lock with `try_lock`,
+so no await holds the state's lock, and the seam waits at most for one such call. So a try of
+the loop either comes wholly before the hand-off or finds it and writes nothing. The exit's
+lowering is the one write that can follow a hand-off, at an end that came after it (`ready` is
+the usual one): the pacer was on, so the seam's cap holds the frame until `off`, and the
+lowering comes first. No write to the window comes after the first frame's release. The
+restore's gate, D35's third condition (not handed), is still asked last under the
+association's lock; under the state's lock it always agrees.
+
+| `reset` | When | `reset_refusal` |
+|---|---|---|
+| `restored` | the restore wrote the snapshot back before the hand-off | none |
+| `lowered` | the frame was handed over with no restore, and a lowering was written before its release: the `ready` case, the hand-off before the stop, is one | the restore's last refusal, or none if it was never tried |
+| `skipped_busy` | the frame was handed over with no restore and no lowering written before its release | the last refusal seen, the exit's lowering's or the restore's |
+| `gave_up` | the loop ended with neither: its bound, 5 s after the stop (`RESTORE_FOR`, `media_probe.rs:95`), the token, or the association gone | the last refusal, `gone` included |
+| `not_tried` | an end that cuts the span, after the first write: no loop ran | none |
+| none | an end before the first write: the skip line's | none |
+
+The *release* is when the first frame meets the window without the pacer: the hand-off itself
+with the pacer off, and the exit's `off` with it on, since the seam's cap holds the frame until
+then. `finish` (`media_probe.rs:865`) writes the word once the task has ended. A
+`RestoreRefusal::Gone` never changes the end (`gone` stays the session's: its connection,
+transport, handles or snapshot); it ends the loop, and it is the refusal.
+
+**What the task records (`Facts`, `media_probe.rs:463`).** Each fact is read with
+`ProbeState::facts` once `run` has returned; one the task never reached is `None`.
+
+| Fact | Recorded | For the line's |
+|---|---|---|
+| `snapshot`, `start` | with the snapshot, and one read of the gauges beside it | `ssthresh_at_start` (the snapshot's threshold); the open path and the peer's window at the start |
+| `message_len`, `trials` | after the train's start and after each step, so the stop's at any end | `message_len`, `trials` |
+| `stop` | at the exit's start, before the lowering: its instant and one read of the gauges | `inflight_at_stop`, `pending_at_stop`, and where `losses_after_stop` starts |
+| `exit_lowering`, `lowerings`, `last_lowered`, `unpaced_at`, `restored_at` | as each is written | the `reset`, and the times behind it |
+| `reset`, `reset_refusal` | at the task's end | `reset`, `reset_refusal` |
+| `cwnd_at_handoff` | at the release: the seam's own read with the pacer off; with it on, read under the state's lock as `off` turns it off | `cwnd_at_handoff` |
+| `first_frame_after` | the hand-off less the stop, signed: before the stop at `ready`; none without a hand-off before the task's end | `first_frame_after_ms` |
+| `losses_after_stop` | at the span's end, or its cut, less the stop's counts (`close_span`, `media_probe.rs:834`) | `losses_after_stop` |
+| `span` | the span's end less the first write | `span_ms` |
+
+The line's `written` stays `ProbeState::written`, the bytes the task's writes queued; nothing
+here counts them a second way.
+
+| Test | Shows |
+|---|---|
+| `media_probe::tests::the_restore_is_tried_every_tick_until_the_handoff` | a `budget` stop with bytes in flight: a restore try each tick from the stop, each refused `inflight` and followed by a lowering, until the hand-off, and none after it: `lowered`, `inflight` |
+| `…::the_restore_gives_up_at_its_bound` | in flight for good and no hand-off: the last try in the tick before its bound, 5 s after the stop, and the task ended at that bound: `gave_up`, `inflight` |
+| `…::every_end_lowers_before_the_pacer_goes_off` | each end after the pacer's start (the machine's four stops, `ready`, `session_end`, `pump_ended`, `send_failed`, `send_timeout`, `gone` mid-train, `first_frame_first` after the pacer's start): the exit's lowering is the first write to the window, made with the pacer on, then the pacer off. Each end before it (`no_association`, `no_channel` twice, `no_snapshot`, `gone` three ways, `first_frame_first` in each wait and between the snapshot and the pacer's start, `session_end` in the snapshot's): no lowering, the pacer never on |
+| `…::a_drained_stop_before_the_handoff_restores` | the drain, one try a tick, the restore at the third, then nothing tried until the hand-off, which ends the task: `restored`, the seam writing nothing to the pacer, `first_frame_after` the hand-off less the stop, `cwnd_at_handoff` the window the restore wrote |
+| `…::the_window_follows_the_drain` | in flight falling two messages a tick: each lowering leaves the least of the last and what is in flight, never under the snapshot's, and at the snapshot's window the restore runs |
+| `…::a_busy_lowering_is_tried_each_tick_within_its_bound` | a lock held three ticks: written at the fourth, the pacer off at once, `lowered`; held throughout: eleven tries, the pacer off at 10 ms with nothing written, `skipped_busy`, `busy`; a session's end: one try |
+| `…::the_snapshot_is_bounded` | a lock held throughout ends `no_snapshot` at 100 ms; a gone association `gone`; a hand-off in the wait `first_frame_first`; a session's end `session_end`, at once; none turns the pacer on or writes. A snapshot that comes is taken once, before the first write |
+| `…::the_window_at_the_release_is_recorded` | `cwnd_at_handoff` at the off with the pacer on, the seam's read with it off, none without a hand-off before the end; `losses_after_stop` and `span` beside it |
+| `…::beside_4a::a_ready_stop_with_bytes_out_is_lowered` | on `shaped_link`, the first frame at 300 ms with the viewer's acknowledgements held from then: `ready`, the window lowered to what is in flight, never raised, and the same window at the off: `lowered` |
+| `…::beside_4a::a_train_that_ends_first_and_drains_is_restored`, `…::a_budget_stop_with_a_window_out_is_restored_after_it_drains` | ignored, measurements (D44), below |
+
+**Measured (D44).** Each measurement runs the task on `shaped_link`, hands the first frame over
+100 ms after the restore, and reads the association's window again with a second snapshot. One
+run of each, on a Windows box:
+
+| Cell | The stop | At the stop | The exit's lowering | The restore | `first_frame_after`, `cwnd_at_handoff` | Read again |
+|---|---|---|---|---|---|---|
+| `a_train_that_ends_first_and_drains_is_restored`: 8 Mbit/s, 80 ms, path I | `delay` | 114,000 bytes in flight, none pending | 348,780 to 114,000 bytes, the pacer off within a millisecond of the stop | `restored`, 118 ms after the stop, after 48 lowerings | 219 ms; 4,380 | cwnd 4,380, ssthresh 1,048,576, `partial_bytes_acked` 0: the snapshot's |
+| `a_budget_stop_with_a_window_out_is_restored_after_it_drains`: 50 Mbit/s, 80 ms, path I | `budget` | 147,600 bytes in flight, 6,000 pending | 371,580 to 147,600 bytes, the pacer off within a millisecond of the stop | `restored`, 84 ms after the stop, after 32 lowerings | 186 ms; 4,380 | the snapshot's |
+
+In both, the train left a window two and a half to three times the flight it had out (D66), the
+exit cut it to that flight before the pacer went off, and the window followed the drain down to
+the snapshot's 4,380 bytes, where the restore wrote all three values back. Neither lost a chunk
+from the stop to the span's end (`losses_after_stop` 0 and 0). They take 4a's turn (`TURN`):
+
+```
+cargo test -p roomlerd --lib -- --include-ignored --nocapture --test-threads=1 a_train_that_ends_first_and_drains_is_restored a_budget_stop_with_a_window_out_is_restored_after_it_drains
 ```
 
 ## Path numbers and their provenance (FR-148 P0) — how each was obtained, and how old it is
