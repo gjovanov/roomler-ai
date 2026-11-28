@@ -1212,12 +1212,12 @@ sequenceDiagram
 (`agents/roomlerd/src/signaling.rs:5665`) hands the QUIC half to
 `terminate_quic_session` (`:6886`):
 
-- **with the flag**, `AgentQuicPeer::end` (`agents/roomlerd/src/tunnel/quic_peer.rs:639`):
-  the connection closes with application code `2` (`SESSION_END_CODE`, `:58`, reason
+- **with the flag**, `AgentQuicPeer::end` (`agents/roomlerd/src/tunnel/quic_peer.rs:660`):
+  the connection closes with application code `2` (`SESSION_END_CODE`, `:60`, reason
   `session ended`, distinct from a failed auth's `1`); then every flow stops, its two
   halves aborted, which drops its destination socket and its streams. The close goes
   first, so each flow's client reads the end as that close and never as a finished
-  stream (`SessionLink::end`, `:123`). The endpoint closes and the accept loop stops.
+  stream (`SessionLink::end`, `:125`). The endpoint closes and the accept loop stops.
   The endpoint's UDP socket, and on the relayed flavours the TURN allocation, go once
   the closed connection drains. A peer R3 parked and reclaimed is ended the same way;
 - **without it**, `AgentQuicPeer::close`, and the session's `SessionLink` is kept in
@@ -1226,17 +1226,17 @@ sequenceDiagram
   terminate with the flag that arrives after one without still reaches the session
   through it and ends it.
 
-A `SessionLink` (`agents/roomlerd/src/tunnel/quic_peer.rs:87`) holds a `Weak` to the
+A `SessionLink` (`agents/roomlerd/src/tunnel/quic_peer.rs:89`) holds a `Weak` to the
 connection and the stop every flow runs under (`run_flow_quic_until`,
 `crates/tunnel-core/src/forward.rs:777`, for TCP; a `select` for UDP,
 `agents/roomlerd/src/tunnel/acceptor.rs:519`), so a kept link holds no socket. A
 forward still waiting for its stream (`take_flow`,
-`agents/roomlerd/src/tunnel/quic_peer.rs:595` and `:608`) returns when the session
+`agents/roomlerd/src/tunnel/quic_peer.rs:616` and `:629`) returns when the session
 ends.
 
 **The reap.** A #1754 reap (`ReapSignal::QuicConnEnded`) goes through `reap_quic_peer`
 (`agents/roomlerd/src/signaling.rs:6918`, from the reap arm at `:3127`) to
-`AgentQuicPeer::reap` (`agents/roomlerd/src/tunnel/quic_peer.rs:651`): when the
+`AgentQuicPeer::reap` (`agents/roomlerd/src/tunnel/quic_peer.rs:672`): when the
 connection itself has ended (`close_reason()` is set), it ends the session as above.
 When the connection is still up, it only closes the peer and keeps the session's link.
 Since FR-158 P1 the accept loop ends only with its connection (#4501), so that branch is
