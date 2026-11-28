@@ -2106,13 +2106,16 @@ pub fn run(
                         // duplicates any handles it needs. The same holds for
                         // both spawns below.
                         crash_sweep::before_start(crash_sweep.as_ref()); // #3799
-                        let spawned = if env.is_empty() {
-                            unsafe { spawn_in_session(spawn_handle, &worker_exe, &spawn_args) }
-                        } else {
-                            unsafe {
+                        // A start that hands the switches on and fails is
+                        // followed by today's, in this same attempt, after the
+                        // sweep above: the worker must start.
+                        let spawned = tunnel_core::env::start_handing_on(
+                            &env,
+                            || unsafe {
                                 spawn_in_session_env(spawn_handle, &worker_exe, &spawn_args, &env)
-                            }
-                        };
+                            },
+                            || unsafe { spawn_in_session(spawn_handle, &worker_exe, &spawn_args) },
+                        );
                         match spawned {
                             Ok(p) => {
                                 tracing::info!(
@@ -3111,7 +3114,8 @@ fn worker_env(read: impl Fn(&str) -> Option<String>) -> Vec<(OsString, OsString)
 /// block, `CreateEnvironmentBlock`'s with `env` merged in by
 /// [`merge_env_block`], as [`spawn_into_job`] builds it. Keep the two in step.
 /// `spawn_in_session` itself is left as it was, so a service that hands nothing
-/// on starts its worker exactly as before.
+/// on starts its worker exactly as before, and so does one whose call here
+/// fails ([`tunnel_core::env::start_handing_on`]).
 ///
 /// # Safety
 /// As [`spawn_in_session`]: `token` must be a valid Win32 user token, alive

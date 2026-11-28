@@ -354,13 +354,28 @@ pub fn start_handing_on<P>(
     handing_on: impl FnOnce() -> anyhow::Result<P>,
     as_before: impl FnOnce() -> anyhow::Result<P>,
 ) -> anyhow::Result<P> {
-    // The seam: phase A's start, which gives a failed hand-on's error back to
-    // the supervisor, whose back-off then tries the same start again.
     if handed.is_empty() {
-        as_before()
-    } else {
-        handing_on()
+        return as_before();
     }
+    let e = match handing_on() {
+        Ok(started) => return Ok(started),
+        Err(e) => e,
+    };
+    let switches: Vec<String> = handed
+        .iter()
+        .map(|(name, value)| format!("{}={}", name.to_string_lossy(), value.to_string_lossy()))
+        .collect();
+    tracing::warn!(
+        error = %format!("{e:#}"),
+        switches = %switches.join(" "),
+        "FR-156 P1c: the worker could not be started with these switches handed on, so it is \
+         started as before, without them, and reads its own environment's instead. Where this \
+         service reads LIVE_WORK_PROOF off and the worker reads it on, this service's SSH server \
+         on port 2223 sends no keepalives while the worker counts a connection only while its \
+         client is heard, so an update can cut a quiet SYSTEM session. To make the two agree, \
+         set the switch in the machine environment too, or unset it in the service."
+    );
+    as_before()
 }
 
 /// OsString twin of [`node_env`] for reads that must tolerate non-Unicode
