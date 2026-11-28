@@ -584,8 +584,9 @@ impl Modules {
     /// Only jobs that are not leader-gated run. A leader-gated periodic job is
     /// logged as declared and not run: the host's only lease is the startup
     /// one, 120 s at boot, and a job that must run on one pod at a time needs a
-    /// lease it renews while it runs. #4448's `room-message-count-sweep` is
-    /// ungated: each of its writes is a compare on what it read.
+    /// lease it renews while it runs. #4448's `room-message-count-sweep` and
+    /// #4609's `room-member-count-sweep` are ungated: each of their writes is
+    /// a compare on what it read.
     pub fn spawn_periodic_jobs(&self) -> PeriodicJobs {
         PeriodicJobs::spawn(self.jobs())
     }

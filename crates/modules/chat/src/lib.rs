@@ -33,7 +33,7 @@ use roomler_ai_services::{
     GiphyService,
     dao::{
         file::FileDao, message::MessageDao, reaction::ReactionDao, room::RoomDao,
-        room_message_count::TICK,
+        room_member_count, room_message_count,
     },
 };
 use roomler_core::{
@@ -198,12 +198,15 @@ impl Module for ChatState {
     /// ([`member_count`]). Not leader-gated: every write compares the count
     /// it read, so a pass is right beside a live pod's joins and leaves and
     /// beside another pass, and a roll's last pod to boot passes after the
-    /// old code is gone. #4448: a room's message count, set to its live
-    /// messages ([`message_count`]) on the same grounds, begins a sweep at each
-    /// boot, and a periodic job on every pod finishes it and begins one again
-    /// each day.
+    /// old code is gone. #4609: a periodic job on every pod finishes a member
+    /// sweep a pass's cap or budget stopped, and begins one again each day, so
+    /// the count converges with no boot. #4448: a room's message count, set to
+    /// its live messages ([`message_count`]) on the same grounds, begins a
+    /// sweep at each boot, and a periodic job on every pod finishes it and
+    /// begins one again each day.
     fn jobs(&self) -> Vec<Job> {
         let members = self.clone();
+        let members_sweep = self.clone();
         let at_boot = self.clone();
         let sweep = self.clone();
         vec![
@@ -211,14 +214,28 @@ impl Module for ChatState {
                 let state = members.clone();
                 async move { member_count::repair(&state).await }
             }),
+            Job::every(
+                member_count::SWEEP_JOB,
+                room_member_count::TICK,
+                false,
+                move || {
+                    let state = members_sweep.clone();
+                    async move { member_count::tick(&state).await }
+                },
+            ),
             Job::at_startup(message_count::JOB, false, move || {
                 let state = at_boot.clone();
                 async move { message_count::at_boot(&state).await }
             }),
-            Job::every(message_count::SWEEP_JOB, TICK, false, move || {
-                let state = sweep.clone();
-                async move { message_count::tick(&state).await }
-            }),
+            Job::every(
+                message_count::SWEEP_JOB,
+                room_message_count::TICK,
+                false,
+                move || {
+                    let state = sweep.clone();
+                    async move { message_count::tick(&state).await }
+                },
+            ),
         ]
     }
 
