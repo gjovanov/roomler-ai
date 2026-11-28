@@ -5114,6 +5114,7 @@
     "rc:ready",
     "rc:terminate",
     "rc:agent.resume_window",
+    "rc:agent.handover",
     "rc:session.resumed",
     "rc:session.detached",
     "rc:pong",

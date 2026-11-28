@@ -356,7 +356,7 @@ connection that one lost packet only delays. No number refuses boot (a value tha
 fails the settings load, as it does for every number setting): a pod that will not start holds a
 roll. Both at 0 is the crate's default `ConnectionManager` with no outer timeout and no
 replacement, restored by a setting on the deployment and a restart, with no new image
-(`crates/config/src/settings.rs:1369-1381`). The boot line `Redis Pub/Sub publisher connected`
+(`crates/config/src/settings.rs:1385-1397`). The boot line `Redis Pub/Sub publisher connected`
 names the bounds in use, `response_timeout_ms` and `connection_timeout_ms` (0 is no bound), and
 `addr`, Redis's host and port (`crates/core/src/ws/redis_pubsub.rs:465-479`).
 
@@ -423,7 +423,7 @@ whatever its cause, and what heals a write applied behind a lost reply, or one t
 | Fan-out on `roomler:ws` (`crates/core/src/ws/dispatcher.rs:59`, `:87`, `:141`) | PUBLISH | logged; users on other pods miss that one event (at-most-once, never retried); the request that sent it still answers (a chat post: 200 in 3.0 s) | delivered: nothing to heal |
 | Online registry (`crates/core/src/ws/redis_pubsub.rs:110`, `:129`) | SADD + EXPIRE, SREM | logged; the 30 s heartbeat (`crates/api/src/state.rs:449`) writes it again | the 90 s TTL |
 | Push gate (`crates/core/src/notify.rs:39`) | EXISTS | read as offline: the web push (and a mention's email) is sent | — |
-| Agent presence (`crates/modules/fleet/src/socket.rs:482`, `:1024`, `:1097`, `:1101`; `presence.rs:281`) | SET EX 90, compare-DEL, EXISTS, MGET | logged; a teardown announces the device offline and the next sweep (≤ 30 s) corrects it; the sweep skips a cycle | the next heartbeat, or the 90 s TTL |
+| Agent presence (`crates/modules/fleet/src/socket.rs:488`, `:1030`, `:1103`, `:1107`; `presence.rs:281`) | SET EX 90, compare-DEL, EXISTS, MGET | logged; a teardown announces the device offline and the next sweep (≤ 30 s) corrects it; the sweep skips a cycle | the next heartbeat, or the 90 s TTL |
 | Cycle claims (`try_claim`, `redis_pubsub.rs:247`: alerts, org daily, stats rollup, presence sweep, ephemeral reaper, relay allowance, RC resume sweep, SaaS pulls) | SET NX EX | that pod skips the cycle | the claim is held and run by nobody until its TTL ends: one cycle (the org daily: that day's run, recomputed the next day) |
 | TURN usage dedupe (`crates/core/src/turn_bytes.rs:101`) | SET NX EX 7 d | warn, the total is not booked | **lasting**: that total is never booked |
 | Relay load baseline (`crates/core/src/relay_load.rs:521`) | advance_baseline (Lua) | logged, the poll goes on | **lasting**: that delta is never booked |

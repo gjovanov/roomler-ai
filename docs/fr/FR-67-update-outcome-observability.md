@@ -186,7 +186,7 @@ sequenceDiagram
 
 | Piece | Where |
 |---|---|
-| The word, per connection | `AgentCaps::update_mode` (`crates/remote_control/src/models.rs:471`); `UpdateRefusal` and `update_refusal()` (`:721`, `:1406`) |
+| The word, per connection | `AgentCaps::update_mode` (`crates/remote_control/src/models.rs:471`); `UpdateRefusal` and `update_refusal()` (`:721`, `:1418`) |
 | Computed from the two facts the `UpdateNow` arm checks (`agents/roomlerd/src/signaling.rs:5655`) | `updater::update_mode` (`agents/roomlerd/src/updater.rs:3368`): `primary_org` on a secondary enrollment, `off` when no trigger is installed (`:3339`), else `self` |
 | Stamped at **every** announcement | `stub_caps` (`agents/roomlerd/src/signaling.rs:7435`, `:7451`) |
 | Refused up front | `device_refusal` (`crates/modules/fleet/src/agent.rs:2345`): a 409 on one device (`:2399`), a `refused` row with its `refused_code` in a bulk (`:2540`) |
@@ -226,7 +226,7 @@ flowchart LR
 
 | Piece | Where |
 |---|---|
-| The two words, additive on `AgentCaps` | `last_install`, `crash_health` (`crates/remote_control/src/models.rs:483`, `:493`); `LastInstallWord` (`:2144`), `CrashHealth` (`:2214`), spellings locked by `the_health_word_spellings_are_locked` |
+| The two words, additive on `AgentCaps` | `last_install`, `crash_health` (`crates/remote_control/src/models.rs:483`, `:493`); `LastInstallWord` (`:2156`), `CrashHealth` (`:2226`), spellings locked by `the_health_word_spellings_are_locked` |
 | Read off the signalling loop, every 30 s and at once after a promotion or a settle | `health_words::start` (`agents/roomlerd/src/health_words.rs:95`), called by `run_cmd` (`agents/roomlerd/src/app.rs:5311`); the ladder read whole from the config (`config::read_crash_ladder`, `crates/agent-core/src/config.rs:2871`), the sentinels from every attention path (`notify::read_all_attention`, `crates/agent-core/src/notify.rs:213`) |
 | Stamped at every announcement, re-announced when a word changes | `stub_caps` (`agents/roomlerd/src/signaling.rs:7457`, `:7458`); the beat compares `Announced` whole (`:7423`) |
 | Stored with the caps and served as stored | `update_hello`, `update_capabilities` (`crates/services/src/dao/agent.rs:621`, `:607`); `caps_as_served` (`crates/modules/fleet/src/agent.rs:2966`) takes out `gui_worker` alone |

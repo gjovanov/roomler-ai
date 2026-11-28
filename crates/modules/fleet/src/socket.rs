@@ -271,6 +271,12 @@ pub async fn handle_agent_socket(
         let _ = registered_tx.try_send(ServerMsg::AgentResumeWindow { secs });
         info!(%agent_id, secs, claims = resume_claims.len(), "rc resume window announced");
     }
+    // FR-22 Part 5 — what this server accepts of the device's hand-over, for a
+    // device that asked. Silence reads as `off` on the device.
+    if let Some(say) = crate::handover::announcement(&state.settings.rc.control_ws_handover, &caps)
+    {
+        let _ = registered_tx.try_send(say);
+    }
     for session_id in &refused_claims {
         let _ = registered_tx.try_send(ServerMsg::Terminate {
             session_id: *session_id,

@@ -647,6 +647,19 @@ first, and the old socket only has to lose a race it starts with a head start.
    that is already open: no backoff (`agents/roomlerd/src/signaling.rs:1605`) and no dial.
 4. **Neither inside the first window:** today's two windows of 10 s decide, unchanged.
 
+**Both sides have a say, and what happens is the lower of the two.** The device's say is its
+`control_ws_handover` key. The server's is its `rc.control_ws_handover` setting, which it tells
+after the hello to a device that says the `ws-handover` verb (`rc:agent.handover {level}`; the
+code is in `docs/real-time.md`, § How an agent socket ended). A device dials no replacement on a
+connection whose server told it nothing. Two things rest on that:
+
+- A server that has never heard of the hand-over never sees a socket that closes before its
+  hello: an older server, a self-hosted one not yet updated, a stand-in control plane.
+- The fleet has a switch that needs no agent release and no change on any device: the setting at
+  `off`, which each device reads at its next connection. Remote configuration cannot be that
+  switch, because a device takes a pushed key only with its own opt-in on, and that is off by
+  default.
+
 Twice `T` is what makes the race fair. The replacement needed about three round trips of this path
 to get its answer, and the old socket needs one for a pong. Waiting twice `T` gives the old socket
 about six round trips, measured on this path at this moment, whatever its speed. A path throttled
@@ -696,7 +709,7 @@ flowchart TD
 | Phase | What ships | Switch | Done when |
 |---|---|---|---|
 | P5-0 | a connection that ends no longer waits for its tunnel peers' closes: they start together and go on in the background, which #3716 made safe | none: it removes a wait, and every close still completes | unit-locked, and read once on a host with a webrtc-dc tunnel up |
-| P5a, **shadow** | Server first: an upgrade that closes before its hello and names the probe as its reason logs at debug (today it is a WARN, `crates/modules/fleet/src/socket.rs:94`). Agent: the replacement dial on every MAJOR change, **always closed unused**. One log line per change, which reaches `agent_logs` like any other: `T`, when the old socket answered or how it ended, and whether the rule would have handed over | `control_ws_handover` = `off`, `shadow` (the default) or `act` | 7 days of fleet records, read against the bar in the criteria above |
+| P5a, **shadow** | Server first, in two steps: an upgrade that closes before its hello and names the probe as its reason logs at debug (today it is a WARN, `crates/modules/fleet/src/socket.rs:94`), and a device that says `ws-handover` is told the level the server accepts. Agent: it says the verb, and on a connection that was told `shadow` or more it dials the replacement on every MAJOR change, **always closed unused**. One log line per change, which reaches `agent_logs` like any other: `T`, when the old socket answered or how it ended, and whether the rule would have handed over | the lower of two: `control_ws_handover` on the device (`off` or `shadow`, the default; `act` comes with P5b) and `rc.control_ws_handover` on the server (`off`, `shadow`, the default, or `act`) | 7 days of fleet records, read against the bar in the criteria above |
 | P5b, the hand-over | the hello on the replacement, the kept sessions' resume on it, the count of wrong hand-overs and its hold | the same key = `act`, per device, pushed by remote config | RED, then GREEN, on the corporate-laptop class (the criteria above) |
 | P5c | `act` becomes the default | the key stays as the way back | a clean week on the fleet |
 
@@ -709,7 +722,8 @@ and counts what it would have done before it can move anything.
 - **A storm of dials.** It is one upgrade per MAJOR change per device, and netstate already damps
   MAJORs to one per cooldown window. `/ws` is outside the per-address request limiter
   (`crates/api/src/lib.rs:414`, `:427`), so an office whose route moves at once cannot spend the
-  budget its real reconnects need. Each upgrade costs the server one token check.
+  budget its real reconnects need. Each upgrade costs the server one token check. And the
+  server's setting at `off` ends it at each device's next connection.
 - **An answer that is not the origin's.** Only the upgrade's own answer makes the replacement
   ready. A front's 502 (`agents/roomlerd/src/ws_connect.rs:148`) or a proxy's page does not, and
   then nothing is handed over.
@@ -724,5 +738,6 @@ and counts what it would have done before it can move anything.
 - **Sessions.** FR-138 keeps them across the hand-over, as across any network-change exit. There
   is no hand-over on a connection that keeps none (`keeps_sessions()`,
   `agents/roomlerd/src/session_table.rs:1356`).
-- **The server.** Nothing new is asked of it. A hello on a second socket while the first is still
-  registered is what every reconnect after a half-open socket is today.
+- **The server.** The hand-over itself asks nothing new of it: a hello on a second socket while
+  the first is still registered is what every reconnect after a half-open socket is today. It is
+  asked for its say (above), and to read an unused probe's close as the expected end it is.

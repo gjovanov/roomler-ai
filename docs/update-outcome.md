@@ -360,7 +360,7 @@ sequenceDiagram
     Note over UI: a marker beside presence, never instead of it
 ```
 
-**`last_install`** (`LastInstallWord`, `crates/remote_control/src/models.rs:2144`;
+**`last_install`** (`LastInstallWord`, `crates/remote_control/src/models.rs:2156`;
 the field, `:483`):
 
 | Field | What it says | From |

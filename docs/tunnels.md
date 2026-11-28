@@ -1047,7 +1047,7 @@ control-socket drop or a terminate the other half sends does not (FR-158 keeps t
 sessions).
 
 The server says which it is on the frame. `rc:tunnel.terminate` carries an additive
-flag (`crates/remote_control/src/signaling.rs:3204`):
+flag (`crates/remote_control/src/signaling.rs:3220`):
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -1569,7 +1569,7 @@ enrolled under one name in one org send one hash, and the second lands on the fi
 row (#4479). The `instance_id` is the install's own. A row keeps the `machine_id` it was
 made with for good, because the client's overlay node is keyed by it, and it holds an
 `instance_id` once an FR-159 client has claimed it (`TunnelClient`,
-`crates/remote_control/src/models.rs:3806`). A row an FR-159 client creates takes its
+`crates/remote_control/src/models.rs:3818`). A row an FR-159 client creates takes its
 `instance_id` as its `machine_id` too (`create_row`, `routes/tunnel.rs:489`), so no legacy hash
 ever finds it.
 

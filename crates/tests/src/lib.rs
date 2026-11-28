@@ -89,6 +89,10 @@ mod agent_crash_tests;
 mod agent_e2e_tests;
 #[cfg(test)]
 mod agent_exec_tests;
+/// FR-22 Part 5 — the server tells a device that asks how far it accepts a
+/// control socket's hand-over, and tells no other device anything.
+#[cfg(test)]
+mod agent_handover_tests;
 #[cfg(test)]
 mod agent_presence_tests;
 /// FR-28 — the control socket's redial on the load balancer's 502, through the
