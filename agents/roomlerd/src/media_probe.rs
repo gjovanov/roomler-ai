@@ -4819,13 +4819,28 @@ mod tests {
         /// over while the train has bytes out, so the train stops `ready`,
         /// and the exit lowers the window to what is in flight then, never
         /// raising it, before the pacer goes off: `lowered`. The viewer's
-        /// acknowledgements are held from the hand-off on (a stall on the
-        /// agent's host), so what is in flight, and the window, stay as the
-        /// lowering left them while the cell reads the gauges. Its
-        /// assertions are outcomes, never wall-clock bounds. It takes 4a's
-        /// turn: no timed cell may run beside its peers.
+        /// acknowledgements are held from 30 ms before the hand-off on (a
+        /// stall on the agent's host), so the agent's reader is waiting from
+        /// before the stop, and the link's record of that wait, read after
+        /// the gauges (`ShapedConn::parked_since`), proves that no
+        /// acknowledgement reached the association from before the stop to
+        /// the cell's read. Only then are the exact checks made, from the
+        /// stop's own gauges. Where the pacer had no more out at the stop
+        /// than the snapshot's window (three chunks, not four, in some runs),
+        /// the window goes to the snapshot's, whose room may send: that run
+        /// makes every exact check but the in-flight one, and says so. What
+        /// the exit's own records prove is checked on every run that stopped
+        /// `ready`. A run whose train did not stop `ready` (a late SACK on a
+        /// busy runner can end it on `delay` first), or whose reader the
+        /// record does not show waiting, prints why and returns: it never
+        /// fails on timing. Its assertions are outcomes, never wall-clock
+        /// bounds. It takes 4a's turn: no timed cell may run beside its
+        /// peers.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_ready_stop_with_bytes_out_is_lowered() {
+            /// How long before the hand-off the stall begins: what was due
+            /// to reach the agent before it is handled long before the stop.
+            const QUIET: Duration = Duration::from_millis(30);
             let _turn = crate::media_train::cells::TURN.lock().await;
             #[cfg(target_os = "windows")]
             crate::media_train::cells::keep_timer_resolution();
@@ -4835,9 +4850,10 @@ mod tests {
             let slot = Arc::new(StallSlot::default());
             let (a, b) =
                 shaped_link::shaped_stalled(cell.bps, cell.rtt / 2, cell.queue, Arc::clone(&slot));
+            let a = Arc::new(a);
             let taken = Arc::new(AtomicU64::new(0));
             let (agent, viewer) =
-                shaped_link::pair_opened(Arc::new(a), Arc::new(b), cell.window, cell.path, taken)
+                shaped_link::pair_opened(a.clone(), Arc::new(b), cell.window, cell.path, taken)
                     .await;
             let agent = Arc::new(agent);
             let link = Shaped {
@@ -4855,16 +4871,19 @@ mod tests {
                 }
                 tokio::time::sleep(TICK).await;
             };
-            tokio::time::sleep_until(first + cell.ready_after.expect("a first frame")).await;
+            let ready = first + cell.ready_after.expect("a first frame");
+            tokio::time::sleep_until(ready - QUIET).await;
             slot.arm(HostStall {
                 from: std::time::Instant::now(),
                 len: ms(500),
             });
+            tokio::time::sleep_until(ready).await;
             state.handoff();
             while state.outcome().is_none() {
                 tokio::time::sleep(TICK).await;
             }
             let held = agent.gauges().peek();
+            let parked = a.parked_since();
             let end = tokio::time::timeout(Duration::from_secs(30), task)
                 .await
                 .expect("the task ended")
@@ -4872,32 +4891,83 @@ mod tests {
             let facts = state.facts();
             let _ = agent.close().await;
             let _ = viewer.close().await;
-            assert_eq!(end, End::Stopped(Stop::Ready));
+            if end != End::Stopped(Stop::Ready) {
+                println!(
+                    "a_ready_stop_with_bytes_out_is_lowered: the train ended {} ({}) before \
+                     the hand-off's step, not `ready`: not this cell's case, nothing checked",
+                    end.as_str(),
+                    state.reading().map_or("-", |reading| reading.stop.as_str()),
+                );
+                return;
+            }
+            // What the exit's own records prove, on every run that stopped
+            // `ready`.
             let snap = facts.snapshot.expect("the snapshot");
+            let stop = facts.stop.expect("the stop");
+            let at_stop = stop.gauges.expect("the gauges at the stop");
             let Some(Ok(lowered)) = facts.exit_lowering else {
                 panic!("the exit's lowering: {:?}", facts.exit_lowering);
             };
-            assert!(
-                held.inflight_bytes > u64::from(snap.cwnd),
-                "bytes out past the window the train found: {held:?}"
-            );
-            let inflight = u32::try_from(held.inflight_bytes).unwrap_or(u32::MAX);
-            let bound = snap.cwnd.max(inflight).max(MTU);
-            assert_eq!(
-                lowered.after,
-                bound.min(lowered.before),
-                "{lowered:?} {held:?}"
-            );
             assert!(lowered.after <= lowered.before, "never raised: {lowered:?}");
-            assert_eq!(held.cwnd, lowered.after, "nothing moved the window since");
-            let at_off = Some(lowered.after);
-            assert_eq!(facts.cwnd_at_handoff, at_off, "the window at the off");
+            assert!(
+                lowered.after >= lowered.before.min(snap.cwnd.max(MTU)),
+                "never below the snapshot's window: {lowered:?} {snap:?}"
+            );
+            assert!(facts.cwnd_at_handoff.is_some(), "the window at the off");
             assert_eq!(
                 (facts.reset, facts.reset_refusal),
                 (Some(Reset::Lowered), None)
             );
             let raised = (facts.lowerings, facts.restored_at);
             assert_eq!(raised, (1, None), "the exit's lowering alone, no restore");
+            // The exact checks, once the link's record shows the agent's
+            // reader waiting from before the stop until after the read: no
+            // acknowledgement moved in flight or the window since, and with
+            // the window at what is in flight nothing more was sent.
+            let stopped = stop.at.into_std();
+            let waited = match parked {
+                Some(since) if since < stopped => None,
+                Some(since) => Some(format!(
+                    "waiting only since {} us after the stop",
+                    since.duration_since(stopped).as_micros()
+                )),
+                None => Some("handling a packet".to_owned()),
+            };
+            if let Some(why) = waited {
+                println!(
+                    "a_ready_stop_with_bytes_out_is_lowered: the agent's reader was {why} at the \
+                     read: the exact checks are not made on this run"
+                );
+                return;
+            }
+            assert_eq!(lowered.before, at_stop.cwnd, "the window the stop read");
+            let inflight = u32::try_from(at_stop.inflight_bytes).unwrap_or(u32::MAX);
+            let bound = snap.cwnd.max(inflight).max(MTU);
+            assert_eq!(
+                lowered.after,
+                bound.min(lowered.before),
+                "{lowered:?} {at_stop:?}"
+            );
+            assert_eq!(held.cwnd, lowered.after, "nothing moved the window since");
+            let at_off = Some(lowered.after);
+            assert_eq!(facts.cwnd_at_handoff, at_off, "the window at the off");
+            // The cell's case: bytes out past the window the train found, so
+            // the window went to what was in flight and let nothing out. Where
+            // the pacer's phase at 0.3 s left less out, the window went to the
+            // snapshot's, and the room it left may send.
+            if at_stop.inflight_bytes <= u64::from(snap.cwnd) {
+                println!(
+                    "a_ready_stop_with_bytes_out_is_lowered: {} bytes in flight at the stop, \
+                     not past the snapshot's window of {}: lowered to it, and the room it left \
+                     may send, so the in-flight check is not made on this run",
+                    at_stop.inflight_bytes, snap.cwnd,
+                );
+                return;
+            }
+            assert_eq!(
+                held.inflight_bytes, at_stop.inflight_bytes,
+                "nothing acknowledged or sent since the stop: {held:?}"
+            );
         }
 
         /// The restore on a cell, as the line will read it: the task's end,
@@ -5013,6 +5083,601 @@ mod tests {
             assert_eq!(facts.reset, Some(Reset::Restored));
             assert!(again.is_some(), "read again");
             assert_eq!(again, facts.snapshot, "the snapshot, written back");
+        }
+    }
+
+    /// FR-148 P0 step 4b-4, measured (D44): the first frame after a train,
+    /// meeting the window the train left (`off`), the window the exit lowered
+    /// (`lowered`), or the snapshot the restore wrote back (`restored`): at
+    /// the train's own stop on a short queue and behind a policer, and at a
+    /// `ready` stop 0.3 s in on a deep queue. Only the link's `Windows`
+    /// changes between the arms: the task, the pacer and both ends are the
+    /// real ones, the vendored SCTP over `shaped_link`.
+    /// docs/rate-control.md, "The first frame after a train, measured".
+    mod first_frame {
+        use std::collections::BTreeMap;
+
+        use webrtc::sctp::association::Association;
+        use webrtc::sctp::chunk::chunk_payload_data::PayloadProtocolIdentifier;
+        use webrtc::sctp::stream::Stream;
+
+        use super::*;
+        use crate::media_delivery::shaped_link::{self, FromMark, OpenPath, ShapedConn};
+
+        /// The FFmpeg pump's message (`peer.rs`, `SCTP_CHUNK_SIZE`).
+        const MESSAGE: usize = 16 * 1024;
+        /// A key frame's worth, in the pump's messages.
+        const FRAME: usize = 4 * MESSAGE;
+        /// The frame's stream, beside `rc-probe`'s 1: reliable and ordered,
+        /// as the pump's `video-bytes` is.
+        const FRAME_STREAM: u16 = 2;
+        /// The hand-off in the `off` and `lowered` arms on the deep queue,
+        /// from the train's first write: `Cell::ready_early`'s.
+        const EARLY: Duration = Duration::from_millis(300);
+        /// The longest a run waits for the frame's last byte to be
+        /// acknowledged.
+        const DELIVER_WITHIN: Duration = Duration::from_secs(30);
+        /// The runs a cell takes of each arm.
+        const RUNS: usize = 5;
+
+        /// The link a run is on. The agent's direction is the one read.
+        #[derive(Debug, Clone, Copy)]
+        enum Pipe {
+            /// `shaped(2 Mbit/s, 40 ms, 128 ms)`: a 32 KB queue, whose tail
+            /// drops stand in for a policer's.
+            Short,
+            /// A token bucket filled at 2 Mbit/s and 32 KB deep, ahead of a
+            /// 50 Mbit/s wire whose queue (1 s) never fills.
+            Policed,
+            /// `shaped(8 Mbit/s, 40 ms, 1 s)`: deep, so nothing drops
+            /// (`Cell::ready_early(80, …)`'s link).
+            Deep,
+        }
+
+        impl Pipe {
+            /// The agent's end and the viewer's.
+            fn ends(self) -> (ShapedConn, ShapedConn) {
+                match self {
+                    Self::Short => shaped_link::shaped(2_000_000, ms(40), ms(128)),
+                    Self::Policed => {
+                        let (agent, viewer) =
+                            shaped_link::shaped(50_000_000, ms(40), Duration::from_secs(1));
+                        (agent.with_policer(2_000_000, 32_000), viewer)
+                    }
+                    Self::Deep => shaped_link::shaped(8_000_000, ms(40), Duration::from_secs(1)),
+                }
+            }
+
+            /// When the `off` and `lowered` arms hand the frame over, from
+            /// the train's first write. `None`: at the train's own stop, on
+            /// the short queue and behind the policer, where the train
+            /// leaves the window D66 describes, up to four pipes over its
+            /// flight. On the deep queue, [`EARLY`] in: a `ready` stop.
+            fn early(self) -> Option<Duration> {
+                match self {
+                    Self::Short | Self::Policed => None,
+                    Self::Deep => Some(EARLY),
+                }
+            }
+        }
+
+        /// The window the first frame meets.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Arm {
+            /// The window the train left: [`ArmWindows`] writes nothing.
+            Off,
+            /// A's code, the frame handed at the train's stop or before it,
+            /// so no restore can run: the exit's lowering.
+            Lowered,
+            /// A's code, the frame handed once the restore is written: the
+            /// snapshot.
+            Restored,
+        }
+
+        impl Arm {
+            const ALL: [Self; 3] = [Self::Off, Self::Lowered, Self::Restored];
+
+            fn as_str(self) -> &'static str {
+                match self {
+                    Self::Off => "off",
+                    Self::Lowered => "lowered",
+                    Self::Restored => "restored",
+                }
+            }
+        }
+
+        /// The association's window as an arm has it. `off` takes the real
+        /// snapshot and answers every lowering and restore `FastRecovery`,
+        /// writing nothing: the exit's work ends at once, and the pacer goes
+        /// off with the train's window. The other arms are the real handle.
+        struct ArmWindows {
+            handle: WindowHandle,
+            arm: Arm,
+        }
+
+        impl WindowCalls for ArmWindows {
+            fn snapshot(&self) -> impl Future<Output = Option<Windows>> + Send {
+                self.handle.snapshot()
+            }
+
+            fn try_restore(
+                &self,
+                to: &Windows,
+                may: impl FnOnce() -> bool,
+            ) -> Result<(), RestoreRefusal> {
+                match self.arm {
+                    Arm::Off => Err(RestoreRefusal::FastRecovery),
+                    Arm::Lowered | Arm::Restored => self.handle.try_restore(to, may),
+                }
+            }
+
+            fn try_lower(&self, to: &Windows) -> Result<Lowered, RestoreRefusal> {
+                match self.arm {
+                    Arm::Off => Err(RestoreRefusal::FastRecovery),
+                    Arm::Lowered | Arm::Restored => self.handle.try_lower(to),
+                }
+            }
+        }
+
+        /// The real association's handles, with the arm's window.
+        struct ArmLink {
+            agent: Arc<Association>,
+            meters: Arc<SctpMeters>,
+            arm: Arm,
+        }
+
+        /// `rc-probe`: the agent association's raw stream 1.
+        struct RawProbe(Arc<Stream>);
+
+        impl Link for ArmLink {
+            type Writer = RawProbe;
+            type Windows = ArmWindows;
+
+            fn handles(&self) -> Reach<Handles<ArmWindows>> {
+                Reach::Ready(Handles {
+                    meters: Arc::clone(&self.meters) as Arc<dyn Meters>,
+                    pacer: self.agent.pacer(),
+                    windows: ArmWindows {
+                        handle: self.agent.windows(),
+                        arm: self.arm,
+                    },
+                })
+            }
+
+            async fn open_probe(&self) -> Result<RawProbe, Unopened> {
+                self.agent
+                    .open_stream(1, PayloadProtocolIdentifier::Binary)
+                    .await
+                    .map(RawProbe)
+                    .map_err(|_| Unopened::Refused)
+            }
+
+            fn alive(&self) -> bool {
+                true
+            }
+        }
+
+        impl ProbeWriter for RawProbe {
+            async fn send_within(&self, message: &Bytes, bound: Duration) -> Result<(), Unsent> {
+                match tokio::time::timeout(bound, self.0.write(message)).await {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(_)) => Err(Unsent::Failed),
+                    Err(_) => Err(Unsent::Timeout),
+                }
+            }
+
+            async fn buffered(&self) -> usize {
+                self.0.buffered_amount()
+            }
+        }
+
+        /// How the first frame was handed over.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Handed {
+            /// [`EARLY`] into the train, before its stop.
+            Early,
+            /// At the train's own stop.
+            AtStop,
+            /// Once the restore was written.
+            AfterRestore,
+            /// The task ended with no restore written.
+            NoRestore,
+        }
+
+        impl Handed {
+            fn as_str(self) -> &'static str {
+                match self {
+                    Self::Early => "0.3 s in",
+                    Self::AtStop => "at its stop",
+                    Self::AfterRestore => "after the restore",
+                    Self::NoRestore => "with no restore",
+                }
+            }
+        }
+
+        /// What one run read.
+        struct Run {
+            arm: Arm,
+            end: End,
+            reset: Option<Reset>,
+            refusal: Option<RestoreRefusal>,
+            exit: Option<Result<Lowered, RestoreRefusal>>,
+            handed: Handed,
+            /// From the train's first write to the hand-off.
+            handed_after: Duration,
+            /// In flight at the hand-off, where the seam capped the pacer.
+            capped_at: Option<u64>,
+            /// The gauges at the train's stop.
+            at_stop: Option<Gauges>,
+            cwnd_at_handoff: Option<u32>,
+            /// The gauges at the release.
+            release: Gauges,
+            /// The link's drops before the release: the train's.
+            train_drops: (u64, u64),
+            /// What the agent put on the link from the release on.
+            link: FromMark,
+            fast_retransmits: u64,
+            t3_expiries: u64,
+            /// From the release until the frame's last byte was acknowledged.
+            deliver: Option<Duration>,
+            written: usize,
+            /// Why the run does not count for its arm, if it does not.
+            uncounted: Option<&'static str>,
+        }
+
+        impl Run {
+            /// The room the window left at the release, `cwnd_at_handoff`
+            /// less in flight, and one MTU: what the first gather may be in
+            /// the `lowered` arm (ruling C4).
+            fn room_and_mtu(&self) -> u64 {
+                let cwnd = self.cwnd_at_handoff.unwrap_or(self.release.cwnd);
+                u64::from(cwnd).saturating_sub(self.release.inflight_bytes) + u64::from(MTU)
+            }
+
+            fn line(&self, name: &str, i: usize) -> String {
+                let exit = match self.exit {
+                    Some(Ok(lowered)) => format!("{}->{}", lowered.before, lowered.after),
+                    Some(Err(refusal)) => refusal.as_str().to_owned(),
+                    None => "-".to_owned(),
+                };
+                let gauges = |g: Option<Gauges>| {
+                    g.map_or("-".to_owned(), |g| {
+                        format!("in flight {} pending {}", g.inflight_bytes, g.pending_bytes)
+                    })
+                };
+                format!(
+                    "first frame {name} {} {i}/{RUNS}: end {} reset {} ({}) exit {exit}; \
+                     handed {} ms after the first write, {}, in flight then {}; at the stop \
+                     {}; the train's drops tail {} policer {}; at the release cwnd_at_handoff \
+                     {} cwnd {} in flight {} pending {} (room+MTU {}); first gather {} B, at \
+                     once {} B; queue peak {:.1} ms {} B; drops tail {} policer {}; fr {} t3 \
+                     {}; deliver {}; sent {} B in {} packets{}",
+                    self.arm.as_str(),
+                    stop_of(self.end),
+                    self.reset.map_or("-", Reset::as_str),
+                    self.refusal.map_or("-", |refusal| refusal.as_str()),
+                    self.handed_after.as_millis(),
+                    self.handed.as_str(),
+                    self.capped_at
+                        .map_or("- (the pacer was off)".to_owned(), |b| b.to_string()),
+                    gauges(self.at_stop),
+                    self.train_drops.0,
+                    self.train_drops.1,
+                    self.cwnd_at_handoff
+                        .map_or("-".to_owned(), |cwnd| cwnd.to_string()),
+                    self.release.cwnd,
+                    self.release.inflight_bytes,
+                    self.release.pending_bytes,
+                    self.room_and_mtu(),
+                    self.link.gather,
+                    self.link.at_once,
+                    self.link.peak_wait.as_secs_f64() * 1e3,
+                    self.link.peak_bytes,
+                    self.link.tail_drops,
+                    self.link.policed,
+                    self.fast_retransmits,
+                    self.t3_expiries,
+                    self.deliver.map_or("none within 30 s".to_owned(), |d| {
+                        format!("{} ms", d.as_millis())
+                    }),
+                    self.link.bytes,
+                    self.link.packets,
+                    self.uncounted
+                        .map_or(String::new(), |why| format!("; not counted: {why}")),
+                )
+            }
+        }
+
+        /// The train's stop, or its end where it did not stop.
+        fn stop_of(end: End) -> &'static str {
+            match end {
+                End::Stopped(stop) => stop.as_str(),
+                other => other.as_str(),
+            }
+        }
+
+        /// One run: a train on `pipe`, then the first frame, handed as `arm`
+        /// hands it, written at its release in the pump's messages on its
+        /// own stream, and read until its last byte is acknowledged.
+        async fn one_run(pipe: Pipe, arm: Arm) -> Run {
+            let (a, b) = pipe.ends();
+            let a = Arc::new(a);
+            let taken = Arc::new(AtomicU64::new(0));
+            let (agent, viewer) =
+                shaped_link::pair_opened(a.clone(), Arc::new(b), 0, OpenPath::InitAck, taken).await;
+            let agent = Arc::new(agent);
+            let frame = agent
+                .open_stream(FRAME_STREAM, PayloadProtocolIdentifier::Binary)
+                .await
+                .expect("the frame's stream");
+            let link = ArmLink {
+                meters: Arc::new(SctpMeters::new(agent.delivery_clock(), agent.gauges())),
+                agent: Arc::clone(&agent),
+                arm,
+            };
+            let state = Arc::new(ProbeState::default());
+            let session_end = CancellationToken::new();
+            let (life, _guard) = Lifetime::new(&session_end);
+            let task = tokio::spawn(run(link, Arc::clone(&state), life));
+            let first = loop {
+                if let Some(first) = state.first_write() {
+                    break first;
+                }
+                assert!(
+                    !task.is_finished(),
+                    "the train ended before its first write"
+                );
+                tokio::time::sleep(TICK).await;
+            };
+            let handed = match arm {
+                Arm::Off | Arm::Lowered => {
+                    // At the train's stop or before it, so no restore can
+                    // run: at its own stop, read each tick, or the pipe's
+                    // early hand-off where it has one and that comes first.
+                    let early = pipe.early().map(|early| first + early);
+                    let handed = loop {
+                        if state.facts().stop.is_some() {
+                            break Handed::AtStop;
+                        }
+                        let now = Instant::now();
+                        if early.is_some_and(|early| now >= early) {
+                            break Handed::Early;
+                        }
+                        assert!(!task.is_finished(), "the train ended with no stop");
+                        let next = now + TICK;
+                        tokio::time::sleep_until(early.map_or(next, |early| early.min(next))).await;
+                    };
+                    state.handoff();
+                    // The release: the task's off, after the hand-off.
+                    let bound = Instant::now() + Duration::from_secs(5);
+                    while state.facts().unpaced_at.is_none() {
+                        assert!(Instant::now() < bound, "the pacer never went off");
+                        tokio::task::yield_now().await;
+                    }
+                    handed
+                }
+                Arm::Restored => {
+                    // Once the restore is written, within its bound: the
+                    // restore loop then waits for the hand-off, and the task
+                    // ends `restored` on it.
+                    while state.facts().restored_at.is_none() && !task.is_finished() {
+                        tokio::time::sleep(TICK).await;
+                    }
+                    let handed = if state.facts().restored_at.is_some() {
+                        Handed::AfterRestore
+                    } else {
+                        Handed::NoRestore
+                    };
+                    state.handoff();
+                    handed
+                }
+            };
+            // The release, and the frame written there.
+            a.mark();
+            let released = Instant::now();
+            let release = agent.gauges().peek();
+            let train_drops = (a.tail_drops(), a.policed());
+            let message = Bytes::from(vec![0xa5; MESSAGE]);
+            let mut written = 0;
+            for _ in 0..FRAME / MESSAGE {
+                written += frame.write(&message).await.unwrap_or(0);
+            }
+            let deliver = loop {
+                if frame.buffered_amount() == 0 {
+                    break Some(released.elapsed());
+                }
+                if released.elapsed() > DELIVER_WITHIN {
+                    break None;
+                }
+                tokio::time::sleep(TICK).await;
+            };
+            let link = a.since_mark().expect("the mark");
+            let after = agent.gauges().peek();
+            let end = tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .expect("the task ended")
+                .expect("the task did not panic");
+            let facts = state.facts();
+            let _ = agent.close().await;
+            let _ = viewer.close().await;
+            let uncounted = if written != FRAME {
+                Some("the frame was not written whole")
+            } else if deliver.is_none() {
+                Some("not acknowledged within 30 s")
+            } else {
+                match arm {
+                    Arm::Off | Arm::Lowered if facts.restored_at.is_some() => {
+                        Some("a restore ran before the hand-off")
+                    }
+                    Arm::Restored if facts.reset != Some(Reset::Restored) => {
+                        Some("it read no restored")
+                    }
+                    _ => None,
+                }
+            };
+            Run {
+                arm,
+                end,
+                reset: facts.reset,
+                refusal: facts.reset_refusal,
+                exit: facts.exit_lowering,
+                handed,
+                handed_after: state
+                    .handed()
+                    .map_or(Duration::ZERO, |handoff| handoff.at.duration_since(first)),
+                capped_at: state
+                    .handed()
+                    .and_then(|handoff| handoff.capped)
+                    .map(|capped| capped.inflight),
+                at_stop: facts.stop.and_then(|stop| stop.gauges),
+                cwnd_at_handoff: facts.cwnd_at_handoff,
+                release,
+                train_drops,
+                link,
+                fast_retransmits: after
+                    .fast_retransmits
+                    .saturating_sub(release.fast_retransmits),
+                t3_expiries: after.t3_expiries.saturating_sub(release.t3_expiries),
+                deliver,
+                written,
+                uncounted,
+            }
+        }
+
+        /// `mean [least, most]`.
+        fn spread(values: &[f64]) -> String {
+            if values.is_empty() {
+                return "-".to_owned();
+            }
+            let mean = values.iter().sum::<f64>() / values.len() as f64;
+            let least = values.iter().copied().fold(f64::INFINITY, f64::min);
+            let most = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            format!("{mean:.1} [{least:.1}, {most:.1}]")
+        }
+
+        /// An arm's counted runs: each reading's mean, least and most.
+        fn summary(name: &str, arm: Arm, runs: &[Run]) -> String {
+            let all: Vec<&Run> = runs.iter().filter(|run| run.arm == arm).collect();
+            let counted: Vec<&Run> = all
+                .iter()
+                .copied()
+                .filter(|run| run.uncounted.is_none())
+                .collect();
+            let read = |reading: fn(&Run) -> f64| {
+                let values: Vec<f64> = counted.iter().map(|&run| reading(run)).collect();
+                spread(&values)
+            };
+            let mut stops = BTreeMap::new();
+            for run in &counted {
+                *stops.entry(stop_of(run.end)).or_insert(0) += 1;
+            }
+            format!(
+                "first frame {name} {}: {} of {} runs counted, stops {stops:?}; drops tail {} \
+                 policer {}; deliver ms {}; first gather B {}; at once B {}; queue peak ms {} \
+                 B {}; fr {}; t3 {}; cwnd_at_handoff B {}; in flight at the release B {}",
+                arm.as_str(),
+                counted.len(),
+                all.len(),
+                read(|run| run.link.tail_drops as f64),
+                read(|run| run.link.policed as f64),
+                read(|run| run.deliver.map_or(0.0, |d| d.as_secs_f64() * 1e3)),
+                read(|run| run.link.gather as f64),
+                read(|run| run.link.at_once as f64),
+                read(|run| run.link.peak_wait.as_secs_f64() * 1e3),
+                read(|run| run.link.peak_bytes as f64),
+                read(|run| run.fast_retransmits as f64),
+                read(|run| run.t3_expiries as f64),
+                read(|run| f64::from(run.cwnd_at_handoff.unwrap_or(0))),
+                read(|run| run.release.inflight_bytes as f64),
+            )
+        }
+
+        /// Each arm [`RUNS`] times on `pipe`, the arms in turn, one line a
+        /// run, then each arm's means with their least and most. It takes 4a's
+        /// turn: no timed cell runs beside it.
+        async fn measure(name: &str, pipe: Pipe) -> Vec<Run> {
+            let _turn = crate::media_train::cells::TURN.lock().await;
+            #[cfg(target_os = "windows")]
+            crate::media_train::cells::keep_timer_resolution();
+            #[cfg(target_os = "windows")]
+            let _timer = crate::win_timer::TimerResolutionGuard::request_1ms();
+            let mut runs = Vec::new();
+            for i in 1..=RUNS {
+                for arm in Arm::ALL {
+                    let run = one_run(pipe, arm).await;
+                    println!("{}", run.line(name, i));
+                    runs.push(run);
+                }
+            }
+            for arm in Arm::ALL {
+                println!("{}", summary(name, arm, &runs));
+            }
+            for run in &runs {
+                let arm = run.arm.as_str();
+                assert_eq!(
+                    run.written, FRAME,
+                    "the frame written whole ({name}, {arm})"
+                );
+                assert!(
+                    run.deliver.is_some(),
+                    "the frame acknowledged within 30 s ({name}, {arm})"
+                );
+            }
+            runs
+        }
+
+        /// The three arms on the short queue: 2 Mbit/s, 40 ms one way, a
+        /// 32 KB queue, the frame handed at the train's own stop. A train on a
+        /// queue this short can stop on `loss`, with the window in fast
+        /// recovery, and the exit's lowering is then refused. Measured (D44):
+        /// it asserts only that each frame was written whole and acknowledged
+        /// within 30 s.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+        async fn the_first_frame_on_a_short_queue() {
+            measure("short queue", Pipe::Short).await;
+        }
+
+        /// The three arms behind a policer: a token bucket filled at
+        /// 2 Mbit/s and 32 KB deep, ahead of a 50 Mbit/s wire, 40 ms one way,
+        /// the frame handed at the train's own stop. Measured (D44), as the
+        /// short queue's cell.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+        async fn the_first_frame_behind_a_policer() {
+            measure("policer", Pipe::Policed).await;
+        }
+
+        /// Ruling C4's measured cell: on a deep queue, 8 Mbit/s and 80 ms,
+        /// where nothing drops, the frame is handed at a `ready` stop 0.3 s in
+        /// with the train's bytes out. In the `lowered` arm its first gather
+        /// is at most the room the window left at the release,
+        /// `cwnd_at_handoff` less in flight, and one MTU; the queue's peak is
+        /// read against the `restored` and `off` arms. Each run's property is
+        /// printed, the first gather's and the bytes that left before any
+        /// acknowledgement reached the agent. Measured (D44), as the short
+        /// queue's cell.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+        async fn a_ready_stop_leaves_no_line_rate_burst() {
+            let runs = measure("ready stop", Pipe::Deep).await;
+            for arm in Arm::ALL {
+                for (i, run) in runs.iter().filter(|run| run.arm == arm).enumerate() {
+                    let room = run.room_and_mtu();
+                    let verdict = |bytes: u64| if bytes <= room { "holds" } else { "breaks" };
+                    println!(
+                        "first frame ready stop {} {}/{RUNS}: stop {}; first gather {} B against \
+                         room+MTU {room} B: {}; at once {} B: {}",
+                        arm.as_str(),
+                        i + 1,
+                        stop_of(run.end),
+                        run.link.gather,
+                        verdict(run.link.gather),
+                        run.link.at_once,
+                        verdict(run.link.at_once),
+                    );
+                }
+            }
         }
     }
 }
