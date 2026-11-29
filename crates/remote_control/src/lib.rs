@@ -44,6 +44,9 @@ pub mod consent;
 pub mod derp_frame;
 pub mod derp_ticket;
 pub mod error;
+/// FR-22 Part 5 — how far a control socket's hand-over may go: the word the
+/// device's key, the server's setting and `rc:agent.handover` all hold.
+pub mod handover;
 pub mod models;
 pub mod permissions;
 pub mod serde_helpers;
