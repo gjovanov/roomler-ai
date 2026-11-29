@@ -605,10 +605,15 @@ fn run_dxgi_cadence() -> Result<()> {
                 }
             },
         }
-        // Mimic an encoder's ~60 fps poll. If frame returned Ok we
-        // don't sleep (consume backlog); on WouldBlock yield briefly.
-        if tick.elapsed() < Duration::from_millis(16) {
-            std::thread::sleep(Duration::from_millis(16) - tick.elapsed());
+        // Pace the loop like an encoder's ~60 fps poll, whatever the
+        // outcome: sleep what is left of the 16 ms tick, and not at all
+        // when the tick ran late. The clock is read once: checking one
+        // read and subtracting a second could panic ("overflow when
+        // subtracting durations") if a preemption between the two
+        // outlasted what was left of the tick (#4637).
+        let left = Duration::from_millis(16).saturating_sub(tick.elapsed());
+        if !left.is_zero() {
+            std::thread::sleep(left);
         }
     }
     let elapsed = start.elapsed();
