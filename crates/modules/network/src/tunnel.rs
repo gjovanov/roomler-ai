@@ -124,9 +124,9 @@ fn send_deadline(rc: &roomler_ai_config::RcSettings) -> Duration {
     rc.tunnel_send_deadline.unwrap_or(TUNNEL_SEND_DEADLINE)
 }
 
-/// How long the server's end of a tunnel client's socket gives the socket's
-/// write side to send what is queued, `rc:tunnel.revoked` last, and the close
-/// ([`WriteSide::end`]). Both are best-effort; the write side is then ended.
+/// How long the server's end gives a tunnel client's write side ([`WriteSide::end`]) to
+/// write the queue until it reads empty (`rc:tunnel.revoked` behind what was queued
+/// before it, not always last) and then the close. Both are best-effort; it is then ended.
 const END_CLOSE_WITHIN: Duration = Duration::from_secs(5);
 
 /// Drive a tunnel-client WS until either the client closes, the
@@ -935,27 +935,23 @@ async fn handle_tunnel_open(
     }
 
     // 3b. Defence-in-depth for an AGENT origin (P3b-2 Risk 7): refuse if
-    // the ORIGINATING agent's row is soft-deleted / quarantined. Its WS
-    // auth already gated it at connect and the Hub closes a deleted
-    // agent's socket, but re-checking at the origination entry point stops
-    // a mid-session quarantine from spawning a fresh tunnel. A tunnel-client
-    // origin is asked the tunnel-client admission rule by its socket's loop
-    // (`open_refusal`), which hands this function only an open the rule admits.
-    if let Principal::Agent(origin_id) = orig.principal {
-        let origin_ok = matches!(
-            state.fleet.agents.base.find_by_id(origin_id).await,
-            Ok(a) if a.deleted_at.is_none() && !matches!(a.status, AgentStatus::Quarantined)
-        );
-        if !origin_ok {
-            orig.reply(ServerMsg::Error {
-                session_id: None,
-                code: "origin_unavailable".into(),
-                message: "originating device is quarantined or deleted".into(),
-                open_nonce: open_nonce.clone(),
-            })
-            .await;
-            return None;
-        }
+    // the ORIGINATING device's own row refuses it (`agent_origin_refusal`).
+    // Its WS auth already gated it at connect, and an open it sends between
+    // its row's write and its daemon's stop on `rc:goodbye` must not spawn a
+    // fresh tunnel. A tunnel-client origin is asked the tunnel-client admission
+    // rule by its socket's loop (`open_refusal`), which hands this function
+    // only an open the rule admits.
+    if let Principal::Agent(origin_id) = orig.principal
+        && let Some((code, message)) = agent_origin_refusal(state, origin_id).await
+    {
+        orig.reply(ServerMsg::Error {
+            session_id: None,
+            code: code.into(),
+            message,
+            open_nonce: open_nonce.clone(),
+        })
+        .await;
+        return None;
     }
 
     // 3c. FR-137 S-B3 — an agent SESSION's grant (FR-90, parked) refuses the
@@ -1931,12 +1927,12 @@ async fn signal_end(
 /// tombstone is an answer), with the generation the socket was admitted at.
 /// One rule answers every path that asks whether a tunnel client may act, as
 /// step 3b of [`handle_tunnel_open`] does for an agent origin.
-/// - the rule refuses: `origin_revoked` and the rule's reason. The code names a
-///   revocation, as `rc:tunnel.revoked` does, so a client that sorts open
-///   errors reads it as permanent (`roomlerd`'s `permanent_session_error`
-///   stops on an error that names `revoked`).
-/// - the row cannot be read: `origin_lookup_failed`, which names none, so the
-///   open is retried: a database wobble never ends a healthy client's route.
+/// - the rule refuses: `origin_revoked` and the rule's reason. The clients'
+///   classifier, `tunnel_core::refusal::refused_for_good`, reads that code as
+///   it reads `rc:tunnel.revoked`, a refusal that cannot heal, comparing the
+///   code with `==`, never an error's text.
+/// - the row cannot be read: `origin_lookup_failed`, which the classifier does not
+///   name, so the open is retried: a database wobble never ends a healthy client's route.
 async fn open_refusal(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -1967,14 +1963,48 @@ async fn open_refusal(
     }
 }
 
+/// #4639 — step 3b of [`handle_tunnel_open`]: the answer to an `rc:tunnel.open`
+/// that a device sends over its own agent socket, as [`open_refusal`] is to a
+/// tunnel client's: `Some((code, message))` for the `rc:error` that refuses it,
+/// `None` to go on. The device's row is read for this open, deleted or not
+/// (`find_by_id`: a tombstone is an answer), and judged by fleet's one rule for
+/// a device, [`refusal_reason`](roomler_ai_mod_fleet::auth_agent::refusal_reason),
+/// which reads the deletion before the status.
+/// - the rule refuses: `origin_revoked` and the rule's reason, the code a refused
+///   tunnel client's open gets, which every client reads as a refusal that cannot
+///   heal (`tunnel_core::refusal::refused_for_good`).
+/// - the row cannot be read, a missing one included: `origin_lookup_failed`,
+///   which every client retries, so a database wobble never ends a healthy
+///   device's route. A row that is gone is a removed temporary device's: its
+///   removal deletes the row outright.
+async fn agent_origin_refusal(
+    state: &NetworkState,
+    origin_id: ObjectId,
+) -> Option<(&'static str, String)> {
+    match state.fleet.agents.base.find_by_id(origin_id).await {
+        Ok(origin) => {
+            let reason = roomler_ai_mod_fleet::auth_agent::refusal_reason(&origin)?;
+            info!(origin = %origin_id, reason, "tunnel open refused: the originating device's row refuses it");
+            Some(("origin_revoked", reason.to_string()))
+        }
+        Err(e) => {
+            warn!(origin = %origin_id, %e, "tunnel open refused: the originating device's row could not be read");
+            Some((
+                "origin_lookup_failed",
+                "originating device could not be read; retry the open".to_string(),
+            ))
+        }
+    }
+}
+
 /// Why a tunnel client's write side ended.
 #[derive(Debug, PartialEq, Eq)]
 enum WriteEnd {
     /// A write failed, or did not complete within the send deadline
     /// (`timed_out`): a lost link.
     Lost { timed_out: bool },
-    /// The server's end: what was queued and the close were written, or their
-    /// time ran out.
+    /// The server's end: what was queued and the close were written, or one of
+    /// those writes failed or ran out of time, and the rest were not made.
     Closed,
     /// Nothing can be queued any more: every sender has gone.
     QueueClosed,
@@ -2009,7 +2039,10 @@ where
         let frame = tokio::select! {
             biased;
             Some(done) = end.recv() => {
-                // What is queued, `rc:tunnel.revoked` last, then the close.
+                // The queue in order until it reads empty, then the close: what
+                // was queued before `rc:tunnel.revoked`, the revoked frame, then
+                // whatever another producer queued behind it by then. A failed
+                // write stops the drain, and no close follows it.
                 let mut written = true;
                 while written {
                     let Ok(msg) = queue.try_recv() else { break };
@@ -2073,9 +2106,13 @@ struct WriteSide {
 }
 
 impl WriteSide {
-    /// The server's end of the socket's write side: `revoked` is queued behind
-    /// what is queued, and the write side sends it all and then the close. It
-    /// is given `within` for that, and is then ended.
+    /// The server's end of the socket's write side. `revoked` is queued behind what
+    /// is queued, and then the end request is sent: the write side writes the queue
+    /// in order until it reads empty, and then the close. So `revoked` follows every
+    /// frame queued before it, and a frame another producer queues behind it before
+    /// the queue reads empty follows it. A keepalive Ping can go out until the end
+    /// request is taken, never after. All of it is given `within`; the write side is
+    /// then ended.
     async fn end(&self, queue: &mpsc::Sender<ServerMsg>, revoked: ServerMsg, within: Duration) {
         let (done, written) = oneshot::channel();
         let sent = async {
@@ -2098,8 +2135,9 @@ impl WriteSide {
 /// 1. the connection loop tells the held session's exit, if it answers within
 ///    `told_within` ([`signal_end`]); otherwise this tells it, through
 ///    `tell_exit`. [`exit_end`] tells it once, whoever gets there first;
-/// 2. the write side sends `revoked` behind what is queued, then the close,
-///    within `close_within` ([`WriteSide::end`]), and is then ended.
+/// 2. the write side writes `revoked` behind what was queued before it, then any
+///    frame queued behind it before the queue reads empty, then the close, within
+///    `close_within` ([`WriteSide::end`]), and is then ended.
 ///
 /// The loop, which selects on the write side, then ends the socket through
 /// its teardown, which drops the connection. Worst case, `told_within` +
@@ -2746,12 +2784,18 @@ pub fn ws_upgrade_tunnel_client(
         // three apply one rule, `tunnel_admission::refusal`, as the client's
         // HTTP routes do (`routes::tunnel::accepted_tunnel_client`).
         //
-        // ANY, deliberately (#1829): the tombstone is what this read is FOR
-        // — `deleted_at` below selects the typed `rc:tunnel.revoked` goodbye
-        // (close 4003, "re-enrol to revive") the CLI logs and stops on. A
+        // ANY, deliberately (#1829): the tombstone is what this read is FOR.
+        // A deleted row is refused below as every row the rule refuses is,
+        // with the typed `rc:tunnel.revoked` goodbye before close 4003, and
+        // the commands that hold this socket, `roomler forward` and `roomler
+        // socks5` (with `--agent` or as the mesh), stop on it with exit 7. A
         // LIVE lookup would turn a removal into the `Err` arm's frameless
-        // `return`, and the CLI would reconnect forever against what reads
-        // as a network fault.
+        // `return`, which they retry as a lost link, forever. A daemon route
+        // never holds this socket: it rides its device's agent socket, its
+        // open is answered from the device's own row (step 3b of
+        // `handle_tunnel_open`), and a flow refused there `origin_revoked`
+        // stops and starts again at the daemon's next control socket the
+        // server accepts.
         let client = match state
             .tunnel_clients
             .find_any_in_tenant(tenant_id, tunnel_client_id)
@@ -3918,10 +3962,10 @@ mod tests {
     /// lines). The tunnel client prints an open error as `{code}: {message}`
     /// and the tunnel audit stores a forward's reject reason, so each names
     /// the device, never an "agent"; the codes are wire names and stay. The
-    /// daemon's supervisor reads an open error by its code (`cross_tenant`),
-    /// and a forward's reason must never read as the client's session-death
-    /// signal (`is_session_gone_reject`). `roomler ssh` and the web app print
-    /// the SSH route's refusals.
+    /// clients' classifier reads an open error by its code (`origin_revoked`,
+    /// `cross_tenant`), and a forward's reason must never read as the client's
+    /// session-death signal (`is_session_gone_reject`). `roomler ssh` and the web
+    /// app print the SSH route's refusals.
     #[test]
     fn network_refusals_say_device_not_agent() {
         use roomler_ai_remote_control::signaling::{
@@ -3939,7 +3983,7 @@ mod tests {
                     "\"device belongs to a different tenant\"",
                     "\"device is quarantined or deleted\"",
                     "\"device is homed on another pod; re-dial and retry\"",
-                    "\"originating device is quarantined or deleted\"",
+                    "\"originating device could not be read; retry the open\"",
                     "\"device row vanished\"",
                     "\"device unreachable: {e}\"",
                 ],
