@@ -305,6 +305,27 @@ impl SocketBudget {
     /// oldest socket with no work yet is ended (`act`) or marked (`shadow`),
     /// and never the one let in here.
     pub fn admit(&self, role: Role, identity: ObjectId, policy: Policy) -> Option<Permit> {
+        self.admit_as(role, identity, policy, false)
+    }
+
+    /// [`admit`](Self::admit) for a socket that carries work from its first
+    /// frame: a role with no hello to wait for. It is counted, it never
+    /// waits, and so no number is held against it.
+    ///
+    /// Not `admit` followed by [`Permit::working`]: between the two the
+    /// socket would have waited, and every identity's hour would read as
+    /// one waiting socket that never was.
+    pub fn admit_working(&self, role: Role, identity: ObjectId) -> Option<Permit> {
+        self.admit_as(role, identity, Policy::COUNTED, true)
+    }
+
+    fn admit_as(
+        &self,
+        role: Role,
+        identity: ObjectId,
+        policy: Policy,
+        working: bool,
+    ) -> Option<Permit> {
         let level = self.0.level;
         if level == Level::Off {
             return None;
@@ -326,12 +347,15 @@ impl SocketBudget {
                 numbers,
                 ..
             } = &mut *table;
-            numbers[r] = policy.waiting_at_most.map(count);
+            // A socket let in at work says nothing about its role's number.
+            if !working {
+                numbers[r] = policy.waiting_at_most.map(count);
+            }
             let slots = held.entry(key).or_default();
             slots.push(Slot {
                 id,
                 since: Instant::now(),
-                working: false,
+                working,
                 ending: false,
                 marked: false,
                 end: end.clone(),
@@ -881,6 +905,58 @@ mod tests {
         assert_eq!(ended(&held), [false; 40]);
         let now = budget.gauges(Role::Person);
         assert_eq!((now.sockets, now.most, now.ended_total), (40, 40, 0));
+    }
+
+    #[test]
+    fn a_socket_let_in_at_work_is_counted_and_never_waits() {
+        let budget = SocketBudget::starting_at(Level::Act, 0);
+        let (person, device) = (who(), who());
+        let held: Vec<Permit> = (0..3)
+            .map(|_| {
+                budget
+                    .admit_working(Role::Person, person)
+                    .expect("a permit")
+            })
+            .collect();
+        let now = budget.gauges(Role::Person);
+        assert_eq!(
+            (now.sockets, now.most, now.waiting, now.most_waiting),
+            (3, 3, 0, 0)
+        );
+        // Called working again, it changes nothing and counts nothing.
+        held[0].working();
+        assert_eq!(budget.gauges(Role::Person).would_end_then_worked_total, 0);
+        assert_eq!(ended(&held), [false; 3]);
+
+        // It says nothing about its role's number, and takes no place among
+        // the sockets that wait.
+        let waiting = let_in(&budget, Role::Device, device, Policy::waiting_at_most(1), 1);
+        let at_work = budget
+            .admit_working(Role::Device, device)
+            .expect("a permit");
+        assert_eq!(ended(&waiting), [false]);
+        assert!(!at_work.is_ended());
+
+        let hour = budget.take_hour(3_600_000);
+        assert_eq!(
+            (hour.person.most, hour.person.most_waiting),
+            (3, 0),
+            "three held, none of them waiting"
+        );
+        assert_eq!(hour.person.peaks, [0, 0, 1, 0, 0, 0]);
+        assert_eq!(hour.person.waiting_peaks, [0; 6]);
+        assert_eq!(hour.person.number, None);
+        assert_eq!(
+            (
+                hour.device.most,
+                hour.device.most_waiting,
+                hour.device.number
+            ),
+            (2, 1, Some(1))
+        );
+
+        let off = SocketBudget::new(Level::Off);
+        assert!(off.admit_working(Role::Person, who()).is_none());
     }
 
     #[test]

@@ -23,9 +23,12 @@
 //
 // What it prints for each role:
 //   - identity-hours by peak, in the record's buckets, and the most one identity held;
-//   - the same for sockets with no work yet, which is what a number is measured against;
-//   - how many identity-hours a number of 1, 2, 4, 8 or 16 would have been over (the
-//     buckets' tops, so each is exact), and the least of them nothing was over;
+//   - in how many identity-hours a number of 1, 2, 4, 8 or 16 would have been passed,
+//     counting every socket (the buckets' tops, so each count is exact);
+//   - the same two for sockets with no work yet, a device's before its hello, which is
+//     what a device's number is measured against, and the least of the five numbers
+//     that no identity passed. A role whose sockets carry work from their first frame
+//     has none, and one line says so;
 //   - the budget's own counts under the number in force: would end, and of those how
 //     many then went on to carry work, which a number must not cause; ended; the
 //     youngest socket it ended or marked.
@@ -169,11 +172,17 @@ function fold(rows, window, perHour) {
       return;
     }
     const buckets = (a) => BUCKETS.map((b, i) => b + '=' + a[i]).join(' ');
+    const overs = (a) => NUMBERS.map((n) => n + ': ' + over(a, n)).join(', ');
     out.push(role + ': ' + t.identities + ' identity-hours; peak ' + buckets(t.peaks) + '; most ' + t.most);
-    out.push(role + ': with no work yet, peak ' + buckets(t.waiting) + '; most ' + t.most_waiting);
-    out.push(role + ': identity-hours over a number of ' + NUMBERS.map((n) => n + ': ' + over(t.waiting, n)).join(', '));
-    const least = NUMBERS.find((n) => over(t.waiting, n) === 0);
-    out.push(role + ': the least of those numbers nothing was over: ' + (least === undefined ? 'none, a peak was over 16' : least));
+    out.push(role + ': identity-hours over a number of ' + overs(t.peaks) + ' (all its sockets)');
+    if (t.most_waiting === 0) {
+      out.push(role + ': no socket was held with no work yet');
+    } else {
+      out.push(role + ': with no work yet, peak ' + buckets(t.waiting) + '; most ' + t.most_waiting);
+      out.push(role + ': identity-hours over a number of ' + overs(t.waiting) + ' (sockets with no work yet)');
+      const least = NUMBERS.find((n) => over(t.waiting, n) === 0);
+      out.push(role + ': the least of those numbers no identity passed with no work yet: ' + (least === undefined ? 'none, a peak was over 16' : least));
+    }
     out.push(role + ': number in force ' + said(numbers) + ' (records); would end ' + t.would_end + ', then worked ' + t.would_end_then_worked + '; ended ' + t.ended + ', then worked ' + t.ended_then_worked + '; youngest ' + (t.youngest === null ? '-' : t.youngest + ' ms'));
   });
   if (perHour) {
@@ -240,12 +249,13 @@ function role(number, ids, peaks, most, waiting, mostWaiting, wouldEnd, thenWork
 const NOBODY = () => role(null, 0, [0, 0, 0, 0, 0, 0], 0, [0, 0, 0, 0, 0, 0], 0);
 // [pod, process, hour, from and to (ms from the hour's start), roles]
 const RECORDS = [
-  ['pod-a-address', 'e1', 0, 20 * MIN, 60 * MIN + 5000, { device: role(4, 10, [7, 2, 1, 0, 0, 0], 3, [8, 1, 1, 0, 0, 0], 3), person: role(null, 5, [4, 0, 1, 0, 0, 0], 4, [5, 0, 0, 0, 0, 0], 1) }],
+  // A person's sockets carry work from their first frame: none of them ever waits.
+  ['pod-a-address', 'e1', 0, 20 * MIN, 60 * MIN + 5000, { device: role(4, 10, [7, 2, 1, 0, 0, 0], 3, [8, 1, 1, 0, 0, 0], 3), person: role(null, 5, [4, 0, 1, 0, 0, 0], 4, [0, 0, 0, 0, 0, 0], 0) }],
   // A pod that stopped inside the hour, and the process after it: two records of one hour.
   ['pod-b-address', 'e2', 0, 10000, 40 * MIN, { device: role(4, 3, [3, 0, 0, 0, 0, 0], 1, [3, 0, 0, 0, 0, 0], 1) }],
   ['pod-b-address', 'e3', 0, 40 * MIN + 30000, 60 * MIN + 4000, { device: role(4, 4, [2, 1, 0, 0, 0, 1], 20, [3, 0, 0, 0, 0, 1], 18, 14, 0, 40) }],
   ['pod-a-address', 'e1', 1, 5000, 60 * MIN + 2000, { device: role(4, 12, [9, 2, 0, 1, 0, 0], 6, [10, 1, 0, 1, 0, 0], 6, 2, 1, 1500) }],
-  ['pod-b-address', 'e3', 1, 4000, 60 * MIN + 1000, { device: role(4, 4, [4, 0, 0, 0, 0, 0], 1, [4, 0, 0, 0, 0, 0], 1), relay: role(null, 2, [2, 0, 0, 0, 0, 0], 1, [2, 0, 0, 0, 0, 0], 1) }],
+  ['pod-b-address', 'e3', 1, 4000, 60 * MIN + 1000, { device: role(4, 4, [4, 0, 0, 0, 0, 0], 1, [4, 0, 0, 0, 0, 0], 1), relay: role(null, 2, [2, 0, 0, 0, 0, 0], 1, [0, 0, 0, 0, 0, 0], 0) }],
   // Hour 2 is missing for pod a.
   ['pod-a-address', 'e1', 3, 1000, 60 * MIN + 3000, { device: role(4, 9, [9, 0, 0, 0, 0, 0], 1, [9, 0, 0, 0, 0, 0], 1) }],
 ];
@@ -300,25 +310,31 @@ function selfTest() {
     'pod-1: 3 of 4 hour(s) from its first record (2026-12-01T10:00Z) to its last (2026-12-01T13:00Z), 1 missing; 2.7 h counted; 1 process(es)',
     'pod-2: 2 of 2 hour(s) from its first record (2026-12-01T10:00Z) to its last (2026-12-01T11:00Z), 0 missing; 2.0 h counted; 2 process(es)',
     'device: 42 identity-hours; peak 1=34 2=5 3-4=1 5-8=1 9-16=0 17+=1; most 20',
+    'device: identity-hours over a number of 1: 8, 2: 3, 4: 2, 8: 1, 16: 1 (all its sockets)',
     'device: with no work yet, peak 1=37 2=2 3-4=1 5-8=1 9-16=0 17+=1; most 18',
-    'device: identity-hours over a number of 1: 5, 2: 3, 4: 2, 8: 1, 16: 1',
-    'device: the least of those numbers nothing was over: none, a peak was over 16',
+    'device: identity-hours over a number of 1: 5, 2: 3, 4: 2, 8: 1, 16: 1 (sockets with no work yet)',
+    'device: the least of those numbers no identity passed with no work yet: none, a peak was over 16',
     'device: number in force 4=6 (records); would end 16, then worked 1; ended 0, then worked 0; youngest 40 ms',
     'person: 5 identity-hours; peak 1=4 2=0 3-4=1 5-8=0 9-16=0 17+=0; most 4',
-    'person: with no work yet, peak 1=5 2=0 3-4=0 5-8=0 9-16=0 17+=0; most 1',
-    'person: identity-hours over a number of 1: 0, 2: 0, 4: 0, 8: 0, 16: 0',
-    'person: the least of those numbers nothing was over: 1',
+    'person: identity-hours over a number of 1: 1, 2: 1, 4: 0, 8: 0, 16: 0 (all its sockets)',
+    'person: no socket was held with no work yet',
     'person: number in force none=6 (records); would end 0, then worked 0; ended 0, then worked 0; youngest -',
     'tunnel_client: no identity held a socket',
     'relay: 2 identity-hours; peak 1=2 2=0 3-4=0 5-8=0 9-16=0 17+=0; most 1',
+    'relay: identity-hours over a number of 1: 0, 2: 0, 4: 0, 8: 0, 16: 0 (all its sockets)',
+    'relay: no socket was held with no work yet',
+    'relay: number in force none=6 (records); would end 0, then worked 0; ended 0, then worked 0; youngest -',
   ];
   want.forEach((line, i) => check('line ' + i, lines[i], line));
-  check('the line count', lines.length, 20);
+  check('the line count', lines.length, want.length);
+  // An hour in which no identity held two waiting sockets reads its least number.
+  const calm = stored(T0).map(plain).filter((r) => r.pod === 'pod-a-address' && r.ts === T0 + 3 * HOUR);
+  check('a calm hour: the least number', fold(calm, window, false)[7], 'device: the least of those numbers no identity passed with no work yet: 1');
   check('no pod id leaves', lines.join('\n').includes('address'), false);
 
   const hours = fold(rows, window, true);
-  check('with hours: the line count', hours.length, 28);
-  check('with hours: a restarted pod', hours[23], 'hour 2026-12-01T10:00Z pod-2 device identities=4 most=20 most_waiting=18 would_end=14 then_worked=0 ended=0');
+  check('with hours: the line count', hours.length, 27);
+  check('with hours: a restarted pod', hours[22], 'hour 2026-12-01T10:00Z pod-2 device identities=4 most=20 most_waiting=18 would_end=14 then_worked=0 ended=0');
   check('with hours: no pod id leaves', hours.join('\n').includes('address'), false);
 
   // A record of another shape stops the fold: its fields may mean something else.
@@ -330,7 +346,7 @@ function selfTest() {
   const acting = stored(T0).map(plain);
   acting[0].level = 'act';
   const noted = fold(acting, window, false);
-  check('act: said', [noted.length, noted[1], noted[2].slice(0, 24)], [21, 'records 6 from 2 pod(s), 3 process(es); level act=1 shadow=5', 'NOTE 1 record(s) at act:']);
+  check('act: said', [noted.length, noted[1], noted[2].slice(0, 24)], [20, 'records 6 from 2 pod(s), 3 process(es); level act=1 shadow=5', 'NOTE 1 record(s) at act:']);
   const none = fold([], window, false);
   check('no record: says so', [none.length, none[1], none[2].slice(0, 9)], [3, 'records 0 from 0 pod(s), 0 process(es); level -', 'NO RECORD']);
 
