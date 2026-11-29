@@ -305,7 +305,9 @@ pub fn flag_value(value: Option<&str>, default: bool) -> bool {
 /// Each process reads them from its own environment, and on Windows the worker
 /// a service starts as the person runs in the person's environment, which holds
 /// none of the service's. So the service hands each one it reads on to that
-/// worker ([`worker_switches`]), and the two read the same.
+/// worker ([`worker_switches`]), and the two read the same. A Mac's root daemon
+/// does the same for the worker it supervises, which `sudo`'s `env_reset`
+/// leaves with none of the root's (FR-156 P1d, roomlerd's `worker_env_args`).
 pub const LIVE_WORK_SWITCHES: &[&str] = &[crate::liveness::SWITCH];
 
 /// FR-156 P1c — the [`LIVE_WORK_SWITCHES`] this process reads a value for, as

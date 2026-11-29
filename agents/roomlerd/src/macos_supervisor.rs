@@ -411,6 +411,12 @@ pub fn crash_summary(end: WorkerEnd, uid: u32, ran: Duration) -> Option<String> 
 /// ⚠️ Session-side knobs ONLY. The worker is a full agent, so a knob it must
 /// not act on (the overlay, a relay server, the updater) never belongs here: it
 /// would start a second one of them in the person's session.
+///
+/// FR-156's live-work switches are not listed here: [`worker_env_args`] hands
+/// them on from their one list, `tunnel_core::env::LIVE_WORK_SWITCHES`, as the
+/// Windows service does. They keep the rule above, because each is a
+/// default-ON kill switch: handing one on can only turn a behaviour off, and
+/// never starts a component.
 pub const WORKER_ENV_FORWARD: &[&str] = &[
     // FR-97 P2d-1 — the lock hint, in a session and at a prompt.
     "LOCK_HINT",
@@ -461,11 +467,25 @@ pub const WORKER_ENV_FORWARD: &[&str] = &[
 /// [`WORKER_ENV_FORWARD`] suffix `lookup` has a value for, in that order.
 /// `lookup` is `tunnel_core::env::node_env` in the daemon (environment, then
 /// config). No shell sees them, so a value like `*:144` stays literal.
+///
+/// FR-156 P1d — then each live-work switch `lookup` reads, from
+/// `tunnel_core::env::worker_switches`: `ROOMLERD_<suffix>=1` or `=0`, for what
+/// the root's own `flag` makes of the value, so the worker reads the switch as
+/// the root does, where `sudo`'s `env_reset` would leave it on its default. A
+/// switch read nowhere adds nothing, so a root that sets none starts its worker
+/// with the same arguments as before. Each one can only turn a behaviour off,
+/// so handing it on keeps [`WORKER_ENV_FORWARD`]'s session-side rule.
 pub fn worker_env_args(lookup: impl Fn(&str) -> Option<String>) -> Vec<String> {
-    WORKER_ENV_FORWARD
+    let mut args: Vec<String> = WORKER_ENV_FORWARD
         .iter()
         .filter_map(|suffix| lookup(suffix).map(|v| format!("ROOMLERD_{suffix}={v}")))
-        .collect()
+        .collect();
+    args.extend(
+        tunnel_core::env::worker_switches(&lookup)
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}")),
+    );
+    args
 }
 
 /// #2987 — the line the supervisor writes on a worker's stdin AFTER the
