@@ -182,16 +182,16 @@ together:
 - **A device's removal releases the machine's node again after its row.**
   `remove_agent_device` runs the holders (`agent_removed`, network's release),
   deletes the row, tells the holders once more (`agent_row_removed`,
-  `crates/modules/fleet/src/removal.rs:94`) and then kicks the socket. Network
+  `crates/modules/fleet/src/removal.rs:96`) and then kicks the socket. Network
   then releases the device's live node on that machine again, through the same
-  writer (`crates/modules/network/src/hooks.rs:67`). It reads the node on the
+  writer (`crates/modules/network/src/hooks.rs:85`). It reads the node on the
   primary (`release_overlay_node_for`,
   `crates/modules/network/src/overlay.rs:1954`) and normally finds none. A
   failure there is logged at `warn` and the removal goes on; its answer stays
   the first release's lease. A tunnel client's removal tombstones its row
   before it releases (`end_tunnel_client`), and an archive sets the org's flag
   before it releases the org's nodes (`tenant_archived`,
-  `crates/modules/network/src/hooks.rs:341`). Both read the nodes they release
+  `crates/modules/network/src/hooks.rs:359`). Both read the nodes they release
   on the primary, so for those two the join's check and their one release are
   enough.
 - **The rehydrate updates a node only while that node is live** (above).
