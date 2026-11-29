@@ -17,9 +17,9 @@ use crate::NetworkState;
 // re-exported so every path in this crate reads as before.
 pub use roomler_ai_mod_fleet::ctrl::{apply_rc_ctrl, publish_rc_ctrl};
 // FR-69 P5c — the agent socket and its pump moved to the fleet module too;
-// the tunnel socket and the controller socket share the pump, and the relay
-// probe report (network's, still here) reads the RTT ladder the hello uses.
-pub use roomler_ai_mod_fleet::socket::{prefs_from_rtt, pump_server_messages};
+// the relay probe report (network's, still here) reads the RTT ladder the
+// hello uses.
+pub use roomler_ai_mod_fleet::socket::prefs_from_rtt;
 
 /// Minimum spacing between Mongo persists of an agent's probe table. The
 /// Hub's live copy refreshes on EVERY report regardless.

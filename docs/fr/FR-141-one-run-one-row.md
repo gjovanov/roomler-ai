@@ -250,9 +250,9 @@ person's half on it and says why.
     stop can still show). It promises no layout: with P2's switch on, Setup gives a new Mac one device and no two-row
     choice, so "two devices" would be true only while the switch is off. A Mac that `sudo roomlerd
     one-row` made one row is also offered `sudo roomlerd one-row --revert`, but only while root's copy from before,
-    `/etc/roomler/config.toml.pre-one-row`, is there (`agents/roomlerd/src/one_row.rs:77-95`): only that command
-    writes it, a finished revert removes it (`:3205-3210`), and with no copy the revert says only "nothing to revert"
-    (`:3279-3284`). `/etc/roomler` is 0755, so the person's wizard can `stat` it. `roomlerd uninstall --as-service`
+    `/etc/roomler/config.toml.pre-one-row`, is there (`agents/roomlerd/src/one_row.rs:88-106`): only that command
+    writes it, a finished revert removes it (`:3874-3879`), and with no copy the revert says only "nothing to revert"
+    (`:3948-3953`). `/etc/roomler` is 0755, so the person's wizard can `stat` it. `roomlerd uninstall --as-service`
     is not named: it keeps the config. The words are `stop_text`'s (`agents/roomler-setup/src/reinstall_guard.rs`).
   - **A wizard started as root asks as well.** Root has no person socket (`crates/localapi/src/lib.rs:5947-5951`), so
     it asks the system socket (`:5003-5005`), the root daemon's own, through the same root-only connect

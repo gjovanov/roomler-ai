@@ -1054,8 +1054,12 @@ A registration that a rotation ended closes with
 - Tunnel clients (`roomler`) keep one WSS control socket per session, with a WS ping
   every 30 s and a 90 s receive deadline of their own. The server pings that socket
   every 30 s as well and ends one that has delivered no frame for 90 s, as a lost
-  link (#4571, [tunnels.md](tunnels.md#a-socket-that-goes-silent-is-ended-4571)). The
-  agent socket's server sends no ping and reaps a socket silent past
+  link (#4571, [tunnels.md](tunnels.md#a-socket-that-goes-silent-is-ended-4571)).
+  Each write the server makes to it has a 30 s send deadline, and one that misses it
+  ends the socket the same way; the server's own end of the socket completes within
+  10 s (#4649,
+  [tunnels.md](tunnels.md#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)).
+  The agent socket's server sends no ping and reaps a socket silent past
   `rc.ws_rx_deadline_secs` ([below](#how-an-agent-socket-ended-3517)).
 - `rc:goodbye` close reasons distinguish *replaced by newer connection* (benign
   restart) from *deleted / policy-rejected* (stop retrying).
