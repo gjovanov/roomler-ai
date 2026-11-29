@@ -57,7 +57,7 @@ The shared rules live in `crates/remote_control/src/upgrade_auth.rs`.
 
 From 0.4.210 every native dial puts its credential in an `Authorization: Bearer`
 header whose value is marked sensitive: the daemon's control socket
-(`agents/roomlerd/src/signaling.rs:1889`), its central and regional DERP sockets
+(`agents/roomlerd/src/signaling.rs:1917`), its central and regional DERP sockets
 (`agents/roomlerd/src/derp.rs:424`) and the CLI's tunnel-client socket. The URL
 names the role and the tenant only. The rule is one function in each client
 (`agents/roomlerd/src/ws_connect.rs:224`, `agents/roomler-cli/src/forward.rs:520`):
@@ -94,7 +94,9 @@ Delivery across pods: WS sessions are pod-local; chat, presence, and notificatio
 events fan out through Redis pub/sub so every pod pushes to its own sockets. Each pod's
 subscriber probes its own connection, so one that a lost Redis left deaf is found and subscribes
 again within a minute of Redis answering, losing the events in between (at-most-once)
-([multi-pod-scale-out.md](multi-pod-scale-out.md#the-subscriptions-3952)).
+([multi-pod-scale-out.md](multi-pod-scale-out.md#the-subscriptions-3952)). On the pod
+that holds a user socket, a delivery puts its message on that connection's queue and
+returns, and the connection's writer sends it (#4657, [below](#connection-hygiene)).
 
 ## User plane (browser)
 
@@ -111,7 +113,6 @@ JSON messages, `{"type": "...", ...}`.
 | `media:producer_pause` | FR-30 — the OWNER paused or resumed one of their producers (camera off, mic muted); the room is told as `media:producer_paused` |
 | `media:view` | FR-127 P1 — the viewer's WHOLE rendered set, `{ room_id, seq, video: [{ producer_id, w, h }] }`: the server resumes those video consumers and pauses the viewer's others; no reply |
 | `media:play_audio` / `media:stop_audio` | Bot/audio playback control |
-| `presence:update` | Presence state |
 | `ping` | Keepalive |
 
 **Server → client** (consumed by `ui/src/stores/ws.ts`)
@@ -1044,9 +1045,9 @@ A registration that a rotation ended closes with
 - A `401` on upgrade (after [the one query-form redial](#how-the-daemon-and-the-cli-dial-3656)
   where that applies) is not fatal. It closes the sessions the agent kept, and
   FR-103 looks for a newer token in the config file, else renews this one, and
-  retries once (`agents/roomlerd/src/signaling.rs:1358`). Otherwise the agent
+  retries once (`agents/roomlerd/src/signaling.rs:1372`). Otherwise the agent
   waits 30 s, 60 s, 5 min, then an hour between tries
-  (`agents/roomlerd/src/signaling.rs:1672`), and the third refusal in a row raises
+  (`agents/roomlerd/src/signaling.rs:1686`), and the third refusal in a row raises
   the re-enrollment prompt on the primary org.
 - Agents also enforce **receive-liveness**: no inbound frame for 80 s ⇒ reconnect —
   this heals half-open sockets that TLS-inspecting middleboxes keep artificially
@@ -1067,6 +1068,16 @@ A registration that a rotation ended closes with
   in two windows of 10 s, instead of trusting it for another keepalive. Beside
   that it dials a replacement socket, in shadow for now
   ([below](#the-control-socket-at-a-network-change-fr-22-part-5)).
+- Browser tabs keep one WSS socket each (`/ws` with no `role`). Each has its own
+  writer, with a bounded queue: a delivery puts its message on the queue and returns,
+  and the writer sends it (#4657, `crates/core/src/ws/writer.rs:290`). A full queue
+  (4,096 messages, or 16 MiB of queued messages: `crates/core/src/ws/writer.rs:79`, `:88`),
+  or a write past the 30 s send deadline (`crates/core/src/ws/writer.rs:55`), ends
+  that socket as a lost link. The server pings the socket every 30 s and ends one
+  that has delivered no frame for 90 s, as a lost link (#4600,
+  `crates/core/src/ws/writer.rs:31`, `:40`). The page sends its own `ping` every 30 s
+  (`ui/src/stores/ws.ts:181`) and dials again 3 s after any close (`:217`). Every
+  end of the socket runs its cleanup once (`crates/api/src/ws/handler.rs:324`).
 
 ### The control socket at a network change (FR-22 Part 5)
 
@@ -1074,7 +1085,7 @@ When the network monitor reports a MAJOR change (the default route moved or addr
 vanished, as when a VPN comes up or goes away), the loop does not wait for its keepalive to
 learn whether the control socket survived it. It pings at once and reads the answer at two
 ticks of 10 s (`WS_NETCHANGE_PROBE_DEADLINE`, `agents/roomlerd/src/signaling.rs:526`;
-the arm, `:2622`). A frame since the ping keeps the socket. A first silent tick
+the arm, `:2638`). A frame since the ping keeps the socket. A first silent tick
 pings again, and a second ends the connection as `netchange_probe`, about 20 s after the
 change. The two windows are deliberate: behind a throttling VPN a healthy socket answers in
 6 to 15 s, and the first cut, one window of 5 s, cycled working sockets all over such a
@@ -1123,11 +1134,11 @@ first frame, and the connection's end.
 
 | Step | Code |
 |---|---|
-| The hello says `ws-handover`, unless the device's key says `off` | `Handover::began` (`agents/roomlerd/src/handover.rs:507`), read once per connection (`agents/roomlerd/src/signaling.rs:1973`) |
-| The server's word arrives, silence is `off`, and a word the hello did not ask for is not stored | the `rc:agent.handover` arm (`signaling.rs:5272`), `Handover::server_said` (`handover.rs:517`) |
-| The probe starts a race where both say `shadow` or more | the MAJOR arm (`signaling.rs:2659`), `Handover::probe` (`handover.rs:594`) |
+| The hello says `ws-handover`, unless the device's key says `off` | `Handover::began` (`agents/roomlerd/src/handover.rs:507`), read once per connection (`agents/roomlerd/src/signaling.rs:2001`) |
+| The server's word arrives, silence is `off`, and a word the hello did not ask for is not stored | the `rc:agent.handover` arm (`signaling.rs:5288`), `Handover::server_said` (`handover.rs:517`) |
+| The probe starts a race where both say `shadow` or more | the MAJOR arm (`signaling.rs:2675`), `Handover::probe` (`handover.rs:594`) |
 | The old socket's first frame, and its first pong that answers the probe's own ping | `Handover::frame` (`handover.rs:549`), at the loop's four receive arms |
-| The connection's end, stamped when its exit is named | `SessionTable::end_connection` (`agents/roomlerd/src/session_table.rs:1635`), taken by `run` (`signaling.rs:1329`) |
+| The connection's end, stamped when its exit is named | `SessionTable::end_connection` (`agents/roomlerd/src/session_table.rs:1635`), taken by `run` (`signaling.rs:1339`) |
 | The replacement's dial and its goodbye | `dial_unused` (`handover.rs:392`), `close_unused` (`:408`) |
 | The race on the clock, and the verdict | `watch` (`handover.rs:335`), `Facts::record` (`:217`) |
 
@@ -1266,7 +1277,7 @@ flowchart LR
 | `cause` | its fields | what ended the socket |
 |---|---|---|
 | `close` | `code`, `reason` (quoted) | the device sent a close frame with a status code |
-| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2364`) |
+| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2380`) |
 | `error` | `kind`, `error` (quoted) | the read failed; `kind` below |
 | `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:610`). The check runs on a tick, so `elapsed_s` reads past the deadline |
 | `cancelled` | `by` | the Hub cancelled the loop; `by` below |

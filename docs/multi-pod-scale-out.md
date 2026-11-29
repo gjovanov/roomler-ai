@@ -285,7 +285,7 @@ An external viewer's `rc:terminate` takes the same dispatch. `extauth::intercept
 the socket's route like any relayed frame (`extauth.rs:316`).
 
 **The bound.** The relay is awaited, and a socket's frames are read one at a time
-(`crates/api/src/ws/handler.rs:261-274`). So the owner pod has ended the session before the tab's
+(`crates/api/src/ws/handler.rs:336-355`). So the owner pod has ended the session before the tab's
 next frame is read, and a Connect right after a Disconnect gets a new session. A hang-up across pods
 reaches the device within the same-pod time plus `RPC_DEADLINE` (2 s,
 `crates/core/src/cluster/bus.rs:42`), the longest one relayed frame waits on a live bus. The tests
@@ -356,7 +356,7 @@ connection that one lost packet only delays. No number refuses boot (a value tha
 fails the settings load, as it does for every number setting): a pod that will not start holds a
 roll. Both at 0 is the crate's default `ConnectionManager` with no outer timeout and no
 replacement, restored by a setting on the deployment and a restart, with no new image
-(`crates/config/src/settings.rs:1405-1417`). The boot line `Redis Pub/Sub publisher connected`
+(`crates/config/src/settings.rs:1422-1434`). The boot line `Redis Pub/Sub publisher connected`
 names the bounds in use, `response_timeout_ms` and `connection_timeout_ms` (0 is no bound), and
 `addr`, Redis's host and port (`crates/core/src/ws/redis_pubsub.rs:531-545`).
 
@@ -420,7 +420,7 @@ whatever its cause, and what heals a write applied behind a lost reply, or one t
 
 | Redis user | Commands | On an error | A write applied behind the lost reply |
 |---|---|---|---|
-| Fan-out on `roomler:ws` (`crates/core/src/ws/dispatcher.rs:59`, `:87`, `:141`) | PUBLISH | logged; users on other pods miss that one event (at-most-once, never retried); the request that sent it still answers (a chat post: 200 in 3.0 s) | delivered: nothing to heal |
+| Fan-out on `roomler:ws` (`crates/core/src/ws/dispatcher.rs:60`, `:88`, `:142`) | PUBLISH | logged; users on other pods miss that one event (at-most-once, never retried); the request that sent it still answers (a chat post: 200 in 3.0 s) | delivered: nothing to heal |
 | Online registry (`crates/core/src/ws/redis_pubsub.rs:110`, `:129`) | SADD + EXPIRE, SREM | logged; the 30 s heartbeat (`crates/api/src/state.rs:462`) writes it again | the 90 s TTL |
 | Push gate (`crates/core/src/notify.rs:39`) | EXISTS | read as offline: the web push (and a mention's email) is sent | — |
 | Agent presence (`crates/modules/fleet/src/socket.rs:488`, `:1031`, `:1104`, `:1108`; `presence.rs:281`) | SET EX 90, compare-DEL, EXISTS, MGET | logged; a teardown announces the device offline and the next sweep (≤ 30 s) corrects it; the sweep skips a cycle | the next heartbeat, or the 90 s TTL |

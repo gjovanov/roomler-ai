@@ -508,5 +508,10 @@ mod tutorial_tests;
 mod upgrade_credential_tests;
 #[cfg(test)]
 mod usage_ledger_tests;
+/// #4657, #4600 — the user socket's writer, its Ping and its receive deadline
+/// on a real server: a client that reads every frame stays, a silent one is
+/// ended, and the server ignores a client's `presence:update`.
+#[cfg(test)]
+mod user_socket_tests;
 #[cfg(test)]
 mod ws_auth_tests;
