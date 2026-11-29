@@ -16,6 +16,9 @@ pub struct TenantDao {
     /// granted. Held here rather than reached for through a `Database` handle
     /// because `BaseDao` deliberately owns only its collection.
     pub reconcile_audit: BaseDao<role::RoleReconcileEvent>,
+    /// The org rows, read on the primary: an overlay join's check of its org
+    /// after its write ([`TenantDao::find_by_id_on_the_primary`]).
+    on_the_primary: BaseDao<Tenant>,
 }
 
 /// One `(role name, stored mask)` group [`TenantDao::reconcile_managed_roles`]
@@ -82,7 +85,16 @@ impl TenantDao {
             members: BaseDao::new(db, TenantMember::COLLECTION),
             roles: BaseDao::new(db, Role::COLLECTION),
             reconcile_audit: BaseDao::new(db, role::RoleReconcileEvent::COLLECTION),
+            on_the_primary: BaseDao::on_the_primary(db, Tenant::COLLECTION),
         }
+    }
+
+    /// The org by id, read on the primary whatever the connection string
+    /// prefers. For an overlay join's check of its org after its write
+    /// (#4674): an archive sets `is_archived` before it releases the org's
+    /// overlay nodes, and the check must see the flag as the primary holds it.
+    pub async fn find_by_id_on_the_primary(&self, tenant_id: ObjectId) -> DaoResult<Tenant> {
+        self.on_the_primary.find_by_id(tenant_id).await
     }
 
     /// Phase 2 MagicDNS — set the tenant's overlay DNS domain + upstream
@@ -859,5 +871,53 @@ impl TenantDao {
             .into_iter()
             .map(|m| (m.user_id, m.tenant_id))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mongodb::{
+        Client,
+        options::{ReadPreference, SelectionCriteria},
+    };
+
+    use super::*;
+
+    /// An overlay join's check after its write reads its org on the primary
+    /// whatever the connection string prefers (#4674), while every other
+    /// reader keeps the handle's preference. The driver connects lazily: no
+    /// server is needed to read where a handle reads.
+    #[tokio::test]
+    async fn a_join_check_reads_its_org_on_the_primary() {
+        let client = Client::with_uri_str(
+            "mongodb://127.0.0.1:9/?readPreference=secondaryPreferred&w=majority",
+        )
+        .await
+        .unwrap();
+        let tenants = TenantDao::new(&client.database("tenant_reads"));
+
+        // The control: the shared handle prefers a secondary, as the
+        // connection string says.
+        assert!(
+            matches!(
+                tenants.base.collection().selection_criteria(),
+                Some(SelectionCriteria::ReadPreference(
+                    ReadPreference::SecondaryPreferred { .. }
+                ))
+            ),
+            "the shared handle reads {:?}",
+            tenants.base.collection().selection_criteria()
+        );
+
+        let check = tenants.on_the_primary.collection();
+        assert_eq!(check.name(), Tenant::COLLECTION);
+        assert!(
+            matches!(
+                check.selection_criteria(),
+                Some(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+            ),
+            "the check reads {:?}",
+            check.selection_criteria()
+        );
     }
 }

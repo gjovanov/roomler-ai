@@ -219,10 +219,10 @@ and the operator's call: FR-68 P7 decides the flag.
       before the deploy, and it landed there
       ([#1071](https://github.com/gjovanov/roomler-ai/issues/1071#issuecomment-5486110349)).
       CI pins the default: `the_shipped_default_carves_a_block_for_a_new_org`
-      (`crates/tests/src/overlay_tests.rs:1866`).
+      (`crates/tests/src/overlay_tests.rs:2660`).
 - [x] **AC2** Two organizations can never be issued overlapping ranges — asserted by test, and by
       the absence of any `100.64.0.0/10` network in production.
-      Tests: `blocks_are_disjoint_across_tenants` (`crates/tests/src/overlay_tests.rs:1627`)
+      Tests: `blocks_are_disjoint_across_tenants` (`crates/tests/src/overlay_tests.rs:2421`)
       and `aligned_starts_are_never_partially_overlapping`
       (`crates/remote_control/src/models.rs:10542`). Prod 2026-08-31: no network left on the
       `/10` ([#1071](https://github.com/gjovanov/roomler-ai/issues/1071#issuecomment-5486110349)),
