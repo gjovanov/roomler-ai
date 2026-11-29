@@ -57,6 +57,11 @@
 //!   originating agent (its device removed), the teardown's terminate carries
 //!   `close_connection: true`.
 //!
+//! * `the_exits_frames_reach_its_sessions_client_and_again_after_it_reconnects`
+//!   (#4608) — one frame of each kind the server relays from a session's exit
+//!   reaches the session's client, and again from the exit's next control
+//!   socket after it reconnects within `rc.tunnel_grace_secs`.
+//!
 //! * `agent_tunnel_open_cross_tenant_rejected` (P3b-2) — the cross-tenant
 //!   wall holds for an agent origin (a tenant-1 agent must not open a
 //!   tunnel to a tenant-2 agent).
@@ -1660,6 +1665,149 @@ async fn an_exit_is_asked_to_close_the_connection_of_a_session_the_server_ends()
         json!(true),
         "a session the server ends asks the exit to close the connection: {torn}"
     );
+}
+
+/// One frame of each kind the server relays from a session's exit, sent on
+/// `exit` for `session`. Each must reach `client` as the server's frame of the
+/// same name, carrying every field the exit set as the exit set it. `base`
+/// numbers the flows and marks the texts, so one call's frames are never read
+/// as another's.
+async fn exit_frames_reach_the_client(
+    exit: &mut AgentWs,
+    client: &mut AgentWs,
+    session: &str,
+    base: u64,
+) {
+    let frames = [
+        json!({
+            "t": "rc:tunnel.tcp.accept",
+            "session_id": session,
+            "flow_id": base,
+            "dc_index": 1,
+        }),
+        json!({
+            "t": "rc:tunnel.tcp.reject",
+            "session_id": session,
+            "flow_id": base + 1,
+            "kind": "dial_failed",
+            "reason": format!("refused {base}"),
+        }),
+        json!({
+            "t": "rc:tunnel.tcp.half_close",
+            "session_id": session,
+            "flow_id": base,
+            "direction": "dst_to_src",
+        }),
+        json!({
+            "t": "rc:tunnel.tcp.closed",
+            "session_id": session,
+            "flow_id": base,
+            "reason": "eof",
+        }),
+        json!({
+            "t": "rc:tunnel.udp.accept",
+            "session_id": session,
+            "flow_id": base + 2,
+            "dc_index": 2,
+        }),
+        json!({
+            "t": "rc:tunnel.udp.reject",
+            "session_id": session,
+            "flow_id": base + 3,
+            "kind": "dial_failed",
+            "reason": format!("refused {base}"),
+        }),
+        json!({
+            "t": "rc:tunnel.udp.closed",
+            "session_id": session,
+            "flow_id": base + 2,
+            "reason": "idle_timeout",
+        }),
+        json!({
+            "t": "rc:tunnel.sdp.answer",
+            "session_id": session,
+            "sdp": format!("v=0 answer {base}"),
+        }),
+        json!({
+            "t": "rc:tunnel.ice",
+            "session_id": session,
+            "candidate": {
+                "candidate": format!("candidate:{base} 1 udp 1 127.0.0.1 9 typ host"),
+            },
+        }),
+        json!({
+            "t": "rc:tunnel.quic.ready",
+            "session_id": session,
+            "cert_fingerprint": format!("{base:064x}"),
+            "addrs": [format!("127.0.0.1:{}", 4000 + base)],
+            "derp_pubkey": format!("{:064x}", base + 1),
+        }),
+        json!({
+            "t": "rc:tunnel.terminate",
+            "session_id": session,
+            "reason": "io_error",
+        }),
+    ];
+    for sent in frames {
+        let t = sent["t"].as_str().expect("a frame's name").to_owned();
+        send_frame(exit, sent.clone()).await;
+        let got = read_until(client, &t)
+            .await
+            .unwrap_or_else(|| panic!("the client receives the exit's {t} ({base})"));
+        for (field, value) in sent.as_object().expect("a frame is an object") {
+            assert_eq!(
+                &got[field], value,
+                "{t} ({base}): {field} as the exit sent it: {got}"
+            );
+        }
+    }
+}
+
+/// #4608 — the server relays the exit's frames to the client of the session
+/// it serves: one frame of each relayed kind, and the same again from the
+/// exit's next control socket, after its first one drops and the exit
+/// reconnects within the grace.
+#[tokio::test]
+async fn the_exits_frames_reach_its_sessions_client_and_again_after_it_reconnects() {
+    let app = TestApp::spawn_with_settings(|s| {
+        // The grace keeps the session while the exit is away (R3).
+        s.rc.tunnel_grace_secs = 30;
+        // Fast presence writes, so the reconnect's offline and online marks
+        // land inside their waits.
+        s.rc.presence_batch_ms = 50;
+    })
+    .await;
+    let seeded = app.seed_tenant("t4608-exit").await;
+    let (a_id, a_tok) = enroll_agent(&app, &seeded, "mach-4608-A", "client-A").await;
+    let (b_id, b_tok) = enroll_agent(&app, &seeded, "mach-4608-B", "exit-B").await;
+    let mut a_ws = connect_agent_ws(&app, &a_tok, "client-A").await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    wait_agent_online(&app, &seeded, &a_id).await;
+    wait_agent_online(&app, &seeded, &b_id).await;
+    send_frame(
+        &mut a_ws,
+        json!({
+            "t": "rc:tunnel.hello",
+            "role": "client",
+            "version": "0.3.0",
+            "supported_transports": ["webrtc-dc-v1"],
+        }),
+    )
+    .await;
+    let session = open_tunnel_from(&mut a_ws, &b_id).await;
+
+    exit_frames_reach_the_client(&mut b_ws, &mut a_ws, &session, 1).await;
+
+    // The exit's control socket drops, and the exit comes back on a new one
+    // within the grace, after the gap a real reconnect has
+    // (`wait_agent_offline`).
+    let _ = b_ws.close(None).await;
+    drop(b_ws);
+    wait_agent_offline(&app, &seeded, &b_id).await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    wait_agent_online(&app, &seeded, &b_id).await;
+
+    exit_frames_reach_the_client(&mut b_ws, &mut a_ws, &session, 101).await;
 }
 
 #[tokio::test]

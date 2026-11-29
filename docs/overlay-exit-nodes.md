@@ -845,7 +845,7 @@ flowchart LR
 
 | What | Through the exit? | Why |
 |---|---|---|
-| A SOCKS5 connect to an IPv4 address | ✅ | the front dials it as given ([`netstack_socks.rs:75`](../crates/tunnel-core/src/overlay/netstack_socks.rs#L75)) |
+| A SOCKS5 connect to an IPv4 address | ✅ | the front dials it as given ([`netstack_socks.rs:76`](../crates/tunnel-core/src/overlay/netstack_socks.rs#L76)) |
 | A name the SOCKS client resolves itself (`curl --socks5`) | ✅ | it reaches the front as an IPv4 address |
 | A name handed to the front (`curl --socks5-hostname`) | ❌ refused | the front resolves names only to overlay peers |
 | An IPv6 address | ❌ refused | the front takes no IPv6 destination that is not an overlay address |

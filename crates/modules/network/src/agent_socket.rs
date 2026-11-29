@@ -93,7 +93,7 @@ impl AgentMsgHandler for NetworkAgentSocket {
             relay_tunnel_client_msg_from_agent(state, orig.as_ref(), sessions, transports, msg)
                 .await?;
         // This agent as a tunnel TARGET.
-        let msg = relay_tunnel_msg_from_agent(state, msg).await?;
+        let msg = relay_tunnel_msg_from_agent(state, ctx.agent_id, msg).await?;
         // The overlay node behind this socket.
         let msg = crate::overlay::relay_overlay_msg_from_node(
             state,

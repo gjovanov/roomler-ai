@@ -155,7 +155,14 @@ Locked by lib tests in `route_reconciler.rs`, each shown red before the code it 
 ## Data-plane transports
 
 Signalling always rides the control WebSocket (`rc:tunnel.*`,
-[real-time.md](real-time.md)); flow bytes ride one of the negotiated transports:
+[real-time.md](real-time.md)). The server relays a device's exit-side frames (flow
+accepts, rejects and closes, the SDP answer, ICE, QUIC-ready, terminate) to a
+session's client only for the sessions that device serves as their exit: every arm
+of `relay_tunnel_msg_from_agent` (`crates/modules/network/src/agent_arms.rs:454`)
+asks `serves_as_exit` (`:368`) first, and a frame for a session another device
+serves is dropped and counted (`:420`).
+
+Flow bytes ride one of the negotiated transports:
 
 | Transport | Wire | Properties |
 |---|---|---|
@@ -813,7 +820,7 @@ never shows it:
 | Condition | Why | Anchor |
 |---|---|---|
 | the video writer is waiting for room in the pending queue | with a wide congestion window the DC pump stops at its own 1 MiB mark first (on a relayed session under `ROOMLERD_INFLIGHT_BUDGET=on`, at the in-flight budget instead, and the mark sheds nothing: [rate-control.md](rate-control.md#the-budget-acts-under-on-d46-b3)) and the queue is empty: a notice then only waits its turn, which was the first cut of every run. A retransmission timeout collapses the window, so the next stall meets a waiting writer | `agents/roomlerd/src/peer.rs:4287`, `:5275`, `crates/vendored/webrtc-sctp/src/association/association_internal.rs:2621` |
-| the stall is in both directions | the viewer's clock probe arrives twice a second. The agent's echo is a send with no timeout: it waits in the full queue and holds the channel's send turn, so the timed notice behind it is cut before it takes a sequence number. With the incoming packets cut too, no probe arrives and nothing covers the notice | `ui/src/composables/useRemoteControl.ts:7279`, `:2207`, `agents/roomlerd/src/peer.rs:11428`, `crates/vendored/webrtc/src/data_channel/mod.rs:403` |
+| the stall is in both directions | the viewer's clock probe arrives twice a second. The agent's echo is a send with no timeout: it waits in the full queue and holds the channel's send turn, so the timed notice behind it is cut before it takes a sequence number. With the incoming packets cut too, no probe arrives and nothing covers the notice | `ui/src/composables/useRemoteControl.ts:7281`, `:2207`, `agents/roomlerd/src/peer.rs:11428`, `crates/vendored/webrtc/src/data_channel/mod.rs:403` |
 | the stall outlasts the notice's first attempt | the lock state is polled every 2 s and an attempt has a budget of 2 s, so an attempt can start up to 2 s after the lock and is cut 2 s later | `agents/roomlerd/src/peer.rs:1534`, `:6270`, `agents/roomlerd/src/lock_state.rs:333` |
 
 A real path failure cuts both directions. The second row is read from the source: two runs on
@@ -1112,7 +1119,7 @@ of them shown red on the code before them:
 The two #1754 sections free the per-session *peer* when a session ends. They do
 not free a *flow* still live at that moment — and that is the same leak again,
 one layer in. A `webrtc-dc-v1` session torn down mid-flow left the flow's
-[`run_flow`](../crates/tunnel-core/src/forward.rs) `forward.rs:581` hanging
+[`run_flow`](../crates/tunnel-core/src/forward.rs) `forward.rs:603` hanging
 **forever** on both ends: `pump_dc_to_tcp` ends only when its mailbox closes,
 and the one sender lives in the DC's `on_message` closure that the flow's own
 `dc: Arc<RTCDataChannel>` keeps alive; `pump_tcp_to_dc` ends only on a `read`
@@ -1125,8 +1132,8 @@ getting no EOF.
 
 **The rule: when a WebRTC-DC session ends, its live flows end — both halves,
 promptly.** A session-scoped cancellation —
-[`FlowCanceller`](../crates/tunnel-core/src/forward.rs) `forward.rs:508` →
-[`FlowCancel`] `forward.rs:536` — is handed to every `run_flow`, which `select`s
+[`FlowCanceller`](../crates/tunnel-core/src/forward.rs) `forward.rs:530` →
+[`FlowCancel`] `forward.rs:558` — is handed to every `run_flow`, which `select`s
 it against its two pumps. When it fires both pumps are aborted: dropping each
 pump's `TcpStream` half closes the local socket in **both** directions (the app
 or the dst sees EOF/RST, no CLOSE-WAIT), and `run_flow` returns, releasing this
@@ -1228,7 +1235,7 @@ sequenceDiagram
 
 A `SessionLink` (`agents/roomlerd/src/tunnel/quic_peer.rs:87`) holds a `Weak` to the
 connection and the stop every flow runs under (`run_flow_quic_until`,
-`crates/tunnel-core/src/forward.rs:777`, for TCP; a `select` for UDP,
+`crates/tunnel-core/src/forward.rs:801`, for TCP; a `select` for UDP,
 `agents/roomlerd/src/tunnel/acceptor.rs:519`), so a kept link holds no socket. A
 forward still waiting for its stream (`take_flow`,
 `agents/roomlerd/src/tunnel/quic_peer.rs:595` and `:608`) returns when the session
