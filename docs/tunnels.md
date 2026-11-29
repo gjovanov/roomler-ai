@@ -599,7 +599,7 @@ RTP sender's `stop()` sets its flag and wakes with one `notify_waiters()`
 (`crates/vendored/webrtc/src/rtp_transceiver/rtp_sender/mod.rs:565-566`). Its RTCP `read`
 never reads the flag, and it makes its second wait after an await (`:593-611`), so a stop
 before the call, or between its two waits, is lost to that read. The agent's RTCP reader
-calls `read_rtcp`, which wraps it, in a loop (`agents/roomlerd/src/peer.rs:795`), but the
+calls `read_rtcp`, which wraps it, in a loop (`agents/roomlerd/src/peer.rs:796`), but the
 agent's close aborts that task before it closes the peer (`stop_serving`, `:1980-1982`). Once
 the sender has sent, the read also ends when `stop()` closes the sender's SRTCP stream
 (`crates/vendored/webrtc/src/rtp_transceiver/srtp_writer_future.rs:164-179`). That close ends in webrtc-util's `Buffer::close`, which has
