@@ -48,7 +48,7 @@ export const BENCH_PROBE_JITTER_MS = 34
 export const BENCH_PROBE_TTL_MS = 2_000
 /** Round trips per uploaded record (about ten seconds of probing). */
 export const BENCH_UPLOAD_EVERY = 40
-/** At most this many records a minute; one per ~10 s is the steady state. */
+/** At most this many full batches a minute; one per ~10 s is the steady state. */
 export const BENCH_UPLOAD_MAX_PER_MIN = 6
 /** #4664 — a run's last batch (the flush at its stop) is capped apart from
  *  the full batches. Under their cap, a stop within ~6.5 s of a run's last
@@ -165,7 +165,7 @@ export interface BenchProberDeps {
   /** Tell every sampler that probe `seq` is outstanding. */
   arm: (seq: number) => void
   /** A batch of round trips is ready: every BENCH_UPLOAD_EVERY, and on stop.
-   *  `final` is true for the one stop flushes, the run's last batch. */
+   *  `final` is true for the batch that stop() flushes, the run's last. */
   flush?: (batch: BenchBatch, final: boolean) => void
   now?: () => number
   random?: () => number
