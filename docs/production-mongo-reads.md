@@ -724,7 +724,7 @@ its queue, is missing altogether. So every count is a floor.
 **Held to the daemon by three tests.** The census finds a line by the start of its message,
 reads a sweep by its fields' names, and tells a wait by design by the `exit` its line names. A
 change in the daemon alone would leave it counting nothing, or counting on the wrong side.
-Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:11131`):
+Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:11109`):
 
 | Test | It fails unless |
 |---|---|
