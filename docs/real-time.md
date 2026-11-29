@@ -1304,17 +1304,18 @@ flowchart LR
 | `stream_end` | — | the stream ended with neither a frame nor an error. tokio-tungstenite ends it that way only after a close or an error, and the loop leaves on both first, so this is not expected |
 
 `by`, for `cause=cancelled`. Each trigger records itself just before its notify
-(`AgentCancel`, `crates/modules/fleet/src/hub.rs:222`), with the notify call itself
+(`AgentCancel`, `crates/modules/fleet/src/hub.rs:228`), with the notify call itself
 unchanged. The cancel arm's own line, `agent connection cancelled by Hub; exiting
 read-loop`, carries the same `by`.
 
 | `by` | the trigger |
 |---|---|
-| `replaced` | a newer connection for the same agent registered (`Hub::register_agent`, `hub.rs:1152`): a reconnect that beat the old socket's teardown, or two daemons on one identity |
-| `idle_nudge` | the idle nudge cycled an idle agent, so its reconnect re-hashes through the LB (`Hub::nudge_agent_if_idle`, `hub.rs:1384`) |
-| `renumber` | an overlay renumber (`Hub::cycle_agent_ws`, `hub.rs:1412`) |
-| `shutdown` | this pod's graceful shutdown (`Hub::cancel_all_agents`, `hub.rs:1427`) |
+| `replaced` | a newer connection for the same agent registered (`Hub::register_agent`, `hub.rs:1167`): a reconnect that beat the old socket's teardown, or two daemons on one identity |
+| `idle_nudge` | the idle nudge cycled an idle agent, so its reconnect re-hashes through the LB (`Hub::nudge_agent_if_idle`, `hub.rs:1417`) |
+| `renumber` | an overlay renumber (`Hub::cycle_agent_ws`, `hub.rs:1445`) |
+| `shutdown` | this pod's graceful shutdown (`Hub::cancel_all_agents`, `hub.rs:1460`) |
 | `rotated` | the device's token rotated (FR-155), and this connection was admitted below the new generation (`Hub::end_below_generation`, `crates/modules/fleet/src/hub/rotation.rs:244`): on the pod the rotation reached, on another through the control channel's `end_below_generation` (`ctrl.rs:284`), or, while the rotation is on, in any pod's own check of its entries against their rows' generations, once a period of `rc.presence_sweep_secs` (`generation_check::run`, `crates/modules/fleet/src/generation_check.rs:57`, FR-155 P1c). Nothing is sent to the device first |
+| `removed` | the device was removed, and 5 s (`REMOVED_CLOSE_WITHIN`, `hub.rs:424`) have passed since the kick took this connection out of the hub (`Hub::kick_removed_agent`, `hub.rs:1345`, #4670): on the pod the removal ran on, or on the one that holds the socket, through the control channel's `kick` (`ctrl.rs:75`). The device was told `rc:goodbye AgentDeleted` at the kick when its removal tells it ([`device-credentials.md`](device-credentials.md#a-connected-device-is-told-at-once-and-its-socket-ends-within-5-s-2267-4670)) |
 | `unknown` | a cancel with no trigger recorded. Nothing fires one today |
 
 `kind`, for `cause=error` (`error_kind`, `socket_end.rs:206`):

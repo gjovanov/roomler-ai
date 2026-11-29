@@ -594,7 +594,7 @@ index row.
       one release, rate-control switches number 4 or fewer, and one accessor answers "how fast is the path".
 - [ ] **AC34 (P5)** — The agent's six boot-safe seeds hold `Option<Instant>`, where `None` is "never happened",
       instead of `crate::clock::instant_before(d)`: the RTP pump's `last_keyframe` and `last_invalidation`
-      (`agents/roomlerd/src/peer.rs:790-791`), the bitrate apply's `last_motion_at`
+      (`agents/roomlerd/src/peer.rs:791-792`), the bitrate apply's `last_motion_at`
       (`agents/roomlerd/src/peer.rs:7357`), the encoder swap's `last_swap_at` (`agents/roomlerd/src/peer.rs:7387`),
       the X11 damage capture's `last_capture` (`agents/roomlerd/src/capture/x11_damage.rs:160`) and the input
       arbiter's `last_ghost` (`agents/roomlerd/src/input/arbiter.rs:1123`). Each first event is then due at once at

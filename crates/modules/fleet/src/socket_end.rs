@@ -324,6 +324,7 @@ mod tests {
         assert_eq!(by(Some(CancelReason::Renumber)), Some("renumber"));
         assert_eq!(by(Some(CancelReason::Shutdown)), Some("shutdown"));
         assert_eq!(by(Some(CancelReason::Rotated)), Some("rotated"));
+        assert_eq!(by(Some(CancelReason::Removed)), Some("removed"));
         assert_eq!(by(None), Some("unknown"));
     }
 

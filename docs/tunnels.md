@@ -599,7 +599,7 @@ RTP sender's `stop()` sets its flag and wakes with one `notify_waiters()`
 (`crates/vendored/webrtc/src/rtp_transceiver/rtp_sender/mod.rs:565-566`). Its RTCP `read`
 never reads the flag, and it makes its second wait after an await (`:593-611`), so a stop
 before the call, or between its two waits, is lost to that read. The agent's RTCP reader
-calls `read_rtcp`, which wraps it, in a loop (`agents/roomlerd/src/peer.rs:795`), but the
+calls `read_rtcp`, which wraps it, in a loop (`agents/roomlerd/src/peer.rs:796`), but the
 agent's close aborts that task before it closes the peer (`stop_serving`, `:1980-1982`). Once
 the sender has sent, the read also ends when `stop()` closes the sender's SRTCP stream
 (`crates/vendored/webrtc/src/rtp_transceiver/srtp_writer_future.rs:164-179`). That close ends in webrtc-util's `Buffer::close`, which has
@@ -1233,7 +1233,7 @@ it ends itself, and no other:
 |---|---|---|
 | a tunnel-client connection the server ends: the connection loop tells the exit at once, or the end does once 5 s pass without the loop's answer; the exit is told once, whoever gets there first, and the client is told after it | `true` | `exit_end` (`crates/modules/network/src/tunnel.rs:1872`), from the end-signal arm of `handle_tunnel_client_socket` (`:287`) and from `end_socket` (`:2127`); `signal_end` (`:1890`) sets the flag first and waits for that arm at most 5 s (`END_TOLD_WITHIN`, `:104`) |
 | that connection's teardown, for a session the end has not told (one opened after it) | `true` | `Originator::exit_terminate` (`crates/modules/network/src/tunnel.rs:753`), which reads `Originator::server_ended`; a session the end told is told nothing more, on the client's ack or at the teardown (`Held::terminate`, `:659`) |
-| an agent connection the server ends itself: `Hub::kick_removed_agent` sets the connection's `ServerEnded` (`crates/modules/fleet/src/hub.rs:1331`), which `AgentCtx::server_ended` shares (`crates/core/src/agent_socket.rs:76`); the agent's relays from then on, and its teardown | `true` | `relay_tunnel_client_msg_from_agent` (`crates/modules/network/src/tunnel.rs:2346`), `teardown_agent_originated_sessions` (`:2574`) |
+| an agent connection the server ends itself: `Hub::kick_removed_agent` sets the connection's `ServerEnded` (`crates/modules/fleet/src/hub.rs:1352`), which `AgentCtx::server_ended` shares (`crates/core/src/agent_socket.rs:76`); the agent's relays from then on, and its teardown, which runs within 5 s of the kick (#4670) | `true` | `relay_tunnel_client_msg_from_agent` (`crates/modules/network/src/tunnel.rs:2346`), `teardown_agent_originated_sessions` (`:2574`) |
 | every other relay and teardown: a socket that drops, a roll, a replacement | `false` | the same sites |
 | a push to a client (`terminate_agent_sessions_now`, the relays in `agent_arms.rs`) | `false` | `crates/modules/network/src/tunnel.rs:2672`, `crates/modules/network/src/agent_arms.rs` |
 
@@ -1993,8 +1993,11 @@ which reads the deletion before the status.
   text: it reads `revoked` in `origin_revoked` and stops the flow with no re-arm, so
   only `route enable`, a new flow or a restart brings it back.
 - **A refused row reaches step 3b between the row's write and the daemon's stop on the
-  goodbye.** A removal writes the row before it tells the device `rc:goodbye`
-  (`remove_agent_device`, `crates/modules/fleet/src/removal.rs:43`), as an org's
+  goodbye.** That window is at most the removal's bound: the server ends the device's
+  control socket within 5 s of the kick
+  ([`device-credentials.md`](device-credentials.md#a-connected-device-is-told-at-once-and-its-socket-ends-within-5-s-2267-4670)).
+  A removal writes the row before it tells the device `rc:goodbye`
+  (`remove_agent_device`, `crates/modules/fleet/src/removal.rs:45`), as an org's
   archive does for each of its devices, and the daemon stops on the goodbye: it exits 7
   for its primary org, and a secondary org's loop ends. A deleted or quarantined device
   that connects hears `rc:goodbye` at its connect
@@ -2008,10 +2011,10 @@ which reads the deletion before the status.
   `origin_unavailable`, which every client retries.
 
 The cells: `an_open_from_an_agent_origin_whose_row_is_refused_is_answered_origin_revoked`
-(`crates/tests/src/tunnel_tests.rs:2038`, a row quarantined, deleted, and both) and
+(`crates/tests/src/tunnel_tests.rs:2143`, a row quarantined, deleted, and both) and
 `an_open_from_an_agent_origin_whose_row_is_gone_is_answered_origin_lookup_failed`
-(`:2095`). A live device's open opens in
-`agent_originates_tunnel_authorized_and_relayed_to_target` (`:1588`).
+(`:2200`). A live device's open opens in
+`agent_originates_tunnel_authorized_and_relayed_to_target` (`:1595`).
 
 ### A refusal that cannot heal ends the client (#4639)
 

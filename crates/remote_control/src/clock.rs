@@ -40,8 +40,8 @@ use std::time::{Duration, Instant};
 ///
 /// This form is the bridge, not the destination. "Never happened" is an
 /// `Option<Instant>` (`docs/plans/rate-control-architecture.md`, "Invariants in
-/// types"), and new code holds one instead of seeding. The seed form serves the
-/// agent's six seeds that predate that rule; converting them is FR-148's work.
+/// types"), and new code holds one instead of seeding. The agent's six seeds hold
+/// one since FR-148's AC34: the seed form has no product caller left (tests still use it).
 pub fn seed_before(now: Instant, d: Duration) -> Instant {
     now.checked_sub(d).unwrap_or(now)
 }
