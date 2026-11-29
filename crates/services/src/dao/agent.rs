@@ -555,13 +555,13 @@ impl AgentDao {
             .await
     }
 
-    /// [`Self::find_any_in_tenant`], read on the primary whatever the
-    /// connection string prefers. For the token rotation (FR-155): its
-    /// admission decides on the row's generation and last rotation as read,
-    /// its update compares against the primary's row ([`Self::rotate_token`]),
-    /// and after an update that matched nothing it reads the row again to say
-    /// why. The agent socket's (P1c) and DERP's (P1d) registrations read it here, as
-    /// does an answer asked again (P1e). Each read must see what the primary has applied.
+    /// [`Self::find_any_in_tenant`], read on the primary whatever the connection string
+    /// prefers. For the token rotation (FR-155): its admission decides on the row's
+    /// generation and last rotation as read, its update compares against the primary's
+    /// row ([`Self::rotate_token`]), and after an update that matched nothing it reads
+    /// the row again to say why. The agent socket's (P1c) and DERP's (P1d) registrations
+    /// read it here, as do an answer asked again (P1e) and an overlay join's check of its
+    /// owner after its write (#4674). Each read must see what the primary has applied.
     #[expect(
         clippy::disallowed_methods,
         reason = "the token rotation tells a removed device that it was removed, as the revocation checks do"
