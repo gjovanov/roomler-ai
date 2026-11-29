@@ -1,24 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-//! #4574 — the one rule that admits a tunnel client's control socket.
+//! #4574 — the one rule that admits a tunnel client.
 //!
-//! A tunnel client's socket is tested against its row in two places: the
-//! `/ws?role=tunnel-client` upgrade, which decides whether the socket starts
-//! ([`crate::tunnel::ws_upgrade_tunnel_client`]), and the 60 s check, on every
-//! tick while the socket is open (`tunnel::spawn_revocation_check`). Both ask
-//! [`refusal`], with the generation of the token the upgrade admitted the
-//! socket with, and nothing else decides whether the socket may stay open.
+//! Every path that asks whether a tunnel client may act asks [`refusal`] about
+//! the client's row, with the generation of the token it holds:
+//! - the `/ws?role=tunnel-client` upgrade, which decides whether the socket
+//!   starts ([`crate::tunnel::ws_upgrade_tunnel_client`]), with the token it
+//!   is handed;
+//! - the 60 s check, on every tick while the socket is open
+//!   (`tunnel::spawn_revocation_check`), and each `rc:tunnel.open` on the
+//!   socket (`tunnel::open_refusal`), with the token the upgrade admitted the
+//!   socket with;
+//! - the client's HTTP routes, the renewal and the agent roster
+//!   (`routes::tunnel::accepted_tunnel_client`), with the request's token.
 //!
-//! It lives in `network`, beside the socket it admits: both callers are this
-//! module's, and the generation test it reuses as it is,
+//! It lives in `network`, beside the socket and the routes it admits: every
+//! caller is this module's, and the generation test it reuses as it is,
 //! [`generation_refusal`], is fleet's, which the `network → fleet` edge of the
 //! module DAG reaches.
 
 use roomler_ai_mod_fleet::auth_agent::generation_refusal;
 use roomler_ai_remote_control::models::{AgentStatus, TunnelClient};
 
-/// Why a tunnel client's row refuses a socket. [`Refusal::reason`] is what the
-/// socket is told in `rc:tunnel.revoked`.
+/// Why a tunnel client's row refuses a token. [`Refusal::reason`] is what the
+/// client is told: in the 60 s check's `rc:tunnel.revoked`, in the
+/// `origin_revoked` error that refuses an open and in the HTTP routes' 401.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     /// The row is deleted. Checked first, so a deleted client is told so
@@ -28,13 +34,14 @@ pub enum Refusal {
     Quarantined,
     /// The row is live and unenrolled.
     Unenrolled,
-    /// The row is live, `Online` or `Offline`, and the socket's token is not of
+    /// The row is live, `Online` or `Offline`, and the token is not of
     /// the row's generation: [`generation_refusal`]'s reason, as it is.
     Generation(&'static str),
 }
 
 impl Refusal {
-    /// What the socket is told in `rc:tunnel.revoked`.
+    /// What the client is told: in `rc:tunnel.revoked`, in an open's
+    /// `origin_revoked` and in a 401.
     pub fn reason(self) -> &'static str {
         match self {
             Self::Deleted => "tunnel client has been deleted",
@@ -45,12 +52,13 @@ impl Refusal {
     }
 }
 
-/// The rule: whether `client`'s row admits a socket whose token is of
-/// generation `admitted_gen`. `None` admits it. `enforced` is
-/// `rc.token_generation_check`, the generation test's kill switch.
+/// The rule: whether `client`'s row admits a token of generation
+/// `admitted_gen`, a socket's or an HTTP request's. `None` admits it.
+/// `enforced` is `rc.token_generation_check`, the generation test's kill
+/// switch.
 ///
-/// A row admits a socket while it is live, its status is `Online` or
-/// `Offline`, and the socket's generation is the row's.
+/// A row admits a token while it is live, its status is `Online` or
+/// `Offline`, and the token's generation is the row's.
 pub fn refusal(client: &TunnelClient, admitted_gen: u32, enforced: bool) -> Option<Refusal> {
     refusal_parts(
         client.deleted_at.is_some(),

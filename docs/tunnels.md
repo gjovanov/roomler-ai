@@ -1187,11 +1187,11 @@ it ends itself, and no other:
 
 | Path | `close_connection` | Where |
 |---|---|---|
-| a tunnel-client connection the server ends: the connection loop tells the exit at once, and the client is told after it | `true` | `exit_end` (`crates/modules/network/src/tunnel.rs:1685`), from the end-signal arm of `handle_tunnel_client_socket` (`:205`); `signal_end` (`:1699`) sets the flag first and waits for that arm at most 5 s (`END_TOLD_WITHIN`, `:78`) |
-| that client's ack, relayed, and the connection's teardown | `true` | `Originator::exit_terminate` (`crates/modules/network/src/tunnel.rs:554`), which reads `Originator::server_ended` |
-| an agent connection the server ends itself: `Hub::kick_removed_agent` sets the connection's `ServerEnded` (`crates/modules/fleet/src/hub.rs:1331`), which `AgentCtx::server_ended` shares (`crates/core/src/agent_socket.rs:72`); the agent's relays from then on, and its teardown | `true` | `relay_tunnel_client_msg_from_agent` (`crates/modules/network/src/tunnel.rs:1909`), `teardown_agent_originated_sessions` (`:2137`) |
+| a tunnel-client connection the server ends: the connection loop tells the exit at once, and the client is told after it | `true` | `exit_end` (`crates/modules/network/src/tunnel.rs:1704`), from the end-signal arm of `handle_tunnel_client_socket` (`:205`); `signal_end` (`:1718`) sets the flag first and waits for that arm at most 5 s (`END_TOLD_WITHIN`, `:78`) |
+| that client's ack, relayed, and the connection's teardown | `true` | `Originator::exit_terminate` (`crates/modules/network/src/tunnel.rs:571`), which reads `Originator::server_ended` |
+| an agent connection the server ends itself: `Hub::kick_removed_agent` sets the connection's `ServerEnded` (`crates/modules/fleet/src/hub.rs:1331`), which `AgentCtx::server_ended` shares (`crates/core/src/agent_socket.rs:72`); the agent's relays from then on, and its teardown | `true` | `relay_tunnel_client_msg_from_agent` (`crates/modules/network/src/tunnel.rs:1972`), `teardown_agent_originated_sessions` (`:2200`) |
 | every other relay and teardown: a socket that drops, a roll, a replacement | `false` | the same sites |
-| a push to a client (`terminate_agent_sessions_now`, the relays in `agent_arms.rs`) | `false` | `crates/modules/network/src/tunnel.rs:2235`, `crates/modules/network/src/agent_arms.rs` |
+| a push to a client (`terminate_agent_sessions_now`, the relays in `agent_arms.rs`) | `false` | `crates/modules/network/src/tunnel.rs:2298`, `crates/modules/network/src/agent_arms.rs` |
 
 ```mermaid
 sequenceDiagram
@@ -1613,7 +1613,7 @@ Locked by lib tests, each shown red with a one-line negative control:
    ([security-baseline.md](security-baseline.md#a-tunnel-policy-is-a-grant-manage_agents-reads-included)).
    The forward itself reads no permission bit: the policy is the grant, made to let
    people who hold no management bit reach what a holder named them for
-   (`crates/modules/network/src/tunnel.rs:1179`). Every decision lands in
+   (`crates/modules/network/src/tunnel.rs:1198`). Every decision lands in
    `tunnel_audit` (90 d). A device the org
    removed is refused as a target while it is removed; if its machine enrolls
    again, the device is taken out of every live policy's subjects and targets
@@ -1625,7 +1625,7 @@ Locked by lib tests, each shown red with a one-line negative control:
 ### Who a forward is matched as (#3635)
 
 A forward is matched in the org whose policies decide it, the target device's
-(`policy_tenant`, `crates/modules/network/src/tunnel.rs:1173`); a forward from
+(`policy_tenant`, `crates/modules/network/src/tunnel.rs:1192`); a forward from
 another org is refused `cross_tenant` whatever those policies say. In that org the
 originator is matched as the person it acts for, its `owner_user_id`:
 
@@ -1634,7 +1634,7 @@ originator is matched as the person it acts for, its `owner_user_id`:
 | A tunnel client: `roomler` on its own socket, with its tunnel-client credential | the person who enrolled it; for a paired client, whoever approved the pairing | a role that person holds in the org | `TunnelClientId` = this client; an `AgentId` never matches it | yes |
 | A device opening forwards over its own device socket: `forward --daemon`, a declared route, a supervised SOCKS5 listener ([tunnel-install.md](tunnel-install.md#declared-routes-daemon-supervised--p6)) | the device's owner, as read when the device's socket connected | a role the device's owner holds in the org | `AgentId` = this device; a `TunnelClientId` never matches it | yes |
 
-The roles come from `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1065`),
+The roles come from `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1084`),
 through `TenantDao::member_live_role_ids` (`crates/services/src/dao/tenant.rs:757`),
 the same read every gate that matches a role makes
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)):
@@ -1679,7 +1679,7 @@ flowchart TD
 | `…::a_device_forwards_on_its_owners_roles_until_its_owner_leaves_the_org` (`:398`) | a device forwards on its owner's role, and is refused once the owner left the org |
 | `…::a_role_of_another_org_or_one_the_org_deleted_satisfies_no_policy_here` (`:455`) | a role of another org, and a role the org deleted, grant nothing here; the rule naming the other org's role is a stored one, because a policy write takes only the org's roles |
 | `…::the_other_subject_kinds_forward_as_before` (`:539`) | user, tunnel client, all users and device subjects as before; a role-or-user policy still forwards through the user |
-| `tunnel::tests` (`crates/modules/network/src/tunnel.rs:2392`) | no live role subject: no read; only a deleted role policy: no read; the roles read decide the role policy; a failed read: no roles, the WARN, no allow, while a user subject still allows |
+| `tunnel::tests` (`crates/modules/network/src/tunnel.rs:2457`) | no live role subject: no read; only a deleted role policy: no read; the roles read decide the role policy; a failed read: no roles, the WARN, no allow, while a user subject still allows |
 
 ### A retired agent-session grant is refused (FR-137)
 
@@ -1692,8 +1692,8 @@ reach whatever the device may reach. So:
 - `net_grant` stays on `ClientMsg::TunnelOpen`, parse-only
   (`crates/remote_control/src/signaling.rs:1363`), and no build sends it;
 - the server refuses any open that carries one, at step 3c
-  (`crates/modules/network/src/tunnel.rs:762`), before a tunnel session exists
-  (step 4, `:846`), with `rc:error {code: net_grant_refused}`
+  (`crates/modules/network/src/tunnel.rs:781`), before a tunnel session exists
+  (step 4, `:865`), with `rc:error {code: net_grant_refused}`
   (`NET_GRANT_REFUSED`, `signaling.rs:102`). An old device reads that code as the
   end of its grant, never as a reason to retry.
 
@@ -1707,7 +1707,7 @@ reserved are listed in
 
 `roomler enroll` and the setup wizard trade a single-use tunnel enrollment token for the
 client's own credential at `POST /api/tunnel-client/enroll` (`enroll_tunnel_client`,
-`crates/modules/network/src/routes/tunnel.rs:188`). The request carries no user
+`crates/modules/network/src/routes/tunnel.rs:189`). The request carries no user
 session: the enrollment acts for the person the token was minted for, and a row it makes
 is theirs.
 
@@ -1724,7 +1724,7 @@ row (#4479). The `instance_id` is the install's own. A row keeps the `machine_id
 made with for good, because the client's overlay node is keyed by it, and it holds an
 `instance_id` once an FR-159 client has claimed it (`TunnelClient`,
 `crates/remote_control/src/models.rs:3818`). A row an FR-159 client creates takes its
-`instance_id` as its `machine_id` too (`create_row`, `routes/tunnel.rs:489`), so no legacy hash
+`instance_id` as its `machine_id` too (`create_row`, `routes/tunnel.rs:490`), so no legacy hash
 ever finds it.
 
 **The order.** Every refusal comes before the token is spent, and the token is spent once
@@ -1772,7 +1772,7 @@ flowchart TD
   test (`every_row_of_the_outcome_table`). It asks for the scope's answer, and then for
   the cap's, only when it needs one: an owner's revival reads neither, as before.
 - **The owner scope stands.** Every revival, by either id, goes through `revive_scope`
-  (`routes/tunnel.rs:413`), and the write holds the same scope (`ReviveScope`). An
+  (`routes/tunnel.rs:414`), and the write holds the same scope (`ReviveScope`). An
   `instance_id` never revives another person's row. The one refusal FR-159 lifts is
   #4479's second case: an install that meets someone else's live row by the legacy hash
   alone gets a row of its own, which grants nothing a new name does not.
@@ -1820,7 +1820,7 @@ sequenceDiagram
 |---|---|---|
 | 400 | an `instance_id` that is not 32 lowercase hex, with the switch on | `instance_id must be 32 lowercase hexadecimal characters` |
 | 409 `SOMEONE_ELSES_TUNNEL_CLIENT` | an older client's `machine_id` (any request's, while the switch is off) names someone else's live row | enroll under a different name (the name is in the hash), or ask an administrator |
-| 409 `SOMEONE_ELSES_TUNNEL_INSTANCE` (`routes/tunnel.rs:127`) | the row the request's `instance_id` holds is someone else's live row | another name changes nothing for that id: enroll from another configuration, or ask the client's owner or an administrator |
+| 409 `SOMEONE_ELSES_TUNNEL_INSTANCE` (`routes/tunnel.rs:128`) | the row the request's `instance_id` holds is someone else's live row | another name changes nothing for that id: enroll from another configuration, or ask the client's owner or an administrator |
 | 409 `REMOVED_TUNNEL_CLIENT` | a removed row, by either id, and the token's person does not hold `MANAGE_AGENTS` | only a device manager brings it back |
 | 403 | the plan's cap, for a new row | `Tunnel-client limit reached …` |
 
@@ -1862,8 +1862,10 @@ cannot be followed by a lease nothing would release.
 | Its owner stops being a member of the org: an admin removes them, or they leave | `network`'s `MembershipLifecycle` hook, `crates/modules/network/src/membership.rs` |
 | The org is archived (#3042) | `network`'s `TenantLifecycle` hook, `crates/modules/network/src/hooks.rs` |
 
-From the tombstone on, a reconnect is told `rc:tunnel.revoked` and stops, a renewal
-and the agent roster answer 401, and the client takes no address. Its open socket
+From the tombstone on, a reconnect is told `rc:tunnel.revoked` and stops, an
+`rc:tunnel.open` is answered `origin_revoked`, a renewal and the agent roster answer
+401 ([one rule](#one-rule-admits-a-tunnel-client-4574)), and the client takes no
+address. Its open socket
 closes at the next 60 s revocation poll, on whichever pod holds it; until then it can
 still open forwards, the window a `DELETE` has always had. A grant through a role has
 no such window: the forward reads the owner's roles in the org on every request, and
@@ -1891,6 +1893,34 @@ a person who is no longer a member holds none there, so their next forward throu
   matching `RoleId` grants at once, because the forward reads its owner's roles in
   the org on every request and its owner holds none there any more.
 
+### One rule admits a tunnel client (#4574)
+
+Every path that asks whether a tunnel client may act asks one rule about the client's
+row, `tunnel_admission::refusal`
+(`crates/modules/network/src/tunnel_admission.rs:62`), as the open's own check of an
+agent origin (`handle_tunnel_open`, step 3b) is for a device. The row admits a token
+while it is live, its status is `Online` or `Offline`, and the token's generation is
+the row's `token_gen`. The rule reads the deletion first, then the status, then the
+generation; `rc.token_generation_check` switches the generation test off. Every path
+reads the row deleted or not (`find_any_in_tenant`), so a tombstone is an answer,
+never a lookup failure.
+
+| Asked by | The token's generation | When the rule refuses | When the row cannot be read | Where it asks |
+|---|---|---|---|---|
+| the socket's upgrade | the one the upgrade is handed | `rc:tunnel.revoked` and close 4003; the socket does not start | no frame; the socket is dropped | `ws_upgrade_tunnel_client`, `crates/modules/network/src/tunnel.rs:2411` |
+| the 60 s check, on every tick while the socket is open | the one the upgrade admitted | the session's exit is told first, then `rc:tunnel.revoked` with the rule's reason; the socket closes | the socket stays open | `spawn_revocation_check`, `crates/modules/network/src/tunnel.rs:1806` |
+| each `rc:tunnel.open` on the socket | the one the upgrade admitted | `rc:error` `origin_revoked` with the rule's reason; no session starts | `rc:error` `origin_lookup_failed`; no session starts | `open_refusal`, `crates/modules/network/src/tunnel.rs:1758` |
+| the client's HTTP routes, `POST /api/tunnel-client/renew` and `GET /api/tunnel-client/agents` | the request's | 401 with the rule's reason | 500; a row that does not exist is 401 `no such tunnel client` | `accepted_tunnel_client`, `crates/modules/network/src/routes/tunnel.rs:600` |
+
+The rule's reasons are `tunnel client has been deleted`, `tunnel client is
+quarantined`, `tunnel client is unenrolled` and the generation test's own. The open's
+two codes follow the one client that sorts open errors, roomlerd's flow supervisor
+(`permanent_session_error`, `agents/roomlerd/src/tunnel/client_mgr.rs:1764`): an
+error that names `revoked` or `cross_tenant` is permanent and any other is retried,
+so `origin_revoked` reads as permanent and `origin_lookup_failed` as a retry.
+`roomler forward` and `roomler socks5`, which hold a tunnel-client socket, retry every
+error, and their next dial meets the upgrade.
+
 ## How a tunnel client's presence is read (#4553)
 
 A tunnel client's row carries a `status`, and nothing its socket does writes it. It is
@@ -1903,7 +1933,7 @@ its hub registration (Phase A-1). ONE function does it,
 it: the unified device list and a device's own listing
 (`crates/api/src/routes/device.rs:226`, `crates/api/src/routes/agent_self.rs`), and
 `GET …/tunnel-client` with the PUT's answer
-(`crates/modules/network/src/routes/tunnel.rs:743`). Each row carries `presence` and
+(`crates/modules/network/src/routes/tunnel.rs:734`). Each row carries `presence` and
 `is_online` beside `status` ([api.md](api.md)).
 
 ```mermaid
@@ -1948,9 +1978,9 @@ live client nor its trail.
 
 | When | What | Where |
 |---|---|---|
-| connect | `last_seen_at` is touched (the check's first run is a full period away); the socket takes a seat on this pod; a client new to this pod gets its token there; the record is claimed with `claim_if_newer`, newest wins by the time each pod minted its token | `handle_tunnel_client_socket` (`crates/modules/network/src/tunnel.rs:105-108`), `PresenceRecord::open` (`:1818`) |
-| every 60 s | the check that re-reads the row and applies the upgrade's rule to it, `tunnel_admission::refusal` (`crates/modules/network/src/tunnel_admission.rs:54`), with the generation the socket was admitted at: a socket the rule refuses is told `rc:tunnel.revoked` with the rule's reason, once its exit is told, and closed; a socket it admits touches `last_seen_at` and refreshes the record with `refresh_if_mine`, the token read live: ours or gone is set again, another pod's is left alone | `spawn_revocation_check` (`crates/modules/network/src/tunnel.rs:1714`), its refresh at `:1752` and, when the row could not be read, `:1778` |
-| close | the check is aborted and awaited, then the seat leaves; the client's LAST socket on this pod releases the record, compare-and-delete, so an old pod's late close never takes a newer socket's record | `:454-460`, `PresenceRecord::close` (`:1869`) |
+| connect | `last_seen_at` is touched (the check's first run is a full period away); the socket takes a seat on this pod; a client new to this pod gets its token there; the record is claimed with `claim_if_newer`, newest wins by the time each pod minted its token | `handle_tunnel_client_socket` (`crates/modules/network/src/tunnel.rs:105-108`), `PresenceRecord::open` (`:1881`) |
+| every 60 s | the check that re-reads the row and applies the upgrade's rule to it, `tunnel_admission::refusal` (`crates/modules/network/src/tunnel_admission.rs:62`), the rule each `rc:tunnel.open` and the client's HTTP routes ask too ([above](#one-rule-admits-a-tunnel-client-4574)), with the generation the socket was admitted at: a socket the rule refuses is told `rc:tunnel.revoked` with the rule's reason, once its exit is told, and closed; a socket it admits touches `last_seen_at` and refreshes the record with `refresh_if_mine`, the token read live: ours or gone is set again, another pod's is left alone | `spawn_revocation_check` (`crates/modules/network/src/tunnel.rs:1777`), its refresh at `:1815` and, when the row could not be read, `:1841` |
+| close | the check is aborted and awaited, then the seat leaves; the client's LAST socket on this pod releases the record, compare-and-delete, so an old pod's late close never takes a newer socket's record | `:471-477`, `PresenceRecord::close` (`:1932`) |
 | pod shutdown | every token this pod holds is taken, so no refresh writes it back, then released | `NetworkState::shutdown` (`crates/modules/network/src/lib.rs:995`) |
 
 - ⚠️ **The client's sockets on one pod share one token**, as an agent's hub slot holds
