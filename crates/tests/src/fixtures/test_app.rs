@@ -578,6 +578,10 @@ fn test_settings() -> Settings {
         // FR-129 B1-s — the setup switches OFF, as a deployment without
         // `[setup]`; `setup_features_tests` flips them per test.
         setup: roomler_ai_config::SetupSettings::default(),
+        // FR-162 — the socket budget as a deployment without `[ws]`: sockets
+        // are counted and none is ended. `socket_budget_tests` sets the
+        // level per test.
+        ws: roomler_ai_config::WsSettings::default(),
         // P2b — blocks OFF by default, exactly like a fresh deployment. The
         // renumber tests carve explicitly; the block-carve test flips the
         // flag via `spawn_with_settings`.

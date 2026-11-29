@@ -97,11 +97,11 @@ Enrollment **revives** a removed row in place for the same `(tenant_id, machine_
 | Site | Where |
 |---|---|
 | `AuthAgent` (every agent HTTP route) | `generation_refusal`, `crates/modules/fleet/src/auth_agent.rs:103` |
-| the agent socket, decided before the upgrade (answers 401) | `ws_upgrade_agent`, `crates/modules/fleet/src/socket.rs:1701` |
-| the agent socket's registration, after the hello, while the token rotation is on: a refusal registers and writes nothing, and a removed or quarantined row is the removal's to answer | `registration_generation`, on its own read of the row on the primary, `crates/modules/fleet/src/socket.rs:1433` |
+| the agent socket, decided before the upgrade (answers 401) | `ws_upgrade_agent`, `crates/modules/fleet/src/socket.rs:1710` |
+| the agent socket's registration, after the hello, while the token rotation is on: a refusal registers and writes nothing, and a removed or quarantined row is the removal's to answer | `registration_generation`, on its own read of the row on the primary, `crates/modules/fleet/src/socket.rs:1442` |
 | DERP, decided before the upgrade (answers 401) | `crates/modules/network/src/derp.rs:410` |
-| DERP's registration, after the registration frame, while the token rotation is on: a refusal writes nothing, and the row is judged in the upgrade's order (removed or quarantined first, then the generation), so a row that cannot be read refuses, as at the upgrade | `registration_generation`, on its own read of the row on the primary, `crates/modules/network/src/derp.rs:506` |
-| the tunnel-client socket: its upgrade, its 60 s check and each `rc:tunnel.open`, each asking the tunnel-client admission rule ([tunnels.md](tunnels.md#one-rule-admits-a-tunnel-client-4574)) | `tunnel_admission::refusal`, `crates/modules/network/src/tunnel_admission.rs:62`, asked at `crates/modules/network/src/tunnel.rs:2857` (the upgrade), `:2216` (the 60 s check) and `:1967` (`open_refusal`) |
+| DERP's registration, after the registration frame, while the token rotation is on: a refusal writes nothing, and the row is judged in the upgrade's order (removed or quarantined first, then the generation), so a row that cannot be read refuses, as at the upgrade | `registration_generation`, on its own read of the row on the primary, `crates/modules/network/src/derp.rs:517` |
+| the tunnel-client socket: its upgrade, its 60 s check and each `rc:tunnel.open`, each asking the tunnel-client admission rule ([tunnels.md](tunnels.md#one-rule-admits-a-tunnel-client-4574)) | `tunnel_admission::refusal`, `crates/modules/network/src/tunnel_admission.rs:62`, asked at `crates/modules/network/src/tunnel.rs:2868` (the upgrade), `:2216` (the 60 s check) and `:1967` (`open_refusal`) |
 | the tunnel-client HTTP routes, the renewal and the agent roster, asking the same rule | `accepted_tunnel_client`, `crates/modules/network/src/routes/tunnel.rs:580` |
 
 - **The order at each site:** the deleted/quarantined check runs first, so a removed device still gets its typed `Goodbye AgentDeleted` and exits 7. The generation is compared only on a live row.

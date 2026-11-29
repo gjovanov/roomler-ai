@@ -2692,6 +2692,17 @@
         ]
       },
       {
+        "collection": "stats_sockets",
+        "indexes": [
+          {
+            "key": {
+              "ts": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "stats_usage",
         "indexes": [
           {
@@ -4740,6 +4751,17 @@
               "region": 1,
               "ts": 1
             }
+          }
+        ]
+      },
+      {
+        "collection": "stats_sockets",
+        "indexes": [
+          {
+            "key": {
+              "ts": 1
+            },
+            "expireAfterSeconds": 7776000
           }
         ]
       },

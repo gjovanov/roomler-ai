@@ -239,7 +239,7 @@ capability URLs, webhook signatures).
 | GET | `/api/turn/credentials` | Ephemeral TURN credentials (user-scoped) |
 | GET | `/api/relay/regions` | Multi-region relay PoP topology (read-only) |
 | POST | `/api/log/browser` | Browser console-log batch ingest (user JWT + explicit `tenant_id`), scrubbed on the way in as the device's batches are |
-| GET | `/api/cluster/status` | Per-pod identity, counters, gauges. Platform admins only (`require_platform_admin`, the 404 every `/api/admin/*` route gives): it names every live meeting room on the pod and the pods' ids |
+| GET | `/api/cluster/status` | Per-pod identity, counters, gauges. Platform admins only (`require_platform_admin`, the 404 every `/api/admin/*` route gives): it names every live meeting room on the pod and the pods' ids. `local.sockets` is the pod's socket table ([FR-162](fr/FR-162-socket-budget-per-identity.md)): its level, and for each socket role (`device`, `person`, `tunnel_client`, `relay`) the sockets and identities held now, the most that one identity holds, the same for sockets with no work yet, and what the budget has counted since the pod started. Counts, and no identity |
 | POST | `/api/stats/pageview` | SPA route-change beacon (authed, paths normalized) |
 | GET | `/health` | Liveness — cheap process-alive 200 |
 | GET | `/health/ready` | Readiness — Mongo ping + Redis round-trip + live subscription |
