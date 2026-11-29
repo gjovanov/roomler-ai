@@ -3,8 +3,9 @@
 **Issue:** [#4467](https://github.com/gjovanov/roomler-ai/issues/4467) · **Status:** claimed 2026-11-25; P1a merged
 (#4470), P1b merged (#4517), P1c merged (#4530), P1d merged (#4557), P1e-1 merged (#4565, the work a commit
 starts), P1e-2 merged (#4568, the regional relays), P1f (the switch on, D5) after it, P2 merged (#4618), ahead of
-P1f, and P2b in review (#4655). D1–D3, D5 and D6 were decided on 2026-11-25, with two requirements added (Q1, Q2);
-D4 is open, for P4.
+P1f, P2b merged (#4655), and P3 in four PRs, P3-1 in review (#4660: `rekey.json`'s reader and the one-row lock).
+D1–D3, D5 and D6 were decided on 2026-11-25, with two requirements added (Q1, Q2), and P3's split and the rules of
+its PRs on 2026-11-29; D4 is open, for P4.
 **Builds on:** [FR-43](FR-43-macos-single-enrollment.md) P3c (`sudo roomlerd one-row`),
 [FR-147](FR-147-root-out-of-homes-macos.md) (root's records, the person's child),
 [FR-103](FR-103-device-credentials-renew-themselves.md) (the token generation),
@@ -391,8 +392,12 @@ and is written atomically, as the other records are. One entry per moved enrollm
 
 **The one-row lock** is `flock(LOCK_EX)` on `/etc/roomler/one-row.lock`, outside the records folder, with
 `instance_lock.rs`'s hardening (`agents/roomlerd/src/instance_lock.rs:26`): a FIFO or a folder at the path is
-refused. The conversion and `--revert` hold it for their whole run. The daemon's re-key takes it with `LOCK_NB`. The
-kernel releases it when a process dies.
+refused. The file is made mode 600 where nothing is there, and one found with another mode is made 600 once the
+lock is taken, so only root opens it. The conversion and `--revert` hold it from before their read to their end, in
+the process that applies the plan: the detached run takes it, and the process that says the plan and waits for that
+run takes none. A run that finds the lock held tries again every 500 ms for 60 s, then is refused with nothing
+changed; a `--dry-run` takes none and never waits. The daemon's re-key takes it with `LOCK_NB`. The kernel releases
+it when a process dies.
 
 **Each moved enrollment, in root's daemon:**
 
@@ -404,42 +409,48 @@ kernel releases it when a process dies.
       `jwt_introspect` reads `exp` (`agents/roomlerd/src/jwt_introspect.rs:26-42`, `:63`). Above `from_gen`, the
       record says `done`. **Never by the token's bytes:** a renewal, and a re-enrollment of a live row, change them
       at the same generation (`agent.rs:838-840`, `crates/services/src/dao/agent.rs:1321-1325`).
-   3. `pending`: generate the rotation key, write `requested` with it and fsync, before asking.
+   3. `pending`, and the token not due for renewal: generate the rotation key, write `requested` with it and fsync,
+      before asking. While the token is due, the renewal runs first, and a look after it asks.
    4. Call `POST /api/agent/self/rotate` with the token and the key. A `requested` entry always sends the same key,
-      so an answer that was lost is recovered by the replay.
+      whatever life its token has left, so an answer that was lost is recovered by the replay.
    5. 200: save the token, write `done` and drop the key, put the token in the slot and register it with the
       redactor, release the lock, and connect with it. The save compares generations, not bytes:
       `persist_agent_token` (`agents/roomlerd/src/remote_config.rs:705-743`) compares bytes, and a renewal saved
       in the meantime changes them at the moved generation.
    6. 401 or 403: write `refused`, log it, show it in `Status`. The loop goes on as FR-103's refusal path does.
-   7. 404, 429, or no answer: leave the state, release the lock, and connect with the current token. The entry's
-      next look is due after the renewal's retry period (`token_renewal.rs:58-60`, 1 h), so step 2 plans no
-      reconnect before then. A `requested` entry is also asked again, with the same key, before its next connect
-      attempt, so an answer that was lost costs one reconnect.
+   7. A 404, 429 or 400 to every request sent with this key, so that none of them can have committed: back to
+      `pending`, the key dropped. No answer (a timeout, a reset), a 5xx (a proxy's 502 or 504 among them) or a 2xx
+      whose body does not parse, to any request with this key: the entry stays `requested` with its key, and the
+      next try sends it again. Either way, release the lock and connect with the current token. The entry's next
+      look is due after the renewal's retry period (`token_renewal.rs:58-60`, 1 h), so step 2 plans no reconnect
+      before then. A `requested` entry is also asked again, with the same key, before its next connect attempt, so
+      an answer that was lost costs one reconnect.
 2. **While connected**, with an entry `pending` or `requested`: once the lock is free and a look is due (at once
    after a conversion, otherwise after each connect and every 12 h, the renewal's schedule), the loop ends its own
    connection on purpose and runs step 1, the way the key order's reconnect does. Root's own socket is closed
    before the commit.
 3. After the reconnect at G+1, the reconcile delivers the FR-40 order, and the existing handler changes the key.
 
-**Q1: a re-key never ends a live session.** The re-key runs only while the entry holds no live remote-control
-session and no SSH connection, as the daemon counts them (`agents/roomlerd/src/busy.rs:111-120`): per enrollment
-where a session names its org (`agents/roomlerd/src/rc_sessions.rs:87-106`), and the process's count where it does
-not (SSH, `agents/roomlerd/src/ssh.rs:3135-3146`). A session kept across a dropped socket (FR-138) counts. So:
+**Q1: a re-key never ends live work.** The re-key runs only while the entry holds no live work, as the daemon
+counts it for FR-156 (`agents/roomlerd/src/busy.rs:111-120`), with no defer budget: no remote-control session, per
+enrollment where a session names its org (`agents/roomlerd/src/rc_sessions.rs:87-106`), and no SSH connection,
+tunnel flow, exec run or transfer, the process's counts where they name no org (SSH,
+`agents/roomlerd/src/ssh.rs:3135-3146`). A session kept across a dropped socket (FR-138) counts. So:
 
-- the planned reconnect (step 2) waits while the entry holds one;
+- the planned reconnect (step 2) waits while the entry holds live work;
 - a natural reconnect (a daemon start, a dropped socket) re-keys before it connects when the entry holds none, and
   otherwise connects with its current token and leaves the re-key to step 2;
 - a conversion restarts the daemon, so there the re-key runs at once.
 
-An entry whose answer was lost (`requested`) and that holds a session connects with its current token first. If the
+An entry whose answer was lost (`requested`) and that holds live work connects with its current token first. If the
 server refuses that token, the daemon asks again with the same key before its next attempt, which recovers the
 answer when the rotation was made.
 
 The key order counts as part of the re-key. Its reconnect closes every session the connection holds, kept ones
 included (`ConnExit::KeyRotated` is terminal, `agents/roomlerd/src/session_table.rs:216-222`). It is delivered as the
-first connection at the new generation opens. If it finds the entry holding a live session, root's daemon carries it
-out, while its overlay is off, when that session ends; with the overlay on, at once.
+first connection at the new generation opens. If it finds the entry holding live work, root's daemon carries it out,
+while its overlay is off, when that work ends; with the overlay on, at once. With the switch off (below), it runs at
+once.
 
 **`Status`** gains one field per enrollment, `credentials`: `current`, `rekey_pending` or `rekey_refused`. It is an
 additive default in `OrgStatus` (`crates/localapi/src/lib.rs:735-774`), and absent means "not reported". It feeds
@@ -453,8 +464,9 @@ the conversion's report, `roomler status` and the companion.
 4. The report is written, and the lock released.
 5. It waits, bounded at 90 s (D6), on `Status` until each moved label reads `current`.
 6. The last line names each label: "new credentials", or "new credentials pending: root's daemon finishes them when
-   the server answers; the row keeps working meanwhile". The description before the confirm and the report say the
-   same (`describe` `one_row.rs:760`, `report` `:2628`).
+   the server answers; the row keeps working meanwhile". Where live work holds the re-key after the wait, it says
+   they come when that work ends, and never that they are in place. The description before the confirm and the
+   report say the same (`describe` `one_row.rs:760`, `report` `:2628`).
 
 A pending re-key never undoes a conversion, and the exit code is success either way.
 
@@ -479,7 +491,8 @@ conversion moves the spliced credentials, and the daemon re-keys them to the nex
 **The kill switch** `ROOMLERD_CREDENTIAL_ROTATION=0` is read as `ROOMLERD_TOKEN_RENEWAL` is
 (`token_renewal.rs:40`, `:95-108`): no first request, and the entries stay recorded and visible. An entry already
 `requested` is asked again with its key, since only that ask fetches the answer to a rotation the server may have
-made.
+made. A key order runs at once, as before P3, and a conversion run with the switch at 0 writes no `rekey.json`, so
+it converts as before P3.
 
 **P3's release notes** say that a `--revert` after a re-key needs a release that carries P2.
 
@@ -494,8 +507,8 @@ order gives the credentials. A kept file the splice does not change goes back by
 written again by `config::serialise_over`, which keeps the keys this build does not know where it can, and the
 revert's lines name any it could not keep.
 
-**`--revert`** takes no lock in P2: master has none in the conversion or in `--revert`. P3 adds the one-row lock,
-and from then on the conversion and `--revert` hold it for their whole run.
+**`--revert`** took no lock in P2: neither the conversion nor `--revert` had one. P3-1 adds the one-row lock, and from
+then on the conversion and `--revert` hold it from before their read to their end (the lock paragraph above).
 
 1. It reads root's current config before anything changes: root's file as bytes, parsed by load's rules
    (`config::parse_text`), never through `load_root` (`one_row.rs:3848`), which may repair the file. The plan does
@@ -529,8 +542,16 @@ again removed it as an unfinished Keep although that person's files were convert
 ("A `--revert` that stops in its step 2 (P2b)", below).
 
 **A re-key in flight (P3).** A revert that finds an entry `requested` stops before step 1, names the label, and asks
-to be run again once `Status` reads `current` for it: the splice must carry credentials the server admits, and only
-root's daemon can finish that request. The revert holds the one-row lock, so no request starts while it runs.
+to be run again once `Status` reads `current` for it, or after an update to roomlerd's latest release, which finishes
+the request: the splice must carry credentials the server admits, and only root's daemon can finish that request.
+The revert holds the one-row lock, so no request starts while it runs. Since P3-1 the revert reads `rekey.json` in
+its plan: a file this release cannot read (not JSON, a later `v`, an unknown field or state) refuses the revert the
+same way, before anything changes, and stays. The refusal for an entry `requested` is the first after the plan's
+lines. The revert removes `rekey.json` last, after the uid folders, `root.json` and root's kept file, where its plan
+read it and only when nobody failed, so at a stop anywhere there `rekey.json` is there while any of root's other
+records is. A conversion run again names it among the leftovers, and the records listing takes it for a record,
+never a stray. From P3-2 on, before its first effect and under the lock, a revert makes every `pending` entry one
+that root's daemon never starts, so a revert that stopped is followed by no request.
 
 **The undo** applies the same splice, from root's config as the undo reads it before root's file goes back. A
 conversion retires nothing before it commits, so the splice changes nothing there; it is there so that the undo's
@@ -651,7 +672,7 @@ A Mac whose root records are all gone does not read as converted (`converted_roo
 |---|---|---|
 | P1 | `rc.agent_token_rotation` (`ROOMLER__RC__AGENT_TOKEN_ROTATION`); the route also answers 404 while `rc.token_generation_check` is off | 404 for a first call: devices keep their credentials, keep working and show `rekey_pending`; a replay is answered. Nothing of P1c runs: no read at the registration, no check. Nothing of P1d's DERP half runs: no read at a DERP registration, no DERP check, and last-writer-wins as before; with no commit, the hook never runs. Nothing of P1e runs: no work starts, and a replay is answered at once, as before; no floor is stored or pushed, so no regional relay holds a live set, and a re-registration there is last-writer-wins, as before (a floor a relay already holds lasts to its `until`). Off by default until P1f; from then on the fleet-wide switch (D5) |
 | P2 | `ROOMLERD_ONE_ROW_SPLICE=0` | a revert refuses a person whose credentials differ, and never puts the kept ones back (fails closed) |
-| P3 | `ROOMLERD_CREDENTIAL_ROTATION=0` | no first request; the entries stay recorded and visible, and a `requested` one is asked again with its key |
+| P3 | `ROOMLERD_CREDENTIAL_ROTATION=0` | no first request; the entries stay recorded and visible, and a `requested` one is asked again with its key; a key order runs at once; a conversion writes no `rekey.json` |
 | P4 | `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` | nothing recorded at start |
 
 ### Tests
@@ -744,6 +765,15 @@ M22 to M25 fail at P2b's cells, before its change, by their assertions in all th
 there, as on P2's code. M27 and M28 come with the change, since `RootFile::Next` is new in it. These cells stop or
 fail the run at its n-th effect that may change something, through a fault knob in the fake (`Fake::fault_at`).
 
+M19 and M29 to M34 fail at P3-1's cells, before its change, by their assertions in all three lanes (run
+[46242756362](https://github.com/gjovanov/roomler-ai/actions/runs/46242756362): Linux
+[job 141286667044](https://github.com/gjovanov/roomler-ai/actions/runs/46242756362/job/141286667044), macOS
+[job 141286667082](https://github.com/gjovanov/roomler-ai/actions/runs/46242756362/job/141286667082), Windows
+[job 141286667079](https://github.com/gjovanov/roomler-ai/actions/runs/46242756362/job/141286667079)). M35 comes
+with the change, since `InstanceLock::keep_mode` is new in it, and runs on macOS only, in `instance_lock.rs`'s tests.
+The change also extends `root_path_maps_into_root_trees_only` to `rekey.json`. A row marked P3-1 to P3-4 names the
+PR of P3 that brings its cell.
+
 | # | Cell | Phase | Asserts |
 |---|---|---|---|
 | M1 | `splice_gives_the_restored_half_roots_current_credentials` | P2 | a primary and two `[[orgs]]` entries, one of them not root's (left alone); every other field byte-identical |
@@ -752,19 +782,19 @@ fail the run at its n-th effect that may change something, through a fault knob 
 | M4 | `a_legacy_revert_refreshes_the_kept_file_before_roots_kept_goes_back` | P2 | a conversion by an earlier release: `refresh-legacy`, with its map on stdin, comes before root's kept file; the child changes only the credential fields of matching identities (its own cell in `one_row_home.rs`'s tests, `refresh_legacy_changes_only_the_credentials_of_the_enrollments_named`) |
 | M5 | `the_splice_switch_off_refuses_rather_than_restores_other_credentials` | P2 | the switch off with differing credentials: the revert is refused before anything changes, its line names the person, the label and the remedy, and nothing is written; with the switch on, the same Mac reverts with root's credentials |
 | M6 | `the_undo_restores_the_credentials_root_holds` | P2 | the verify fails and the undo runs: the person gets the splice of root's file as the undo read it, which is the kept bytes (green on master; it pins the order) |
-| M7 | `a_conversion_records_each_moved_enrollment_before_roots_file` | P3 | two people, each with a primary and an `[[orgs]]` entry: `rekey.json` lists every moved label as `pending`, written before `save_root` |
-| M8 | `an_undone_conversion_leaves_nothing_to_rekey` | P3 | the verify fails and the undo runs: no `rekey.json` remains |
-| M9 | `the_rekey_waits_for_the_one_row_lock` | P3 | the lock held: no request; free: one request (a stand-in for the HTTP client, as `token_renewal.rs`'s tests make one) |
-| M10 | `the_rotation_key_is_kept_before_the_request` | P3 | `requested` with its key, then the request, then the save, then `done` with the key dropped, then the slot |
-| M11 | `a_lost_answer_is_asked_again_with_the_same_key` | P3 | the first request fails after the commit; the next look sends the same key, gets G+1 and saves it |
-| M12 | `a_refused_rotation_is_recorded_and_the_enrollment_keeps_running` | P3 | 401: `refused`, `Status` reads `rekey_refused`, and the loop goes on |
-| M13 | `a_server_that_does_not_rotate_now_leaves_the_rekey_pending` | P3 | 404 or 429 to the first ask: the entry stays `requested` with its key, and `Status` reads `rekey_pending`; no reconnect is planned before the retry period, and a connect attempt before then asks again with the same key |
-| M14 | `the_report_names_new_credentials` | P3 | the description and the report name new credentials, or new credentials pending, for each moved label |
-| M15 | `status_carries_each_enrollments_credentials_state` | P3 | `crates/localapi`: the field round-trips, and an older peer's answer reads "not reported" (lanes: `rust-unit` "Run the remaining crates' unit tests", `-p roomler-localapi`; macOS "cargo test the LocalAPI on a real Mac (#3736)", `ci.yml:1720-1721`) |
-| M16 | `a_key_order_changes_an_overlay_off_orgs_entry` | P3 | `rotate_overlay_key` on an `[[orgs]]` entry whose overlay is off, the secret handed in: the epoch +1, saved. It pins what P3 rests on |
-| M17 | `a_renewed_token_of_the_same_generation_leaves_the_rekey_pending` | P3 | root's file holds a renewed token at `from_gen`: the entry stays `pending`. A token above `from_gen`: `done`. A renewal saved between the request and the save does not keep the new generation's token out of the file |
-| M18 | `a_rekey_waits_while_the_entry_holds_a_session` | P3 | a live remote-control session or SSH connection on the entry: no planned reconnect and no request. A natural reconnect with one kept connects with the current token. With none, the re-key runs. A `requested` entry with a session asks again only after its token is refused. A key order that finds a live session is carried out, while the entry's overlay is off, when that session ends; with the overlay on, at once |
-| M19 | `a_revert_waits_for_a_rekey_in_flight` | P3 | an entry `requested`: the revert writes nothing, names the label and exits with an error. `pending`, `done`, `refused` or `moot`: the revert runs |
+| M7 | `a_conversion_records_each_moved_enrollment_before_roots_file` | P3-4 | two people, each with a primary and an `[[orgs]]` entry: `rekey.json` lists every moved label as `pending`, written before `save_root` |
+| M8 | `an_undone_conversion_leaves_nothing_to_rekey` | P3-4 | the verify fails and the undo runs: no `rekey.json` remains |
+| M9 | `the_rekey_waits_for_the_one_row_lock` | P3-2 | the lock held: no request; free: one request (a stand-in for the HTTP client, as `token_renewal.rs`'s tests make one) |
+| M10 | `the_rotation_key_is_kept_before_the_request` | P3-2 | `requested` with its key, then the request, then the save, then `done` with the key dropped, then the slot |
+| M11 | `a_lost_answer_is_asked_again_with_the_same_key` | P3-2 | the first request fails after the commit; the next look sends the same key, gets G+1 and saves it |
+| M12 | `a_refused_rotation_is_recorded_and_the_enrollment_keeps_running` | P3-2 | 401: `refused`, `Status` reads `rekey_refused`, and the loop goes on |
+| M13 | `a_server_that_does_not_rotate_now_leaves_the_rekey_pending` | P3-2 | a 404, a 429 or a 400 to the first request with a new key: the entry goes back to `pending`, its key dropped, and `Status` reads `rekey_pending`; no reconnect is planned before the retry period |
+| M14 | `the_report_names_new_credentials` | P3-4 | the description and the report name new credentials, or new credentials pending, for each moved label; where live work holds the re-key after the wait, the line says they come when that work ends, and never that they are in place |
+| M15 | `status_carries_each_enrollments_credentials_state` | P3-2 | `crates/localapi`: the field round-trips, and an older peer's answer reads "not reported" (lanes: `rust-unit` "Run the remaining crates' unit tests", `-p roomler-localapi`; macOS "cargo test the LocalAPI on a real Mac (#3736)", `ci.yml:1720-1721`) |
+| M16 | `a_key_order_changes_an_overlay_off_orgs_entry` | P3-3 | `rotate_overlay_key` on an `[[orgs]]` entry whose overlay is off, the secret handed in: the epoch +1, saved. It pins what P3 rests on |
+| M17 | `a_renewed_token_of_the_same_generation_leaves_the_rekey_pending` | P3-2 | root's file holds a renewed token at `from_gen`: the entry stays `pending`. A token above `from_gen`: `done`. A renewal saved between the request and the save does not keep the new generation's token out of the file |
+| M18 | `a_rekey_waits_while_the_entry_holds_a_session` | P3-2, P3-3 | live work on the entry as FR-156 counts it (a remote-control session, an SSH connection, a tunnel flow, an exec run or a transfer): no planned reconnect and no request. A natural reconnect with a session kept connects with the current token. With none, the re-key runs. A `requested` entry with live work asks again only after its token is refused. A key order that finds live work is carried out, while the entry's overlay is off, when that work ends; with the overlay on, at once (P3-3) |
+| M19 | `a_revert_waits_for_a_rekey_in_flight` | P3-1 | an entry `requested`, alone or beside a `done` one: the revert writes nothing, names that label and no other with `roomler status`, and exits with an error. `pending`, `done`, `refused` or `moot`: the revert runs, and `rekey.json` goes with root's records |
 | M20 | `a_mac_converted_earlier_records_its_moved_enrollments_once` | P4 | records exist and `rekey.json` does not: after the clean-run gate, `pending` entries for the moved labels by each identification rule, never the primary. A second start changes nothing |
 | M21 | `the_existing_mac_switch_off_records_nothing` | P4 | the switch off: no `rekey.json` |
 | M22 | `a_revert_stopped_at_any_point_of_its_step_2_is_finished_by_a_run_again` | P2b | two people whose moved enrollments root renewed; a stop, then an error, at each effect of the run in turn, up to the first give-back: the plan read after it removes no folder of theirs and its `--dry-run` writes nothing, and the run again gives each person root's current credentials and the rest of their config as kept, and leaves every file as a run that never stopped leaves it |
@@ -774,6 +804,17 @@ fail the run at its n-th effect that may change something, through a fault knob 
 | M26 | `a_legacy_revert_stopped_at_any_point_of_its_step_2_is_finished_by_a_run_again` | P2b | a conversion by an earlier release: a stop and an error at each effect up to the first give-back, and a `refresh-legacy` that stops or fails after it wrote: the run again gives root's current credentials and every file as a run that never stopped leaves it (green on P2's code: it pins the order P2b rests on) |
 | M27 | `the_plan_says_the_next_json_it_puts_in_place_first` | P2b | after a stop inside a keep: the plan names the `next.json` that goes in place first, before root's kept file, and the run says it put it in place |
 | M28 | `a_next_json_that_does_not_hold_its_config_refuses_the_revert_and_stays` | P2b | a `next.json` that does not parse, is of another format, names another uid, or does not hold the config its record names, with `record.json` beside it or not: the revert is refused before anything changes, the line names the file, asks whether a later release wrote it only for the first two, and the file stays |
+| M29 | `a_revert_refuses_a_rekey_record_it_cannot_read` | P3-1 | not JSON, a later `v`, an unknown field, an unknown state: the revert is refused, its line naming the file and that nothing has changed; it writes nothing, and every file is as it was |
+| M30 | `a_revert_removes_the_rekey_record_after_roots_other_records` | P3-1 | a stop at each removal at the revert's end: while `root.json`, root's kept file or a uid folder is there, `rekey.json` is there; the run after removes them all, and `rekey.json` is the last removal. A person not given back keeps `root.json` and `rekey.json` |
+| M31 | `a_run_again_names_the_rekey_record_among_the_leftovers` | P3-1 | `rekey.json` alone, or beside root's records: the conversion is refused naming it and writes nothing; alone, `--revert` removes it |
+| M32 | `the_conversion_and_the_revert_hold_the_one_row_lock` | P3-1 | taken before the first effect and let go after the last; held elsewhere for 10 s, the conversion waits and goes on; held past `LOCK_WITHIN` (60 s), the conversion and the revert are refused naming the lock, with nothing written; a `--dry-run` takes none and never waits |
+| M33 | `the_records_listing_takes_rekey_json_for_a_record` | P3-1 | `rekey.json` and `root.json` are records; `.rekey.json.tmp`, a file named like a uid and a folder `0501` are strays; a folder `501` is a uid |
+| M34 | `a_rotation_key_never_shows_in_debug` | P3-1 | no `Debug` of the record, of an entry or of the key shows the key |
+| M35 | `a_lock_file_found_with_another_mode_is_made_600` | P3-1 | `instance_lock.rs`'s tests, on macOS only: a lock file of this uid found at mode 644 is taken as it is, then made 600 through the descriptor the lock checked, and stays 600 |
+| M36 | `a_first_request_waits_for_the_renewal_and_a_replay_does_not` | P3-2 | a `pending` entry whose token is due for renewal: no request while it is due, and the look after the renewal asks with a new key and the renewed token. A `requested` entry whose token is past the renewal point asks again with its own key, and no new key is minted |
+| M37 | `an_answer_that_may_have_committed_keeps_the_entry_requested` | P3-2 | no answer (a timeout, a reset), a 5xx, a proxy's 502 or 504, or a 2xx whose body does not parse: the entry stays `requested` with its key. A 429 to a request after an unanswered one with the same key: `requested`, with that key. A connect attempt before the retry period asks again with the same key |
+| M38 | `a_revert_begun_is_followed_by_no_request` | P3-2 | a revert stopped right after its first effect, then root's daemon's look: no request; a revert stopped at each later point, then the look: no request; with the switch off, the revert writes the same states, or writes nothing where no `rekey.json` is there |
+| M39 | `a_conversion_with_the_switch_off_writes_no_rekey_record` | P3-4 | `ROOMLERD_CREDENTIAL_ROTATION=0`: the conversion writes no `rekey.json`, and its effects are a conversion's before P3 |
 
 ### Lab cells
 
@@ -817,6 +858,11 @@ phase, which is now P1f: P1e-1 makes the work a commit starts run to its end and
 and P1e-2 makes every regional DERP relay hold A and B for the device's generation. D5's text below stands as
 decided; the PR it names, the one that completes P1 and turns the switch on, is P1f's.
 
+P3 was split on 2026-11-29 into four PRs, in this order. The record's reader and the one-row lock come first (P3-1),
+so the release that writes `rekey.json` (P3-4) lands on devices whose `--revert` knows it, and a rollback of one
+release from the writer lands on one too. Root's daemon re-keys only the entries `rekey.json` holds (P3-2), and no
+release writes one before P3-4. FR-40's handler changes in a PR of its own (P3-3).
+
 P1f's precondition, decided with P1e-2: every app pod runs P1e, and has for longer than `DERP_TICKET_TTL` plus
 `DERP_TICKET_LEEWAY_SECS` (24 h 5 min), so every ticket that verifies carries its generation; and every regional relay
 runs P1e's relay. From then on no relay admits a ticket without the generation while the switch is on: none verifies
@@ -837,8 +883,11 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
 | P1e | Server, in two PRs. **P1e-1:** the work a commit starts runs in a task of its own to its end, and the route answers after it; an answer asked again waits for that work on every pod, by the task's end or the row's mark (`token_rotation.settled_at`), at most 10 s (`credential_rotation_replay_unsettled_total` past it); T24, T25. **P1e-2:** a DERP ticket carries the generation of the control socket it was minted to; every regional DERP relay admits a registration only at the device's current generation, and ends one below it within one poll plus the push's bound: the commit stores a floor per key where every pod reads it and pushes it to every relay that takes floors before the route answers, every poll pushes the live floors again, a relay merges them by the higher generation and keeps them in a file across a restart, and while a set is live the registration of the higher generation stays; T26 to T32 | the same switch, off by default: with it off, no work starts and a replay is answered at once, and no floor is stored or pushed | P1e-1 MERGED (#4565); P1e-2 MERGED (#4568) |
 | P1f | Server: **the switch on by default** (D5), `rc.agent_token_rotation`. Before it: every app pod runs P1e, and has for longer than `DERP_TICKET_TTL` plus `DERP_TICKET_LEEWAY_SECS`, and every regional relay runs P1e's relay (the note above) | `rc.agent_token_rotation` off: 404, fleet-wide | — |
 | P2 | Device: `splice_current` in the undo and `--revert`; the child verb `refresh-legacy` | `ROOMLERD_ONE_ROW_SPLICE=0`, which fails closed | MERGED (#4618) |
-| P2b | Device: a `--revert` that stops in its step 2 leaves what a run again gives back: `next.json` written in full before a person's records change and removed after them, read first by the plan; step 2's lines say what is left | none of its own: P2's `ROOMLERD_ONE_ROW_SPLICE=0` governs the splice; back-out, the PR reverted | in review (#4655) |
-| P3 | Device: `rekey.json`, the one-row lock, the re-key in each moved enrollment's loop (Q1), `Status`'s `credentials`, the conversion's bounded wait and its report; the release notes' line on `--revert`. Before any agent rotates, a daemon's first connection at its new generation holds a ticket of that generation (#4569) | `ROOMLERD_CREDENTIAL_ROTATION=0` | — |
+| P2b | Device: a `--revert` that stops in its step 2 leaves what a run again gives back: `next.json` written in full before a person's records change and removed after them, read first by the plan; step 2's lines say what is left | none of its own: P2's `ROOMLERD_ONE_ROW_SPLICE=0` governs the splice; back-out, the PR reverted | MERGED (#4655) |
+| P3-1 | Device: `rekey.json` is one of root's records: `--revert` reads it in its plan, is refused before anything changes while an entry is `requested` or the file is one it cannot read, and removes it last; a conversion run again names it among the leftovers. The one-row lock, held by the conversion and `--revert` from before their read to their end, waited for 60 s at most | none of its own: no release writes `rekey.json` yet, and the lock orders only one-row runs; back-out, the PR reverted | in review (#4660) |
+| P3-2 | Device: root's daemon carries the re-key in each moved enrollment's loop (Q1): the `gen` claim, the rotate request, the save that compares generations, `Status`'s `credentials`. A first request only while the token is not due for renewal; an entry back to `pending` only when no request with its key can have committed; no first request once a revert has begun. Before any agent rotates, a daemon's first connection at its new generation holds a ticket of that generation (#4569) | `ROOMLERD_CREDENTIAL_ROTATION=0` | — |
+| P3-3 | Device: a key order that finds live work on an entry whose overlay is off is carried out when that work ends; with the overlay on, at once | `ROOMLERD_CREDENTIAL_ROTATION=0`: a key order runs at once | — |
+| P3-4 | Device: the conversion writes `rekey.json`, holds the lock to its report, waits 90 s at most (D6) and names what is true after the wait; the undo leaves no `rekey.json`; the release notes' line on `--revert` | `ROOMLERD_CREDENTIAL_ROTATION=0`: a conversion writes no `rekey.json` | — |
 | P3b | Device: every root-daemon config write takes the one-row lock (D2) | its own PR names it | — |
 | P4 | Device: Macs converted by an earlier release, at start; D4's count | `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` | — |
 | P5 | Docs: `docs/device-credentials.md` (a rotation section, the commit's sequence as a mermaid diagram), `docs/installation.md` (the one-row Mac: what a conversion does to credentials, and `--revert`), `docs/README.md`'s rows | none | — |
@@ -873,7 +922,7 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
   on, and T32 off), P2's by M5, P3's by F6, P4's by M21.
 - [ ] **AC11**: the test cells above, M6, M16, M26, T14, T18, T22, T32 and T1's P1b half aside, fail on master before
   their PR, and every cell passes in the lane named. M27 and M28 come with P2b's change, since `RootFile::Next` is new
-  in it.
+  in it, and M35 with P3-1's, since `InstanceLock::keep_mode` is new in it.
 - [ ] **AC12** — Docs updated in house style (tables, the commit's sequence as a mermaid diagram, `file:line`
   anchors): `docs/device-credentials.md`'s rotation section, `docs/installation.md`'s one-row Mac (what a
   conversion does to credentials, and `--revert`), `docs/api.md`'s route, this spec's field log, and a row in
@@ -913,6 +962,12 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
   credentials, the same as a run that never stopped; no record of a converted person is removed; the line says what
   is left and what a run again does; and `ROOMLERD_ONE_ROW_SPLICE=0` still refuses a revert that would splice, before
   anything changes.
+- [ ] **AC21** (P3-1, M19, M29 to M35): `--revert` is refused before anything changes while an entry of `rekey.json`
+  is `requested`, or while the file is one this release cannot read, and it removes `rekey.json` after root's other
+  records; a conversion run again names `rekey.json` among the leftovers. The conversion and `--revert` never apply
+  at the same time: each holds the one-row lock from before its read to its end, and one that finds it held for
+  60 s is refused with nothing changed. The lock file is root's, mode 600. A rotation key never shows in a `Debug`
+  of the record.
 
 ## Decisions
 
@@ -934,13 +989,37 @@ Decided by the coordinator on 2026-11-25, before this spec was written:
 - **Q2, added:** if it stays small, a generation that a rotation retired gets a refusal text of its own, distinct
   from a removal's. It does stay small: one input to `generation_refusal` (P1a).
 
+Decided by the coordinator on 2026-11-29, for P3:
+
+- **P3 in four PRs, in this order:** P3-1 `rekey.json`'s reader and the one-row lock; P3-2 root's daemon carries the
+  re-key; P3-3 a key order's reconnect waits for live work on an entry whose overlay is off; P3-4 the conversion
+  writes `rekey.json`. The reader comes before the writer, so a rollback of one release from the writer lands on a
+  `--revert` that knows the record.
+- **A first request, and a replay:** a first rotation request is made only while the token is not due for renewal
+  (`token_renewal::due` reads `Later`): a device whose token is due renews first, then rotates on the renewed token.
+  An entry `requested` asks again with its own key, whatever life its token has left, until a definitive answer.
+  The rotate route is unchanged.
+- **An entry goes back to `pending`, its key dropped, only when no request sent with its key can have committed:**
+  every such request got a 404, 429 or 400. No answer (a timeout, a reset), a 5xx, a proxy's 502 or 504, or a 2xx
+  whose body does not parse, to any of them, keeps the entry `requested` with its key, and the next try sends the
+  same key; so a 429 after an unanswered try keeps it `requested`.
+- **What a re-key waits for:** Q1 waits on all of FR-156's counts (remote-control sessions, SSH connections, tunnel
+  flows, exec runs and transfers), with no defer budget, so a re-key never cuts live work. The conversion's report
+  says what is true after its bounded wait: where live work holds the re-key, that the new credentials come when
+  that work ends, never that they are in place.
+- **The switch off:** with `ROOMLERD_CREDENTIAL_ROTATION=0` a key order runs at once, as FR-40 ran it before P3, and
+  a conversion writes no `rekey.json`, so it converts as before P3.
+- **No first request once a revert has begun:** before its first effect, and under the one-row lock, a revert makes
+  every `pending` entry one that root's daemon never starts. Root's daemon makes a first request only for a `pending`
+  entry, and a revert is refused while an entry is `requested`, so a revert that stopped is followed by no request,
+  and a run again of that revert goes on as P2b has it. It is P3-2's: in P3-1's release nothing starts a request.
+
 ## Open decisions
 
 - **D4, Macs whose root records cannot show a conversion by an earlier release:** P4's PR counts them, and the
   decision follows the count. Until then, P4 covers only the Macs that root's records identify.
-- **For P3, a replay near the token's expiry:** a rotation's answer can be lost close to the expiry of the token that
-  asked for it, and a replay needs that token unexpired. Before P3, the device either rotates only with ample life
-  left on its token, or the route admits a replay within `RENEWAL_GRACE_SECS`.
+- **For P3, a replay near the token's expiry:** decided on 2026-11-29 ("A first request, and a replay", in
+  Decisions above).
 - **For P3, every relay takes the live floor set at fleet scale:** a push sends the set as one signed body, which a
   PoP's nginx takes up to its default 1 MB (`scripts/relay-pop/nginx-pop.conf.tpl` sets no `client_max_body_size`),
   about 6800 floors, and the relay up to axum's default 2 MiB. Before rotation runs at fleet scale, the set goes in
