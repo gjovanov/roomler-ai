@@ -141,6 +141,65 @@ pub async fn periodic_reprobe(slot: RegionSlot, outbound: mpsc::Sender<ClientMsg
     }
 }
 
+/// Multi-region DERP: one control connection's part in keeping the org's
+/// admission ticket, the seam the signaling loop's `rc:relay.regions` and
+/// `rc:relay.derp_ticket` arms call. `signaling::run` hands each connection
+/// its own, sharing the org's [`DerpTicketSlot`].
+pub struct DerpTicketConn {
+    slot: DerpTicketSlot,
+}
+
+impl DerpTicketConn {
+    pub fn new(slot: DerpTicketSlot) -> Self {
+        Self { slot }
+    }
+
+    /// The org's ticket slot, which the overlay's regional dialer reads.
+    pub fn slot(&self) -> DerpTicketSlot {
+        self.slot.clone()
+    }
+
+    /// A region list arrived on this connection; the arm calls this in a build
+    /// that dials regional relays, with DERP on. Any region carrying a
+    /// `derp_url` ⇒ fetch an admission ticket (once; [`Self::on_ticket`]
+    /// schedules refreshes). `true` when this call asked.
+    pub fn on_regions(
+        &mut self,
+        regions: &[RelayRegionInfo],
+        outbound: &mpsc::Sender<ClientMsg>,
+    ) -> bool {
+        regions.iter().any(|r| r.derp_url.is_some())
+            && self
+                .slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+            && outbound.try_send(ClientMsg::DerpTicketRequest {}).is_ok()
+    }
+
+    /// A ticket arrived on this connection: cache it + schedule a refresh at
+    /// ~90 % of its remaining validity (`now` in unix seconds), the delay it
+    /// returns. The refresher dies with the connection — its send fails once
+    /// `outbound` closes.
+    pub fn on_ticket(
+        &self,
+        ticket: String,
+        exp: u64,
+        now: u64,
+        outbound: &mpsc::Sender<ClientMsg>,
+    ) -> Duration {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((ticket, exp));
+        let refresh_in = Duration::from_secs(exp.saturating_sub(now).saturating_mul(9) / 10)
+            .max(Duration::from_secs(60));
+        let tx = outbound.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(refresh_in).await;
+            let _ = tx.send(ClientMsg::DerpTicketRequest {}).await;
+        });
+        refresh_in
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
