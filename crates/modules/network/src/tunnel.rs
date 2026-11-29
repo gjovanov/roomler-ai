@@ -917,27 +917,23 @@ async fn handle_tunnel_open(
     }
 
     // 3b. Defence-in-depth for an AGENT origin (P3b-2 Risk 7): refuse if
-    // the ORIGINATING agent's row is soft-deleted / quarantined. Its WS
-    // auth already gated it at connect and the Hub closes a deleted
-    // agent's socket, but re-checking at the origination entry point stops
-    // a mid-session quarantine from spawning a fresh tunnel. A tunnel-client
-    // origin is asked the tunnel-client admission rule by its socket's loop
-    // (`open_refusal`), which hands this function only an open the rule admits.
-    if let Principal::Agent(origin_id) = orig.principal {
-        let origin_ok = matches!(
-            state.fleet.agents.base.find_by_id(origin_id).await,
-            Ok(a) if a.deleted_at.is_none() && !matches!(a.status, AgentStatus::Quarantined)
-        );
-        if !origin_ok {
-            orig.reply(ServerMsg::Error {
-                session_id: None,
-                code: "origin_unavailable".into(),
-                message: "originating device is quarantined or deleted".into(),
-                open_nonce: open_nonce.clone(),
-            })
-            .await;
-            return None;
-        }
+    // the ORIGINATING device's own row refuses it (`agent_origin_refusal`).
+    // Its WS auth already gated it at connect and a removal kicks its socket,
+    // but a row refused while that socket is still up must not spawn a fresh
+    // tunnel. A tunnel-client origin is asked the tunnel-client admission rule
+    // by its socket's loop (`open_refusal`), which hands this function only an
+    // open the rule admits.
+    if let Principal::Agent(origin_id) = orig.principal
+        && let Some((code, message)) = agent_origin_refusal(state, origin_id).await
+    {
+        orig.reply(ServerMsg::Error {
+            session_id: None,
+            code: code.into(),
+            message,
+            open_nonce: open_nonce.clone(),
+        })
+        .await;
+        return None;
     }
 
     // 3c. FR-137 S-B3 — an agent SESSION's grant (FR-90, parked) refuses the
@@ -1944,6 +1940,40 @@ async fn open_refusal(
             Some((
                 "origin_lookup_failed",
                 "originating tunnel client could not be read; retry the open".to_string(),
+            ))
+        }
+    }
+}
+
+/// #4639 — step 3b of [`handle_tunnel_open`]: the answer to an `rc:tunnel.open`
+/// that a device sends over its own agent socket, as [`open_refusal`] is to a
+/// tunnel client's: `Some((code, message))` for the `rc:error` that refuses it,
+/// `None` to go on. The device's row is read for this open, deleted or not
+/// (`find_by_id`: a tombstone is an answer), and judged by fleet's one rule for
+/// a device, [`refusal_reason`](roomler_ai_mod_fleet::auth_agent::refusal_reason),
+/// which reads the deletion before the status.
+/// - the rule refuses: `origin_revoked` and the rule's reason, the code a refused
+///   tunnel client's open gets, which every client reads as a refusal that cannot
+///   heal (`tunnel_core::refusal::refused_for_good`).
+/// - the row cannot be read, a missing one included: `origin_lookup_failed`,
+///   which every client retries, so a database wobble never ends a healthy
+///   device's route. A row that is gone is a removed temporary device's: its
+///   removal deletes the row outright, and then kicks the device's socket.
+async fn agent_origin_refusal(
+    state: &NetworkState,
+    origin_id: ObjectId,
+) -> Option<(&'static str, String)> {
+    match state.fleet.agents.base.find_by_id(origin_id).await {
+        Ok(origin) => {
+            let reason = roomler_ai_mod_fleet::auth_agent::refusal_reason(&origin)?;
+            info!(origin = %origin_id, reason, "tunnel open refused: the originating device's row refuses it");
+            Some(("origin_revoked", reason.to_string()))
+        }
+        Err(e) => {
+            warn!(origin = %origin_id, %e, "tunnel open refused: the originating device's row could not be read");
+            Some((
+                "origin_lookup_failed",
+                "originating device could not be read; retry the open".to_string(),
             ))
         }
     }
@@ -3590,7 +3620,7 @@ mod tests {
                     "\"device belongs to a different tenant\"",
                     "\"device is quarantined or deleted\"",
                     "\"device is homed on another pod; re-dial and retry\"",
-                    "\"originating device is quarantined or deleted\"",
+                    "\"originating device could not be read; retry the open\"",
                     "\"device row vanished\"",
                     "\"device unreachable: {e}\"",
                 ],
