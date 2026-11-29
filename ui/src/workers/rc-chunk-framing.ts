@@ -44,37 +44,43 @@
  * head-of-line delay the unordered channel exists to remove, and it would
  * buy nothing: the codec is delta-chained, so a frame whose predecessor
  * never arrived is undecodable anyway and the gap is what asks for the IDR
- * that repairs the chain.
+ * that repairs the chain. What was abandoned goes with the gap (FR-148
+ * P4b-6, `abandoned`): each frame's seq, whether its header came, and if so
+ * whether it was discardable, for the frame order to judge.
  *
- * ⚠️ Unless the newer frame is a KEY frame (FR-148 P4b-2, D55). The viewer
- * reads two video channels into this one assembler, `video-bytes` and
- * `video-deadline`, and the agent is to switch between them only at a key
- * frame, with one frame_seq space across both (P4b-3). So when the switch's
- * key frame completes, the old channel may still hold a partial frame from
- * before it. A key frame needs no frame before it, so a partial it overtakes
- * is a straggler: counted in `stragglers`, with no gap, since a gap would ask
- * for a key frame the decoder already has. The flag is read from the record's
- * own header, as the agent's `video_bytes_is_keyframe` reads it. An eviction
- * stays a gap: when it runs, the frame that forced it is not whole yet, so
- * whether it is a key frame is not known. A frame the old channel delivers
- * after the switch is a straggler only within `STRAGGLER_WINDOW` of the last
- * frame completed; one further behind reads as a new stream (the counter
- * restart rule below), so a switch must not leave the old channel that far
- * behind.
+ * ⚠️ Unless the newer frame is a KEY frame (FR-148 P4b-2, D55). A key frame
+ * needs no frame before it, so a partial it overtakes is a straggler: counted
+ * in `stragglers`, with no gap, since a gap would ask for a key frame the
+ * decoder already has. The flag is read from the record's own header, as the
+ * agent's `video_bytes_is_keyframe` reads it. An eviction stays a gap: when it
+ * runs, the frame that forced it is not whole yet, so whether it is a key
+ * frame is not known.
+ *
+ * ⚠️ ONE STATE PER CHANNEL (FR-148 P4b-6, step 6a). The viewer reads two video
+ * channels, `video-bytes` and `video-deadline`, with one frame_seq space across
+ * both. Until 6a they fed one state, so a newer frame completing on
+ * `video-deadline` abandoned a reference still crossing `video-bytes`. The
+ * worker now keeps a state for each, so a frame here is overtaken only by a
+ * newer frame on its own channel, and the order ACROSS the channels is the
+ * frame order's alone (`rc-frame-order.ts`): it drops a frame that completes
+ * behind the last frame it handed over (the old channel's frames after a
+ * switch, which this module dropped as stragglers while it was one), with
+ * the same window, and keeps the referenced frames in order.
  *
  * ⚠️ `gap` IS the counter, made visible: it is true on exactly the
  * messages that make `gaps` grow, on every path, and the test "raises the
  * flag exactly when the counter moves" holds every path to that. The
- * workers act on the flag alone — reset the byte assembler, ask for the
- * resync IDR — and read the counter only into their stats, so a path that
- * counts an abandonment without raising the flag is a frame written off
- * with no repair asked for. Two such paths shipped in #1169 and stood
- * until 2026-10-29: an overtaken frame abandoned as the overtaking one
- * COMPLETED (only the eviction path said so), and a `chunk_count`
- * collision. Under the unordered opt-in with `maxRetransmits: 0` a lost
- * chunk never arrives, so the first was the common loss case: the next
- * frame reached the decoder as a delta against a reference that never
- * came, and nothing asked for the IDR.
+ * worker acts on the flag alone — it hands what was abandoned to the frame
+ * order, which says whether a frame anyone needs was lost, and so whether to
+ * ask for the resync IDR (FR-148 P4b-6) — and reads the counter only into
+ * its stats, so a path that counts an abandonment without raising the flag
+ * is a frame written off with no repair asked for. Two such paths shipped
+ * in #1169 and stood until 2026-10-29: an overtaken frame abandoned as the
+ * overtaking one COMPLETED (only the eviction path said so), and a
+ * `chunk_count` collision. Under the unordered opt-in with
+ * `maxRetransmits: 0` a lost chunk never arrives, so the first was the
+ * common loss case: the next frame reached the decoder as a delta against a
+ * reference that never came, and nothing asked for the IDR.
  *
  * ⚠️ At most [`MAX_PARTIAL_FRAMES`] frames are held. Unbounded buffering
  * on a lossy link is a memory leak with a slow fuse: every frame that
@@ -129,7 +135,8 @@ export interface ChunkFramingState {
    *  past. Under an unordered channel these are expected; a rising count
    *  with steady fps is the transport working, not failing. It also counts
    *  the chunks a partial frame held when a key frame overtook it (FR-148
-   *  P4b-2): moved past too, and no loss. */
+   *  P4b-2), or a restart in place wrote it off (step 6b, `dropPartials`):
+   *  moved past too, and no loss. */
   stragglers: number
   /** True between an unclassifiable message and the next one we can
    *  place. It exists so a run of garbage is reported as ONE break: each
@@ -155,7 +162,8 @@ export interface ChunkFramingResult {
   payload: Uint8Array | null
   /** True when this message revealed that a frame can no longer be
    *  completed — equivalently, exactly when it made `gaps` grow. The
-   *  caller must reset its byte assembler and request a keyframe.
+   *  caller hands `abandoned` to the frame order, which says whether a
+   *  keyframe is to be requested (FR-148 P4b-6).
    *  Reported ONCE per message, not once per discarded message or per
    *  abandoned frame, so a long loss doesn't look like a burst of
    *  independent failures — each `gap` costs a keyframe request, and an
@@ -167,6 +175,31 @@ export interface ChunkFramingResult {
    *  the key frames it completes whole by it, per channel, for the agent's
    *  `path delivery` line. */
   key?: boolean
+  /** FR-148 P4b-6 — on a message that completed a frame, as `key`: whether it
+   *  is discardable (bit 1 of its flags; a key frame never is), its
+   *  `frame_seq`, and how many messages it came in. The frame order reads the
+   *  first two; the third is what the worker counts if the order drops the
+   *  frame as late. */
+  discardable?: boolean
+  seq?: number
+  chunks?: number
+  /** FR-148 P4b-6 — on a message that raised `gap`, the partial frames it
+   *  abandoned, in the order they began. Empty when it abandoned none it
+   *  could name: an unclassifiable message that found nothing in flight. */
+  abandoned?: AbandonedFrame[]
+}
+
+/** FR-148 P4b-6 — a partial frame abandoned, as the frame order reads it
+ *  (its rule 5: a referenced frame lost is a gap, a discardable one is not). */
+export interface AbandonedFrame {
+  seq: number
+  /** Its first chunk came, so its record's header, and the flags in it, did. */
+  header: boolean
+  /** Bit 1 of those flags, on a frame that is no key frame; false when the
+   *  header never came. */
+  discardable: boolean
+  /** How many of its messages came. */
+  chunks: number
 }
 
 /** How far back a `frame_seq` may be and still count as a late chunk of a
@@ -178,13 +211,16 @@ export interface ChunkFramingResult {
  *  would look ancient, be straggled, and the picture would stop for good
  *  with no gap reported and nothing in the logs. A window turns that
  *  failure into a single resync. 64 frames is ~1 s of video at 60 fps —
- *  far beyond any plausible reordering, far below a counter restart. */
-const STRAGGLER_WINDOW = 64
+ *  far beyond any plausible reordering, far below a counter restart.
+ *  The frame order reads a whole frame late by the same window (FR-148
+ *  P4b-6). */
+export const STRAGGLER_WINDOW = 64
 
 /** Wrap-safe "`a` is newer than `b`". The agent advances `frame_seq` with
  *  `wrapping_add`, so 0 legitimately follows 0xffffffff — a plain `>`
- *  would read that wrap as a jump backwards. */
-function isNewer(a: number, b: number): boolean {
+ *  would read that wrap as a jump backwards. The frame order compares by it
+ *  too (FR-148 P4b-6). */
+export function isNewer(a: number, b: number): boolean {
   return ((a - b) >>> 0) > 0 && ((a - b) >>> 0) < 0x80000000
 }
 
@@ -259,22 +295,23 @@ export function stripChunkPrefix(
     // Evict before inserting, so the map never exceeds its bound. The
     // oldest INSERTED entry goes: it has been waiting longest and is the
     // least likely to still complete.
-    let evicted = false
+    const evicted: AbandonedFrame[] = []
     while (st.partials.size >= MAX_PARTIAL_FRAMES) {
-      const oldest = st.partials.keys().next()
+      const oldest = st.partials.entries().next()
       if (oldest.done) break
-      st.partials.delete(oldest.value)
-      evicted = true
+      st.partials.delete(oldest.value[0])
+      evicted.push(abandonedFrame(oldest.value[0], oldest.value[1]))
     }
     partial = { slots: new Array(count).fill(null), filled: 0, bytes: 0 }
     st.partials.set(seq, partial)
-    if (evicted) {
+    if (evicted.length > 0) {
       st.gaps++
       // The evicted frame is unrecoverable, but THIS one is still live —
       // report the loss and keep assembling, because dropping the new
       // frame too would turn one lost frame into two.
       placeChunk(st, partial, idx, payload)
-      return { ...finish(st, seq, partial), gap: true }
+      const done = finish(st, seq, partial)
+      return { ...done, gap: true, abandoned: [...evicted, ...(done.abandoned ?? [])] }
     }
   } else if (partial.slots.length !== count) {
     // The same seq announcing a different chunk_count is not a frame we
@@ -286,7 +323,7 @@ export function stripChunkPrefix(
     st.partials.delete(seq)
     st.lastSeq = seq
     st.gaps++
-    return { payload: null, gap: true }
+    return { payload: null, gap: true, abandoned: [abandonedFrame(seq, partial)] }
   }
 
   if (partial.slots[idx] !== null) {
@@ -324,8 +361,9 @@ function placeChunk(
  *
  *  When `seq` is a KEY frame, nothing it overtook is lost: it needs no frame
  *  before it, so the older partials are stragglers and `gap` stays false
- *  (FR-148 P4b-2, the switch between the two video channels). The frame is
- *  named a key frame or not in `key` (FR-148 P4b-5a). */
+ *  (FR-148 P4b-2). The frame is named a key frame or not in `key` (FR-148
+ *  P4b-5a), and discardable or not in `discardable`, with its `seq` and
+ *  `chunks`; what it abandoned is named in `abandoned` (FR-148 P4b-6). */
 function finish(
   st: ChunkFramingState,
   seq: number,
@@ -334,8 +372,8 @@ function finish(
   if (partial.filled < partial.slots.length) return { payload: null, gap: false }
   const out = assemble(partial)
   st.partials.delete(seq)
-  const key = isKeyRecord(out)
-  let abandoned = false
+  const { key, discardable } = recordFlags(out)
+  const abandoned: AbandonedFrame[] = []
   for (const [older, held] of [...st.partials]) {
     if (!isNewer(older, seq)) {
       st.partials.delete(older)
@@ -343,20 +381,32 @@ function finish(
         st.stragglers += held.filled
       } else {
         st.gaps++
-        abandoned = true
+        abandoned.push(abandonedFrame(older, held))
       }
     }
   }
   st.lastSeq = seq
-  return { payload: out, gap: abandoned, key }
+  const done = { payload: out, key, discardable, seq, chunks: partial.slots.length }
+  return abandoned.length > 0 ? { ...done, gap: true, abandoned } : { ...done, gap: false }
 }
 
-/** Whether a whole record is a key frame: bit 0 of byte 4, the flags byte of
- *  the 13-byte header the agent's `frame_video_bytes` writes, read as its
- *  `video_bytes_is_keyframe` reads it. A record too short for a header is
- *  no key frame. */
-function isKeyRecord(record: Uint8Array): boolean {
-  return record.length > 4 && (record[4] & 0x01) !== 0
+/** A record's flags: bit 0 of byte 4, the flags byte of the 13-byte header
+ *  the agent's `frame_video_bytes` writes, says key frame, as its
+ *  `video_bytes_is_keyframe` reads it; bit 1 says discardable, nothing
+ *  predicts from it (FR-148 P4b-6), on a frame that is no key frame. A record
+ *  too short for a header is neither. */
+function recordFlags(record: Uint8Array): { key: boolean; discardable: boolean } {
+  if (record.length <= 4) return { key: false, discardable: false }
+  const key = (record[4] & 0x01) !== 0
+  return { key, discardable: !key && (record[4] & 0x02) !== 0 }
+}
+
+/** A partial frame as it is abandoned: its flags are known when its first
+ *  chunk, which carries the record's header, came. */
+function abandonedFrame(seq: number, p: PartialFrame): AbandonedFrame {
+  const first = p.slots[0]
+  if (!first || first.length <= 4) return { seq, header: false, discardable: false, chunks: p.filled }
+  return { seq, header: true, discardable: recordFlags(first).discardable, chunks: p.filled }
 }
 
 /** An unclassifiable message: nothing in flight can be trusted.
@@ -369,11 +419,27 @@ function isKeyRecord(record: Uint8Array): boolean {
 function abandonAll(st: ChunkFramingState): ChunkFramingResult {
   const firstBreak = !st.resyncing
   st.resyncing = true
+  const abandoned = [...st.partials].map(([seq, p]) => abandonedFrame(seq, p))
   st.partials.clear()
   if (firstBreak) {
     st.gaps++
-    return { payload: null, gap: true }
+    return { payload: null, gap: true, abandoned }
   }
   st.discarded++
   return { payload: null, gap: false }
+}
+
+/** FR-148 P4b-6 step 6b — the decode path restarts in place, and every frame
+ *  still partial is written off: it would reach a new decoder that never saw
+ *  what it predicts from, and the restart asks for a key frame itself. Its
+ *  chunks count as stragglers, moved past as when a key frame overtakes them,
+ *  and no gap is raised. `lastSeq` moves up to the newest frame written off,
+ *  so its late chunks are stragglers too, not the start of a frame that can
+ *  never complete. */
+export function dropPartials(st: ChunkFramingState): void {
+  for (const [seq, p] of st.partials) {
+    st.stragglers += p.filled
+    if (st.lastSeq === null || isNewer(seq, st.lastSeq)) st.lastSeq = seq
+  }
+  st.partials.clear()
 }

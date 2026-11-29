@@ -14,6 +14,7 @@ import {
   DECODE_RECOVER_MAX_ATTEMPTS,
   DECODE_RECOVER_WINDOW_MS,
 } from '@/workers/rc-decode-recovery'
+import { createFrameOrder } from '@/workers/rc-frame-order'
 import { DC_CODECS } from './dcCodecs'
 
 describe('FR-135 R1 — the recovery decision', () => {
@@ -39,17 +40,24 @@ describe('FR-135 R1 — the recovery decision', () => {
     expect(r.onFailure(10, 1_500)).toBe(false)
   })
 
-  it('lets a chunk gap close the gate only on the ordered channel with the switch on', () => {
-    // FR-148 P4b-2 — the channel is the message's: `video-bytes` is ordered,
-    // `video-deadline` is not.
-    const r = createDecodeRecovery()
-    expect(r.gapClosesGate(false)).toBe(false)
-    expect(r.gapClosesGate(true)).toBe(false)
-    r.setEnabled(true)
-    expect(r.gapClosesGate(false)).toBe(true)
-    expect(r.gapClosesGate(true)).toBe(false)
-    r.setEnabled(false)
-    expect(r.gapClosesGate(false)).toBe(false)
+  it('leaves what a chunk gap does to the gate to the frame order (FR-148 P4b-6)', () => {
+    // R1's gap rule, and its exception for the unordered channel, retired into
+    // `rc-frame-order.ts`: a loss closes the gate when the frames behind it
+    // need what it lost, on either channel. This module decides failures only.
+    expect(createDecodeRecovery()).not.toHaveProperty('gapClosesGate')
+    const referenced = { seq: 2, header: true, discardable: false, chunks: 1 }
+    const discardable = { seq: 3, header: true, discardable: true, chunks: 1 }
+    const order = createFrameOrder()
+    // The switch off: every loss asks for a key frame, and the gate stays open.
+    expect(order.enabled).toBe(false)
+    expect(order.lost(false, [referenced], 0)).toBe(true)
+    expect(order.lost(true, [referenced], 0)).toBe(true)
+    // On: a loss on video-bytes is a gap, as R1 had it, and so is one on
+    // video-deadline that was referenced (rule 5). A discardable one is none.
+    order.setEnabled(true)
+    expect(order.lost(false, [referenced], 0)).toBe(true)
+    expect(order.lost(true, [referenced], 0)).toBe(true)
+    expect(order.lost(true, [discardable], 0)).toBe(false)
   })
 
   it('times an outage from the failure to the first frame, once', () => {
@@ -363,9 +371,6 @@ describe.each(DC_CODECS)('FR-135 R1 — the data-channel worker on $name', ({ co
 
   it.each([
     ['with the switch off', { decodeRecover: false, chunkFraming: true }, false],
-    // FR-148 P4b-2 — the unordered channel is `video-deadline` now, and the
-    // page marks each message it relays off it.
-    ['on video-deadline, where a gap is routine', { decodeRecover: true, chunkFraming: true }, true],
   ])('keeps decoding the deltas behind a chunk gap %s', async (_name, init, deadline) => {
     const send = await start(init)
     const chunk = (bytes: ArrayBuffer) => send(deadline ? { type: 'chunk', bytes, deadline: true } : { type: 'chunk', bytes })
@@ -385,6 +390,33 @@ describe.each(DC_CODECS)('FR-135 R1 — the data-channel worker on $name', ({ co
     expect(ofType('request-keyframe')).toHaveLength(1)
     // Frame 3 died with its chunk, and the two behind it reach the decoder.
     expect(decoder.chunks.map((c) => c.type)).toEqual(['key', 'delta', 'delta', 'delta'])
+  })
+
+  it('closes the gate behind a referenced frame lost on video-deadline, as on video-bytes (FR-148 P4b-6)', async () => {
+    // Before P4b-6 the deltas behind a gap there decoded, a gap being routine
+    // on the unordered channel. They are decoded against the frame it lost,
+    // and here frame 3's header, in its first chunk, says frames predict from
+    // it. A discardable frame's loss closes nothing (`rcDcWorkerDeadline.spec.ts`).
+    const send = await start({ decodeRecover: true, chunkFraming: true })
+    const chunk = (bytes: ArrayBuffer) => send({ type: 'chunk', bytes, deadline: true })
+    const decoder = FakeDecoder.instances[0]!
+    chunk(framedChunk(1, 0, 1, frameBytes(true, 1)))
+    chunk(framedChunk(2, 0, 1, frameBytes(false, 2)))
+    decoder.init.output(fakeFrame(1))
+    decoder.init.output(fakeFrame(2))
+    clock += 1_000 // past the resync debounce
+    posted = []
+
+    chunk(framedChunk(3, 0, 2, frameBytes(false, 3)))
+    chunk(framedChunk(4, 0, 1, frameBytes(false, 4)))
+    chunk(framedChunk(5, 0, 1, frameBytes(false, 5)))
+    expect(ofType('frame-rejected')).toHaveLength(1)
+    expect(ofType('request-keyframe')).toHaveLength(1)
+    expect(decoder.chunks.map((c) => c.type)).toEqual(['key', 'delta'])
+    // The key frame opens it, on the same decoder.
+    chunk(framedChunk(6, 0, 1, frameBytes(true, 6)))
+    expect(decoder.chunks.map((c) => c.type)).toEqual(['key', 'delta', 'key'])
+    expect(FakeDecoder.instances).toHaveLength(1)
   })
 
   it('closes the gate behind a gap on video-bytes whatever an init-canvas says of the retired opt-in', async () => {
