@@ -1475,7 +1475,7 @@ A setting that names no level is read as `off` and logged once, as a warning (`a
 `a_device_that_asks_is_told_the_servers_level_and_no_other_is`
 (`crates/tests/src/agent_handover_tests.rs`) hold it through the real socket.
 
-**At the registration (FR-155, #4685).** A socket refused before the Hub admits it
+**At the registration (FR-155).** A socket refused before the Hub admits it
 registered nothing either, and gets no disconnect line; its own line says why. `refusing
 agent WS: below the generation this pod admits for the device`, with `floor`, is the Hub's
 refusal (`socket.rs:275`): a rotation's floor (P1b) or, while the rotation is on, the entry
@@ -1496,7 +1496,7 @@ Then, whatever the rotation says, every registration runs in one order (#4685):
    (`refusal_reason`): a row that is removed or quarantined refuses, and so does a row that
    is gone. A read that fails admits, as the upgrade's read does, with the warning `agent row
    unreadable after the admit: admitted, as at the upgrade`.
-3. **The announcement**, for a row the read admits: FR-138's and FR-158's resume
+3. **The announcement**, for a row the read admits: the sessions' and the tunnels' resume
    announcements and the hand-over level, the ONLINE transition, the presence claim and the
    holders' `hello`, then the pump and the read loop.
 

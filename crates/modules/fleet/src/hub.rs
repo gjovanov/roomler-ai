@@ -1396,7 +1396,7 @@ impl Hub {
     /// quarantined or gone (`crate::socket`). Only that connection's entry
     /// leaves the hub, by its tx identity: a newer connection of the device
     /// is never taken out by it. As at a kick, the end is the server's, and
-    /// the device's sessions end, none detached for FR-138's resume. The
+    /// the device's sessions end, none of them detached for a resume. The
     /// socket answers the device itself and runs its teardown at once.
     ///
     /// Whether the entry was this connection's: `false` when a kick took it

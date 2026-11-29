@@ -289,8 +289,8 @@ pub async fn handle_agent_socket(
         WsSender::dropping(crate::hub::SERVER_TX_CAPACITY, USER_SOCKET_QUEUE_BYTES);
     let deadline = send_deadline(&state.settings.rc);
     let mut writer = tokio::spawn(write_side(socket_tx, queue, None, deadline));
-    // FR-158 P2 — this connection's tunnel window, as its cell (announced
-    // below).
+    // The cell that holds this connection's tunnel resume, built here for
+    // `actx` and announced below.
     let tunnel_cell = roomler_core::TunnelWindow::new(tunnel_window.unwrap_or(0));
     let kept_tunnel_claims = kept_tunnels.len();
     // FR-69 P5c — what the other modules' arms need about this connection,
@@ -466,7 +466,7 @@ pub async fn handle_agent_socket(
     state
         .rc_hub
         .set_agent_config_support(agent_id, caps.has_rpc(RpcCap::Config));
-    // #4675 — the pump puts the Hub's messages on the writer's queue (above).
+    // The pump puts the Hub's messages on the writer's queue (above).
     let pump = tokio::spawn(pump_server_messages(rx, sender.clone(), agent_id));
 
     debug!(%agent_id, %machine_name, "agent registered in Hub");
@@ -615,8 +615,8 @@ pub async fn handle_agent_socket(
         state.agent_presence_tokens.insert(agent_id, token.clone());
     }
 
-    // FR-69 P5c — the holders learn of the connection (`actx`, above), in
-    // HOOK_ORDER.
+    // The holders learn of the connection (`actx`, above), in HOOK_ORDER,
+    // once the registration's read of the row has admitted it.
     for (_, lc) in &lifecycles {
         lc.hello(&actx).await;
     }
@@ -1187,7 +1187,7 @@ struct Teardown<'a> {
     agent_id: ObjectId,
     tenant_id: ObjectId,
     machine_name: &'a str,
-    /// The connection that wrote the row's hello (#2552).
+    /// The connection's id, which its hello wrote on the row.
     conn_id: &'a str,
     actx: &'a roomler_core::AgentCtx,
     lifecycles: &'a [(
@@ -1202,7 +1202,7 @@ struct Teardown<'a> {
     pump: Option<tokio::task::JoinHandle<()>>,
     /// The presence claim this connection made, if it made one.
     presence_token: Option<String>,
-    /// FR-55 P4 — the device's goodbye before a sleep, when it said one.
+    /// The device's goodbye before a sleep, when it said one.
     announced_sleep: Option<roomler_ai_remote_control::models::SleepView>,
 }
 
