@@ -59,11 +59,11 @@ pub const USER_SOCKET_SEND_DEADLINE: Duration = Duration::from_secs(30);
 ///
 /// It holds the largest burst a tab gets while its writer sends the first of
 /// it on a slow link:
-/// - a pod restart, when every tab dials again within seconds: one event for
-///   each user who reconnects, to every connection on the pod, takes 4,000
-///   slots on a pod of 4,000 users (fleet's `device:presence` comes once a
-///   tenant per batch window, `rc.presence_batch_ms`, however many devices
-///   reconnect);
+/// - a pod restart, when every tab dials again within seconds: sized for one
+///   event for each user who reconnects, to every connection on the pod, 4,000
+///   slots on a pod of 4,000 users. Today's are fewer: fleet's `device:presence`
+///   comes once a tenant per batch window (`rc.presence_batch_ms`), however
+///   many devices reconnect;
 /// - a conference join, which queues `media:transport_created` and one
 ///   `media:new_producer` for each producer already in the room in one go:
 ///   about 300 for a meeting of 100 (the largest plan's
@@ -72,15 +72,19 @@ pub const USER_SOCKET_SEND_DEADLINE: Duration = Duration::from_secs(30);
 /// - a remote-control session's signalling: at most the 64 the Hub's own queue
 ///   to a tab holds (`SERVER_TX_CAPACITY`, `crates/modules/fleet/src/hub.rs`).
 ///
-/// A queue costs nothing until it fills: tokio allocates its slots 32 at a
-/// time.
+/// 4,096 = 4,000 + 96 holds the first, over 13 times the second (4,096 / 300)
+/// and 64 times the third (4,096 / 64). Their bytes have a bound of their own,
+/// [`USER_SOCKET_QUEUE_BYTES`]. A queue costs nothing until it fills: tokio
+/// allocates its slots 32 at a time.
 pub const USER_SOCKET_QUEUE: usize = 4096;
 
-/// #4657 — how many bytes a user connection's queue holds. The largest message
-/// a tab gets is a chat message near the request body limit (2 MiB); 16 MiB
-/// holds eight of them behind the one the writer is sending. A message that
-/// would take a queue that holds anything past it ends the connection, as a
-/// full queue does; an empty queue takes one message of any size.
+/// #4657 — how many bytes a user connection's queue holds, so each
+/// connection's queue has a memory bound whatever its messages' sizes. The
+/// largest message a tab gets is a chat message near the request body limit
+/// (axum's default, 2 MiB): 16 MiB = 8 × 2 MiB holds eight of them behind the
+/// one the writer is sending. A message that would take a queue that holds
+/// anything past it ends the connection, as a full queue does; an empty queue
+/// takes one message of any size.
 pub const USER_SOCKET_QUEUE_BYTES: usize = 16 << 20;
 
 /// How long [`end_writer`] gives a connection's writer to end once asked. The
@@ -286,17 +290,24 @@ fn weight(msg: &Message) -> usize {
 pub async fn write_side<S>(
     mut sink: S,
     mut queue: Queue,
-    _ping_every: Duration,
+    ping_every: Duration,
     deadline: Duration,
 ) -> WriteEnd
 where
     S: Sink<Message> + Unpin,
 {
+    // The first Ping one period in, then one each period; a period that ends
+    // during a write sends its Ping once the write is done.
+    let first = tokio::time::Instant::now() + ping_every;
+    let mut tick = tokio::time::interval_at(first, ping_every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let frame = tokio::select! {
-            // The end first: what is still queued is given up with it.
+            // The end first: what is still queued is given up with it. Then
+            // the Ping, which goes out each period however much is queued.
             biased;
             () = queue.shared.end.notified() => return queue.end(),
+            _ = tick.tick() => Message::Ping(axum::body::Bytes::new()),
             msg = queue.queue.recv() => match msg {
                 Some(msg) => {
                     queue.shared.bytes.fetch_sub(weight(&msg), Ordering::AcqRel);

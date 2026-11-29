@@ -276,6 +276,7 @@ async fn handle_socket(
         conn_established_ms,
         sender: sender.clone(),
         send_deadline,
+        rx_deadline,
     };
     serve(frames, writer, &sender, rx_deadline, conn).await;
 }
@@ -324,19 +325,31 @@ async fn serve<F, C>(
     mut frames: F,
     mut writer: JoinHandle<WriteEnd>,
     sender: &WsSender,
-    _rx_deadline: Duration,
+    rx_deadline: Duration,
     conn: C,
 ) where
     F: Stream<Item = Result<Message, axum::Error>> + Unpin,
     C: Conn,
 {
+    let silence = tokio::time::sleep(rx_deadline);
+    tokio::pin!(silence);
     let end = loop {
         let frame = tokio::select! {
             // The writer's end first: a write that failed or did not complete
-            // within the send deadline, a full queue, the server's end.
+            // within the send deadline, a full queue, the server's end. Then
+            // the frames; the receive deadline last, as a frame that has
+            // arrived proves the client however late the loop reads it.
             biased;
             ended = &mut writer => break End::Writer(ended.ok()),
-            frame = frames.next() => frame,
+            frame = frames.next() => {
+                // Every frame resets the deadline before it is matched: a
+                // message, the client's own Ping, its Pong to the server's.
+                silence
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + rx_deadline);
+                frame
+            }
+            () = &mut silence => break End::Silent,
         };
         match frame {
             Some(Ok(Message::Text(text))) => conn.text(&text).await,
@@ -372,6 +385,8 @@ struct UserConn {
     sender: WsSender,
     /// Each write's deadline, for the log line of a write that misses it.
     send_deadline: Duration,
+    /// The receive deadline, for the log line of a socket that reaches it.
+    rx_deadline: Duration,
 }
 
 impl Conn for UserConn {
@@ -398,11 +413,16 @@ impl Conn for UserConn {
             dialed_tid,
             sender,
             send_deadline,
+            rx_deadline,
             ..
         } = self;
         match &end {
-            End::Closed | End::Silent => {}
+            End::Closed => {}
             End::Failed(e) => warn!(?user_id, %connection_id, %e, "WebSocket error"),
+            End::Silent => info!(
+                ?user_id, %connection_id, silent_s = rx_deadline.as_secs(),
+                "the user WS delivered no frame within its receive deadline; ending it as a lost link"
+            ),
             End::Writer(Some(WriteEnd::Lost { timed_out })) => info!(
                 ?user_id, %connection_id, timed_out, deadline_s = send_deadline.as_secs(),
                 "a write to the user WS failed or missed its send deadline; ending it as a lost link"

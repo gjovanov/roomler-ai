@@ -1071,11 +1071,14 @@ A registration that a rotation ended closes with
   ([below](#the-control-socket-at-a-network-change-fr-22-part-5)).
 - Browser tabs keep one WSS socket each (`/ws` with no `role`). Each has its own
   writer, with a bounded queue: a delivery puts its message on the queue and returns,
-  and the writer sends it (#4657, `crates/core/src/ws/writer.rs:286`). A full queue
-  (4,096 messages, or 16 MiB of queued messages: `crates/core/src/ws/writer.rs:77`),
+  and the writer sends it (#4657, `crates/core/src/ws/writer.rs:290`). A full queue
+  (4,096 messages, or 16 MiB of queued messages: `crates/core/src/ws/writer.rs:79`, `:88`),
   or a write past the 30 s send deadline (`crates/core/src/ws/writer.rs:55`), ends
-  that socket as a lost link. Every end of the socket runs its cleanup once
-  (`crates/api/src/ws/handler.rs:323`).
+  that socket as a lost link. The server pings the socket every 30 s and ends one
+  that has delivered no frame for 90 s, as a lost link (#4600,
+  `crates/core/src/ws/writer.rs:31`, `:40`). The page sends its own `ping` every 30 s
+  (`ui/src/stores/ws.ts:181`) and dials again 3 s after any close (`:217`). Every
+  end of the socket runs its cleanup once (`crates/api/src/ws/handler.rs:324`).
 
 ### The control socket at a network change (FR-22 Part 5)
 
