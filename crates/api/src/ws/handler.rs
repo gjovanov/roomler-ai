@@ -8,9 +8,10 @@ use axum::{
     response::Response,
 };
 use bson::oid::ObjectId;
-use futures::{SinkExt, StreamExt};
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use futures::{Stream, StreamExt};
+use roomler_core::ws::writer::{self, WriteEnd, WsSender};
+use std::time::Duration;
+use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -210,8 +211,20 @@ async fn handle_socket(
     let conn_established_ms = bson::DateTime::now().timestamp_millis();
     info!(?user_id, %connection_id, "WebSocket connected");
 
-    let (sender, mut receiver) = socket.split();
-    let sender = Arc::new(Mutex::new(sender));
+    // #4657 — the socket's one writer owns its sink, behind the connection's
+    // bounded queue: a delivery puts its message on the queue through
+    // `sender` and returns, and the writer sends it, each write within the
+    // send deadline. #4600 — the writer pings the client every period, and
+    // `serve` ends a connection that has delivered no frame for three.
+    let (sink, frames) = socket.split();
+    let (ping_every, rx_deadline) = writer::keepalive(&state.settings.rc);
+    let (sender, queue) = WsSender::new();
+    let writer = tokio::spawn(writer::write_side(
+        sink,
+        queue,
+        ping_every,
+        writer::send_deadline(&state.settings.rc),
+    ));
 
     state
         .ws_storage
@@ -241,9 +254,8 @@ async fn handle_socket(
             "user_id": user_id.to_hex(),
             "connection_id": connection_id,
         });
-        let mut guard = sender.lock().await;
-        let _ = guard
-            .send(Message::text(serde_json::to_string(&msg).unwrap()))
+        let _ = sender
+            .deliver(Message::text(serde_json::to_string(&msg).unwrap()))
             .await;
     }
 
@@ -258,68 +270,166 @@ async fn handle_socket(
         _ => username,
     };
 
-    while let Some(msg) = receiver.next().await {
-        match msg {
-            Ok(Message::Text(text)) => {
-                handle_client_message(
-                    &state,
-                    &user_id,
-                    &connection_id,
-                    &controller_display,
-                    rc.as_ref().map(|(tx, _)| tx),
-                    &text,
-                    dialed_tid.as_deref(),
-                    conn_established_ms,
-                )
-                .await;
-            }
-            Ok(Message::Ping(data)) => {
-                let mut guard = sender.lock().await;
-                let _ = guard.send(Message::Pong(data)).await;
-            }
-            Ok(Message::Close(_)) => {
-                break;
-            }
-            Err(e) => {
-                warn!(?user_id, %connection_id, %e, "WebSocket error");
-                break;
-            }
-            _ => {}
-        }
-    }
-
-    // Cleanup
-    state.modules.unregister_controller(user_id, rc.as_ref());
-    // PR-2 — this conn may have rc sessions proxied on OTHER pods: tell
-    // each owner (fire-and-forget; the relay's janitor sweep is the
-    // belt), mirroring the C-4 media leave-forwarding below. The `remote`
-    // module's (FR-69 P6); a no-op when it is not mounted.
-    state.modules.remote_conn_closed(&connection_id);
-    state.ws_storage.remove(&user_id, &connection_id, &sender);
-
-    // S6 — drop this pod's online-registry claim once the user's LAST
-    // local connection is gone (other pods' claims are theirs to clear).
-    if !state.ws_storage.is_connected(&user_id)
-        && let Some(pubsub) = &state.redis_pubsub
-        && let Err(e) = pubsub.online_remove(&user_id.to_hex()).await
-    {
-        tracing::debug!("online-registry remove failed: {e}");
-    }
-
-    // FR-69 P4 — the modules' per-connection state: conference drops this
-    // connection's transports (local, or at the owning pod) and closes its
-    // call session — a leave the client never sent.
-    let ctx = roomler_core::WsCtx {
-        connection_id: connection_id.clone(),
-        role: roomler_core::Role::User,
-        principal: user_id,
-        tenant_id: dialed_tid
-            .as_deref()
-            .and_then(|t| ObjectId::parse_str(t).ok()),
+    let conn = UserConn {
+        state,
+        user_id,
+        connection_id,
+        controller_display,
+        rc,
+        dialed_tid,
+        conn_established_ms,
+        sender: sender.clone(),
     };
-    state.modules.ws_closed(&ctx).await;
+    serve(frames, writer, &sender, rx_deadline, conn).await;
+}
 
-    info!(?user_id, %connection_id, "WebSocket disconnected");
+/// Why a user connection ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum End {
+    /// The client closed the socket, or its stream ended.
+    Closed,
+    /// A read from the socket failed.
+    Failed(String),
+    /// #4600 — the client delivered no frame within the receive deadline: a
+    /// lost link.
+    Silent,
+    /// #4657 — the connection's writer ended: a write failed or did not
+    /// complete within the send deadline, or a delivery found the queue full
+    /// (each a lost link), or the server ended it. `None` if it panicked.
+    Writer(Option<WriteEnd>),
+}
+
+/// What [`serve`] drives: a connection's handling of the client's text
+/// frames, and its cleanup.
+trait Conn {
+    /// Handle one text frame from the client.
+    fn text(&self, text: &str) -> impl Future<Output = ()> + Send;
+    /// The connection has ended, for `end`: release what it holds. [`serve`]
+    /// runs it once, after the writer has ended and the read half has gone.
+    fn close(self, end: End) -> impl Future<Output = ()> + Send;
+}
+
+/// #4657, #4600 — a user connection's read loop. It hands each of the
+/// client's text frames to `conn`, and answers the client's Ping through the
+/// queue. It ends at the client's Close or the stream's end, at a failed
+/// read, at the writer's end, or once `rx_deadline` passes with no frame from
+/// the client. Every end then ends the writer, unless the writer's end was
+/// the end, drops the read half and runs `conn.close` once.
+///
+/// From an end to the cleanup: the loop sees the writer's end and the
+/// receive deadline at once, or once the text frame in hand has been handled;
+/// after any other end, the writer ends within `WRITER_ENDS_WITHIN` (1 s), and
+/// is aborted past it. So a full queue reaches the cleanup within one frame's
+/// handling; a write that does not complete, within the send deadline (30 s)
+/// of its start and one frame's handling; a client that has gone, within the
+/// receive deadline (90 s) of its last frame, one frame's handling and 1 s.
+async fn serve<F, C>(
+    mut frames: F,
+    writer: JoinHandle<WriteEnd>,
+    sender: &WsSender,
+    _rx_deadline: Duration,
+    conn: C,
+) where
+    F: Stream<Item = Result<Message, axum::Error>> + Unpin,
+    C: Conn,
+{
+    let end = loop {
+        match frames.next().await {
+            Some(Ok(Message::Text(text))) => conn.text(&text).await,
+            Some(Ok(Message::Ping(data))) => {
+                let _ = sender.deliver(Message::Pong(data)).await;
+            }
+            Some(Ok(Message::Close(_))) | None => break End::Closed,
+            Some(Err(e)) => break End::Failed(e.to_string()),
+            Some(Ok(_)) => {}
+        }
+    };
+    if !matches!(end, End::Writer(_)) {
+        writer::end_writer(sender, writer).await;
+    }
+    drop(frames);
+    conn.close(end).await;
+}
+
+/// The user socket's side of [`serve`]: its text frames go to
+/// [`handle_client_message`], and its cleanup is the connection's own.
+struct UserConn {
+    state: AppState,
+    user_id: ObjectId,
+    connection_id: String,
+    /// The name the viewee's overlay and the owner's approval show for this
+    /// controller.
+    controller_display: String,
+    /// The tab's Hub registration, when fleet is mounted.
+    rc: Option<crate::compose::ControllerRegistration>,
+    dialed_tid: Option<String>,
+    conn_established_ms: i64,
+    /// The connection's handle, as `WsStorage` holds it.
+    sender: WsSender,
+}
+
+impl Conn for UserConn {
+    async fn text(&self, text: &str) {
+        handle_client_message(
+            &self.state,
+            &self.user_id,
+            &self.connection_id,
+            &self.controller_display,
+            self.rc.as_ref().map(|(tx, _)| tx),
+            text,
+            self.dialed_tid.as_deref(),
+            self.conn_established_ms,
+        )
+        .await;
+    }
+
+    async fn close(self, end: End) {
+        let UserConn {
+            state,
+            user_id,
+            connection_id,
+            rc,
+            dialed_tid,
+            sender,
+            ..
+        } = self;
+        if let End::Failed(e) = &end {
+            warn!(?user_id, %connection_id, %e, "WebSocket error");
+        }
+
+        // Cleanup
+        state.modules.unregister_controller(user_id, rc.as_ref());
+        // PR-2 — this conn may have rc sessions proxied on OTHER pods: tell
+        // each owner (fire-and-forget; the relay's janitor sweep is the
+        // belt), mirroring the C-4 media leave-forwarding below. The `remote`
+        // module's (FR-69 P6); a no-op when it is not mounted.
+        state.modules.remote_conn_closed(&connection_id);
+        state.ws_storage.remove(&user_id, &connection_id, &sender);
+
+        // S6 — drop this pod's online-registry claim once the user's LAST
+        // local connection is gone (other pods' claims are theirs to clear).
+        if !state.ws_storage.is_connected(&user_id)
+            && let Some(pubsub) = &state.redis_pubsub
+            && let Err(e) = pubsub.online_remove(&user_id.to_hex()).await
+        {
+            tracing::debug!("online-registry remove failed: {e}");
+        }
+
+        // FR-69 P4 — the modules' per-connection state: conference drops this
+        // connection's transports (local, or at the owning pod) and closes its
+        // call session — a leave the client never sent.
+        let ctx = roomler_core::WsCtx {
+            connection_id: connection_id.clone(),
+            role: roomler_core::Role::User,
+            principal: user_id,
+            tenant_id: dialed_tid
+                .as_deref()
+                .and_then(|t| ObjectId::parse_str(t).ok()),
+        };
+        state.modules.ws_closed(&ctx).await;
+
+        info!(?user_id, %connection_id, "WebSocket disconnected");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -366,7 +476,7 @@ async fn handle_client_message(
     let msg_type = parsed.get("type").and_then(|t| t.as_str()).unwrap_or("");
     let data = parsed.get("data");
 
-    // #4402 — TRACE, as its sibling "WS message sent": one line per message.
+    // #4402 — TRACE, as its sibling "WS message queued": one line per message.
     tracing::trace!(?user_id, %connection_id, msg_type, "WS message received");
 
     match msg_type {
@@ -466,5 +576,313 @@ mod tests {
         let code = &src[..src.find("#[cfg(test)]").expect("the tests module")];
         assert!(code.contains("unauthorized(\"role=agent: no credential\")"));
         assert!(!code.contains("agent role: no credential"));
+    }
+
+    // ── #4657, #4600: the read loop ─────────────────────────────────────────
+
+    use roomler_core::ws::writer::{
+        Queued, USER_SOCKET_QUEUE_BYTES, USER_SOCKET_SILENT_PERIODS, WRITER_ENDS_WITHIN,
+    };
+    use std::sync::{Arc, Mutex};
+    use tokio::time::{Instant, timeout};
+
+    type Frames = futures::channel::mpsc::UnboundedReceiver<Result<Message, axum::Error>>;
+    type Client = futures::channel::mpsc::UnboundedSender<Result<Message, axum::Error>>;
+
+    /// The Ping period the cells below run; the receive deadline is three.
+    const PERIOD: Duration = Duration::from_millis(100);
+    /// The send deadline the cells below run.
+    const BOUND: Duration = Duration::from_millis(200);
+    /// What a cell allows the runtime on top of a bound.
+    const SLACK: Duration = Duration::from_secs(1);
+    /// A period or a deadline no cell reaches.
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// A sink whose writes never complete.
+    struct NeverWrites;
+
+    impl futures::Sink<Message> for NeverWrites {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _: Message) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// What a [`Recorded`] connection saw.
+    #[derive(Default)]
+    struct Log {
+        /// The text frames it handled, in order.
+        texts: Vec<String>,
+        /// Each end it was closed with, and what a message handed to the
+        /// connection then became.
+        closes: Vec<(End, Queued)>,
+    }
+
+    /// A connection that records what it handles and how it ends.
+    struct Recorded {
+        sender: WsSender,
+        log: Arc<Mutex<Log>>,
+    }
+
+    impl Conn for Recorded {
+        async fn text(&self, text: &str) {
+            self.log.lock().unwrap().texts.push(text.to_owned());
+        }
+
+        async fn close(self, end: End) {
+            let after = self.sender.send(Message::text("after the end"));
+            self.log.lock().unwrap().closes.push((end, after));
+        }
+    }
+
+    /// [`serve`] over `frames` and `writer`, spawned, with a [`Recorded`]
+    /// connection that writes to `log`.
+    fn spawn_serve(
+        frames: Frames,
+        writer: JoinHandle<WriteEnd>,
+        sender: &WsSender,
+        rx_deadline: Duration,
+        log: &Arc<Mutex<Log>>,
+    ) -> JoinHandle<()> {
+        let conn = Recorded {
+            sender: sender.clone(),
+            log: log.clone(),
+        };
+        let sender = sender.clone();
+        tokio::spawn(async move { serve(frames, writer, &sender, rx_deadline, conn).await })
+    }
+
+    /// One connection under [`serve`], spawned, whose writer's sink takes
+    /// every write.
+    struct Served {
+        /// The client's side of the frames.
+        client: Client,
+        /// What the writer wrote.
+        written: futures::channel::mpsc::UnboundedReceiver<Message>,
+        sender: WsSender,
+        log: Arc<Mutex<Log>>,
+        task: JoinHandle<()>,
+    }
+
+    impl Served {
+        /// A Ping every `period`, and a receive deadline of three.
+        fn healthy(period: Duration) -> Self {
+            let (sink, written) = futures::channel::mpsc::unbounded();
+            let (sender, queue) = WsSender::new();
+            let writer = tokio::spawn(writer::write_side(sink, queue, period, HOUR));
+            let (client, frames) = futures::channel::mpsc::unbounded();
+            let log = Arc::new(Mutex::new(Log::default()));
+            let rx_deadline = period * USER_SOCKET_SILENT_PERIODS;
+            let task = spawn_serve(frames, writer, &sender, rx_deadline, &log);
+            Self {
+                client,
+                written,
+                sender,
+                log,
+                task,
+            }
+        }
+
+        fn closes(&self) -> Vec<(End, Queued)> {
+            self.log.lock().unwrap().closes.clone()
+        }
+    }
+
+    /// A client that sends nothing: its connection ends at the receive
+    /// deadline, three periods in, with the server's Ping each period
+    /// meanwhile.
+    #[tokio::test]
+    async fn the_receive_deadline_ends_a_silent_connection_within_three_periods() {
+        let deadline = PERIOD * USER_SOCKET_SILENT_PERIODS;
+        let started = Instant::now();
+        let mut served = Served::healthy(PERIOD);
+
+        timeout(deadline + SLACK, &mut served.task)
+            .await
+            .expect("the connection ends within the receive deadline")
+            .unwrap();
+
+        assert!(
+            started.elapsed() >= deadline,
+            "it ended {:?} in",
+            started.elapsed()
+        );
+        assert_eq!(served.closes(), vec![(End::Silent, Queued::Ended)]);
+        let written: Vec<Message> = timeout(SLACK, (&mut served.written).collect())
+            .await
+            .expect("the writer has ended");
+        let pings = written
+            .iter()
+            .filter(|m| matches!(m, Message::Ping(_)))
+            .count();
+        assert!(pings >= 2, "a Ping each period: {written:?}");
+    }
+
+    /// Frames of every kind, each half a receive deadline after the last, for
+    /// six deadlines: the connection stays, and handles each text frame. Once
+    /// they stop, it ends at the deadline.
+    #[tokio::test]
+    async fn any_frame_resets_the_receive_deadline() {
+        let deadline = PERIOD * USER_SOCKET_SILENT_PERIODS;
+        let mut served = Served::healthy(PERIOD);
+        let kinds = [
+            Message::Pong(Vec::new().into()),
+            Message::text("{}"),
+            Message::Ping(b"p".to_vec().into()),
+            Message::Binary(vec![1].into()),
+        ];
+        let started = Instant::now();
+        let mut sent = 0;
+        let mut last = Instant::now();
+        while started.elapsed() < 6 * deadline {
+            let frame = kinds[sent % kinds.len()].clone();
+            served.client.unbounded_send(Ok(frame)).unwrap();
+            last = Instant::now();
+            sent += 1;
+            tokio::time::sleep(deadline / 2).await;
+        }
+        assert!(
+            !served.task.is_finished(),
+            "a client that sends a frame every half deadline stays"
+        );
+
+        timeout(deadline + SLACK, &mut served.task)
+            .await
+            .expect("once the frames stop, the connection ends at the deadline")
+            .unwrap();
+
+        assert!(
+            last.elapsed() >= deadline,
+            "it ended {:?} after the last frame",
+            last.elapsed()
+        );
+        assert_eq!(served.closes(), vec![(End::Silent, Queued::Ended)]);
+        let texts = (0..sent).filter(|n| n % kinds.len() == 1).count();
+        assert_eq!(served.log.lock().unwrap().texts.len(), texts);
+    }
+
+    /// A client's Ping is answered with a Pong of its data, through the queue.
+    #[tokio::test]
+    async fn a_clients_ping_is_answered_through_the_queue() {
+        let mut served = Served::healthy(HOUR);
+
+        let ping = Message::Ping(b"abc".to_vec().into());
+        served.client.unbounded_send(Ok(ping)).unwrap();
+
+        let frame = timeout(SLACK, served.written.next())
+            .await
+            .expect("the Pong is written")
+            .expect("the writer runs");
+        assert_eq!(frame, Message::Pong(b"abc".to_vec().into()));
+        served.task.abort();
+    }
+
+    /// A write that does not complete within the send deadline ends the
+    /// connection through the cleanup, while the client is still there.
+    #[tokio::test]
+    async fn a_write_that_does_not_complete_ends_the_connection_through_the_cleanup() {
+        let (sender, queue) = WsSender::new();
+        let writer = tokio::spawn(writer::write_side(NeverWrites, queue, HOUR, BOUND));
+        let (_client, frames) = futures::channel::mpsc::unbounded();
+        let log = Arc::new(Mutex::new(Log::default()));
+        let started = Instant::now();
+        let task = spawn_serve(frames, writer, &sender, HOUR, &log);
+        assert_eq!(sender.send(Message::text("{}")), Queued::Yes);
+
+        timeout(BOUND + SLACK, task)
+            .await
+            .expect("the connection ends at the writer's end")
+            .unwrap();
+
+        assert!(started.elapsed() >= BOUND, "the write had its deadline");
+        let lost = End::Writer(Some(WriteEnd::Lost { timed_out: true }));
+        assert_eq!(log.lock().unwrap().closes, vec![(lost, Queued::Ended)]);
+    }
+
+    /// A delivery that finds the queue full ends the connection through the
+    /// cleanup, at once, while the client is still there.
+    #[tokio::test]
+    async fn a_full_queue_ends_the_connection_through_the_cleanup() {
+        let (sender, queue) = WsSender::with_limits(2, USER_SOCKET_QUEUE_BYTES);
+        let writer = tokio::spawn(writer::write_side(NeverWrites, queue, HOUR, HOUR));
+        let (_client, frames) = futures::channel::mpsc::unbounded();
+        let log = Arc::new(Mutex::new(Log::default()));
+        let task = spawn_serve(frames, writer, &sender, HOUR, &log);
+
+        // The writer holds the first message it takes, and two more fill the
+        // queue.
+        let mut queued = Vec::new();
+        for n in 0..4 {
+            queued.push(sender.send(Message::text(format!("{n}"))));
+            if queued.last() != Some(&Queued::Yes) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(queued.last(), Some(&Queued::Full), "{queued:?}");
+
+        timeout(SLACK, task)
+            .await
+            .expect("the connection ends at once")
+            .unwrap();
+        let full = End::Writer(Some(WriteEnd::Full));
+        assert_eq!(log.lock().unwrap().closes, vec![(full, Queued::Ended)]);
+    }
+
+    /// The client's Close, a failed read, the stream's end and the server's
+    /// end each run the cleanup once, with the writer ended: a message handed
+    /// to the connection then is not queued.
+    #[tokio::test]
+    async fn every_end_runs_the_cleanup_once_with_the_writer_ended() {
+        let ends = [
+            End::Closed,
+            End::Failed("reset".into()),
+            End::Closed,
+            End::Writer(Some(WriteEnd::Ended)),
+        ];
+        for (case, want) in ends.into_iter().enumerate() {
+            let mut served = Served::healthy(HOUR);
+            match case {
+                0 => served
+                    .client
+                    .unbounded_send(Ok(Message::Close(None)))
+                    .unwrap(),
+                1 => {
+                    let failed = axum::Error::new(std::io::Error::other("reset"));
+                    served.client.unbounded_send(Err(failed)).unwrap();
+                }
+                2 => served.client.close_channel(),
+                _ => served.sender.end(),
+            }
+
+            timeout(WRITER_ENDS_WITHIN + SLACK, &mut served.task)
+                .await
+                .unwrap_or_else(|_| panic!("case {case}: the connection ends"))
+                .unwrap();
+
+            assert_eq!(served.closes(), vec![(want, Queued::Ended)], "case {case}");
+        }
     }
 }

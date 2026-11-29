@@ -1,29 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use axum::extract::ws::Message;
+use axum::extract::ws::{Message, Utf8Bytes};
 use bson::oid::ObjectId;
-use futures::SinkExt;
 use std::sync::Arc;
-use tracing::{trace, warn};
+use tracing::trace;
 
 use super::redis_pubsub::RedisPubSub;
 use super::storage::WsStorage;
+use super::writer::Queued;
 
 /// Broadcasts a JSON message to all connections of the specified users.
 pub async fn broadcast(ws_storage: &WsStorage, user_ids: &[ObjectId], message: &serde_json::Value) {
-    let text = serde_json::to_string(message).unwrap_or_default();
+    let text = Utf8Bytes::from(serde_json::to_string(message).unwrap_or_default());
 
     for user_id in user_ids {
         let senders = ws_storage.get_senders(user_id);
         for sender in senders {
-            let text = text.clone();
-            let mut guard = sender.lock().await;
-            if let Err(e) = guard.send(Message::text(text)).await {
-                warn!(?user_id, %e, "Failed to send WS message");
-            } else {
+            match sender.deliver(Message::Text(text.clone())).await {
                 // #4402 — TRACE: one line per connection per message, with
-                // no type; a failed send keeps its WARN.
-                trace!(?user_id, "WS message sent");
+                // no type.
+                Queued::Yes => trace!(?user_id, "WS message queued"),
+                ended => trace!(
+                    ?user_id,
+                    ?ended,
+                    "WS message not queued: the connection ends"
+                ),
             }
         }
     }
@@ -109,9 +110,9 @@ pub async fn send_to_connection(
 ) {
     if let Some(sender) = ws_storage.get_sender_by_connection(connection_id) {
         let text = serde_json::to_string(message).unwrap_or_default();
-        let mut guard = sender.lock().await;
-        if let Err(e) = guard.send(Message::text(text)).await {
-            warn!(%connection_id, %e, "Failed to send WS message to connection");
+        match sender.deliver(Message::text(text)).await {
+            Queued::Yes => {}
+            ended => trace!(%connection_id, ?ended, "WS message not queued: the connection ends"),
         }
     }
 }
@@ -141,5 +142,101 @@ pub async fn send_to_connection_routed(
         if let Err(e) = pubsub.publish(&envelope.to_string()).await {
             tracing::error!("Failed to publish conn-addressed WS message: {}", e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ws::writer::{Queue, USER_SOCKET_QUEUE_BYTES, WsSender};
+    use futures::FutureExt;
+
+    /// A connection of `user` named `id`, and its queue, which no writer
+    /// reads.
+    fn connect(storage: &WsStorage, user: ObjectId, id: &str) -> Queue {
+        let (sender, queue) = WsSender::new();
+        storage.add(user, id.to_string(), sender);
+        queue
+    }
+
+    /// A connection of `user` named `id` whose queue is full: its one slot
+    /// is taken and no writer reads it.
+    fn connect_full(storage: &WsStorage, user: ObjectId, id: &str) -> (WsSender, Queue) {
+        let (sender, queue) = WsSender::with_limits(1, USER_SOCKET_QUEUE_BYTES);
+        assert_eq!(sender.send(Message::text("first")), Queued::Yes);
+        storage.add(user, id.to_string(), sender.clone());
+        (sender, queue)
+    }
+
+    /// The text of the next message on `queue`.
+    fn next_text(queue: &mut Queue) -> Option<String> {
+        match queue.try_recv()? {
+            Message::Text(text) => Some(text.as_str().to_owned()),
+            other => panic!("not a text frame: {other:?}"),
+        }
+    }
+
+    /// A broadcast to three users' connections, one of them full: the
+    /// broadcast returns on its first poll, every other connection's queue
+    /// holds the message, and the full one has ended.
+    #[test]
+    fn a_broadcast_queues_and_returns_at_once() {
+        let storage = WsStorage::new();
+        let (a, b, c) = (ObjectId::new(), ObjectId::new(), ObjectId::new());
+        let mut queues = vec![
+            connect(&storage, a, "a1"),
+            connect(&storage, a, "a2"),
+            connect(&storage, b, "b1"),
+            connect(&storage, c, "c1"),
+        ];
+        let (full, _full_queue) = connect_full(&storage, b, "b2");
+        let message = serde_json::json!({ "type": "message:create", "n": 1 });
+
+        assert!(
+            broadcast(&storage, &[a, b, c], &message)
+                .now_or_never()
+                .is_some(),
+            "the broadcast returns at once"
+        );
+
+        for queue in &mut queues {
+            assert_eq!(next_text(queue), Some(message.to_string()));
+        }
+        assert_eq!(
+            full.send(Message::text("later")),
+            Queued::Ended,
+            "the connection whose queue was full has ended"
+        );
+    }
+
+    /// `send_to_connection` returns on its first poll, whether the
+    /// connection's queue has room or is full; the message is on the first
+    /// one's queue, and the full one has ended.
+    #[test]
+    fn send_to_connection_returns_at_once() {
+        let storage = WsStorage::new();
+        let user = ObjectId::new();
+        let mut queue = connect(&storage, user, "c1");
+        let (full, _full_queue) = connect_full(&storage, user, "c2");
+        let message = serde_json::json!({ "type": "media:new_producer", "n": 2 });
+
+        for id in ["c1", "c2", "c3"] {
+            assert!(
+                send_to_connection(&storage, id, &message)
+                    .now_or_never()
+                    .is_some(),
+                "a send to {id} returns at once"
+            );
+        }
+        assert!(
+            send_to_connection_routed(&storage, &None, "c1", &message)
+                .now_or_never()
+                .is_some(),
+            "a routed send to a local connection returns at once"
+        );
+
+        assert_eq!(next_text(&mut queue), Some(message.to_string()));
+        assert_eq!(next_text(&mut queue), Some(message.to_string()));
+        assert_eq!(full.send(Message::text("later")), Queued::Ended);
     }
 }
