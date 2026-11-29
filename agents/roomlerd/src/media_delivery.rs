@@ -1459,18 +1459,15 @@ pub fn emit(session_id: ObjectId, line: &LineReport) {
             path_line!([$($fields)*
                 forward_tsns = ?$d.forward_tsns,
                 late_dropped = $d.late,
-                drain_dropped = $d.drained,
-                channel_switches = $d.switches,
-                video_channel = %$d.channel_label(),
                 kf_asks_viewer = $d.asks.viewer,
-                kf_asks_lane = $d.asks.lane,
                 kf_refused_gap = $d.asks.refused_gap,
                 kf_refused_rule = $d.asks.refused_rule,
                 kf_owed_granted = $d.asks.owed_granted,
                 kf_gap_ms = ?$d.kf_gap_ms,
                 kf_written = ?$d.kf_written,
-                kf_dropped = ?$d.kf_dropped,
                 viewer_kf = %crate::media_deadline::PairOrNone($d.viewer_kf),
+                disc_written = ?$d.disc_written,
+                disc_stale = $d.disc_stale,
             ] $($rest)*)
         };
     }
@@ -2233,46 +2230,43 @@ mod tests {
     /// FR-148 P4b-4 (D59) — N12's split of the key frame asks follows
     /// P4b-3's five fields: the viewer's asks, the lane's, the refusals by
     /// the 500 ms gap and by the rule, the owed asks granted; then the rule's
-    /// gap. FR-148 P4b-5a — the key frame ledger closes the line: the key
-    /// frames written whole and dropped, each a pair, and the viewer's newest
-    /// count of the key frames it completed, `None` before one came.
+    /// gap. FR-148 P4b-5a — the key frame ledger: the key frames written
+    /// whole, a pair, and the viewer's newest count of the key frames it
+    /// completed, `None` before one came. FR-148 P4b-6 — the switch's three
+    /// fields, the lane's asks and the key frames dropped are gone, and the
+    /// discardable frames' ledger closes the line: written whole, a pair, and
+    /// dropped by D.
     #[test]
     fn the_video_channel_s_counts_close_the_line() {
-        use crate::media_deadline::{Channel, Counters, DeadlineLine, Mode};
+        use crate::media_deadline::{Counters, DeadlineLine, Mode};
         use crate::session_telemetry::KeyframeSplit;
         let deadline = DeadlineLine {
             forward_tsns: Some(17),
             late: 3,
-            drained: 5,
-            switches: 1,
-            channel: Some(Channel::Deadline),
             asks: KeyframeSplit {
                 viewer: 4,
-                lane: 9,
                 refused_gap: 2,
                 refused_rule: 6,
                 owed_granted: 3,
             },
             kf_gap_ms: Some(1_280),
-            kf_written: (7, 12),
-            kf_dropped: (2, 1),
+            kf_written: (7, 0),
             viewer_kf: Some((7, 10)),
+            disc_written: (5, 8),
+            disc_stale: 9,
         };
         let fields = [
             "forward_tsns=Some(17)",
             "late_dropped=3",
-            "drain_dropped=5",
-            "channel_switches=1",
-            "video_channel=video-deadline",
             "kf_asks_viewer=4",
-            "kf_asks_lane=9",
             "kf_refused_gap=2",
             "kf_refused_rule=6",
             "kf_owed_granted=3",
             "kf_gap_ms=Some(1280)",
-            "kf_written=(7, 12)",
-            "kf_dropped=(2, 1)",
+            "kf_written=(7, 0)",
             "viewer_kf=(7, 10)",
+            "disc_written=(5, 8)",
+            "disc_stale=9",
         ];
         let off = logged(|| emit(sid(), &busy_line()));
         for (before, line) in [
@@ -2307,10 +2301,11 @@ mod tests {
             assert_eq!(rest.trim(), "", "the counts close the line: {out:?}");
             let without = logged(|| emit(sid(), &line));
             assert!(
-                !without.contains("video_channel") && !without.contains("forward_tsns"),
+                !without.contains("late_dropped") && !without.contains("forward_tsns"),
                 "{without:?}"
             );
             assert!(!without.contains("kf_"), "{without:?}");
+            assert!(!without.contains("disc_"), "{without:?}");
         }
         // Off, the line is today's to the byte, past its timestamp: with and
         // without the gauges' fields and the budget's.
@@ -2336,14 +2331,13 @@ mod tests {
             assert_eq!(body(logged(|| emit(sid(), &line))), today, "off");
         }
         assert!(
-            !off.contains("video_channel") && !off.contains("kf_"),
+            !off.contains("late_dropped") && !off.contains("kf_"),
             "{off:?}"
         );
-        for gone in ["kf_written", "kf_dropped", "viewer_kf"] {
+        for gone in ["kf_written", "viewer_kf", "disc_written", "disc_stale"] {
             assert!(!off.contains(gone), "off: {gone:?} in {off:?}");
         }
         let none = DeadlineLine {
-            channel: None,
             forward_tsns: None,
             kf_gap_ms: None,
             viewer_kf: None,
@@ -2359,9 +2353,9 @@ mod tests {
             )
         });
         assert!(out.contains("forward_tsns=None"), "{out:?}");
-        assert!(out.contains("video_channel=none"), "{out:?}");
         assert!(out.contains("kf_gap_ms=None"), "{out:?}");
-        assert!(out.trim_end().ends_with("viewer_kf=None"), "{out:?}");
+        assert!(out.contains("viewer_kf=None disc_written="), "{out:?}");
+        assert!(out.trim_end().ends_with("disc_stale=9"), "{out:?}");
         // The pump's read: `new` carries the switch off, and so no counts.
         let sampler = DeliverySampler::new(true);
         assert_eq!(sampler.deadline().mode(), Mode::Off);

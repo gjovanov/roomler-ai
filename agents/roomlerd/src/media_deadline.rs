@@ -2,28 +2,29 @@
 // Copyright (C) 2026 G ROX EOOD
 //! FR-148 P4b-3 (D55) — the agent's half of the deadline-limited video
 //! channel: which of a session's two video channels a frame goes on, and
-//! whether it goes at all.
+//! whether it goes at all. FR-148 P4b-6 (D76) — a frame rides
+//! `video-deadline` only if no frame predicts from it.
 //!
 //! A framed session's viewer opens two video channels (FR-148 P4b-2):
 //! `video-bytes`, ordered and reliable, and `video-deadline` beside it,
-//! unordered with `maxRetransmits: 0`. On a leg that is TCP somewhere a lost
-//! chunk on the ordered channel holds every message behind it until it is
-//! sent again, and the backlog has no bound; on `video-deadline` a lost chunk
-//! is abandoned (FR-148 P4b-1) and its frame is gone instead. Both send tasks
-//! (the VP9-444 pump's and the FFmpeg pump's) reach either channel only
-//! through a [`Lane`]:
+//! unordered with `maxRetransmits: 0`. On `video-deadline` a lost chunk is
+//! abandoned (FR-148 P4b-1) and its frame is gone, so only a frame the
+//! decoder can do without goes there: every frame a decoder needs rides the
+//! reliable, ordered channel end to end, whatever carries either end. Both
+//! send tasks (the VP9-444 pump's and the FFmpeg pump's) reach either channel
+//! only through a [`Lane`]:
 //!
 //! | Piece | Rule |
 //! |---|---|
-//! | the pick ([`pick`]) | `video-deadline` when the carrier is TCP somewhere ([`TcpEnd`]) and the viewer opened one on a framed session; `video-bytes` otherwise, and whenever neither end's carrier is known |
-//! | TCP somewhere ([`TcpEnd::of`]) | the agent's own class is TCP ([`CarrierClass::is_tcp`]: TURN over TCP or TLS, by the carrier line's `relay_transport`, or a mesh path whose overlay tier is not `Direct`), or, on a pair selected off the mesh, the viewer's newest report of its own relay is `tcp` or `tls` (FR-148 P4b-3b, D58: `rc:decodestat`'s `relay`, kept in [`ViewerRelayReport`]). On the mesh the report is ignored: the browser's label for its candidate there is no read of the carrier |
-//! | the class ([`Pump::read`]) | read from the selected pair, at the pump's start and at each 5 s transport re-check, never from `detect_constrained_transport`'s 3 s default: with no pair selected it is `unknown`, so the session starts on `video-bytes` and the re-check picks again once a pair is selected. The viewer's report is read with it |
-//! | the switch | at a key frame, over one `frame_seq` space: a frame dropped for the switch or for D consumes its number too |
-//! | the drain rule | once the pick says switch, nothing more is written on the old channel, and every frame is dropped whole until its buffered amount reads 0 (acknowledged, or abandoned and forwarded); then a key frame is asked through the session's gate ([`KeyframeGate`]), at each frame until an ask passes its 500 ms gap (a switch's own key frame is not recovery, so the key frame rule never spaces it: [`LaneAsk::Switch`]), frames are dropped until one comes, and it goes whole on the new channel. The wait has no time bound: the switch line says how long it held the video |
-//! | the deadline D ([`DEADLINE`]) | under `on`, on `video-deadline` only: a frame older than D at its first write, counted from its hand-off to the send task, is dropped whole, and a key frame is asked through the gate; a frame begun is finished |
-//! | the mark | under `on`, once per stream, before the first write on `video-deadline`: `RTCSctpTransport::mark_deadline_stream` (FR-148 P4b-1), on the channel's id, which the vendored webrtc's accept path sets to its stream's (FR-148 P4b). Refused (no association, the slot held, no such stream), nothing switches, a line names each reason once until a mark is accepted, and the mark is tried again at the next frame, key or delta, until one is accepted; accepted between key frames, the switch asks its own key frame |
-//! | the key frame rule ([`KeyframeGate`], FR-148 P4b-4) | under `on`, while the lane is on `video-deadline` or switching to it, a recovery key frame (D's ask, the viewer's `rc:keyframe`) passes only once [`kf_gap`] has passed since the session's last key frame written (or since the gate's last grant, if later): `max(MIN_KF_GAP, 8 × kf_bytes / (KF_SHARE × rate))`, `kf_bytes` in bytes and `rate` in bit/s. A refused recovery ask is owed, never forgotten: the first frame after the gap opens grants it (after rc.130's gap alone once the lane has left `video-deadline`), and a key frame written answers it. A switch's own asks (FR-148 P4b-4b), and every ask elsewhere, get rc.130's 500 ms gap, grant for grant |
-//! | `shadow` | the pick and D run on the channel `on` would be on, and the lines and counts say what `on` would do, the key frame rule's included; every write and every grant is `off`'s, byte for byte |
+//! | the frame's kind (`FrameKind`) | from its record's flags byte: bit 0 a key frame, bit 1 a discardable frame, one no other frame predicts from (FR-148 P4b-6). A key frame with bit 1 is a key frame. A key frame, and a delta without bit 1, is a referenced frame |
+//! | a referenced frame | on `video-bytes`, under every value of the switch: never dropped for its age, and it asks for nothing |
+//! | a discardable frame | under `on`, on `video-deadline` when the viewer's newest `rc:decodestat` declared `lanes` of 2 or more ([`ViewerRelayReport::declared`]), the session framed its chunks, the channel is stashed and open, and its stream is marked; else on `video-bytes` |
+//! | the deadline D ([`DEADLINE`]) | under `on`, a discardable frame older than D at its road, counted from its hand-off to the send task, is dropped whole, on either road, and nothing is asked: no frame needs it. A frame begun is finished |
+//! | one `frame_seq` space | every frame the lane writes or drops takes the next number, on either channel |
+//! | the mark | under `on`, once per stream, at the first discardable frame that wants `video-deadline`: `RTCSctpTransport::mark_deadline_stream` (FR-148 P4b-1), on the channel's id, which the vendored webrtc's accept path sets to its stream's (FR-148 P4b). Refused (no association, the slot held, no such stream), the frame rides `video-bytes`, a line names each reason once until a mark is accepted, and the mark is tried again at the next discardable frame that wants the channel |
+//! | the class ([`Pump::read`]) | read from the selected pair, at the pump's start and at each 5 s transport re-check, never from `detect_constrained_transport`'s 3 s default, with the viewer's newest report of its own relay (FR-148 P4b-3b, D58: `rc:decodestat`'s `relay`, kept in [`ViewerRelayReport`]); [`TcpEnd::of`] names the end that holds a TCP leg. Both are facts on the lines, and decide nothing |
+//! | the key frame rule ([`KeyframeGate`], FR-148 P4b-4) | under `on`, while the lane's discardable frames ride `video-deadline`, the viewer's `rc:keyframe` passes only once [`kf_gap`] has passed since the session's last key frame written (or since the gate's last grant, if later): `max(MIN_KF_GAP, 8 × kf_bytes / (KF_SHARE × rate))`, `kf_bytes` in bytes and `rate` in bit/s. A refused ask is owed, never forgotten: the first frame after the gap opens grants it (after rc.130's gap alone once the discardable frames have left `video-deadline`), and a key frame written answers it. Everywhere else the gate is rc.130's 500 ms gap, grant for grant |
+//! | `shadow` | the rule runs and does not act: the lines and counts say the road `on` would give each discardable frame and the frames D would drop there, the key frame rule's counts included; every write and every grant is `off`'s, byte for byte |
 //!
 //! The switch is `ROOMLERD_VIDEO_DEADLINE`, or the config key
 //! `video_deadline` (`off` · `shadow` · `on`; unset or anything else is
@@ -33,30 +34,32 @@
 //! `video-bytes`' stash as the send task took it, and holds it through the
 //! frame's chunked send as the send task's `if let` did (FR-65's `dc_lock`).
 //!
-//! The lines: `video channel: <from> -> <to> (carrier=<class>,
-//! frame_seq=<n>, held_ms=<n>, dropped=<n>, tcp_end=<end>)` at each switch
-//! (`none` as `<from>` at a pump's first pick), with `(shadow)` after
-//! `channel` for the switch `on` would make; one line when the carrier wants
-//! `video-deadline` and the session has none open; one when its stream's mark
-//! is refused, once per reason, and one when it is marked after refusals; and
-//! the class line, with `viewer_relay` and `tcp_end`, when a read changes the
-//! class, the report or the end that holds the TCP leg. `carrier` is the
-//! agent's own class. The counts go on the `path delivery` line (FR-148 P0)
-//! under `shadow` and `on`, and after them FR-148 P4b-4's: the session's key
-//! frame asks over the line by who asked, the refusals by the 500 ms gap and
-//! by the rule, the owed asks granted, and the rule's gap at the line.
+//! The lines: `video channel: none -> video-bytes (carrier=<class>,
+//! frame_seq=1, held_ms=0, dropped=0, tcp_end=<end>)` at a send task's first
+//! frame; `video channel: discardable frames <from> -> <to> (carrier=<class>,
+//! frame_seq=<n>, tcp_end=<end>)`, with `declared` and `open`, at its first
+//! discardable frame and at each change of their road (`none` as `<from>` at
+//! the first); each with `(shadow)` after `channel` for what `on` would do;
+//! one when the stream's mark is refused, once per reason, and one when it is
+//! marked after refusals; and the class line, with `viewer_relay` and
+//! `tcp_end`, when a read changes the class, the report or the end that holds
+//! the TCP leg. `carrier` is the agent's own class. The counts go on the
+//! `path delivery` line (FR-148 P0) under `shadow` and `on`, and after them
+//! FR-148 P4b-4's: the viewer's key frame asks over the line, the refusals by
+//! the 500 ms gap and by the rule, the owed asks granted, and the rule's gap
+//! at the line.
 //!
 //! FR-148 P4b-5a — the key frame ledger closes that line, from the pump's
 //! start, under `shadow` and `on`: the key frames written whole by channel
-//! (the send task tells the lane, [`Lane::written`]), the key frames the lane
-//! dropped by D and by a switch, and the viewer's newest count of the key
-//! frames it completed whole (`rc:decodestat`'s `kf`, kept in
-//! [`ViewerRelayReport`]); O20 reads the two against each other. And the
-//! first write after a still stretch, a second or more with no lane write
-//! from the end of the last write's sends, writes [`WAKE_LINE`] with the
-//! gauges a look reads then, and the first key frame
+//! (the send task tells the lane, [`Lane::written`]), and the viewer's newest
+//! count of the key frames it completed whole (`rc:decodestat`'s `kf`, kept
+//! in [`ViewerRelayReport`]); O20 read the two against each other. FR-148
+//! P4b-6 — after them, the discardable frames written whole by channel, and
+//! the ones D dropped. And the first write after a still stretch, a second or
+//! more with no lane write from the end of the last write's sends, writes
+//! [`WAKE_LINE`] with the gauges a look reads then, and the first key frame
 //! after a wake on a delta [`WAKE_KEY_LINE`] (D60). Nothing they count or read
-//! changes a pick, a drop, an ask or a write.
+//! changes a road, a drop, an ask or a write.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -73,7 +76,7 @@ use webrtc::sctp::association::gauges::{GaugeReader, Gauges};
 use webrtc::sctp_transport::{DeadlineMarkRefusal, RTCSctpTransport};
 
 use crate::session_carrier::{OverlayPath, PairView, RelayTransport, SessionCarrier};
-use crate::session_telemetry::{KeyframeAsker, KeyframeRefusal, KeyframeSplit, SessionCounters};
+use crate::session_telemetry::{KeyframeRefusal, KeyframeSplit, SessionCounters};
 
 /// The switch, `ROOMLERD_VIDEO_DEADLINE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,12 +143,56 @@ impl Channel {
     }
 }
 
-/// D (FR-148 O-b): the oldest a frame may be at its first write on
-/// `video-deadline`, from its hand-off to the send task. Older, it is dropped
-/// whole.
+/// D (FR-148 O-b): the oldest a discardable frame may be at its road, from
+/// its hand-off to the send task. Older, it is dropped whole (FR-148 P4b-6: on
+/// either channel; until then, any frame on `video-deadline`).
 pub const DEADLINE: Duration = Duration::from_millis(300);
 
-/// The carrier of a session's selected pair, as the pick reads it.
+/// FR-148 P4b-6 — a frame as its record's flags byte names it to the lane: a
+/// key frame (bit 0), a delta a later frame predicts from, or a discardable
+/// delta (bit 1), one no later frame predicts from. A key frame and a delta
+/// without bit 1 are referenced frames. Bit 0 wins: a key frame with bit 1
+/// set is a key frame, and no key frame is discardable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameKind {
+    Key,
+    Delta,
+    Discardable,
+}
+
+impl FrameKind {
+    /// The kind of a record as `frame_video_bytes` framed it.
+    fn of(wire: &[u8]) -> Self {
+        if crate::peer::video_bytes_is_keyframe(wire) {
+            FrameKind::Key
+        } else if crate::peer::video_bytes_is_discardable(wire) {
+            FrameKind::Discardable
+        } else {
+            FrameKind::Delta
+        }
+    }
+
+    fn is_key(self) -> bool {
+        self == FrameKind::Key
+    }
+
+    fn is_discardable(self) -> bool {
+        self == FrameKind::Discardable
+    }
+}
+
+/// A key frame, or a referenced delta: the frames every send task made
+/// before FR-148 P4b-6.
+impl From<bool> for FrameKind {
+    fn from(keyframe: bool) -> Self {
+        match keyframe {
+            true => FrameKind::Key,
+            false => FrameKind::Delta,
+        }
+    }
+}
+
+/// The carrier of a session's selected pair, as a pump reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CarrierClass {
     /// No pair selected, or one whose carrier this end cannot read: the far
@@ -190,7 +237,7 @@ impl CarrierClass {
         }
     }
 
-    /// TCP somewhere on the leg: `video-deadline`'s carriers.
+    /// TCP somewhere on the agent's own leg: the lines' `tcp_end=agent`.
     pub fn is_tcp(self) -> bool {
         matches!(
             self,
@@ -272,7 +319,8 @@ impl ViewerRelay {
 }
 
 /// FR-148 P4b-3b (D58) — the end of the selected pair that holds a TCP leg:
-/// what the pick reads, and the lines' `tcp_end`.
+/// the lines' `tcp_end`. P4b-3's pick read it; since P4b-6 it is a fact on the
+/// lines, and decides nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TcpEnd {
     None,
@@ -309,19 +357,6 @@ impl TcpEnd {
             TcpEnd::Viewer => "viewer",
             TcpEnd::Both => "both",
         }
-    }
-
-    /// TCP somewhere on the pair: `video-deadline`'s carriers.
-    pub fn is_tcp(self) -> bool {
-        self != TcpEnd::None
-    }
-}
-
-/// The agent's own class alone, as a viewer that sends no report leaves it:
-/// P4b-3's pick.
-impl From<CarrierClass> for TcpEnd {
-    fn from(class: CarrierClass) -> Self {
-        Self::of_legs(class.is_tcp(), false)
     }
 }
 
@@ -377,17 +412,6 @@ pub fn class_of(
             RelayTransport::NoRelay | RelayTransport::Unknown => CarrierClass::Unknown,
         },
         _ => CarrierClass::Unknown,
-    }
-}
-
-/// The pick: `video-deadline` on a carrier that is TCP somewhere, at either
-/// end of the pair (FR-148 P4b-3b), when one is open; `video-bytes`
-/// otherwise. A class alone is the agent's own end, as P4b-3 picked.
-pub fn pick(end: impl Into<TcpEnd>, deadline_open: bool) -> Channel {
-    if deadline_open && end.into().is_tcp() {
-        Channel::Deadline
-    } else {
-        Channel::Bytes
     }
 }
 
@@ -447,9 +471,9 @@ pub fn kf_rate(measured_bps: Option<u64>, target_bps: Option<u32>) -> Option<u64
 }
 
 /// FR-148 P4b-4 (D59) — where a session's key frame rule stands, as its lane
-/// last said: the switch's value as the pump read it, and whether the lane is
-/// on `video-deadline` or switching to it (under `shadow`, whether `on` would
-/// be).
+/// last said: the switch's value as the pump read it, and whether the lane's
+/// discardable frames ride `video-deadline` (FR-148 P4b-6; under `shadow`,
+/// whether `on`'s would).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scope {
     pub mode: Mode,
@@ -463,35 +487,17 @@ impl Scope {
         deadline: false,
     };
 
-    /// The rule acts on the session's recovery asks, D's and the viewer's:
-    /// `on`, on `video-deadline` or switching to it. A switch's own ask is
-    /// never the rule's ([`LaneAsk::Switch`]).
+    /// The rule acts on the viewer's asks: `on`, the lane's discardable
+    /// frames on `video-deadline`.
     fn acts(self) -> bool {
         self.mode == Mode::On && self.deadline
     }
 
-    /// Under `shadow`, the rule would act: `on`'s lane would be on
-    /// `video-deadline` or switching to it.
+    /// Under `shadow`, the rule would act: `on`'s lane would put its
+    /// discardable frames on `video-deadline`.
     fn shadows(self) -> bool {
         self.mode == Mode::Shadow && self.deadline
     }
-}
-
-/// FR-148 P4b-4b — why a session's lane asks for a key frame, which decides
-/// the gap that spaces it. D55's rule spaces recovery key frames, and a
-/// switch's own key frame is not one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LaneAsk {
-    /// D dropped a frame on `video-deadline`, in `Steady`: recovery, under the
-    /// key frame rule while it acts, as the viewer's `rc:keyframe` is.
-    Late,
-    /// A switch waits for the key frame it switches at: its `Keying` phase's
-    /// ask, and its ask again after a key frame there older than D. rc.130's
-    /// 500 ms gap, in both of the gate's worlds and toward either channel,
-    /// and a refusal is forgotten, so the lane asks again at its next frame.
-    /// A switch drops every frame until its key frame comes, so the rule's
-    /// gap there would freeze the picture while the link carries no video.
-    Switch,
 }
 
 /// What an ask got from the gate.
@@ -499,12 +505,11 @@ pub enum LaneAsk {
 enum Answer {
     /// It passed, and set the flag.
     Granted,
-    /// A recovery ask refused while the rule acts, by the 500 ms gap or by
-    /// the rule's, and owed: the first frame after the gap opens grants it,
-    /// unless a key frame is written before.
+    /// Refused while the rule acts, by the 500 ms gap or by the rule's, and
+    /// owed: the first frame after the gap opens grants it, unless a key
+    /// frame is written before.
     Owed,
-    /// Refused by rc.130's gap, outside the rule's scope or as a switch's own
-    /// ask (FR-148 P4b-4b), and forgotten.
+    /// Refused by rc.130's gap, outside the rule's scope, and forgotten.
     Refused,
 }
 
@@ -585,31 +590,32 @@ impl GateState {
     }
 
     /// `world` owes an ask, and its gap has opened at `now`: the rule's while
-    /// it acts (`rule`), rc.130's once the lane has left `video-deadline`.
+    /// it acts (`rule`), rc.130's once the lane's discardable frames have left
+    /// `video-deadline`.
     fn owes(&self, world: &World, rule: bool, rate_bps: Option<u64>, now: Instant) -> bool {
         world.owed.is_some() && self.verdict(world, rule, rate_bps, now).is_ok()
     }
 }
 
 /// rc.130 — a session's gate for forced key frames: the viewer's
-/// `rc:keyframe` and, from FR-148 P4b-3, the send tasks' own asks go through
-/// it. The flag it sets coalesces (a pump forces at most one IDR per encode
-/// however often it is set), and the gap bounds a misbehaving or old
-/// controller to one forced IDR per [`MIN_KF_GAP`], so a resync storm cannot
-/// pile the largest frames onto a congested link.
+/// `rc:keyframe` goes through it, and from FR-148 P4b-4 the send tasks' lanes
+/// tell it of each frame. The flag it sets coalesces (a pump forces at most
+/// one IDR per encode however often it is set), and the gap bounds a
+/// misbehaving or old controller to one forced IDR per [`MIN_KF_GAP`], so a
+/// resync storm cannot pile the largest frames onto a congested link.
 ///
-/// FR-148 P4b-4 (D55's Recovery, D59): under `on`, while the session's lane is
-/// on `video-deadline` or switching to it, the gap is [`kf_gap`], counted from
-/// the last key frame written (or the last grant, if later), and a refused
-/// ask is owed instead of forgotten: the lane's next frame after the gap
-/// opens grants it ([`Self::on_frame`]). Everywhere else the gate is rc.130's,
-/// grant for grant; under `shadow` it also keeps the grants and the owed ask
-/// `on` would have had, for N12's counts.
+/// FR-148 P4b-4 (D55's Recovery, D59): under `on`, while the session's lane
+/// puts its discardable frames on `video-deadline` (FR-148 P4b-6), the gap is
+/// [`kf_gap`], counted from the last key frame written (or the last grant, if
+/// later), and a refused ask is owed instead of forgotten: the lane's next
+/// frame after the gap opens grants it ([`Self::on_frame`]). Everywhere else
+/// the gate is rc.130's, grant for grant; under `shadow` it also keeps the
+/// grants and the owed ask `on` would have had, for N12's counts.
 ///
-/// FR-148 P4b-4b: the rule spaces recovery key frames, D's asks and the
-/// viewer's. A switch's own ask ([`LaneAsk::Switch`]) is rc.130's in both
-/// worlds, and never owed; the key frame it brings, written, restarts the
-/// rule's clock and answers an owed ask like any other.
+/// FR-148 P4b-6: the viewer is the only asker. The lane asked too until then,
+/// after a frame D dropped on `video-deadline` and for a switch's own key
+/// frame (P4b-4b); a referenced frame now never leaves `video-bytes`, so
+/// neither has a cause.
 #[derive(Debug)]
 pub struct KeyframeGate {
     requested: Arc<AtomicBool>,
@@ -642,42 +648,20 @@ impl KeyframeGate {
     }
 
     fn ask_at(&self, session_id: ObjectId, now: Instant) -> bool {
-        self.answer(KeyframeAsker::Viewer, session_id, now, None) == Answer::Granted
+        self.answer(session_id, now) == Answer::Granted
     }
 
-    /// FR-148 P4b-4 — the lane's ask at `now`, in the lane's `scope`, for
-    /// `why`: whether a key frame will come without its asking again, because
-    /// the ask passed or the rule owes it. FR-148 P4b-4b — a switch's own ask
-    /// is rc.130's and never owed, so it is answered only when it passes. The
-    /// gate keeps the lane's scope either way, for the viewer's asks.
-    pub fn ask_lane(&self, session_id: ObjectId, now: Instant, scope: Scope, why: LaneAsk) -> bool {
-        self.answer(KeyframeAsker::Lane, session_id, now, Some((scope, why))) != Answer::Refused
-    }
-
-    fn answer(
-        &self,
-        asker: KeyframeAsker,
-        session_id: ObjectId,
-        now: Instant,
-        lane: Option<(Scope, LaneAsk)>,
-    ) -> Answer {
+    fn answer(&self, session_id: ObjectId, now: Instant) -> Answer {
         let rate = self.rate();
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((scope, _)) = lane {
-            st.scope = scope;
-        }
         let scope = st.scope;
-        // FR-148 P4b-4b — the rule spaces recovery key frames, D's and the
-        // viewer's. A switch's own is not one: rc.130's gap in both worlds,
-        // and a refusal is forgotten.
-        let recovery = !matches!(lane, Some((_, LaneAsk::Switch)));
-        let acts = recovery && scope.acts();
+        let acts = scope.acts();
         let real = st.verdict(&st.real, acts, rate, now);
         let real_paid = st.real.answered(real, acts, now);
         // The world `on` would have had follows every ask under every value,
         // so under `shadow` it is `on`'s from the session's first ask; N12's
         // split reads it there.
-        let rule = recovery && scope.shadows();
+        let rule = scope.shadows();
         let would = st.verdict(&st.shadow, rule, rate, now);
         let would_paid = st.shadow.answered(would, rule, now);
         let (counted, paid) = match scope.mode {
@@ -692,7 +676,7 @@ impl KeyframeGate {
         };
         let n12 = crate::session_telemetry::counters(session_id);
         n12.note_keyframe_ask(answer == Answer::Granted);
-        n12.note_keyframe_split(asker, counted.err());
+        n12.note_keyframe_split(counted.err());
         if paid {
             n12.note_keyframe_owed_grant();
         }
@@ -730,8 +714,8 @@ impl KeyframeGate {
             return;
         }
         // Only an ask the rule refused is ever owed, so under `off` and
-        // `shadow`, and before the lane first reaches `video-deadline`,
-        // nothing is granted here.
+        // `shadow`, and before the lane's discardable frames first reach
+        // `video-deadline`, nothing is granted here.
         let real = st.owes(&st.real, scope.acts(), rate, now);
         if real {
             st.real.answered(Ok(()), scope.acts(), now);
@@ -773,7 +757,8 @@ impl KeyframeGate {
 
 /// What a session's pumps and its control channel share: the session's
 /// `video-deadline` once the viewer opened one, its key frame gate, and the
-/// viewer's report of its own relay (FR-148 P4b-3b).
+/// viewer's reports (FR-148 P4b-3b): of its own relay, of the key frames it
+/// completed, and of whether it orders frames from two channels.
 pub struct Session {
     deadline: tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>,
     gate: Arc<KeyframeGate>,
@@ -825,21 +810,27 @@ impl Session {
 /// (`rc:decodestat`'s `relay`), with its arrival time. The control channel
 /// writes it and the pumps read it with the class. Each `rc:decodestat`
 /// overwrites it, so one without the key clears it, and it has no age bound:
-/// it holds until the next `rc:decodestat` replaces it, so a stall that slows
-/// the control channel cannot flip the pick back. It keeps nothing until a
-/// pump under `shadow` or `on` serves the session ([`Pump::start`]), so under
-/// `off` nothing is kept.
+/// it holds until the next `rc:decodestat` replaces it. It keeps nothing until
+/// a pump under `shadow` or `on` serves the session ([`Pump::start`]), so
+/// under `off` nothing is kept.
 ///
 /// FR-148 P4b-5a — beside it, the newest `kf` a report carried: the key
 /// frames the viewer completed whole on `video-bytes` and on
 /// `video-deadline`, from its session's start ([`Self::kf`]). A report
 /// without the key, or with one that is not two counts, leaves the last, so a
 /// line reads the newest count the viewer sent; kept under the same rule.
+///
+/// FR-148 P4b-6 (R-9) — and the newest report's declaration, `lanes`
+/// ([`Self::declared`]): read from every `rc:decodestat`, as `relay` is, so
+/// one without the key undeclares; kept under the same rule.
 #[derive(Debug, Default)]
 pub struct ViewerRelayReport {
     kept: AtomicBool,
     newest: Mutex<Option<(ViewerRelay, Instant)>>,
     kf: Mutex<Option<(u64, u64)>>,
+    /// FR-148 P4b-6 (R-9) — the newest report's declaration, `lanes` of 2
+    /// or more ([`Self::declared`]).
+    lanes: AtomicBool,
 }
 
 impl ViewerRelayReport {
@@ -851,6 +842,18 @@ impl ViewerRelayReport {
         {
             *self.kf.lock().unwrap_or_else(PoisonError::into_inner) = Some(kf);
         }
+        if self.kept.load(Relaxed) {
+            self.lanes.store(viewer_lanes_of(val), Relaxed);
+        }
+    }
+
+    /// FR-148 P4b-6 (R-9) — whether the viewer's newest `rc:decodestat`
+    /// declared it can put frames from two channels back in order (`lanes` of
+    /// 2 or more): only then may a discardable frame ride `video-deadline`.
+    /// Each report overwrites it, so one without the key undeclares; `false`
+    /// before the first, and under `off`, which keeps nothing.
+    pub fn declared(&self) -> bool {
+        self.lanes.load(Relaxed)
     }
 
     fn note_at(&self, report: Option<ViewerRelay>, at: Instant) {
@@ -887,6 +890,15 @@ fn viewer_kf_of(val: &serde_json::Value) -> Option<(u64, u64)> {
         [bytes, deadline] => Some((bytes.as_u64()?, deadline.as_u64()?)),
         _ => None,
     }
+}
+
+/// FR-148 P4b-6 (R-9) — `lanes` on one `rc:decodestat`: a JSON number of 2 or
+/// more declares. An absent key, a number under 2, and a value that is not a
+/// number do not.
+fn viewer_lanes_of(val: &serde_json::Value) -> bool {
+    val.get("lanes")
+        .and_then(serde_json::Value::as_f64)
+        .is_some_and(|lanes| lanes >= 2.0)
 }
 
 /// FR-148 P4b-5a — two counts from a pump's start, one a [`Channel`] or one a
@@ -930,28 +942,26 @@ impl std::fmt::Display for NumOrNone {
     }
 }
 
-/// A pump's counts for the `path delivery` line: the frames D dropped, the
-/// frames switches dropped, the switches, and the channel in use. Under
-/// `shadow`, what `on` would have done. FR-148 P4b-5a — and the key frame
-/// ledger, which is what the pump really did: the key frames written whole
-/// and the key frames dropped, from the pump's start.
+/// A pump's counts for the `path delivery` line: the frames D dropped over
+/// the line, under `shadow` the ones `on` would have dropped. FR-148 P4b-5a —
+/// and the ledger, which is what the pump really did, from the pump's start:
+/// the key frames written whole, and (FR-148 P4b-6) the discardable frames
+/// written whole and the ones D dropped.
 #[derive(Debug)]
 pub struct Counters {
     mode: Mode,
     late: AtomicU64,
-    drained: AtomicU64,
-    switches: AtomicU64,
-    /// 0 before the first pick, then 1 + [`Channel`]'s index.
-    channel: AtomicU8,
     /// FR-148 P4b-4 — under `shadow` and `on`, from the pump's start: the
     /// session's gate and its key frame asks.
     asks: Mutex<Option<Asks>>,
     /// FR-148 P4b-5a — key frames whose every chunk the send task sent
     /// without error, by the channel they went on ([`Channel::index`]).
     kf_written: Ledger,
-    /// FR-148 P4b-5a — key frames the lane dropped before the socket: by D
-    /// (0), and while a switch drained or waited (1). Only `on` drops.
-    kf_dropped: Ledger,
+    /// FR-148 P4b-6 — discardable frames whose every chunk the send task
+    /// sent without error, by the channel they went on.
+    disc_written: Ledger,
+    /// FR-148 P4b-6 — discardable frames D dropped. Only `on` drops.
+    disc_stale: AtomicU64,
 }
 
 /// FR-148 P4b-4 — what a pump's line reads of its session's key frame asks:
@@ -970,12 +980,10 @@ impl Counters {
         Self {
             mode,
             late: AtomicU64::new(0),
-            drained: AtomicU64::new(0),
-            switches: AtomicU64::new(0),
-            channel: AtomicU8::new(0),
             asks: Mutex::new(None),
             kf_written: Ledger::default(),
-            kf_dropped: Ledger::default(),
+            disc_written: Ledger::default(),
+            disc_stale: AtomicU64::new(0),
         }
     }
 
@@ -986,8 +994,8 @@ impl Counters {
 
     /// The line's part, its counts since the last take; `None` under `off`.
     /// `forward_tsns`: the association's FORWARD TSN count, from its gauges.
-    /// FR-148 P4b-5a — the key frame ledger is read, never taken: its counts
-    /// run from the pump's start.
+    /// FR-148 P4b-5a — the ledger is read, never taken: its counts run from
+    /// the pump's start.
     pub fn take(&self, forward_tsns: Option<u64>) -> Option<DeadlineLine> {
         if self.mode == Mode::Off {
             return None;
@@ -996,18 +1004,12 @@ impl Counters {
         Some(DeadlineLine {
             forward_tsns,
             late: self.late.swap(0, Relaxed),
-            drained: self.drained.swap(0, Relaxed),
-            switches: self.switches.swap(0, Relaxed),
-            channel: match self.channel.load(Relaxed) {
-                1 => Some(Channel::Bytes),
-                2 => Some(Channel::Deadline),
-                _ => None,
-            },
             asks,
             kf_gap_ms: kf_gap.map(|gap| u64::try_from(gap.as_millis()).unwrap_or(u64::MAX)),
             kf_written: self.kf_written.read(),
-            kf_dropped: self.kf_dropped.read(),
             viewer_kf,
+            disc_written: self.disc_written.read(),
+            disc_stale: self.disc_stale.load(Relaxed),
         })
     }
 
@@ -1066,12 +1068,12 @@ impl Counters {
         }
     }
 
-    fn set_channel(&self, channel: Channel) {
-        let code = match channel {
-            Channel::Bytes => 1,
-            Channel::Deadline => 2,
-        };
-        self.channel.store(code, Relaxed);
+    /// FR-148 P4b-6 — a discardable frame whose every chunk went, on
+    /// `channel`. Under `off`, nothing.
+    fn wrote_disc(&self, channel: Channel) {
+        if self.mode != Mode::Off {
+            self.disc_written.add(channel.index());
+        }
     }
 }
 
@@ -1081,15 +1083,9 @@ pub struct DeadlineLine {
     /// FORWARD TSN packets the association sent since it began (FR-148
     /// P4b-1's gauge); `None` with no gauges.
     pub forward_tsns: Option<u64>,
-    /// Frames D dropped over the line (under `shadow`: would have).
+    /// Frames D dropped over the line (under `shadow`: would have). FR-148
+    /// P4b-6 — discardable frames alone.
     pub late: u64,
-    /// Frames dropped while a switch drained or waited for its key frame.
-    pub drained: u64,
-    /// Switches over the line (under `shadow`: would have made).
-    pub switches: u64,
-    /// The channel in use at the line (under `shadow`: `on`'s); `None` before
-    /// the first frame.
-    pub channel: Option<Channel>,
     /// FR-148 P4b-4 (D59) — N12's split of the session's key frame asks over
     /// the line.
     pub asks: KeyframeSplit,
@@ -1099,23 +1095,22 @@ pub struct DeadlineLine {
     pub kf_gap_ms: Option<u64>,
     /// FR-148 P4b-5a — key frames written whole from the pump's start, on
     /// `video-bytes` and on `video-deadline`: every chunk sent without error.
-    /// Under `shadow` every write is on `video-bytes`.
+    /// Under `shadow` every write is on `video-bytes`. FR-148 P4b-6 — a key
+    /// frame rides `video-bytes` under every value, so the second is 0.
     pub kf_written: (u64, u64),
-    /// FR-148 P4b-5a — key frames the lane dropped before the socket from
-    /// the pump's start: by D, and while a switch drained or waited. Under
-    /// `shadow` the lane drops nothing, so both stay 0.
-    pub kf_dropped: (u64, u64),
     /// FR-148 P4b-5a — the viewer's newest count of the key frames it
     /// completed whole, on `video-bytes` and on `video-deadline`, from its
     /// session's start (`rc:decodestat`'s `kf`); `None` until a report
     /// carried one.
     pub viewer_kf: Option<(u64, u64)>,
-}
-
-impl DeadlineLine {
-    pub fn channel_label(&self) -> &'static str {
-        self.channel.map_or("none", Channel::label)
-    }
+    /// FR-148 P4b-6 — discardable frames written whole from the pump's
+    /// start, on `video-bytes` and on `video-deadline`, counted as
+    /// `kf_written` is. Under `shadow` every write is on `video-bytes`.
+    pub disc_written: (u64, u64),
+    /// FR-148 P4b-6 — discardable frames D dropped, from the pump's start.
+    /// Under `shadow` the lane drops nothing, so it stays 0: `late` carries
+    /// what `on` would have dropped.
+    pub disc_stale: u64,
 }
 
 /// A pump's handle: its switch value and counters, the session it serves,
@@ -1169,8 +1164,8 @@ impl Pump {
     }
 
     /// The selected pair's class, read now, with the viewer's newest report;
-    /// the send task's next frame picks by them. At the pump's start and at
-    /// each transport re-check. Under `off` nothing is read.
+    /// the send task's lines name them from its next frame. At the pump's
+    /// start and at each transport re-check. Under `off` nothing is read.
     pub async fn read(&self, pc: &RTCPeerConnection) {
         if self.counters.mode == Mode::Off {
             return;
@@ -1231,8 +1226,8 @@ impl Pump {
     }
 }
 
-/// What a lane needs from the session: its channels, their buffered amounts,
-/// the mark, and the key frame gate.
+/// What a lane needs from the session: its channels, the viewer's
+/// declaration, the mark, and the key frame gate.
 pub trait Wire: Send + Sync {
     /// A channel to write on.
     type Dc: Clone + Send + Sync;
@@ -1246,20 +1241,16 @@ pub trait Wire: Send + Sync {
     /// `video-deadline`, stashed and open.
     fn deadline(&self) -> impl Future<Output = Option<Self::Dc>> + Send;
 
-    /// Bytes written on `dc` and not yet acknowledged or abandoned.
-    fn buffered(&self, dc: &Self::Dc) -> impl Future<Output = usize> + Send;
+    /// FR-148 P4b-6 (R-9) — whether the viewer's newest `rc:decodestat`
+    /// declared it can put frames from two channels back in order
+    /// ([`ViewerRelayReport::declared`]).
+    fn declared(&self) -> bool;
 
     /// `dc`'s SCTP stream.
     fn stream(dc: &Self::Dc) -> u16;
 
     /// Marks `dc`'s stream deadline-limited; refused, why (FR-148 P4b).
     fn mark(&self, dc: &Self::Dc) -> impl Future<Output = Result<(), DeadlineMarkRefusal>> + Send;
-
-    /// One key frame ask through the session's gate, at `now`, the lane in
-    /// `scope`, for `why`: whether a key frame comes without asking again,
-    /// because it passed or (FR-148 P4b-4) the rule owes it, which it never
-    /// does for a switch's own ask (FR-148 P4b-4b).
-    fn ask_keyframe(&self, now: Instant, scope: Scope, why: LaneAsk) -> bool;
 
     /// FR-148 P4b-4 — a frame's road was decided at `now`, the lane in `scope`
     /// after it: `key_written`, the size of the key frame it wrote.
@@ -1299,8 +1290,10 @@ impl Wire for SessionWire {
         (dc.ready_state() == RTCDataChannelState::Open).then_some(dc)
     }
 
-    async fn buffered(&self, dc: &Self::Dc) -> usize {
-        dc.buffered_amount().await
+    fn declared(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.viewer_relay.declared())
     }
 
     fn stream(dc: &Self::Dc) -> u16 {
@@ -1309,12 +1302,6 @@ impl Wire for SessionWire {
 
     async fn mark(&self, dc: &Self::Dc) -> Result<(), DeadlineMarkRefusal> {
         self.sctp.mark_deadline_stream(dc.id()).await
-    }
-
-    fn ask_keyframe(&self, now: Instant, scope: Scope, why: LaneAsk) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| s.gate.ask_lane(self.session_id, now, scope, why))
     }
 
     fn frame_done(&self, now: Instant, scope: Scope, key_written: Option<u64>) {
@@ -1337,39 +1324,10 @@ pub struct Routed<W: Wire> {
     pub dc: W::Dc,
     pub frame_seq: u32,
     _held: W::Held,
-    /// FR-148 P4b-5a — the channel `dc` is, and whether the frame is a key
-    /// frame: what [`Lane::written`] counts.
+    /// FR-148 P4b-5a — the channel `dc` is, and the frame's kind: what
+    /// [`Lane::written`] counts.
     channel: Channel,
-    key: bool,
-}
-
-/// A switch under way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Switch {
-    from: Channel,
-    to: Channel,
-    class: CarrierClass,
-    /// The end that held the TCP leg when the pick said switch.
-    end: TcpEnd,
-    /// When the pick said switch.
-    since: Instant,
-    /// From then until the old channel read drained.
-    drained_ms: u64,
-    /// Frames dropped since then.
-    dropped: u32,
-    /// Whether a key frame ask passed the gate since the drain.
-    asked: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Steady,
-    /// Nothing more goes on the old channel: frames are dropped until it
-    /// drained.
-    Draining(Switch),
-    /// Drained: frames are dropped until a key frame, which goes whole on the
-    /// new channel.
-    Keying(Switch),
+    kind: FrameKind,
 }
 
 /// FR-148 P4b-5a (D60) — a still stretch: this long or longer with no lane
@@ -1558,16 +1516,16 @@ pub struct Lane<W: Wire> {
     class: Arc<AtomicU8>,
     framed: bool,
     frame_seq: u32,
-    /// The channel frames go on (under `shadow`, `on`'s); `None` before the
-    /// first pick.
-    on: Option<Channel>,
-    phase: Phase,
+    /// FR-148 P4b-6 — the road of the lane's newest discardable frame (under
+    /// `shadow`, the one `on` would give it); `None` before the first.
+    road: Option<Channel>,
+    /// The first frame's line, said once.
+    said_first: bool,
     /// The stream marked, once.
     marked: Option<u16>,
     /// FR-148 P4b — marks refused since one was accepted, and the reasons said.
     refused: u32,
     said_refused: Vec<DeadlineMarkRefusal>,
-    said_none_open: bool,
     /// FR-148 P4b-5a (D60) — its still stretches, under `shadow` and `on`.
     wake: Wake,
 }
@@ -1587,12 +1545,11 @@ impl<W: Wire> Lane<W> {
             class,
             framed,
             frame_seq: 0,
-            on: None,
-            phase: Phase::Steady,
+            road: None,
+            said_first: false,
             marked: None,
             refused: 0,
             said_refused: Vec::new(),
-            said_none_open: false,
             wake: Wake::default(),
         }
     }
@@ -1603,19 +1560,20 @@ impl<W: Wire> Lane<W> {
     /// `frame_video_bytes` framed it, `enqueued_at` its hand-off to the send
     /// task.
     pub async fn route(&mut self, wire: &[u8], enqueued_at: Instant) -> Option<Routed<W>> {
-        let keyframe = crate::peer::video_bytes_is_keyframe(wire);
-        self.route_at(keyframe, wire.len(), enqueued_at, Instant::now())
+        let kind = FrameKind::of(wire);
+        self.route_at(kind, wire.len(), enqueued_at, Instant::now())
             .await
     }
 
     /// FR-148 P4b-5a — the send task's word on a frame the lane let through,
     /// once its chunk loop ended: `ok`, every chunk sent without error. A key
-    /// frame written whole counts on the channel it went on; a failed send
-    /// counts on neither side, and is no drop. The write ends here, so a still
-    /// stretch starts here (D60): a frame whose chunks took a second to hand
-    /// over is no stretch. Returns `ok`: the condition of the send task's arm
-    /// for a frame on the wire. Under `off`, nothing is counted and neither
-    /// the clock nor the gauges are read.
+    /// frame written whole counts on the channel it went on, and so does a
+    /// discardable frame (FR-148 P4b-6); a failed send counts on neither
+    /// side, and is no drop. The write ends here, so a still stretch starts
+    /// here (D60): a frame whose chunks took a second to hand over is no
+    /// stretch. Returns `ok`: the condition of the send task's arm for a frame
+    /// on the wire. Under `off`, nothing is counted and neither the clock nor
+    /// the gauges are read.
     pub fn written(&mut self, out: &Routed<W>, ok: bool) -> bool {
         if self.counters.mode == Mode::Off {
             return ok;
@@ -1626,8 +1584,12 @@ impl<W: Wire> Lane<W> {
     /// [`Self::written`], the frame's sends ended at `now`.
     fn written_at(&mut self, out: &Routed<W>, ok: bool, now: Instant) -> bool {
         if self.counters.mode != Mode::Off {
-            if ok && out.key {
-                self.counters.wrote_key(out.channel);
+            if ok {
+                match out.kind {
+                    FrameKind::Key => self.counters.wrote_key(out.channel),
+                    FrameKind::Discardable => self.counters.wrote_disc(out.channel),
+                    FrameKind::Delta => {}
+                }
             }
             let gauges = self.wire.gauges();
             self.wake.sent(now, gauges);
@@ -1643,18 +1605,19 @@ impl<W: Wire> Lane<W> {
     /// the association's gauges as they stand.
     async fn route_at(
         &mut self,
-        keyframe: bool,
+        kind: impl Into<FrameKind>,
         len: usize,
         enqueued_at: Instant,
         now: Instant,
     ) -> Option<Routed<W>> {
-        let out = self.road(keyframe, enqueued_at, now).await;
+        let kind = kind.into();
+        let out = self.road(kind, enqueued_at, now).await;
         if self.counters.mode != Mode::Off {
-            let written = (keyframe && out.is_some()).then_some(len as u64);
+            let written = (kind.is_key() && out.is_some()).then_some(len as u64);
             self.wire.frame_done(now, self.scope(), written);
             if let Some(out) = &out {
                 let wrote = Wrote {
-                    key: keyframe,
+                    key: kind.is_key(),
                     bytes: len as u64,
                     channel: out.channel,
                 };
@@ -1667,7 +1630,7 @@ impl<W: Wire> Lane<W> {
 
     async fn road(
         &mut self,
-        keyframe: bool,
+        kind: FrameKind,
         enqueued_at: Instant,
         now: Instant,
     ) -> Option<Routed<W>> {
@@ -1676,235 +1639,105 @@ impl<W: Wire> Lane<W> {
         let bytes = bytes?;
         let age = now.saturating_duration_since(enqueued_at);
         match self.counters.mode {
-            Mode::Off => Some(self.write(Channel::Bytes, keyframe, bytes, held)),
+            Mode::Off => Some(self.write(Channel::Bytes, kind, bytes, held)),
             Mode::Shadow => {
-                self.shadow(keyframe, age, now).await;
-                Some(self.write(Channel::Bytes, keyframe, bytes, held))
+                self.shadow(kind, age).await;
+                Some(self.write(Channel::Bytes, kind, bytes, held))
             }
-            Mode::On => self.on(keyframe, age, now, bytes, held).await,
+            Mode::On => self.on(kind, age, bytes, held).await,
         }
     }
 
     /// A frame let through on `dc`, which is `channel`.
-    fn write(&mut self, channel: Channel, keyframe: bool, dc: W::Dc, held: W::Held) -> Routed<W> {
+    fn write(&mut self, channel: Channel, kind: FrameKind, dc: W::Dc, held: W::Held) -> Routed<W> {
         self.frame_seq = self.frame_seq.wrapping_add(1);
         Routed {
             dc,
             frame_seq: self.frame_seq,
             _held: held,
             channel,
-            key: keyframe,
+            kind,
         }
     }
 
     /// The pump's last read: the agent's own class, and the end that holds
-    /// the TCP leg (FR-148 P4b-3b).
+    /// the TCP leg (FR-148 P4b-3b). Facts for the lines: they decide nothing.
     fn carrier(&self) -> (CarrierClass, TcpEnd) {
         read_of(self.class.load(Relaxed))
     }
 
-    /// FR-148 P4b-4 — the key frame rule's scope as the lane stands: on
-    /// `video-deadline`, or switching to it (under `shadow`, `on`'s lane).
+    /// FR-148 P4b-4 — the key frame rule's scope as the lane stands: its
+    /// discardable frames on `video-deadline` (FR-148 P4b-6; under `shadow`,
+    /// `on`'s).
     fn scope(&self) -> Scope {
-        let on = match self.phase {
-            Phase::Draining(s) | Phase::Keying(s) => Some(s.to),
-            Phase::Steady => self.on,
-        };
         Scope {
             mode: self.counters.mode,
-            deadline: on == Some(Channel::Deadline),
+            deadline: self.road == Some(Channel::Deadline),
         }
     }
 
-    /// A key frame ask through the session's gate, the lane as it stands, for
-    /// `why`.
-    fn ask(&self, now: Instant, why: LaneAsk) -> bool {
-        self.wire.ask_keyframe(now, self.scope(), why)
-    }
-
+    /// FR-148 P4b-6 (D76) — the rule, under `on`. A referenced frame rides
+    /// `video-bytes`, whatever its age and whatever carries either end, and
+    /// asks for nothing. A discardable frame rides `video-deadline` when the
+    /// viewer's newest report declared it orders two channels, the session
+    /// framed its chunks, the channel is stashed and open, and its stream is
+    /// marked (D69), and `video-bytes` otherwise; older than D at its road, it
+    /// is dropped whole on either road, and nothing is asked, since no frame
+    /// predicts from it.
     async fn on(
         &mut self,
-        keyframe: bool,
+        kind: FrameKind,
         age: Duration,
-        now: Instant,
         bytes: W::Dc,
         held: W::Held,
     ) -> Option<Routed<W>> {
-        let (class, end) = self.carrier();
+        self.say_first();
+        if !kind.is_discardable() {
+            return Some(self.write(Channel::Bytes, kind, bytes, held));
+        }
+        let declared = self.wire.declared();
         let deadline = match self.framed {
             true => self.wire.deadline().await,
             false => None,
         };
-        self.say_none_open(class, end, deadline.is_some());
-        let want = pick(end, deadline.is_some());
-        if self.phase == Phase::Steady && self.on != Some(want) {
-            // The mark first: refused, nothing switches; the next frame tries.
-            let marked = match (&deadline, want) {
-                (Some(dc), Channel::Deadline) => self.mark(dc).await,
-                _ => true,
-            };
-            match self.on {
-                // The first pick, before any frame went: no old channel, no
-                // wait.
-                None => {
-                    let first = if marked { want } else { Channel::Bytes };
-                    self.on = Some(first);
-                    self.counters.set_channel(first);
-                    self.say_first(first, class, end);
-                }
-                Some(from) if marked => {
-                    self.phase = Phase::Draining(Switch {
-                        from,
-                        to: want,
-                        class,
-                        end,
-                        since: now,
-                        drained_ms: 0,
-                        dropped: 0,
-                        asked: false,
-                    });
-                }
-                Some(_) => {}
-            }
+        let open = deadline.is_some();
+        // The mark is tried only for a frame that would ride the channel: a
+        // viewer that cannot order two channels never has its stream marked.
+        let dc = match deadline {
+            Some(dc) if declared && self.mark(&dc).await => Some(dc),
+            _ => None,
+        };
+        let road = match dc {
+            Some(_) => Channel::Deadline,
+            None => Channel::Bytes,
+        };
+        self.say_road(road, declared, open);
+        if age > DEADLINE {
+            return self.drop_stale();
         }
-        match self.phase {
-            Phase::Steady => match (self.on, deadline) {
-                (Some(Channel::Deadline), Some(dc)) => {
-                    if age > DEADLINE {
-                        self.drop_late(keyframe);
-                        let _ = self.ask(now, LaneAsk::Late);
-                        return None;
-                    }
-                    Some(self.write(Channel::Deadline, keyframe, dc, held))
-                }
-                _ => Some(self.write(Channel::Bytes, keyframe, bytes, held)),
-            },
-            Phase::Draining(mut s) => {
-                let old = match s.from {
-                    Channel::Bytes => Some(bytes.clone()),
-                    Channel::Deadline => deadline.clone(),
-                };
-                let drained = match &old {
-                    Some(dc) => self.wire.buffered(dc).await == 0,
-                    // Closed: nothing more drains from it.
-                    None => true,
-                };
-                if !drained {
-                    return self.drop_switching(keyframe);
-                }
-                s.drained_ms = ms(now.saturating_duration_since(s.since));
-                self.phase = Phase::Keying(s);
-                self.keying(keyframe, age, now, bytes, deadline, held)
-            }
-            Phase::Keying(_) => self.keying(keyframe, age, now, bytes, deadline, held),
-        }
+        Some(match dc {
+            Some(dc) => self.write(Channel::Deadline, kind, dc, held),
+            None => self.write(Channel::Bytes, kind, bytes, held),
+        })
     }
 
-    /// A drained switch's frame: dropped until a key frame, which goes whole
-    /// on the new channel, or on `video-bytes` when `video-deadline` went while
-    /// the switch waited. Its asks are the switch's own, its ask again after a
-    /// key frame older than D included ([`LaneAsk::Switch`], FR-148 P4b-4b):
-    /// asked at each frame until one passes rc.130's gap, never owed.
-    fn keying(
-        &mut self,
-        keyframe: bool,
-        age: Duration,
-        now: Instant,
-        bytes: W::Dc,
-        deadline: Option<W::Dc>,
-        held: W::Held,
-    ) -> Option<Routed<W>> {
-        let Phase::Keying(mut s) = self.phase else {
-            return None;
-        };
-        if !keyframe {
-            if !s.asked {
-                s.asked = self.ask(now, LaneAsk::Switch);
-                self.phase = Phase::Keying(s);
-            }
-            return self.drop_switching(keyframe);
+    /// `on`'s roads, without its writes, marks or drops: the road `on` would
+    /// give each discardable frame, said as `on` says it, with the channel
+    /// open read as marked, and the frames D would drop there, counted in
+    /// `late`.
+    async fn shadow(&mut self, kind: FrameKind, age: Duration) {
+        self.say_first();
+        if !kind.is_discardable() {
+            return;
         }
-        let (to, dc) = match (s.to, deadline) {
-            (Channel::Deadline, Some(dc)) => (Channel::Deadline, dc),
-            _ => (Channel::Bytes, bytes),
-        };
-        if to == Channel::Deadline && age > DEADLINE {
-            // Too old for the new channel: dropped, and another asked, still
-            // the switch's own.
-            self.drop_late(keyframe);
-            s.asked = self.ask(now, LaneAsk::Switch);
-            self.phase = Phase::Keying(s);
-            return None;
-        }
-        let out = self.write(to, keyframe, dc, held);
-        self.phase = Phase::Steady;
-        self.on = Some(to);
-        self.counters.set_channel(to);
-        if to != s.from {
-            self.counters.switches.fetch_add(1, Relaxed);
-        }
-        info!(
-            session = %self.session_id,
-            drained_ms = s.drained_ms,
-            "video channel: {} -> {} (carrier={}, frame_seq={}, held_ms={}, dropped={}, tcp_end={})",
-            s.from.label(),
-            to.label(),
-            s.class.word(),
-            out.frame_seq,
-            ms(now.saturating_duration_since(s.since)),
-            s.dropped,
-            s.end.word(),
-        );
-        Some(out)
-    }
-
-    /// `on`'s choices, without its writes, marks, drops or asks: the channel
-    /// it would be on, the switch it would make at a key frame, the frames D
-    /// would drop there.
-    async fn shadow(&mut self, keyframe: bool, age: Duration, now: Instant) {
-        let (class, end) = self.carrier();
+        let declared = self.wire.declared();
         let open = self.framed && self.wire.deadline().await.is_some();
-        self.say_none_open(class, end, open);
-        let want = pick(end, open);
-        match self.on {
-            None => {
-                self.on = Some(want);
-                self.counters.set_channel(want);
-                self.say_first(want, class, end);
-            }
-            Some(from) if self.phase == Phase::Steady && want != from => {
-                self.phase = Phase::Keying(Switch {
-                    from,
-                    to: want,
-                    class,
-                    end,
-                    since: now,
-                    drained_ms: 0,
-                    dropped: 0,
-                    asked: true,
-                });
-            }
-            Some(_) => {}
-        }
-        if let Phase::Keying(s) = self.phase
-            && keyframe
-        {
-            self.phase = Phase::Steady;
-            self.on = Some(s.to);
-            self.counters.set_channel(s.to);
-            self.counters.switches.fetch_add(1, Relaxed);
-            info!(
-                session = %self.session_id,
-                "video channel (shadow): {} -> {} (carrier={}, frame_seq={}, held_ms={}, dropped=0, tcp_end={})",
-                s.from.label(),
-                s.to.label(),
-                s.class.word(),
-                self.frame_seq.wrapping_add(1),
-                ms(now.saturating_duration_since(s.since)),
-                s.end.word(),
-            );
-        }
-        if self.on == Some(Channel::Deadline) && age > DEADLINE {
+        let road = match declared && open {
+            true => Channel::Deadline,
+            false => Channel::Bytes,
+        };
+        self.say_road(road, declared, open);
+        if age > DEADLINE {
             self.counters.late.fetch_add(1, Relaxed);
         }
     }
@@ -1913,15 +1746,12 @@ impl<W: Wire> Lane<W> {
     /// marked, once.
     ///
     /// FR-148 P4b — a refusal is tried again at the lane's next frame that
-    /// wants `video-deadline`, key or delta, and at each one after until one
-    /// is accepted. A key frame need not come first: the encoder sends one
-    /// only when asked, and before, a session whose first mark was refused
-    /// waited on `video-bytes` for one that never came. A mark accepted
-    /// between key frames starts the switch, whose own key frame its ask
-    /// brings through the session's gate ([`LaneAsk::Switch`]: rc.130's gap,
-    /// never owed). A try never waits for the transport's slot: held, it is a
-    /// refusal, tried again at the next frame. Each reason is said once, with
-    /// the stream, until a mark is accepted, and a mark accepted after
+    /// wants `video-deadline` (since FR-148 P4b-6, a declared viewer's
+    /// discardable frame), and at each one after until one is accepted;
+    /// meanwhile those frames ride `video-bytes`, and nothing is asked or
+    /// waited for. A try never waits for the transport's slot: held, it is a
+    /// refusal, tried again at the next such frame. Each reason is said once,
+    /// with the stream, until a mark is accepted, and a mark accepted after
     /// refusals says how many there were.
     async fn mark(&mut self, dc: &W::Dc) -> bool {
         let stream = W::stream(dc);
@@ -1935,7 +1765,7 @@ impl<W: Wire> Lane<W> {
                         session = %self.session_id,
                         stream,
                         refused = self.refused,
-                        "video channel: video-deadline's stream was marked after it was refused; switching to it (FR-148 P4b-3)"
+                        "video channel: video-deadline's stream was marked after it was refused; discardable frames ride it (FR-148 P4b-3)"
                     );
                 }
                 self.marked = Some(stream);
@@ -1951,7 +1781,7 @@ impl<W: Wire> Lane<W> {
                         session = %self.session_id,
                         stream,
                         reason = %why,
-                        "video channel: video-deadline's stream was not marked; staying on video-bytes, and trying again at each frame (FR-148 P4b-3)"
+                        "video channel: video-deadline's stream was not marked; discardable frames stay on video-bytes, and it is tried again at each one (FR-148 P4b-3)"
                     );
                 }
                 false
@@ -1959,28 +1789,13 @@ impl<W: Wire> Lane<W> {
         }
     }
 
-    /// A frame dropped for a switch: it consumes its number. FR-148 P4b-5a —
-    /// a key frame is counted as one (`kf_dropped.1`).
-    fn drop_switching(&mut self, keyframe: bool) -> Option<Routed<W>> {
-        self.frame_seq = self.frame_seq.wrapping_add(1);
-        if let Phase::Draining(s) | Phase::Keying(s) = &mut self.phase {
-            s.dropped = s.dropped.saturating_add(1);
-        }
-        self.counters.drained.fetch_add(1, Relaxed);
-        if keyframe {
-            self.counters.kf_dropped.add(1);
-        }
-        None
-    }
-
-    /// A frame D dropped: it consumes its number. FR-148 P4b-5a — a key frame
-    /// is counted as one (`kf_dropped.0`).
-    fn drop_late(&mut self, keyframe: bool) {
+    /// FR-148 P4b-6 — a discardable frame D dropped: it consumes its number,
+    /// counts in `late` and in `disc_stale`, and asks for nothing.
+    fn drop_stale(&mut self) -> Option<Routed<W>> {
         self.frame_seq = self.frame_seq.wrapping_add(1);
         self.counters.late.fetch_add(1, Relaxed);
-        if keyframe {
-            self.counters.kf_dropped.add(0);
-        }
+        self.counters.disc_stale.fetch_add(1, Relaxed);
+        None
     }
 
     fn tag(&self) -> &'static str {
@@ -1990,32 +1805,49 @@ impl<W: Wire> Lane<W> {
         }
     }
 
-    fn say_first(&self, first: Channel, class: CarrierClass, end: TcpEnd) {
+    /// The send task's first frame, under `shadow` and `on`: one line, with
+    /// the carrier as facts. Every referenced frame rides `video-bytes`, the
+    /// first one too, so the line names it; its `held_ms` and `dropped` are
+    /// 0, as at every first frame since P4b-3.
+    fn say_first(&mut self) {
+        if self.said_first {
+            return;
+        }
+        self.said_first = true;
+        let (class, end) = self.carrier();
         info!(
             session = %self.session_id,
             "video channel{}: none -> {} (carrier={}, frame_seq={}, held_ms=0, dropped=0, tcp_end={})",
             self.tag(),
-            first.label(),
+            BYTES_LABEL,
             class.word(),
             self.frame_seq.wrapping_add(1),
             end.word(),
         );
     }
 
-    /// The carrier wants `video-deadline` and the session has none open (an
-    /// older viewer, or an unframed session): one line says so.
-    fn say_none_open(&mut self, class: CarrierClass, end: TcpEnd, open: bool) {
-        if open || !end.is_tcp() || self.said_none_open {
+    /// FR-148 P4b-6 — the road of the lane's discardable frames (under
+    /// `shadow`, `on`'s), said at the first and at each change: the frame's
+    /// number, the carrier as facts, whether the viewer had declared, and
+    /// whether `video-deadline` was open.
+    fn say_road(&mut self, road: Channel, declared: bool, open: bool) {
+        if self.road == Some(road) {
             return;
         }
-        self.said_none_open = true;
+        let from = self.road.map_or("none", Channel::label);
+        self.road = Some(road);
+        let (class, end) = self.carrier();
         info!(
             session = %self.session_id,
-            carrier = class.word(),
-            framed = self.framed,
-            tcp_end = end.word(),
-            "video channel{}: the carrier is TCP somewhere and no video-deadline is open; video-bytes (FR-148 P4b-3)",
+            declared,
+            open,
+            "video channel{}: discardable frames {} -> {} (carrier={}, frame_seq={}, tcp_end={})",
             self.tag(),
+            from,
+            road.label(),
+            class.word(),
+            self.frame_seq.wrapping_add(1),
+            end.word(),
         );
     }
 }
@@ -2038,24 +1870,24 @@ mod tests {
     struct State {
         bytes: Option<u16>,
         deadline: Option<u16>,
-        buffered: HashMap<u16, usize>,
         mark_ok: bool,
         /// FR-148 P4b: why a mark is refused while `mark_ok` is false;
         /// `None`, no such stream.
         refusal: Option<DeadlineMarkRefusal>,
         marks: Vec<u16>,
-        ask_ok: bool,
-        asks: u32,
-        /// FR-148 P4b-4b: why the lane made each ask, in order.
-        whys: Vec<LaneAsk>,
-        /// FR-148 P4b-4: a session's gate the lane's asks and frames reach,
-        /// in place of `ask_ok`.
+        /// FR-148 P4b-4: a session's gate the lane's frames reach.
         gate: Option<(Arc<KeyframeGate>, ObjectId)>,
         /// FR-148 P4b-5a: what the association's gauges read, as a look
         /// gives them; `None`, no association or its slot held.
         gauges: Option<Gauges>,
         /// FR-148 P4b-5a: the lane's looks at them.
         gauge_reads: u32,
+        /// FR-148 P4b-6: whether the viewer declared it can order frames,
+        /// unless `report` is set, whose newest declaration it then reads.
+        declared: bool,
+        /// FR-148 P4b-6: the session's slot for the viewer's reports, as
+        /// `SessionWire` reads the declaration there.
+        report: Option<Arc<ViewerRelayReport>>,
     }
 
     /// A session's wire, scripted: its channels are their stream ids.
@@ -2070,7 +1902,6 @@ mod tests {
                 s.bytes = Some(BYTES);
                 s.deadline = Some(DL);
                 s.mark_ok = true;
-                s.ask_ok = true;
             }
             fake
         }
@@ -2092,8 +1923,12 @@ mod tests {
             self.st().deadline
         }
 
-        async fn buffered(&self, dc: &u16) -> usize {
-            self.st().buffered.get(dc).copied().unwrap_or(0)
+        fn declared(&self) -> bool {
+            let s = self.st();
+            match &s.report {
+                Some(report) => report.declared(),
+                None => s.declared,
+            }
         }
 
         fn stream(dc: &u16) -> u16 {
@@ -2106,19 +1941,6 @@ mod tests {
             match s.mark_ok {
                 true => Ok(()),
                 false => Err(s.refusal.unwrap_or(DeadlineMarkRefusal::NoStream)),
-            }
-        }
-
-        fn ask_keyframe(&self, now: Instant, scope: Scope, why: LaneAsk) -> bool {
-            let mut s = self.st();
-            s.asks += 1;
-            s.whys.push(why);
-            match s.gate.clone() {
-                Some((gate, id)) => {
-                    drop(s);
-                    gate.ask_lane(id, now, scope, why)
-                }
-                None => s.ask_ok,
             }
         }
 
@@ -2149,7 +1971,8 @@ mod tests {
         (gate, flag, ObjectId::new())
     }
 
-    /// The rule's scope: `on`, the lane on `video-deadline`.
+    /// The rule's scope: `on`, the lane's discardable frames on
+    /// `video-deadline`.
     const RULE: Scope = Scope {
         mode: Mode::On,
         deadline: true,
@@ -2212,21 +2035,37 @@ mod tests {
         }
 
         /// One frame, `age_ms` old at its turn: its channel and number when
-        /// written.
-        fn frame(&mut self, keyframe: bool, age_ms: u64) -> Option<(u16, u32)> {
-            self.sized(keyframe, age_ms, 1_000)
+        /// written. A `bool` is a key frame or a referenced delta.
+        fn frame(&mut self, kind: impl Into<FrameKind>, age_ms: u64) -> Option<(u16, u32)> {
+            self.sized(kind, age_ms, 1_000)
         }
 
         /// [`Self::frame`], `len` bytes long.
-        fn sized(&mut self, keyframe: bool, age_ms: u64, len: usize) -> Option<(u16, u32)> {
+        fn sized(
+            &mut self,
+            kind: impl Into<FrameKind>,
+            age_ms: u64,
+            len: usize,
+        ) -> Option<(u16, u32)> {
             self.t += Duration::from_millis(10);
             let enqueued = self.t - Duration::from_millis(age_ms);
-            futures::executor::block_on(self.lane.route_at(keyframe, len, enqueued, self.t))
+            futures::executor::block_on(self.lane.route_at(kind, len, enqueued, self.t))
                 .map(|r| (r.dc, r.frame_seq))
         }
 
-        /// FR-148 P4b-4 — the lane's asks and frames go through a session's
-        /// gate, whose rate is `rate_bps`: the gate, its flag and the session.
+        /// FR-148 P4b-6 — a discardable frame, `age_ms` old at its turn.
+        fn disc(&mut self, age_ms: u64) -> Option<(u16, u32)> {
+            self.frame(FrameKind::Discardable, age_ms)
+        }
+
+        /// FR-148 P4b-6 — the viewer's newest declaration, as the scripted
+        /// wire gives it.
+        fn declare(&self, lanes: bool) {
+            self.fake.st().declared = lanes;
+        }
+
+        /// FR-148 P4b-4 — the lane's frames go through a session's gate,
+        /// whose rate is `rate_bps`: the gate, its flag and the session.
         fn gated(
             &mut self,
             rate_bps: Option<u64>,
@@ -2255,11 +2094,16 @@ mod tests {
         /// FR-148 P4b-5a — [`Self::frame`] as the send task takes it: routed,
         /// then its chunks sent, every one without error (`ok`) or not, and
         /// the lane told in the arm's condition.
-        fn sent(&mut self, keyframe: bool, age_ms: u64, ok: bool) -> Option<(u16, u32)> {
+        fn sent(
+            &mut self,
+            kind: impl Into<FrameKind>,
+            age_ms: u64,
+            ok: bool,
+        ) -> Option<(u16, u32)> {
             self.t += Duration::from_millis(10);
             let enqueued = self.t - Duration::from_millis(age_ms);
             let out =
-                futures::executor::block_on(self.lane.route_at(keyframe, 1_000, enqueued, self.t))?;
+                futures::executor::block_on(self.lane.route_at(kind, 1_000, enqueued, self.t))?;
             assert_eq!(
                 self.lane.written_at(&out, ok, self.t),
                 ok,
@@ -2270,9 +2114,14 @@ mod tests {
 
         /// FR-148 P4b-5a — a frame `len` bytes long, on time, its turn at
         /// `at`.
-        fn wrote_at(&mut self, at: Instant, keyframe: bool, len: usize) -> Option<(u16, u32)> {
+        fn wrote_at(
+            &mut self,
+            at: Instant,
+            kind: impl Into<FrameKind>,
+            len: usize,
+        ) -> Option<(u16, u32)> {
             self.t = at;
-            futures::executor::block_on(self.lane.route_at(keyframe, len, at, at))
+            futures::executor::block_on(self.lane.route_at(kind, len, at, at))
                 .map(|r| (r.dc, r.frame_seq))
         }
     }
@@ -2307,49 +2156,6 @@ mod tests {
         let out = tracing::subscriber::with_default(subscriber, f);
         let text = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
         (out, text)
-    }
-
-    /// FR-148 P4b-3 — the pick table: `video-deadline` on a carrier that is
-    /// TCP somewhere (TURN over TCP or TLS, a relayed mesh path) when one is
-    /// open, `video-bytes` on every other class, `unknown` included, and
-    /// whenever none is open. Per switch value, the channel a session's first
-    /// key frame goes on: `on`'s pick; `off`'s and `shadow`'s `video-bytes`,
-    /// and `shadow`'s line names the channel `on` would be on.
-    #[test]
-    fn the_pick_takes_video_deadline_on_a_tcp_carrier_alone() {
-        let tcp = [C::TurnTcp, C::TurnTls, C::MeshRelay];
-        for class in C::ALL {
-            assert_eq!(C::of_code(class.code()), class);
-            assert_eq!(class.is_tcp(), tcp.contains(&class), "{class:?}");
-            assert_eq!(pick(class, false), Channel::Bytes, "{class:?}, none open");
-            let want = match tcp.contains(&class) {
-                true => Channel::Deadline,
-                false => Channel::Bytes,
-            };
-            assert_eq!(pick(class, true), want, "{class:?}");
-            for mode in [Mode::Off, Mode::Shadow, Mode::On] {
-                let mut rig = Rig::new(mode);
-                rig.class(class);
-                let on = match mode {
-                    Mode::On => want,
-                    Mode::Off | Mode::Shadow => Channel::Bytes,
-                };
-                let stream = match on {
-                    Channel::Deadline => DL,
-                    Channel::Bytes => BYTES,
-                };
-                assert_eq!(rig.key(), Some((stream, 1)), "{class:?} under {mode:?}");
-                let line = rig.counters.take(None);
-                match mode {
-                    Mode::Off => assert_eq!(line, None),
-                    Mode::Shadow | Mode::On => {
-                        assert_eq!(line.unwrap().channel, Some(want), "{class:?} {mode:?}")
-                    }
-                }
-            }
-        }
-        assert_eq!(C::of_code(200), C::Unknown);
-        assert_eq!(pick(C::Unknown, true), Channel::Bytes);
     }
 
     /// FR-148 P4b-3 — the class, from a selected pair: the agent's own relay
@@ -2502,14 +2308,17 @@ mod tests {
 
     /// FR-148 P4b-3b — a session whose viewer reports its relay, under
     /// `mode`: its `Session`, registered as `AgentPeer::new` registers it, a
-    /// pump that serves it, and a lane on a scripted wire that picks by the
-    /// pump's reads. Each has a fresh id, since sessions are found by id.
+    /// pump that serves it, and a lane on a scripted wire that names the
+    /// pump's reads in its lines and reads the viewer's declaration from the
+    /// session's slot (FR-148 P4b-6). Each has a fresh id, since sessions are
+    /// found by id.
     fn ends(mode: Mode) -> (Arc<Session>, Pump, Rig) {
         let id = ObjectId::new();
         let session = Session::register(id, Arc::new(AtomicBool::new(false)));
         let rig = Rig::new(mode);
         let mut pump = Pump::new(id, &rig.counters);
         pump.class = Arc::clone(&rig.class);
+        rig.fake.st().report = Some(session.viewer_relay());
         (session, pump, rig)
     }
 
@@ -2520,6 +2329,16 @@ mod tests {
             serde_json::json!({ "t": "rc:decodestat", "fps": 30, "struggling": false, "de": 1 });
         if let Some(relay) = relay {
             val["relay"] = relay;
+        }
+        val
+    }
+
+    /// FR-148 P4b-6 — one `rc:decodestat` with `lanes` as given, or without
+    /// the key.
+    fn lanes(value: Option<serde_json::Value>) -> serde_json::Value {
+        let mut val = decodestat(None);
+        if let Some(value) = value {
+            val["lanes"] = value;
         }
         val
     }
@@ -2587,14 +2406,22 @@ mod tests {
     }
 
     /// FR-148 P4b-3b — TCP somewhere, read at both ends (D58): the agent's own
-    /// class is TCP, or the pair is selected off the mesh and the viewer's
-    /// newest report is `tcp` or `tls`. On the mesh, or with no pair selected,
-    /// the report is ignored; with no report the end is the agent's alone, as
-    /// P4b-3 picked. One byte carries a pump's read to its lane.
+    /// class is TCP (TURN over TCP or TLS, a relayed mesh path), or the pair
+    /// is selected off the mesh and the viewer's newest report is `tcp` or
+    /// `tls`. On the mesh, or with no pair selected, the report is ignored;
+    /// with no report the end is the agent's alone. One byte carries a pump's
+    /// read to its lane, and a class's code reads back as the class. FR-148
+    /// P4b-6 — the end is a fact on the lines: no pick reads it.
     #[test]
     fn tcp_somewhere_reads_both_ends_off_the_mesh() {
         use TcpEnd::{Agent, Both, None as Neither, Viewer};
         use ViewerRelay::{Tcp, Tls, Udp};
+        let tcp = [C::TurnTcp, C::TurnTls, C::MeshRelay];
+        for class in C::ALL {
+            assert_eq!(C::of_code(class.code()), class);
+            assert_eq!(class.is_tcp(), tcp.contains(&class), "{class:?}");
+        }
+        assert_eq!(C::of_code(200), C::Unknown);
         for (class, off_mesh, report, want) in [
             (C::Unknown, true, Some(Tls), Viewer),
             (C::Unknown, true, Some(Tcp), Viewer),
@@ -2616,20 +2443,15 @@ mod tests {
         ] {
             let end = TcpEnd::of(class, off_mesh, report);
             assert_eq!(end, want, "{class:?} off_mesh={off_mesh} {report:?}");
-            let channel = match want {
-                Neither => Channel::Bytes,
-                Agent | Viewer | Both => Channel::Deadline,
-            };
-            assert_eq!(pick(end, true), channel, "{class:?} {report:?}");
-            assert_eq!(pick(end, false), Channel::Bytes, "none open");
         }
         for class in C::ALL {
-            assert_eq!(TcpEnd::from(class), TcpEnd::of(class, true, None));
+            let alone = TcpEnd::of_legs(class.is_tcp(), false);
+            assert_eq!(alone, TcpEnd::of(class, true, None), "{class:?}");
             for end in [Neither, Agent, Viewer, Both] {
                 let code = read_code(class, end);
                 let want = match end {
                     Viewer | Both => TcpEnd::of_legs(class.is_tcp(), true),
-                    Neither | Agent => TcpEnd::from(class),
+                    Neither | Agent => alone,
                 };
                 assert_eq!(read_of(code), (class, want), "{class:?} {end:?}");
             }
@@ -2639,98 +2461,6 @@ mod tests {
             (C::TurnTcp, Agent),
             "P4b-3's byte"
         );
-    }
-
-    /// FR-148 P4b-3b cell 4 — the viewer's relay alone: a pair off the mesh
-    /// whose remote is the viewer's relay reads `unknown` at the agent, whose
-    /// own candidate is none. A viewer that reports `tls` or `tcp` puts the
-    /// session's first frame on `video-deadline`, `tcp_end=viewer`; with
-    /// `udp`, or no report, it goes on `video-bytes`, as P4b-3 sent it.
-    #[test]
-    fn the_viewer_s_tcp_relay_alone_picks_video_deadline() {
-        for (relay, stream, end) in [
-            (Some("tls"), DL, "viewer"),
-            (Some("tcp"), DL, "viewer"),
-            (Some("udp"), BYTES, "none"),
-            (None, BYTES, "none"),
-        ] {
-            let (session, pump, mut rig) = ends(Mode::On);
-            let (wrote, out) = logged(|| {
-                report_and_read(&session, &pump, relay, C::Unknown, true);
-                rig.key()
-            });
-            assert_eq!(wrote, Some((stream, 1)), "{relay:?}");
-            let label = if stream == DL {
-                DEADLINE_LABEL
-            } else {
-                BYTES_LABEL
-            };
-            let first = format!(
-                "video channel: none -> {label} (carrier=unknown, frame_seq=1, held_ms=0, dropped=0, tcp_end={end})"
-            );
-            assert_eq!(out.matches(&first).count(), 1, "{relay:?}: {out}");
-            assert_eq!(rig.delta(), Some((stream, 2)), "{relay:?}");
-        }
-    }
-
-    /// FR-148 P4b-3b cell 5 — both relays: the agent's own leg over UDP
-    /// (`turn_udp`) and the viewer's over TLS picks `video-deadline`,
-    /// `tcp_end=viewer`; the agent's own over TLS and the viewer's over TCP is
-    /// `tcp_end=both`. `carrier` stays the agent's own class.
-    #[test]
-    fn both_relays_pick_by_the_end_that_holds_the_tcp_leg() {
-        for (class, relay, stream, end) in [
-            (C::TurnUdp, Some("tls"), DL, "viewer"),
-            (C::TurnUdp, Some("tcp"), DL, "viewer"),
-            (C::TurnUdp, Some("udp"), BYTES, "none"),
-            (C::TurnUdp, None, BYTES, "none"),
-            (C::TurnTls, Some("tcp"), DL, "both"),
-            (C::TurnTcp, Some("tls"), DL, "both"),
-            (C::TurnTls, Some("udp"), DL, "agent"),
-            (C::TurnTcp, None, DL, "agent"),
-        ] {
-            let (session, pump, mut rig) = ends(Mode::On);
-            let (wrote, out) = logged(|| {
-                report_and_read(&session, &pump, relay, class, true);
-                rig.key()
-            });
-            assert_eq!(wrote, Some((stream, 1)), "{class:?} {relay:?}");
-            let label = if stream == DL {
-                DEADLINE_LABEL
-            } else {
-                BYTES_LABEL
-            };
-            let first = format!(
-                "video channel: none -> {label} (carrier={}, frame_seq=1, held_ms=0, dropped=0, tcp_end={end})",
-                class.word()
-            );
-            assert_eq!(out.matches(&first).count(), 1, "{class:?} {relay:?}: {out}");
-        }
-    }
-
-    /// FR-148 P4b-3b cell 6 — a pair that rides the mesh ignores the report,
-    /// and the agent's own read decides: `mesh_direct` with a report of `tcp`
-    /// or `tls` stays on `video-bytes`, `mesh_relay` takes `video-deadline`
-    /// whatever the report says, and a mesh pair the overlay said nothing
-    /// about (`unknown`) stays on `video-bytes`.
-    #[test]
-    fn on_the_mesh_the_report_is_ignored() {
-        for relay in [None, Some("udp"), Some("tcp"), Some("tls")] {
-            for (class, stream, end) in [
-                (C::MeshDirect, BYTES, "none"),
-                (C::MeshRelay, DL, "agent"),
-                (C::Unknown, BYTES, "none"),
-            ] {
-                let (session, pump, mut rig) = ends(Mode::On);
-                let (wrote, out) = logged(|| {
-                    report_and_read(&session, &pump, relay, class, false);
-                    rig.key()
-                });
-                assert_eq!(wrote, Some((stream, 1)), "{class:?} {relay:?}");
-                let tail = format!("dropped=0, tcp_end={end})");
-                assert_eq!(out.matches(&tail).count(), 1, "{class:?} {relay:?}: {out}");
-            }
-        }
     }
 
     /// FR-148 P4b-3b cell 6 — with no pair selected the agent cannot say the
@@ -2759,69 +2489,14 @@ mod tests {
         pc.close().await.expect("closed");
     }
 
-    /// FR-148 P4b-3b cell 7 — a report that changes mid-session moves the
-    /// session as a class change does (P4b-3, D57): nothing more on the old
-    /// channel until it drained, then a key frame asked, the frames before it
-    /// dropped, and the key frame whole on the new channel, over one
-    /// `frame_seq` space. A report that goes from `tls` to absent switches
-    /// back the same way.
-    #[test]
-    fn a_report_that_changes_mid_session_switches_at_a_key_frame() {
-        let (session, pump, mut rig) = ends(Mode::On);
-        pump.note(C::Unknown, true);
-        assert_eq!(rig.key(), Some((BYTES, 1)));
-        for n in 2..=4 {
-            assert_eq!(rig.delta(), Some((BYTES, n)));
-        }
-        rig.fake.st().buffered.insert(BYTES, 9_000);
-        let (wrote, out) = logged(|| {
-            report_and_read(&session, &pump, Some("tls"), C::Unknown, true);
-            // 5, then 6: a key frame while `video-bytes` holds bytes.
-            let mut wrote = vec![rig.delta(), rig.key()];
-            rig.fake.st().buffered.insert(BYTES, 0);
-            // 7: drained, a key frame asked; 8; 9: the key frame.
-            wrote.extend([rig.delta(), rig.delta(), rig.key(), rig.delta()]);
-            wrote
-        });
-        assert_eq!(
-            wrote,
-            [None, None, None, None, Some((DL, 9)), Some((DL, 10))]
-        );
-        assert_eq!(rig.fake.st().asks, 1, "one ask, after the drain");
-        let line = "video channel: video-bytes -> video-deadline \
-                    (carrier=unknown, frame_seq=9, held_ms=40, dropped=4, tcp_end=viewer)";
-        assert_eq!(out.matches(line).count(), 1, "{out}");
-        assert!(out.contains("drained_ms=20"), "{out}");
-
-        rig.fake.st().buffered.insert(DL, 3_000);
-        let (wrote, out) = logged(|| {
-            report_and_read(&session, &pump, None, C::Unknown, true);
-            let mut wrote = vec![rig.key()];
-            rig.fake.st().buffered.insert(DL, 0);
-            wrote.extend([rig.delta(), rig.key(), rig.delta()]);
-            wrote
-        });
-        assert_eq!(wrote, [None, None, Some((BYTES, 13)), Some((BYTES, 14))]);
-        assert_eq!(rig.fake.st().asks, 2);
-        let line = "video channel: video-deadline -> video-bytes \
-                    (carrier=unknown, frame_seq=13, held_ms=20, dropped=2, tcp_end=none)";
-        assert_eq!(out.matches(line).count(), 1, "{out}");
-        assert_eq!(
-            rig.lane.frame_seq, 14,
-            "one number a frame, written or dropped"
-        );
-        let line = rig.counters.take(None).unwrap();
-        assert_eq!((line.switches, line.drained, line.late), (2, 6, 0));
-        assert_eq!(line.channel, Some(Channel::Bytes));
-    }
-
     /// FR-148 P4b-3b cell 8 — under `off` the pump finds no session, so the
     /// session keeps nothing, the pump reads nothing and writes no line, and
-    /// every frame goes as P4b-3's `off` sends it. Under `shadow` the shadow
-    /// lane picks with the report as `on` would and its line says so, while
-    /// every write goes as under `off`: no drain, no mark, no ask.
+    /// every frame goes as P4b-3's `off` sends it. Under `shadow` the session
+    /// keeps the report, and the shadow lane's line says the road `on` would
+    /// give a discardable frame once the viewer declared (FR-148 P4b-6),
+    /// while every write goes as under `off`: no mark, no drop, no ask.
     #[tokio::test]
-    async fn off_keeps_nothing_and_shadow_shows_the_switch_the_report_causes() {
+    async fn off_keeps_nothing_and_shadow_shows_the_road_the_report_gives() {
         // #4500 — a peer on loopback only.
         let pc = crate::test_net::api()
             .new_peer_connection(Default::default())
@@ -2855,35 +2530,49 @@ mod tests {
             (rig.key(), rig.delta()),
             (Some((BYTES, 1)), Some((BYTES, 2)))
         );
-        rig.fake.st().buffered.insert(BYTES, 9_000);
+        let (_gate, flag, id) = rig.gated(None);
         let (wrote, out) = logged(|| {
-            report_and_read(&session, &pump, Some("tls"), C::Unknown, true);
-            vec![rig.delta(), rig.key(), rig.delta()]
+            let mut val = decodestat(Some(serde_json::json!("tls")));
+            val["lanes"] = serde_json::json!(2);
+            session.viewer_relay().note(&val);
+            pump.note(C::Unknown, true);
+            vec![rig.delta(), rig.disc(0), rig.disc(400), rig.key()]
         });
         assert_eq!(
             wrote,
-            [Some((BYTES, 3)), Some((BYTES, 4)), Some((BYTES, 5))],
+            [
+                Some((BYTES, 3)),
+                Some((BYTES, 4)),
+                Some((BYTES, 5)),
+                Some((BYTES, 6))
+            ],
             "off's writes"
         );
         assert!(
             session.viewer_relay().newest().is_some(),
             "kept under shadow"
         );
-        let line = "video channel (shadow): video-bytes -> video-deadline \
-                    (carrier=unknown, frame_seq=4, held_ms=10, dropped=0, tcp_end=viewer)";
+        let line = "video channel (shadow): discardable frames none -> video-deadline \
+                    (carrier=unknown, frame_seq=4, tcp_end=viewer)";
         assert_eq!(out.matches(line).count(), 1, "{out}");
         assert!(rig.fake.st().marks.is_empty(), "no mark");
-        assert_eq!(rig.fake.st().asks, 0, "no ask");
+        assert!(!flag.load(Relaxed), "no ask");
+        assert_eq!(
+            split(id),
+            KeyframeSplit::default(),
+            "no ask reached the gate"
+        );
         let line = rig.counters.take(None).unwrap();
-        assert_eq!((line.switches, line.drained), (1, 0));
-        assert_eq!(line.channel, Some(Channel::Deadline), "on's channel");
+        assert_eq!((line.late, line.disc_stale), (1, 0), "on's drop, none made");
     }
 
     /// FR-148 P4b-3b cell 9 — the lines. The class line keeps `from` and
     /// `to`, the agent's own class, and carries `viewer_relay` and `tcp_end`;
     /// it is written when the class, the report or the end changes, and a
-    /// report repeated unchanged writes nothing. The "no video-deadline is
-    /// open" line carries `tcp_end` as a field.
+    /// report repeated unchanged writes nothing. FR-148 P4b-6 — the line of
+    /// the discardable frames' road carries `tcp_end` as a fact, beside
+    /// `open`: with no `video-deadline` open, a declared viewer's discardable
+    /// frame rides `video-bytes`, whatever the end.
     #[test]
     fn the_lines_name_the_end_that_holds_the_tcp_leg() {
         let (session, pump, _rig) = ends(Mode::On);
@@ -2955,183 +2644,27 @@ mod tests {
         let (session, pump, mut rig) = ends(Mode::On);
         rig.fake.st().deadline = None;
         let (wrote, out) = logged(|| {
-            report_and_read(&session, &pump, Some("tls"), C::Unknown, true);
+            let mut val = decodestat(Some(serde_json::json!("tls")));
+            val["lanes"] = serde_json::json!(2);
+            session.viewer_relay().note(&val);
+            pump.note(C::Unknown, true);
             (0..20_u64)
-                .map(|i| rig.frame(i % 10 == 0, 0))
+                .map(|i| match i % 10 {
+                    0 => rig.key(),
+                    5 => rig.disc(0),
+                    _ => rig.delta(),
+                })
                 .collect::<Vec<_>>()
         });
         let today: Vec<_> = (1..=20).map(|n| Some((BYTES, n))).collect();
         assert_eq!(wrote, today, "none open: video-bytes");
-        let none_open = "video channel: the carrier is TCP somewhere and no video-deadline \
-                         is open; video-bytes (FR-148 P4b-3)";
-        assert_eq!(out.matches(none_open).count(), 1, "{out}");
-        assert!(
-            out.contains("carrier=\"unknown\" framed=true tcp_end=\"viewer\""),
-            "{out}"
+        let road = format!(
+            "video channel: discardable frames none -> video-bytes (carrier=unknown, \
+             frame_seq=6, tcp_end=viewer) session={} declared=true open=false",
+            sid()
         );
-    }
-
-    /// FR-148 P4b-3b cell 10 — an older viewer, one that never sends `relay`,
-    /// gets P4b-3's picks and lines: over five seeds of random class
-    /// sequences, on and off the mesh, with key frames, ages, buffered
-    /// amounts, a `video-deadline` that comes and goes and the older viewer's
-    /// own `rc:decodestat`s, a lane fed through the report's whole road (the
-    /// session's slot and the pump's reads) writes what a lane fed the class
-    /// alone writes, as P4b-3's pump stored it, frame for frame, and logs the
-    /// same lines. Each `tcp_end` there reads `agent` or `none`, as the class
-    /// is TCP or not, so a line with it cut is P4b-3's; and the class line
-    /// comes exactly when the class changes, with `viewer_relay="none"`.
-    #[test]
-    fn an_older_viewer_gets_p4b_3_s_picks_and_lines() {
-        #[derive(Clone, Copy)]
-        enum Do {
-            Read(CarrierClass, bool),
-            Decodestat(u64),
-            Frame {
-                key: bool,
-                age_ms: u64,
-                bytes: bool,
-                deadline: bool,
-                buffered: (usize, usize),
-            },
-        }
-        fn script(seed: u64) -> Vec<Do> {
-            let mut state = seed;
-            let mut next = move || {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state
-            };
-            let mut deadline = true;
-            (0..2_000)
-                .map(|_| {
-                    let r = next();
-                    match r % 23 {
-                        0 => Do::Read(C::ALL[(r >> 8) as usize % C::ALL.len()], (r >> 16) % 2 == 0),
-                        1 => Do::Decodestat(r >> 8),
-                        _ => {
-                            if (r >> 12) % 150 == 0 {
-                                deadline = !deadline;
-                            }
-                            Do::Frame {
-                                key: (r >> 44) % 25 == 0,
-                                age_ms: (r >> 54) % 700,
-                                bytes: (r >> 20) % 150 != 0,
-                                deadline,
-                                buffered: (
-                                    ((r >> 28) % 3) as usize * 1_000,
-                                    ((r >> 36) % 2) as usize * 500,
-                                ),
-                            }
-                        }
-                    }
-                })
-                .collect()
-        }
-        /// The older viewer's `rc:decodestat`: today's keys, never `relay`.
-        fn older(r: u64) -> serde_json::Value {
-            let mut val = serde_json::json!({ "t": "rc:decodestat", "fps": r % 61, "struggling": r.is_multiple_of(3), "de": 1 });
-            if r.is_multiple_of(2) {
-                val["rx_bps"] = (r % 9_000_000).into();
-                val["queue_ms"] = ((r % 200) as i64 - 100).into();
-            }
-            val
-        }
-        /// One run of the script: what each frame wrote, and the log.
-        fn run(
-            mode: Mode,
-            seed: u64,
-            through_the_report: bool,
-        ) -> (Vec<Option<(u16, u32)>>, String) {
-            let (session, pump, mut rig) = ends(mode);
-            logged(|| {
-                let mut wrote = Vec::new();
-                for step in script(seed) {
-                    match step {
-                        Do::Read(class, off_mesh) if through_the_report => {
-                            pump.note(class, off_mesh)
-                        }
-                        Do::Read(class, _) => rig.class(class),
-                        Do::Decodestat(r) if through_the_report => {
-                            session.viewer_relay().note(&older(r))
-                        }
-                        Do::Decodestat(_) => {}
-                        Do::Frame {
-                            key,
-                            age_ms,
-                            bytes,
-                            deadline,
-                            buffered,
-                        } => {
-                            {
-                                let mut s = rig.fake.st();
-                                s.bytes = bytes.then_some(BYTES);
-                                s.deadline = deadline.then_some(DL);
-                                s.buffered.insert(BYTES, buffered.0);
-                                s.buffered.insert(DL, buffered.1);
-                            }
-                            wrote.push(rig.frame(key, age_ms));
-                        }
-                    }
-                }
-                wrote
-            })
-        }
-        let (mut switches, mut viewer_lines) = (0, 0);
-        for mode in [Mode::On, Mode::Shadow] {
-            for seed in [1_u64, 2, 3, 0x0d58, 0x5eed_f00d] {
-                let (wrote, log) = run(mode, seed, true);
-                let (today, today_log) = run(mode, seed, false);
-                assert_eq!(wrote, today, "{mode:?} seed {seed}: the picks");
-                // Each line from its message on: the fmt layer's timestamp
-                // differs between the two runs. FR-148 P4b-5a — the lane's
-                // wake lines are its lines too: a second of frames that a
-                // switch or D dropped is a still stretch.
-                let message = |l: &str| {
-                    let at = l.find("video channel").or_else(|| l.find("path wake"));
-                    l[at.expect(l)..].to_owned()
-                };
-                let (class_lines, lane): (Vec<&str>, Vec<&str>) = log
-                    .lines()
-                    .partition(|l| l.contains("video channel: carrier class"));
-                assert_eq!(
-                    lane.iter().map(|l| message(l)).collect::<Vec<_>>(),
-                    today_log.lines().map(message).collect::<Vec<_>>(),
-                    "{mode:?} seed {seed}: the lines"
-                );
-                for l in &lane {
-                    if let Some((_, rest)) = l.split_once("(carrier=") {
-                        let class = rest.split(',').next().unwrap();
-                        let tcp = C::ALL.iter().find(|c| c.word() == class).unwrap().is_tcp();
-                        let end = if tcp { "agent" } else { "none" };
-                        assert!(l.contains(&format!(", tcp_end={end})")), "{l}");
-                        switches += 1;
-                    } else if l.contains("no video-deadline is open") {
-                        assert!(l.contains("tcp_end=\"agent\""), "{l}");
-                    }
-                }
-                let mut was = C::Unknown;
-                let mut changes = 0;
-                for step in script(seed) {
-                    if let Do::Read(class, _) = step {
-                        changes += usize::from(class != was);
-                        was = class;
-                    }
-                }
-                assert_eq!(class_lines.len(), changes, "{mode:?} seed {seed}");
-                for l in &class_lines {
-                    assert!(l.contains("viewer_relay=\"none\""), "{l}");
-                    let to = l.split("to=\"").nth(1).unwrap().split('"').next().unwrap();
-                    let tcp = C::ALL.iter().find(|c| c.word() == to).unwrap().is_tcp();
-                    let end = if tcp { "agent" } else { "none" };
-                    assert!(l.contains(&format!("tcp_end=\"{end}\"")), "{l}");
-                    viewer_lines += usize::from(l.contains("tcp_end=\"viewer\""));
-                }
-            }
-        }
-        assert!(switches > 0, "the scripts switch");
-        assert_eq!(viewer_lines, 0);
+        assert_eq!(out.matches(&road).count(), 1, "{out}");
+        assert_eq!(out.matches("discardable frames").count(), 1, "{out}");
     }
 
     /// FR-148 P4b-3b — the control channel hands every `rc:decodestat` to the
@@ -3165,641 +2698,162 @@ mod tests {
         }
     }
 
-    /// FR-148 P4b-3b on P4b-4b (R1, C1) — `ends` under `mode`, wired as a live
-    /// session is: the lane's asks and frames reach the session's gate, as
-    /// `SessionWire` takes them there, and the rule's rate is 2 Mbit/s, handed
-    /// over through the pump's counters as each frame's budget step hands it.
-    /// The pump's first read is made: a pair off the mesh whose agent-side
-    /// class is `turn_udp`, before any report. Under `off`, `Pump::read` reads
-    /// nothing.
-    fn ends_on_turn_udp(mode: Mode) -> (Arc<Session>, Pump, Rig) {
-        let (session, pump, rig) = ends(mode);
-        rig.fake.st().gate = Some((session.gate(), pump.session_id));
-        rig.counters.note_rate(Some(2_000_000), None);
-        if mode != Mode::Off {
-            pump.note(C::TurnUdp, true);
-        }
-        (session, pump, rig)
-    }
-
-    /// FR-148 P4b-3b with P4b-4 and P4b-4b (R1) — where the steps meet: the
-    /// viewer's report puts the session in the key frame rule's scope. The
-    /// pump forces a key frame, 80 KB, at the frame after each grant. The gate
-    /// grants the viewer's `rc:keyframe`, and the session's first key frame
-    /// goes on `video-bytes`: the pump read `turn_udp` off the mesh, and no
-    /// report. 100 ms on, the viewer reports `tls` and the pump reads it.
-    /// Under `on` that is TCP somewhere, at the viewer's end (D58), so the
-    /// lane switches to `video-deadline`, drained at once. The key frame it
-    /// switches at is not recovery (P4b-4b): its asks are refused until
-    /// rc.130's 500 ms gap from the viewer's grant has passed, and that key
-    /// frame goes whole on `video-deadline` 500 ms after the first. Written,
-    /// it restarts the rule's clock, and the lane hands the gate the rule's
-    /// scope with each frame. The viewer's ask 590 ms after it, past the
-    /// 500 ms gap and inside the rule's 1.28 s at 2 Mbit/s, is the rule's
-    /// (D55's Recovery): owed and not granted, counted `refused_rule`, and
-    /// granted at the first frame once the rule's gap has opened. Under `off`
-    /// the report is never kept, and the ask passes rc.130's gap. Under
-    /// `shadow` the same traffic grants what `off` grants, the shadow lane
-    /// says the switch `on` would make, and the world `on` would have had
-    /// owes the ask.
-    #[test]
-    fn the_viewer_s_report_puts_the_session_in_the_key_frame_rule_s_scope() {
-        /// One run of the traffic under a value of the switch.
-        struct Run {
-            /// Each key frame the pump forced: when, from the session's first,
-            /// and its channel and number.
-            keys: Vec<(Duration, Option<(u16, u32)>)>,
-            /// The viewer's ask 1.09 s after the first key frame: whether it
-            /// passed.
-            granted: bool,
-            /// Who owes it then: the session's world, and the shadow world.
-            owed: (bool, bool),
-            /// N12's split of the session's asks.
-            split: KeyframeSplit,
-            /// Why the lane asked, ask by ask.
-            whys: Vec<LaneAsk>,
-            /// The pump's counts on the `path delivery` line, at the end.
-            line: Option<DeadlineLine>,
-            /// What the run logged.
-            said: String,
-        }
-        let ms = Duration::from_millis;
-        let run = |mode: Mode| {
-            let (session, pump, mut rig) = ends_on_turn_udp(mode);
-            let (id, gate) = (pump.session_id, session.gate());
-            let flag = Arc::clone(&gate.requested);
-            let ((keys, granted, owed), said) = logged(|| {
-                assert!(gate.ask_at(id, rig.t), "the viewer's first ask");
-                let t0 = rig.t + ms(10);
-                let mut keys = Vec::new();
-                // The pump's frames until the next is due at `at`: a key
-                // frame, 80 KB, at the frame after each grant.
-                let mut frames_until = |rig: &mut Rig, at: Instant| {
-                    while rig.t + ms(10) < at {
-                        let key = flag.swap(false, Relaxed);
-                        let wrote = rig.sized(key, 0, if key { 80_000 } else { 1_000 });
-                        if key {
-                            keys.push((rig.t - t0, wrote));
-                        }
-                    }
-                };
-                frames_until(&mut rig, t0 + ms(100));
-                // The viewer's report, and the pump's read of it with the
-                // class.
-                session
-                    .viewer_relay()
-                    .note(&decodestat(Some(serde_json::json!("tls"))));
-                if mode != Mode::Off {
-                    pump.note(C::TurnUdp, true);
-                }
-                frames_until(&mut rig, t0 + ms(1_100));
-                // The viewer's `rc:keyframe`: under `on`, 590 ms after the
-                // switch's key frame.
-                let granted = gate.ask_at(id, rig.t);
-                let owed = {
-                    let st = gate.state.lock().unwrap();
-                    (st.real.owed.is_some(), st.shadow.owed.is_some())
-                };
-                frames_until(&mut rig, t0 + ms(2_000));
-                (keys, granted, owed)
-            });
-            Run {
-                keys,
-                granted,
-                owed,
-                split: split(id),
-                whys: rig.fake.st().whys.clone(),
-                line: rig.counters.take(None),
-                said,
-            }
-        };
-
-        let on = run(Mode::On);
-        assert!(
-            !on.granted,
-            "on: the report's switch puts the gate in the rule's scope, and after the \
-             switch's key frame the rule owes the viewer's ask; key frames {:?}\n{}",
-            on.keys, on.said
-        );
-        assert_eq!(on.owed, (true, false), "on: the session's world owes it");
-        let read = "from=\"turn_udp\" to=\"turn_udp\" viewer_relay=\"tls\" tcp_end=\"viewer\"";
-        assert_eq!(on.said.matches(read).count(), 1, "{}", on.said);
-        let first = "video channel: none -> video-bytes (carrier=turn_udp, frame_seq=1, \
-                     held_ms=0, dropped=0, tcp_end=none)";
-        assert_eq!(on.said.matches(first).count(), 1, "{}", on.said);
-        let switch = "video channel: video-bytes -> video-deadline (carrier=turn_udp, \
-                      frame_seq=51, held_ms=400, dropped=40, tcp_end=viewer)";
-        assert_eq!(on.said.matches(switch).count(), 1, "{}", on.said);
-        // The switch's key frame at rc.130's gap from the viewer's grant; the
-        // owed ask's at the frame after the rule's gap from it opened, 1.28 s
-        // on.
-        assert_eq!(
-            on.keys,
-            [
-                (ms(0), Some((BYTES, 1))),
-                (ms(500), Some((DL, 51))),
-                (ms(500 + 1_290), Some((DL, 180))),
-            ]
-        );
-        assert_eq!(on.whys, [LaneAsk::Switch; 40], "the switch's own asks");
-        // The viewer's two asks; the switch's 40, 39 refused by the gap; the
-        // viewer's second refused by the rule, owed, and granted.
-        let on_asks = KeyframeSplit {
-            viewer: 2,
-            lane: 40,
-            refused_gap: 39,
-            refused_rule: 1,
-            owed_granted: 1,
-        };
-        assert_eq!(on.split, on_asks);
-        let line = on.line.expect("a line under on");
-        assert_eq!((line.asks, line.kf_gap_ms), (on_asks, Some(1_280)));
-        assert_eq!((line.switches, line.drained, line.late), (1, 40, 0));
-        assert_eq!(line.channel, Some(Channel::Deadline));
-
-        let off = run(Mode::Off);
-        assert!(off.granted, "off: rc.130's 500 ms gap alone");
-        assert_eq!(off.owed, (false, false));
-        assert_eq!(
-            off.keys,
-            [(ms(0), Some((BYTES, 1))), (ms(1_100), Some((BYTES, 111)))]
-        );
-        let asked = KeyframeSplit {
-            viewer: 2,
-            ..KeyframeSplit::default()
-        };
-        assert_eq!(off.split, asked);
-        assert!(off.whys.is_empty());
-        assert!(off.line.is_none(), "no line under off");
-        assert!(!off.said.contains("video channel"), "{}", off.said);
-
-        let shadow = run(Mode::Shadow);
-        assert_eq!(
-            (shadow.granted, &shadow.keys),
-            (off.granted, &off.keys),
-            "shadow grants what off grants"
-        );
-        assert_eq!(
-            shadow.owed,
-            (false, true),
-            "and the shadow world owes the ask"
-        );
-        let switch = "video channel (shadow): video-bytes -> video-deadline \
-                      (carrier=turn_udp, frame_seq=111, held_ms=1000, dropped=0, tcp_end=viewer)";
-        assert_eq!(shadow.said.matches(switch).count(), 1, "{}", shadow.said);
-        assert!(shadow.whys.is_empty(), "the shadow lane asks nothing");
-        let counted = KeyframeSplit {
-            viewer: 2,
-            refused_rule: 1,
-            ..KeyframeSplit::default()
-        };
-        assert_eq!(shadow.split, counted, "N12 counts the rule's refusal");
-        let line = shadow.line.expect("a line under shadow");
-        assert_eq!((line.asks, line.kf_gap_ms), (counted, Some(1_280)));
-    }
-
-    /// FR-148 P4b-3b with P4b-4b (C1) — P4b-4b inside the switch P4b-3b's
-    /// report causes: the switch's own asks are never the key frame rule's,
-    /// and D's late-frame ask in `Steady` on `video-deadline` after it is.
-    /// R1's set-up under `on`: the gate grants the viewer's `rc:keyframe`
-    /// 10 ms before the session's first key frame, 80 KB on `video-bytes`,
-    /// whose rule's gap is 1.28 s at 2 Mbit/s, and 100 ms on the viewer
-    /// reports `tls`, which the pump reads. The switch to `video-deadline`
-    /// drains at once, then asks at each frame and drops it. rc.130's gap
-    /// refuses each ask until 500 ms after the viewer's grant, and each
-    /// refusal is forgotten, never owed; then an ask passes, and the key frame
-    /// it brings goes whole on `video-deadline`, its line naming the viewer's
-    /// end. D then drops a frame 590 ms after that key frame and asks: past
-    /// the 500 ms gap and inside the rule's, the ask is owed, counted
-    /// `refused_rule`, and granted at the first frame once the rule's gap
-    /// from the switch's key frame has opened. Were the switch's asks
-    /// recovery, as on P4b-4, its first would be owed, and the switch would
-    /// drop every frame until the rule's gap from the first key frame opened,
-    /// 1.28 s on.
-    #[test]
-    fn the_report_s_switch_keys_at_the_500_ms_gap_and_d_s_ask_after_it_is_the_rule_s() {
-        let ms = Duration::from_millis;
-        let (session, pump, mut rig) = ends_on_turn_udp(Mode::On);
-        let (id, gate) = (pump.session_id, session.gate());
-        let flag = Arc::clone(&gate.requested);
-        assert!(gate.ask_at(id, rig.t), "the viewer's first ask");
-        assert!(flag.swap(false, Relaxed));
-        assert_eq!(rig.sized(true, 0, 80_000), Some((BYTES, 1)));
-        let t0 = rig.t;
-        assert_eq!(gate.gap(), ms(1_280), "80 KB at 2 Mbit/s");
-        rig.deltas_until(t0 + ms(100));
-        report_and_read(&session, &pump, Some("tls"), C::TurnUdp, true);
-        // The switch: drained at once, it asks at each frame until an ask
-        // passes, and drops every frame meanwhile.
-        let mut owed = Vec::new();
-        while !flag.load(Relaxed) && rig.t < t0 + ms(3_000) {
-            assert_eq!(rig.delta(), None, "dropped while the switch waits");
-            owed.push(gate.state.lock().unwrap().real.owed.is_some());
-        }
-        assert_eq!(
-            rig.t - t0,
-            ms(490),
-            "the switch's own asks pass rc.130's gap from the viewer's grant, not the \
-             rule's from the key frame; owed after each frame: {owed:?}"
-        );
-        assert_eq!(owed, [false; 40], "each refusal forgotten, never owed");
-        assert_eq!(rig.fake.st().asks, 40, "asked again at each frame");
-        assert!(flag.swap(false, Relaxed));
-        let (wrote, out) = logged(|| rig.sized(true, 0, 80_000));
-        assert_eq!(wrote, Some((DL, 51)), "{out}");
-        let switch = "video channel: video-bytes -> video-deadline (carrier=turn_udp, \
-                      frame_seq=51, held_ms=400, dropped=40, tcp_end=viewer)";
-        assert_eq!(out.matches(switch).count(), 1, "{out}");
-        // In `Steady` on `video-deadline`: D drops a frame 590 ms after the
-        // switch's key frame, and asks.
-        let t1 = rig.t;
-        rig.deltas_until(t1 + ms(590));
-        assert_eq!(rig.frame(false, 301), None, "D drops it, and asks");
-        assert!(!flag.load(Relaxed), "D's ask is the rule's: not granted");
-        assert!(gate.state.lock().unwrap().real.owed.is_some(), "owed");
-        assert_eq!(split(id).refused_rule, 1, "refused by the rule");
-        while !flag.load(Relaxed) {
-            assert!(rig.delta().is_some());
-            assert!(rig.t < t1 + ms(3_000), "never granted");
-        }
-        assert_eq!(rig.t - t1, ms(1_280), "granted once the rule's gap opens");
-        let mut whys = vec![LaneAsk::Switch; 40];
-        whys.push(LaneAsk::Late);
-        assert_eq!(rig.fake.st().whys, whys);
-        let asks = KeyframeSplit {
-            viewer: 1,
-            lane: 41,
-            refused_gap: 39,
-            refused_rule: 1,
-            owed_granted: 1,
-        };
-        assert_eq!(split(id), asks);
-        flag.store(false, Relaxed);
-        assert_eq!(rig.sized(true, 0, 80_000), Some((DL, 180)));
-        let line = rig.counters.take(None).unwrap();
-        assert_eq!((line.late, line.drained, line.switches), (1, 40, 1));
-        assert_eq!((line.asks, line.kf_gap_ms), (asks, Some(1_280)));
-    }
-
-    /// FR-148 P4b-3 — the default fired: the session starts on `video-bytes`
-    /// with the class unknown, a `video-deadline` open or not, and the pick
-    /// runs again once a re-check reads the selected pair: at the next frame
-    /// the switch begins, and its first key frame goes on `video-deadline`.
-    #[test]
-    fn a_session_with_no_pair_starts_on_video_bytes_and_switches_at_the_re_check() {
-        let mut rig = Rig::new(Mode::On);
-        assert_eq!(rig.key(), Some((BYTES, 1)));
-        for n in 2..=5 {
-            assert_eq!(rig.delta(), Some((BYTES, n)));
-        }
-        rig.class(C::TurnTcp);
-        assert_eq!(
-            rig.delta(),
-            None,
-            "drained at once: dropped, a key frame asked"
-        );
-        assert_eq!(rig.fake.st().asks, 1);
-        assert_eq!(rig.key(), Some((DL, 7)));
-        assert_eq!(rig.delta(), Some((DL, 8)));
-    }
-
-    /// FR-148 P4b-3 — the drain rule. Once the pick says switch nothing more
-    /// goes on the old channel; every frame, a key frame included, is dropped
-    /// whole while its buffered amount is above 0, each consuming its
-    /// number; then a key frame is asked through the gate, once it passes,
-    /// frames are dropped until one comes, and it goes whole on the new
-    /// channel. The switch line says how long the video was held. A refused
-    /// ask is asked again at the next frame. The wait has no time bound.
-    #[test]
-    fn a_switch_drains_the_old_channel_then_waits_for_a_key_frame() {
-        let mut rig = Rig::new(Mode::On);
-        rig.class(C::Direct);
-        assert_eq!(rig.key(), Some((BYTES, 1)));
-        for n in 2..=5 {
-            assert_eq!(rig.delta(), Some((BYTES, n)));
-        }
-        rig.fake.st().buffered.insert(BYTES, 50_000);
-        rig.class(C::TurnTcp);
-        let (wrote, out) = logged(|| {
-            // 6, then 7: a key frame while `video-bytes` holds bytes, then 8.
-            let mut wrote = vec![rig.delta(), rig.key(), rig.delta()];
-            rig.fake.st().buffered.insert(BYTES, 0);
-            wrote.extend([rig.delta(), rig.delta(), rig.key(), rig.delta()]);
-            wrote
-        });
-        assert_eq!(
-            wrote,
-            [None, None, None, None, None, Some((DL, 11)), Some((DL, 12))]
-        );
-        assert_eq!(rig.fake.st().asks, 1, "one ask, after the drain");
-        assert_eq!(
-            rig.counters.take(None),
-            Some(DeadlineLine {
-                forward_tsns: None,
-                late: 0,
-                drained: 5,
-                switches: 1,
-                channel: Some(Channel::Deadline),
-                asks: KeyframeSplit::default(),
-                kf_gap_ms: None,
-                // FR-148 P4b-5a: frame 7, a key frame the drain dropped. No
-                // send task told the lane of a write.
-                kf_written: (0, 0),
-                kf_dropped: (0, 1),
-                viewer_kf: None,
-            })
-        );
-        let line = "video channel: video-bytes -> video-deadline \
-                    (carrier=turn_tcp, frame_seq=11, held_ms=50, dropped=5, tcp_end=agent)";
-        assert_eq!(out.matches(line).count(), 1, "{out}");
-        assert!(out.contains("drained_ms=30"), "{out}");
-
-        // A refused ask is asked again, frame by frame, until one passes.
-        let mut rig = Rig::new(Mode::On);
-        rig.class(C::Direct);
-        assert_eq!(rig.key(), Some((BYTES, 1)));
-        rig.fake.st().ask_ok = false;
-        rig.class(C::TurnTls);
-        assert_eq!((rig.delta(), rig.delta()), (None, None));
-        assert_eq!(rig.fake.st().asks, 2);
-        rig.fake.st().ask_ok = true;
-        assert_eq!((rig.delta(), rig.delta()), (None, None));
-        assert_eq!(rig.fake.st().asks, 3, "none after one passed");
-        assert_eq!(rig.key(), Some((DL, 6)));
-
-        // No time bound: an old channel that never drains holds the video.
-        let mut rig = Rig::new(Mode::On);
-        rig.class(C::Direct);
-        assert_eq!(rig.key(), Some((BYTES, 1)));
-        rig.fake.st().buffered.insert(BYTES, 1);
-        rig.class(C::MeshRelay);
-        for i in 0..10_000 {
-            assert_eq!(rig.frame(i % 30 == 0, 0), None, "frame {i}");
-        }
-        assert_eq!(rig.fake.st().asks, 0, "no ask before the drain");
-        assert_eq!(rig.lane.frame_seq, 10_001);
-    }
-
-    /// FR-148 P4b-3 — one `frame_seq` space per send task, across a switch
-    /// and back: every frame consumes one number, written or dropped, so the
-    /// numbers written rise without a repeat and the gaps between them are
-    /// the frames dropped, each counted (a switch's or D's).
-    #[test]
-    fn one_frame_seq_space_across_a_switch_and_back() {
-        enum Do {
-            Frame(bool, u64),
-            Class(CarrierClass),
-            Buffered(u16, usize),
-        }
-        use Do::{Buffered, Class, Frame};
-        let script = [
-            Class(C::Direct),
-            Frame(true, 0),
-            Frame(false, 0),
-            Frame(false, 0),
-            Class(C::TurnTcp),
-            Buffered(BYTES, 9_000),
-            Frame(false, 0),
-            Frame(true, 0),
-            Buffered(BYTES, 0),
-            Frame(false, 0),
-            Frame(true, 0),
-            Frame(false, 0),
-            Frame(false, 400),
-            Frame(false, 0),
-            Class(C::Direct),
-            Buffered(DL, 3_000),
-            Frame(true, 0),
-            Frame(false, 0),
-            Buffered(DL, 0),
-            Frame(false, 0),
-            Frame(false, 0),
-            Frame(true, 0),
-            Frame(false, 5_000),
-            Frame(false, 0),
-        ];
-        let mut rig = Rig::new(Mode::On);
-        let (mut frames, mut written, mut dropped) = (0_u32, Vec::new(), Vec::new());
-        for step in script {
-            match step {
-                Class(c) => rig.class(c),
-                Buffered(stream, n) => {
-                    rig.fake.st().buffered.insert(stream, n);
-                }
-                Frame(key, age) => {
-                    frames += 1;
-                    match rig.frame(key, age) {
-                        Some(w) => written.push(w),
-                        None => dropped.push(frames),
-                    }
-                    assert_eq!(rig.lane.frame_seq, frames, "one number a frame");
-                }
-            }
-        }
-        let numbers: Vec<u32> = written.iter().map(|w| w.1).collect();
-        let mut all: Vec<u32> = numbers.iter().chain(&dropped).copied().collect();
-        all.sort_unstable();
-        assert_eq!(
-            all,
-            (1..=frames).collect::<Vec<_>>(),
-            "{written:?} {dropped:?}"
-        );
-        assert!(numbers.windows(2).all(|w| w[0] < w[1]), "{numbers:?}");
-        assert_eq!(
-            written,
-            [
-                (BYTES, 1),
-                (BYTES, 2),
-                (BYTES, 3),
-                (DL, 7),
-                (DL, 8),
-                (DL, 10),
-                (BYTES, 15),
-                (BYTES, 16),
-                (BYTES, 17),
-            ]
-        );
-        let line = rig.counters.take(None).unwrap();
-        assert_eq!(
-            line.drained + line.late,
-            dropped.len() as u64,
-            "each drop counted"
-        );
-        assert_eq!((line.late, line.switches), (1, 2));
-        assert_eq!(line.channel, Some(Channel::Bytes));
-    }
-
-    /// FR-148 P4b-3 — D, under `on`, on `video-deadline` only: a frame older
-    /// than 300 ms at its turn, from its hand-off, is dropped whole (the road
-    /// is decided once, before the first write, so a frame begun is
-    /// finished), consumes its number, is counted, and a key frame is asked
-    /// through the gate. A frame on `video-bytes` is never D's, under any
-    /// value; `shadow` counts what `on` would drop and drops nothing.
-    #[test]
-    fn d_drops_a_late_frame_whole_on_video_deadline_alone() {
-        let mut rig = Rig::new(Mode::On);
-        rig.class(C::TurnTcp);
-        assert_eq!(rig.key(), Some((DL, 1)));
-        assert_eq!(rig.frame(false, 300), Some((DL, 2)), "D old is not older");
-        assert_eq!(rig.frame(false, 301), None, "older than D");
-        assert_eq!(rig.lane.frame_seq, 3, "its number consumed");
-        assert_eq!(rig.fake.st().asks, 1, "a key frame asked");
-        assert_eq!(rig.frame(false, 10), Some((DL, 4)));
-        let line = rig.counters.take(None).unwrap();
-        assert_eq!((line.late, line.drained, line.switches), (1, 0, 0));
-        assert_eq!(DEADLINE, Duration::from_millis(300));
-
-        for (mode, class) in [
-            (Mode::On, C::TurnUdp),
-            (Mode::On, C::Direct),
-            (Mode::Off, C::TurnTcp),
-            (Mode::Shadow, C::TurnTcp),
-        ] {
-            let mut rig = Rig::new(mode);
-            rig.class(class);
-            assert_eq!(rig.key(), Some((BYTES, 1)), "{mode:?} {class:?}");
-            assert_eq!(rig.frame(false, 30_000), Some((BYTES, 2)), "{mode:?}");
-            assert_eq!(rig.fake.st().asks, 0, "{mode:?}");
-            let late = rig.counters.take(None).map(|l| l.late);
-            let want = match (mode, class.is_tcp()) {
-                (Mode::Off, _) => None,
-                (Mode::Shadow, true) => Some(1),
-                _ => Some(0),
-            };
-            assert_eq!(late, want, "{mode:?} {class:?}");
-        }
-    }
-
     /// FR-148 P4b-3 — the mark: under `on` only, once per stream, before the
-    /// first write on `video-deadline`, however often the session switches.
-    /// Refused, nothing switches: the session stays on `video-bytes` and one
-    /// line says so. FR-148 P4b — the mark is tried again at each frame, and
-    /// one accepted between key frames starts the switch (P4b-3 tried it
-    /// again only at the next key frame).
+    /// first write on `video-deadline`. FR-148 P4b-6 — tried only for a
+    /// declared viewer's discardable frame, the one frame that would ride the
+    /// channel: never at a referenced frame, and never while the viewer has
+    /// not declared, whatever the carrier. Refused, the frame rides
+    /// `video-bytes`, one line says so, and the mark is tried again at the
+    /// next such frame (P4b-3 tried it again only at the next key frame);
+    /// accepted, that frame rides `video-deadline`, with no key frame asked
+    /// or waited for, and the stream is never marked again.
     #[test]
     fn the_mark_comes_once_under_on_before_the_first_write_on_video_deadline() {
         let mut rig = Rig::new(Mode::On);
         rig.class(C::TurnTcp);
         let fake = rig.fake.clone();
+        assert_eq!(rig.key(), Some((BYTES, 1)));
+        assert_eq!(rig.disc(0), Some((BYTES, 2)));
+        assert!(fake.st().marks.is_empty(), "undeclared: never marked");
+        rig.declare(true);
+        for n in 3..=22 {
+            assert_eq!(rig.delta(), Some((BYTES, n)));
+        }
+        assert!(
+            fake.st().marks.is_empty(),
+            "a referenced frame: never marked"
+        );
         let mut lane_marks = Vec::new();
         // The fake answers `mark` before the lane hands the frame back.
-        assert_eq!(rig.key(), Some((DL, 1)));
+        assert_eq!(rig.disc(0), Some((DL, 23)));
         lane_marks.append(&mut fake.st().marks);
         assert_eq!(lane_marks, [DL]);
-        for _ in 0..20 {
-            assert!(rig.delta().is_some());
-        }
         rig.class(C::Direct);
-        assert_eq!((rig.delta(), rig.key()), (None, Some((BYTES, 23))));
-        rig.class(C::MeshRelay);
-        assert_eq!((rig.delta(), rig.key()), (None, Some((DL, 25))));
+        assert_eq!(
+            (rig.key(), rig.disc(0)),
+            (Some((BYTES, 24)), Some((DL, 25)))
+        );
+        rig.declare(false);
+        assert_eq!(rig.disc(0), Some((BYTES, 26)));
+        rig.declare(true);
+        assert_eq!(rig.disc(0), Some((DL, 27)));
         assert!(fake.st().marks.is_empty(), "never a second mark");
 
         for mode in [Mode::Off, Mode::Shadow] {
             let mut rig = Rig::new(mode);
             rig.class(C::TurnTcp);
+            rig.declare(true);
             for i in 0..50 {
-                rig.frame(i % 10 == 0, 0);
+                let kind = match i % 10 {
+                    0 => FrameKind::Key,
+                    5 => FrameKind::Discardable,
+                    _ => FrameKind::Delta,
+                };
+                rig.frame(kind, 0);
             }
             assert!(rig.fake.st().marks.is_empty(), "{mode:?}");
         }
 
         let mut rig = Rig::new(Mode::On);
         rig.class(C::TurnTcp);
+        rig.declare(true);
         rig.fake.st().mark_ok = false;
         let (wrote, out) = logged(|| {
             let mut wrote = vec![rig.key()];
-            wrote.extend((0..5).map(|_| rig.delta()));
+            for i in 0..5 {
+                wrote.push(match i % 2 {
+                    0 => rig.disc(0),
+                    _ => rig.delta(),
+                });
+            }
             wrote.push(rig.key());
             wrote
         });
         let today: Vec<_> = (1..=7).map(|n| Some((BYTES, n))).collect();
-        assert_eq!(wrote, today, "no switch");
-        assert_eq!(rig.fake.st().marks, [DL; 7], "each frame, key or delta");
+        assert_eq!(wrote, today, "refused: video-bytes");
+        assert_eq!(rig.fake.st().marks, [DL; 3], "each discardable frame");
         assert_eq!(out.matches("was not marked").count(), 1, "{out}");
-        assert_eq!(rig.counters.take(None).unwrap().drained, 0);
         rig.fake.st().mark_ok = true;
         assert_eq!(
             rig.delta(),
-            None,
-            "marked between key frames: the switch drops the delta and asks"
+            Some((BYTES, 8)),
+            "a referenced frame tries none"
         );
-        assert_eq!(rig.key(), Some((DL, 9)));
-        assert_eq!(rig.fake.st().marks, [DL; 8]);
+        assert_eq!(rig.disc(0), Some((DL, 9)), "the next discardable frame");
+        assert_eq!(rig.fake.st().marks, [DL; 4]);
+        let line = rig.counters.take(None).unwrap();
+        assert_eq!((line.late, line.disc_stale), (0, 0), "nothing dropped");
     }
 
-    /// FR-148 P4b — a refused mark is tried again at the lane's next frame,
-    /// key or delta, and at each one after until one is accepted, so a
-    /// session whose encoder sends no key frame unasked (P4b-5's first `on`
-    /// runs: none came in 240 s) still reaches `video-deadline`. Accepted on a
-    /// delta, the session switches as any switch does (D57): `video-bytes`
-    /// drains, and the switch asks its own key frame through the session's
-    /// gate (FR-148 P4b-4b's [`LaneAsk::Switch`]), which goes whole on
-    /// `video-deadline`. Here nothing is buffered and no ask passed before, so
-    /// `video-deadline` carries the second frame after the cause of the
-    /// refusals cleared: the first is dropped for the switch, and the second
-    /// is the key frame its ask brought. The viewer asked for nothing. The ask
-    /// is the lane's and never owed, the key frame it brought counts on
-    /// `video-deadline` in P4b-5a's ledger, and it restarts the rule's clock
-    /// (D61): the viewer's ask 490 ms after it is refused by the gap, and its
-    /// ask 500 ms after it passes.
+    /// FR-148 P4b — a refused mark is tried again at the lane's next frame
+    /// that wants `video-deadline`, and at each one after until one is
+    /// accepted, so a session whose encoder sends no key frame unasked (P4b-5's
+    /// first `on` runs: none came in 240 s) still reaches `video-deadline`.
+    /// FR-148 P4b-6 — it needs no key frame at all: the first discardable
+    /// frame after the cause cleared rides `video-deadline`, nothing is
+    /// dropped and nothing is asked, and the session's key frame stays on
+    /// `video-bytes`, in P4b-5a's ledger too. Until P4b-6 a mark accepted on a
+    /// delta started a switch, which dropped that delta and asked its own key
+    /// frame. The key frame written restarts the rule's clock (D61): the
+    /// viewer's ask 490 ms after it is refused by the gap, and its ask 500 ms
+    /// after it passes.
     #[test]
     fn a_refused_mark_reaches_video_deadline_with_no_key_frame_unasked() {
         let ms = Duration::from_millis;
         let mut rig = Rig::new(Mode::On);
         rig.class(C::TurnTcp);
+        rig.declare(true);
         let (gate, flag, id) = rig.gated(Some(2_000_000));
         rig.fake.st().mark_ok = false;
         // The pump: a key frame at the session's first frame and at the frame
-        // after each grant, a delta otherwise, each sent whole as the send
-        // task sends it.
-        let frame = |rig: &mut Rig, first: bool| {
-            let key = flag.swap(false, Relaxed) || first;
-            (key, rig.sent(key, 0, true))
+        // after each grant; else a discardable frame and a referenced delta in
+        // turn, each sent whole as the send task sends it.
+        let frame = |rig: &mut Rig, n: u32| {
+            let kind = match (flag.swap(false, Relaxed) || n == 1, n % 2) {
+                (true, _) => FrameKind::Key,
+                (false, 0) => FrameKind::Discardable,
+                (false, _) => FrameKind::Delta,
+            };
+            (kind, rig.sent(kind, 0, true))
         };
-        let mut wrote = vec![frame(&mut rig, true)];
-        wrote.extend((0..9).map(|_| frame(&mut rig, false)));
-        let refused: Vec<_> = (1..=10).map(|n| (n == 1, Some((BYTES, n)))).collect();
-        assert_eq!(wrote, refused, "refused: video-bytes, and no switch");
+        let mut wrote = vec![frame(&mut rig, 1)];
+        let keyed = rig.t;
+        wrote.extend((2..=10).map(|n| frame(&mut rig, n)));
+        let kind = |n: u32| match (n, n % 2) {
+            (1, _) => FrameKind::Key,
+            (_, 0) => FrameKind::Discardable,
+            _ => FrameKind::Delta,
+        };
+        let refused: Vec<_> = (1..=10).map(|n| (kind(n), Some((BYTES, n)))).collect();
+        assert_eq!(wrote, refused, "refused: video-bytes");
         // The cause clears.
         rig.fake.st().mark_ok = true;
-        let wrote: Vec<_> = (0..4).map(|_| frame(&mut rig, false)).collect();
+        let wrote: Vec<_> = (11..=14).map(|n| frame(&mut rig, n)).collect();
         assert_eq!(
             wrote,
             [
-                (false, None),
-                (true, Some((DL, 12))),
-                (false, Some((DL, 13))),
-                (false, Some((DL, 14)))
+                (FrameKind::Delta, Some((BYTES, 11))),
+                (FrameKind::Discardable, Some((DL, 12))),
+                (FrameKind::Delta, Some((BYTES, 13))),
+                (FrameKind::Discardable, Some((DL, 14)))
             ],
-            "marked at the next frame, and the switch's own key frame on video-deadline"
+            "marked at the next discardable frame, which rides video-deadline"
         );
-        let keyed = rig.t - ms(20);
         assert_eq!(
             rig.fake.st().marks,
-            [DL; 11],
-            "each frame until one was accepted, then none"
+            [DL; 6],
+            "each discardable frame until one was accepted, then none"
         );
-        assert_eq!(rig.fake.st().whys, [LaneAsk::Switch]);
-        let s = split(id);
-        assert_eq!(
-            (
-                s.viewer,
-                s.lane,
-                s.refused_gap,
-                s.refused_rule,
-                s.owed_granted
-            ),
-            (0, 1, 0, 0, 0)
-        );
+        assert!(!flag.load(Relaxed), "nothing asked");
+        assert_eq!(split(id), KeyframeSplit::default());
         let line = rig.counters.take(None).unwrap();
-        assert_eq!((line.switches, line.drained), (1, 1));
-        assert_eq!(line.kf_dropped, (0, 0));
+        assert_eq!((line.late, line.disc_stale), (0, 0), "nothing dropped");
         assert_eq!(
             line.kf_written,
-            (1, 1),
-            "the session's first key frame on video-bytes, the switch's own on video-deadline"
+            (1, 0),
+            "the session's one key frame, on video-bytes"
         );
+        assert_eq!(line.disc_written, (5, 2));
         assert!(
             !gate.ask_at(id, keyed + ms(490)),
             "the gap, from the key frame"
@@ -3808,16 +2862,18 @@ mod tests {
     }
 
     /// FR-148 P4b — a refused mark's line names why it was refused and the
-    /// stream, once: the lane's tries at the frames after it say nothing more.
+    /// stream, once: the lane's tries at the discardable frames after it say
+    /// nothing more.
     #[test]
     fn a_refused_mark_says_why_and_on_which_stream() {
         let mut rig = Rig::new(Mode::On);
         rig.class(C::TurnTcp);
+        rig.declare(true);
         rig.fake.st().mark_ok = false;
         let (_, out) = logged(|| {
             rig.key();
             for _ in 0..5 {
-                rig.delta();
+                rig.disc(0);
             }
         });
         let said: Vec<&str> = out
@@ -3832,11 +2888,14 @@ mod tests {
     /// FR-148 P4b — each reason a mark is refused for is said once, with the
     /// stream, until a mark is accepted; one accepted after refusals says how
     /// many there were; and after it, a refusal on another stream is said
-    /// again.
+    /// again. FR-148 P4b-6 — the tries are the declared viewer's discardable
+    /// frames, and a frame the mark refused rides `video-bytes`, never
+    /// dropped.
     #[test]
     fn each_reason_is_said_once_until_a_mark_is_accepted() {
         let mut rig = Rig::new(Mode::On);
         rig.class(C::TurnTcp);
+        rig.declare(true);
         let set = |rig: &Rig, why: DeadlineMarkRefusal| {
             let mut s = rig.fake.st();
             s.mark_ok = false;
@@ -3844,27 +2903,27 @@ mod tests {
         };
         let (wrote, out) = logged(|| {
             set(&rig, DeadlineMarkRefusal::NoAssociation);
-            let mut wrote = vec![rig.key(), rig.delta()];
+            let mut wrote = vec![rig.key(), rig.disc(0), rig.disc(0)];
             set(&rig, DeadlineMarkRefusal::SlotHeld);
-            wrote.extend([rig.delta(), rig.delta()]);
+            wrote.extend([rig.disc(0), rig.disc(0)]);
             set(&rig, DeadlineMarkRefusal::NoAssociation);
-            wrote.push(rig.delta());
+            wrote.push(rig.disc(0));
             rig.fake.st().mark_ok = true;
-            wrote.extend([rig.delta(), rig.key()]);
+            wrote.extend([rig.disc(0), rig.key()]);
             // Off it, and back to another stream, refused.
-            rig.class(C::Direct);
-            wrote.extend([rig.delta(), rig.key()]);
+            rig.declare(false);
+            wrote.push(rig.disc(0));
             rig.fake.st().deadline = Some(DL + 2);
             set(&rig, DeadlineMarkRefusal::NoAssociation);
-            rig.class(C::TurnTcp);
-            wrote.push(rig.delta());
+            rig.class(C::Direct);
+            rig.declare(true);
+            wrote.push(rig.disc(0));
             wrote
         });
-        let mut today: Vec<_> = (1..=5).map(|n| Some((BYTES, n))).collect();
+        let mut today: Vec<_> = (1..=6).map(|n| Some((BYTES, n))).collect();
         today.extend([
-            None,
             Some((DL, 7)),
-            None,
+            Some((BYTES, 8)),
             Some((BYTES, 9)),
             Some((BYTES, 10)),
         ]);
@@ -4109,22 +3168,38 @@ mod tests {
             (viewer.1, seen)
         }
 
-        /// The session's first frame, a key frame, under `on`, TCP at the
-        /// daemon's end, as a send task takes it: the channel its lane put it
-        /// on, the streams the association has marked then, and what the lane
-        /// said.
-        async fn first_key_frame(&self) -> (Channel, String, Option<Vec<u16>>, String) {
+        /// The session's first two frames under `on`, TCP at the daemon's
+        /// end, the viewer declared, as a send task takes them: a key frame,
+        /// then a discardable frame (FR-148 P4b-6). For each, the channel its
+        /// lane put it on and the streams the association has marked then;
+        /// the discardable frame's channel label; and what the lane said.
+        async fn first_frames(&self) -> ([Channel; 2], String, [Option<Vec<u16>>; 2], String) {
             let counters = Arc::new(Counters::new(Mode::On));
             let pump = Pump::start(self.session_id, &self.daemon_pc, &counters).await;
             pump.note(C::TurnTcp, false);
+            Session::of(self.session_id)
+                .expect("the session")
+                .viewer_relay()
+                .note(&lanes(Some(serde_json::json!(2))));
             let mut lane = pump.lane(&self.bytes, &self.daemon_pc, true);
             let key = crate::peer::frame_video_bytes(b"key", true, 1);
-            let (out, said) = logged_async(lane.route(&key, Instant::now())).await;
-            let out = out.expect("written");
-            let wrote = (out.channel, out.dc.label().to_owned());
-            drop(out);
+            let mut disc = crate::peer::frame_video_bytes(b"disc", false, 2);
+            disc[4] |= 0x02;
+            // A frame's send holds `video-bytes`' stash while it lives, so each
+            // is let go before the next is routed.
+            let ((key, key_marked, disc, label), said) = logged_async(async {
+                let out = lane.route(&key, Instant::now()).await.expect("written");
+                let key = out.channel;
+                drop(out);
+                let key_marked = self.daemon_pc.sctp().deadline_streams().await;
+                let out = lane.route(&disc, Instant::now()).await.expect("written");
+                let (disc, label) = (out.channel, out.dc.label().to_owned());
+                drop(out);
+                (key, key_marked, disc, label)
+            })
+            .await;
             let marked = self.daemon_pc.sctp().deadline_streams().await;
-            (wrote.0, wrote.1, marked, said)
+            ([key, disc], label, [key_marked, marked], said)
         }
 
         /// Both ends closed. A close runs every step whatever it returns, and
@@ -4147,15 +3222,17 @@ mod tests {
     /// FR-148 P4b — the daemon the DTLS client, as it answers today: the
     /// viewer's channels are on odd streams, none of them 0. Its
     /// `video-deadline` comes through the accept path with its stream's id,
-    /// the lane marks that stream and no other, and the session's first frame
-    /// goes on `video-deadline`. P4b-5's first `on` runs: the mark asked for
-    /// stream 0, which did not exist, and the session stayed on `video-bytes`.
+    /// the lane marks that stream and no other, and the session's first
+    /// discardable frame goes on `video-deadline` (FR-148 P4b-6: its key frame
+    /// on `video-bytes`, which marks nothing). P4b-5's first `on` runs: the
+    /// mark asked for stream 0, which did not exist, and the session stayed
+    /// on `video-bytes`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_mark_finds_the_viewer_s_video_deadline_when_the_daemon_is_the_dtls_client() {
         let ends = Ends::open(false).await;
         let viewer = ends.viewer_ids();
         let (deadline, accepted) = ends.ids_of(DEADLINE_LABEL);
-        let (channel, label, marked, said) = ends.first_key_frame().await;
+        let (channels, label, marked, said) = ends.first_frames().await;
         let refused = said.matches("was not marked").count();
         ends.close().await;
         assert_eq!(
@@ -4168,12 +3245,12 @@ mod tests {
             ])
         );
         assert_eq!(
-            (accepted, channel, label.as_str(), marked, refused),
+            (accepted, channels, label.as_str(), marked, refused),
             (
                 Some(deadline),
-                Channel::Deadline,
+                [Channel::Bytes, Channel::Deadline],
                 DEADLINE_LABEL,
-                Some(vec![deadline]),
+                [Some(vec![]), Some(vec![deadline])],
                 0
             ),
             "{said}"
@@ -4192,7 +3269,7 @@ mod tests {
         let ends = Ends::open(true).await;
         let viewer = ends.viewer_ids();
         let (deadline, accepted) = ends.ids_of(DEADLINE_LABEL);
-        let (channel, label, marked, said) = ends.first_key_frame().await;
+        let (channels, label, marked, said) = ends.first_frames().await;
         let refused = said.matches("was not marked").count();
         ends.close().await;
         assert_eq!(
@@ -4205,12 +3282,12 @@ mod tests {
             ])
         );
         assert_eq!(
-            (accepted, channel, label.as_str(), marked, refused),
+            (accepted, channels, label.as_str(), marked, refused),
             (
                 Some(deadline),
-                Channel::Deadline,
+                [Channel::Bytes, Channel::Deadline],
                 DEADLINE_LABEL,
-                Some(vec![deadline]),
+                [Some(vec![]), Some(vec![deadline])],
                 0
             ),
             "{said}"
@@ -4218,12 +3295,14 @@ mod tests {
     }
 
     /// FR-148 P4b-3 — `shadow` writes exactly `off`'s bytes, and `off` today's:
-    /// over five seeds of random frames, key frames, ages, carrier changes,
-    /// a `video-deadline` that comes and goes, buffered amounts and a
-    /// `video-bytes` that is sometimes not there, each lane's messages, as the
-    /// send task frames them, equal today's send task's (`video-bytes`, the
-    /// next number, while a channel is stashed), in channel, bytes and order.
-    /// Neither marks or asks; `shadow`'s counts say it ran.
+    /// over five seeds of random frames, key frames, discardable frames
+    /// (FR-148 P4b-6, bit 1 on a key frame too), ages, carrier changes, a
+    /// `video-deadline` that comes and goes, a viewer that declares and
+    /// undeclares, and a `video-bytes` that is sometimes not there, each
+    /// lane's messages, as the send task frames them, equal today's send
+    /// task's (`video-bytes`, the next number, while a channel is stashed), in
+    /// channel, bytes and order. Neither marks or drops; `shadow`'s roads and
+    /// counts say it ran.
     #[test]
     fn shadow_writes_exactly_off_s_bytes() {
         const CHUNK: usize = 16 * 1024;
@@ -4234,7 +3313,7 @@ mod tests {
             let framed = framed.map(|(i, c)| crate::peer::chunk_framed(seq, i as u16, count, c));
             Some((dc, framed.collect()))
         }
-        let (mut switches, mut late) = (0, 0);
+        let (mut roads, mut late) = ([0_u32; 2], 0);
         for seed in [1_u64, 2, 3, 0x0d55, 0x5eed_f00d] {
             let mut state = seed;
             let mut next = move || {
@@ -4269,9 +3348,10 @@ mod tests {
                     if (r >> 12) % 300 == 0 {
                         s.deadline = s.deadline.xor(Some(DL));
                     }
+                    if (r >> 28) % 200 == 0 {
+                        s.declared = !s.declared;
+                    }
                     s.bytes = ((r >> 20) % 150 != 0).then_some(BYTES);
-                    s.buffered.insert(BYTES, ((r >> 28) % 3) as usize * 1_000);
-                    s.buffered.insert(DL, ((r >> 36) % 2) as usize * 500);
                     s.bytes.is_some()
                 };
                 let keyframe = (r >> 44) % 30 == 0;
@@ -4280,16 +3360,19 @@ mod tests {
                     _ => (r >> 16) as usize % 2_000,
                 };
                 let payload: Vec<u8> = (0..size).map(|b| (b as u64 ^ i) as u8).collect();
-                let wire = crate::peer::frame_video_bytes(&payload, keyframe, i);
+                let mut wire = crate::peer::frame_video_bytes(&payload, keyframe, i);
+                if (r >> 36) % 3 == 0 {
+                    wire[4] |= 0x02;
+                }
                 let now = t0 + Duration::from_millis(i * 10);
                 let enqueued = now - Duration::from_millis((r >> 54) % 1_500);
-                let key = crate::peer::video_bytes_is_keyframe(&wire);
+                let kind = FrameKind::of(&wire);
                 let todays = stashed.then(|| {
                     today += 1;
                     (BYTES, today)
                 });
                 let run = |lane: &mut Lane<Fake>| {
-                    futures::executor::block_on(lane.route_at(key, wire.len(), enqueued, now))
+                    futures::executor::block_on(lane.route_at(kind, wire.len(), enqueued, now))
                         .map(|r| (r.dc, r.frame_seq))
                 };
                 let want = messages(todays, &wire);
@@ -4303,21 +3386,30 @@ mod tests {
                     want,
                     "seed {seed} frame {i}"
                 );
+                match shadow.road {
+                    Some(Channel::Bytes) => roads[0] += 1,
+                    Some(Channel::Deadline) => roads[1] += 1,
+                    None => {}
+                }
             }
             assert!(fake.st().marks.is_empty(), "seed {seed}: no mark");
-            assert_eq!(fake.st().asks, 0, "seed {seed}: no ask");
             let line = counts.take(None).unwrap();
-            assert_eq!(line.drained, 0, "seed {seed}");
-            (switches, late) = (switches + line.switches, late + line.late);
+            assert_eq!(line.disc_stale, 0, "seed {seed}: no drop");
+            late += line.late;
         }
-        assert!(switches > 0 && late > 0, "{switches} {late}: shadow ran");
+        assert!(
+            roads[0] > 0 && roads[1] > 0 && late > 0,
+            "{roads:?} {late}: shadow ran"
+        );
     }
 
     /// FR-148 P4b-3 — mixed versions (§3.7): an older viewer opens no
     /// `video-deadline`, and an unframed session never uses one; under `on`
-    /// on a TCP carrier the pick finds nothing and the session gets today's
-    /// writes, `video-bytes` and the next number every frame, late or not,
-    /// with one line that says so.
+    /// on a TCP carrier the session gets today's writes, `video-bytes` and
+    /// the next number every frame, a referenced one late or not, with one
+    /// line that says so. FR-148 P4b-6 — its discardable frames on time ride
+    /// `video-bytes` too, the unframed session's though its viewer declared,
+    /// and one line says that road.
     #[test]
     fn an_older_viewer_gets_today_s_writes_under_on() {
         for (what, framed, deadline) in [
@@ -4326,28 +3418,39 @@ mod tests {
         ] {
             let mut rig = Rig::with(Mode::On, framed);
             rig.fake.st().deadline = deadline;
+            rig.declare(!framed);
             rig.class(C::TurnTcp);
             let (wrote, out) = logged(|| {
                 (0..200_u64)
-                    .map(|i| rig.frame(i % 30 == 0, (i % 7) * 100))
+                    .map(|i| match (i % 30, i % 5) {
+                        (0, _) => rig.frame(true, (i % 7) * 100),
+                        (_, 2) => rig.disc(0),
+                        _ => rig.frame(false, (i % 7) * 100),
+                    })
                     .collect::<Vec<_>>()
             });
             let today: Vec<_> = (1..=200).map(|n| Some((BYTES, n))).collect();
             assert_eq!(wrote, today, "{what}");
             assert_eq!(
-                out.matches("no video-deadline is open").count(),
+                out.matches("video channel: none -> video-bytes").count(),
                 1,
                 "{what}: {out}"
             );
+            assert_eq!(
+                out.matches("discardable frames none -> video-bytes")
+                    .count(),
+                1,
+                "{what}: {out}"
+            );
+            assert_eq!(out.matches("video channel").count(), 2, "{what}: {out}");
             assert!(rig.fake.st().marks.is_empty(), "{what}");
-            assert_eq!(rig.fake.st().asks, 0, "{what}");
         }
     }
 
     /// FR-148 P4b-3 — the session's gate, which the viewer's `rc:keyframe`
-    /// and the send tasks' asks share: one ask passes per [`MIN_KF_GAP`], it
-    /// sets the flag the pumps poll, and every ask is counted, with those the
-    /// gap dropped (FR-135 R0, N12).
+    /// asks through (the send tasks too, until P4b-6): one ask passes per
+    /// [`MIN_KF_GAP`], it sets the flag the pumps poll, and every ask is
+    /// counted, with those the gap dropped (FR-135 R0, N12).
     #[test]
     fn the_gate_passes_one_ask_per_gap() {
         let flag = Arc::new(AtomicBool::new(false));
@@ -4375,9 +3478,9 @@ mod tests {
     /// FR-148 P4b-4 (D55) — the rule's gap is `max(MIN_KF_GAP, 8 × kf_bytes /
     /// (KF_SHARE × rate))`, bytes and bit/s: 80 KB at 2 Mbit/s, 1.28 s; 20 KB
     /// at 16 Mbit/s, 40 ms, so the 500 ms floor; no rate, or no key frame yet,
-    /// 500 ms. At the gate, under `on` on `video-deadline`, it runs from the
-    /// last key frame written: an ask a millisecond before it opens is
-    /// refused, one as it opens passes.
+    /// 500 ms. At the gate, under `on` with the lane's discardable frames on
+    /// `video-deadline`, it runs from the last key frame written: an ask a
+    /// millisecond before it opens is refused, one as it opens passes.
     #[test]
     fn the_rule_s_gap_is_the_last_key_frame_at_a_quarter_of_the_rate() {
         assert_eq!(KF_SHARE, 0.25);
@@ -4395,10 +3498,8 @@ mod tests {
             assert_eq!(kf_gap(bytes, rate), gap, "{bytes:?} {rate:?}");
             let (gate, flag, id) = gate_at(rate);
             let t0 = Instant::now();
-            assert!(
-                gate.ask_lane(id, t0, RULE, LaneAsk::Late),
-                "the session's first ask"
-            );
+            gate.on_frame(id, t0, RULE, None);
+            assert!(gate.ask_at(id, t0), "the session's first ask");
             assert!(flag.swap(false, Relaxed));
             if let Some(bytes) = bytes {
                 gate.on_frame(id, t0, RULE, Some(bytes));
@@ -4473,22 +3574,26 @@ mod tests {
         pc.close().await.expect("closed");
     }
 
-    /// FR-148 P4b-4 (D55, R5) — under `on`, on `video-deadline`: an ask the
-    /// rule refuses is owed, never forgotten, and the lane's first frame
-    /// after the gap opens grants it, with no further ask; another refused
-    /// ask meanwhile, the viewer's, coalesces into it. P4b-3 forgot it.
+    /// FR-148 P4b-4 (D55, R5) — under `on`, the lane's discardable frames on
+    /// `video-deadline`: an ask the rule refuses is owed, never forgotten,
+    /// and the lane's first frame after the gap opens grants it, with no
+    /// further ask; another refused ask meanwhile coalesces into it. P4b-3
+    /// forgot it. FR-148 P4b-6 — both asks are the viewer's: the key frame
+    /// rides `video-bytes`, and the lane asks for nothing.
     #[test]
     fn a_refused_ask_is_granted_at_the_first_frame_after_the_gap_opens() {
         let ms = Duration::from_millis;
         let mut rig = Rig::new(Mode::On);
-        rig.class(C::TurnTcp);
+        rig.declare(true);
         let (gate, flag, id) = rig.gated(Some(2_000_000));
         // 80 KB at 2 Mbit/s: 1.28 s.
-        assert_eq!(rig.sized(true, 0, 80_000), Some((DL, 1)));
+        assert_eq!(rig.sized(true, 0, 80_000), Some((BYTES, 1)));
         let t0 = rig.t;
-        assert_eq!(rig.frame(false, 301), None, "D drops it, and asks");
-        assert_eq!(rig.fake.st().asks, 1);
-        assert!(!flag.load(Relaxed), "refused: 10 ms after the key frame");
+        assert_eq!(rig.disc(0), Some((DL, 2)), "the rule's scope");
+        assert!(
+            !gate.ask_at(id, rig.t),
+            "the viewer's, 10 ms after the key frame: the gap's"
+        );
         rig.deltas_until(t0 + ms(600));
         assert!(
             !gate.ask_at(id, rig.t),
@@ -4501,9 +3606,8 @@ mod tests {
             assert!(frames < 1_000, "never granted");
         }
         assert_eq!(rig.t - t0, ms(1_280), "the first frame after the gap opens");
-        assert_eq!(rig.fake.st().asks, 1, "no further ask");
         let s = split(id);
-        assert_eq!((s.lane, s.viewer), (1, 1));
+        assert_eq!(s.viewer, 2);
         assert_eq!((s.refused_gap, s.refused_rule, s.owed_granted), (1, 1, 1));
         flag.store(false, Relaxed);
         for _ in 0..200 {
@@ -4514,17 +3618,20 @@ mod tests {
 
     /// FR-148 P4b-4 (D59, R4) — a key frame written restarts the rule's clock
     /// and answers the owed ask, whatever asked for it: the encoder's own,
-    /// unasked; one a grant forced; one written on `video-bytes`. The gap is
-    /// the last key frame's own size at the rate.
+    /// unasked; one a grant forced. The gap is the last key frame's own size
+    /// at the rate. FR-148 P4b-6 — each is written on `video-bytes`, as every
+    /// key frame is, while the lane's discardable frames ride
+    /// `video-deadline`.
     #[test]
     fn a_key_frame_written_restarts_the_clock_and_clears_an_owed_ask() {
         let ms = Duration::from_millis;
         let mut rig = Rig::new(Mode::On);
-        rig.class(C::TurnTcp);
+        rig.declare(true);
         let (gate, flag, id) = rig.gated(Some(2_000_000));
-        assert_eq!(rig.sized(true, 0, 80_000), Some((DL, 1)));
+        assert_eq!(rig.sized(true, 0, 80_000), Some((BYTES, 1)));
         let t0 = rig.t;
-        assert_eq!(rig.frame(false, 400), None, "D: its ask is owed");
+        assert_eq!(rig.disc(0), Some((DL, 2)), "the rule's scope");
+        assert!(!gate.ask_at(id, rig.t), "the gap: owed");
         // The encoder's own key frame, 1 s on, before the gap opens: written,
         // it answers the owed ask, and the gap runs from it.
         rig.deltas_until(t0 + ms(1_000));
@@ -4543,40 +3650,31 @@ mod tests {
         assert_eq!(rig.t, t0 + ms(2_280), "1.28 s after the second");
         // The key frame the grant forced, 20 KB: the floor, from it.
         flag.store(false, Relaxed);
-        assert!(rig.sized(true, 0, 20_000).is_some());
+        assert_eq!(rig.sized(true, 0, 20_000).map(|(dc, _)| dc), Some(BYTES));
         let t2 = rig.t;
-        rig.deltas_until(t2 + ms(490));
-        assert_eq!(rig.frame(false, 400), None, "490 ms on: the gap's");
+        rig.deltas_until(t2 + ms(500));
+        assert_eq!(rig.t, t2 + ms(490));
+        assert!(!gate.ask_at(id, rig.t), "490 ms on: the gap's");
         assert!(!flag.load(Relaxed));
         assert!(rig.delta().is_some());
         assert!(flag.load(Relaxed), "500 ms on: 20 KB at 2 Mbit/s is 320 ms");
         assert_eq!(rig.t, t2 + ms(500));
         let s = split(id);
+        assert_eq!(s.viewer, 3);
         assert_eq!((s.refused_gap, s.refused_rule, s.owed_granted), (2, 1, 2));
-
-        // One written on `video-bytes` counts too: while a switch to
-        // `video-deadline` drains, a recovery ask, the viewer's, 590 ms after
-        // it is the rule's. (A switch's own ask never is: FR-148 P4b-4b.)
-        let mut rig = Rig::new(Mode::On);
-        rig.class(C::Direct);
-        let (gate, flag, id) = rig.gated(Some(2_000_000));
-        assert_eq!(rig.sized(true, 0, 80_000), Some((BYTES, 1)));
-        let t0 = rig.t;
-        rig.fake.st().buffered.insert(BYTES, 1);
-        rig.class(C::TurnTcp);
-        rig.deltas_until(t0 + ms(600));
-        assert!(!gate.ask_at(id, rig.t), "590 ms after it");
-        assert!(!flag.load(Relaxed));
-        assert_eq!(split(id).refused_rule, 1, "the rule's, from it");
+        assert_eq!(rig.lane.scope(), RULE, "the discardable frames' road");
     }
 
-    /// FR-148 P4b-4 (D55, AC24) — a steady stream of D drops: 60 s at 30
-    /// frames a second, every frame late after the session's first key frame,
-    /// each framed as the send task frames it (`frame_video_bytes`), and a key
-    /// frame whenever the gate set the flag. Every late frame asks. The grants
-    /// never come closer than the rule's gap from the last key frame written
-    /// or the last grant, and each comes within one frame interval after the
-    /// gap opens, answering an owed ask. P4b-3 granted one every 500 ms.
+    /// FR-148 P4b-4 (D55, AC24) — a viewer that asks at every frame while D
+    /// drops: 60 s at 30 frames a second, each framed as the send task frames
+    /// it (`frame_video_bytes`), a key frame whenever the gate set the flag
+    /// and a discardable frame otherwise (FR-148 P4b-6: bit 1), every one
+    /// late after the session's first key frame. The key frames are written,
+    /// late as they are, since a referenced frame is never dropped for its
+    /// age; D drops every discardable frame, and asks for nothing. The grants
+    /// never come closer than the rule's gap from the last key frame written,
+    /// and each comes within one frame interval after the gap opens,
+    /// answering an owed ask. P4b-3 granted one every 500 ms.
     #[test]
     fn under_steady_d_drops_the_grants_keep_the_rule_s_gap() {
         let interval = Duration::from_nanos(1_000_000_000 / 30);
@@ -4587,24 +3685,30 @@ mod tests {
         ] {
             let mut rig = Rig::new(Mode::On);
             rig.class(C::TurnTcp);
-            let (_gate, flag, id) = rig.gated(Some(rate));
+            rig.declare(true);
+            let (gate, flag, id) = rig.gated(Some(rate));
             let t0 = rig.t;
             let mut gap = Duration::ZERO;
             let mut since = t0;
-            let mut grants = 0_u32;
+            let (mut grants, mut keys) = (0_u32, 0_u32);
             for i in 0..=1_800_u32 {
                 let now = t0 + interval * i;
                 let key = i == 0 || flag.swap(false, Relaxed);
                 let size = if key { first } else { 2_000 };
                 let payload: Vec<u8> = (0..size).map(|b| (b ^ i as usize) as u8).collect();
-                let wire = crate::peer::frame_video_bytes(&payload, key, u64::from(i));
+                let mut wire = crate::peer::frame_video_bytes(&payload, key, u64::from(i));
+                if !key {
+                    wire[4] |= 0x02;
+                }
                 let age = Duration::from_millis(if i == 0 { 0 } else { 400 });
-                let keyframe = crate::peer::video_bytes_is_keyframe(&wire);
-                let routed = rig.lane.route_at(keyframe, wire.len(), now - age, now);
+                let kind = FrameKind::of(&wire);
+                let routed = rig.lane.route_at(kind, wire.len(), now - age, now);
                 let out = futures::executor::block_on(routed).map(|r| r.dc);
-                if i == 0 {
-                    assert_eq!(out, Some(DL));
+                if key {
+                    assert_eq!(out, Some(BYTES), "frame {i}: a key frame, late or not");
                     gap = kf_gap(Some(wire.len() as u64), Some(rate));
+                    since = now;
+                    keys += 1;
                     continue;
                 }
                 assert_eq!(out, None, "frame {i}: late");
@@ -4612,25 +3716,29 @@ mod tests {
                     let waited = now - since;
                     assert!(waited >= gap, "{rate}: frame {i}, {waited:?} < {gap:?}");
                     assert!(waited < gap + interval, "{rate}: frame {i}, {waited:?}");
-                    since = now;
                     grants += 1;
                 }
+                // The viewer's ask, at every frame D dropped.
+                assert!(!gate.ask_at(id, now), "{rate}: frame {i}, owed");
             }
             assert!(grants >= 20, "{rate}: {grants} grants");
+            let dropped = 1_801 - keys;
             let s = split(id);
-            assert_eq!(s.lane, 1_800, "{rate}");
+            assert_eq!(s.viewer, dropped, "{rate}");
             assert_eq!(s.owed_granted, grants, "{rate}: each answered an owed ask");
-            assert_eq!(s.refused_gap + s.refused_rule, 1_800 - grants, "{rate}");
-            assert_eq!(rig.counters.take(None).unwrap().late, 1_800, "{rate}");
+            assert_eq!(s.refused_gap + s.refused_rule, dropped, "{rate}");
+            let line = rig.counters.take(None).unwrap();
+            let dropped = u64::from(dropped);
+            assert_eq!((line.late, line.disc_stale), (dropped, dropped), "{rate}");
         }
     }
 
     /// FR-148 P4b-4 (R1) — outside the rule's scope the gate is P4b-3's,
-    /// grant for grant: under `off`, under `shadow` (its lane on
-    /// `video-deadline` or not), and under `on` on `video-bytes`. Over five
-    /// seeds of random asks from the viewer and the lane, with frames and key
-    /// frames between them on a thin path, every answer, every flag and
-    /// N12's counts equal P4b-3's gate's.
+    /// grant for grant: under `off`, under `shadow` (its lane's discardable
+    /// frames on `video-deadline` or not), and under `on` with them on
+    /// `video-bytes`. Over five seeds of random asks, some right after a
+    /// frame, with frames and key frames between them on a thin path, every
+    /// answer, every flag and N12's counts equal P4b-3's gate's.
     #[test]
     fn outside_the_rule_s_scope_the_gate_grants_what_p4b_3_granted() {
         /// P4b-3's gate: one ask passes per 500 ms, and every other is
@@ -4662,7 +3770,10 @@ mod tests {
                     };
                     let asked = match (r >> 16) % 5 {
                         0 => Some(gate.ask_at(id, t)),
-                        1 | 2 => Some(gate.ask_lane(id, t, scope, LaneAsk::Late)),
+                        1 | 2 => {
+                            gate.on_frame(id, t, scope, None);
+                            Some(gate.ask_at(id, t))
+                        }
                         3 => {
                             gate.on_frame(id, t, scope, Some(20_000 + (r >> 24) % 200_000));
                             None
@@ -4691,9 +3802,10 @@ mod tests {
     }
 
     /// FR-148 P4b-4 (R1) — `shadow` counts without acting: on one sequence of
-    /// asks from both sides and frames, the lane on `video-deadline`, its
-    /// counts of asks refused, by the gap and by the rule, and of owed asks
-    /// granted equal what `on` does, and its grants equal `off`'s.
+    /// asks, some right after a frame, and frames, the lane's discardable
+    /// frames on `video-deadline`, its counts of asks refused, by the gap and
+    /// by the rule, and of owed asks granted equal what `on` does, and its
+    /// grants equal `off`'s.
     #[test]
     fn shadow_counts_what_on_would_refuse_and_grants_what_off_grants() {
         let t0 = Instant::now();
@@ -4715,7 +3827,8 @@ mod tests {
                             gate.ask_at(id, t);
                         }
                         1 | 2 => {
-                            gate.ask_lane(id, t, scope, LaneAsk::Late);
+                            gate.on_frame(id, t, scope, None);
+                            gate.ask_at(id, t);
                         }
                         3 => gate.on_frame(id, t, scope, Some(20_000 + (r >> 24) % 150_000)),
                         _ => gate.on_frame(id, t, scope, None),
@@ -4734,54 +3847,45 @@ mod tests {
         }
     }
 
-    /// FR-148 P4b-4 (R6) — N12's split: the viewer's asks and the lane's are
-    /// counted apart, every ask is still counted as before, and refusals by
-    /// the 500 ms gap and by the rule apart; an owed ask granted is counted
-    /// once, at the frame that grants it or at the ask that passes. An ask
-    /// owed on `video-deadline` stays owed after the lane has left it, and
-    /// rc.130's gap then grants it.
+    /// FR-148 P4b-4 (R6) — N12's split: the viewer's asks are counted, every
+    /// ask is still counted as before, and refusals by the 500 ms gap and by
+    /// the rule apart; an owed ask granted is counted once, at the frame that
+    /// grants it or at the ask that passes. An ask owed while the lane's
+    /// discardable frames ride `video-deadline` stays owed after they have
+    /// left it, and rc.130's gap then grants it. FR-148 P4b-6 — the lane asks
+    /// for nothing, so the split counts no asker but the viewer.
     #[test]
-    fn n12_counts_the_viewer_s_asks_and_the_lane_s_and_refusals_by_gap_and_by_rule() {
+    fn n12_counts_the_viewer_s_asks_and_refusals_by_gap_and_by_rule() {
         let (gate, flag, id) = gate_at(Some(2_000_000));
         let t0 = Instant::now();
         let at = |ms| t0 + Duration::from_millis(ms);
         // The clock: 80 KB at 2 Mbit/s, 1.28 s.
         gate.on_frame(id, t0, RULE, Some(80_000));
-        assert!(!gate.ask_at(id, at(100)), "viewer: the gap");
-        let late = LaneAsk::Late;
-        assert!(
-            gate.ask_lane(id, at(200), RULE, late),
-            "lane: the gap, owed"
-        );
-        assert!(
-            gate.ask_lane(id, at(700), RULE, late),
-            "lane: the rule, owed"
-        );
-        assert!(!gate.ask_at(id, at(900)), "viewer: the rule");
+        assert!(!gate.ask_at(id, at(100)), "the gap, owed");
+        assert!(!gate.ask_at(id, at(200)), "the gap, coalesced");
+        assert!(!gate.ask_at(id, at(700)), "the rule");
+        assert!(!gate.ask_at(id, at(900)), "the rule");
         gate.on_frame(id, at(1_279), RULE, None);
         assert!(!flag.load(Relaxed));
         gate.on_frame(id, at(1_280), RULE, None);
         assert!(flag.swap(false, Relaxed), "the owed ask, granted");
-        assert!(!gate.ask_at(id, at(1_300)), "viewer: the gap, owed");
+        assert!(!gate.ask_at(id, at(1_300)), "the gap, owed");
         let bytes = Scope {
             mode: Mode::On,
             deadline: false,
         };
+        gate.on_frame(id, at(1_500), bytes, None);
         assert!(
-            !gate.ask_lane(id, at(1_500), bytes, late),
-            "lane, on video-bytes"
+            !gate.ask_at(id, at(1_500)),
+            "off video-deadline: rc.130's gap"
         );
         assert!(!flag.load(Relaxed));
-        assert!(
-            gate.ask_lane(id, at(1_780), bytes, late),
-            "500 ms after the grant"
-        );
+        assert!(gate.ask_at(id, at(1_780)), "500 ms after the grant");
         assert!(flag.swap(false, Relaxed));
         assert_eq!(
             split(id),
             KeyframeSplit {
-                viewer: 3,
-                lane: 4,
+                viewer: 7,
                 refused_gap: 4,
                 refused_rule: 2,
                 owed_granted: 2,
@@ -4796,234 +3900,10 @@ mod tests {
         let line = counters.take(None).unwrap();
         assert_eq!(line.asks, KeyframeSplit::default());
         assert_eq!(line.kf_gap_ms, Some(1_280));
-        n12.note_keyframe_split(KeyframeAsker::Viewer, Some(KeyframeRefusal::Rule));
+        n12.note_keyframe_split(Some(KeyframeRefusal::Rule));
         let line = counters.take(None).unwrap();
         assert_eq!((line.asks.viewer, line.asks.refused_rule), (1, 1));
         assert_eq!(counters.take(None).unwrap().asks, KeyframeSplit::default());
-    }
-
-    /// FR-148 P4b-4b — a switch's own key frame is not recovery, so the key
-    /// frame rule never spaces it. Under `on`, at 1 Mbit/s, an 80 KB key frame
-    /// is written on `video-bytes` (the rule's gap from it: 2.56 s), a second
-    /// after the gate's last grant; 100 ms on, the carrier turns TCP and the
-    /// old channel reads drained at once. The switch's first ask passes
-    /// rc.130's 500 ms gap at that frame and sets the flag, the key frame it
-    /// brings goes whole on `video-deadline` at the next, and its line's
-    /// `dropped` counts the one frame before it. Written, that key frame
-    /// restarts the rule's clock: D's ask after it is the rule's. On P4b-4 the
-    /// switch's ask was owed until 2.56 s after the key frame on `video-bytes`,
-    /// every frame dropped meanwhile.
-    #[test]
-    fn a_switch_s_key_frame_comes_at_the_500_ms_gap_not_the_rule_s() {
-        let ms = Duration::from_millis;
-        let mut rig = Rig::new(Mode::On);
-        rig.class(C::Direct);
-        let (gate, flag, id) = rig.gated(Some(1_000_000));
-        let t0 = rig.t + ms(10);
-        assert!(gate.ask_at(id, t0 - ms(1_000)), "the gate's last grant");
-        flag.store(false, Relaxed);
-        assert_eq!(rig.sized(true, 0, 80_000), Some((BYTES, 1)));
-        assert_eq!((rig.t, gate.gap()), (t0, ms(2_560)), "80 KB at 1 Mbit/s");
-        rig.deltas_until(t0 + ms(100));
-        rig.class(C::TurnTcp);
-        let (wrote, out) = logged(|| {
-            let dropped = rig.delta();
-            // The pump: a key frame once the gate set the flag.
-            let key = flag.swap(false, Relaxed);
-            (dropped, key, rig.sized(key, 0, 80_000))
-        });
-        assert_eq!(
-            wrote,
-            (None, true, Some((DL, 12))),
-            "granted at t0 + 100 ms: {out}"
-        );
-        let line = "video channel: video-bytes -> video-deadline \
-                    (carrier=turn_tcp, frame_seq=12, held_ms=10, dropped=1, tcp_end=agent)";
-        assert_eq!(out.matches(line).count(), 1, "{out}");
-        let s = split(id);
-        assert_eq!(
-            (s.viewer, s.lane, s.refused_gap, s.refused_rule),
-            (1, 1, 0, 0)
-        );
-        // The switch's key frame, written at t0 + 110 ms, restarts the rule's
-        // clock: D's ask after it is owed until 2.56 s after it.
-        assert_eq!(rig.frame(false, 301), None, "D drops it, and asks");
-        while !flag.load(Relaxed) {
-            assert!(rig.delta().is_some());
-        }
-        assert_eq!(rig.t, t0 + ms(110 + 2_560));
-        assert_eq!(rig.fake.st().whys, [LaneAsk::Switch, LaneAsk::Late]);
-        let s = split(id);
-        assert_eq!((s.lane, s.refused_gap, s.owed_granted), (2, 1, 1));
-    }
-
-    /// FR-148 P4b-4b — a switch's ask inside 500 ms of the gate's last grant
-    /// is refused by rc.130's gap and forgotten, never owed, so the lane asks
-    /// again at each frame until the gap has passed: toward `video-deadline`
-    /// and toward `video-bytes`, as P4b-3's did. N12 counts each ask as the
-    /// lane's and each refusal as the gap's. In the gate's other world, the
-    /// one N12 counts under `shadow`, a switch's ask is the 500 ms gap's too.
-    /// On P4b-4 the ask toward `video-deadline` was owed at once and never
-    /// asked again.
-    #[test]
-    fn a_switch_s_ask_inside_500_ms_of_the_last_grant_is_refused_not_owed() {
-        let ms = Duration::from_millis;
-        for (from, to, old, new) in [
-            (C::Direct, C::TurnTcp, BYTES, DL),
-            (C::TurnTls, C::Direct, DL, BYTES),
-        ] {
-            let mut rig = Rig::new(Mode::On);
-            rig.class(from);
-            let (gate, flag, id) = rig.gated(Some(1_000_000));
-            // The gate's last grant, the viewer's, 10 ms before the key frame
-            // it brings.
-            let granted = rig.t;
-            assert!(gate.ask_at(id, granted));
-            flag.store(false, Relaxed);
-            assert_eq!(rig.sized(true, 0, 80_000), Some((old, 1)), "{to:?}");
-            rig.deltas_until(granted + ms(100));
-            rig.class(to);
-            let mut asks = 0;
-            while !flag.load(Relaxed) {
-                assert_eq!(rig.delta(), None, "{to:?}: dropped while it waits");
-                asks += 1;
-                assert_eq!(rig.fake.st().asks, asks, "{to:?}: asked at each frame");
-                let owed = gate.state.lock().unwrap().real.owed;
-                assert_eq!(owed, None, "{to:?}: frame {asks}, never owed");
-                assert!(asks <= 100, "{to:?}: never granted");
-            }
-            assert_eq!(rig.t, granted + MIN_KF_GAP, "{to:?}: as the gap passed");
-            assert_eq!(asks, 41, "{to:?}");
-            assert!(
-                rig.fake.st().whys.iter().all(|&w| w == LaneAsk::Switch),
-                "{to:?}"
-            );
-            let want = KeyframeSplit {
-                viewer: 1,
-                lane: 41,
-                refused_gap: 40,
-                refused_rule: 0,
-                owed_granted: 0,
-            };
-            assert_eq!(split(id), want, "{to:?}");
-            flag.store(false, Relaxed);
-            assert_eq!(rig.key(), Some((new, 51)), "{to:?}");
-        }
-
-        // The other world: under `shadow` the gate keeps the grants and the
-        // owed ask `on` would have had, and N12 counts them. A switch's ask is
-        // the 500 ms gap's there too, inside the rule's 2.56 s, and never owed.
-        // (The shadow lane asks nothing, so this is the gate's word alone.)
-        let (gate, flag, id) = gate_at(Some(1_000_000));
-        let shadow = Scope {
-            mode: Mode::Shadow,
-            deadline: true,
-        };
-        let t0 = Instant::now();
-        gate.on_frame(id, t0, shadow, Some(80_000));
-        for (at, passes) in [(0, true), (499, false), (500, true)] {
-            let asked = gate.ask_lane(id, t0 + ms(at), shadow, LaneAsk::Switch);
-            let flagged = flag.swap(false, Relaxed);
-            assert_eq!((asked, flagged), (passes, passes), "{at} ms");
-        }
-        let st = gate.state.lock().unwrap();
-        assert_eq!((st.real.owed, st.shadow.owed), (None, None));
-        drop(st);
-        let s = split(id);
-        assert_eq!((s.lane, s.refused_gap, s.refused_rule), (3, 1, 0));
-    }
-
-    /// FR-148 P4b-4b — the viewer's asks during a switch toward
-    /// `video-deadline` stay recovery, under the rule as D59 scopes it: owed
-    /// inside the gap, and answered once. Under `on`, at 1 Mbit/s, a switch
-    /// drains for 700 ms after an 80 KB key frame on `video-bytes`. The
-    /// viewer's ask 590 ms after it, past 500 ms since any grant but inside
-    /// the rule's 2.56 s, is owed, not granted. Once drained, the switch's own
-    /// ask passes rc.130's gap, and its grant answers the owed ask. The viewer
-    /// asks again before the switch's key frame comes: owed, and that key
-    /// frame, written, clears it. No second key frame is forced for either,
-    /// past the rule's gap from it.
-    #[test]
-    fn a_viewer_s_ask_during_a_switch_stays_owed_and_is_answered_once() {
-        let ms = Duration::from_millis;
-        let mut rig = Rig::new(Mode::On);
-        rig.class(C::Direct);
-        let (gate, flag, id) = rig.gated(Some(1_000_000));
-        assert_eq!(rig.sized(true, 0, 80_000), Some((BYTES, 1)));
-        let t0 = rig.t;
-        rig.fake.st().buffered.insert(BYTES, 1);
-        rig.class(C::TurnTcp);
-        rig.deltas_until(t0 + ms(600));
-        assert!(!gate.ask_at(id, rig.t), "590 ms after the key frame");
-        assert!(gate.state.lock().unwrap().real.owed.is_some(), "owed");
-        rig.deltas_until(t0 + ms(700));
-        assert!(!flag.load(Relaxed), "the rule's gap has not opened");
-        rig.fake.st().buffered.insert(BYTES, 0);
-        assert_eq!(rig.delta(), None, "drained: dropped, the switch's ask");
-        assert!(flag.swap(false, Relaxed), "the switch's own: granted");
-        assert_eq!(split(id).owed_granted, 1, "its grant answered the owed ask");
-        assert!(!gate.ask_at(id, rig.t + ms(5)), "the viewer's again");
-        assert!(gate.state.lock().unwrap().real.owed.is_some(), "owed");
-        assert_eq!(rig.sized(true, 0, 80_000), Some((DL, 72)));
-        let owed = gate.state.lock().unwrap().real.owed;
-        assert_eq!(owed, None, "the switch's key frame, written, answered it");
-        for i in 0..300 {
-            assert!(rig.delta().is_some());
-            assert!(!flag.load(Relaxed), "frame {i}: no second key frame");
-        }
-        let want = KeyframeSplit {
-            viewer: 2,
-            lane: 1,
-            refused_gap: 1,
-            refused_rule: 1,
-            owed_granted: 1,
-        };
-        assert_eq!(split(id), want);
-        assert_eq!(rig.fake.st().whys, [LaneAsk::Switch]);
-    }
-
-    /// FR-148 P4b-4b — D's ask again in a switch's `Keying` is the switch's
-    /// own. Under `on`, at 1 Mbit/s, a switch to `video-deadline` begins 3 s
-    /// after an 80 KB key frame, past the rule's gap from it, so its first ask
-    /// passes in either gate. The key frame that comes is older than D at
-    /// `video-deadline`: it is dropped, and the ask after it goes through
-    /// rc.130's 500 ms gap from that grant, refused and asked again at each
-    /// frame until the gap has passed, never owed. On P4b-4 the re-ask was
-    /// owed, and granted 2.56 s after the grant.
-    #[test]
-    fn d_s_re_ask_in_keying_is_the_switch_s_own() {
-        let ms = Duration::from_millis;
-        let mut rig = Rig::new(Mode::On);
-        rig.class(C::Direct);
-        let (gate, flag, id) = rig.gated(Some(1_000_000));
-        assert_eq!(rig.sized(true, 0, 80_000), Some((BYTES, 1)));
-        let t0 = rig.t;
-        rig.deltas_until(t0 + ms(3_000));
-        rig.class(C::TurnTcp);
-        assert_eq!(rig.delta(), None, "drained at once: the switch's ask");
-        assert!(flag.swap(false, Relaxed), "past the rule's gap: granted");
-        let granted = rig.t;
-        assert_eq!(rig.sized(true, 400, 80_000), None, "older than D: dropped");
-        let mut asks = 2;
-        assert_eq!(rig.fake.st().asks, asks, "the ask again");
-        let owed = gate.state.lock().unwrap().real.owed;
-        assert_eq!(owed, None, "refused by the 500 ms gap, never owed");
-        while !flag.load(Relaxed) {
-            assert_eq!(rig.delta(), None, "dropped while the switch waits");
-            asks += 1;
-            assert_eq!(rig.fake.st().asks, asks, "asked again at each frame");
-            assert!(asks <= 100, "never granted");
-        }
-        assert_eq!(rig.t, granted + MIN_KF_GAP, "500 ms, not the rule's 2.56 s");
-        assert_eq!(asks, 51);
-        assert!(rig.fake.st().whys.iter().all(|&w| w == LaneAsk::Switch));
-        let s = split(id);
-        let counts = (s.lane, s.refused_gap, s.refused_rule, s.owed_granted);
-        assert_eq!(counts, (51, 49, 0, 0));
-        flag.store(false, Relaxed);
-        assert_eq!(rig.key(), Some((DL, 352)));
-        let line = rig.counters.take(None).unwrap();
-        assert_eq!((line.late, line.drained, line.switches), (1, 50, 1));
     }
 
     /// FR-148 P4b-4 (D59) — both pumps hand their encoder to the budget's
@@ -5082,83 +3962,63 @@ mod tests {
 
     /// FR-148 P4b-5a — under `on`, a key frame whose every chunk went counts
     /// on the channel it went on: `kf_written.0` on `video-bytes`, `.1` on
-    /// `video-deadline`. A delta counts on neither, nor does a frame the
-    /// switch dropped. The counts run from the pump's start: a line's take
-    /// leaves them, unlike the per-line counts beside them.
+    /// `video-deadline`. A delta counts on neither. The counts run from the
+    /// pump's start: a line's take leaves them, unlike the per-line counts
+    /// beside them. FR-148 P4b-6 — every key frame rides `video-bytes`, so
+    /// `.1` stays 0 by construction while the session's discardable frames
+    /// ride `video-deadline`; a discardable frame written whole counts in
+    /// `disc_written` the same way, and one D dropped counts in `disc_stale`
+    /// and never as written.
     #[test]
     fn a_key_frame_written_whole_counts_on_the_channel_it_went_on() {
+        let disc = FrameKind::Discardable;
         let mut rig = Rig::new(Mode::On);
-        rig.class(C::Direct);
+        rig.declare(true);
         assert_eq!(rig.sent(true, 0, true), Some((BYTES, 1)));
         assert_eq!(rig.sent(false, 0, true), Some((BYTES, 2)));
-        rig.class(C::TurnTcp);
-        assert_eq!(rig.sent(false, 0, true), None, "the switch waits");
-        assert_eq!(rig.sent(true, 0, true), Some((DL, 4)), "its key frame");
-        assert_eq!(rig.sent(false, 0, true), Some((DL, 5)));
-        assert_eq!(rig.sent(true, 0, true), Some((DL, 6)));
+        assert_eq!(rig.sent(disc, 0, true), Some((DL, 3)));
+        assert_eq!(rig.sent(true, 0, true), Some((BYTES, 4)), "a key frame");
+        assert_eq!(rig.sent(false, 0, true), Some((BYTES, 5)));
+        assert_eq!(rig.sent(disc, 0, true), Some((DL, 6)));
+        assert_eq!(rig.sent(true, 0, true), Some((BYTES, 7)));
+        rig.fake.st().deadline = None;
+        assert_eq!(rig.sent(disc, 0, true), Some((BYTES, 8)));
+        assert_eq!(rig.sent(disc, 301, true), None, "D's");
         let line = rig.counters.take(None).unwrap();
-        assert_eq!(line.kf_written, (1, 2));
-        assert_eq!(line.kf_dropped, (0, 0), "a delta dropped is no key frame");
-        assert_eq!((line.drained, line.switches), (1, 1), "the line's own");
+        assert_eq!(line.kf_written, (3, 0));
+        assert_eq!(line.disc_written, (1, 2));
+        assert_eq!((line.late, line.disc_stale), (1, 1));
         let again = rig.counters.take(None).unwrap();
-        assert_eq!((again.kf_written, again.drained), ((1, 2), 0), "not taken");
-        assert_eq!(rig.sent(true, 0, true), Some((DL, 7)));
-        assert_eq!(rig.counters.take(None).unwrap().kf_written, (1, 3));
-    }
-
-    /// FR-148 P4b-5a — the key frames the lane dropped before the socket,
-    /// under `on`: by D (`kf_dropped.0`), on `video-deadline` and at a
-    /// switch's key frame toward it, and while a switch drained or waited
-    /// (`.1`); each also counted where `late` and `drained` count it, and
-    /// never as written.
-    #[test]
-    fn a_key_frame_dropped_counts_by_why_and_never_as_written() {
-        let mut rig = Rig::new(Mode::On);
-        rig.class(C::TurnTcp);
-        assert_eq!(rig.sent(true, 0, true), Some((DL, 1)));
-        assert_eq!(rig.sent(true, 301, true), None, "older than D");
-        assert_eq!(rig.sent(false, 301, true), None, "a delta older than D");
-        rig.fake.st().buffered.insert(DL, 9_000);
-        rig.class(C::Direct);
-        assert_eq!(rig.sent(true, 0, true), None, "while video-deadline drains");
-        assert_eq!(rig.sent(false, 0, true), None);
-        rig.fake.st().buffered.insert(DL, 0);
-        assert_eq!(rig.sent(true, 0, true), Some((BYTES, 6)), "the switch's");
-        let line = rig.counters.take(None).unwrap();
-        assert_eq!((line.late, line.drained), (2, 2));
-        assert_eq!(line.kf_dropped, (1, 1));
-        assert_eq!(line.kf_written, (1, 1));
-
-        // A switch's key frame older than D, toward `video-deadline`: D's.
-        let mut rig = Rig::new(Mode::On);
-        rig.class(C::Direct);
-        assert_eq!(rig.sent(true, 0, true), Some((BYTES, 1)));
-        rig.class(C::TurnTcp);
-        assert_eq!(rig.sent(true, 400, true), None, "the switch's, too old");
-        assert_eq!(rig.sent(true, 0, true), Some((DL, 3)));
-        let line = rig.counters.take(None).unwrap();
-        assert_eq!((line.late, line.drained), (1, 0));
-        assert_eq!((line.kf_dropped, line.kf_written), ((1, 0), (1, 1)));
+        let ledger = (again.kf_written, again.disc_written, again.disc_stale);
+        assert_eq!((ledger, again.late), (((3, 0), (1, 2), 1), 0), "not taken");
+        assert_eq!(rig.sent(true, 0, true), Some((BYTES, 10)));
+        assert_eq!(rig.counters.take(None).unwrap().kf_written, (4, 0));
     }
 
     /// FR-148 P4b-5a — under `shadow` every frame goes on `video-bytes`, so
     /// its key frames count on `kf_written.0` alone; the lane drops nothing,
-    /// so `kf_dropped` stays (0, 0) while `late` counts what D would drop.
+    /// while `late` counts what D would drop. FR-148 P4b-6 — its discardable
+    /// frames count on `disc_written.0` alone, a late one too, and
+    /// `disc_stale` stays 0, though `on` would put them on `video-deadline`;
+    /// and D would drop only the late discardable frame.
     #[test]
     fn shadow_counts_key_frames_on_video_bytes_and_drops_none() {
+        let disc = FrameKind::Discardable;
         let mut rig = Rig::new(Mode::Shadow);
         rig.class(C::TurnTcp);
+        rig.declare(true);
         assert_eq!(rig.sent(true, 0, true), Some((BYTES, 1)));
         assert_eq!(rig.sent(true, 400, true), Some((BYTES, 2)));
         assert_eq!(rig.sent(false, 400, true), Some((BYTES, 3)));
-        rig.fake.st().buffered.insert(BYTES, 9_000);
+        assert_eq!(rig.sent(disc, 400, true), Some((BYTES, 4)));
+        assert_eq!(rig.sent(disc, 0, true), Some((BYTES, 5)));
         rig.class(C::Direct);
-        assert_eq!(rig.sent(true, 0, true), Some((BYTES, 4)));
+        assert_eq!(rig.sent(true, 0, true), Some((BYTES, 6)));
         let line = rig.counters.take(None).unwrap();
-        assert_eq!(line.late, 2, "what on would drop");
-        assert_eq!(line.switches, 1, "what on would make");
+        assert_eq!(line.late, 1, "what on would drop");
         assert_eq!(line.kf_written, (3, 0));
-        assert_eq!(line.kf_dropped, (0, 0));
+        assert_eq!((line.disc_written, line.disc_stale), ((2, 0), 0));
+        assert_eq!(rig.lane.road, Some(Channel::Deadline), "on's road");
     }
 
     /// FR-148 P4b-5a — a send that failed counts on neither side, and is no
@@ -5166,17 +4026,24 @@ mod tests {
     /// sends are the send task's, on `out.dc`), so the send task's count is
     /// held here through `written`'s `ok`, and in `peer.rs` by
     /// [`both_send_tasks_take_every_frame_s_road_from_their_lane`]: the one
-    /// call is the condition of the arm after the chunk loop.
+    /// call is the condition of the arm after the chunk loop. FR-148 P4b-6 —
+    /// a key frame's on `video-bytes` under both values, a discardable
+    /// frame's on the channel it went on.
     #[test]
     fn a_failed_send_counts_on_neither_side() {
+        let disc = FrameKind::Discardable;
         for (mode, want) in [(Mode::Shadow, (1, 0)), (Mode::On, (0, 1))] {
             let mut rig = Rig::new(mode);
             rig.class(C::TurnTcp);
+            rig.declare(true);
             assert!(rig.sent(true, 0, false).is_some(), "{mode:?}: routed");
             assert!(rig.sent(true, 0, true).is_some(), "{mode:?}");
+            assert!(rig.sent(disc, 0, false).is_some(), "{mode:?}: routed");
+            assert!(rig.sent(disc, 0, true).is_some(), "{mode:?}");
             let line = rig.counters.take(None).unwrap();
-            assert_eq!(line.kf_written, want, "{mode:?}");
-            assert_eq!(line.kf_dropped, (0, 0), "{mode:?}");
+            assert_eq!(line.kf_written, (1, 0), "{mode:?}");
+            assert_eq!(line.disc_written, want, "{mode:?}");
+            assert_eq!(line.disc_stale, 0, "{mode:?}");
         }
     }
 
@@ -5202,7 +4069,7 @@ mod tests {
         assert_eq!(out, "", "no line under off");
         assert_eq!(rig.counters.take(None), None);
         assert_eq!(rig.counters.kf_written.read(), (0, 0));
-        assert_eq!(rig.counters.kf_dropped.read(), (0, 0));
+        assert_eq!(rig.counters.disc_written.read(), (0, 0));
         assert_eq!(rig.fake.st().gauge_reads, 0, "no gauges read");
     }
 
@@ -5301,12 +4168,16 @@ mod tests {
     /// the frame. When that frame is a delta, the first key frame written
     /// within 10 s says so in a second line: its delay from the wake, its
     /// size and channel, the gauges at its write, and the T3s since the wake.
-    /// A stretch under a second writes nothing.
+    /// A stretch under a second writes nothing. FR-148 P4b-6 — here the
+    /// deltas are discardable, on `video-deadline` under `on`, and the key
+    /// frames ride `video-bytes` under both values.
     #[test]
     fn a_still_stretch_says_so_at_its_first_write_and_at_its_key_frame() {
+        let disc = FrameKind::Discardable;
         for (mode, channel) in [(Mode::Shadow, "video-bytes"), (Mode::On, "video-deadline")] {
             let mut rig = Rig::new(mode);
             rig.class(C::TurnTcp);
+            rig.declare(true);
             let t0 = rig.t;
             let at = |ms: u64| t0 + Duration::from_millis(ms);
             let (wrote, out) = logged(|| {
@@ -5314,9 +4185,9 @@ mod tests {
                 let mut wrote = vec![rig.wrote_at(at(0), true, 40_000)];
                 // A T3 before the stretch: not its.
                 rig.fake.st().gauges = Some(gauges(3, 5));
-                wrote.push(rig.wrote_at(at(10), false, 800));
+                wrote.push(rig.wrote_at(at(10), disc, 800));
                 rig.fake.st().gauges = Some(gauges(4, 7));
-                wrote.push(rig.wrote_at(at(1_210), false, 900));
+                wrote.push(rig.wrote_at(at(1_210), disc, 900));
                 rig.fake.st().gauges = Some(Gauges {
                     cwnd: 2_456,
                     ..gauges(5, 7)
@@ -5326,14 +4197,15 @@ mod tests {
                 wrote
             });
             let stream = if mode == Mode::On { DL } else { BYTES };
-            let today: Vec<_> = (1..=5).map(|n| Some((stream, n))).collect();
+            let channels = [BYTES, stream, stream, BYTES, BYTES];
+            let today: Vec<_> = channels.into_iter().zip(1..).map(Some).collect();
             assert_eq!(wrote, today, "{mode:?}: the writes as before");
             assert_eq!(out.matches("path wake").count(), 2, "{mode:?}: {out}");
             let wake = wake_line(1_200, ("1", "2"), ("delta", 900, channel), 0);
             assert_eq!(out.matches(&wake).count(), 1, "{wake}{out}");
             let key = format!(
                 "path wake key (FR-148 P4b-5a, D60) session={} delay_ms=300 bytes=40000 \
-                 channel={channel} cwnd=2456 ssthresh=4912 inflight_bytes=2400 pending_bytes=0 \
+                 channel=video-bytes cwnd=2456 ssthresh=4912 inflight_bytes=2400 pending_bytes=0 \
                  ack_delay_ms=37 max_payload=1200 t3_since_wake=1\n",
                 sid()
             );
@@ -5432,31 +4304,33 @@ mod tests {
     /// road: a frame whose chunks take a second or more to hand over (the
     /// stack's queue full on a slow path) leaves no stretch behind it, and the
     /// T3-rtx expiries and fast retransmissions over a stretch are counted
-    /// from that end, not from the road.
+    /// from that end, not from the road. FR-148 P4b-6 — the key frame on
+    /// `video-bytes`, the discardable deltas after it on `video-deadline`.
     #[test]
     fn a_frame_s_own_sends_are_no_still_stretch() {
         let mut rig = Rig::new(Mode::On);
         rig.class(C::TurnTcp);
+        rig.declare(true);
         let t0 = rig.t;
         let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let route = |rig: &mut Rig, ms: u64, keyframe: bool, len: usize| {
-            futures::executor::block_on(rig.lane.route_at(keyframe, len, at(ms), at(ms)))
+        let route = |rig: &mut Rig, ms: u64, kind: FrameKind, len: usize| {
+            futures::executor::block_on(rig.lane.route_at(kind, len, at(ms), at(ms)))
                 .expect("written")
         };
         let ((), out) = logged(|| {
             rig.fake.st().gauges = Some(gauges(1, 1));
             // A key frame of 300 KB whose sends take 1.5 s, a T3 and two
             // fast retransmissions among them; the next frame at once.
-            let key = route(&mut rig, 0, true, 300_000);
+            let key = route(&mut rig, 0, FrameKind::Key, 300_000);
             rig.fake.st().gauges = Some(gauges(2, 3));
             assert!(rig.lane.written_at(&key, true, at(1_500)));
-            let delta = route(&mut rig, 1_510, false, 900);
+            let delta = route(&mut rig, 1_510, FrameKind::Discardable, 900);
             // A T3 among the delta's own sends: before the stretch.
             rig.fake.st().gauges = Some(gauges(3, 3));
             assert!(rig.lane.written_at(&delta, true, at(1_520)));
             // Then 1.2 s with nothing, and a T3 in it.
             rig.fake.st().gauges = Some(gauges(4, 3));
-            let next = route(&mut rig, 2_720, false, 900);
+            let next = route(&mut rig, 2_720, FrameKind::Discardable, 900);
             assert!(rig.lane.written_at(&next, true, at(2_730)));
         });
         assert_eq!(out.matches("path wake").count(), 1, "{out}");
@@ -5566,9 +4440,9 @@ mod tests {
         }
     }
 
-    /// FR-148 P4b-3 — the viewer's `rc:keyframe` and the send tasks ask
-    /// through one gate: the session's, which `AgentPeer::new` registers over
-    /// the flag the pumps poll and hands the control channel's handler.
+    /// FR-148 P4b-3 — the viewer's `rc:keyframe` asks through the session's
+    /// gate, which `AgentPeer::new` registers over the flag the pumps poll and
+    /// hands the control channel's handler (FR-148 P4b-6: its only asker).
     #[test]
     fn the_control_channel_asks_through_the_session_s_gate() {
         let src = peer_rs();
@@ -5593,5 +4467,539 @@ mod tests {
         ] {
             assert_eq!(src.matches(wiring).count(), n, "{wiring}");
         }
+    }
+
+    // FR-148 P4b-6 step 6c (D76) — the lane rule: a frame rides
+    // `video-deadline` only if no frame predicts from it.
+
+    /// FR-148 P4b-6 (R-2, R-4) — every referenced frame rides `video-bytes`,
+    /// whatever carries either end. Under `on`, with the viewer's relay over
+    /// TLS or TCP (`tcp_end=viewer`), the agent's own over TCP, both, or a
+    /// relayed mesh path, and `video-deadline` open, a key frame and the
+    /// deltas after it go on `video-bytes` under the next numbers, nothing is
+    /// marked, and the key frames count on `video-bytes`. `carrier` and
+    /// `tcp_end` stay on the first line as facts, and no line names another
+    /// road. On P4b-3 the session's first frame went on `video-deadline`
+    /// wherever a TCP leg was, and a report mid-session switched it there at a
+    /// key frame.
+    #[test]
+    fn under_on_with_tcp_end_viewer_and_video_deadline_open_a_key_frame_and_the_deltas_after_it_ride_video_bytes()
+     {
+        for (class, relay, off_mesh, end) in [
+            (C::Unknown, Some("tls"), true, "viewer"),
+            (C::Unknown, Some("tcp"), true, "viewer"),
+            (C::TurnUdp, Some("tls"), true, "viewer"),
+            (C::TurnTls, Some("tcp"), true, "both"),
+            (C::TurnTcp, None, true, "agent"),
+            (C::MeshRelay, Some("tls"), false, "agent"),
+            (C::Direct, Some("udp"), true, "none"),
+        ] {
+            let (session, pump, mut rig) = ends(Mode::On);
+            let (wrote, out) = logged(|| {
+                report_and_read(&session, &pump, relay, class, off_mesh);
+                let mut wrote = vec![rig.sent(true, 0, true)];
+                wrote.extend((0..5).map(|_| rig.sent(false, 0, true)));
+                wrote.push(rig.sent(true, 0, true));
+                wrote
+            });
+            let today: Vec<_> = (1..=7).map(|n| Some((BYTES, n))).collect();
+            assert_eq!(wrote, today, "{class:?} {relay:?}: {out}");
+            let first = format!(
+                "video channel: none -> video-bytes (carrier={}, frame_seq=1, held_ms=0, \
+                 dropped=0, tcp_end={end})",
+                class.word()
+            );
+            assert_eq!(out.matches(&first).count(), 1, "{class:?} {relay:?}: {out}");
+            assert_eq!(out.matches(" -> ").count(), 1, "no other road: {out}");
+            assert!(rig.fake.st().marks.is_empty(), "{class:?} {relay:?}");
+            let line = rig.counters.take(None).unwrap();
+            assert_eq!(line.kf_written, (2, 0), "{class:?} {relay:?}");
+        }
+    }
+
+    /// FR-148 P4b-6 — a referenced frame is never dropped for its age, and
+    /// asks for nothing. Under `on`, the carrier TCP and the viewer declared,
+    /// deltas 301 ms, 400 ms and 30 s old and a key frame 5 s old each go on
+    /// `video-bytes` under the next number; no ask reaches the session's
+    /// gate, and the line counts no drop. On P4b-3 a frame on
+    /// `video-deadline` older than D was dropped, and a key frame asked.
+    #[test]
+    fn a_referenced_frame_older_than_d_is_written_and_asks_nothing() {
+        let mut rig = Rig::new(Mode::On);
+        rig.class(C::TurnTcp);
+        rig.declare(true);
+        let (_gate, flag, id) = rig.gated(Some(2_000_000));
+        assert_eq!(rig.key(), Some((BYTES, 1)));
+        for (n, age) in [(2, 301), (3, 400), (4, 30_000)] {
+            assert_eq!(
+                rig.frame(false, age),
+                Some((BYTES, n)),
+                "a delta {age} ms old"
+            );
+        }
+        assert_eq!(
+            rig.frame(true, 5_000),
+            Some((BYTES, 5)),
+            "a key frame 5 s old"
+        );
+        assert_eq!(rig.lane.frame_seq, 5);
+        assert!(!flag.load(Relaxed), "no key frame asked");
+        let n12 = crate::session_telemetry::counters(id);
+        assert_eq!(n12.keyframe_asks(), (0, 0), "no ask reached the gate");
+        assert_eq!(split(id), KeyframeSplit::default());
+        let line = rig.counters.take(None).unwrap();
+        assert_eq!((line.late, line.disc_stale), (0, 0), "nothing dropped");
+    }
+
+    /// FR-148 P4b-6 (R-9) — the declaration. `lanes` is read from every
+    /// `rc:decodestat`, and the newest wins: a number of 2 or more declares,
+    /// and a smaller one, a value that is not a number, or no key at all does
+    /// not. Nothing is kept until a pump under `shadow` or `on` serves the
+    /// session. Through the session's slot, under `on`: a discardable frame
+    /// rides `video-bytes` before any decodestat and after `lanes: 1`,
+    /// `video-deadline` after `lanes: 2`, while the referenced deltas beside
+    /// it stay on `video-bytes`, and `video-bytes` again after a later
+    /// decodestat with no `lanes`. A line says each road the discardable
+    /// frames take, and the line counts each one written whole by its
+    /// channel, from the pump's start.
+    #[test]
+    fn a_discardable_frame_rides_video_deadline_only_after_a_decodestat_with_lanes_2() {
+        use serde_json::json;
+        let slot = ViewerRelayReport::default();
+        slot.note(&lanes(Some(json!(2))));
+        assert!(!slot.declared(), "nothing kept before a pump serves it");
+        slot.keep();
+        assert!(!slot.declared(), "before the first report kept");
+        for (value, want) in [
+            (Some(json!(2)), true),
+            (Some(json!(3)), true),
+            (Some(json!(2.0)), true),
+            (Some(json!(1)), false),
+            (Some(json!(1.5)), false),
+            (Some(json!(0)), false),
+            (Some(json!(-2)), false),
+            (Some(json!("2")), false),
+            (Some(json!(true)), false),
+            (Some(json!(null)), false),
+            (Some(json!([2])), false),
+            (Some(json!({ "lanes": 2 })), false),
+            (None, false),
+        ] {
+            slot.note(&lanes(Some(json!(2))));
+            slot.note(&lanes(value.clone()));
+            assert_eq!(slot.declared(), want, "{value:?}: the newest wins");
+        }
+
+        let (session, pump, mut rig) = ends(Mode::On);
+        pump.note(C::Unknown, true);
+        let report = |value| session.viewer_relay().note(&lanes(value));
+        let disc = FrameKind::Discardable;
+        let (wrote, out) = logged(|| {
+            let mut wrote = vec![rig.sent(true, 0, true), rig.sent(disc, 0, true)];
+            report(Some(json!(1)));
+            wrote.extend([rig.sent(disc, 0, true), rig.sent(false, 0, true)]);
+            report(Some(json!(2)));
+            wrote.extend([
+                rig.sent(disc, 0, true),
+                rig.sent(false, 0, true),
+                rig.sent(disc, 0, true),
+            ]);
+            report(None);
+            wrote.push(rig.sent(disc, 0, true));
+            wrote
+        });
+        assert_eq!(
+            wrote,
+            [
+                Some((BYTES, 1)),
+                Some((BYTES, 2)),
+                Some((BYTES, 3)),
+                Some((BYTES, 4)),
+                Some((DL, 5)),
+                Some((BYTES, 6)),
+                Some((DL, 7)),
+                Some((BYTES, 8)),
+            ],
+            "{out}"
+        );
+        for (from, to, seq, declared) in [
+            ("none", "video-bytes", 2, false),
+            ("video-bytes", "video-deadline", 5, true),
+            ("video-deadline", "video-bytes", 8, false),
+        ] {
+            let road = format!(
+                "video channel: discardable frames {from} -> {to} (carrier=unknown, \
+                 frame_seq={seq}, tcp_end=none) session={} declared={declared} open=true",
+                sid()
+            );
+            assert_eq!(out.matches(&road).count(), 1, "{road}\n{out}");
+        }
+        assert_eq!(out.matches("discardable frames").count(), 3, "{out}");
+        let line = rig.counters.take(None).unwrap();
+        assert_eq!(line.disc_written, (3, 2), "by channel");
+        assert_eq!(line.kf_written, (1, 0));
+    }
+
+    /// FR-148 P4b-6 with D69 — a declared viewer's discardable frame rides
+    /// `video-bytes` while `video-deadline`'s stream is unmarked. The mark is
+    /// tried at each discardable frame that wants the channel, and never at a
+    /// referenced one; its refusal is said once. Once a mark is accepted, the
+    /// next discardable frame rides `video-deadline`, with no key frame asked
+    /// or waited for, and the stream is never marked again.
+    #[test]
+    fn a_discardable_frame_rides_video_bytes_while_video_deadline_is_unmarked() {
+        let mut rig = Rig::new(Mode::On);
+        rig.declare(true);
+        rig.fake.st().mark_ok = false;
+        let (wrote, out) = logged(|| {
+            let mut wrote = vec![rig.key()];
+            wrote.extend((0..4).map(|_| rig.disc(0)));
+            wrote.push(rig.delta());
+            wrote
+        });
+        let refused: Vec<_> = (1..=6).map(|n| Some((BYTES, n))).collect();
+        assert_eq!(wrote, refused, "{out}");
+        assert_eq!(rig.fake.st().marks, [DL; 4], "each discardable frame");
+        assert_eq!(out.matches("was not marked").count(), 1, "{out}");
+        rig.fake.st().mark_ok = true;
+        let (wrote, out) = logged(|| vec![rig.disc(0), rig.delta(), rig.disc(0)]);
+        assert_eq!(wrote, [Some((DL, 7)), Some((BYTES, 8)), Some((DL, 9))]);
+        assert_eq!(rig.fake.st().marks, [DL; 5], "accepted once, then never");
+        let late = out.matches("was marked after it was refused").count();
+        assert_eq!(late, 1, "{out}");
+        let road = "discardable frames video-bytes -> video-deadline (carrier=unknown, \
+                    frame_seq=7, tcp_end=none)";
+        assert_eq!(out.matches(road).count(), 1, "{out}");
+    }
+
+    /// FR-148 P4b-6 — D, on a discardable frame alone, on either road: older
+    /// than 300 ms at its road, from its hand-off, it is dropped whole and its
+    /// number consumed. Nothing is asked, because no frame predicts from it,
+    /// and the line counts it in `late_dropped` and, from the pump's start, in
+    /// `disc_stale`. One `frame_seq` space holds across both roads and every
+    /// drop: over seeds of random frames and ages, a declaration, a
+    /// `video-deadline` and a mark that come and go, every frame takes one
+    /// number, the numbers written rise, every gap is a discardable frame
+    /// older than D, and a referenced frame rides `video-bytes` alone.
+    #[test]
+    fn a_stale_discardable_frame_is_dropped_with_no_ask_its_number_consumed() {
+        for (road, declared) in [(BYTES, false), (DL, true)] {
+            let mut rig = Rig::new(Mode::On);
+            rig.declare(declared);
+            let (_gate, flag, id) = rig.gated(Some(2_000_000));
+            assert_eq!(rig.key(), Some((BYTES, 1)));
+            assert_eq!(rig.disc(300), Some((road, 2)), "{road}: D old is not older");
+            assert_eq!(rig.disc(301), None, "{road}: older than D");
+            assert_eq!(rig.lane.frame_seq, 3, "{road}: its number consumed");
+            assert_eq!(rig.disc(5_000), None, "{road}");
+            assert_eq!(rig.frame(false, 5_000), Some((BYTES, 5)), "{road}");
+            assert_eq!(rig.disc(0), Some((road, 6)), "{road}");
+            assert!(!flag.load(Relaxed), "{road}: nothing asked");
+            let n12 = crate::session_telemetry::counters(id);
+            assert_eq!(
+                n12.keyframe_asks(),
+                (0, 0),
+                "{road}: no ask reached the gate"
+            );
+            let line = rig.counters.take(None).unwrap();
+            assert_eq!((line.late, line.disc_stale), (2, 2), "{road}");
+            let next = rig.counters.take(None).unwrap();
+            assert_eq!(
+                (next.late, next.disc_stale),
+                (0, 2),
+                "{road}: disc_stale runs on"
+            );
+        }
+
+        for seed in [1_u64, 2, 3, 0x0d76, 0x5eed_f00d] {
+            let mut next = draws(seed);
+            let mut rig = Rig::new(Mode::On);
+            let (mut frames, mut written, mut dropped) = (0_u32, Vec::new(), Vec::new());
+            for _ in 0..2_000 {
+                let r = next();
+                {
+                    let mut s = rig.fake.st();
+                    if r.is_multiple_of(50) {
+                        s.declared = !s.declared;
+                    }
+                    if (r >> 8).is_multiple_of(70) {
+                        s.deadline = s.deadline.xor(Some(DL));
+                    }
+                    if (r >> 16).is_multiple_of(90) {
+                        s.mark_ok = !s.mark_ok;
+                    }
+                }
+                let kind = match (r >> 24) % 10 {
+                    0 => FrameKind::Key,
+                    1..=4 => FrameKind::Delta,
+                    _ => FrameKind::Discardable,
+                };
+                let age = (r >> 32) % 600;
+                frames += 1;
+                match rig.frame(kind, age) {
+                    Some(w) => {
+                        let stale = kind == FrameKind::Discardable && age > 300;
+                        assert!(!stale, "seed {seed} frame {frames}: written stale");
+                        assert!(w.0 == BYTES || kind == FrameKind::Discardable, "{seed}");
+                        written.push(w);
+                    }
+                    None => {
+                        assert_eq!(kind, FrameKind::Discardable, "seed {seed} frame {frames}");
+                        assert!(age > 300, "seed {seed} frame {frames}: {age} ms");
+                        dropped.push(frames);
+                    }
+                }
+                assert_eq!(
+                    rig.lane.frame_seq, frames,
+                    "seed {seed}: one number a frame"
+                );
+            }
+            let numbers: Vec<u32> = written.iter().map(|w| w.1).collect();
+            let mut all: Vec<u32> = numbers.iter().chain(&dropped).copied().collect();
+            all.sort_unstable();
+            assert_eq!(all, (1..=frames).collect::<Vec<_>>(), "seed {seed}");
+            assert!(numbers.windows(2).all(|w| w[0] < w[1]), "seed {seed}");
+            assert!(written.iter().any(|w| w.0 == DL), "seed {seed}: both roads");
+            let line = rig.counters.take(None).unwrap();
+            assert_eq!(
+                line.late,
+                dropped.len() as u64,
+                "seed {seed}: each drop counted"
+            );
+            assert_eq!(line.disc_stale, dropped.len() as u64, "seed {seed}");
+        }
+    }
+
+    /// FR-148 P4b-6 (R-4) — the whole-stream switch is retired, so no frame
+    /// is dropped as switching. Under `on`, while the viewer's report and the
+    /// agent's own class move the TCP leg from neither end to the viewer's,
+    /// to both and back, and while the declaration comes and goes and moves
+    /// the discardable frames between the channels, every frame is written
+    /// under the next number, the referenced ones on `video-bytes`; no key
+    /// frame is waited for, the stream is marked once, and no line names a
+    /// switch. On P4b-3 the first frame after the report was dropped while
+    /// the session switched, and every frame after it until a key frame.
+    #[test]
+    fn no_frame_is_dropped_as_switching() {
+        use serde_json::json;
+        let (session, pump, mut rig) = ends(Mode::On);
+        let (wrote, out) = logged(|| {
+            pump.note(C::Direct, true);
+            let mut wrote = vec![rig.key(), rig.delta(), rig.delta()];
+            report_and_read(&session, &pump, Some("tls"), C::Direct, true);
+            wrote.extend([rig.delta(), rig.delta(), rig.disc(0)]);
+            pump.note(C::TurnTcp, true);
+            wrote.extend([rig.delta(), rig.key(), rig.delta()]);
+            session.viewer_relay().note(&lanes(Some(json!(2))));
+            wrote.extend([rig.delta(), rig.disc(0), rig.delta(), rig.disc(0)]);
+            report_and_read(&session, &pump, None, C::Direct, true);
+            wrote.extend([rig.disc(0), rig.delta(), rig.key()]);
+            wrote
+        });
+        let on_deadline = [11, 13];
+        let want: Vec<_> = (1..=16)
+            .map(|n| match on_deadline.contains(&n) {
+                true => Some((DL, n)),
+                false => Some((BYTES, n)),
+            })
+            .collect();
+        assert_eq!(wrote, want, "{out}");
+        assert_eq!(rig.lane.frame_seq, 16);
+        let line = rig.counters.take(None).unwrap();
+        assert_eq!((line.late, line.disc_stale), (0, 0), "nothing dropped");
+        assert_eq!(rig.fake.st().marks, [DL], "marked once");
+        assert!(!out.contains("drained_ms"), "{out}");
+        for gone in [
+            "video channel: video-bytes -> video-deadline",
+            "video channel: video-deadline -> video-bytes",
+        ] {
+            assert!(!out.contains(gone), "{gone}: {out}");
+        }
+    }
+
+    /// FR-148 P4b-6 — a key frame is never discardable, and never rides
+    /// `video-deadline`, under any value of the switch. A record whose flags
+    /// byte has bit 0 is a key frame to the lane, bit 1 or not; bit 1 alone is
+    /// a discardable frame, and neither bit a referenced delta. With the
+    /// carrier TCP at both ends, `video-deadline` open and markable and the
+    /// viewer declared, where a discardable frame rides `video-deadline`
+    /// under `on`, every key frame, older than D or not, goes on
+    /// `video-bytes`, and the ledger's key frames on `video-deadline` stay 0
+    /// (D67's `kf_written.1`, O20's count): 0 by construction.
+    #[test]
+    fn a_key_frame_never_rides_video_deadline_in_any_mode_bit_1_or_not() {
+        use serde_json::json;
+        let kind = |flags: u8| {
+            let mut wire = crate::peer::frame_video_bytes(b"frame", false, 1);
+            wire[4] = flags;
+            FrameKind::of(&wire)
+        };
+        assert_eq!(
+            [0x00, 0x01, 0x02, 0x03].map(kind),
+            [
+                FrameKind::Delta,
+                FrameKind::Key,
+                FrameKind::Discardable,
+                FrameKind::Key
+            ]
+        );
+        for mode in [Mode::Off, Mode::Shadow, Mode::On] {
+            let (session, pump, mut rig) = ends(mode);
+            report_and_read(&session, &pump, Some("tls"), C::TurnTls, true);
+            session.viewer_relay().note(&lanes(Some(json!(2))));
+            let mut wrote = Vec::new();
+            for _ in 0..10 {
+                wrote.push(rig.sent(kind(0x01), 0, true));
+                wrote.push(rig.sent(kind(0x03), 0, true));
+                wrote.push(rig.sent(kind(0x03), 400, true));
+            }
+            let today: Vec<_> = (1..=30).map(|n| Some((BYTES, n))).collect();
+            assert_eq!(wrote, today, "{mode:?}");
+            let disc = match mode {
+                Mode::On => DL,
+                Mode::Off | Mode::Shadow => BYTES,
+            };
+            assert_eq!(rig.sent(kind(0x02), 0, true), Some((disc, 31)), "{mode:?}");
+            match rig.counters.take(None) {
+                None => assert_eq!(mode, Mode::Off),
+                Some(line) => {
+                    assert_eq!(line.kf_written, (30, 0), "{mode:?}");
+                    let one = match mode {
+                        Mode::On => (0, 1),
+                        Mode::Off | Mode::Shadow => (1, 0),
+                    };
+                    assert_eq!(line.disc_written, one, "{mode:?}");
+                    assert_eq!((line.late, line.disc_stale), (0, 0), "{mode:?}");
+                }
+            }
+        }
+    }
+
+    /// FR-148 P4b-6 — `shadow` writes what `off` writes, and logs the roads
+    /// `on` would take. Over one script of key frames, referenced deltas and
+    /// discardable frames, some older than D, a declaration that comes and a
+    /// `video-deadline` that closes, `shadow` and `off` write every frame on
+    /// `video-bytes` under the next number, and neither marks. `shadow`'s
+    /// lines say each road its discardable frames would take under `on`, at
+    /// the first and at each change, as `on`'s own lines say them at the same
+    /// numbers; its `late_dropped` counts the stale drops `on` would make,
+    /// and makes, and its `disc_stale` stays 0: it drops nothing.
+    #[test]
+    fn shadow_writes_what_off_writes_and_logs_the_roads_on_would_take() {
+        use serde_json::json;
+        let run = |mode: Mode| {
+            let (session, pump, mut rig) = ends(mode);
+            pump.note(C::TurnUdp, true);
+            let ((wrote, line), out) = logged(|| {
+                let mut wrote = vec![rig.key(), rig.disc(0), rig.disc(400), rig.delta()];
+                session.viewer_relay().note(&lanes(Some(json!(2))));
+                wrote.extend([rig.disc(0), rig.disc(400), rig.delta(), rig.disc(0)]);
+                rig.fake.st().deadline = None;
+                wrote.extend([rig.disc(0), rig.key()]);
+                (wrote, rig.counters.take(None))
+            });
+            let marks = rig.fake.st().marks.clone();
+            (wrote, line, out, marks)
+        };
+        let today: Vec<_> = (1..=10).map(|n| Some((BYTES, n))).collect();
+        let (off, off_line, off_out, off_marks) = run(Mode::Off);
+        assert_eq!(off, today, "off");
+        assert_eq!(off_line, None, "off: no line");
+        assert_eq!(off_out, "", "off: nothing said");
+        assert!(off_marks.is_empty(), "off: no mark");
+        let (shadow, line, out, marks) = run(Mode::Shadow);
+        assert_eq!(shadow, today, "shadow writes what off writes");
+        assert!(marks.is_empty(), "shadow marks nothing");
+        let roads = [
+            ("none", "video-bytes", 2),
+            ("video-bytes", "video-deadline", 5),
+            ("video-deadline", "video-bytes", 9),
+        ];
+        let road = |tag: &str, (from, to, seq): (&str, &str, u32)| {
+            format!(
+                "video channel{tag}: discardable frames {from} -> {to} (carrier=turn_udp, \
+                 frame_seq={seq}, tcp_end=none)"
+            )
+        };
+        for each in roads {
+            let said = road(" (shadow)", each);
+            assert_eq!(out.matches(&said).count(), 1, "{said}\n{out}");
+        }
+        assert_eq!(out.matches("discardable frames").count(), 3, "{out}");
+        let line = line.expect("a line under shadow");
+        assert_eq!(line.late, 2, "the stale drops on would make");
+        assert_eq!(line.disc_stale, 0, "and none made");
+        assert_eq!(line.disc_written, (0, 0), "no send task told of a write");
+
+        let (on, line, out, marks) = run(Mode::On);
+        assert_eq!(
+            on,
+            [
+                Some((BYTES, 1)),
+                Some((BYTES, 2)),
+                None,
+                Some((BYTES, 4)),
+                Some((DL, 5)),
+                None,
+                Some((BYTES, 7)),
+                Some((DL, 8)),
+                Some((BYTES, 9)),
+                Some((BYTES, 10)),
+            ],
+            "{out}"
+        );
+        assert_eq!(marks, [DL]);
+        for each in roads {
+            let said = road("", each);
+            assert_eq!(out.matches(&said).count(), 1, "{said}\n{out}");
+        }
+        let line = line.expect("a line under on");
+        assert_eq!((line.late, line.disc_stale), (2, 2));
+    }
+
+    /// FR-148 P4b-6 with P4b-4 (D59) — the key frame rule acts only while
+    /// the lane's discardable frames ride `video-deadline`. Under `on` at
+    /// 2 Mbit/s, with the viewer's relay over TLS (`tcp_end=viewer`) and no
+    /// discardable frame, the gate is rc.130's: the viewer's ask 590 ms after
+    /// an 80 KB key frame passes the 500 ms gap, and the key frame it forces
+    /// goes on `video-bytes`. Once a declared viewer's discardable frame rides
+    /// `video-deadline`, the rule acts: the viewer's ask 590 ms after that key
+    /// frame, inside the rule's 1.28 s, is owed, and the first frame after the
+    /// rule's gap opens grants it. On P4b-3 the report alone moved the stream
+    /// and put the gate in the rule's scope.
+    #[test]
+    fn the_key_frame_rule_acts_only_while_discardable_frames_ride_video_deadline() {
+        use serde_json::json;
+        let ms = Duration::from_millis;
+        let (session, pump, mut rig) = ends(Mode::On);
+        let (id, gate) = (pump.session_id, session.gate());
+        rig.fake.st().gate = Some((Arc::clone(&gate), id));
+        rig.counters.note_rate(Some(2_000_000), None);
+        let flag = Arc::clone(&gate.requested);
+        report_and_read(&session, &pump, Some("tls"), C::TurnUdp, true);
+        assert_eq!(rig.sized(true, 0, 80_000), Some((BYTES, 1)));
+        let t0 = rig.t;
+        assert_eq!(gate.gap(), ms(1_280), "80 KB at 2 Mbit/s");
+        rig.deltas_until(t0 + ms(600));
+        assert!(gate.ask_at(id, rig.t), "nothing on video-deadline: 500 ms");
+        assert!(flag.swap(false, Relaxed));
+        assert_eq!(
+            rig.sized(true, 0, 80_000),
+            Some((BYTES, 61)),
+            "the key frame"
+        );
+        let t1 = rig.t;
+        session.viewer_relay().note(&lanes(Some(json!(2))));
+        assert_eq!(rig.disc(0), Some((DL, 62)));
+        rig.deltas_until(t1 + ms(600));
+        assert!(!gate.ask_at(id, rig.t), "inside the rule's 1.28 s");
+        assert!(gate.state.lock().unwrap().real.owed.is_some(), "owed");
+        assert_eq!(split(id).refused_rule, 1);
+        while !flag.load(Relaxed) {
+            assert!(rig.delta().is_some());
+            assert!(rig.t < t1 + ms(3_000), "never granted");
+        }
+        assert_eq!(rig.t - t1, ms(1_280), "granted once the rule's gap opens");
+        assert_eq!(split(id).owed_granted, 1);
     }
 }
