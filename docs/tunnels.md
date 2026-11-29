@@ -1328,7 +1328,7 @@ one still in setup, and one whose exit holds no window take today's path.
 **The window.** Fleet reads the scope once per hello for both windows (`resume_hello`,
 `crates/modules/fleet/src/resume_scope.rs:380`; `windows_for`, `:447`) and sends
 `rc:agent.tunnel_resume_window {secs}` right after FR-138's `rc:agent.resume_window`
-(`crates/modules/fleet/src/socket.rs:287`), only to a connection that advertises the verb. Each connection holds its
+(`crates/modules/fleet/src/socket.rs:291`), only to a connection that advertises the verb. Each connection holds its
 window in a cell (`TunnelWindow`, `crates/core/src/agent_socket.rs:105`), shared by its context and the hub's entry. A
 scope change sets the cell and tells the device again (`reannounce_tunnel`, `resume_scope.rs:474`;
 `Hub::announce_tunnel_window`, `crates/modules/fleet/src/hub/resume.rs:400`), and a teardown reads its own

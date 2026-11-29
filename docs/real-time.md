@@ -1077,15 +1077,15 @@ A registration that a rotation ended closes with
   [tunnels.md](tunnels.md#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)).
 - Each agent's control socket (`/ws?role=agent`) has its own writer on the server, with
   a bounded queue in front of it (#4675, core's writer with no Ping period,
-  `crates/modules/fleet/src/socket.rs:355-359`). The pump puts each of the Hub's
+  `crates/modules/fleet/src/socket.rs:376-380`). The pump puts each of the Hub's
   messages to the device on the queue and returns, and the writer sends it
-  (`pump_server_messages`, `:1487`); a device's Ping gets its Pong through the queue.
+  (`pump_server_messages`, `:1513`); a device's Ping gets its Pong through the queue.
   The queue holds 64 messages, as many as the Hub's channel to a device
   (`SERVER_TX_CAPACITY`, `crates/modules/fleet/src/hub.rs:46`), and 16 MiB. A full
   queue drops the message, as a full channel to a device does, and the socket stays;
   one WARN a second at most counts the drops (`agent WS queue full: messages dropped`,
   with `dropped`). Each write has a send deadline of 30 s plus its size at 32 KiB/s
-  (`AGENT_SOCKET_SEND_DEADLINE`, `AGENT_SOCKET_SEND_FLOOR`, `socket.rs:1457`, `:1468`),
+  (`AGENT_SOCKET_SEND_DEADLINE`, `AGENT_SOCKET_SEND_FLOOR`, `socket.rs:1483`, `:1494`),
   so the netmap a large organisation sends at each join, several MB, gets the time a
   slow link needs. A write that misses it ends the socket as a lost link
   (`cause=send_deadline`, [below](#how-an-agent-socket-ended-3517)), and the device
