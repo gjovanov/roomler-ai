@@ -876,6 +876,21 @@ hour is two, because each pod's budget is its own.
 roles, buckets and field lists and compares them with the document a pod writes. A field
 renamed on one side alone fails it, and so does a bucket whose top moved.
 
-**Not read on production yet.** Before the first read it gets one rehearsal on a throwaway
-`mongo:7`, seeded with `--fixtures` and pointed at by `SOCKETS_URI` and `SOCKETS_DB`, as §9's
-reader had.
+**Rehearsed, and not read on production yet.** On 2026-11-29 the reader ran once against a
+throwaway `mongo:7` (server 7.0.31) on a host of its own, seeded with `--fixtures` and pointed
+at by `SOCKETS_URI` and `SOCKETS_DB`, as §9's reader had been. The seed's database had the
+one index the pods give the collection (`ts`, with the 90-day expiry).
+
+| What was read | What the real server gave |
+|---|---|
+| the default window | `est-records 6`, a window of 168 h, and every line of `--want` (18 lines) |
+| the same with `SOCKETS_HOURS=1` | every line of `--want-hours` (26 lines) |
+| a window that holds no record | `records 0 from 0 pod(s)` and `NO RECORD in the window`, and no role line |
+| a window of 40 days | refused with `the window is over 31 days` before the server was asked anything |
+| the seed in a collection with no index | the server refused the read at the hint (`hint provided does not correspond to an existing index`), and nothing was folded |
+| a window of 10 001 records | `est-records 10001`, then `STOPPED the window holds over 10000 records`, and nothing folded |
+| the seed plus one record of `v: 2` | `STOPPED 1 record(s) of another shape (v=2)`, and no role line |
+
+The first read of production comes after a roll carries the count and one hour of the clock
+has ended on each pod. A change to the reader's query or to the record's shape owes a new
+rehearsal first.
