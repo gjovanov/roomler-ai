@@ -1095,8 +1095,8 @@ pub struct RcSettings {
     /// #2267 — a removal tells a CONNECTED device at once: the kick queues
     /// `rc:goodbye AgentDeleted` on its socket, and its daemon stops as it
     /// would at its next connection. Default **true**. `false` is the kill
-    /// switch: the kick only takes the device out of the hub, and the device
-    /// keeps its socket until something else drops it, as before #2267.
+    /// switch: the device is not told. Either way the server ends the
+    /// device's control socket within 5 s of the kick (#4670).
     /// Env: `ROOMLER__RC__REMOVAL_GOODBYE`.
     #[serde(default = "default_true")]
     pub removal_goodbye: bool,

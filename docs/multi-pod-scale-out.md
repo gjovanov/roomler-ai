@@ -229,12 +229,12 @@ When the viewer's socket is on one pod and the device's on the other, the sessio
 of the device's pod. The viewer's pod keeps only the socket's route: the owner pods it relayed a
 frame to that they took (`remote_rc_conns`, recorded at `crates/modules/remote/src/relay.rs:500-504`).
 A hub answers the terminate of a session it does not hold with `Ok`, on purpose, because the agent's
-teardown races rely on it (`crates/modules/fleet/src/hub.rs:3753-3760`). So a viewer's
+teardown races rely on it (`crates/modules/fleet/src/hub.rs:3786-3793`). So a viewer's
 `rc:terminate` never errs on its own pod. The session-scoped relay forwards only a frame that missed
 there with `SessionNotFound` (`crates/modules/remote/src/controller.rs:415-423`), so it never sees a
 hang-up either. Before #4042, nothing else carried the hang-up at the window's default of 0. The
 device was not told, and the session lived on until the socket closed or the device gave up on its
-peer. The same tab's next Connect was coalesced back into it (`hub.rs:1737`). With the window on,
+peer. The same tab's next Connect was coalesced back into it (`hub.rs:1770`). With the window on,
 the `controller_terminate` event carried it.
 
 The controller's dispatch is now `relay::dispatch` (`relay.rs:871`, called at `controller.rs:271`).
@@ -278,7 +278,7 @@ How each kind of hang-up reaches the pod that holds the session:
 | The viewer's pod dies without a word | the owner pod's janitor: every 60 s it asks the origin pod about each proxy quiet for 120 s (`rc.conn_alive`, judged by `probe_verdict`, `relay.rs:714`). It reaps a proxy whose socket is gone, or whose pod does not answer, as a close does. It never reaps while the socket lives | as a close | as a close |
 | The device ends it | the device's pod ends it, and the proxy's pump tells the viewer | the same | the same |
 | An admin ends it (`POST …/session/{id}/terminate`) | the local hub, and the ctrl lane's `terminate` (published at `crates/modules/remote/src/routes.rs:136`), which a pod applies to a session of that org it holds (`ctrl.rs:108`) | the same | the row is written first (`admin_end`, `row_end.rs:141`) |
-| Another member's `rc:terminate` of a session that is not theirs, from a socket whose route names that pod | relayed as the viewer's | refused there by the party check (`check_session_party`, `hub.rs:3495`). The refusal reaches the sender as on one pod (`rc:error`, `session_id` null), and the session stays live | the same: the row names another person, so `controller_end` writes and publishes nothing |
+| Another member's `rc:terminate` of a session that is not theirs, from a socket whose route names that pod | relayed as the viewer's | refused there by the party check (`check_session_party`, `hub.rs:3528`). The refusal reaches the sender as on one pod (`rc:error`, `session_id` null), and the session stays live | the same: the row names another person, so `controller_end` writes and publishes nothing |
 
 An external viewer's `rc:terminate` takes the same dispatch. `extauth::intercept` takes only
 `rc:extauth.*` frames (`crates/modules/remote/src/extauth.rs:1466`), and the extauth relay records
