@@ -11097,6 +11097,129 @@ mod tests {
         }
     }
 
+    /// What the fleet census (`scripts/peer-close-census.cjs`) names by
+    /// `name`: the words between quotes on that line, or on the lines of the
+    /// block it opens. The census reads the daemon's lines from every upload,
+    /// so a message reworded here alone, a field renamed, or an exit moved
+    /// into or out of the waits would leave it counting nothing, or counting
+    /// on the wrong side. The three tests below hold it to this file.
+    fn census_names(name: &str) -> Vec<String> {
+        let census = include_str!("../../../scripts/peer-close-census.cjs");
+        let start = format!("const {name} = ");
+        let mut lines = census
+            .lines()
+            .skip_while(|line| !line.starts_with(start.as_str()));
+        let first = lines
+            .next()
+            .unwrap_or_else(|| panic!("the census names {name}"));
+        let block: Vec<&str> = if first.ends_with('{') {
+            lines.take_while(|line| *line != "};").collect()
+        } else {
+            vec![first]
+        };
+        block
+            .iter()
+            .flat_map(|line| line.split('\'').skip(1).step_by(2))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The census counts a slow sweep as a wait by design by the `exit` its
+    /// line names: the exits whose closes are not sent off together.
+    #[test]
+    fn the_census_names_the_exits_whose_sweep_waits_by_design() {
+        let mut reads = census_names("WAITS_BY_DESIGN");
+        reads.sort_unstable();
+        let mut waits: Vec<String> = ConnExit::ALL
+            .iter()
+            .filter(|exit| tunnel_sweep_at(**exit) != TunnelSweep::Together)
+            .map(|exit| exit.label().to_string())
+            .collect();
+        waits.sort_unstable();
+        assert_eq!(reads, waits);
+        // The net under the exits (#4592) sweeps together, under a word that
+        // is no exit's: a slow sweep of its own must not read as a wait.
+        assert!(
+            !reads.iter().any(|name| name.as_str() == STRANDED_SWEEP),
+            "{reads:?}"
+        );
+    }
+
+    /// The census finds a line by how its message starts. Every line it looks
+    /// for starts a message that this file, or the close's own
+    /// (`peer_close`), writes outside its tests.
+    #[test]
+    fn the_census_looks_for_lines_the_daemon_writes() {
+        let kinds = census_names("KINDS");
+        assert_eq!(kinds.len(), 10, "the census's lines: {kinds:?}");
+        let shipped = |source: &'static str| source.split("mod tests {").next().unwrap_or_default();
+        let written = [
+            shipped(include_str!("signaling.rs")),
+            shipped(include_str!("peer_close.rs")),
+        ];
+        for phrase in &kinds {
+            let starts = format!("\"{phrase}");
+            assert!(
+                written
+                    .iter()
+                    .any(|source| source.contains(starts.as_str())),
+                "no message starts with {phrase:?}"
+            );
+        }
+        for line in [TUNNELS_TORN_DOWN, CLOSE_OVERRAN] {
+            assert!(kinds.iter().any(|phrase| phrase.as_str() == line), "{line}");
+        }
+        // The line of the net (#4592) is longer than the 64 characters a line
+        // leaves the server with, so the census knows it by a shorter start.
+        assert!(
+            kinds
+                .iter()
+                .any(|phrase| TUNNELS_STRANDED.starts_with(phrase.as_str())),
+            "{TUNNELS_STRANDED}"
+        );
+    }
+
+    /// A sweep that met a slow close writes both of its lines with the reason
+    /// and the fields the census reads them by, and the net under the exits
+    /// (#4592) writes its line with its two counts.
+    #[tokio::test(start_paused = true)]
+    async fn the_census_reads_a_sweep_by_the_fields_its_lines_carry() {
+        let logs = Logged::start();
+        let (mut peers, _closes) = slow_tunnel_peers(1, PEER_CLOSE_BUDGET * 2);
+        close_all_tunnel_peers(&mut peers, ConnExit::Shutdown).await;
+        let fields = census_names("FIELDS");
+        let carries = |line: &str, names: &[&str]| {
+            names.iter().all(|name| {
+                fields.iter().any(|field| field.as_str() == *name)
+                    && line.contains(format!("{name}=").as_str())
+            })
+        };
+        let torn_down = logs.lines_with(TUNNELS_TORN_DOWN);
+        assert_eq!(torn_down.len(), 1, "{torn_down:?}");
+        assert!(
+            carries(&torn_down[0], &["count", "exit", "took_ms"]),
+            "{torn_down:?}"
+        );
+        let overran = logs.lines_with(CLOSE_OVERRAN);
+        assert_eq!(overran.len(), 1, "{overran:?}");
+        assert!(
+            carries(&overran[0], &["session", "why", "budget_ms"]),
+            "{overran:?}"
+        );
+        let why = census_names("SWEEP_WHY");
+        assert!(
+            overran[0].contains(format!("why=\"{}\"", why[0]).as_str()),
+            "{overran:?}"
+        );
+
+        let (mut left, _left_closes) = slow_tunnel_peers(1, Duration::from_millis(10));
+        let mut quic = TunnelQuicPeers::new();
+        close_stranded_tunnel_peers(&mut left, &mut quic, "tenant").await;
+        let stranded = logs.lines_with(TUNNELS_STRANDED);
+        assert_eq!(stranded.len(), 1, "{stranded:?}");
+        assert!(carries(&stranded[0], &["webrtc", "quic"]), "{stranded:?}");
+    }
+
     /// An agent that serves no tunnel: no work, no line and no wait, at any
     /// exit.
     #[tokio::test(start_paused = true)]
