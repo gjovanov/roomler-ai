@@ -5027,7 +5027,7 @@ Which way the connection ends decides (`ConnExit::kind`, `agents/roomlerd/src/se
 | `rc:goodbye`: deleted, refused, displaced | close | `Goodbye` |
 | FR-40's key rotation | close | `KeyRotated` |
 | a hand-over: the old socket stayed silent after a network change, and the next connection starts on the replacement dialled beside it (FR-22 P5b, §12.1.8) | kept, and closed once it leaves `Connected` | `Handover` |
-| the token is refused at the next dial (`AuthRejected`) | close, kept ones included | `agents/roomlerd/src/signaling.rs:1446` |
+| the token is refused at the next dial (`AuthRejected`) | close, kept ones included | `agents/roomlerd/src/signaling.rs:1450` |
 
 A session is never kept when it was built with no link: an external one (FR-52, D3), one built while the switch was
 off, or a delegated session a GUI worker serves on its own table (an older worker's, §11.16.1). Those close at every
@@ -6794,7 +6794,7 @@ race writes, field by field, is in
 
 **What starts a race.** A MAJOR network change, as the network monitor reports
 it (`next_major_netchange`, `agents/roomlerd/src/signaling.rs:575`; the arm,
-`:2744`). The loop pings the old socket at once and judges it in two windows of
+`:2748`). The loop pings the old socket at once and judges it in two windows of
 10 s (`WS_NETCHANGE_PROBE_DEADLINE`, `:526`; `WS_NETCHANGE_PROBE_STRIKES`,
 `:529`), at every level, as before Part 5. Where both sides say `shadow` or
 more, a race starts beside that probe (`Handover::probe`,
@@ -6804,7 +6804,7 @@ on it, so the server registers nothing (`dial_replacement`, `:595`). `T` is the
 dial's time. The loop never waits on the race. One race runs at a time for a
 loop, none starts within 60 s of the last one's start (`probe_under`, `:1091`),
 and a probe already in flight covers a second change
-(`agents/roomlerd/src/signaling.rs:2756`).
+(`agents/roomlerd/src/signaling.rs:2760`).
 
 **How far it goes.** Each side says a level, and the device does the lower of
 the two (`Level::both`, `crates/remote_control/src/handover.rs:61`). Both
@@ -6855,14 +6855,14 @@ sequenceDiagram
 
 | Step | Where |
 |---|---|
-| The probe's ping carries a stamp, so the race tells its pong from that of a keepalive sent before the change | `agents/roomlerd/src/signaling.rs:2760` |
-| The race starts. Its dial keeps the socket only where the race may hand over: both sides at `act`, this connection's window open, and no hold | `agents/roomlerd/src/signaling.rs:2783`; `probe_under`, `agents/roomlerd/src/handover.rs:1152` |
+| The probe's ping carries a stamp, so the race tells its pong from that of a keepalive sent before the change | `agents/roomlerd/src/signaling.rs:2764` |
+| The race starts. Its dial keeps the socket only where the race may hand over: both sides at `act`, this connection's window open, and no hold | `agents/roomlerd/src/signaling.rs:2787`; `probe_under`, `agents/roomlerd/src/handover.rs:1152` |
 | The upgrade answers, the rule's moment is inside the window and the old socket has said nothing: the replacement waits for that moment, and is offered then | `race`, `agents/roomlerd/src/handover.rs:501`, `:508` |
-| The loop waits for an offer only while a race may make one | `Handover::may_offer`, `agents/roomlerd/src/handover.rs:1005`; the arm, `agents/roomlerd/src/signaling.rs:2800` |
-| The last look: one poll of the old socket. A frame it finds is kept for the arm that reads the socket | `last_look`, `agents/roomlerd/src/signaling.rs:7313`, called at `:2806` |
-| The take: the look after starts, the connection ends by `Handover`, the tunnel peers are swept, and `connect_once` returns the replacement | `Handover::took`, `agents/roomlerd/src/handover.rs:1032`; `agents/roomlerd/src/signaling.rs:2836-2840` |
-| No outage stamp, no ladder, no wait and no dial: the backoff is 1 s, and the replacement is kept for the next connection | the `HandedOver` arm, `agents/roomlerd/src/signaling.rs:1662` |
-| The next connection starts on the replacement and says the ordinary hello, with the kept sessions | `connect_once`, `agents/roomlerd/src/signaling.rs:1992`; the hello, `:2168` |
+| The loop waits for an offer only while a race may make one | `Handover::may_offer`, `agents/roomlerd/src/handover.rs:1005`; the arm, `agents/roomlerd/src/signaling.rs:2804` |
+| The last look: one poll of the old socket. A frame it finds is its answer, and is kept for the arm that reads the socket. A socket that is closing, has ended or has failed is no answer, and the replacement is taken. The poll runs outside the task's cooperative budget, so a spent budget does not read as silence | `last_look`, `agents/roomlerd/src/signaling.rs:7323`, called at `:2810`; `answers`, `:7330` |
+| The take: the look after starts, the connection ends by `Handover`, the tunnel peers are swept, and `connect_once` returns the replacement | `Handover::took`, `agents/roomlerd/src/handover.rs:1032`; `agents/roomlerd/src/signaling.rs:2842-2846` |
+| No outage stamp, no ladder, no wait and no dial: the backoff is 1 s, and the replacement is kept for the next connection | the `HandedOver` arm, `agents/roomlerd/src/signaling.rs:1666` |
+| The next connection starts on the replacement and says the ordinary hello, with the kept sessions | `connect_once`, `agents/roomlerd/src/signaling.rs:1996`; the hello, `:2172` |
 | The server replaces the old connection: `rc:goodbye ReplacedByNewerConnection` to it and its handler cancelled as `replaced`, the sessions the hello claims spared, and a request still waiting for consent pushed again | `crates/modules/fleet/src/hub.rs:1118`, `:1133`, `:1167`, `:1187-1209`, `:1210` |
 | The look after reads the old socket until 15 s past the rule's moment, and acts on nothing it reads | `look_after`, `agents/roomlerd/src/handover.rs:697` |
 | The record, and a wrong hand-over counted toward the hold | `Handover::finished`, `agents/roomlerd/src/handover.rs:1244` |
@@ -6899,15 +6899,15 @@ for a hand-over and that did none says why in its record's `why` (`Record::why`,
 | Case | The record | Where |
 |---|---|---|
 | either side at `off`: the device's key, a server that said nothing, a level word the device does not know, or a hello said with the key at `off` | none: no race starts | `probe_under`, `agents/roomlerd/src/handover.rs:1109` |
-| a race of this loop still running, the last one started under 60 s ago, or a probe already in flight | none: no race starts | `agents/roomlerd/src/handover.rs:1112`, `:1119`; `agents/roomlerd/src/signaling.rs:2756` |
+| a race of this loop still running, the last one started under 60 s ago, or a probe already in flight | none: no race starts | `agents/roomlerd/src/handover.rs:1112`, `:1119`; `agents/roomlerd/src/signaling.rs:2760` |
 | a loop that speaks to no fleet server: a GUI worker's, on the stand-in control plane | none: no verb and no race | `Handover::never`, `agents/roomlerd/src/handover.rs:874` |
 | the dial failed, or ran out of its 10 s | `dial=failed` or `dial=timeout`, `handover=false` | `Facts::record`, `agents/roomlerd/src/handover.rs:275` |
 | the rule's moment past the first window: `T` over 5 s | `handover=false`, with `at_ms` past 10 000 | `Facts::record`, `agents/roomlerd/src/handover.rs:282` |
 | the old socket spoke, or its connection ended, before the rule's moment | `handover=false`, and the replacement goes unused at once | `Facts::record`, `agents/roomlerd/src/handover.rs:287`; `race`, `:487-492` |
 | this loop's hand-overs are held | `why=held`: the race ran as at `shadow` | `probe_under`, `agents/roomlerd/src/handover.rs:1131` |
-| the connection keeps no session through its loss: its window is not open, at the probe or at the offer | `why=no_window` | `probe_under`, `agents/roomlerd/src/handover.rs:1133`; `agents/roomlerd/src/signaling.rs:2812` |
-| the old socket spoke after the rule's look and before the take: a frame ready at the last look, the probe answered by then, or a frame that took the offer back | `why=answered` | `agents/roomlerd/src/signaling.rs:2807`; `Handover::frame`, `agents/roomlerd/src/handover.rs:952`; `Handover::offer`, `:1201` |
-| the device's token changed after the dial | `why=token` | `agents/roomlerd/src/signaling.rs:2814` |
+| the connection keeps no session through its loss: its window is not open, at the probe or at the offer | `why=no_window` | `probe_under`, `agents/roomlerd/src/handover.rs:1133`; `agents/roomlerd/src/signaling.rs:2816` |
+| the old socket spoke after the rule's look and before the take: a frame ready at the last look, the probe answered by then, or a frame that took the offer back | `why=answered` | `agents/roomlerd/src/signaling.rs:2811`; `Handover::frame`, `agents/roomlerd/src/handover.rs:952`; `Handover::offer`, `:1201` |
+| the device's token changed after the dial | `why=token` | `agents/roomlerd/src/signaling.rs:2818` |
 | the connection ended first | `why=ended` | `Handover::ended`, `agents/roomlerd/src/handover.rs:985`; `Handover::offer`, `:1202` |
 | the loop never came for the replacement | `why=untaken` | `Handover::withdraw`, `agents/roomlerd/src/handover.rs:1231`; `why_not`, `:863` |
 
@@ -6962,24 +6962,25 @@ and a dial. Beyond that:
 
 - The device's tunnel peers over WebRTC data channels close, as at every end of
   a control connection: together, off the loop (`TunnelSweep::Together`,
-  `agents/roomlerd/src/signaling.rs:6936`; [tunnels.md](tunnels.md#a-control-connections-end-closes-its-tunnel-peers-off-the-loop-and-waits-only-where-the-process-may-end-fr-22-p5-0)).
+  `agents/roomlerd/src/signaling.rs:6942`; [tunnels.md](tunnels.md#a-control-connections-end-closes-its-tunnel-peers-off-the-loop-and-waits-only-where-the-process-may-end-fr-22-p5-0)).
   Its QUIC tunnel peers are parked for the next connection where R3's switch is
   on, and closed where it is off, its default (`park_survived_quic_peers`,
-  `:7269`).
+  `:7275`).
 - What the server sent on the old socket after the take is read by the look
   after only, and dropped. A request still waiting for consent is pushed again
   at the new registration (`crates/modules/fleet/src/hub.rs:1210`).
 - A hello on the replacement that fails falls into the ordinary redial ladder,
   from 1 s: the `HandedOver` arm left the backoff there
-  (`agents/roomlerd/src/signaling.rs:1669`).
+  (`agents/roomlerd/src/signaling.rs:1673`).
 - A computer that is going to sleep sends a socket a hand-over left away unused,
   before any hello: a hello would erase the sleep notice, as a dial would
-  (`agents/roomlerd/src/signaling.rs:1353-1357`).
+  (`agents/roomlerd/src/signaling.rs:1357-1361`). A daemon that is stopping sends
+  it away the same way (`:1340-1343`).
 
 **What a hand-over needs.** Both sides at `act`, a race the rule decides for,
 and a connection that keeps its sessions through its loss: FR-138's resume
 window open on this connection (§11.16), read at the probe
-(`agents/roomlerd/src/signaling.rs:2785`) and again at the offer (`:2812`). The
+(`agents/roomlerd/src/signaling.rs:2789`) and again at the offer (`:2816`). The
 exit `handover` then keeps the sessions as every network-change exit does: kept,
 and closed once their own connection leaves `Connected`
 (`ConnExit::Handover`, `agents/roomlerd/src/session_table.rs:178`; its kind,
@@ -7002,7 +7003,10 @@ among them
 `a_silent_socket_hands_over_to_its_replacement`,
 `the_servers_goodbye_after_a_hand_over_is_recorded_and_not_counted`,
 `three_wrong_hand_overs_inside_ten_minutes_start_a_hold` and
-`a_loop_whose_hand_overs_were_wrong_is_held_and_then_let_go`. The integration
+`a_loop_whose_hand_overs_were_wrong_is_held_and_then_let_go`. The last look has
+two of its own in `agents/roomlerd/src/signaling.rs`, on a real socket:
+`a_frame_is_an_answer_and_a_closing_socket_is_none` and
+`a_last_look_reads_a_ready_frame_on_a_spent_budget`. The integration
 suite runs the real daemon against the real server through a relay that cuts
 the way up of the sockets open at the change while the server's frames still
 arrive (`crates/tests/src/agent_handover_tests.rs`):
@@ -7011,7 +7015,7 @@ arrive (`crates/tests/src/agent_handover_tests.rs`):
 `signaling::simulate::major_netchange(tenant, summary)`
 (`agents/roomlerd/src/signaling.rs:621`). Only a build with no network monitor,
 one without the overlay features as the integration suite builds the daemon,
-listens there (`:2450`). A shipped daemon has the monitor and never does, and
+listens there (`:2454`). A shipped daemon has the monitor and never does, and
 the call answers how many connections listened, so a test on such a build fails
 instead of passing on nothing. No host has run the hand-over yet: the read on
 a corporate laptop whose default route moves, RED at `shadow` and GREEN at

@@ -1086,7 +1086,7 @@ When the network monitor reports a MAJOR change (the default route moved or addr
 vanished, as when a VPN comes up or goes away), the loop does not wait for its keepalive to
 learn whether the control socket survived it. It pings at once and reads the answer at two
 ticks of 10 s (`WS_NETCHANGE_PROBE_DEADLINE`, `agents/roomlerd/src/signaling.rs:526`;
-the arm, `:2744`). A frame since the ping keeps the socket. A first silent tick
+the arm, `:2748`). A frame since the ping keeps the socket. A first silent tick
 pings again, and a second ends the connection as `netchange_probe`, about 20 s after the
 change. The two windows are deliberate: behind a throttling VPN a healthy socket answers in
 6 to 15 s, and the first cut, one window of 5 s, cycled working sockets all over such a
@@ -1147,14 +1147,14 @@ it what it sees and goes on: the probe, each first frame, the connection's end, 
 
 | Step | Code |
 |---|---|
-| The hello says `ws-handover`, unless the device's key says `off` | `Handover::began` (`agents/roomlerd/src/handover.rs:907`), read once per connection (`agents/roomlerd/src/signaling.rs:2103`) |
-| The server's word arrives, silence is `off`, and a word the hello did not ask for is not stored | the `rc:agent.handover` arm (`agents/roomlerd/src/signaling.rs:5442`), `Handover::server_said` (`agents/roomlerd/src/handover.rs:917`) |
-| The probe starts a race where both say `shadow` or more | the MAJOR arm (`agents/roomlerd/src/signaling.rs:2783`), `Handover::probe` (`agents/roomlerd/src/handover.rs:1078`) |
+| The hello says `ws-handover`, unless the device's key says `off` | `Handover::began` (`agents/roomlerd/src/handover.rs:907`), read once per connection (`agents/roomlerd/src/signaling.rs:2107`) |
+| The server's word arrives, silence is `off`, and a word the hello did not ask for is not stored | the `rc:agent.handover` arm (`agents/roomlerd/src/signaling.rs:5448`), `Handover::server_said` (`agents/roomlerd/src/handover.rs:917`) |
+| The probe starts a race where both say `shadow` or more | the MAJOR arm (`agents/roomlerd/src/signaling.rs:2787`), `Handover::probe` (`agents/roomlerd/src/handover.rs:1078`) |
 | The old socket's first frame, and its first pong that answers the probe's own ping | `Handover::frame` (`agents/roomlerd/src/handover.rs:952`), at the loop's four receive arms |
-| The connection's end, stamped when its exit is named | `SessionTable::end_connection` (`agents/roomlerd/src/session_table.rs:1641`), taken by `run` (`agents/roomlerd/src/signaling.rs:1410`) |
+| The connection's end, stamped when its exit is named | `SessionTable::end_connection` (`agents/roomlerd/src/session_table.rs:1641`), taken by `run` (`agents/roomlerd/src/signaling.rs:1414`) |
 | The replacement's dial and its goodbye | `dial_replacement` (`agents/roomlerd/src/handover.rs:595`), `close_unused` (`:627`) |
 | The race on the clock, and the verdict | `race` (`agents/roomlerd/src/handover.rs:440`), `Facts::record` (`:270`) |
-| At `act`: the offer, the loop's last look at its socket, and its take or its no | the offer arm (`agents/roomlerd/src/signaling.rs:2800`), `Handover::took` (`agents/roomlerd/src/handover.rs:1032`), `Handover::declined` (`:1059`) |
+| At `act`: the offer, the loop's last look at its socket, and its take or its no | the offer arm (`agents/roomlerd/src/signaling.rs:2804`), `Handover::took` (`agents/roomlerd/src/handover.rs:1032`), `Handover::declined` (`:1059`) |
 | After a take: the old socket read for what it says, and acted on by nothing | `look_after` (`agents/roomlerd/src/handover.rs:697`) |
 | A wrong hand-over counted, and the hold | `Handover::finished` (`agents/roomlerd/src/handover.rs:1244`), `State::wrong_at` (`:815`) |
 
@@ -1321,7 +1321,7 @@ flowchart LR
 | `cause` | its fields | what ended the socket |
 |---|---|---|
 | `close` | `code`, `reason` (quoted) | the device sent a close frame with a status code |
-| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2486`) |
+| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2490`) |
 | `error` | `kind`, `error` (quoted) | the read failed; `kind` below |
 | `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:610`). The check runs on a tick, so `elapsed_s` reads past the deadline |
 | `cancelled` | `by` | the Hub cancelled the loop; `by` below |

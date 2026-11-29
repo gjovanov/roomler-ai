@@ -1036,7 +1036,7 @@ twice on one socket, then once more past a refusal, then closes it.
 A WebRTC tunnel peer is welded to the control connection it was offered on: its flows
 signal over that socket. So when the connection ends, by any of its eighteen exits, the
 sweep closes every one of them (`close_all_tunnel_peers`,
-`agents/roomlerd/src/signaling.rs:6960`). A QUIC peer is not part of this: its close is
+`agents/roomlerd/src/signaling.rs:6966`). A QUIC peer is not part of this: its close is
 synchronous, and it may be parked instead.
 
 Before FR-22 P5-0 the sweep closed the peers **in turn**, and the loop waited for each,
@@ -1046,8 +1046,8 @@ the device stayed unreachable for up to N × 5 s more than its network required:
 remote-desktop viewer as for everything else that reaches it through its control socket.
 
 Since P5-0 the closes run on tasks of their own, and each exit gets one of three sweeps
-(`TunnelSweep`, `agents/roomlerd/src/signaling.rs:6885`; the rule is `tunnel_sweep_at`,
-`:6918`, a match with no wildcard arm, so an exit added later does not compile until it
+(`TunnelSweep`, `agents/roomlerd/src/signaling.rs:6891`; the rule is `tunnel_sweep_at`,
+`:6924`, a match with no wildcard arm, so an exit added later does not compile until it
 is placed):
 
 | Sweep | Exits | The closes | The loop |
@@ -1078,11 +1078,11 @@ flowchart LR
 **A hand-over** (FR-22 P5b,
 [remote-control.md §12.1.8](remote-control.md#1218-the-control-sockets-hand-over-after-a-network-change-fr-22-part-5))
 ends the connection too, by the exit `handover`, whose sweep is `Together`
-(`agents/roomlerd/src/signaling.rs:6936`). Its WebRTC tunnel peers close at the take
-(`:2838`), although the next connection needs no dial: it starts on the replacement socket
+(`agents/roomlerd/src/signaling.rs:6942`). Its WebRTC tunnel peers close at the take
+(`:2844`), although the next connection needs no dial: it starts on the replacement socket
 that is already open. Its QUIC peers are parked for that connection where R3's switch,
-`ROOMLERD_TUNNEL_PEERS_SURVIVE_REATTACH`, is on (`tunnel_peers_survive_enabled`, `:7212`),
-and closed where it is off, its default (`park_survived_quic_peers`, called at `:2839`).
+`ROOMLERD_TUNNEL_PEERS_SURVIVE_REATTACH`, is on (`tunnel_peers_survive_enabled`, `:7218`),
+and closed where it is off, its default (`park_survived_quic_peers`, called at `:2845`).
 
 **Why two exits still wait, and where that wait holds.** A shutdown ends the process,
 and so does a goodbye that removes the primary org's install (exit 7). A close left to a
