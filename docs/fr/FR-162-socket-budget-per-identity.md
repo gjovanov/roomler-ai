@@ -149,7 +149,9 @@ names each item and its file, and the line numbers are in the docs that follow t
 
 - **One table for every role, in the core** (`SocketBudget` in `crates/core/src/ws/budget.rs`). A role's owner
   hands its number in with each socket (`Policy`), so the core holds no role's rule. A socket is counted from its
-  upgrade to the end of its task, by a permit whose drop takes the count back.
+  upgrade to the end of its task, by a permit whose drop takes the count back. A role whose sockets carry work from
+  their first frame lets them in at work (`admit_working`): they are counted, they never wait, and no number is
+  held against them.
 - **No socket is refused, and the one let in is never the one chosen** (`admit`). Over the number, the identity's
   oldest socket with no work yet is the one: ended at `act`, marked at `shadow`. A marked socket stays, and is not
   counted against the number again.
