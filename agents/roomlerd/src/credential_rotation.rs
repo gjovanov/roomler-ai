@@ -14,9 +14,12 @@
 //! | while connected, on a poll ([`reconnect_due`]) | the same entry, once its look is due and the lock is free: the loop ends its connection, and the look runs before the next one |
 //!
 //! Neither runs while the device serves live work as FR-156 counts it
-//! ([`crate::busy`]), except that a `requested` entry whose token the server
-//! refused is asked again. Kill switch: `ROOMLERD_CREDENTIAL_ROTATION=0`
-//! makes no first request; a `requested` entry is still asked with its key.
+//! ([`crate::busy`]), with the remote-control sessions raised to what the
+//! loop's own session table holds, as FR-155 P3-3's key orders read it
+//! ([`crate::key_order::with_table_sessions`]), except that a `requested`
+//! entry whose token the server refused is asked again. Kill switch:
+//! `ROOMLERD_CREDENTIAL_ROTATION=0` makes no first request; a `requested`
+//! entry is still asked with its key.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -57,7 +60,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     /// Off = no first request; a `requested` entry is still asked with its
-    /// key.
+    /// key. Off also runs every key order at once (FR-155 P3-3,
+    /// [`crate::key_order::KeyOrders::for_orgs_entry`]).
     pub enabled: bool,
     /// After an answer that does not finish the re-key, the next planned look
     /// is this far away: the renewal's retry period.
@@ -947,23 +951,31 @@ impl Rekey {
     }
 
     /// Step 1 ([`before_connect`]), before a connect attempt that dials.
-    pub async fn before_connect(&self) {
-        self.before_connect_on(&Http, crate::busy::now, 0).await;
+    /// `table_sessions`: the sessions the loop's own table holds
+    /// (`SessionTable::len`).
+    pub async fn before_connect(&self, table_sessions: usize) {
+        self.before_connect_on(&Http, crate::busy::now, table_sessions)
+            .await;
     }
 
-    /// Step 2 ([`reconnect_due`]), on a poll while connected.
-    pub async fn reconnect_due(&self) -> bool {
-        self.reconnect_due_on(&Http, crate::busy::now, 0).await
+    /// Step 2 ([`reconnect_due`]), on a poll while connected, with the same
+    /// count.
+    pub async fn reconnect_due(&self, table_sessions: usize) -> bool {
+        self.reconnect_due_on(&Http, crate::busy::now, table_sessions)
+            .await
     }
 
     /// Step 1 asking `server`, with FR-156's counts read by `counts`
-    /// ([`crate::busy::now`] in production). `_table_sessions`: the sessions
-    /// the loop's own table holds.
+    /// ([`crate::busy::now`] in production) and the remote-control sessions
+    /// raised to `table_sessions` (FR-155 P3-3's reading,
+    /// [`crate::key_order::with_table_sessions`]): on a one-row Mac the GUI
+    /// worker's sessions are in the loop's table, and in no registry of this
+    /// process.
     async fn before_connect_on(
         &self,
         server: &dyn Server,
         counts: fn(&crate::rc_sessions::RcSessionRegistry) -> Busy,
-        _table_sessions: usize,
+        table_sessions: usize,
     ) {
         let Some(active) = &self.0 else { return };
         let Some(bound) = active.bound() else { return };
@@ -973,7 +985,7 @@ impl Rekey {
             records: records.as_mut(),
             tokens: &bound.tokens,
             server,
-            busy: counts(&bound.rc_sessions),
+            busy: crate::key_order::with_table_sessions(counts(&bound.rc_sessions), table_sessions),
             now_unix: chrono::Utc::now().timestamp(),
             horizon: bound.horizon,
             settings: active.settings,
@@ -981,12 +993,13 @@ impl Rekey {
         before_connect(carry, &bound.label, &bound.slot, env).await;
     }
 
-    /// Step 2 on the same seams as [`Self::before_connect_on`].
+    /// Step 2 on the same seams and the same reading as
+    /// [`Self::before_connect_on`].
     async fn reconnect_due_on(
         &self,
         server: &dyn Server,
         counts: fn(&crate::rc_sessions::RcSessionRegistry) -> Busy,
-        _table_sessions: usize,
+        table_sessions: usize,
     ) -> bool {
         let Some(active) = &self.0 else { return false };
         let Some(bound) = active.bound() else {
@@ -998,7 +1011,7 @@ impl Rekey {
             records: records.as_mut(),
             tokens: &bound.tokens,
             server,
-            busy: counts(&bound.rc_sessions),
+            busy: crate::key_order::with_table_sessions(counts(&bound.rc_sessions), table_sessions),
             now_unix: chrono::Utc::now().timestamp(),
             horizon: bound.horizon,
             settings: active.settings,

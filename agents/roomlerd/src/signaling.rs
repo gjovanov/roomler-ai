@@ -1375,6 +1375,9 @@ pub async fn run(
         ctx.renewal,
         ctx.renewal_connected.clone(),
     )));
+    // FR-155 P3-3 — the registry this loop's key orders read live work from:
+    // the daemon's own, as every `busy::now` reads it. Inert handles keep none.
+    ctx.key_orders.bind(rc_sessions.clone());
     // FR-155 P3-2 — what this loop's re-key reads, where it carries one.
     ctx.rekey.bind(crate::credential_rotation::Bound {
         label: ctx.label.clone(),
@@ -1435,9 +1438,12 @@ pub async fn run(
         // ends that connection for the re-key once the look may ask. A permit
         // that step 2 carries follows only a `Rekey` exit, after which
         // `handed` is None, so no permit waits on an attempt with no look.
+        // FR-155 P3-3 (R1) — live work counts what this loop's table holds:
+        // on a one-row Mac the GUI worker's sessions are there, and in no
+        // registry of this process.
         if ctx.rekey.active() && handed.is_none() {
             tokio::select! {
-                () = serving_kept(ctx.rekey.before_connect(), &mut table, &mut side, &mut kill_rx, &mut idle_rx, &indicator) => {},
+                () = serving_kept(ctx.rekey.before_connect(table.len()), &mut table, &mut side, &mut kill_rx, &mut idle_rx, &indicator) => {},
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         table.close_all(ConnExit::Shutdown.label()).await;
@@ -2503,6 +2509,9 @@ async fn connect_once(
     let mut sys_sampler = crate::telemetry::SysSampler::new();
     // #3439 — session requests that came before the probe's first answer.
     let mut held = crate::held_requests::HeldRequests::default();
+    // FR-155 P3-3 — the look at a kept key order: first `LOOK_EVERY` after the
+    // connection opens, so the server's delivery at connect is handled first.
+    let mut key_order_look = crate::key_order::look_interval();
 
     // Receive-liveness stamp: refreshed on EVERY inbound frame (the Pongs the
     // server auto-sends for our keepalive Pings count), checked against
@@ -2987,6 +2996,50 @@ async fn connect_once(
                 }
                 watchdog::tick(ctx.pump);
             }
+            // FR-155 P3-3 — a key order kept until the host's live work ends. Each
+            // look hands it to the same arm as an order that arrives now: once no
+            // live work is left it runs on FR-40's path, in FR-40's order, and
+            // while some is it stays kept. Only on a loop whose key orders can wait.
+            _ = key_order_look.tick(), if ctx.key_orders.active() => {
+                let _stage = watchdog::enter(ctx.pump, "key_order.look");
+                if let Some(request_id) = ctx.key_orders.kept() {
+                    handle_server_msg(
+                        ctx,
+                        &cfg.tenant_id,
+                        &mut ws,
+                        ServerMsg::KeyRotate { request_id },
+                        peers,
+                        &mut pending_codecs,
+                        &mut pending_transports,
+                        &mut pending_chroma,
+                        &mut pending_chunk_framing,
+                        &mut pending_audio,
+                        &mut pending_permissions,
+                        &mut pending_session_meta,
+                        tunnel_peers,
+                        tunnel_quic_peers,
+                        &outbound_tx,
+                        tunnel_reap_tx,
+                        &mut pending_quic_setups,
+                        quic_setup_tx,
+                        idle_tx,
+                        encoder_preference,
+                        &indicator,
+                        &consent_broker,
+                        &cfg.forward_acl,
+                        &relay_regions_slot,
+                        &mut derp_ticket,
+                        cfg,
+                        remote_cfg,
+                        delegate.as_ref(),
+                        // Delivered on our own control WS: its replies belong here.
+                        None,
+                        carrier_ready_tx,
+                    )
+                    .await?;
+                }
+                watchdog::tick(ctx.pump);
+            }
             // #3992 — the attached worker said a word after the hello: its caps,
             // the person's floor, or its leaving. FR-157 P1 — or the
             // screen-worker word moved: the channel attached or ended, or the
@@ -3003,10 +3056,11 @@ async fn connect_once(
             // FR-155 P3-2 — step 2 of the re-key: once the loop's entry may ask
             // and the one-row lock is free, this connection ends as at a lost
             // path, and the look before the next one asks. This socket is
-            // closed before the request.
+            // closed before the request. Live work counts what this loop's
+            // table holds (FR-155 P3-3, R1).
             () = &mut rekey_poll, if ctx.rekey.active() => {
                 let _stage = watchdog::enter(ctx.pump, "rekey");
-                if ctx.rekey.reconnect_due().await {
+                if ctx.rekey.reconnect_due(peers.len()).await {
                     info!(
                         org = %ctx.label,
                         "re-key: ending this connection; the look before the next one asks for new credentials (FR-155 P3-2)"
@@ -6922,7 +6976,12 @@ async fn handle_server_msg(
         // `rc:agent.update` / `rc:agent.config`, which drive machine-wide
         // state. Every branch reports, refusals included: the operator is
         // looking at a security action "in flight" and each refusal has a
-        // different fix.
+        // different fix. One branch sends no report: FR-155 P3-3's wait
+        // ([`key_order`]), where an `[[orgs]]` loop of root's daemon on a Mac
+        // keeps the order while the entry's overlay is off and the host holds
+        // live work. The order stays on the server's row, delivered and
+        // unanswered, and the connection's look carries it out when that work
+        // ends.
         ServerMsg::KeyRotate { request_id } => {
             let step = key_order(
                 ctx,

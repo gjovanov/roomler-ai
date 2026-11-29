@@ -18,37 +18,31 @@
 //! | the id this loop carried out last | answered again with the same report, and not carried out again |
 //!
 //! - **Live work** is FR-156's ([`crate::busy`]): its counts, process-wide,
-//!   as P3-2's re-key reads them, with the remote-control sessions raised to
-//!   what the loop's own session table holds ([`with_table_sessions`]). On a
-//!   one-row Mac the GUI worker serves the screen, so root's registry holds
-//!   none of its sessions, while the terminal exit closes each one the table
-//!   keeps a record of. There is no budget: the order waits as long as the
-//!   work lasts.
+//!   with the remote-control sessions raised to what the loop's own session
+//!   table holds ([`with_table_sessions`]), the one reading P3-2's re-key
+//!   makes too. On a one-row Mac the GUI worker serves the screen, so root's
+//!   registry holds none of its sessions, while the terminal exit closes each
+//!   one the table keeps a record of. There is no budget: the order waits as
+//!   long as the work lasts.
 //! - **While kept**, nothing is minted, saved or reported. The server's row
 //!   holds the order, delivered and unanswered, so after a stop the
 //!   reconcile at connect delivers it again.
 //! - **Everywhere else** the handle is inert ([`KeyOrders::inert`]): the
 //!   primary, every other daemon, and every loop with
-//!   `ROOMLERD_CREDENTIAL_ROTATION=0`. An inert handle reads nothing and
-//!   keeps nothing, and the order runs as FR-40 runs it.
+//!   `ROOMLERD_CREDENTIAL_ROTATION=0`, P3-2's switch, read once
+//!   ([`crate::credential_rotation::Settings::enabled`]). An inert handle
+//!   reads nothing and keeps nothing, and the order runs as FR-40 runs it.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use crate::busy::Busy;
+use tracing::{debug, info};
 
-/// The kill switch, as `ROOMLERD_<SWITCH>`: off, every key order runs at
-/// once, as FR-40 runs it.
-pub const SWITCH: &str = "CREDENTIAL_ROTATION";
+use crate::busy::Busy;
 
 /// How often a kept key order looks at live work again, and how long after a
 /// connection opens it looks first.
 pub const LOOK_EVERY: Duration = Duration::from_secs(10);
-
-/// `ROOMLERD_CREDENTIAL_ROTATION` (default on), read once by `run_cmd`.
-pub fn switch_on() -> bool {
-    tunnel_core::env::flag(SWITCH, true)
-}
 
 /// When a key order is carried out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,21 +55,28 @@ pub enum When {
 
 /// The decision on an active handle, pure: an order waits only while the
 /// entry's overlay is off and the host holds work a reconnect would cut.
-pub fn when(_overlay_on: bool, _live_work: Busy) -> When {
-    When::Now
+pub fn when(overlay_on: bool, live_work: Busy) -> When {
+    if !overlay_on && live_work.cuttable() {
+        When::AfterLiveWork
+    } else {
+        When::Now
+    }
 }
 
 /// Live work with its remote-control sessions raised to `table_sessions`,
 /// the sessions the loop's own table holds (`SessionTable::len`: attached,
 /// kept, and the GUI worker's records).
-pub fn with_table_sessions(live_work: Busy, _table_sessions: usize) -> Busy {
-    live_work
+pub fn with_table_sessions(live_work: Busy, table_sessions: usize) -> Busy {
+    Busy {
+        rc_sessions: live_work.rc_sessions.max(table_sessions),
+        ..live_work
+    }
 }
 
 /// The look's interval: its first tick [`LOOK_EVERY`] from now, then one
 /// every [`LOOK_EVERY`]. A late tick is not made up.
 pub fn look_interval() -> tokio::time::Interval {
-    let mut look = tokio::time::interval(LOOK_EVERY);
+    let mut look = tokio::time::interval_at(tokio::time::Instant::now() + LOOK_EVERY, LOOK_EVERY);
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     look
 }
@@ -97,6 +98,16 @@ pub struct KeyOrders(Option<Arc<Loop>>);
 #[derive(Default)]
 struct Loop {
     rc_sessions: OnceLock<crate::rc_sessions::RcSessionRegistry>,
+    /// The kept order's id: the newest order that found live work.
+    kept: Mutex<Option<String>>,
+    /// What the loop reported for the last order it carried out.
+    carried: Mutex<Option<Carried>>,
+}
+
+/// The value behind `m`, whether or not a thread panicked while holding the
+/// lock: each write here sets its value in one assignment.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl KeyOrders {
@@ -105,10 +116,12 @@ impl KeyOrders {
         Self(None)
     }
 
-    /// The handle of one `[[orgs]]` loop: active on root's daemon on a Mac
-    /// with the switch on, inert otherwise.
-    pub fn for_orgs_entry(root_daemon_on_a_mac: bool, switch_on: bool) -> Self {
-        if root_daemon_on_a_mac && switch_on {
+    /// The handle of one `[[orgs]]` loop: active where the loop carries the
+    /// re-key (`run_cmd`'s `carries_rekey`, root's daemon on a Mac) with the
+    /// switch on (`rekey_enabled`, P3-2's
+    /// [`crate::credential_rotation::Settings::enabled`]), inert otherwise.
+    pub fn for_orgs_entry(carries_rekey: bool, rekey_enabled: bool) -> Self {
+        if carries_rekey && rekey_enabled {
             Self(Some(Arc::default()))
         } else {
             Self::inert()
@@ -122,7 +135,13 @@ impl KeyOrders {
 
     /// The registry live work is read from: the daemon's own, which `run()`
     /// holds.
-    pub fn bind(&self, _rc_sessions: crate::rc_sessions::RcSessionRegistry) {}
+    pub fn bind(&self, rc_sessions: crate::rc_sessions::RcSessionRegistry) {
+        if let Some(l) = &self.0 {
+            // `run()` binds once per run; the daemon has one registry, so a
+            // later bind finds the same one already set.
+            let _ = l.rc_sessions.set(rc_sessions);
+        }
+    }
 
     /// FR-156's live work now, process-wide. Before [`Self::bind`], with no
     /// remote-control sessions.
@@ -134,30 +153,80 @@ impl KeyOrders {
     }
 
     /// A key order arrived, or a kept one is looked at again: when it is
-    /// carried out. `_table_sessions`: the sessions the loop's own table
-    /// holds.
+    /// carried out. `table_sessions`: the sessions the loop's own table
+    /// holds, which raise the remote-control count ([`with_table_sessions`]).
     pub fn arrived(
         &self,
-        _request_id: &str,
-        _overlay_on: bool,
-        _table_sessions: usize,
-        _live_work: impl FnOnce() -> Busy,
+        request_id: &str,
+        overlay_on: bool,
+        table_sessions: usize,
+        live_work: impl FnOnce() -> Busy,
     ) -> When {
-        When::Now
+        let Some(l) = &self.0 else {
+            return When::Now;
+        };
+        // With the overlay on, live work is not read: the order runs at once.
+        let busy = if overlay_on {
+            Busy::IDLE
+        } else {
+            with_table_sessions(live_work(), table_sessions)
+        };
+        let decision = when(overlay_on, busy);
+        let mut kept = lock(&l.kept);
+        match decision {
+            When::AfterLiveWork => match kept.replace(request_id.to_string()) {
+                Some(before) if before == request_id => {
+                    debug!(%request_id, ?busy, "rc:agent.key_rotate — still kept: the host holds live work");
+                }
+                Some(before) => info!(
+                    %request_id,
+                    kept_before = %before,
+                    ?busy,
+                    "rc:agent.key_rotate — kept in place of the order kept before it: the entry's overlay is off and the host holds live work (FR-155 P3-3)"
+                ),
+                None => info!(
+                    %request_id,
+                    ?busy,
+                    "rc:agent.key_rotate — kept: the entry's overlay is off and the host holds live work; it is carried out when that work ends (FR-155 P3-3)"
+                ),
+            },
+            When::Now => match kept.take() {
+                Some(before) if before == request_id => info!(
+                    %request_id,
+                    "rc:agent.key_rotate — the host's live work has ended: the kept order runs now (FR-155 P3-3)"
+                ),
+                Some(before) => info!(
+                    %request_id,
+                    kept_before = %before,
+                    "rc:agent.key_rotate — a newer order runs now, in place of the kept one (FR-155 P3-3)"
+                ),
+                None => {}
+            },
+        }
+        decision
     }
 
     /// The kept order's id, for the look.
     pub fn kept(&self) -> Option<String> {
-        None
+        self.0.as_ref().and_then(|l| lock(&l.kept).clone())
     }
 
     /// Note what the loop reported for an order it carried out.
-    pub fn note_carried(&self, _carried: Carried) {}
+    pub fn note_carried(&self, carried: Carried) {
+        if let Some(l) = &self.0 {
+            *lock(&l.carried) = Some(carried);
+        }
+    }
 
     /// What the loop reported for `request_id`, when it carried that order
     /// out last.
-    pub fn carried(&self, _request_id: &str) -> Option<Carried> {
-        None
+    pub fn carried(&self, request_id: &str) -> Option<Carried> {
+        self.0.as_ref().and_then(|l| {
+            lock(&l.carried)
+                .as_ref()
+                .filter(|c| c.request_id == request_id)
+                .cloned()
+        })
     }
 }
 
