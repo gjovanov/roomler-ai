@@ -683,11 +683,11 @@ fn is_cgnat(ip: Ipv4Addr) -> bool {
 /// NAT-traversal Phase A — opt-in gate for the **direct-to-public** carrier
 /// tier (`ROOMLERD_OVERLAY_PUBLIC_DIRECT` — see [`crate::env::node_env`]).
 /// **Default OFF** until field-proven, mirroring the QUIC gate's arc (CC8 in
-/// the NAT-traversal plan). Gates the whole tier: dialing a peer's public
-/// endpoint, AND the accept side (the runtime only wires the inbound-handshake
-/// receiver when this is on). The accept path doubles as a roaming fix for
-/// restarted same-LAN peers, but it rides this flag too so the fleet default
-/// stays byte-identical until the tier is field-proven per-host.
+/// the NAT-traversal plan). It gates dialing a peer's public endpoint; the
+/// accept side is not its alone. The runtime wires the inbound-handshake
+/// receiver when this or [`srflx_enabled`] is on, and srflx defaults on, so
+/// the accept path (also a roaming fix for restarted same-LAN peers) runs
+/// with this flag off.
 pub fn public_direct_enabled() -> bool {
     match crate::env::node_env("OVERLAY_PUBLIC_DIRECT") {
         Some(v) => {
