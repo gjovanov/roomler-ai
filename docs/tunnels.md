@@ -155,7 +155,14 @@ Locked by lib tests in `route_reconciler.rs`, each shown red before the code it 
 ## Data-plane transports
 
 Signalling always rides the control WebSocket (`rc:tunnel.*`,
-[real-time.md](real-time.md)); flow bytes ride one of the negotiated transports:
+[real-time.md](real-time.md)). The server relays a device's exit-side frames (flow
+accepts, rejects and closes, the SDP answer, ICE, QUIC-ready, terminate) to a
+session's client only for the sessions that device serves as their exit: every arm
+of `relay_tunnel_msg_from_agent` (`crates/modules/network/src/agent_arms.rs:454`)
+asks `serves_as_exit` (`:368`) first, and a frame for a session another device
+serves is dropped and counted (`:420`).
+
+Flow bytes ride one of the negotiated transports:
 
 | Transport | Wire | Properties |
 |---|---|---|
