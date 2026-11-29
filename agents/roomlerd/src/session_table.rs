@@ -651,6 +651,10 @@ pub(crate) struct SessionTable<P: TablePeer = AgentPeer> {
     window: Option<Duration>,
     /// This connection's outbound queue, while one is up.
     current: Option<mpsc::Sender<ClientMsg>>,
+    /// FR-22 P5a — how this connection ended and when: the first exit that
+    /// named itself ([`Self::end_connection`]). `run` takes it once the
+    /// connection has returned ([`Self::take_end`]).
+    ended: Option<(ConnExit, Instant)>,
     /// `rc_max_sessions`: kept sessions count against it.
     capacity: usize,
     on_end: EndHook,
@@ -681,6 +685,7 @@ impl<P: TablePeer> SessionTable<P> {
             survive: false,
             window: None,
             current: None,
+            ended: None,
             capacity: capacity.max(1),
             on_end,
             ended_tx,
@@ -1323,6 +1328,7 @@ impl<P: TablePeer> SessionTable<P> {
         self.survive = survive;
         self.window = None;
         self.current = None;
+        self.ended = None;
         // FR-138 P2b (A9) — what a gone worker held is never claimed.
         self.prune_records();
         self.close_due().await;
@@ -1614,6 +1620,13 @@ impl<P: TablePeer> SessionTable<P> {
         true
     }
 
+    /// FR-22 P5a — the exit that ended the last connection and when it did,
+    /// once. `None` for a connection that returned without naming one (a
+    /// `?`), and for one that never came up.
+    pub(crate) fn take_end(&mut self) -> Option<(ConnExit, Instant)> {
+        self.ended.take()
+    }
+
     /// The connection ended by `exit`. A terminal exit or the switch off
     /// closes every peer, kept ones included. With no window announced on
     /// this connection, what it built closes as before, and what the last one
@@ -1621,6 +1634,10 @@ impl<P: TablePeer> SessionTable<P> {
     /// can be kept is kept until its deadline, and the rest close.
     pub(crate) async fn end_connection(&mut self, exit: ConnExit) {
         self.current = None;
+        // FR-22 P5a — stamped here, before any close below takes its time.
+        if self.ended.is_none() {
+            self.ended = Some((exit, Instant::now()));
+        }
         let kind = exit.kind();
         if kind == ExitKind::Terminal || !self.survive {
             return self.close_all(exit.label()).await;
@@ -2505,6 +2522,28 @@ mod tests {
         assert_eq!(r.table.set_window(0), None);
         r.table.end_connection(ConnExit::ReadError).await;
         assert_eq!(r.closes(), 1);
+    }
+
+    /// FR-22 P5a — a connection's end is stamped by the first exit that names
+    /// itself, when it does, and taken once. The next connection starts with
+    /// none.
+    #[tokio::test]
+    async fn a_connections_end_is_stamped_once_and_taken_once() {
+        let mut r = rig(true, Some(60), 1).await;
+        assert_eq!(r.table.take_end(), None, "a connection that is up");
+        let before = Instant::now();
+        r.table.end_connection(ConnExit::NetChangeProbe).await;
+        let after = Instant::now();
+        r.table.end_connection(ConnExit::ReadError).await;
+        let (exit, at) = r.table.take_end().expect("the end was stamped");
+        assert_eq!(exit, ConnExit::NetChangeProbe, "the first exit names it");
+        assert!(before <= at && at <= after, "stamped as the exit was named");
+        assert_eq!(r.table.take_end(), None, "taken once");
+        // One that nobody took does not outlive its connection.
+        r.table.end_connection(ConnExit::ServerClosed).await;
+        r.table.begin_connection(true).await;
+        assert_eq!(r.table.take_end(), None);
+        r.table.close_all("test_end").await;
     }
 
     /// A supervised Mac's delegated session (P2b's) and an external one (D3)
