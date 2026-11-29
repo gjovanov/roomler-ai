@@ -654,10 +654,10 @@ route enforces `exp`.
   still told it was removed (and stops), rather than seeing a bare 401 it would
   retry forever.
 - A device **connected** at its removal is told on the socket it holds, at once
-  (#2267). Before, the kick only took it out of the hub, and it kept that socket,
-  unaware, until something else dropped it. Nothing could act through it, since
-  every action re-checks the row, but the device's own status still read
-  "connected".
+  (#2267). Told or not, the server ends that socket within 5 s of the removal's
+  kick, on the pod that holds it, and the socket's teardown ends the device's
+  tunnel sessions and tells their other sides (#4670,
+  [`device-credentials.md`](device-credentials.md#a-connected-device-is-told-at-once-and-its-socket-ends-within-5-s-2267-4670)).
 
 ### A program the daemon starts keeps its standard streams only
 
