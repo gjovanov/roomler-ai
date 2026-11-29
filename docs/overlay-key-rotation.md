@@ -239,13 +239,13 @@ device never gets an order recorded — the route refuses it 409 up front. The s
 appears when a device was ordered while offline and then connected without the verb
 (or whose build lost its overlay surface); the socket logs *"overlay-key rotation not
 ordered — this device's agent predates rc:agent.key_rotate"* and leaves the order
-standing (`fleet/src/socket.rs:590-594`).
+standing (`fleet/src/socket.rs:599-603`).
 
 ## Reconcile on connect — and the three races it must not re-run
 
 At agent register, where `ConfigPush` reconciles, a standing order is pushed again
-if the hello advertises `key-rotate` (`crates/modules/fleet/src/socket.rs:491-507`,
-`:536-544`) — the offline case, through the same path as the online one, so it runs
+if the hello advertises `key-rotate` (`crates/modules/fleet/src/socket.rs:500-516`,
+`:545-553`) — the offline case, through the same path as the online one, so it runs
 on every connect rather than only when nobody is watching. Three field cycles on
 2026-08-30 each found a way for that to go wrong; each left a rule:
 
@@ -354,8 +354,8 @@ re-joins on a refusal.
 **DERP** still requires a registration's key to equal the row's. A mismatch that is a
 retired key is logged as `key_retired` rather than "stale row or rotation race"; a row
 whose **own** key is retired — admitted under `off` or `warn`, not re-joined since — is
-refused under `enforce` and logged under `warn` (`crates/modules/network/src/derp.rs:592-628`).
-The mode read fails **open** to `off` (`derp.rs:451`): the join enforces on the key the row
+refused under `enforce` and logged under `warn` (`crates/modules/network/src/derp.rs:603-639`).
+The mode read fails **open** to `off` (`derp.rs:462`): the join enforces on the key the row
 holds, and DERP is the floor that connects a node when nothing else does.
 
 ⚠️ Known limits, by design:
@@ -440,7 +440,7 @@ The server cannot see the device switch, so a switched-off device is still order
 | wire: `rc:agent.key_rotate` (order), `rc:agent.key_rotated` (report) | `crates/remote_control/src/signaling.rs:2877`, `:1053`; owner `network` (`:2037`, `modular-monolith.md`) |
 | models: request · outcome · report · identity · audit event · `order_is_satisfied` · `should_redeliver` | `models.rs:3496`, `:3530`, `:3555`, `:3586`, `:6090`, `:11476`, `:11491` |
 | route, `decide()`, the 409 bodies, the audit call site | `crates/modules/network/src/routes/overlay_key.rs` |
-| reconcile-on-connect | `crates/modules/fleet/src/socket.rs:491-507`, `:572-593` |
+| reconcile-on-connect | `crates/modules/fleet/src/socket.rs:500-516`, `:581-602` |
 | report ingest | `crates/modules/network/src/agent_socket.rs:188` → `agent_arms.rs:81-125` |
 | identity stamp at the join | `crates/modules/network/src/overlay.rs:676-699`; `crates/services/src/dao/agent.rs:1269` |
 | the conditional report write | `crates/services/src/dao/agent.rs:1234-1264` |
@@ -454,7 +454,7 @@ The server cannot see the device switch, so a switched-off device is still order
 | P2 wire: `key_retired` | `crates/remote_control/src/signaling.rs:488`, `:503`, test `:7564` |
 | P2 join: the check · the refusal · the ledger write · detail · reason · the self-heal | `crates/modules/network/src/overlay.rs:381-423`, `:454-485`, `:835`, `:856`, `:905` |
 | P2 order path: `OrderedBy` · `place_order` · the switch route | `crates/modules/network/src/routes/overlay_key.rs:114`, `:156`, `:353`, `:383`; nest `crates/modules/network/src/lib.rs:590`, `:648` |
-| P2 DERP | `crates/modules/network/src/derp.rs:451`, `:592-628` |
+| P2 DERP | `crates/modules/network/src/derp.rs:462`, `:603-639` |
 | P2 DAO: the check · the CAS write · the switch | `crates/services/src/dao/overlay_node.rs:170`, `:391-420`; `crates/services/src/dao/overlay_network.rs:326` |
 | P2 indexes | `crates/modules/network/src/lib.rs:848-852` |
 | P2 integration tests | `crates/tests/src/retired_key_tests.rs` |

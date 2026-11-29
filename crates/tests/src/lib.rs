@@ -449,6 +449,10 @@ mod setup_features_tests;
 /// next hello, and only the connection that said hello can say so.
 #[cfg(test)]
 mod sleep_announce_tests;
+/// FR-162 P0 — the socket table on a real server: the pod's status shows
+/// what it holds, an hour reaches `stats_sockets`, and the two switches.
+#[cfg(test)]
+mod socket_budget_tests;
 #[cfg(test)]
 mod ssh_grant_ack_tests;
 #[cfg(test)]

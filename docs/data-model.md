@@ -301,6 +301,7 @@ Raw event streams with short TTLs, rolled up hourly/daily by an in-server task
 | `stats_relay` · `stats_machine` · `stats_mesh` · `stats_events` · `stats_call` · `stats_call_user` | 7 d | Raw series: relay load (by region), per-machine, mesh edges, platform events, calls, per-user call usage |
 | `stats_relay_1h` · `stats_machine_1h` · `stats_call_1h` · `stats_call_user_1h` | 90 d | Hourly rollups |
 | `stats_relay_1d` · `stats_machine_1d` · `stats_call_1d` · `stats_call_user_1d` | 730 d | Daily rollups |
+| `stats_sockets` | 90 d | FR-162: one document per pod, process and hour, written by the pod itself: for each socket role how many identities peaked at how many sockets, and what the socket budget did or would have done. Counts, and no identity (`crates/core/src/ws/budget_record.rs`) |
 | `page_views` | 90 d | SPA route-change beacons (paths normalized server-side) |
 | `ws_sessions` | 90 d | WebSocket session bookkeeping |
 

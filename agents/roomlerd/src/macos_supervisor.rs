@@ -411,6 +411,12 @@ pub fn crash_summary(end: WorkerEnd, uid: u32, ran: Duration) -> Option<String> 
 /// ⚠️ Session-side knobs ONLY. The worker is a full agent, so a knob it must
 /// not act on (the overlay, a relay server, the updater) never belongs here: it
 /// would start a second one of them in the person's session.
+///
+/// FR-156's live-work switches are not listed here: [`worker_env_args`] hands
+/// them on from their one list, `tunnel_core::env::LIVE_WORK_SWITCHES`, as the
+/// Windows service does. They keep the rule above, because each is a
+/// default-ON kill switch: handing one on can only turn a behaviour off, and
+/// never starts a component.
 pub const WORKER_ENV_FORWARD: &[&str] = &[
     // FR-97 P2d-1 — the lock hint, in a session and at a prompt.
     "LOCK_HINT",
@@ -461,11 +467,25 @@ pub const WORKER_ENV_FORWARD: &[&str] = &[
 /// [`WORKER_ENV_FORWARD`] suffix `lookup` has a value for, in that order.
 /// `lookup` is `tunnel_core::env::node_env` in the daemon (environment, then
 /// config). No shell sees them, so a value like `*:144` stays literal.
+///
+/// FR-156 P1d — then each live-work switch `lookup` reads, from
+/// `tunnel_core::env::worker_switches`: `ROOMLERD_<suffix>=1` or `=0`, for what
+/// the root's own `flag` makes of the value, so the worker reads the switch as
+/// the root does, where `sudo`'s `env_reset` would leave it on its default. A
+/// switch read nowhere adds nothing, so a root that sets none starts its worker
+/// with the same arguments as before. Each one can only turn a behaviour off,
+/// so handing it on keeps [`WORKER_ENV_FORWARD`]'s session-side rule.
 pub fn worker_env_args(lookup: impl Fn(&str) -> Option<String>) -> Vec<String> {
-    WORKER_ENV_FORWARD
+    let mut args: Vec<String> = WORKER_ENV_FORWARD
         .iter()
         .filter_map(|suffix| lookup(suffix).map(|v| format!("ROOMLERD_{suffix}={v}")))
-        .collect()
+        .collect();
+    args.extend(
+        tunnel_core::env::worker_switches(&lookup)
+            .into_iter()
+            .map(|(name, value)| format!("{name}={value}")),
+    );
+    args
 }
 
 /// #2987 — the line the supervisor writes on a worker's stdin AFTER the
@@ -2646,6 +2666,103 @@ mod tests {
             worker_env_args(|s| (s == "SESSION_PANEL").then(|| "0".to_string())),
             vec!["ROOMLERD_SESSION_PANEL=0"]
         );
+    }
+
+    // ── FR-156 P1d: the live-work switches the root hands its worker ─────────
+
+    /// A root whose reads give `value` for the live-work switch and nothing
+    /// else, as `tunnel_core::env::node_env` would.
+    fn root_reads_the_switch_as(value: &str) -> impl Fn(&str) -> Option<String> + '_ {
+        move |suffix: &str| (suffix == "LIVE_WORK_PROOF").then(|| value.to_string())
+    }
+
+    /// FR-156 P1d-1 — a root that reads the live-work switch off hands it to
+    /// its worker off, under the current spelling, whichever off word it was
+    /// set with: `sudo`'s `env_reset` would otherwise leave the worker on the
+    /// default, on.
+    #[test]
+    fn the_roots_live_work_switch_read_off_reaches_the_worker_off() {
+        for off in ["0", "false", "no", "off", "FALSE", " Off "] {
+            assert_eq!(
+                worker_env_args(root_reads_the_switch_as(off)),
+                vec!["ROOMLERD_LIVE_WORK_PROOF=0"],
+                "{off:?}"
+            );
+        }
+    }
+
+    /// FR-156 P1d-2 — any other value keeps a default-ON switch on, in the
+    /// root as in `tunnel_core::env::flag`, so the worker is handed `1`, an
+    /// empty value too.
+    #[test]
+    fn any_other_value_of_the_roots_switch_reaches_the_worker_on() {
+        for on in ["1", "yes", "TRUE", "on", "", "weird"] {
+            assert_eq!(
+                worker_env_args(root_reads_the_switch_as(on)),
+                vec!["ROOMLERD_LIVE_WORK_PROOF=1"],
+                "{on:?}"
+            );
+        }
+    }
+
+    /// FR-156 P1d-3 — a root that reads no live-work switch, every host today,
+    /// hands its worker exactly the forwarded knobs it reads, in the list's
+    /// order, and nothing for a knob on neither list.
+    #[test]
+    fn with_no_switch_read_the_worker_is_handed_the_forwarded_knobs_alone() {
+        let root = |suffix: &str| {
+            (WORKER_ENV_FORWARD.contains(&suffix) || suffix == "RELAY_SERVER_ENABLED")
+                .then(|| format!("v-{suffix}"))
+        };
+        let todays: Vec<String> = WORKER_ENV_FORWARD
+            .iter()
+            .map(|suffix| format!("ROOMLERD_{suffix}=v-{suffix}"))
+            .collect();
+        assert_eq!(worker_env_args(root), todays);
+        assert!(worker_env_args(|_| None).is_empty());
+    }
+
+    /// FR-156 P1d-4 — each switch of `tunnel_core::env::LIVE_WORK_SWITCHES`
+    /// the root reads reaches the worker once, after the forwarded knobs, so a
+    /// switch P2-P4 add to that list reaches the worker with no change here.
+    #[test]
+    fn every_live_work_switch_the_root_reads_reaches_the_worker_once() {
+        use tunnel_core::env::LIVE_WORK_SWITCHES;
+        for switch in LIVE_WORK_SWITCHES {
+            assert_eq!(
+                worker_env_args(|suffix| (suffix == *switch).then(|| "0".to_string())),
+                vec![format!("ROOMLERD_{switch}=0")],
+                "{switch}"
+            );
+        }
+        let root = |suffix: &str| {
+            (WORKER_ENV_FORWARD.contains(&suffix) || LIVE_WORK_SWITCHES.contains(&suffix))
+                .then(|| "0".to_string())
+        };
+        let got = worker_env_args(root);
+        let want: Vec<String> = WORKER_ENV_FORWARD
+            .iter()
+            .chain(LIVE_WORK_SWITCHES)
+            .map(|suffix| format!("ROOMLERD_{suffix}=0"))
+            .collect();
+        assert_eq!(got, want);
+        for switch in LIVE_WORK_SWITCHES {
+            let name = format!("ROOMLERD_{switch}=");
+            let entries = got.iter().filter(|a| a.starts_with(&name)).count();
+            assert_eq!(entries, 1, "{switch}");
+        }
+    }
+
+    /// FR-156 P1d-5 — no live-work switch is also a forwarded knob, so none is
+    /// handed on twice.
+    #[test]
+    fn no_live_work_switch_is_also_a_forwarded_knob() {
+        for switch in tunnel_core::env::LIVE_WORK_SWITCHES {
+            assert!(
+                !WORKER_ENV_FORWARD.contains(switch),
+                "{switch} is FR-156's: it reaches the worker from LIVE_WORK_SWITCHES"
+            );
+        }
     }
 
     fn base() -> Inputs {

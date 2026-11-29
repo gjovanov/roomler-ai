@@ -44,6 +44,7 @@ use roomler_core::ws::writer::{
 ///
 /// Lifecycle: verify + look up agent, expect `rc:agent.hello`, register with
 /// the Hub, then relay `rc:*` traffic in both directions until the socket closes.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_agent_socket(
     state: FleetState,
     socket: WebSocket,
@@ -57,6 +58,9 @@ pub async fn handle_agent_socket(
     // FR-155 P1b — the token generation the upgrade admitted this
     // connection under (its `gen` claim).
     generation: u32,
+    // FR-162 — this socket's place in the pod's table of sockets, held to the
+    // end of this task. `None`: the socket budget is off.
+    permit: Option<roomler_core::ws::budget::Permit>,
 ) {
     info!(%agent_id, %tenant_id, "remote-control agent WS connected");
     let conn_established_ms = bson::DateTime::now().timestamp_millis();
@@ -370,6 +374,11 @@ pub async fn handle_agent_socket(
         )
         .await;
         return;
+    }
+    // FR-162 — the hello registered: from here the socket carries work, and
+    // the socket budget never ends it.
+    if let Some(permit) = &permit {
+        permit.working();
     }
     // FR-138 — the window goes out before anything answers a claim, and a
     // claim refused at once (no window, or past the device's capacity) is
@@ -2043,6 +2052,19 @@ pub async fn ws_upgrade_agent(
     let token_exp = claims.exp;
     // FR-155 P1b — what the hub keeps for the rotation's sweep and floor.
     let generation = claims.generation;
+    // FR-162 — counted from here to the end of the socket's task, and waiting
+    // until its hello registers. Taken after every refusal that answers
+    // before the upgrade, so a credential turned away there takes no place
+    // in the table; a device refused after it holds its place until its
+    // goodbye is written. An upgrade that never completes drops the permit
+    // with the closure below.
+    let permit = state.core.socket_budget.admit(
+        roomler_core::ws::budget::Role::Device,
+        agent_id,
+        roomler_core::ws::budget::Policy::waiting_at_most(
+            state.settings.ws.device_waiting_at_most(),
+        ),
+    );
 
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
@@ -2104,6 +2126,7 @@ pub async fn ws_upgrade_agent(
                 agent.owner_user_id,
                 tid,
                 generation,
+                permit,
             )
             .await;
         })
