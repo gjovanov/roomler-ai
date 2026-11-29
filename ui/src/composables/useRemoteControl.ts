@@ -28,6 +28,7 @@ import { friendlyExtauthRefusal } from './useExternalLogin'
 import {
   agentOffersDcTransport,
   cellCodecOfTransport,
+  cellKey,
   cellsFromCaps,
   rememberCellFailure,
   rememberedCellFailures,
@@ -92,6 +93,7 @@ import {
   type RcConnectRecorder,
 } from './rcConnectTiming'
 import { createConnectTimingUploader, type RcConnectOutcome } from './rcConnectTimingUpload'
+import { bytesMoving, classifyStall, createDecodeRestartLadder, kfWholeSum, type DecodeRestartStep, type StallClass } from './rcDecodeRestart'
 import { createResumeRecordUploader } from './rcResumeRecord'
 import { createHoldPaintGap, createSessionHold, holdWindowFor, type RcHoldPaintGap, type RcHoldSummary } from './rcSessionHold'
 import { agentSendsDirPages, createDirListing, type DirEntry } from './remoteDirListing'
@@ -2633,12 +2635,15 @@ export function decodeStatWireMessage(
  *  decoder's `configure()` (`configure`), a frame it could not decode
  *  (`decode`: the decoder's error callback, or `decode()` throwing), or the
  *  stream feeding it (`pipe`: the RTP transform's reader or pipe). The agent
- *  matches these spellings by equality. */
-export type DecodeErrorStage = 'configure' | 'decode' | 'pipe'
+ *  matches these spellings by equality. FR-148 P4b-6 step 6b — `restart`: the
+ *  data-channel worker restarted its decode path in place (`decode-restarted`),
+ *  which an agent that knows only the three reads as `other`. */
+export type DecodeErrorStage = 'configure' | 'decode' | 'pipe' | 'restart'
 
 export function decodeErrorStage(type: string): DecodeErrorStage {
   if (type === 'decoder-configure-error') return 'configure'
   if (type === 'reader-error' || type === 'pipe-error') return 'pipe'
+  if (type === 'decode-restarted') return 'restart'
   return 'decode'
 }
 
@@ -5838,11 +5843,8 @@ export function useRemoteControl(
       // that said it waits for the person at the screen, until the dialog's
       // deadline: a re-created session would only hand the person's answer to
       // a session this viewer no longer shows.
-      stallTicks = nextStallTicks(
-        stallTicks,
-        advanced,
-        mediaUnavailable.value !== null || agentIsWaiting(mediaWaiting.value, Date.now()),
-      )
+      const agentSaidNoPixels = mediaUnavailable.value !== null || agentIsWaiting(mediaWaiting.value, Date.now())
+      stallTicks = nextStallTicks(stallTicks, advanced, agentSaidNoPixels)
       // FR-135 R2 — the first picture ends what the page said about having none.
       mediaSilent.value = nextMediaSilent(mediaSilent.value, advanced, sessionPainted, mediaPlan.value !== null, stallTicks)
       if (advanced) sessionPainted = true
@@ -5854,7 +5856,20 @@ export function useRemoteControl(
         held: hold.holding(),
       })
       const action = nextStallAction(stallTicks)
-      if (action === 'probe') {
+      // FR-148 P4b-6 step 6b — on a data-channel path with the switch on, a
+      // decode stall restarts the decode path in place, and a dead transport is
+      // re-created as before (`rcDecodeRestart.ts`).
+      if (sessionDecodeRecover && dcActive.value && dcWorker) {
+        const nowMs = Date.now()
+        const cls = classifyStall({
+          advanced,
+          bytesAdvanced: bytesMoving(dcBytesGrewAtMs, nowMs),
+          pcState: pc?.connectionState ?? null,
+          controlOpen: channels.control?.readyState === 'open',
+          agentSaidNoPixels,
+        })
+        onDecodeRestartStep(decodeRestart.tick(nowMs, cls, action), cls)
+      } else if (action === 'probe') {
         console.info('[rc] media stalled', stallTicks, 's — probing with rc:keyframe')
         requestKeyframe()
       } else if (action === 'reconnect') {
@@ -5862,6 +5877,52 @@ export function useRemoteControl(
         scheduleReconnect()
       }
     }, RC_WATCHDOG_TICK_MS)
+  }
+
+  /** FR-148 P4b-6 step 6b — one step of the active path's restart ladder. The
+   *  probe and the re-create from an idle ladder keep today's lines; a restart
+   *  is one message to the worker, whose answer logs it (`decode-restarted`);
+   *  a ladder that ends re-creates the session or, every restart fed a whole
+   *  key frame with no frame out, bans the transport for the cell. `cls` is
+   *  the tick's reading; an error's step has none. */
+  function onDecodeRestartStep(step: DecodeRestartStep, cls: StallClass | null = null) {
+    if (step.do === 'probe') {
+      console.info('[rc] media stalled', stallTicks, 's — probing with rc:keyframe')
+      requestKeyframe()
+    } else if (step.do === 'restart') {
+      try {
+        dcWorker?.postMessage({ type: 'restart-decode', why: step.why })
+      } catch {
+        /* worker torn down mid-step */
+      }
+    } else if (step.do === 'recreate') {
+      if (step.restarts === 0) {
+        console.warn('[rc] media stalled', stallTicks, 's, keyframe probe unanswered — re-creating session')
+      } else if (cls === 'transport') {
+        // The stall turned `transport` mid-ladder: what the tick read.
+        const bytes = bytesMoving(dcBytesGrewAtMs, Date.now()) ? 'moving' : 'still'
+        const control = channels.control?.readyState === 'open' ? 'open' : 'closed'
+        console.warn(
+          `[rc] media stalled ${stallTicks} s, ${step.restarts} restarts in place, then bytes ${bytes},`
+          + ` pc ${pc?.connectionState ?? 'none'}, control ${control} — re-creating session`,
+        )
+      } else {
+        console.warn(
+          `[rc] media stalled ${stallTicks} s, ${step.restarts} restarts in place, ${step.fed} fed a whole key frame — re-creating session`,
+        )
+      }
+      scheduleReconnect()
+    } else if (step.do === 'verdict') {
+      const transport = dcPathTransport ?? 'the data channel'
+      const codec = cellCodecOfTransport(transport)
+      const cell = codec ? cellKey(codec, sessionCellChroma) : 'cell unknown'
+      console.warn(
+        `[rc] ${dcPathLabel ?? 'dc'} decoder cannot take this stream (${cell}, ${dcDecoderCodec.value ?? 'codec unknown'})`
+        + ` - ${transport} banned for this page, renegotiating`,
+      )
+      banDcTransport(transport)
+      scheduleReconnect()
+    }
   }
   /**
    * Whether the agent has signalled (over the `control` data channel)
@@ -6386,6 +6447,13 @@ export function useRemoteControl(
     height: number
     bytesReceivedTotal: number
   }>({ bitrateBps: 0, fps: 0, width: 0, height: 0, bytesReceivedTotal: 0 })
+  /** FR-148 P4b-6 step 6b — when the worker's byte count last grew (its
+   *  `stats`), which the watchdog reads as bytes moving (`bytesMoving`); null
+   *  with no path. */
+  let dcBytesGrewAtMs: number | null = null
+  /** FR-148 P4b-6 step 6b — the active path's restarts in place
+   *  (`rcDecodeRestart.ts`), cleared with the path. */
+  const decodeRestart = createDecodeRestartLadder()
   /** The visible `<canvas>` the view paints the data-channel frames into.
    *  The view writes this on mount; the composable picks it up and posts
    *  `init-canvas` to the worker. Until then the worker decodes against a
@@ -7880,8 +7948,11 @@ export function useRemoteControl(
   /** FR-132 P1 (§3b) — tell the agent the active decode worker failed, before
    *  the path falls back to `<video>` (`decodeErrorWireMessage`). One message
    *  per error the worker posts; the fallback right after stops the worker,
-   *  so a failed decoder reports once. The control channel is the session's,
-   *  not the video's, so it is still open here. No-op while it is closed. */
+   *  so a failed decoder reports once. FR-148 P4b-6 step 6b — on a data-channel
+   *  path that keeps going, the worker feeds a failed decoder nothing more, so
+   *  it reports once too, and each restart in place reports as `restart`. The
+   *  control channel is the session's, not the video's, so it is still open
+   *  here. No-op while it is closed. */
   function reportDecodeError(
     path: 'webcodecs' | 'vp9-444' | 'hevc',
     type: string,
@@ -8953,10 +9024,22 @@ export function useRemoteControl(
     } else if (msg.type === 'decoder-error'
       || msg.type === 'decoder-configure-error'
       || msg.type === 'decode-error') {
+      // FR-148 P4b-6 step 6b — after the first frame, with the switch on, the
+      // path stays up: a decoder that failed past R1's budget, or a rebuilt
+      // one whose configure() threw, is restarted in place on the stall's
+      // ladder, at once or at its next step (`rcDecodeRestart.ts`). The agent
+      // counts the error as before.
+      if (sessionDecodeRecover && dcFramesDecoded.value > 0) {
+        console.warn(`[rc] ${label} worker`, msg.type, msg.error, '- restarting the decode path in place')
+        reportDecodeError(label, msg.type, msg.error, msg.codec ?? dcDecoderCodec.value)
+        onDecodeRestartStep(decodeRestart.error(Date.now()))
+        return
+      }
       // The decoder claimed support then rejected real bytes (rc.43: Chrome
       // 148 accepted vp09.01.10.08 at configure() and failed the first real
-      // frame with "Unsupported configuration"), or a mid-session driver
-      // hiccup outlasted R1's recovery. Stop the path either way.
+      // frame with "Unsupported configuration"), or, with
+      // `roomler-rc-decode-recover=0`, it failed after its first frame. Stop
+      // the path either way.
       console.warn(`[rc] ${label} worker`, msg.type, msg.error, '- auto-fallback to <video>')
       // FR-132 P1 — counted on the agent, before the teardown below.
       reportDecodeError(label, msg.type, msg.error, msg.codec ?? dcDecoderCodec.value)
@@ -8973,16 +9056,24 @@ export function useRemoteControl(
       // post-first-frame error is a transient (driver hiccup) - the same
       // codec may work again on reconnect.
       if (neverDecoded && failedTransport && failedTransport !== 'auto' && failedTransport !== 'webrtc') {
-        failedDcTransports.add(failedTransport)
-        // FR-77 — remembered per device × cell across page loads (a Rext
-        // failure bans only the 4:4:4 cell; 4:2:0 is a different profile).
-        const failedCodec = cellCodecOfTransport(failedTransport)
-        if (codecAgentId && failedCodec) {
-          rememberCellFailure(codecAgentId, failedCodec, sessionCellChroma, globalThis.navigator?.userAgent ?? '')
-        }
+        banDcTransport(failedTransport)
         console.warn(`[rc] ${failedTransport} banned for this page (decoder failed before first frame) - reconnecting on the next-best transport`)
         if (lastConnectArgs) scheduleReconnect()
       }
+    } else if (msg.type === 'decode-restarted') {
+      // FR-148 P4b-6 step 6b — the worker restarted its decode path in place
+      // and asked for a key frame. Its whole key frame count is the ladder's
+      // base for whether this restart is fed one; the agent counts it as a
+      // stage of its own (`restart`).
+      const why = decodeRestart.restarted(kfWholeSum(msg.kfWhole)) ?? 'stall'
+      if (typeof msg.framesDecoded === 'number') {
+        dcFramesDecoded.value = Math.max(dcFramesDecoded.value, msg.framesDecoded)
+      }
+      const bytes = bytesMoving(dcBytesGrewAtMs, Date.now()) ? 'moving' : 'still'
+      console.warn(
+        `[rc] ${label} decode path restarted in place - attempt ${msg.attempt}, why ${why}, bytes ${bytes}, pc ${pc?.connectionState ?? 'none'}`,
+      )
+      reportDecodeError(label, msg.type, `attempt ${msg.attempt}, why ${why}`, dcDecoderCodec.value)
     } else if (msg.type === 'decode-recovering') {
       // FR-135 R1 — the worker replaced the decoder and waits for the key
       // frame it asked for. The path stays up. The agent still counts it.
@@ -9045,8 +9136,10 @@ export function useRemoteControl(
         render?: string
         renderW?: number
         renderH?: number
+        kf?: unknown
       }
       updateRenderInfo(m)
+      const prevBytes = dcStats.value.bytesReceivedTotal
       dcStats.value = {
         bitrateBps: typeof m.bitrateBps === 'number' ? m.bitrateBps : 0,
         fps: typeof m.fps === 'number' ? m.fps : 0,
@@ -9055,6 +9148,10 @@ export function useRemoteControl(
         bytesReceivedTotal: typeof m.bytesReceivedTotal === 'number' ? m.bytesReceivedTotal : 0,
       }
       if (dcStats.value.bytesReceivedTotal > 0) mediaDataArrived.value = true
+      // FR-148 P4b-6 step 6b — what the watchdog reads as bytes moving, and
+      // whether the restart in flight was fed a whole key frame.
+      if (dcStats.value.bytesReceivedTotal > prevBytes) dcBytesGrewAtMs = Date.now()
+      decodeRestart.noteKf(kfWholeSum(m.kf))
       // P1 - the per-frame `frame-decoded` message is off by default; keep
       // the diagnostics counter monotonic from the 1 s window total.
       if (typeof m.framesDecodedTotal === 'number') {
@@ -9066,9 +9163,25 @@ export function useRemoteControl(
     }
   }
 
+  /** Ban `transport` for this page and remember its cell for this device
+   *  (FR-77: per device × cell across page loads; a Rext failure bans only the
+   *  4:4:4 cell, 4:2:0 being a different profile). A decoder that failed before
+   *  its first frame does this, and so does FR-148 P4b-6 step 6b's codec
+   *  verdict. */
+  function banDcTransport(transport: string) {
+    failedDcTransports.add(transport)
+    const failedCodec = cellCodecOfTransport(transport)
+    if (codecAgentId && failedCodec) {
+      rememberCellFailure(codecAgentId, failedCodec, sessionCellChroma, globalThis.navigator?.userAgent ?? '')
+    }
+  }
+
   function stopDcPath() {
     dcActive.value = false
     dcFramesDecoded.value = 0
+    // FR-148 P4b-6 step 6b — the ladder and the byte clock are the path's.
+    decodeRestart.clear()
+    dcBytesGrewAtMs = null
     // FR-135 R3 — the pill and the size hints read these while a path is up;
     // the next path, of any codec, starts from nothing rather than this one's.
     dcStats.value = { bitrateBps: 0, fps: 0, width: 0, height: 0, bytesReceivedTotal: 0 }
