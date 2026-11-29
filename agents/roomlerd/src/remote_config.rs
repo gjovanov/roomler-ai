@@ -209,6 +209,12 @@ pub struct RemoteConfigServices {
     /// until [`Self::adopt_local`] seeds the configured value; only the
     /// person at the console can change it, and never the server.
     peer_auth_policy: Arc<std::sync::atomic::AtomicU8>,
+    /// FR-22 Part 5 — the LIVE `control_ws_handover`: the device's own say on
+    /// the hand-over of its control socket, read at every MAJOR network
+    /// change and at each connection's hello. `shadow` until
+    /// [`Self::adopt_local`] seeds the configured value. The server can never
+    /// write it: its own say travels on the socket (`rc:agent.handover`).
+    control_ws_handover: Arc<std::sync::atomic::AtomicU8>,
     /// FR-135 §7.1 — `rc_media_legacy` and `rc_media_canary` as the file holds
     /// them. Live for `exec_enabled`'s reason: one read site, each session's
     /// open ([`Self::media_paths`]). [`Self::adopt_local`] seeds both, and
@@ -221,6 +227,17 @@ pub struct RemoteConfigServices {
 struct MediaKeys {
     legacy: Option<String>,
     canary: Option<String>,
+}
+
+/// FR-22 Part 5 — the hand-over level in an atomic: `0` off, `1` shadow,
+/// `2` act.
+fn handover_bits(level: roomler_ai_remote_control::handover::Level) -> u8 {
+    use roomler_ai_remote_control::handover::Level;
+    match level {
+        Level::Off => 0,
+        Level::Shadow => 1,
+        Level::Act => 2,
+    }
 }
 
 /// FR-100 P1c — the policy in an atomic: `0` off, `1` audit.
@@ -261,6 +278,9 @@ impl RemoteConfigServices {
             peer_auth_offers: Arc::new(crate::peer_auth::PendingOffers::default()),
             peer_auth_policy: Arc::new(std::sync::atomic::AtomicU8::new(policy_bits(
                 crate::peer_auth::PeerAuthPolicy::Audit,
+            ))),
+            control_ws_handover: Arc::new(std::sync::atomic::AtomicU8::new(handover_bits(
+                crate::handover::device_level(None),
             ))),
             media_keys: Arc::new(std::sync::RwLock::new(MediaKeys::default())),
         }
@@ -357,6 +377,17 @@ impl RemoteConfigServices {
         match self.peer_auth_policy.load(Ordering::Relaxed) {
             0 => crate::peer_auth::PeerAuthPolicy::Off,
             _ => crate::peer_auth::PeerAuthPolicy::Audit,
+        }
+    }
+
+    /// FR-22 Part 5 — the device's own hand-over level at this moment
+    /// ([`crate::handover::device_level`]).
+    pub fn control_ws_handover(&self) -> roomler_ai_remote_control::handover::Level {
+        use roomler_ai_remote_control::handover::Level;
+        match self.control_ws_handover.load(Ordering::Relaxed) {
+            1 => Level::Shadow,
+            2 => Level::Act,
+            _ => Level::Off,
         }
     }
 
@@ -473,6 +504,14 @@ impl RemoteConfigServices {
         // FR-100 P1c — the next offer is judged under the owner's new word.
         self.peer_auth_policy
             .store(policy_bits(cfg.peer_auth), Ordering::Relaxed);
+        // FR-22 Part 5 — and the next network change is raced, or not, under
+        // the owner's new word.
+        self.control_ws_handover.store(
+            handover_bits(crate::handover::device_level(
+                cfg.control_ws_handover.as_deref(),
+            )),
+            Ordering::Relaxed,
+        );
         // FR-135 §7.1 — and the next session opens under the owner's lists.
         *self.media_keys.write().unwrap_or_else(|p| p.into_inner()) = MediaKeys {
             legacy: cfg.rc_media_legacy.clone(),
@@ -1076,6 +1115,33 @@ mod tests {
         cfg.rc_media_canary = None;
         svc.adopt_local(&cfg);
         assert_eq!(svc.media_paths(), crate::media_paths::MediaPaths::default());
+    }
+
+    /// FR-22 Part 5 — the device's say on the hand-over is in force from the
+    /// owner's save, in both directions, and unset is `shadow`.
+    #[test]
+    fn adopt_local_puts_the_hand_over_level_in_force() {
+        use roomler_ai_remote_control::handover::Level;
+        let svc = RemoteConfigServices::new(
+            std::env::temp_dir().join("fr22-adopt-unused.toml"),
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            false,
+        );
+        assert_eq!(svc.control_ws_handover(), Level::Shadow, "before any seed");
+        let mut cfg = crate::config::test_fixture();
+        cfg.control_ws_handover = Some("off".into());
+        svc.adopt_local(&cfg);
+        assert_eq!(svc.control_ws_handover(), Level::Off);
+        cfg.control_ws_handover = None;
+        svc.adopt_local(&cfg);
+        assert_eq!(svc.control_ws_handover(), Level::Shadow);
+        // Every level survives the atomic.
+        for level in Level::ALL {
+            svc.control_ws_handover
+                .store(handover_bits(level), Ordering::Relaxed);
+            assert_eq!(svc.control_ws_handover(), level);
+        }
     }
 
     /// FR-135 §7.1, the review's bug on a supervised Mac: a push to the root's

@@ -135,7 +135,8 @@ export interface ChunkFramingState {
    *  past. Under an unordered channel these are expected; a rising count
    *  with steady fps is the transport working, not failing. It also counts
    *  the chunks a partial frame held when a key frame overtook it (FR-148
-   *  P4b-2): moved past too, and no loss. */
+   *  P4b-2), or a restart in place wrote it off (step 6b, `dropPartials`):
+   *  moved past too, and no loss. */
   stragglers: number
   /** True between an unclassifiable message and the next one we can
    *  place. It exists so a run of garbage is reported as ONE break: each
@@ -426,4 +427,19 @@ function abandonAll(st: ChunkFramingState): ChunkFramingResult {
   }
   st.discarded++
   return { payload: null, gap: false }
+}
+
+/** FR-148 P4b-6 step 6b — the decode path restarts in place, and every frame
+ *  still partial is written off: it would reach a new decoder that never saw
+ *  what it predicts from, and the restart asks for a key frame itself. Its
+ *  chunks count as stragglers, moved past as when a key frame overtakes them,
+ *  and no gap is raised. `lastSeq` moves up to the newest frame written off,
+ *  so its late chunks are stragglers too, not the start of a frame that can
+ *  never complete. */
+export function dropPartials(st: ChunkFramingState): void {
+  for (const [seq, p] of st.partials) {
+    st.stragglers += p.filled
+    if (st.lastSeq === null || isNewer(seq, st.lastSeq)) st.lastSeq = seq
+  }
+  st.partials.clear()
 }

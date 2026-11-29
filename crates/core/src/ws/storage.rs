@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use axum::extract::ws::{Message, WebSocket};
 use bson::oid::ObjectId;
 use dashmap::DashMap;
-use futures::stream::SplitSink;
-use std::sync::Arc;
-use tokio::sync::Mutex;
 
-pub type WsSender = Arc<Mutex<SplitSink<WebSocket, Message>>>;
+/// #4657 — a user connection's handle: a delivery puts its message on the
+/// connection's queue through it, and the connection's writer sends it
+/// ([`super::writer`]).
+pub use super::writer::WsSender;
 
 /// Tracks all active WebSocket connections by user ID and connection ID.
 /// Each user can have multiple connections (multiple tabs/devices).
@@ -36,7 +35,7 @@ impl WsStorage {
 
     pub fn remove(&self, user_id: &ObjectId, connection_id: &str, sender: &WsSender) {
         if let Some(mut senders) = self.connections.get_mut(user_id) {
-            senders.retain(|s| !Arc::ptr_eq(s, sender));
+            senders.retain(|s| !s.same(sender));
             if senders.is_empty() {
                 drop(senders);
                 self.connections.remove(user_id);
@@ -79,5 +78,36 @@ impl WsStorage {
 impl Default for WsStorage {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A user with two connections: `remove` takes out the one it names, by
+    /// its handle, and the user is connected until the last one goes.
+    #[test]
+    fn remove_takes_out_the_one_connection_it_names() {
+        let storage = WsStorage::new();
+        let user = ObjectId::new();
+        let (one, _one_queue) = WsSender::new();
+        let (two, _two_queue) = WsSender::new();
+        storage.add(user, "c1".into(), one.clone());
+        storage.add(user, "c2".into(), two.clone());
+
+        storage.remove(&user, "c1", &one);
+
+        assert_eq!(storage.connection_count(), 1);
+        assert!(storage.get_sender_by_connection("c1").is_none());
+        let left = storage.get_senders(&user);
+        assert!(left.len() == 1 && left[0].same(&two), "the other one stays");
+        assert!(storage.is_connected(&user));
+
+        storage.remove(&user, "c2", &two);
+
+        assert!(!storage.is_connected(&user));
+        assert_eq!(storage.connection_count(), 0);
+        assert!(storage.all_user_ids().is_empty());
     }
 }

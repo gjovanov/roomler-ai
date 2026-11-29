@@ -109,10 +109,9 @@ pub struct SessionCounters {
     kf_asks: AtomicU32,
     kf_asks_gapped: AtomicU32,
     /// FR-148 P4b-4 (D59) — N12's split of the same asks ([`KeyframeSplit`]):
-    /// by who asked, the refused ones by what refused them, and the owed asks
+    /// the viewer's, the refused ones by what refused them, and the owed asks
     /// granted.
     kf_asks_viewer: AtomicU32,
-    kf_asks_lane: AtomicU32,
     kf_refused_gap: AtomicU32,
     kf_refused_rule: AtomicU32,
     kf_owed_granted: AtomicU32,
@@ -168,17 +167,6 @@ pub struct MediaTally {
     pub folds: u32,
 }
 
-/// FR-148 P4b-4 (D59) — who asked a session's key frame gate
-/// (`media_deadline::KeyframeGate`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyframeAsker {
-    /// The viewer's `rc:keyframe`.
-    Viewer,
-    /// The agent's lane (`media_deadline::Lane`): a frame D dropped, or a
-    /// switch waiting for its key frame.
-    Lane,
-}
-
 /// FR-148 P4b-4 (D59) — what refused a key frame ask: rc.130's 500 ms gap, or
 /// past it D55's cost rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,14 +176,15 @@ pub enum KeyframeRefusal {
 }
 
 /// FR-148 P4b-4 (D59) — N12's split of a session's key frame asks: how many
-/// the viewer asked and how many the lane did, how many were refused by the
-/// 500 ms gap and how many by the rule, and how many owed asks were granted,
-/// at a frame once the gap opened or by a later ask that passed. The refusals
-/// and the owed grants are the rule's world: under `shadow`, `on`'s.
+/// the viewer asked, how many were refused by the 500 ms gap and how many by
+/// the rule, and how many owed asks were granted, at a frame once the gap
+/// opened or by a later ask that passed. The refusals and the owed grants are
+/// the rule's world: under `shadow`, `on`'s. FR-148 P4b-6 — the viewer is the
+/// only asker: the lane, which asked for D's drops and for a switch's key
+/// frame, asks for nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyframeSplit {
     pub viewer: u32,
-    pub lane: u32,
     pub refused_gap: u32,
     pub refused_rule: u32,
     pub owed_granted: u32,
@@ -206,7 +195,6 @@ impl KeyframeSplit {
     pub fn since(self, base: Self) -> Self {
         Self {
             viewer: self.viewer.wrapping_sub(base.viewer),
-            lane: self.lane.wrapping_sub(base.lane),
             refused_gap: self.refused_gap.wrapping_sub(base.refused_gap),
             refused_rule: self.refused_rule.wrapping_sub(base.refused_rule),
             owed_granted: self.owed_granted.wrapping_sub(base.owed_granted),
@@ -386,14 +374,10 @@ impl SessionCounters {
             .compare_exchange(0, at + 1, Ordering::Relaxed, Ordering::Relaxed);
     }
 
-    /// FR-148 P4b-4 (D59) — one ask's split: who asked, and what refused it in
-    /// the rule's world (`None`: it passed there).
-    pub fn note_keyframe_split(&self, asker: KeyframeAsker, refused: Option<KeyframeRefusal>) {
-        let by = match asker {
-            KeyframeAsker::Viewer => &self.kf_asks_viewer,
-            KeyframeAsker::Lane => &self.kf_asks_lane,
-        };
-        by.fetch_add(1, Ordering::Relaxed);
+    /// FR-148 P4b-4 (D59) — one ask's split: the viewer's, and what refused
+    /// it in the rule's world (`None`: it passed there).
+    pub fn note_keyframe_split(&self, refused: Option<KeyframeRefusal>) {
+        self.kf_asks_viewer.fetch_add(1, Ordering::Relaxed);
         let cause = match refused {
             Some(KeyframeRefusal::Gap) => &self.kf_refused_gap,
             Some(KeyframeRefusal::Rule) => &self.kf_refused_rule,
@@ -412,7 +396,6 @@ impl SessionCounters {
     pub fn keyframe_split(&self) -> KeyframeSplit {
         KeyframeSplit {
             viewer: self.kf_asks_viewer.load(Ordering::Relaxed),
-            lane: self.kf_asks_lane.load(Ordering::Relaxed),
             refused_gap: self.kf_refused_gap.load(Ordering::Relaxed),
             refused_rule: self.kf_refused_rule.load(Ordering::Relaxed),
             owed_granted: self.kf_owed_granted.load(Ordering::Relaxed),
@@ -929,32 +912,24 @@ mod tests {
         forget(s);
     }
 
-    /// FR-148 P4b-4 (D59) — N12's split: the viewer's asks and the lane's
-    /// apart, the refusals by the gap and by the rule apart, the owed asks
-    /// granted; an owed ask's wait starts when it is refused, and today's two
-    /// counts are not touched by the split. A reading less an earlier one is
-    /// the counts between them.
+    /// FR-148 P4b-4 (D59) — N12's split: the viewer's asks, the refusals by
+    /// the gap and by the rule apart, the owed asks granted; an owed ask's
+    /// wait starts when it is refused, and today's two counts are not touched
+    /// by the split. A reading less an earlier one is the counts between them.
+    /// FR-148 P4b-6 — the viewer is the only asker, so every ask is its.
     #[test]
-    fn n12_splits_its_asks_by_asker_and_by_refusal() {
-        use KeyframeAsker::{Lane, Viewer};
+    fn n12_splits_its_asks_by_refusal() {
         use KeyframeRefusal::{Gap, Rule};
         let s = ObjectId::new();
         let c = counters(s);
-        for (asker, refused) in [
-            (Viewer, None),
-            (Lane, Some(Gap)),
-            (Lane, Some(Rule)),
-            (Lane, Some(Rule)),
-            (Viewer, Some(Gap)),
-        ] {
-            c.note_keyframe_split(asker, refused);
+        for refused in [None, Some(Gap), Some(Rule), Some(Rule), Some(Gap)] {
+            c.note_keyframe_split(refused);
         }
         let base = c.keyframe_split();
         assert_eq!(
             base,
             KeyframeSplit {
-                viewer: 2,
-                lane: 3,
+                viewer: 5,
                 refused_gap: 2,
                 refused_rule: 2,
                 owed_granted: 0,
@@ -962,7 +937,7 @@ mod tests {
         );
         assert_eq!(c.keyframe_asks(), (0, 0), "the split counts apart");
         c.note_keyframe_owed_grant();
-        c.note_keyframe_split(Viewer, None);
+        c.note_keyframe_split(None);
         assert_eq!(
             c.keyframe_split().since(base),
             KeyframeSplit {

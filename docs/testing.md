@@ -120,8 +120,8 @@ other pod) · cluster · stats · relay-region · remote-control · agent
   character, so the `input` event the soft keyboard types through never fires
   and a key's second owner is invisible. `softkbd.html` mounts the real
   `MobileKeyboard.vue` and a window-level capture listener running the real
-  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:15385`,
-  `:15475`), both recording what the host would get and WHO sent it.
+  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:15498`,
+  `:15588`), both recording what the host would get and WHO sent it.
   `softkbd.spec.ts` presses hardware keys (`page.keyboard.press`), types as the
   OS keyboard does (`insertText`: an `input` event and no keydown), composes
   through the IME (CDP `Input.imeSetComposition`), pastes, and asserts one
@@ -367,6 +367,7 @@ that a test builds gathers loopback candidates only.
 | a webrtc-rs pair of its own in an integration test: the DataChannel harnesses `file_dc`, `privacy_dc` and `control_dc_record` in `agents/roomlerd/tests/` (#4598) | `confine_to_loopback` on each peer's engine, called directly, since `test_net` is out of an integration test's reach (below) | [`file_dc.rs:325`](../agents/roomlerd/tests/file_dc.rs#L325), [`privacy_dc.rs:464`](../agents/roomlerd/tests/privacy_dc.rs#L464), [`control_dc_record.rs:778`](../agents/roomlerd/tests/control_dc_record.rs#L778) |
 | production code: the session's peer, a tunnel's peer, the relay probe, the local TURN host | a switch that is the identity outside the lib's own tests (`cfg!(test)`): `rc_engine`, `GATHER`, `any_v4` | [`peer.rs:522`](../agents/roomlerd/src/peer.rs#L522), [`tunnel/peer.rs:99`](../agents/roomlerd/src/tunnel/peer.rs#L99), [`relay_probe.rs:90`](../agents/roomlerd/src/relay_probe.rs#L90), [`rc_local_turn.rs:205`](../agents/roomlerd/src/rc_local_turn.rs#L205) |
 | tunnel-core's `TunnelPeer` | `TunnelPeer::new` reads `cfg!(test)`, which holds only in tunnel-core's own tests; a test in another crate calls `new_with(.., Gather::LoopbackOnly)` | [`webrtc_dc.rs:109`](../crates/tunnel-core/src/transport/webrtc_dc.rs#L109) |
+| a QUIC endpoint: tunnel-core's `QuicPeer`, the agent's `AgentQuicPeer` (#4548) | the test passes `QuicSocket::Loopback` to `server_with`, `client_with` or `setup_with`, in either crate (no `cfg!(test)`). quinn then gets a loopback socket as an `AsyncUdpSocket` of tunnel-core's own, which quinn-udp never sees, so its GSO probe never binds `[::]:0`. A bind off loopback is refused. Production's `server`, `client` and `setup` pass `QuicSocket::Quinn`, quinn's own socket | [`quic.rs:392`](../crates/tunnel-core/src/transport/quic.rs#L392), [`quic_peer.rs:412`](../agents/roomlerd/src/tunnel/quic_peer.rs#L412) |
 | a peer in the vendored webrtc crate's own tests | under `cfg(test)`, `create_agent` confines an engine the test left at its defaults (no filter, no vnet) | [`ice_gatherer.rs:343`](../crates/vendored/webrtc/src/ice_transport/ice_gatherer.rs#L343) |
 
 `cfg!(test)` is true only in the build of the crate whose tests run. That is why each switch
@@ -389,7 +390,7 @@ It runs on Linux CI and in no plain run on Windows:
 |---|---|
 | `session_carrier`'s `a_pair_on_the_agents_udp_relay_names_its_transport` and `a_relay_learnt_as_prflx_before_its_candidate_reads_as_the_relay`, `carrier_rank`'s `the_opening_reads_the_agents_route_at_once_under_route_only` | webrtc-ice binds its TURN client socket on `0.0.0.0`, whatever the filter |
 | `ice_lifetime_tests`' `a_candidate_gathered_after_close_does_not_outlive_the_agent` and `an_unanswered_mdns_resolution_ends_with_the_agent` | the first gathers a server-reflexive candidate, and webrtc-ice binds that socket on `0.0.0.0`; the second's subject is mDNS, on port 5353 |
-| `tunnel::quic_peer`'s `agent_quic_rendezvous_delivers_authed_flow`, `a_client_that_drops_its_connection_is_reaped` and `agent_quic_rejects_bad_token_so_no_flow`, `tunnel::acceptor`'s `quic_forward_request_accepts_then_pumps_to_dst` | quinn-udp probes GSO at a connection's first send, on a socket it binds to `[::]:0` (on Windows, once a process) |
+| tunnel-core's `transport::quic::tests::the_production_socket_carries_a_stream_both_ways` | its subject is production's QUIC socket, quinn's own, and quinn-udp probes GSO on a socket it binds to `[::]:0` (on Windows once a process, at a connection's first send). Every other cell that gives QUIC a UDP socket, the agent's and tunnel-core's, builds its endpoints on `QuicSocket::Loopback` (#4548), except `quic_from_socket_loopback_roundtrips`, whose subject is the `*_from_socket` constructors, which hand the socket to quinn-udp |
 | vendored webrtc: `test_new_ice_gatherer_success`, `test_peer_connection_close_is_send` | they gather server-reflexive candidates from a STUN server on the internet, and webrtc-ice binds that socket on `0.0.0.0` |
 | vendored webrtc: `test_ice_gather_mdns_candidate_gathering` | its subject is mDNS, on port 5353 |
 
@@ -418,7 +419,8 @@ lanes run under it:
 given `-OnThisMachine`.
 
 A new test that needs a socket binds `127.0.0.1:0` or `[::1]:0` and builds its peers through
-`test_net`. Where production code binds the socket, its address goes through a `test_net` switch.
+`test_net`, and its QUIC endpoints with `QuicSocket::Loopback`. Where production code binds the
+socket, its address goes through a `test_net` switch.
 Where production code binds an address the test hands it, the test hands it loopback: the SSH
 interception probes the overlay address its TUN factory is given with a bind and a listen
 (`warn_if_os_listener`), so `ssh_mint`'s `intercepts_ssh` gives it `127.0.0.1`.
@@ -1024,7 +1026,7 @@ VP9 DataChannel is 4:4:4 by default), less what the build cannot open (`BuildCap
 | `rtp:h264` | `encode::open_for_codec`: Media Foundation's cascade on Windows, then OpenH264 | `mf-encoder` (Windows) |
 | `rtp:h265` | FFmpeg's HEVC cascade, then MF's | FFmpeg or MF |
 | `rtp:av1` | MF's AV1 | MF |
-| `dc:h264`, `dc:h265` (`:444` too), `dc:av1` | `FfmpegEncoder::new_*_adaptive`, as the pump's `FfmpegDcCodec::open` (`peer.rs:5530`) opens it first: no remembered backend, no quality bias, a direct transport | FFmpeg |
+| `dc:h264`, `dc:h265` (`:444` too), `dc:av1` | `FfmpegEncoder::new_*_adaptive`, as the pump's `FfmpegDcCodec::open` (`peer.rs:5541`) opens it first: no remembered backend, no quality bias, a direct transport | FFmpeg |
 | `dc:vp9`, `dc:vp9:444` | the session's quick probe at 480×270, then FFmpeg's VP9 if it opened, else libvpx | FFmpeg |
 | `named` | `encode::open_named`: an FFmpeg name past every cascade and the denylist; an MF cell's name, that MF cascade alone (MF still refuses a denied MF cell) | FFmpeg; an MF name asks for MF, not hardware |
 
@@ -1273,7 +1275,7 @@ corporate laptop, a real relay path, or both:
 
 | found | defect | fix |
 |---|---|---|
-| round 2 | `scp` exited 1 after every *successful* transfer: the sftp subsystem never sent an exit status | #1559 — the pump waits for the child and reports it ([`ssh.rs:1413`](../agents/roomlerd/src/ssh.rs#L1413)) |
+| round 2 | `scp` exited 1 after every *successful* transfer: the sftp subsystem never sent an exit status | #1559 — the pump waits for the child and reports it ([`ssh.rs:1403`](../agents/roomlerd/src/ssh.rs#L1403)) |
 | round 2 | a device whose stored SSH host key was unreadable published **no** key, permanently, so no caller could verify it | #1565 — an unreadable key counts as no key and is replaced ([`ssh.rs:512`](../agents/roomlerd/src/ssh.rs#L512)) |
 | round 3 | a caller with a faster control path than the target dialled before the target had its grant: `Permission denied (publickey)`, 0/3 on one laptop | FR-83 (#1597) — the server answers only after the device confirms the grant ([`agent_ssh.rs:478`](../crates/modules/network/src/routes/agent_ssh.rs#L478)) |
 | round 3 | `roomler proxy`'s own `--help` recipe could not work (`%h` arrives as `<name>.roomler`) | #1573 — the suffix and the MagicDNS domain are stripped ([`localclient.rs:623`](../agents/roomler-cli/src/localclient.rs#L623)) |

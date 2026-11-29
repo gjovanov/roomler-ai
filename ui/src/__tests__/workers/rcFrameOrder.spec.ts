@@ -337,3 +337,35 @@ describe('FR-148 P4b-6 — the frame order, its cells', () => {
     expect(late.frame(f(0xffffffff, 'disc'), 0)).toEqual({ outcome: 'late', handOver: [] })
   })
 })
+
+describe('FR-148 P4b-6 step 6b — the frame order on a restart in place', () => {
+  it('cell 12: restart() drops what it holds as late_discardable, breaks the chain, keeps last so an older frame is still late, and keeps the counts and sawDiscardable', () => {
+    const o = on()
+    o.frame(f(1, 'key'), 0)
+    o.frame(f(2, 'ref', 'deadline'), 0)
+    // 4 and 5 wait for 3; a partial lost with its header gone counts as
+    // discardable once discardable frames have come (rule 5).
+    expect(o.frame(f(4, 'disc'), 10).outcome).toBe('held')
+    expect(o.frame(f(5, 'disc'), 11).outcome).toBe('held')
+    expect(o.lost(true, [lostPart(6, false)], 12)).toBe(false)
+    const before = counts({ held: 2, lost_discardable: 1 })
+    expect(o.counts()).toEqual(before)
+
+    o.restart()
+    expect(o.counts()).toEqual({ ...before, late_discardable: 2 })
+    expect(o.last).toBe(2)
+    expect(o.enabled).toBe(true)
+    // The chain is broken: the delta that follows the last frame handed over
+    // is refused until a key frame, and asks nothing (no new gap).
+    expect(o.frame(f(3, 'ref', 'deadline'), 20)).toEqual({ outcome: 'refused', handOver: [] })
+    // `last` stays: a frame no newer than it is late, so nothing older paints.
+    expect(o.frame(f(2, 'disc'), 20)).toEqual({ outcome: 'late', handOver: [] })
+    expect(o.frame(f(1, 'key'), 20)).toEqual({ outcome: 'late', handOver: [] })
+    // Rule 5's inference stays: a headerless partial is still read as discardable.
+    expect(o.lost(true, [lostPart(7, false)], 21)).toBe(false)
+    // What it held is gone: the key frame that mends the chain hands over itself alone.
+    expect(o.frame(f(8, 'key'), 22)).toEqual({ outcome: 'admitted', handOver: [8] })
+    expect(o.frame(f(9, 'ref', 'deadline'), 23)).toEqual({ outcome: 'admitted', handOver: [9] })
+    expect(o.counts()).toEqual({ ...before, late_discardable: 3, lost_discardable: 2 })
+  })
+})

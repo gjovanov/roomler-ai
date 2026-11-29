@@ -81,6 +81,9 @@ pub mod external_access;
 /// FR-155 P1c — every pod's check of the entries it holds against their
 /// rows' generations.
 pub mod generation_check;
+/// FR-22 Part 5 — this server's say on a control socket's hand-over: what a
+/// device that asks is told after its hello.
+pub(crate) mod handover;
 pub mod hub;
 pub mod install_trace;
 pub mod keep_busy;

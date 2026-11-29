@@ -1122,6 +1122,109 @@ async fn a_tunnel_clients_open_asks_the_admission_rule() {
     assert_no_problems("an open the admission rule refuses", &wrong);
 }
 
+/// #4649 — a new `rc:tunnel.open` on a tunnel client's socket ends the session
+/// the socket holds, as a close does: the session's exit is told once, with a
+/// close's terminate, the session leaves the session map and the by-exit
+/// index, and its close is audited; the new session is the one the socket
+/// holds. An open the admission rule refuses leaves the held session alone,
+/// and the socket's end then ends it.
+#[tokio::test]
+async fn a_new_open_ends_the_session_it_replaces() {
+    use bson::{doc, oid::ObjectId};
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("tunnel-open-replaces").await;
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let network = app.state.network();
+    let (exit_id, exit_token) =
+        enroll_agent(&app, &seeded, "mach-open-replaces-exit", "exit").await;
+    let mut exit = connect_agent_ws(&app, &exit_token, "exit").await;
+    wait_agent_online(&app, &seeded, &exit_id).await;
+    let exit_oid = ObjectId::parse_str(&exit_id).unwrap();
+    let (client_id, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "mach-open-replaces", "Replaces").await;
+    let mut client = connect_tunnel_client(&app, &token).await;
+    let open = json!({
+        "t": "rc:tunnel.open",
+        "agent_id": exit_id,
+        "transport": "webrtc-dc-v1",
+    });
+    let opened = |answer: &Value| {
+        assert_eq!(answer["t"], "rc:tunnel.opened", "the open opens: {answer}");
+        ObjectId::parse_str(answer["session_id"].as_str().unwrap()).unwrap()
+    };
+    let by_exit = || {
+        network
+            .tunnel_sessions_by_target_agent
+            .get(&exit_oid)
+            .map(|sessions| sessions.value().clone())
+            .unwrap_or_default()
+    };
+
+    send_frame(&mut client, open.clone()).await;
+    let first = opened(&open_answer(&mut client).await);
+    send_frame(&mut client, open.clone()).await;
+    let second = opened(&open_answer(&mut client).await);
+    assert_ne!(first, second, "the second open is a session of its own");
+
+    let told = read_until(&mut exit, "rc:tunnel.terminate")
+        .await
+        .expect("the exit is told the replaced session ended");
+    assert_eq!(told["session_id"].as_str(), Some(first.to_hex().as_str()));
+    assert_eq!(
+        (&told["reason"], &told["close_connection"]),
+        (&json!("client_shutdown"), &json!(false)),
+        "a close's terminate: {told}"
+    );
+    assert!(
+        !network.tunnel_clients_by_session.contains_key(&first),
+        "the replaced session leaves the session map"
+    );
+    assert!(
+        network.tunnel_clients_by_session.contains_key(&second),
+        "the new session is in the session map"
+    );
+    assert_eq!(
+        by_exit(),
+        std::collections::HashSet::from([second]),
+        "the by-exit index holds the new session alone"
+    );
+    let closes = app
+        .db
+        .collection::<bson::Document>("tunnel_audit")
+        .count_documents(doc! { "tunnel_session_id": first, "kind": "peer_close" })
+        .await
+        .unwrap();
+    assert_eq!(closes, 1, "the replaced session's close is audited");
+
+    // An open the admission rule refuses leaves the held session alone.
+    let cid = ObjectId::parse_str(&client_id).unwrap();
+    assert!(network.tunnel_clients.quarantine(tid, cid).await.unwrap());
+    send_frame(&mut client, open).await;
+    let refused = open_answer(&mut client).await;
+    assert_eq!(
+        (refused["t"].as_str(), refused["code"].as_str()),
+        (Some("rc:error"), Some("origin_revoked")),
+        "the rule refuses the open: {refused}"
+    );
+    assert!(
+        network.tunnel_clients_by_session.contains_key(&second),
+        "a refused open leaves the held session in the session map"
+    );
+    assert_eq!(by_exit(), std::collections::HashSet::from([second]));
+
+    // The socket's end ends the session it holds, and only that one.
+    let _ = client.close(None).await;
+    let torn = read_until(&mut exit, "rc:tunnel.terminate")
+        .await
+        .expect("the exit is told the held session ended");
+    assert_eq!(
+        torn["session_id"].as_str(),
+        Some(second.to_hex().as_str()),
+        "the next terminate the exit is told is the held session's: {torn}"
+    );
+}
+
 #[tokio::test]
 async fn tunnel_client_enrollment_idempotent_on_same_machine_id() {
     let app = TestApp::spawn().await;

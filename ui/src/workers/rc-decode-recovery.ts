@@ -30,7 +30,10 @@
  *   decoder would hide that and leave a black page.
  * - With the per-browser kill switch set (`roomler-rc-decode-recover=0`).
  * - Past the budget. A stream this decoder cannot take fails again on every key
- *   frame, so the session goes back to the watchdog's path, which re-creates it.
+ *   frame. The worker reports the error once, and the page restarts the decode
+ *   path in place (FR-148 P4b-6 step 6b, `composables/rcDecodeRestart.ts`),
+ *   which uses none of this budget; three restarts each fed a whole key frame
+ *   with no frame out are its codec verdict, which bans the transport.
  *
  * What a chunk gap does to the gate was this module's too, until FR-148 P4b-6:
  * close it on `video-bytes`, never on `video-deadline`, where a gap was
@@ -65,6 +68,10 @@ export interface DecodeRecovery {
   onFailure(framesDecoded: number, nowMs: number): boolean
   /** A frame came out of the decoder. Returns the outage it ended, once. */
   onOutput(nowMs: number): DecodeRecovered | null
+  /** FR-148 P4b-6 step 6b — the page restarted the decode path in place: an
+   *  outage in progress ends unreported, so the frame after the restart is no
+   *  recovery of R1's, and the budget stays as it is. */
+  onRestart(): void
   /** Decoders built during the outage in progress; 0 when there is none. */
   readonly attempts: number
 }
@@ -94,6 +101,10 @@ export function createDecodeRecovery(): DecodeRecovery {
       outageSince = null
       attempts = 0
       return recovered
+    },
+    onRestart(): void {
+      outageSince = null
+      attempts = 0
     },
     get attempts() {
       return attempts

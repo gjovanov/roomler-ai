@@ -82,6 +82,10 @@ pub mod overlay_footprint;
 /// the agent, so the CLI's `self-update` shares it (FR-97 P6b).
 pub mod pgp_verify;
 pub mod policy;
+/// #4639 — a tunnel session's refusal that cannot heal, read by its typed code:
+/// the one classifier `roomler forward` / `roomler socks5` and `roomlerd`'s
+/// flow supervisor share.
+pub mod refusal;
 pub mod signaling;
 /// The tunnel-session driver's signaling seam — the cloneable sink + single-
 /// consumer source `run_tunnel_session` rides instead of owning a WebSocket.

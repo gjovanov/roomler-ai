@@ -523,10 +523,10 @@ fn slowness_treadmill_holds(cycles: &mut u32, connection_age: Duration) -> bool 
 /// loops, netmap/grant starvation, every pair "blocked" (field 2026-08-16
 /// 19:0xZ). 2×10 s convicts a genuinely dead socket in ≤20 s — still 2-4×
 /// faster than the organic path — while a slow-but-alive one survives.
-const WS_NETCHANGE_PROBE_DEADLINE: Duration = Duration::from_secs(10);
+pub(crate) const WS_NETCHANGE_PROBE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Missed probe windows before the WS is cycled (see above).
-const WS_NETCHANGE_PROBE_STRIKES: u8 = 2;
+pub(crate) const WS_NETCHANGE_PROBE_STRIKES: u8 = 2;
 
 /// netstate PR-2 — the delta receiver, feature-shaped: the overlay builds
 /// subscribe to the process-wide monitor; a no-overlay build has no
@@ -686,6 +686,11 @@ pub struct OrgCtx {
     /// FR-28 — the flat redial on a load balancer's 502, for this org's loop.
     /// As the config says unless a test passes its own ([`Self::with_flat_redial`]).
     pub flat_redial: crate::ws_connect::FlatRedial,
+    /// FR-22 Part 5 — this loop's handle on the hand-over of its control
+    /// socket ([`crate::handover`]): what this connection's server said, and
+    /// the race a MAJOR network change starts. One per loop, and every clone
+    /// of the context is the same loop's.
+    handover: crate::handover::Handover,
 }
 
 impl OrgCtx {
@@ -695,6 +700,7 @@ impl OrgCtx {
             is_primary: true,
             unenrolled: false,
             pump: "signaling",
+            handover: crate::handover::Handover::new(),
             down_since_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             control_lost_at_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -713,6 +719,7 @@ impl OrgCtx {
             // Interned (see the `pump` field doc): the watchdog registry
             // wants `&'static str`; one bounded leak per org per process.
             pump: Box::leak(format!("signaling:{label}").into_boxed_str()),
+            handover: crate::handover::Handover::new(),
             down_since_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             control_lost_at_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -727,6 +734,9 @@ impl OrgCtx {
     /// ([`Self::unenrolled`], the field).
     pub fn unenrolled(mut self) -> Self {
         self.unenrolled = true;
+        // FR-22 Part 5 — the stand-in control plane is no fleet server: this
+        // loop says no hand-over verb and dials no replacement.
+        self.handover = crate::handover::Handover::never();
         self
     }
 
@@ -1168,6 +1178,14 @@ pub async fn run(
     let _consent_keepalive = consent_tx;
     // Keep the sender alive for the loop's lifetime (see above).
     let _kill_keepalive = kill_tx;
+    // #4592 — this org's tunnel peers, owned here and lent to each connection
+    // like the table below. A way out of a connection that skips its exit arm
+    // (a `?`) then cannot skip their sweep: the loop runs it after every
+    // connection (`close_stranded_tunnel_peers`), so both maps are empty
+    // between two connections and at every return below.
+    let mut tunnel_peers: HashMap<bson::oid::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>> =
+        HashMap::new();
+    let mut tunnel_quic_peers: TunnelQuicPeers = HashMap::new();
     // FR-138 P2a — this org's remote-control sessions, owned here and lent to
     // each connection, so a live one can outlive the socket it was built on.
     // Every return below closes it first.
@@ -1310,10 +1328,21 @@ pub async fn run(
             &mut carrier_ready_rx,
             &mut table,
             &mut side,
+            &mut tunnel_peers,
+            &mut tunnel_quic_peers,
         )
         .await;
+        // FR-22 P5a — a race this connection started learns how it ended and
+        // when, before anything here takes time. An exit that skipped its arm
+        // names none. The next connection's server has said nothing yet.
+        ctx.handover
+            .ended(table.take_end().map(|(exit, at)| (exit.label(), at)));
         // FR-138 — an exit that skipped its arm (a `?`) strands no session.
         table.close_stranded().await;
+        // #4592 — nor a tunnel peer: what it left in the maps closes here, and
+        // this dial does not wait for it.
+        close_stranded_tunnel_peers(&mut tunnel_peers, &mut tunnel_quic_peers, &cfg.tenant_id)
+            .await;
         if !matches!(attempt, Err(ConnectError::AuthRejected)) {
             recovered_last = false;
         }
@@ -1852,6 +1881,20 @@ async fn connect_once(
     // claim, borrowed from `run`: this connection's exits leave them alone,
     // but for the machine's own (B8).
     side: &mut Option<DelegatedSide>,
+    // #4592 — this org's tunnel peers, owned by `run` and swept by it after
+    // every connection, so no way out of this function can leave one unclosed.
+    // T2.10d: one `AgentTunnelPeer` per active `roomler` session. Distinct
+    // map from the remote-control sessions because the namespaces don't
+    // overlap and the lifecycles differ — tunnel peers live until
+    // `TunnelTerminate` / disconnect; rc peers live until session-end.
+    tunnel_peers: &mut HashMap<bson::oid::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>>,
+    // Phase 1d (quic-v1): one `AgentQuicPeer` per active tunnel session
+    // negotiated onto the QUIC transport. Separate map from `tunnel_peers`
+    // (WebRTC DC) because a session uses exactly one data plane —
+    // `TcpForwardForward` dispatch checks this map first and falls back to
+    // the WebRTC `tunnel_peers` map. Same lifecycle: live until
+    // `TunnelTerminate` / WS disconnect.
+    tunnel_quic_peers: &mut TunnelQuicPeers,
 ) -> Result<(), ConnectError> {
     // FR-103 — the token as of THIS connect, never the startup copy.
     let token = ctx.token.get();
@@ -1951,6 +1994,11 @@ async fn connect_once(
         delegation.host().is_some(),
     );
     let kept_sessions = peers.begin_connection(survive).await;
+    // FR-22 Part 5 — this connection's server has said nothing about a
+    // hand-over yet, which reads `off`. The hello says the verb where the
+    // device's own key allows one (`control_ws_handover`), read once here
+    // like the switch above: the same word for the connection's whole life.
+    let handover_word = ctx.handover.began(remote_cfg.control_ws_handover());
     // #3992 — the hello says every word the heartbeat would: one read
     // (`Announcer::now`) and one builder (`Announcer::caps`) for both. So a
     // supervised Mac's hello carries what its attached worker has already
@@ -1966,6 +2014,7 @@ async fn connect_once(
         multi_org_tun: cfg.overlay_multi_org,
         is_primary: ctx.is_primary,
         survive,
+        handover: handover_word,
         // FR-157 P1 (D1) — a Mac's daemon says the screen-worker word on every
         // loop, the worker none, and no other platform one.
         gui_worker: crate::macos_supervisor::word_without_host(
@@ -2220,22 +2269,10 @@ async fn connect_once(
     // `rc:request`, consumed at `rc:sdp.offer` so AgentPeer can register
     // the session with the InputArbiter (participants rail + mode seed).
     let mut pending_session_meta: HashMap<bson::oid::ObjectId, SessionMeta> = HashMap::new();
-    // T2.10d: one `AgentTunnelPeer` per active `roomler`
-    // session. Distinct map from `peers` (remote-control sessions)
-    // because the namespaces don't overlap and the lifecycles
-    // differ — tunnel peers live until `TunnelTerminate` /
-    // disconnect; rc peers live until session-end.
-    let mut tunnel_peers: HashMap<bson::oid::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>> =
-        HashMap::new();
-    // Phase 1d (quic-v1): one `AgentQuicPeer` per active tunnel session
-    // negotiated onto the QUIC transport. Separate map from
-    // `tunnel_peers` (WebRTC DC) because a session uses exactly one
-    // data plane — `TcpForwardForward` dispatch checks this map first
-    // and falls back to the WebRTC `tunnel_peers` map. Same lifecycle:
-    // live until `TunnelTerminate` / WS disconnect.
+    // The tunnel peers' two maps are `run`'s (#4592), empty at this point.
     // R3 — reclaim any QUIC peers stashed by a prior session's TRANSIENT exit
     // (empty unless `tunnel_peers_survive_reattach` is on ⇒ pre-R3 identical).
-    let mut tunnel_quic_peers = reclaim_survived_quic_peers(&cfg.tenant_id);
+    tunnel_quic_peers.extend(reclaim_survived_quic_peers(&cfg.tenant_id));
     // #1761 — the TURN-relayed QUIC setups this connection has in flight,
     // each on its own task, with the candidates that arrived meanwhile and
     // a cancel flag. Fresh per connection like the maps above: a setup
@@ -2336,10 +2373,10 @@ async fn connect_once(
                     info!("shutdown signalled; closing ws");
                     peers.end_connection(ConnExit::Shutdown).await;
                     close_side(side, ConnExit::Shutdown.label()).await;
-                    close_all_tunnel_peers(&mut tunnel_peers, ConnExit::Shutdown).await;
+                    close_all_tunnel_peers(tunnel_peers, ConnExit::Shutdown).await;
                     // Terminal: a daemon shutdown must tear peers down, never
                     // stash them (the process is going away).
-                    close_all_tunnel_quic_peers(&mut tunnel_quic_peers).await;
+                    close_all_tunnel_quic_peers(tunnel_quic_peers).await;
                     let _ = send_frame(&mut ws, Message::Close(None)).await;
                     return Ok(());
                 }
@@ -2366,8 +2403,8 @@ async fn connect_once(
                 }
                 peers.end_connection(ConnExit::Sleep).await;
                 close_side(side, ConnExit::Sleep.label()).await;
-                close_all_tunnel_peers(&mut tunnel_peers, ConnExit::Sleep).await;
-                park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                close_all_tunnel_peers(tunnel_peers, ConnExit::Sleep).await;
+                park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                 let _ = send_frame(&mut ws, Message::Close(None)).await;
                 return Ok(());
             }
@@ -2422,8 +2459,8 @@ async fn connect_once(
                     );
                     peers.end_connection(ConnExit::ResumeFromSuspend).await;
                     close_side(side, ConnExit::ResumeFromSuspend.label()).await;
-                    close_all_tunnel_peers(&mut tunnel_peers, ConnExit::ResumeFromSuspend).await;
-                    park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                    close_all_tunnel_peers(tunnel_peers, ConnExit::ResumeFromSuspend).await;
+                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                     return Err(ConnectError::Transient(anyhow::Error::new(AgentDidNotRun(
                         format!(
                             "resume-from-suspend (napped ~{} s)",
@@ -2461,9 +2498,9 @@ async fn connect_once(
                     if ConnExit::after_rx_deadline(paused) == ConnExit::ResumeFromSuspend {
                         close_side(side, ConnExit::ResumeFromSuspend.label()).await;
                     }
-                    close_all_tunnel_peers(&mut tunnel_peers, ConnExit::after_rx_deadline(paused))
+                    close_all_tunnel_peers(tunnel_peers, ConnExit::after_rx_deadline(paused))
                         .await;
-                    park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                     let why = format!("ws rx deadline: no inbound frames for {} s", silent.as_secs());
                     return Err(ConnectError::Transient(match paused {
                         Some(paused) => anyhow::Error::new(AgentDidNotRun(format!(
@@ -2495,9 +2532,9 @@ async fn connect_once(
                                 "control WS unresponsive after a MAJOR network change — cycling now"
                             );
                             peers.end_connection(ConnExit::NetChangeProbe).await;
-                            close_all_tunnel_peers(&mut tunnel_peers, ConnExit::NetChangeProbe)
+                            close_all_tunnel_peers(tunnel_peers, ConnExit::NetChangeProbe)
                                 .await;
-                            park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                            park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                             return Err(ConnectError::Transient(anyhow::anyhow!(
                                 "net-change probe: {} windows of {} s unanswered after a \
                                  Major network change",
@@ -2516,9 +2553,9 @@ async fn connect_once(
                         {
                             warn!(%e, "net-change re-probe ping failed — reconnecting");
                             peers.end_connection(ConnExit::NetChangeReprobe).await;
-                            close_all_tunnel_peers(&mut tunnel_peers, ConnExit::NetChangeReprobe)
+                            close_all_tunnel_peers(tunnel_peers, ConnExit::NetChangeReprobe)
                                 .await;
-                            park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                            park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                             return Err(ConnectError::Transient(e.context("net-change re-probe")));
                         }
                         netchange_probe = Some((std::time::Instant::now(), misses));
@@ -2552,11 +2589,11 @@ async fn connect_once(
                             } else {
                                 peers.end_connection(ConnExit::KeepaliveUnanswered).await;
                                 close_all_tunnel_peers(
-                                    &mut tunnel_peers,
+                                    tunnel_peers,
                                     ConnExit::KeepaliveUnanswered,
                                 )
                                 .await;
-                                park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                                park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                                 return Err(ConnectError::Transient(anyhow::anyhow!(
                                     "control WS degraded: keepalive ping unanswered for {} s \
                                      ({} strikes) — cycling to a fresh connection",
@@ -2576,9 +2613,9 @@ async fn connect_once(
                     {
                         warn!(%e, "keepalive ping failed — will reconnect");
                         peers.end_connection(ConnExit::KeepaliveSendFailed).await;
-                        close_all_tunnel_peers(&mut tunnel_peers, ConnExit::KeepaliveSendFailed)
+                        close_all_tunnel_peers(tunnel_peers, ConnExit::KeepaliveSendFailed)
                             .await;
-                        park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                        park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                         return Err(ConnectError::Transient(e.context("ws ping")));
                     }
                     outstanding_ping = Some(std::time::Instant::now());
@@ -2612,14 +2649,17 @@ async fn connect_once(
                 // covers this change.
                 if netchange_probe.is_none() {
                     info!(change = %summary, "MAJOR network change — probing the control WS now");
+                    // FR-22 P5a — this ping's stamp tells its pong from the
+                    // pong of a keepalive sent before the change.
+                    let probe_ping = ping_stamp(ws_epoch);
                     if let Err(e) =
-                        send_frame(&mut ws, Message::Ping(ping_payload(ws_epoch).into())).await
+                        send_frame(&mut ws, Message::Ping(stamped_ping(probe_ping).into())).await
                     {
                         warn!(%e, "net-change probe ping failed — reconnecting");
                         peers.end_connection(ConnExit::NetChangePingFailed).await;
-                        close_all_tunnel_peers(&mut tunnel_peers, ConnExit::NetChangePingFailed)
+                        close_all_tunnel_peers(tunnel_peers, ConnExit::NetChangePingFailed)
                             .await;
-                        park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                        park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                         return Err(ConnectError::Transient(e.context("net-change probe ping")));
                     }
                     if outstanding_ping.is_none() {
@@ -2627,6 +2667,22 @@ async fn connect_once(
                     }
                     netchange_probe = Some((std::time::Instant::now(), 0));
                     keepalive.reset_after(WS_NETCHANGE_PROBE_DEADLINE);
+                    // FR-22 P5a — and where the device's key and this
+                    // connection's server both say so, a replacement is
+                    // dialled beside it, timed against the old socket's
+                    // answer, and closed unused. Nothing here waits on it,
+                    // and the verdict at the ticks is today's, unchanged.
+                    ctx.handover.probe(
+                        remote_cfg.control_ws_handover(),
+                        peers.window_open(),
+                        probe_ping,
+                        &ctx.label,
+                        |budget| {
+                            let replacement =
+                                control_dial(&cfg.ws_url(), &cfg.tenant_id, &ctx.token.get());
+                            crate::handover::dial_unused(replacement, budget)
+                        },
+                    );
                 }
             }
             // #3439 — the answer in force moved: the probe's first answer, which
@@ -2652,8 +2708,8 @@ async fn connect_once(
                             &mut pending_audio,
                             &mut pending_permissions,
                             &mut pending_session_meta,
-                            &mut tunnel_peers,
-                            &mut tunnel_quic_peers,
+                            tunnel_peers,
+                            tunnel_quic_peers,
                             &outbound_tx,
                             tunnel_reap_tx,
                             &mut pending_quic_setups,
@@ -2782,8 +2838,8 @@ async fn connect_once(
                 if let Err(e) = send_msg(&mut ws, &hb).await {
                     warn!(%e, "heartbeat send failed — will reconnect");
                     peers.end_connection(ConnExit::HeartbeatSendFailed).await;
-                    close_all_tunnel_peers(&mut tunnel_peers, ConnExit::HeartbeatSendFailed).await;
-                    park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                    close_all_tunnel_peers(tunnel_peers, ConnExit::HeartbeatSendFailed).await;
+                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                     return Err(ConnectError::Transient(session_ended(
                         "heartbeat send",
                         e,
@@ -2855,8 +2911,8 @@ async fn connect_once(
                     // teardown as every other fatal arm.
                     warn!(%e, "failed to flush peer-originated message — will reconnect");
                     peers.end_connection(ConnExit::OutboundFlushFailed).await;
-                    close_all_tunnel_peers(&mut tunnel_peers, ConnExit::OutboundFlushFailed).await;
-                    park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                    close_all_tunnel_peers(tunnel_peers, ConnExit::OutboundFlushFailed).await;
+                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                     return Err(ConnectError::Transient(e.context("outbound flush")));
                 }
                 watchdog::tick(ctx.pump);
@@ -3107,7 +3163,7 @@ async fn connect_once(
                 // DCs' EOF, then `Closed`), and a parked QUIC peer's report
                 // can arrive after the reclaim already dropped it.
                 let sid = reap.session_id;
-                let Some(held) = take_reaped_tunnel_peer(sid, &mut tunnel_peers, &mut tunnel_quic_peers) else {
+                let Some(held) = take_reaped_tunnel_peer(sid, tunnel_peers, tunnel_quic_peers) else {
                     debug!(session_id = %sid, signal = %reap.signal, "tunnel reap for a session no map holds — already gone");
                     continue;
                 };
@@ -3300,8 +3356,8 @@ async fn connect_once(
                     &mut pending_audio,
                     &mut pending_permissions,
                     &mut pending_session_meta,
-                    &mut tunnel_peers,
-                    &mut tunnel_quic_peers,
+                    tunnel_peers,
+                    tunnel_quic_peers,
                     &outbound_tx,
                     tunnel_reap_tx,
                     &mut pending_quic_setups,
@@ -3331,6 +3387,7 @@ async fn connect_once(
                 Some(Ok(Message::Text(text))) => {
                     let _stage = watchdog::enter(ctx.pump, "ws.text");
                     last_rx = std::time::Instant::now();
+                    ctx.handover.frame(None);
                     watchdog::tick(ctx.pump);
                     // FR-43 P3a — the stand-in sends none, so a text frame here
                     // is something else on its port. This process holds the
@@ -3397,8 +3454,8 @@ async fn connect_once(
                                 &mut pending_audio,
                                 &mut pending_permissions,
                                 &mut pending_session_meta,
-                                &mut tunnel_peers,
-                                &mut tunnel_quic_peers,
+                                tunnel_peers,
+                                tunnel_quic_peers,
                                 &outbound_tx,
                                 tunnel_reap_tx,
                                 &mut pending_quic_setups,
@@ -3457,11 +3514,12 @@ async fn connect_once(
                 Some(Ok(Message::Ping(data))) => {
                     let _stage = watchdog::enter(ctx.pump, "ws.ping");
                     last_rx = std::time::Instant::now();
+                    ctx.handover.frame(None);
                     if let Err(e) = send_frame(&mut ws, Message::Pong(data)).await {
                         warn!(%e, "pong reply failed — will reconnect");
                         peers.end_connection(ConnExit::PongReplyFailed).await;
-                        close_all_tunnel_peers(&mut tunnel_peers, ConnExit::PongReplyFailed).await;
-                        park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                        close_all_tunnel_peers(tunnel_peers, ConnExit::PongReplyFailed).await;
+                        park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                         return Err(ConnectError::Transient(e.context("ws pong")));
                     }
                     watchdog::tick(ctx.pump);
@@ -3470,8 +3528,8 @@ async fn connect_once(
                     let _stage = watchdog::enter(ctx.pump, "ws.close");
                     info!("ws closed by peer");
                     peers.end_connection(ConnExit::ServerClosed).await;
-                    close_all_tunnel_peers(&mut tunnel_peers, ConnExit::ServerClosed).await;
-                    park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                    close_all_tunnel_peers(tunnel_peers, ConnExit::ServerClosed).await;
+                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                     return Ok(());
                 }
                 Some(Err(e)) => {
@@ -3479,8 +3537,8 @@ async fn connect_once(
                     let (silent, since_keepalive) = (last_rx.elapsed(), skew_mono.elapsed());
                     let _stage = watchdog::enter(ctx.pump, "ws.error");
                     peers.end_connection(ConnExit::ReadError).await;
-                    close_all_tunnel_peers(&mut tunnel_peers, ConnExit::ReadError).await;
-                    park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                    close_all_tunnel_peers(tunnel_peers, ConnExit::ReadError).await;
+                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                     return Err(ConnectError::Transient(session_ended(
                         "ws read",
                         anyhow::Error::new(e),
@@ -3492,6 +3550,7 @@ async fn connect_once(
                 Some(Ok(Message::Pong(payload))) => {
                     let _stage = watchdog::enter(ctx.pump, "ws.pong");
                     last_rx = std::time::Instant::now();
+                    ctx.handover.frame(pong_stamp(&payload));
                     outstanding_ping = None;
                     // Zombie-slow WS detector (see [`WS_PONG_RTT_DEGRADED`]):
                     // a pong echoing one of OUR stamped pings measures the
@@ -3519,11 +3578,11 @@ async fn connect_once(
                                 } else {
                                     peers.end_connection(ConnExit::PongRttDegraded).await;
                                     close_all_tunnel_peers(
-                                        &mut tunnel_peers,
+                                        tunnel_peers,
                                         ConnExit::PongRttDegraded,
                                     )
                                     .await;
-                                    park_survived_quic_peers(&mut tunnel_quic_peers, &cfg.tenant_id).await;
+                                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                                     return Err(ConnectError::Transient(anyhow::anyhow!(
                                         "control WS degraded: pong rtt {} s ({} consecutive over \
                                          the {} s bound) — cycling to a fresh connection",
@@ -3544,6 +3603,7 @@ async fn connect_once(
                 Some(Ok(_)) => {
                     let _stage = watchdog::enter(ctx.pump, "ws.other");
                     last_rx = std::time::Instant::now();
+                    ctx.handover.frame(None);
                 }
             }
         }
@@ -5222,6 +5282,13 @@ async fn handle_server_msg(
         ServerMsg::AgentResumeWindow { secs } => {
             peers.set_window(secs);
         }
+        // FR-22 Part 5 — how far this connection's server accepts a hand-over
+        // of the control socket. A server that says nothing reads `off`, and
+        // so does a word this build does not know.
+        ServerMsg::AgentHandover { level } => {
+            ctx.handover
+                .server_said(&level, remote_cfg.control_ws_handover());
+        }
         // FR-138 — the server accepted a kept session's claim: it goes on
         // under its own id, every sender it holds pointed at this connection.
         // One its deadline already closed, or whose peer died, is said to be
@@ -6677,10 +6744,10 @@ enum TunnelSweep {
 ///
 /// **The computer may suspend next** (the goodbye before a sleep): one close
 /// at a time, as before P5-0, on a task the loop does not wait for. A close
-/// the suspend lands in is cut at its ceiling when the computer wakes,
-/// wherever the monotonic clock counts the sleep (Windows, #3530), and what it
-/// had not reached stays alive ([`crate::peer_close`]). In turn keeps that to
-/// one peer. `run` holds the next dial until the wake either way.
+/// the suspend lands in goes on at the wake: the sleep costs its ceiling one
+/// step ([`crate::peer_close`], #4593). Before #4593 it was cut there where
+/// the clock counts the sleep (Windows, #3530), and in turn kept that to one
+/// peer: the order stays. `run` holds the next dial until the wake either way.
 ///
 /// **Every other exit**: the daemon lives on and a dial follows, and a dial
 /// does not wait for a close.
@@ -6729,12 +6796,52 @@ async fn close_all_tunnel_peers<P: TunnelPeerClose>(
     tunnel_peers: &mut HashMap<bson::oid::ObjectId, Arc<P>>,
     exit: ConnExit,
 ) {
+    sweep_tunnel_peers(tunnel_peers, tunnel_sweep_at(exit), exit.label()).await;
+}
+
+/// The label of a sweep no exit arm asked for (see
+/// [`close_stranded_tunnel_peers`]). The session table's own net says the same
+/// word for the sessions such a connection left.
+const STRANDED_SWEEP: &str = "connection_ended";
+
+/// #4592 — a connection ended without its exit arm (a `?`, such as a failed
+/// send of an answer): the tunnel peers it left in `run`'s maps close here.
+/// After an arm ran, both maps are empty and this does nothing.
+///
+/// Such a way out is a path that ended, and a dial follows it: the WebRTC
+/// peers close together and off the loop, and the QUIC peers are parked or
+/// closed as a transient exit does. Before, both maps were locals of
+/// `connect_once`, so a `?` dropped them, and dropping a WebRTC tunnel peer
+/// closes nothing (see [`close_all_tunnel_peers`]).
+async fn close_stranded_tunnel_peers<P: TunnelPeerClose>(
+    tunnel_peers: &mut HashMap<bson::oid::ObjectId, Arc<P>>,
+    tunnel_quic_peers: &mut TunnelQuicPeers,
+    tenant: &str,
+) {
+    if tunnel_peers.is_empty() && tunnel_quic_peers.is_empty() {
+        return;
+    }
+    warn!(
+        webrtc = tunnel_peers.len(),
+        quic = tunnel_quic_peers.len(),
+        "a connection ended without its exit arm; closing the tunnel peers it left"
+    );
+    sweep_tunnel_peers(tunnel_peers, TunnelSweep::Together, STRANDED_SWEEP).await;
+    park_survived_quic_peers(tunnel_quic_peers, tenant).await;
+}
+
+/// [`close_all_tunnel_peers`], with the sweep and the word its line says read
+/// by the caller.
+async fn sweep_tunnel_peers<P: TunnelPeerClose>(
+    tunnel_peers: &mut HashMap<bson::oid::ObjectId, Arc<P>>,
+    sweep: TunnelSweep,
+    exit: &'static str,
+) {
     if tunnel_peers.is_empty() {
         return;
     }
     let count = tunnel_peers.len();
     let started = tokio::time::Instant::now();
-    let sweep = tunnel_sweep_at(exit);
     let span = tracing::Span::current();
     let closes: Vec<tokio::task::JoinHandle<()>> = match sweep {
         TunnelSweep::InTurn => {
@@ -6769,7 +6876,7 @@ async fn close_all_tunnel_peers<P: TunnelPeerClose>(
         }
         info!(
             count,
-            exit = exit.label(),
+            exit,
             took_ms = started.elapsed().as_millis() as u64,
             "torn down agent tunnel peers on ws disconnect"
         );
@@ -7237,18 +7344,33 @@ async fn send_msg(ws: &mut Ws, msg: &ClientMsg) -> Result<()> {
     send_frame(ws, Message::text(json)).await
 }
 
+/// A ping's stamp: its `ws_epoch`-relative send time in millis.
+fn ping_stamp(epoch: std::time::Instant) -> u64 {
+    epoch.elapsed().as_millis() as u64
+}
+
+/// A ping's payload for a stamp: 8 bytes BE.
+fn stamped_ping(stamp: u64) -> Vec<u8> {
+    stamp.to_be_bytes().to_vec()
+}
+
 /// Keepalive ping payload: `ws_epoch`-relative send time in millis, 8 bytes
 /// BE. RFC 6455 §5.5.3 makes the peer echo it verbatim in the pong, turning
 /// every keepalive into an application-level RTT probe for free.
 fn ping_payload(epoch: std::time::Instant) -> Vec<u8> {
-    (epoch.elapsed().as_millis() as u64).to_be_bytes().to_vec()
+    stamped_ping(ping_stamp(epoch))
+}
+
+/// The stamp a pong echoes. `None` for foreign shapes (an unsolicited server
+/// pong, or a pre-upgrade peer that strips payloads).
+fn pong_stamp(payload: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(payload.try_into().ok()?))
 }
 
 /// Decode a pong payload stamped by [`ping_payload`] into the measured
-/// round trip. `None` for foreign shapes (an unsolicited server pong, or a
-/// pre-upgrade peer that strips payloads) — those simply don't vote.
+/// round trip. `None` for foreign shapes — those simply don't vote.
 fn pong_rtt(payload: &[u8], epoch: std::time::Instant) -> Option<Duration> {
-    let ms = u64::from_be_bytes(payload.try_into().ok()?);
+    let ms = pong_stamp(payload)?;
     let now = epoch.elapsed().as_millis() as u64;
     Some(Duration::from_millis(now.saturating_sub(ms)))
 }
@@ -7368,6 +7490,9 @@ struct Announced {
     /// FR-138 — `rc-resume`: the switch as this connection read it, the same
     /// for its whole life.
     resume: bool,
+    /// FR-22 Part 5 — `ws-handover`: the device's own key as this connection
+    /// read it, the same for its whole life ([`crate::handover`]).
+    handover: bool,
     /// FR-157 P1 — a Mac's screen-worker word
     /// ([`DelegateHost::gui_worker_word`](crate::delegate::DelegateHost::gui_worker_word)):
     /// the channel's attach and end, or a new decision of the supervisor,
@@ -7399,6 +7524,9 @@ struct Announcer<'a> {
     is_primary: bool,
     /// FR-138 — the switch, read once for this connection.
     survive: bool,
+    /// FR-22 Part 5 — whether this connection's hello says `ws-handover`
+    /// ([`crate::handover::Handover::says_verb`]), read once at its start.
+    handover: bool,
     /// FR-157 P1 — the screen-worker word this connection says while it holds
     /// no delegate host ([`crate::macos_supervisor::word_without_host`]):
     /// `unsupervised` on a Mac's daemon, and `None` in the worker itself and
@@ -7455,6 +7583,7 @@ impl Announcer<'_> {
                 ),
             ),
             resume: self.survive,
+            handover: self.handover,
             // FR-157 P1 — the host's word on a loop that holds it; the word
             // without one on a loop that does not; none where this process
             // says none.
@@ -7475,6 +7604,7 @@ impl Announcer<'_> {
     fn caps(&self, words: &Announced) -> AgentCaps {
         let mut caps = stub_caps(self.multi_org_tun, self.is_primary, words);
         crate::session_table::apply_resume_word(&mut caps.rpc, words.resume);
+        crate::handover::apply_word(&mut caps.rpc, words.handover);
         crate::exec_service::apply_word(&mut caps.rpc, words.exec_system);
         crate::ssh_service::apply_word(&mut caps.rpc, words.ssh_system);
         if let Some(apps) = &words.apps {
@@ -9254,17 +9384,19 @@ mod tests {
     }
 
     /// A QUIC tunnel peer on loopback, as the `TunnelQuicSetup` arm builds
-    /// one, for the map helpers below.
+    /// one, for the map helpers below. On the loopback test socket, so nothing
+    /// it does binds off loopback (#4548).
     fn quic_peer_for(
         sid: bson::oid::ObjectId,
         reap_tx: &crate::tunnel::reap::ReapSender,
     ) -> Arc<crate::tunnel::quic_peer::AgentQuicPeer> {
         Arc::new(
-            crate::tunnel::quic_peer::AgentQuicPeer::setup(
+            crate::tunnel::quic_peer::AgentQuicPeer::setup_with(
                 sid,
                 "tok".to_string(),
                 "127.0.0.1:0".parse().unwrap(),
                 reap_tx.clone(),
+                tunnel_core::transport::quic::QuicSocket::Loopback,
             )
             .expect("quic peer on loopback"),
         )
@@ -9388,7 +9520,7 @@ mod tests {
 
     async fn exit_rig(over_relay: bool) -> ExitRig {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tunnel_core::transport::quic::{self, QuicPeer};
+        use tunnel_core::transport::quic::{self, QuicPeer, QuicSocket};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dst_port = listener.local_addr().unwrap().port();
@@ -9423,8 +9555,12 @@ mod tests {
         } else {
             let peer = quic_peer_for(sid, &reap_tx);
             let addr: std::net::SocketAddr = peer.addrs()[0].parse().unwrap();
-            let client =
-                QuicPeer::client("127.0.0.1:0".parse().unwrap(), peer.cert_fingerprint()).unwrap();
+            let client = QuicPeer::client_with(
+                "127.0.0.1:0".parse().unwrap(),
+                peer.cert_fingerprint(),
+                QuicSocket::Loopback,
+            )
+            .unwrap();
             (peer, client, addr, None)
         };
         let conn = client.connect(addr).await.unwrap();
@@ -9620,10 +9756,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_terminate_that_asks_to_close_closes_the_connection_and_what_runs_on_it() {
         for reason in ["server_terminated", "client_shutdown"] {
             let mut rig = exit_rig(false).await;
@@ -9633,10 +9765,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn terminates_that_do_not_ask_and_a_control_socket_drop_keep_the_connection_open() {
         for reason in ["server_terminated", "client_shutdown"] {
             for field in [None, Some(false)] {
@@ -9658,10 +9786,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_terminate_that_asks_to_close_closes_a_peer_r3_kept() {
         let mut rig = exit_rig(false).await;
         park_quic_peers(&mut rig.map, &rig.tenant, true).await;
@@ -9671,10 +9795,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_terminate_that_asks_to_close_after_one_that_did_not_still_closes() {
         let mut rig = exit_rig(false).await;
         rig.terminate("server_terminated", None);
@@ -9684,10 +9804,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_reap_on_a_live_connection_does_not_close_it() {
         let mut rig = exit_rig(false).await;
         rig.reap_while_up();
@@ -9695,10 +9811,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_terminate_that_asks_to_close_after_a_reap_of_a_live_connection_still_closes() {
         let mut rig = exit_rig(false).await;
         rig.reap_while_up();
@@ -9707,10 +9819,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_reap_of_a_connection_that_ended_stops_its_flows() {
         let mut rig = exit_rig(false).await;
         rig.conn.close(0u32.into(), b"done");
@@ -9721,10 +9829,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_session_end_releases_what_the_exit_held_for_it() {
         for over_relay in [false, true] {
             let mut rig = exit_rig(over_relay).await;
@@ -10816,11 +10920,81 @@ mod tests {
         assert_eq!(logs.lines_with(TUNNELS_TORN_DOWN).len(), 1);
     }
 
+    const TUNNELS_STRANDED: &str =
+        "a connection ended without its exit arm; closing the tunnel peers it left";
+
+    /// #4592 — a connection that ends through a `?` runs no exit arm, so the
+    /// tunnel peers it held are still in `run`'s map when it returns. The
+    /// loop's net closes each of them, says how many it found, and does not
+    /// hold the dial that follows.
+    ///
+    /// Red before #4592: the map was a local of `connect_once`, a `?` dropped
+    /// it, and no close ran (dropping a tunnel peer starts none).
+    #[tokio::test(start_paused = true)]
+    async fn tunnel_peers_a_connection_left_without_its_arm_close_after_it() {
+        let logs = Logged::start();
+        let took = Duration::from_secs(1);
+        let (mut peers, closes) = slow_tunnel_peers(3, took);
+        let mut quic = TunnelQuicPeers::new();
+        let before = tokio::time::Instant::now();
+
+        close_stranded_tunnel_peers(&mut peers, &mut quic, "tenant").await;
+
+        assert_eq!(
+            before.elapsed(),
+            Duration::ZERO,
+            "the dial that follows was held"
+        );
+        assert!(peers.is_empty(), "the map still holds a peer");
+        let said = logs.lines_with(TUNNELS_STRANDED);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains("webrtc=3") && said[0].contains("quic=0"),
+            "{said:?}"
+        );
+
+        tokio::time::sleep(took + Duration::from_millis(1)).await;
+        assert_eq!(
+            (closes.started(), closes.ended()),
+            (3, 3),
+            "a peer was left unclosed"
+        );
+        let torn_down = logs.lines_with(TUNNELS_TORN_DOWN);
+        assert_eq!(torn_down.len(), 1, "{torn_down:?}");
+        assert!(
+            torn_down[0].contains("count=3") && torn_down[0].contains(r#"exit="connection_ended""#),
+            "{torn_down:?}"
+        );
+    }
+
+    /// #4592 — an exit that ran its arm leaves the net nothing: no line, and
+    /// no peer closed a second time.
+    #[tokio::test(start_paused = true)]
+    async fn tunnel_peers_of_an_exit_that_ran_its_arm_leave_the_net_nothing() {
+        let logs = Logged::start();
+        let took = Duration::from_millis(10);
+        let (mut peers, closes) = slow_tunnel_peers(2, took);
+        let mut quic = TunnelQuicPeers::new();
+
+        close_all_tunnel_peers(&mut peers, ConnExit::ReadError).await;
+        tokio::time::sleep(took + Duration::from_millis(1)).await;
+        close_stranded_tunnel_peers(&mut peers, &mut quic, "tenant").await;
+        tokio::time::sleep(took + Duration::from_millis(1)).await;
+
+        assert_eq!(
+            (closes.started(), closes.ended()),
+            (2, 2),
+            "a peer closed twice"
+        );
+        assert!(logs.lines_with(TUNNELS_STRANDED).is_empty());
+        assert_eq!(logs.lines_with(TUNNELS_TORN_DOWN).len(), 1);
+    }
+
     /// FR-22 P5-0 — before a sleep the closes take turns, as they did before
-    /// P5-0, and the loop does not wait for them. A close the suspend lands in
-    /// is cut at its ceiling when the computer wakes, where the monotonic
-    /// clock counts the sleep, and what it had not reached stays alive: in
-    /// turn keeps that to one peer.
+    /// P5-0, and the loop does not wait for them. When this was written, a
+    /// close the suspend landed in was cut at its ceiling at the wake, where
+    /// the monotonic clock counts the sleep, and in turn kept that to one
+    /// peer. Since #4593 such a close goes on at the wake; the order stays.
     ///
     /// Red on P5-0's first cut: all three closes were under way at once.
     #[tokio::test(start_paused = true)]
@@ -11396,6 +11570,7 @@ mod announce_tests {
             multi_org_tun: false,
             is_primary: true,
             survive: false,
+            handover: false,
             gui_worker: None,
         }
     }

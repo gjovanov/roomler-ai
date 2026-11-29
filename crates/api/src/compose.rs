@@ -301,8 +301,8 @@ impl Modules {
 
     /// P7b — register a browser connection with the remote-control Hub
     /// (fleet's) so `rc:*` replies find it, and pump those replies onto the
-    /// socket. `None` when fleet is not mounted: the tab has no controller
-    /// plane, and its `rc:*` frames fall through unhandled.
+    /// connection's queue (#4657). `None` when fleet is not mounted: the tab
+    /// has no controller plane, and its `rc:*` frames fall through unhandled.
     #[allow(unused_variables)]
     pub fn register_controller(
         &self,
@@ -312,9 +312,7 @@ impl Modules {
         #[cfg(feature = "fleet")]
         if let Some(fleet) = &self.fleet {
             let (tx, rx) = fleet.rc_hub.register_controller(user_id);
-            let pump = tokio::spawn(roomler_ai_mod_fleet::socket::pump_server_messages(
-                rx, sender,
-            ));
+            let pump = tokio::spawn(pump_controller_replies(rx, sender));
             return Some((tx, pump));
         }
         None
@@ -731,11 +729,36 @@ pub struct NetworkGauges {
 
 /// What [`Modules::register_controller`] hands the user socket: the tab's
 /// Hub sender (the `rc:*` dispatch addresses replies to it) and the task
-/// pumping the Hub's replies onto the socket, aborted at close.
+/// pumping the Hub's replies onto the connection's queue, aborted at close.
 pub type ControllerRegistration = (
     roomler_ai_remote_control::session::ClientTx,
     tokio::task::JoinHandle<()>,
 );
+
+/// #4657 — the user socket's pump: each of the Hub's replies to a tab goes on
+/// the tab's connection queue, serialised, and the connection's writer sends
+/// it. The pump ends with the Hub's sender, or once the connection takes
+/// nothing more; a reply that finds the queue full ends the connection, as
+/// any delivery does. Fleet's `pump_server_messages` is the agent socket's.
+#[cfg(feature = "fleet")]
+async fn pump_controller_replies(
+    mut rx: tokio::sync::mpsc::Receiver<roomler_ai_remote_control::ServerMsg>,
+    sender: roomler_core::ws::storage::WsSender,
+) {
+    while let Some(msg) = rx.recv().await {
+        let json = match serde_json::to_string(&msg) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(%e, "serializing ServerMsg failed");
+                continue;
+            }
+        };
+        let queued = sender.send(axum::extract::ws::Message::text(json));
+        if queued != roomler_core::ws::writer::Queued::Yes {
+            break;
+        }
+    }
+}
 
 /// 503 for a socket role whose module this pod does not mount: the caller
 /// dialed the right place with the right credential and must not read the
@@ -769,4 +792,76 @@ async fn init_one<M: Module>(
     let module = M::init(core, settings, deps).await?;
     info!(module = M::ID, "module mounted");
     Ok(Some(module))
+}
+
+#[cfg(all(test, feature = "fleet"))]
+mod tests {
+    use super::*;
+    use axum::extract::ws::Message;
+    use futures::StreamExt;
+    use roomler_ai_remote_control::ServerMsg;
+    use roomler_core::ws::writer::{Queued, USER_SOCKET_QUEUE_BYTES, WsSender, write_side};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    /// What a cell allows the runtime.
+    const SLACK: Duration = Duration::from_secs(1);
+    /// A period or a deadline no cell reaches.
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// The Hub's replies to a tab go on its connection's queue, serialised
+    /// and in order, and the connection's writer sends them. The pump ends
+    /// with the Hub's sender.
+    #[tokio::test]
+    async fn the_hubs_replies_go_on_the_queue_in_order() {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let (sender, queue) = WsSender::new();
+        let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
+        let _writer = tokio::spawn(write_side(sink, queue, HOUR, HOUR));
+        let pump = tokio::spawn(pump_controller_replies(rx, sender));
+
+        for id in 1..=3 {
+            tx.send(ServerMsg::Pong { id }).await.unwrap();
+        }
+        for id in 1..=3 {
+            let frame = timeout(SLACK, written.next())
+                .await
+                .expect("the reply is written")
+                .expect("the writer runs");
+            let Message::Text(text) = &frame else {
+                panic!("not a text frame: {frame:?}");
+            };
+            let want = serde_json::to_string(&ServerMsg::Pong { id }).unwrap();
+            assert_eq!(text.as_str(), want);
+        }
+
+        drop(tx);
+        timeout(SLACK, pump)
+            .await
+            .expect("the pump ends with the Hub's sender")
+            .unwrap();
+    }
+
+    /// A reply that finds the connection's queue full ends the connection,
+    /// and the pump returns at once.
+    #[tokio::test]
+    async fn a_reply_that_finds_the_queue_full_ends_the_connection() {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        // A queue of one that no writer reads.
+        let (sender, _queue) = WsSender::with_limits(1, USER_SOCKET_QUEUE_BYTES);
+        let pump = tokio::spawn(pump_controller_replies(rx, sender.clone()));
+
+        tx.send(ServerMsg::Pong { id: 1 }).await.unwrap();
+        tx.send(ServerMsg::Pong { id: 2 }).await.unwrap();
+
+        timeout(SLACK, pump)
+            .await
+            .expect("the pump returns at once")
+            .unwrap();
+        assert_eq!(
+            sender.send(Message::text("later")),
+            Queued::Ended,
+            "the connection has ended"
+        );
+    }
 }

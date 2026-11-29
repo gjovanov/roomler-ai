@@ -18,6 +18,8 @@
  * The cells are the brief's: 1 order across the channels, 2 stragglers, 3 one
  * key-frame ask per gap, 4 an old agent (nothing on `video-deadline`). P4b-6
  * step 6a's cells follow them; its pure cells are in `rcFrameOrder.spec.ts`.
+ * Step 6b's worker cells come last: the page's `restart-decode`, 5 and 11, the
+ * page's half in `composables/useRemoteControl.decodeRestart.spec.ts`.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { agentChunks, oldAgentStream, wireFrame, wireRecord, type StreamFrame } from './dcFrames'
@@ -700,5 +702,141 @@ describe.each(MODES)('FR-148 P4b-6 step 6a — the frame order between the chann
     expect(on2.rejected).toEqual(['order-gap', 'chunk-gap'])
     expect(on2.gated).toBe(1)
     expect(on2.stats.order).toEqual({ ...ORDER0, gaps_unordered: 2 })
+  })
+})
+
+// ── FR-148 P4b-6 step 6b: the decode path restarts in place ──────────────────
+
+describe.each(MODES)('FR-148 P4b-6 step 6b — the decode path restarts in place, %s', (mode) => {
+  const rec = (seq: number, key: boolean, size = 900) => agentChunks(seq, wireFrame(key, seq * 1_000, size))
+  /** The page's message, whichever way the channels reach the worker. */
+  const page = (msg: Record<string, unknown>) => scope.onmessage!({ data: msg })
+  /** What decoder `i` was given, as [type, ms]. */
+  const fed = (i: number) => FakeDecoder.instances[i]!.chunks.map((c) => [c.type, c.timestamp / 1_000])
+  /** The newest decoder puts out what it was given; a closed one, nothing. */
+  const out = new Map<FakeDecoder, number>()
+  const paint = () => {
+    const d = FakeDecoder.instances.at(-1)!
+    let n = out.get(d) ?? 0
+    while (d.state !== 'closed' && n < d.chunks.length) d.init.output(fakeFrame(d.chunks[n++]!.timestamp))
+    out.set(d, n)
+  }
+  /** The browser's error path: the codec closes, then its callback runs. Closed,
+   *  it throws on decode(), as WebCodecs does. */
+  const fail = () => {
+    const d = FakeDecoder.instances.at(-1)!
+    d.state = 'closed'
+    d.decode = () => {
+      throw new DOMException('Cannot call decode on a closed codec.', 'InvalidStateError')
+    }
+    d.init.error(new Error('Decoding error.'))
+  }
+  let total = 0
+  const deliver = (s: Session, ch: Channel, m: ArrayBuffer) => {
+    total += m.byteLength
+    on(s, ch)(m)
+    paint()
+  }
+  const whole = (s: Session, ch: Channel, seq: number, key: boolean) => {
+    for (const m of rec(seq, key)) deliver(s, ch, m)
+  }
+  beforeEach(() => {
+    out.clear()
+    total = 0
+  })
+
+  it('cell 5: restart-decode builds a new decoder, arms the gate, asks one key frame and keeps both channels', async () => {
+    const s = await session(mode, {}, false)
+    whole(s, 'video-bytes', 1, true)
+    whole(s, 'video-deadline', 2, false)
+    // Key frame 3 is partial on video-bytes, and 4 on video-deadline, when the page restarts.
+    const three = rec(3, true, 20_000)
+    const four = rec(4, false, 20_000)
+    deliver(s, 'video-bytes', three[0]!)
+    deliver(s, 'video-deadline', four[0]!)
+    clock += 100
+    posted = []
+    page({ type: 'restart-decode', why: 'stall' })
+    expect(FakeDecoder.instances).toHaveLength(2)
+    expect(FakeDecoder.instances[0]!.state).toBe('closed')
+    expect(FakeDecoder.instances[1]!.state).toBe('configured')
+    expect(ofType('request-keyframe')).toHaveLength(1)
+    expect(ofType('decode-restarted')).toEqual([{ type: 'decode-restarted', attempt: 1, framesDecoded: 2, kfWhole: [1, 0] }])
+    // A stage of its own: no R1 message.
+    expect(ofType('decode-recovering')).toEqual([])
+    // Both partials were written off: their last chunks are late, and never decoded.
+    deliver(s, 'video-bytes', three[1]!)
+    deliver(s, 'video-deadline', four[1]!)
+    // The gate is armed: a delta waits for a key frame, and asks nothing more.
+    whole(s, 'video-bytes', 5, false)
+    expect(fed(1)).toEqual([])
+    expect(ofType('awaiting-keyframe')).toHaveLength(1)
+    expect(ofType('request-keyframe')).toHaveLength(1)
+    // Both channels still feed it: the key frame on one, the delta behind it on the other.
+    whole(s, 'video-bytes', 6, true)
+    whole(s, 'video-deadline', 7, false)
+    expect(fed(1)).toEqual([['key', 6], ['delta', 7]])
+    expect(ofType('frame-rejected')).toEqual([])
+    expect(ofType('decode-recovered')).toEqual([])
+    // framesDecoded and the byte counters run on from before the restart.
+    clock += 1_200
+    deliver(s, 'video-bytes', rec(8, false, 20_000)[0]!)
+    expect(ofType('stats').at(-1)).toMatchObject({
+      framesDecodedTotal: 4,
+      bytesReceivedTotal: total,
+      kf: [2, 0],
+      chunkGaps: 0,
+      chunkStragglers: 4,
+    })
+  })
+
+  it("cell 11: a restart posts no decode-recovered and uses none of R1's budget", async () => {
+    const s = await session(mode, {}, false)
+    whole(s, 'video-bytes', 1, true)
+    // R1 replaces a failed decoder in place, and its outage opens.
+    clock += 50
+    fail()
+    expect(ofType('decode-recovering')).toHaveLength(1)
+    // The page restarts the path before R1's key frame lands.
+    page({ type: 'restart-decode', why: 'stall' })
+    whole(s, 'video-bytes', 2, true)
+    expect(fed(2)).toEqual([['key', 2]])
+    expect(ofType('decode-recovered')).toEqual([])
+    // R1's budget is as R1 left it: two more failures are in it, each
+    // recovered and reported, and the third is past it.
+    for (const seq of [3, 4]) {
+      clock += 50
+      fail()
+      whole(s, 'video-bytes', seq, true)
+    }
+    expect(ofType('decode-recovering').map((m) => m.attempt)).toEqual([1, 1, 1])
+    expect(ofType('decode-recovered')).toHaveLength(2)
+    expect(ofType('decoder-error')).toEqual([])
+    fail()
+    expect(ofType('decoder-error')).toEqual([{ type: 'decoder-error', error: 'Decoding error.' }])
+  })
+
+  it("past R1's budget the worker reports once, and its dead decoder takes nothing until the page restarts it", async () => {
+    const s = await session(mode, {}, false)
+    whole(s, 'video-bytes', 1, true)
+    for (const seq of [2, 3, 4]) {
+      clock += 50
+      fail()
+      whole(s, 'video-bytes', seq, true)
+    }
+    expect(ofType('decode-recovering')).toHaveLength(3)
+    fail()
+    expect(ofType('decoder-error')).toHaveLength(1)
+    // Frames keep coming while the page's ladder waits: none reaches the dead
+    // decoder, so none reports again (each report is an rc:decode-error).
+    whole(s, 'video-bytes', 5, true)
+    whole(s, 'video-bytes', 6, false)
+    expect(ofType('decode-error')).toEqual([])
+    expect(ofType('decoder-error')).toHaveLength(1)
+    // The page's restart brings it back.
+    page({ type: 'restart-decode', why: 'error' })
+    whole(s, 'video-bytes', 7, true)
+    expect(fed(FakeDecoder.instances.length - 1)).toEqual([['key', 7]])
+    expect(ofType('decode-restarted')).toEqual([{ type: 'decode-restarted', attempt: 1, framesDecoded: 4, kfWhole: [5, 0] }])
   })
 })
