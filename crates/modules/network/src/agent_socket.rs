@@ -93,8 +93,12 @@ impl AgentMsgHandler for NetworkAgentSocket {
             relay_tunnel_client_msg_from_agent(state, orig.as_ref(), sessions, transports, msg)
                 .await?;
         // This agent as a tunnel TARGET. FR-158 P2: its ready keeps a session
-        // and its own terminate ends a kept one, before the relay.
-        crate::tunnel_resume::on_exit_frame(state, ctx, &msg);
+        // and its own terminate ends a kept one, before the relay. Its end of
+        // a kept session whose client is away ends the session there, and
+        // with no client to tell, nothing is relayed.
+        if crate::tunnel_resume::on_exit_frame(state, ctx, &msg) {
+            return None;
+        }
         let msg = relay_tunnel_msg_from_agent(state, ctx.agent_id, msg).await?;
         // The overlay node behind this socket.
         let msg = crate::overlay::relay_overlay_msg_from_node(

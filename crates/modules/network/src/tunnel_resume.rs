@@ -715,10 +715,16 @@ pub fn split_kept(
 
 /// A device's frame as a tunnel exit, before it is relayed: its
 /// `rc:tunnel.quic.ready` keeps the session ([`on_quic_ready`]), and its own
-/// terminate ends a kept one ([`asked_end`]).
-pub fn on_exit_frame(state: &NetworkState, ctx: &AgentCtx, msg: &ClientMsg) {
+/// terminate ends a kept one ([`asked_end`]). Whether the frame was consumed
+/// here: an exit's own end of a kept session whose client is away ends the
+/// session here, and with no client to tell, nothing is relayed. Every other
+/// frame is relayed as today.
+pub fn on_exit_frame(state: &NetworkState, ctx: &AgentCtx, msg: &ClientMsg) -> bool {
     match msg {
-        ClientMsg::TunnelQuicReady { session_id, .. } => on_quic_ready(state, ctx, *session_id),
+        ClientMsg::TunnelQuicReady { session_id, .. } => {
+            on_quic_ready(state, ctx, *session_id);
+            false
+        }
         ClientMsg::TunnelTerminate { session_id, reason } => asked_end(
             state,
             *session_id,
@@ -726,43 +732,54 @@ pub fn on_exit_frame(state: &NetworkState, ctx: &AgentCtx, msg: &ClientMsg) {
             TunnelEndSource::Exit,
             *reason,
         ),
-        _ => {}
+        _ => false,
     }
+}
+
+/// Whether a device's own end of a kept session ends it where it is decided:
+/// an exit's end of a live session whose client is away. No client answers
+/// it, and there is no client to relay it to.
+fn ends_where_asked(source: TunnelEndSource, k: &Kept) -> bool {
+    source == TunnelEndSource::Exit && k.live && k.client.conn.is_none()
 }
 
 /// E5 and E10 — an end a session's own device asked for: the opener's
 /// terminate (`Client`) or the exit's (`Exit`). A kept session's entry goes
 /// and its record ends at any number; the caller's today's lines follow. An
-/// exit's end of a session whose client is away is audited here, since no
-/// client answers it.
+/// exit's end of a kept session whose client is away ends the session here:
+/// no client answers it, so its index entry and the close's audit are done
+/// here, and with no client to tell, the caller relays nothing. Whether the
+/// end was that one.
 pub fn asked_end(
     state: &NetworkState,
     session_id: ObjectId,
     by: ObjectId,
     source: TunnelEndSource,
     reason: CloseReason,
-) {
+) -> bool {
     let removed = state
         .tunnel_kept
         .remove_if(&session_id, |_, k| match source {
             TunnelEndSource::Exit => k.exit.agent_id == by,
             _ => k.client.agent_id == by,
         });
-    if let Some((_, k)) = removed
-        && k.live
-    {
-        spawn_end(state, session_id, Fence::Asked, Some(reason), source);
-        // No client answers an exit's end while the client is away: its
-        // index entry and the close's audit are done here.
-        if source == TunnelEndSource::Exit && k.client.conn.is_none() {
-            unindex_session_target(
-                &state.tunnel_sessions_by_target_agent,
-                k.exit.agent_id,
-                session_id,
-            );
-            spawn_close_audit(state, session_id, &k);
-        }
+    let Some((_, k)) = removed else {
+        return false;
+    };
+    if !k.live {
+        return false;
     }
+    spawn_end(state, session_id, Fence::Asked, Some(reason), source);
+    let here = ends_where_asked(source, &k);
+    if here {
+        unindex_session_target(
+            &state.tunnel_sessions_by_target_agent,
+            k.exit.agent_id,
+            session_id,
+        );
+        spawn_close_audit(state, session_id, &k);
+    }
+    here
 }
 
 /// End what this pod holds of a kept session whose entry was taken out, and
@@ -1505,6 +1522,58 @@ mod tests {
         assert_eq!(fields(refusal(sid, KeptRole::Unknown)), (sid, ended, false));
         assert_eq!(fields(exit_end_terminate(sid)), (sid, ended, true));
         assert_eq!(fields(client_terminate(sid)), (sid, ended, false));
+    }
+
+    /// A kept entry whose halves the connections `client` and `exit` hold
+    /// (none: the half is away).
+    fn entry(client: Option<&str>, exit: Option<&str>, live: bool, seq: i64) -> Kept {
+        Kept {
+            tenant_id: ObjectId::new(),
+            owner_user_id: ObjectId::new(),
+            client: Half {
+                agent_id: ObjectId::new(),
+                conn: client.map(str::to_string),
+            },
+            exit: Half {
+                agent_id: ObjectId::new(),
+                conn: exit.map(str::to_string),
+            },
+            live,
+            seq,
+            resume_by_ms: None,
+            whole_until_ms: i64::MAX,
+            client_window: TunnelWindow::new(60),
+            client_ended: ServerEnded::default(),
+            client_version: String::new(),
+            client_os: OsKind::Linux,
+        }
+    }
+
+    /// An exit's own end of a kept session whose client is away ends the
+    /// session where it is decided, and with no client to tell, nothing is
+    /// relayed. Its end while the client is attached, the opener's own end,
+    /// and any end of a session that is not kept are relayed as today.
+    #[test]
+    fn an_exits_own_end_of_a_kept_session_whose_client_is_away_is_not_relayed() {
+        let away = entry(None, Some("exit-conn"), true, 0);
+        assert!(
+            ends_where_asked(TunnelEndSource::Exit, &away),
+            "the exit's end, its client away: ended here, nothing relayed"
+        );
+        let attached = entry(Some("client-conn"), Some("exit-conn"), true, 0);
+        assert!(
+            !ends_where_asked(TunnelEndSource::Exit, &attached),
+            "the exit's end, its client attached: relayed"
+        );
+        let candidate = entry(Some("client-conn"), Some("exit-conn"), false, 0);
+        assert!(
+            !ends_where_asked(TunnelEndSource::Exit, &candidate),
+            "a session not kept: relayed"
+        );
+        assert!(
+            !ends_where_asked(TunnelEndSource::Client, &away),
+            "the opener's own end: relayed by its own lines"
+        );
     }
 
     /// O7 (a) at window 0: a removal reads nothing, as the sweep does not
