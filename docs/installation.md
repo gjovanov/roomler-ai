@@ -3006,8 +3006,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:7498`](../agents/roomlerd/src/signaling.rs#L7498)), built
-into the caps by one function ([`:7558`](../agents/roomlerd/src/signaling.rs#L7558)).
+`rc_*` floor ([`signaling.rs:7554`](../agents/roomlerd/src/signaling.rs#L7554)), built
+into the caps by one function ([`:7614`](../agents/roomlerd/src/signaling.rs#L7614)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
