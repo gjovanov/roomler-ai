@@ -829,8 +829,9 @@ role's number is chosen from.
 ```bash
 scripts/prod-mongo-read.sh --mars --yes scripts/socket-budget-read.cjs | grep -o 'OUT .*'                        # the last 7 days
 scripts/prod-mongo-read.sh --mars --yes --env SOCKETS_HOURS=1 scripts/socket-budget-read.cjs | grep -o 'OUT .*'    # and one line per hour, pod and role
-node scripts/socket-budget-read.cjs --self-test    # the fold, the stops and the window, on invented records (42 checks)
+node scripts/socket-budget-read.cjs --self-test    # the fold, the stops and the window, on invented records (45 checks)
 node scripts/socket-budget-read.cjs --fixtures     # those records as `stats_sockets` documents, stamped into the last hours: a rehearsal's seed
+node scripts/socket-budget-read.cjs --want         # the lines a read of that seed prints, the window's own line aside (`--want-hours`: with `SOCKETS_HOURS=1`)
 ```
 
 **What bounds it.** The collection is small by construction: one document per pod, process and

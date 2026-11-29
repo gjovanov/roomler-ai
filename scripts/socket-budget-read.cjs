@@ -7,7 +7,7 @@
 //
 //   scripts/prod-mongo-read.sh --mars --yes scripts/socket-budget-read.cjs | grep -o 'OUT .*'
 //   node scripts/socket-budget-read.cjs --self-test
-//   node scripts/socket-budget-read.cjs --fixtures   # the self-test's records, stamped into the last hours: a rehearsal's seed
+//   node scripts/socket-budget-read.cjs --fixtures   # the self-test's records, stamped into the last hours: a rehearsal's seed (--want: the lines a read of it prints)
 //
 // Settings, each through the runner's `--env NAME=VALUE`:
 //   SOCKETS_SINCE, SOCKETS_UNTIL   the window, by the records' hour (ISO 8601). Default: the last 7 days.
@@ -288,6 +288,13 @@ function ejson(x) {
   return x;
 }
 
+// What a read of the seed prints, the window's own line aside. A rehearsal on a
+// throwaway server compares that server's answer with this.
+function seedLines(base, perHour) {
+  const rows = stored(base).map((d) => plain(JSON.parse(JSON.stringify(ejson(d)))));
+  return fold(rows, { since: base - DAY, until: base + DAY }, perHour).filter((line) => !line.startsWith('window '));
+}
+
 // ---------------------------------------------------------------- self-test
 function selfTest() {
   let bad = 0;
@@ -366,6 +373,12 @@ function selfTest() {
   check('the seed reads like the record', plain(JSON.parse(JSON.stringify(ejson(first)))), plain(first));
   check('the seed names its record', ejson(first)._id, 'pod-a-address:e1:' + Math.floor(T0 / HOUR));
 
+  // What a rehearsal compares a real server's answer with.
+  const wanted = seedLines(T0, false);
+  check('the wanted lines leave the window out', wanted.filter((l) => l.startsWith('window ')).length, 0);
+  check('the wanted lines are the fold of the seed', wanted, fold(stored(T0).map(plain), { since: T0, until: T0 + 4 * HOUR }, false).slice(1));
+  check('with the hours, a line for each record and role that held a socket', seedLines(T0, true).length - wanted.length, 8);
+
   const now = Date.UTC(2026, 11, 8, 0, 0, 0);
   check('the window: a week by default', windowOf({}, now), { since: now - 7 * DAY, until: now });
   const refused = (env) => {
@@ -387,8 +400,13 @@ function selfTest() {
 
 function nodeMain(args) {
   if (args[0] === '--self-test') return process.exit(selfTest());
-  if (args[0] === '--fixtures') return stored(Math.floor(Date.now() / HOUR) * HOUR - 5 * HOUR).forEach((d) => console.log(JSON.stringify(ejson(d))));
-  console.error("usage: socket-budget-read.cjs --self-test | --fixtures\n       scripts/prod-mongo-read.sh --mars --yes scripts/socket-budget-read.cjs | grep -o 'OUT .*'");
+  // The seed's first hour: five hours back, or the hour a rehearsal names so that its seed and its wanted lines agree.
+  const base = args[1] === undefined ? Math.floor(Date.now() / HOUR) * HOUR - 5 * HOUR : Number(args[1]);
+  if (['--fixtures', '--want', '--want-hours'].includes(args[0]) && Number.isInteger(base) && base % HOUR === 0) {
+    if (args[0] === '--fixtures') return stored(base).forEach((d) => console.log(JSON.stringify(ejson(d))));
+    return seedLines(base, args[0] === '--want-hours').forEach((line) => console.log(line));
+  }
+  console.error("usage: socket-budget-read.cjs --self-test | --fixtures [HOUR_MS] | --want [HOUR_MS] | --want-hours [HOUR_MS]\n       scripts/prod-mongo-read.sh --mars --yes scripts/socket-budget-read.cjs | grep -o 'OUT .*'");
   return process.exit(2);
 }
 
