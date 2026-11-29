@@ -386,7 +386,7 @@ loopback; a session peer it builds itself is passed `Gather::LoopbackOnly` (#461
 builds every `OrgCtx` through `primary` or `secondary`, which write `Gather::AllInterfaces`, and
 calls `with_rc_gather` nowhere, so a daemon's sessions gather on every interface, as before
 (`a_daemons_session_peers_gather_on_every_interface` pins it,
-[`signaling.rs:8998`](../agents/roomlerd/src/signaling.rs#L8998)).
+[`signaling.rs:9001`](../agents/roomlerd/src/signaling.rs#L9001)).
 
 Left unconfined, `file_dc`'s peers gathered on all eight addresses of a WSL host in mirrored mode.
 With the tests in parallel, each peer took about 7 s to gather, and 9 of 10 runs hit the 15 s
