@@ -237,9 +237,9 @@ every live control connection its goodbye
 
 The connection's own arm sends the frame, says it has gone out, closes every
 WebRTC peer and tunnel peer, and closes the socket
-([`signaling.rs:2502`](../agents/roomlerd/src/signaling.rs#L2502)). Then the run
+([`signaling.rs:2520`](../agents/roomlerd/src/signaling.rs#L2520)). Then the run
 loop holds every new dial until the wake
-([`signaling.rs:1351`](../agents/roomlerd/src/signaling.rs#L1351),
+([`signaling.rs:1369`](../agents/roomlerd/src/signaling.rs#L1369),
 [`sleep_notice.rs:329`](../agents/roomlerd/src/sleep_notice.rs#L329)
 `hold_while_asleep`). A dial inside the window the OS gave the computer to go to
 sleep would say hello again and erase the reason.
