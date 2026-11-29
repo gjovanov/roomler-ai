@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
 //! #4690 — a remote-control session's setup, kept for the session's life.
 //!
 //! `rc:session.request` resolves everything a session's peer is built from:

@@ -6354,9 +6354,9 @@ its org loop owns across connections, keyed by session id, for the session's lif
 | What | Where |
 |---|---|
 | The setup: the codec pick and the browser's codecs, the transport, chroma, chunk framing, audio, the grant after the session policy's mask (FR-101 P2b), and the session's meta: the controller's name, input mode, asking org, record context, overlay decision, idle limit, lock ask, and a delegating daemon's legacy entries | `SessionSetup`, `agents/roomlerd/src/signaling.rs:1014` |
-| The store, owned by `run` and lent to each connection, as the session table is | `SessionSetups`, `agents/roomlerd/src/session_setup.rs:54`; in `run`, `agents/roomlerd/src/signaling.rs:1326` |
-| Stored once per request, after the mask and with the record context. A request the server sends again (a session still awaiting consent when the device registers again) replaces it and starts its wait over. On a supervised Mac, the GUI worker stores what the daemon's params hand it | the `Request` arm, `agents/roomlerd/src/signaling.rs:4482`; the params, `:3476`; `store`, `agents/roomlerd/src/session_setup.rs:71` |
-| An offer reads it and leaves it: a second offer for the same session is built from the same setup, and a recording carries on under the new peer when that setup holds RECORD and a record context | `for_offer`, `agents/roomlerd/src/session_setup.rs:84`; the offer, `agents/roomlerd/src/signaling.rs:4876`; `reoffer_carries_record`, `:1062` |
+| The store, owned by `run` and lent to each connection, as the session table is | `SessionSetups`, `agents/roomlerd/src/session_setup.rs:56`; in `run`, `agents/roomlerd/src/signaling.rs:1326` |
+| Stored once per request, after the mask and with the record context. A request the server sends again (a session still awaiting consent when the device registers again) replaces it and starts its wait over. On a supervised Mac, the GUI worker stores what the daemon's params hand it | the `Request` arm, `agents/roomlerd/src/signaling.rs:4482`; the params, `:3476`; `store`, `agents/roomlerd/src/session_setup.rs:73` |
+| An offer reads it and leaves it: a second offer for the same session is built from the same setup, and a recording carries on under the new peer when that setup holds RECORD and a record context | `for_offer`, `agents/roomlerd/src/session_setup.rs:86`; the offer, `agents/roomlerd/src/signaling.rs:4876`; `reoffer_carries_record`, `:1062` |
 | An offer for a session the device holds no setup for is refused before anything is read or built: `rc:terminate` with `reason: error` and `limit: no_request` | `LIMIT_NO_REQUEST`, `crates/remote_control/src/signaling.rs:143`; the refusal, `agents/roomlerd/src/signaling.rs:4876` |
 
 When it goes:
@@ -6367,14 +6367,14 @@ When it goes:
 | the device ends it: the person's Disconnect, the idle limit, a pump with no video, attached, kept or delegated | removed in the device-end arm, `agents/roomlerd/src/signaling.rs:3206`. One the device ends while no connection is up goes at the sweep after the next dial, before that connection reads a frame (`:2366`) |
 | its offer is refused: no common codec, a peer that could not be built or could not answer, an external offer or answer refused | removed on each road (`agents/roomlerd/src/signaling.rs:4035`, `:5022`, `:5099`, `:5170`, `:5204`, `:5277`) |
 | a connection's end closed its peer: a transient exit with no window, a dead peer, a kept session's deadline | dropped by the sweep after every connection (`agents/roomlerd/src/signaling.rs:1473`) and at each heartbeat (`:2943`): a setup an offer read whose session no peer holds |
-| an exit that ends every session: a sleep, a resume from suspend, a refused token, FR-40's key rotation (its teardown closes every remote-control peer, kept ones included), a goodbye that removes the device | every setup cleared (`clear`, `agents/roomlerd/src/session_setup.rs:109`) |
+| an exit that ends every session: a sleep, a resume from suspend, a refused token, FR-40's key rotation (its teardown closes every remote-control peer, kept ones included), a goodbye that removes the device | every setup cleared (`clear`, `agents/roomlerd/src/session_setup.rs:111`) |
 
 A replaced control connection, for any reason, and every transient exit keep the setups of the sessions still
 waiting for their offer.
 
 **The time limit.** A setup whose offer has not come is dropped at its request's consent window
-(`consent_timeout_secs`, at most an hour) plus 120 s (`OFFER_WAIT`, `agents/roomlerd/src/session_setup.rs:33`;
-`sweep`, `:122`). The server forwards an offer only within its negotiating window, 30 s from the consent
+(`consent_timeout_secs`, at most an hour) plus 120 s (`OFFER_WAIT`, `agents/roomlerd/src/session_setup.rs:35`;
+`sweep`, `:124`). The server forwards an offer only within its negotiating window, 30 s from the consent
 (`NEGOTIATING_TIMEOUT`, `crates/modules/fleet/src/hub.rs:57`; `admit_offer`,
 `crates/remote_control/src/session.rs:237`), and waits for the consent at most its window plus a 5 s grace
 (`CONSENT_VERDICT_GRACE`, `crates/remote_control/src/consent.rs:149`). So the limit drops no setup an offer can still
@@ -6407,7 +6407,7 @@ explicit clock (`session_setup::tests`), and over the exits' arms
 | `an_offer_with_no_request_is_refused_and_builds_no_peer` | refused `no_request`: no answer, no peer |
 | `a_second_offer_is_built_from_the_same_setup` | the second peer is built as the first |
 | `the_servers_end_of_a_session_removes_its_setup`, `the_devices_end_of_a_session_removes_its_setup`, `a_refused_offer_removes_its_sessions_setup`, `a_connection_end_that_closes_a_sessions_peer_removes_its_setup` | each end removes it, and a session still waiting for its offer keeps its own |
-| `the_time_limit_drops_a_setup_whose_offer_never_came` (`agents/roomlerd/src/session_setup.rs:246`) | the limit, and a request sent again starting it over |
+| `the_time_limit_drops_a_setup_whose_offer_never_came` (`agents/roomlerd/src/session_setup.rs:248`) | the limit, and a request sent again starting it over |
 
 ## 12. Performance targets & budget
 

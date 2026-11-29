@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
 //! #4690 — a remote-control session's setup in the real signalling loop, over
 //! more than one control connection. A stand-in control plane takes each dial
 //! the device makes as a connection of its own, which the test drives and
