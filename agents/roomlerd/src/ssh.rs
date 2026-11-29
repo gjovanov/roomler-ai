@@ -7853,6 +7853,446 @@ mod tests {
         );
         drop(c.client);
     }
+
+    /// #4620 — a request that asks the person at the device (`sftp`, a shell
+    /// on a terminal, a command) never waits inside russh's handler. russh
+    /// 0.62.7 awaits a handler inline in its connection's read loop, and
+    /// `sftp` and a shell waited there: for up to the 30 s window the client
+    /// read nothing, not even the wait's note, no other channel of the
+    /// connection moved, and an Allow given after the client had gone still
+    /// started what it asked for. A command waited in a task of its own,
+    /// which waited on past its connection. At the end of the module, so no
+    /// line above moves.
+    mod consent_wait_tests {
+        use super::*;
+        use crate::peer::files_log_tests::Logged;
+        use roomler_ai_remote_control::models::ConsentMode;
+        use std::time::Duration;
+
+        /// How long a test waits for what the server says at once.
+        const SOON: Duration = Duration::from_secs(5);
+
+        /// How long a test waits for a shell's answer: long, because a
+        /// loaded runner starts PowerShell slowly.
+        const WITHIN: Duration = Duration::from_secs(60);
+
+        /// The start of the note a channel reads as its wait begins.
+        const NOTE: &str = "roomler-ssh: waiting up to 30s for approval at the device";
+
+        /// The line the server logs when a channel closes while it waits on
+        /// the person: nothing it asked for starts.
+        const STOPPED: &str = "ssh: the channel closed while it waited on the person at the device";
+
+        /// What a channel asks the person for.
+        #[derive(Clone, Copy, Debug)]
+        enum Asks {
+            /// The `sftp` subsystem.
+            Sftp,
+            /// A shell on a terminal.
+            Shell,
+            /// A command.
+            Command,
+        }
+
+        impl Asks {
+            /// The line the server logs once what was asked for is up.
+            fn started(self) -> &'static str {
+                match self {
+                    Asks::Sftp => "ssh: sftp session started",
+                    Asks::Shell => "ssh: interactive session started",
+                    Asks::Command => "exec: streaming command",
+                }
+            }
+
+            /// How many answers the client reads before the note: a shell's
+            /// terminal request is answered too.
+            fn answers(self) -> usize {
+                match self {
+                    Asks::Shell => 2,
+                    Asks::Sftp | Asks::Command => 1,
+                }
+            }
+        }
+
+        /// A command that writes back its stdin once its stdin ends.
+        fn echo_stdin() -> &'static str {
+            if cfg!(windows) {
+                "[Console]::In.ReadToEnd()"
+            } else {
+                "cat"
+            }
+        }
+
+        /// The `sftp-server` the server on this thread starts
+        /// (`STAND_IN_SFTP_SERVER`), for the life of this guard: a program
+        /// that writes back what it reads and exits at its input's end, `cat`
+        /// on Unix and `sort` on Windows.
+        struct EchoSftpServer;
+
+        impl EchoSftpServer {
+            fn here() -> Self {
+                let program = if cfg!(windows) {
+                    let root =
+                        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                    std::path::PathBuf::from(root)
+                        .join("System32")
+                        .join("sort.exe")
+                } else {
+                    std::path::PathBuf::from("/bin/cat")
+                };
+                super::super::sshd::STAND_IN_SFTP_SERVER.with(|s| *s.borrow_mut() = Some(program));
+                Self
+            }
+        }
+
+        impl Drop for EchoSftpServer {
+            fn drop(&mut self) {
+                super::super::sshd::STAND_IN_SFTP_SERVER.with(|s| s.borrow_mut().take());
+            }
+        }
+
+        /// A connection whose grant asks the person before anything runs, as
+        /// the daemon's account, and the broker the server asks through, so
+        /// the test can play the person.
+        async fn a_connection_that_asks(
+            seed: u8,
+        ) -> (
+            russh::client::Handle<TestClient>,
+            crate::consent::ConsentBroker,
+        ) {
+            let (key, line) = client_key(seed);
+            let (addr, broker) = serve_one_with(&cfg_with(Vec::new())).await;
+            grant_for_with_consent(&line, 30_000, Some(ConsentMode::Prompt)).unwrap();
+            (connect(addr, key).await, broker)
+        }
+
+        /// A channel of `session` with its asking request sent, and none of
+        /// its answers read.
+        async fn ask(
+            session: &russh::client::Handle<TestClient>,
+            asks: Asks,
+        ) -> russh::Channel<russh::client::Msg> {
+            let channel = session.channel_open_session().await.unwrap();
+            match asks {
+                Asks::Sftp => channel.request_subsystem(true, "sftp").await.unwrap(),
+                Asks::Shell => {
+                    channel
+                        .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+                        .await
+                        .unwrap();
+                    channel.request_shell(true).await.unwrap();
+                }
+                Asks::Command => channel.exec(true, echo_stdin()).await.unwrap(),
+            }
+            channel
+        }
+
+        /// A slot of the exec engine for a test whose request is a command.
+        async fn slot_for(asks: Asks) -> Option<tokio::sync::SemaphorePermit<'static>> {
+            match asks {
+                Asks::Command => Some(exec_slot().await),
+                Asks::Sftp | Asks::Shell => None,
+            }
+        }
+
+        /// The id of the question standing at the device, once it is up.
+        async fn the_question(broker: &crate::consent::ConsentBroker) -> String {
+            questions_once_up(broker, 1)
+                .await
+                .into_iter()
+                .next()
+                .expect("the person is asked within 5 s")
+        }
+
+        /// The next `n` messages `channel` reads, each within [`SOON`]; the
+        /// ones it read as the error when one does not come.
+        async fn reads_soon(
+            channel: &mut russh::Channel<russh::client::Msg>,
+            n: usize,
+        ) -> Result<Vec<Read>, Vec<Read>> {
+            let mut reads = Vec::new();
+            for _ in 0..n {
+                match tokio::time::timeout(SOON, next_read(channel)).await {
+                    Ok(Some(read)) => reads.push(read),
+                    _ => return Err(reads),
+                }
+            }
+            Ok(reads)
+        }
+
+        /// Whether `holds` holds within `d`, looked at every 20 ms.
+        async fn within(d: Duration, holds: impl Fn() -> bool) -> bool {
+            let deadline = tokio::time::Instant::now() + d;
+            loop {
+                if holds() {
+                    return true;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        /// What `channel` writes on stdout, read until it holds `text`, the
+        /// channel ends, or [`WITHIN`] passes.
+        async fn stdout_until(
+            channel: &mut russh::Channel<russh::client::Msg>,
+            text: &str,
+        ) -> String {
+            let deadline = tokio::time::Instant::now() + WITHIN;
+            let mut out = Vec::new();
+            while !String::from_utf8_lossy(&out).contains(text) {
+                match tokio::time::timeout_at(deadline, channel.wait()).await {
+                    Ok(Some(russh::ChannelMsg::Data { ref data })) => out.extend_from_slice(data),
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        /// The Enter key, as this OS's shell reads it.
+        fn enter() -> &'static str {
+            if cfg!(windows) { "\r\n" } else { "\n" }
+        }
+
+        /// The client reads the request's answer, then the wait's note, while
+        /// the question stands and before anyone answers it.
+        async fn the_note_comes_while_the_question_stands(asks: Asks, seed: u8) {
+            let _lock = grant_test().await;
+            let _slot = slot_for(asks).await;
+            let _sftp_server = EchoSftpServer::here();
+            let (session, broker) = a_connection_that_asks(seed).await;
+            let mut channel = ask(&session, asks).await;
+            let question = the_question(&broker).await;
+
+            let reads = reads_soon(&mut channel, asks.answers() + 1).await;
+            // Answered either way, so the server's wait ends with the test.
+            assert!(
+                broker.record_decision(&question, false),
+                "{asks:?}: the question was not asking"
+            );
+            let reads = reads.unwrap_or_else(|read| {
+                panic!(
+                    "{asks:?}: with the question standing, the client read {read:?} within \
+                     {SOON:?}, and no note: it comes only once the person has answered"
+                )
+            });
+            let (answers, note) = reads.split_at(asks.answers());
+            assert!(
+                answers.iter().all(|r| *r == Read::Success),
+                "{asks:?}: the request is answered first: {reads:?}"
+            );
+            assert!(
+                matches!(note, [Read::Stderr(said)] if said.starts_with(NOTE)),
+                "{asks:?}: then the note: {reads:?}"
+            );
+        }
+
+        /// While one channel's question stands, another channel of its
+        /// connection opens and is answered.
+        async fn another_channel_moves_during_the_wait(asks: Asks, seed: u8) {
+            let _lock = grant_test().await;
+            let _slot = slot_for(asks).await;
+            let _sftp_server = EchoSftpServer::here();
+            let (session, broker) = a_connection_that_asks(seed).await;
+            let _waiting = ask(&session, asks).await;
+            let question = the_question(&broker).await;
+
+            let other = tokio::time::timeout(SOON, async {
+                let other = session.channel_open_session().await.unwrap();
+                other.request_subsystem(true, "nope").await.unwrap();
+                read_in_order(other).await
+            })
+            .await;
+            assert!(
+                broker.record_decision(&question, false),
+                "{asks:?}: the question was not asking"
+            );
+            let reads = other.unwrap_or_else(|_| {
+                panic!(
+                    "{asks:?}: while one channel waited on the person, another channel of \
+                     its connection was not opened and answered within {SOON:?}"
+                )
+            });
+            assert_refused_in_order(&reads, "only the `sftp` subsystem is implemented");
+        }
+
+        /// A client that leaves while its question stands: the server stops
+        /// waiting for it then, and an Allow given after that starts nothing.
+        async fn an_allow_after_the_client_left_starts_nothing(asks: Asks, seed: u8) {
+            let _lock = grant_test().await;
+            let _slot = slot_for(asks).await;
+            let log = Logged::start(tracing::Level::INFO);
+            let _sftp_server = EchoSftpServer::here();
+            let (session, broker) = a_connection_that_asks(seed).await;
+            let channel = ask(&session, asks).await;
+            let question = the_question(&broker).await;
+
+            // No close and no goodbye: the transport goes, as a killed
+            // client's does.
+            drop(channel);
+            drop(session);
+            let stopped = within(SOON, || log.text().contains(STOPPED)).await;
+            assert!(
+                broker.record_decision(&question, true),
+                "{asks:?}: the question was not asking"
+            );
+            let taken = within(SOON, || {
+                log.text().contains("ssh: operator approved the session")
+            })
+            .await;
+            assert!(taken, "{asks:?}: the Allow was taken:\n{}", log.text());
+            // Long enough for the start an Allow is followed by.
+            let started = within(Duration::from_secs(2), || {
+                log.text().contains(asks.started())
+            })
+            .await;
+            let text = log.text();
+            assert!(
+                !started,
+                "{asks:?}: an Allow given after the client left started what it asked for:\n{text}"
+            );
+            assert!(
+                stopped,
+                "{asks:?}: the server waited on the person for a client that had left:\n{text}"
+            );
+        }
+
+        /// What the client sends while its question stands reaches the
+        /// process once the person allows it.
+        async fn what_is_sent_during_the_wait_reaches_the_process(asks: Asks, seed: u8) {
+            let _lock = grant_test().await;
+            let _slot = slot_for(asks).await;
+            let _sftp_server = EchoSftpServer::here();
+            let (session, broker) = a_connection_that_asks(seed).await;
+            let mut channel = ask(&session, asks).await;
+            let question = the_question(&broker).await;
+
+            // A shell computes its answer, so its terminal's echo of the line
+            // is never taken for it.
+            let (sent, answer) = match asks {
+                Asks::Shell if cfg!(windows) => {
+                    (format!("echo w4620-$(6*7){}", enter()), "w4620-42")
+                }
+                Asks::Shell => (format!("echo w4620-$((6*7)){}", enter()), "w4620-42"),
+                Asks::Sftp | Asks::Command => (format!("w4620-sent{}", enter()), "w4620-sent"),
+            };
+            channel.data(sent.as_bytes()).await.unwrap();
+            if !matches!(asks, Asks::Shell) {
+                channel.eof().await.unwrap();
+            }
+            assert!(
+                broker.record_decision(&question, true),
+                "{asks:?}: the question was not asking"
+            );
+            let out = stdout_until(&mut channel, answer).await;
+            assert!(
+                out.contains(answer),
+                "{asks:?}: what was sent during the wait did not reach the process: {out:?}"
+            );
+            if matches!(asks, Asks::Shell) {
+                let leave = format!("exit{}", enter());
+                channel.data(leave.as_bytes()).await.unwrap();
+                let _ = tokio::time::timeout(WITHIN, read_channel(channel, None)).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn sftp_reads_the_waits_note_while_the_question_stands() {
+            the_note_comes_while_the_question_stands(Asks::Sftp, 210).await;
+        }
+
+        #[tokio::test]
+        async fn a_shell_reads_the_waits_note_while_the_question_stands() {
+            the_note_comes_while_the_question_stands(Asks::Shell, 211).await;
+        }
+
+        #[tokio::test]
+        async fn a_command_reads_the_waits_note_while_the_question_stands() {
+            the_note_comes_while_the_question_stands(Asks::Command, 212).await;
+        }
+
+        #[tokio::test]
+        async fn another_channel_moves_while_sftp_waits() {
+            another_channel_moves_during_the_wait(Asks::Sftp, 213).await;
+        }
+
+        #[tokio::test]
+        async fn another_channel_moves_while_a_shell_waits() {
+            another_channel_moves_during_the_wait(Asks::Shell, 214).await;
+        }
+
+        #[tokio::test]
+        async fn another_channel_moves_while_a_command_waits() {
+            another_channel_moves_during_the_wait(Asks::Command, 215).await;
+        }
+
+        #[tokio::test]
+        async fn an_allow_after_sftps_client_left_starts_nothing() {
+            an_allow_after_the_client_left_starts_nothing(Asks::Sftp, 216).await;
+        }
+
+        #[tokio::test]
+        async fn an_allow_after_a_shells_client_left_starts_nothing() {
+            an_allow_after_the_client_left_starts_nothing(Asks::Shell, 217).await;
+        }
+
+        #[tokio::test]
+        async fn an_allow_after_a_commands_client_left_starts_nothing() {
+            an_allow_after_the_client_left_starts_nothing(Asks::Command, 218).await;
+        }
+
+        #[tokio::test]
+        async fn what_sftp_sends_during_the_wait_reaches_sftp_server() {
+            what_is_sent_during_the_wait_reaches_the_process(Asks::Sftp, 219).await;
+        }
+
+        #[tokio::test]
+        async fn what_is_typed_during_the_wait_reaches_the_shell() {
+            what_is_sent_during_the_wait_reaches_the_process(Asks::Shell, 220).await;
+        }
+
+        #[tokio::test]
+        async fn what_a_command_is_sent_during_the_wait_reaches_it() {
+            what_is_sent_during_the_wait_reaches_the_process(Asks::Command, 221).await;
+        }
+
+        /// A window change sent while a shell's question stands is the
+        /// shell's size once the person allows it.
+        #[tokio::test]
+        async fn a_resize_during_the_wait_is_the_shells_size() {
+            let _lock = grant_test().await;
+            let (session, broker) = a_connection_that_asks(222).await;
+            let mut channel = ask(&session, Asks::Shell).await;
+            let question = the_question(&broker).await;
+
+            channel.window_change(100, 30, 0, 0).await.unwrap();
+            assert!(
+                broker.record_decision(&question, true),
+                "the question was not asking"
+            );
+            let (query, size) = if cfg!(windows) {
+                (
+                    "echo (\"w4620size\" + [Console]::WindowWidth + \"x\" + \
+                     [Console]::WindowHeight + \":END\")",
+                    "w4620size100x30:END",
+                )
+            } else {
+                ("echo w4620size$(stty size):END", "w4620size30 100:END")
+            };
+            channel
+                .data(format!("{query}{}", enter()).as_bytes())
+                .await
+                .unwrap();
+            let out = stdout_until(&mut channel, size).await;
+            assert!(out.contains(size), "the shell's size: {out:?}");
+            let leave = format!("exit{}", enter());
+            channel.data(leave.as_bytes()).await.unwrap();
+            let _ = tokio::time::timeout(WITHIN, read_channel(channel, None)).await;
+        }
+    }
 }
 
 // ===========================================================================
