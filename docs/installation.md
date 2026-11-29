@@ -3372,7 +3372,7 @@ console user are skipped and every root row runs as on any install
   (`agents/roomlerd/src/macos_supervisor.rs:1501`), so the worker's stderr is
   the one the root daemon hands to `launchctl asuser` and `sudo`, and that
   plist sends the root daemon's stderr to `/var/log/roomler/daemon.log`
-  (`:74-75`). That the worker's line lands in that file is not established
+  (`agents/roomlerd/packaging/macos/com.roomler.daemon.plist:74-75`). That the worker's line lands in that file is not established
   yet: no Mac has been read with it, and the release lab's cell for #3802
   reads it. The other record of the cause is the supervisor's give-up line in
   the root daemon's own log, in root's tree:

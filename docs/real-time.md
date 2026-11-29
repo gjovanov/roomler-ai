@@ -215,7 +215,7 @@ nothing.
 
 **Tests.** The #3416 block in `crates/tests/src/conference_tests.rs:2084`: a join with no
 body, then a leave or a socket close; two devices; another person's session; a device that
-already left, leaving again; a repeated leave; a socket never in the call. `ui/src/__tests__/stores/rooms.spec.ts:259`: the wait
+already left, leaving again; a repeated leave; a socket never in the call. `ui/src/__tests__/stores/rooms.spec.ts:296`: the wait
 and the refusal. `ui/e2e/conference-fast-join.spec.ts` holds back the socket's frames until after
 the click, against a real API, and reads the outcome from the server's participant list.
 
