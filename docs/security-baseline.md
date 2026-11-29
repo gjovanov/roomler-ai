@@ -1453,7 +1453,7 @@ The value in the daemon's line is never a secret, because no secret is on the co
 password record have no row there, and `apply` refuses them like any unknown key
 (`crates/agent-core/src/config_surface.rs:2927`). Two tests lock it:
 `secrets_and_identity_are_not_exposed` (`:5037`) and
-`no_external_credential_key_is_editable_through_the_config_surface` (`:5857`).
+`no_external_credential_key_is_editable_through_the_config_surface` (`:5859`).
 
 #3831 widened the allowlist by one read: `EncoderCaps`, the companion's encoder matrix. The
 daemon answers it from the probe's cached summary alone (`caps::summarize_cached`,

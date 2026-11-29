@@ -530,11 +530,11 @@ pub(crate) const WS_NETCHANGE_PROBE_STRIKES: u8 = 2;
 
 /// netstate PR-2 — the delta receiver, feature-shaped: the overlay builds
 /// subscribe to the process-wide monitor; a no-overlay build has no
-/// subsystem and the arm pends forever.
+/// subsystem, and its arm hears only a change a test tells it ([`simulate`]).
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
 type NetDeltaRx = tokio::sync::broadcast::Receiver<tunnel_core::overlay::netstate::NetDelta>;
 #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
-type NetDeltaRx = std::convert::Infallible;
+type NetDeltaRx = simulate::Changes;
 
 /// Yield the summary of the next MATERIAL+MAJOR network delta; pend forever
 /// with no subscription (or after the monitor closes). Minor/immaterial
@@ -589,8 +589,71 @@ async fn next_major_netchange(rx: &mut Option<NetDeltaRx>) -> String {
         }
     }
     #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
-    let _ = rx;
+    if let Some(changes) = rx.as_mut() {
+        return changes.next().await;
+    }
     std::future::pending().await
+}
+
+/// FR-22 P5b — a MAJOR network change, for a build that has no network
+/// monitor to tell it one. The integration suite drives the real control loop
+/// through it (`crates/tests/src/agent_handover_tests.rs`). A build with the
+/// overlay has the monitor and never listens here, so on a shipped daemon
+/// [`simulate::major_netchange`] reaches no loop, and its answer says so. The
+/// daemon never calls it.
+#[doc(hidden)]
+pub mod simulate {
+    use std::sync::OnceLock;
+
+    use tokio::sync::broadcast;
+
+    /// An org's id, and the change's summary.
+    type Told = (String, String);
+
+    fn told() -> &'static broadcast::Sender<Told> {
+        static TOLD: OnceLock<broadcast::Sender<Told>> = OnceLock::new();
+        TOLD.get_or_init(|| broadcast::channel(16).0)
+    }
+
+    /// The network moved under the control connections of the org `tenant`,
+    /// in this process. Returns how many connections were listening, of any
+    /// org: none in a build that has the network monitor.
+    pub fn major_netchange(tenant: &str, summary: &str) -> usize {
+        told()
+            .send((tenant.to_string(), summary.to_string()))
+            .unwrap_or(0)
+    }
+
+    /// One control connection's ear for the changes told to its org.
+    #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    pub(super) struct Changes {
+        tenant: String,
+        told: broadcast::Receiver<Told>,
+    }
+
+    #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    pub(super) fn changes_for(tenant: &str) -> Changes {
+        Changes {
+            tenant: tenant.to_string(),
+            told: told().subscribe(),
+        }
+    }
+
+    #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    impl Changes {
+        /// The next change told to this org. Cancel-safe, as a broadcast's
+        /// `recv` is.
+        pub(super) async fn next(&mut self) -> String {
+            use broadcast::error::RecvError;
+            loop {
+                match self.told.recv().await {
+                    Ok((tenant, summary)) if tenant == self.tenant => return summary,
+                    Ok(_) | Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => return std::future::pending().await,
+                }
+            }
+        }
+    }
 }
 
 /// A5 — minimum wall-vs-monotonic skew that reads as suspend/resume at a
@@ -1269,9 +1332,15 @@ pub async fn run(
     // FR-103 — the previous attempt was a recovery's prompt retry (see the
     // `AuthRejected` arm): a second refusal in a row waits out the ladder.
     let mut recovered_last = false;
+    // FR-22 P5b — the socket a hand-over left for the next connection.
+    let mut handed: Option<crate::handover::Replacement> = None;
     loop {
         if *shutdown.borrow() {
             info!("shutdown signalled; exiting signaling loop");
+            // FR-22 P5b — a socket a hand-over left says why it goes unused.
+            if let Some(replacement) = handed.take() {
+                crate::handover::Spare::unused(replacement);
+            }
             table.close_all(ConnExit::Shutdown.label()).await;
             close_side(&mut side, ConnExit::Shutdown.label()).await;
             return Ok(());
@@ -1285,6 +1354,11 @@ pub async fn run(
         // every session: what the last connection kept closes now. (A hold
         // that is over at its first look is not polled again.)
         if futures::poll!(&mut hold).is_pending() {
+            // FR-22 P5b — nor a hello on a socket a hand-over left: it would
+            // erase the notice as a dial would, on a socket the sleep ends.
+            if let Some(replacement) = handed.take() {
+                crate::handover::Spare::unused(replacement);
+            }
             table.close_all(ConnExit::Sleep.label()).await;
             close_side(&mut side, ConnExit::Sleep.label()).await;
             tokio::select! {
@@ -1330,6 +1404,7 @@ pub async fn run(
             &mut side,
             &mut tunnel_peers,
             &mut tunnel_quic_peers,
+            handed.take(),
         )
         .await;
         // FR-22 P5a — a race this connection started learns how it ended and
@@ -1588,6 +1663,16 @@ pub async fn run(
                 // exponential ladder.
                 backoff = Duration::from_secs(1);
             }
+            Err(ConnectError::HandedOver(replacement)) => {
+                // FR-22 P5b — no outage began: the server has the device on
+                // its books until the replacement's hello takes the old
+                // socket's place, and what the old connection held is kept
+                // as a net change keeps it. So the outage clock is not
+                // stamped, and there is no ladder, no wait and no dial: the
+                // next connection starts on the socket that is open.
+                backoff = Duration::from_secs(1);
+                handed = Some(*replacement);
+            }
             Err(ConnectError::Transient(e)) => {
                 // A5 — first failure of this outage stamps the clock the
                 // reconnect-recovery update check keys off.
@@ -1819,6 +1904,13 @@ enum ConnectError {
         secret_base64: String,
         key_epoch: u32,
     },
+    /// FR-22 P5b — the hand-over: this connection gave its place to a
+    /// replacement whose upgrade has already answered. The outer loop starts
+    /// the next connection on that socket, with no wait and no dial. Nothing
+    /// was lost: the device stays registered until the replacement's hello
+    /// takes the old socket's place.
+    #[error("handed over to the replacement socket")]
+    HandedOver(Box<crate::handover::Replacement>),
     #[error(transparent)]
     Transient(#[from] anyhow::Error),
 }
@@ -1895,58 +1987,72 @@ async fn connect_once(
     // the WebRTC `tunnel_peers` map. Same lifecycle: live until
     // `TunnelTerminate` / WS disconnect.
     tunnel_quic_peers: &mut TunnelQuicPeers,
+    // FR-22 P5b — the socket the last connection's hand-over left: this
+    // connection starts on it. Its upgrade answered and the server accepted
+    // the token it carried, so there is no dial, and what follows is the
+    // same hello every connection says.
+    handed: Option<crate::handover::Replacement>,
 ) -> Result<(), ConnectError> {
-    // FR-103 — the token as of THIS connect, never the startup copy.
-    let token = ctx.token.get();
-    let control = control_dial(&cfg.ws_url(), &cfg.tenant_id, &token);
-    info!(server = %cfg.ws_url(), "connecting to signaling server (role=agent)");
+    let (mut ws, token) = if let Some(replacement) = handed {
+        info!(
+            server = %cfg.ws_url(),
+            "continuing on the control socket the hand-over opened (role=agent)"
+        );
+        replacement.into_parts()
+    } else {
+        // FR-103 — the token as of THIS connect, never the startup copy.
+        let token = ctx.token.get();
+        let control = control_dial(&cfg.ws_url(), &cfg.tenant_id, &token);
+        info!(server = %cfg.ws_url(), "connecting to signaling server (role=agent)");
 
-    // rc.58: each dial has a hard timeout. A hung TLS handshake (rustls
-    // refusing renegotiation against an LB that requests it mid-stream is
-    // one observed mode) would otherwise sit here indefinitely, never
-    // giving the outer backoff loop a chance to fire. The timeout becomes
-    // another `Transient` so the backoff handles it like any other
-    // connection failure.
-    // #2187 — the server's address comes from `ctl_dns`: a name resolved
-    // before never waits on a resolver that has stopped answering (an exit
-    // whose DNS died kept a dropped control WS from ever reconnecting).
-    // #3656 — the token rides `Authorization: Bearer`; a server older than
-    // that hears it once more in the query (`ws_connect::dial`), and the
-    // arms below read the last answer.
-    // FR-138 — and the dial serves what the last connection kept meanwhile.
-    let dial = crate::ws_connect::dial(&control, WS_CONNECT_TIMEOUT);
-    let dialled = serving_kept(dial, peers, side, kill_rx, idle_rx, &indicator).await;
-    let (mut ws, response) = match dialled {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(e)) => {
-            if let tokio_tungstenite::tungstenite::Error::Http(ref resp) = e
-                && resp.status().as_u16() == 401
-            {
-                // #2512 — the server refuses this token: say so on the
-                // slot, so the DERP dialer and the log uploader stop
-                // spending requests it will only 401, until a new token
-                // or the next accepted upgrade.
-                if ctx.token.mark_refused(&token) {
-                    info!(
-                        org = %ctx.label,
-                        "agent token refused; DERP dials and log uploads for this \
-                         enrollment wait until it is accepted again or replaced"
-                    );
+        // rc.58: each dial has a hard timeout. A hung TLS handshake (rustls
+        // refusing renegotiation against an LB that requests it mid-stream is
+        // one observed mode) would otherwise sit here indefinitely, never
+        // giving the outer backoff loop a chance to fire. The timeout becomes
+        // another `Transient` so the backoff handles it like any other
+        // connection failure.
+        // #2187 — the server's address comes from `ctl_dns`: a name resolved
+        // before never waits on a resolver that has stopped answering (an exit
+        // whose DNS died kept a dropped control WS from ever reconnecting).
+        // #3656 — the token rides `Authorization: Bearer`; a server older than
+        // that hears it once more in the query (`ws_connect::dial`), and the
+        // arms below read the last answer.
+        // FR-138 — and the dial serves what the last connection kept meanwhile.
+        let dial = crate::ws_connect::dial(&control, WS_CONNECT_TIMEOUT);
+        let dialled = serving_kept(dial, peers, side, kill_rx, idle_rx, &indicator).await;
+        let (ws, response) = match dialled {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                if let tokio_tungstenite::tungstenite::Error::Http(ref resp) = e
+                    && resp.status().as_u16() == 401
+                {
+                    // #2512 — the server refuses this token: say so on the
+                    // slot, so the DERP dialer and the log uploader stop
+                    // spending requests it will only 401, until a new token
+                    // or the next accepted upgrade.
+                    if ctx.token.mark_refused(&token) {
+                        info!(
+                            org = %ctx.label,
+                            "agent token refused; DERP dials and log uploads for this \
+                             enrollment wait until it is accepted again or replaced"
+                        );
+                    }
+                    return Err(ConnectError::AuthRejected);
                 }
-                return Err(ConnectError::AuthRejected);
+                return Err(ConnectError::Transient(
+                    anyhow::Error::new(e).context("ws connect"),
+                ));
             }
-            return Err(ConnectError::Transient(
-                anyhow::Error::new(e).context("ws connect"),
-            ));
-        }
-        Err(_elapsed) => {
-            return Err(ConnectError::Transient(anyhow::anyhow!(
-                "ws connect timed out after {}s",
-                WS_CONNECT_TIMEOUT.as_secs()
-            )));
-        }
+            Err(_elapsed) => {
+                return Err(ConnectError::Transient(anyhow::anyhow!(
+                    "ws connect timed out after {}s",
+                    WS_CONNECT_TIMEOUT.as_secs()
+                )));
+            }
+        };
+        debug!(status = ?response.status(), "ws upgrade complete");
+        (ws, token)
     };
-    debug!(status = ?response.status(), "ws upgrade complete");
 
     // rc.58: now that the WS handshake is done, flip the watchdog's
     // `signaling` pump on for the lifetime of this connection. The
@@ -2346,9 +2452,13 @@ async fn connect_once(
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     let mut net_rx: Option<NetDeltaRx> =
         tunnel_core::overlay::netstate::handle().map(|h| h.subscribe());
+    // A build with no monitor hears only a simulated change ([`simulate`]).
     #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
-    let mut net_rx: Option<NetDeltaRx> = None;
+    let mut net_rx: Option<NetDeltaRx> = Some(simulate::changes_for(&cfg.tenant_id));
     let mut netchange_probe: Option<(std::time::Instant, u8)> = None;
+    // FR-22 P5b — a frame the hand-over's last look read off the socket,
+    // for the arm that reads the socket ([`next_inbound`]).
+    let mut looked: Option<Inbound> = None;
 
     // FR-121 — the primary org's connection tells the server about the
     // device's loopback relay: what it is now, then every change.
@@ -2524,7 +2634,7 @@ async fn connect_once(
                 // WS. One window is no verdict: a throttled corporate path
                 // answers in 6-15 s (the deadline's own comment).
                 if let Some((probed, misses)) = netchange_probe {
-                    if outstanding_ping.is_none() || last_rx.elapsed() < probed.elapsed() {
+                    if probe_answered(outstanding_ping, last_rx, probed) {
                         netchange_probe = None;
                     } else if probed.elapsed() >= WS_NETCHANGE_PROBE_DEADLINE {
                         let misses = misses + 1;
@@ -2670,23 +2780,73 @@ async fn connect_once(
                     }
                     netchange_probe = Some((std::time::Instant::now(), 0));
                     keepalive.reset_after(WS_NETCHANGE_PROBE_DEADLINE);
-                    // FR-22 P5a — and where the device's key and this
+                    // FR-22 Part 5 — and where the device's key and this
                     // connection's server both say so, a replacement is
-                    // dialled beside it, timed against the old socket's
-                    // answer, and closed unused. Nothing here waits on it,
-                    // and the verdict at the ticks is today's, unchanged.
+                    // dialled beside it and timed against the old socket's
+                    // answer. At `shadow` it is closed unused. At `act` it is
+                    // kept, and offered below if this socket is still silent
+                    // at the rule's moment. Nothing here waits on it, and the
+                    // verdict at the ticks is today's, unchanged.
                     ctx.handover.probe(
                         remote_cfg.control_ws_handover(),
                         peers.window_open(),
                         probe_ping,
                         &ctx.label,
-                        |budget| {
-                            let replacement =
-                                control_dial(&cfg.ws_url(), &cfg.tenant_id, &ctx.token.get());
-                            crate::handover::dial_unused(replacement, budget)
+                        |budget, keep| {
+                            let token = ctx.token.get();
+                            let replacement = control_dial(&cfg.ws_url(), &cfg.tenant_id, &token);
+                            crate::handover::dial_replacement(replacement, token, budget, keep)
                         },
                     );
                 }
+            }
+            // FR-22 P5b — the race this connection's probe started offers its
+            // replacement: its upgrade answered, and this socket has said
+            // nothing since the probe, for at least 2 s and twice the dial.
+            // The loop listens only while a race may hand over.
+            offer = ctx.handover.offered(), if ctx.handover.may_offer() => {
+                let _stage = watchdog::enter(ctx.pump, "handover");
+                // One more look at this socket. A frame it has ready is its
+                // answer, and is kept for the arm that reads the socket. A
+                // socket that has ended, failed or is closing is no answer:
+                // the replacement is what this device has.
+                let ready = last_look(&mut ws);
+                let answered = answers(&ready)
+                    || netchange_probe
+                        .is_none_or(|(probed, _)| probe_answered(outstanding_ping, last_rx, probed));
+                let why = if answered {
+                    Some("answered")
+                } else if !peers.window_open() {
+                    Some("no_window")
+                } else if offer.socket().token() != ctx.token.get() {
+                    Some("token")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    debug!(why, "control socket hand-over: the replacement is not taken");
+                    ctx.handover.declined(offer, why);
+                    looked = ready;
+                    continue;
+                }
+                info!(
+                    org = %ctx.label,
+                    silent_ms = netchange_probe.map(|(probed, _)| probed.elapsed().as_millis() as u64),
+                    // Whether the last look found this socket ending.
+                    ending = ready.is_some(),
+                    "control socket hand-over: this socket is silent since the network changed \
+                     and its replacement is ready, so the next connection starts on that one \
+                     (FR-22 P5b)"
+                );
+                // The take first: from here this socket is only read, for an
+                // answer that comes after all. No close is said on it, and
+                // the hello on the replacement is the next connection's, so
+                // the server replaces this connection and detaches nothing.
+                let next = ctx.handover.took(offer, ws);
+                peers.end_connection(ConnExit::Handover).await;
+                close_all_tunnel_peers(tunnel_peers, ConnExit::Handover).await;
+                park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                return Err(ConnectError::HandedOver(Box::new(next)));
             }
             // #3439 — the answer in force moved: the probe's first answer, which
             // replaces the interim one this connection may have said hello with,
@@ -3386,7 +3546,7 @@ async fn connect_once(
                     s.served(sid, ended);
                 }
             }
-            maybe_msg = ws.next() => match maybe_msg {
+            maybe_msg = next_inbound(&mut ws, &mut looked) => match maybe_msg {
                 Some(Ok(Message::Text(text))) => {
                     let _stage = watchdog::enter(ctx.pump, "ws.text");
                     last_rx = std::time::Instant::now();
@@ -6762,8 +6922,8 @@ enum TunnelSweep {
 /// the clock counts the sleep (Windows, #3530), and in turn kept that to one
 /// peer: the order stays. `run` holds the next dial until the wake either way.
 ///
-/// **Every other exit**: the daemon lives on and a dial follows, and a dial
-/// does not wait for a close.
+/// **Every other exit**: the daemon lives on and the next connection follows,
+/// by a dial or on the socket a hand-over opened. Neither waits for a close.
 fn tunnel_sweep_at(exit: ConnExit) -> TunnelSweep {
     match exit {
         ConnExit::Shutdown | ConnExit::Goodbye => TunnelSweep::Waited,
@@ -6781,7 +6941,8 @@ fn tunnel_sweep_at(exit: ConnExit) -> TunnelSweep {
         | ConnExit::ServerClosed
         | ConnExit::ReadError
         | ConnExit::PongRttDegraded
-        | ConnExit::KeyRotated => TunnelSweep::Together,
+        | ConnExit::KeyRotated
+        | ConnExit::Handover => TunnelSweep::Together,
     }
 }
 
@@ -7152,6 +7313,48 @@ async fn park_quic_peers(tunnel_quic_peers: &mut TunnelQuicPeers, tenant: &str, 
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// What the control socket yields: a frame, its error, or its end.
+type Inbound = Option<Result<Message, tokio_tungstenite::tungstenite::Error>>;
+
+/// FR-22 P5b — what the socket has to read right now, without waiting for
+/// it: one poll. `None` is a socket with nothing ready. What it did read is
+/// the loop's to handle, through [`next_inbound`].
+///
+/// ⚠️ The poll runs outside the task's cooperative budget. A task that has
+/// spent its budget is told "not ready" by every socket, so a frame that is
+/// there would read as silence, and a working socket would be handed over.
+fn last_look(ws: &mut Ws) -> Option<Inbound> {
+    futures::FutureExt::now_or_never(tokio::task::unconstrained(ws.next()))
+}
+
+/// Whether what a last look read is the socket's answer: a frame, and not the
+/// one that says the socket is closing. A socket that has ended, failed or is
+/// closing is no answer.
+fn answers(ready: &Option<Inbound>) -> bool {
+    matches!(ready, Some(Some(Ok(frame))) if !frame.is_close())
+}
+
+/// The loop's next inbound: what a last look already read off the socket,
+/// else the socket's next. A wait dropped here loses nothing: the stash is
+/// handed over only by a poll that completes.
+async fn next_inbound(ws: &mut Ws, looked: &mut Option<Inbound>) -> Inbound {
+    match looked.take() {
+        Some(inbound) => inbound,
+        None => ws.next().await,
+    }
+}
+
+/// Whether the socket has shown life since the net-change probe at `probed`:
+/// no ping of ours is waiting for its pong, or a frame arrived since. The
+/// verdict at the keepalive ticks, and the hand-over's last look, read it.
+fn probe_answered(
+    outstanding_ping: Option<std::time::Instant>,
+    last_rx: std::time::Instant,
+    probed: std::time::Instant,
+) -> bool {
+    outstanding_ping.is_none() || last_rx.elapsed() < probed.elapsed()
+}
+
 /// Single choke point for every frame written to the control WS, bounded
 /// by `WS_SEND_TIMEOUT` (see its doc for the field failure this exists
 /// for). A timeout is reported as an ordinary send error so every caller
@@ -7376,7 +7579,7 @@ fn ping_payload(epoch: std::time::Instant) -> Vec<u8> {
 
 /// The stamp a pong echoes. `None` for foreign shapes (an unsolicited server
 /// pong, or a pre-upgrade peer that strips payloads).
-fn pong_stamp(payload: &[u8]) -> Option<u64> {
+pub(crate) fn pong_stamp(payload: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(payload.try_into().ok()?))
 }
 
@@ -7538,7 +7741,7 @@ struct Announcer<'a> {
     /// FR-138 — the switch, read once for this connection.
     survive: bool,
     /// FR-22 Part 5 — whether this connection's hello says `ws-handover`
-    /// ([`crate::handover::Handover::says_verb`]), read once at its start.
+    /// ([`crate::handover::Handover::began`]), read once at its start.
     handover: bool,
     /// FR-157 P1 — the screen-worker word this connection says while it holds
     /// no delegate host ([`crate::macos_supervisor::word_without_host`]):
@@ -12548,5 +12751,80 @@ mod derp_ticket_tests {
             1,
             "the renewal ended with its connection"
         );
+    }
+}
+
+/// FR-22 P5b — the hand-over's last look at the old socket.
+#[cfg(test)]
+mod last_look_tests {
+    use super::{Inbound, Message, Ws, answers, last_look};
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Error;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    fn frame(message: Message) -> Option<Inbound> {
+        Some(Some(Ok(message)))
+    }
+
+    /// A frame is the socket's answer, whatever it carries. A socket that is
+    /// closing, has ended or has failed says nothing a hand-over waits for:
+    /// before this, a Close that was ready sent the replacement away, and the
+    /// loop then dialled a third socket.
+    #[test]
+    fn a_frame_is_an_answer_and_a_closing_socket_is_none() {
+        assert!(answers(&frame(Message::Text("{}".to_string().into()))));
+        assert!(answers(&frame(Message::Pong(Vec::<u8>::new().into()))));
+        assert!(answers(&frame(Message::Ping(Vec::<u8>::new().into()))));
+        assert!(!answers(&frame(Message::Close(None))));
+        assert!(!answers(&Some(Some(Err(Error::ConnectionClosed)))));
+        assert!(!answers(&Some(None)));
+        assert!(!answers(&None));
+    }
+
+    /// A last look reads a frame that is there even where the task has spent
+    /// its cooperative budget. tokio answers "not ready" on a spent budget, so
+    /// without the look's own allowance a working socket read as silent.
+    #[tokio::test]
+    async fn a_last_look_reads_a_ready_frame_on_a_spent_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (near, far) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let (near, (far, _)) = (near.unwrap(), far.unwrap());
+        let mut far = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+        let mut ws: Ws =
+            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(near), Role::Client, None).await;
+        assert!(last_look(&mut ws).is_none(), "nothing was sent yet");
+
+        far.send(Message::Text("{}".to_string().into()))
+            .await
+            .unwrap();
+        // The frame has arrived before the look: a peek waits for it and
+        // takes nothing off the socket.
+        let MaybeTlsStream::Plain(tcp) = ws.get_ref() else {
+            unreachable!("the socket was made plain")
+        };
+        assert!(tcp.peek(&mut [0u8; 1]).await.unwrap() > 0);
+
+        // Spend what this poll has left, without yielding.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..4096 {
+            tx.send(()).unwrap();
+        }
+        while tokio::task::coop::has_budget_remaining() {
+            assert!(
+                futures::FutureExt::now_or_never(rx.recv()).is_some(),
+                "the channel ran dry before the budget did"
+            );
+        }
+        // The premise: with the budget spent, a plain poll reads nothing.
+        assert!(futures::FutureExt::now_or_never(rx.recv()).is_none());
+
+        let ready = last_look(&mut ws);
+        assert!(
+            matches!(ready, Some(Some(Ok(Message::Text(_))))),
+            "{ready:?}"
+        );
+        assert!(answers(&ready));
     }
 }
