@@ -351,7 +351,7 @@ printed `undefined` and NaN for it.
 |---|---|---|
 | Scope | one `--tenant` and exactly one `--agent`, and both ends of the window. With `--viewer-agent`, one more agent, the viewer's node, read for its /derp lines only, under `--viewer-tenant`'s org or else `--tenant`'s (a node uploads its lines under its primary enrollment). The wrapper refuses anything else, and `--json`, before it looks at the target: an option given twice, a `--viewer-agent` or `--viewer-tenant` that is not a 24-hex id, either one without `--timeline`, a `--viewer-tenant` without `--viewer-agent`, and a window end that is not `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS[.sss]]` with `Z` or `+HH:MM` (JavaScript would read a time without a zone in the zone of the machine running the read). The read checks the same, and refuses a viewer agent that is `--agent`, and every value bound for `--mars`'s remote command line is plain characters only | `scripts/rc-path-report.sh:176`, `:132`, `:187`, `:158`, `:179`, `:181`, `scripts/rc-path-timeline.cjs:1669` |
 | Window | at most 24 h from `--from` to `--to`. A longer day is read in parts | `scripts/rc-path-timeline.cjs:1682` |
-| Index | `tenant_id_1_agent_id_1_created_at_-1` (`crates/modules/fleet/src/lib.rs:924`), pinned with `hint`. Both leading keys are equalities, so the index serves the `$sort` on `created_at`. The viewer node's read is the same pipeline on its own org and agent, with the same hint, and `--explain` prints its plan apart | `scripts/rc-path-timeline.cjs:1527`, `:1718` |
+| Index | `tenant_id_1_agent_id_1_created_at_-1` (`crates/modules/fleet/src/lib.rs:925`), pinned with `hint`. Both leading keys are equalities, so the index serves the `$sort` on `created_at`. The viewer node's read is the same pipeline on its own org and agent, with the same hint, and `--explain` prints its plan apart | `scripts/rc-path-timeline.cjs:1527`, `:1718` |
 | Match | `tenant_id`, `agent_id`, and `created_at` from 10 min before the window to 10 min after it (a batch is stored after its lines). Each line's `ts` is then compared as a BSON Date. A line whose batch was stored outside that range, uploaded over 10 min late or stamped by a clock over 10 min fast, is not read and leaves no mark, so the report's header prints the range read (`batches read: stored … -> …`) | `scripts/rc-path-timeline.cjs:1478`, `:1492`, `:1340` |
 | Memory | `allowDiskUse: false`. After the match only streaming stages run (`$project` with `$filter`, `$unwind`, `$project`, `$limit`), with no `$group`. The second `$project` picks each line's fields by its kind, a `$switch` on its message, one row at a time; the viewer node's read keeps only the /derp kinds in both | `scripts/rc-path-timeline.cjs:1464`, `:1469` |
 | Time | `maxTimeMS` 240,000, each read | `scripts/rc-path-timeline.cjs:1527` |
@@ -492,7 +492,7 @@ flowchart LR
 
 **Which index a read is pinned to.** Every key before `created_at` is an equality of the
 match, so each index returns a day in store-time order and the `$sort` never blocks. All
-three are the fleet module's (`crates/modules/fleet/src/lib.rs:921`).
+three are the fleet module's (`crates/modules/fleet/src/lib.rs:922`).
 
 | The read | Its index |
 |---|---|
@@ -767,11 +767,11 @@ its queue, is missing altogether. So every count is a floor.
 **Held to the daemon by three tests.** The census finds a line by the start of its message,
 reads a sweep by its fields' names, and tells a wait by design by the `exit` its line names. A
 change in the daemon alone would leave it counting nothing, or counting on the wrong side.
-Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:11128`):
+Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:11131`):
 
 | Test | It fails unless |
 |---|---|
-| `the_census_names_the_exits_whose_sweep_waits_by_design` | the census's waits by design are the exits whose closes `tunnel_sweep_at` (`agents/roomlerd/src/signaling.rs:6764`) does not send off together, and the word of the net's own sweep (`connection_ended`) is none of them |
+| `the_census_names_the_exits_whose_sweep_waits_by_design` | the census's waits by design are the exits whose closes `tunnel_sweep_at` (`agents/roomlerd/src/signaling.rs:6767`) does not send off together, and the word of the net's own sweep (`connection_ended`) is none of them |
 | `the_census_looks_for_lines_the_daemon_writes` | each of its ten phrases starts a message the daemon writes |
 | `the_census_reads_a_sweep_by_the_fields_its_lines_carry` | a sweep that met a slow close writes both of its lines with the reason and the fields the census reads them by, and the net's line carries its two counts |
 

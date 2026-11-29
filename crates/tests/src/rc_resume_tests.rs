@@ -122,7 +122,10 @@ async fn the_resume_scope_is_for_platform_admins_only() {
     let token = operator_token(&app, operator);
     let (status, v) = call("GET", &app, Some(&token), None).await;
     assert_eq!(status, 200, "{v}");
-    assert_eq!(v, json!({ "window_secs": 0, "entries": [] }));
+    assert_eq!(
+        v,
+        json!({ "window_secs": 0, "tunnel_window_secs": 0, "entries": [] })
+    );
     let (status, v) = call("PUT", &app, Some(&token), Some(&body)).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["entries"][0]["kind"], "org");

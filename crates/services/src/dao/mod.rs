@@ -61,6 +61,7 @@ pub mod transfer_activity;
 pub mod tunnel_audit;
 pub mod tunnel_client;
 pub mod tunnel_policy;
+pub mod tunnel_session;
 pub mod used_token;
 
 pub mod activation_code;

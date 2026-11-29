@@ -2967,6 +2967,37 @@
         ]
       },
       {
+        "collection": "tunnel_sessions",
+        "indexes": [
+          {
+            "key": {
+              "client.id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "exit.agent_id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "ended_at": 1,
+              "resume_by": 1
+            }
+          },
+          {
+            "key": {
+              "expires_at": 1
+            },
+            "expireAfterSeconds": 0
+          }
+        ]
+      },
+      {
         "collection": "used_tokens",
         "indexes": [
           {
@@ -4988,6 +5019,37 @@
         ]
       },
       {
+        "collection": "tunnel_sessions",
+        "indexes": [
+          {
+            "key": {
+              "client.id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "exit.agent_id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "ended_at": 1,
+              "resume_by": 1
+            }
+          },
+          {
+            "key": {
+              "expires_at": 1
+            },
+            "expireAfterSeconds": 0
+          }
+        ]
+      },
+      {
         "collection": "used_tokens",
         "indexes": [
           {
@@ -5127,6 +5189,7 @@
     "rc:terminate",
     "rc:agent.resume_window",
     "rc:agent.handover",
+    "rc:agent.tunnel_resume_window",
     "rc:session.resumed",
     "rc:session.detached",
     "rc:pong",
