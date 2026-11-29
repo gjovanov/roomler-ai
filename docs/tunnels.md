@@ -1990,8 +1990,8 @@ which reads the deletion before the status.
   ([below](#a-refusal-that-cannot-heal-ends-the-client-4639)): `origin_revoked` stops
   the flow, which opens once more at the next control socket the server accepts, and
   `origin_lookup_failed` is retried. A daemon that predates the classifier sorts by
-  text: it reads `revoked` in `origin_revoked`, and stops the flow for good, until
-  `route enable`, a new flow or a restart.
+  text: it reads `revoked` in `origin_revoked` and stops the flow with no re-arm, so
+  only `route enable`, a new flow or a restart brings it back.
 - **A refused row reaches step 3b only while the device's control socket stays up.**
   A removal writes the row and then kicks the device's socket
   (`remove_agent_device`, `crates/modules/fleet/src/removal.rs:43`), as an org's
@@ -1999,8 +1999,9 @@ which reads the deletion before the status.
   `rc:goodbye`, unless the removal's goodbye is switched off (`rc.removal_goodbye`),
   the device removed itself (a temporary device's unenroll), or the socket's queue
   cannot take the goodbye (`kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1324`).
-  So a device's own open meets its refused row between the row write and the kick, or
-  after a kick that did not tell it. A deleted or quarantined device that connects
+  So a device's own open meets its refused row from the row write until its socket
+  ends: before the kick, before a told daemon has closed it, or for as long as a kick
+  that did not tell it leaves it up. A deleted or quarantined device that connects
   hears `rc:goodbye` at its connect (`crates/modules/fleet/src/socket.rs:1668-1676`),
   and no server path quarantines a device's row while its socket is up: the one writer
   of a device's `quarantined` is a re-enrolment that carries it over from a
