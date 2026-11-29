@@ -212,8 +212,9 @@ One server setting with the three levels FR-22 Part 5 uses, and one number for e
   and before every roll.
 - **D3: a person over the budget.** Which socket ends (the oldest, or the one hidden longest) and what its page
   shows. After P0.
-- **D4: who builds it.** The sockets' files are in another lane's queue. Recommended: that lane builds P0 and P1, or
-  they follow its queue. They are not built beside it.
+- **D4: who builds it. Answered 2026-11-29** by the lane whose queue holds the sockets' files: the lane that claimed
+  this FR builds P0 and P1. P0 merges after #4672 and the fix for #4675 are on master, and P1 after the fix for
+  #4685 is. Each of those changes the socket code a permit goes into, so one hand works there at a time.
 - **D5: the level's default after P0.** Recommended: `shadow`.
 
 ## Out of scope
