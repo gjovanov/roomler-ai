@@ -17,9 +17,9 @@ use crate::NetworkState;
 // re-exported so every path in this crate reads as before.
 pub use roomler_ai_mod_fleet::ctrl::{apply_rc_ctrl, publish_rc_ctrl};
 // FR-69 P5c — the agent socket and its pump moved to the fleet module too;
-// the tunnel socket and the controller socket share the pump, and the relay
-// probe report (network's, still here) reads the RTT ladder the hello uses.
-pub use roomler_ai_mod_fleet::socket::{prefs_from_rtt, pump_server_messages};
+// the relay probe report (network's, still here) reads the RTT ladder the
+// hello uses.
+pub use roomler_ai_mod_fleet::socket::prefs_from_rtt;
 
 /// Minimum spacing between Mongo persists of an agent's probe table. The
 /// Hub's live copy refreshes on EVERY report regardless.
@@ -260,9 +260,21 @@ pub async fn handle_agent_ssh_request(
 /// overlay `(network_id, wg_public_key)` — exactly the invariants the central
 /// `/derp` enforces from Mongo, so a PoP relay can enforce them with the
 /// PUBLIC key alone.
+///
+/// FR-155 P1e: it carries `generation`, the generation of the control socket
+/// that asked (its Hub entry's), never the row's. While the token rotation is
+/// on, a ticket is minted only to a socket the row admits, read on the
+/// primary within the DERP registration's bound
+/// (`crate::derp::registration_generation`), and nothing is awaited from that
+/// read to the mint. So every ticket below the row's generation was minted
+/// before its rotation's commit or within that read just after it, and the
+/// floor the commit pushes to the regional relays lasts at least as long as
+/// that ticket does (`roomler_core::relay_floors`).
 pub async fn handle_derp_ticket_request(
     state: &NetworkState,
     agent_id: ObjectId,
+    tenant_id: ObjectId,
+    generation: u32,
     tx: &tokio::sync::mpsc::Sender<ServerMsg>,
 ) {
     let Some(signer) = &state.derp_ticket else {
@@ -275,7 +287,22 @@ pub async fn handle_derp_ticket_request(
         debug!(%agent_id, "derp ticket requested but agent has no overlay node");
         return;
     };
-    match signer.mint(&node.network_id.to_hex(), &node.wg_public_key) {
+    // The row's read is the last await before the mint, so the ticket is
+    // minted within the read's bound of the read's start.
+    if state.fleet.rc_hub.token_rotation() {
+        match crate::derp::registration_generation(state, tenant_id, agent_id, generation).await {
+            crate::derp::RegistrationGeneration::Admit => {}
+            crate::derp::RegistrationGeneration::Refused { reason, row_gen } => {
+                info!(%agent_id, generation, row_gen, reason, "derp ticket not minted: the socket is not at the row's generation");
+                return;
+            }
+            crate::derp::RegistrationGeneration::Unavailable(e) => {
+                warn!(%agent_id, generation, %e, "derp ticket not minted: the row could not be read");
+                return;
+            }
+        }
+    }
+    match signer.mint_at(&node.network_id.to_hex(), &node.wg_public_key, generation) {
         Ok((ticket, exp)) => {
             let _ = tx.try_send(ServerMsg::DerpTicket { ticket, exp });
         }
@@ -355,16 +382,105 @@ pub async fn handle_relay_probe_report(
     debug!(%agent_id, home = ?new_home, "relay probe report processed");
 }
 
+/// Exit-side frames the relay below dropped because the device that sent
+/// them does not serve the session as its exit (#4608): another device's
+/// session, an ended one, or an id no open made. The line that drops each
+/// shows the total.
+static NOT_THE_EXIT_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `device` serves `session_id` as its exit: the session's id is in
+/// the device's set of [`NetworkState::tunnel_sessions_by_target_agent`].
+/// The open puts it there before the exit is told of the session, and the
+/// session's end takes it out.
+fn serves_as_exit(
+    exits: &dashmap::DashMap<ObjectId, std::collections::HashSet<ObjectId>>,
+    device: ObjectId,
+    session_id: ObjectId,
+) -> bool {
+    exits
+        .get(&device)
+        .is_some_and(|sessions| sessions.contains(&session_id))
+}
+
+/// What [`from_the_exit`] does with an exit-side frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitCheck {
+    /// The device serves the session as its exit: on to [`relay_to_client`],
+    /// whose no-client branch asks [`probe_split_evidence`] itself.
+    Relay,
+    /// Not the session's exit, and this pod holds the session's client:
+    /// dropped and counted.
+    DropOnly,
+    /// Not the session's exit, and this pod holds no client for the session:
+    /// dropped and counted, and [`probe_split_evidence`] asked, as a relay to
+    /// an absent client asks it.
+    DropAndProbeSplit,
+}
+
+/// The [`ExitCheck`] for a frame `device` sent for `session_id`:
+/// [`serves_as_exit`] over the exit sets, then, for a drop, whether
+/// `clients` (this pod's [`NetworkState::tunnel_clients_by_session`]) holds
+/// the session's client. Both lookups end inside this call, so the result
+/// holds no map guard.
+fn check_exit_frame(
+    exits: &dashmap::DashMap<ObjectId, std::collections::HashSet<ObjectId>>,
+    clients: &dashmap::DashMap<ObjectId, tokio::sync::mpsc::Sender<ServerMsg>>,
+    device: ObjectId,
+    session_id: ObjectId,
+) -> ExitCheck {
+    if serves_as_exit(exits, device, session_id) {
+        ExitCheck::Relay
+    } else if clients.contains_key(&session_id) {
+        ExitCheck::DropOnly
+    } else {
+        ExitCheck::DropAndProbeSplit
+    }
+}
+
+/// [`check_exit_frame`] for a frame `device` sent for `session_id`, asked by
+/// every arm of [`relay_tunnel_msg_from_agent`] before it relays. A frame
+/// for a session the device does not serve as its exit is dropped, with
+/// one debug line naming the session and the device, and counted; when this
+/// pod holds no client for the session, the drop asks
+/// [`probe_split_evidence`] too. Nothing here awaits: the check is an owned
+/// value before the relay's await or the probe's spawn.
+fn from_the_exit(state: &NetworkState, device: ObjectId, session_id: ObjectId) -> bool {
+    let check = check_exit_frame(
+        &state.tunnel_sessions_by_target_agent,
+        &state.tunnel_clients_by_session,
+        device,
+        session_id,
+    );
+    if check == ExitCheck::Relay {
+        return true;
+    }
+    let total = NOT_THE_EXIT_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    debug!(
+        session = %session_id, %device, not_the_exit_total = total,
+        "agent → client relay: the device is not this session's exit; dropping"
+    );
+    if check == ExitCheck::DropAndProbeSplit {
+        probe_split_evidence(state, session_id);
+    }
+    false
+}
+
 /// Intercept tunnel-flow `ClientMsg` variants from the agent and route
 /// the corresponding `ServerMsg` to the registered tunnel-client (if
 /// any) keyed by `session_id`. Non-tunnel variants are returned
 /// unchanged so the caller can pass them to the Hub.
+///
+/// `agent_id` is the device that sent the frame, the connection's own. A
+/// frame is relayed only when that device serves the session as its exit
+/// ([`from_the_exit`]); a frame for a session another device serves is
+/// dropped and counted, and consumed as a relay to an absent client is.
 ///
 /// Returns `None` if the message was consumed by the tunnel relay
 /// (don't dispatch to the Hub afterwards), or `Some(parsed)` if the
 /// caller should continue with Hub dispatch.
 pub async fn relay_tunnel_msg_from_agent(
     state: &NetworkState,
+    agent_id: ObjectId,
     parsed: ClientMsg,
 ) -> Option<ClientMsg> {
     match parsed {
@@ -373,6 +489,9 @@ pub async fn relay_tunnel_msg_from_agent(
             flow_id,
             dc_index,
         } => {
+            if !from_the_exit(state, agent_id, session_id) {
+                return None;
+            }
             relay_to_client(
                 state,
                 session_id,
@@ -391,6 +510,9 @@ pub async fn relay_tunnel_msg_from_agent(
             kind,
             reason,
         } => {
+            if !from_the_exit(state, agent_id, session_id) {
+                return None;
+            }
             relay_to_client(
                 state,
                 session_id,
@@ -409,6 +531,9 @@ pub async fn relay_tunnel_msg_from_agent(
             flow_id,
             direction,
         } => {
+            if !from_the_exit(state, agent_id, session_id) {
+                return None;
+            }
             relay_to_client(
                 state,
                 session_id,
@@ -431,6 +556,9 @@ pub async fn relay_tunnel_msg_from_agent(
             reason,
             ..
         } => {
+            if !from_the_exit(state, agent_id, session_id) {
+                return None;
+            }
             relay_to_client(
                 state,
                 session_id,
@@ -451,6 +579,9 @@ pub async fn relay_tunnel_msg_from_agent(
             flow_id,
             dc_index,
         } => {
+            if !from_the_exit(state, agent_id, session_id) {
+                return None;
+            }
             relay_to_client(
                 state,
                 session_id,
@@ -469,6 +600,9 @@ pub async fn relay_tunnel_msg_from_agent(
             kind,
             reason,
         } => {
+            if !from_the_exit(state, agent_id, session_id) {
+                return None;
+            }
             relay_to_client(
                 state,
                 session_id,
@@ -487,6 +621,9 @@ pub async fn relay_tunnel_msg_from_agent(
             flow_id,
             reason,
         } => {
+            if !from_the_exit(state, agent_id, session_id) {
+                return None;
+            }
             relay_to_client(
                 state,
                 session_id,
@@ -500,6 +637,9 @@ pub async fn relay_tunnel_msg_from_agent(
             None
         }
         ClientMsg::TunnelTerminate { session_id, reason } => {
+            if !from_the_exit(state, agent_id, session_id) {
+                return None;
+            }
             relay_to_client(
                 state,
                 session_id,
@@ -513,6 +653,9 @@ pub async fn relay_tunnel_msg_from_agent(
             None
         }
         ClientMsg::TunnelSdpAnswer { session_id, sdp } => {
+            if !from_the_exit(state, agent_id, session_id) {
+                return None;
+            }
             relay_to_client(
                 state,
                 session_id,
@@ -525,6 +668,9 @@ pub async fn relay_tunnel_msg_from_agent(
             session_id,
             candidate,
         } => {
+            if !from_the_exit(state, agent_id, session_id) {
+                return None;
+            }
             relay_to_client(
                 state,
                 session_id,
@@ -545,6 +691,9 @@ pub async fn relay_tunnel_msg_from_agent(
             addrs,
             derp_pubkey,
         } => {
+            if !from_the_exit(state, agent_id, session_id) {
+                return None;
+            }
             relay_to_client(
                 state,
                 session_id,
@@ -579,44 +728,170 @@ async fn relay_to_client(state: &NetworkState, session_id: bson::oid::ObjectId, 
         .map(|entry| entry.value().clone())
     else {
         debug!(%session_id, "agent → client relay: no registered tunnel-client; dropping");
-        // C-3 split evidence: if ANOTHER pod owns this session's record,
-        // the drop was a cross-pod split (the agent's WS re-homed away
-        // from the client's pod), not a torn-down client. Counted like
-        // the A2b agent probe; throttled to 1/5 s.
-        if let Some(dir) = state.cluster_directory.clone() {
-            static LAST_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-
-            let now = bson::DateTime::now().timestamp_millis();
-            let last = LAST_MS.load(std::sync::atomic::Ordering::Relaxed);
-            if now - last >= 5_000
-                && LAST_MS
-                    .compare_exchange(
-                        last,
-                        now,
-                        std::sync::atomic::Ordering::Relaxed,
-                        std::sync::atomic::Ordering::Relaxed,
-                    )
-                    .is_ok()
-            {
-                tokio::spawn(async move {
-                    let key = roomler_core::cluster::directory::tunnel_key(&session_id.to_hex());
-                    if let Ok(Some(owner)) = dir.get(&key).await
-                        && dir.is_foreign(&owner)
-                    {
-                        let total = roomler_core::cluster::metrics::SPLIT_EVIDENCE_TOTAL
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            + 1;
-                        warn!(
-                            session = %session_id, owner = %owner, total,
-                            "SPLIT EVIDENCE: tunnel relay dropped but another pod owns the session"
-                        );
-                    }
-                });
-            }
-        }
+        probe_split_evidence(state, session_id);
         return;
     };
     if let Err(e) = tx.send(msg).await {
         debug!(%session_id, %e, "agent → client relay: channel closed");
+    }
+}
+
+/// C-3 split evidence for a tunnel frame dropped because this pod holds no
+/// client for `session_id`: if ANOTHER pod owns this session's record, the
+/// drop was a cross-pod split (the agent's WS re-homed away from the
+/// client's pod), not a torn-down client. Counted like the A2b agent probe;
+/// throttled to 1/5 s. Asked by [`relay_to_client`]'s no-client branch and
+/// by [`from_the_exit`]'s drop of a frame for a session with no client on
+/// this pod. Only owned values go into the spawn.
+fn probe_split_evidence(state: &NetworkState, session_id: bson::oid::ObjectId) {
+    if let Some(dir) = state.cluster_directory.clone() {
+        static LAST_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+        let now = bson::DateTime::now().timestamp_millis();
+        let last = LAST_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if now - last >= 5_000
+            && LAST_MS
+                .compare_exchange(
+                    last,
+                    now,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            tokio::spawn(async move {
+                let key = roomler_core::cluster::directory::tunnel_key(&session_id.to_hex());
+                if let Ok(Some(owner)) = dir.get(&key).await
+                    && dir.is_foreign(&owner)
+                {
+                    let total = roomler_core::cluster::metrics::SPLIT_EVIDENCE_TOTAL
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    warn!(
+                        session = %session_id, owner = %owner, total,
+                        "SPLIT EVIDENCE: tunnel relay dropped but another pod owns the session"
+                    );
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #4608 — the decision every arm of the exit-side relay asks first: a
+    /// device serves a session as its exit only while the session's id is in
+    /// the device's set.
+    #[test]
+    fn a_device_serves_only_the_sessions_in_its_exit_set() {
+        let (exit, other, drained) = (ObjectId::new(), ObjectId::new(), ObjectId::new());
+        let (session, others_session, ended, drained_session) = (
+            ObjectId::new(),
+            ObjectId::new(),
+            ObjectId::new(),
+            ObjectId::new(),
+        );
+        let exits = dashmap::DashMap::<ObjectId, std::collections::HashSet<ObjectId>>::new();
+        exits.entry(exit).or_default().extend([session, ended]);
+        exits.entry(other).or_default().insert(others_session);
+        exits.entry(drained).or_default().insert(drained_session);
+        // A session's end takes its id out of the exit's set; when every
+        // session of a device ends at once, its whole set goes.
+        exits.get_mut(&exit).expect("the exit's set").remove(&ended);
+        exits.remove(&drained);
+
+        let table = [
+            ("the exit and its session", exit, session, true),
+            (
+                "the same device and another device's session",
+                exit,
+                others_session,
+                false,
+            ),
+            ("another device and the session", other, session, false),
+            ("an unknown session id", exit, ObjectId::new(), false),
+            ("an id removed from the set", exit, ended, false),
+            (
+                "a device whose whole set was dropped",
+                drained,
+                drained_session,
+                false,
+            ),
+            (
+                "a device the index never held",
+                ObjectId::new(),
+                session,
+                false,
+            ),
+        ];
+        for (case, device, session_id, serves) in table {
+            assert_eq!(serves_as_exit(&exits, device, session_id), serves, "{case}");
+        }
+    }
+
+    /// #4608 — which branch of the exit check asks the split-evidence probe:
+    /// only a drop of a frame for a session with no client on this pod. The
+    /// exit's own frame goes on to `relay_to_client`, whose no-client branch
+    /// asks the probe itself. That branch is not pinned here: it needs a
+    /// `NetworkState` (MongoDB), and the probe reads the cluster directory
+    /// (Redis).
+    #[test]
+    fn a_dropped_frame_asks_the_split_probe_only_with_no_client_on_this_pod() {
+        let (exit, other) = (ObjectId::new(), ObjectId::new());
+        let (session, lone) = (ObjectId::new(), ObjectId::new());
+        let exits = dashmap::DashMap::<ObjectId, std::collections::HashSet<ObjectId>>::new();
+        exits.entry(exit).or_default().extend([session, lone]);
+        // `session`'s client is on this pod; `lone`'s is not.
+        let clients = dashmap::DashMap::<ObjectId, tokio::sync::mpsc::Sender<ServerMsg>>::new();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        clients.insert(session, tx);
+
+        let table = [
+            (
+                "the exit, its client on this pod",
+                exit,
+                session,
+                ExitCheck::Relay,
+            ),
+            (
+                "the exit, no client on this pod",
+                exit,
+                lone,
+                ExitCheck::Relay,
+            ),
+            (
+                "another device, the client on this pod",
+                other,
+                session,
+                ExitCheck::DropOnly,
+            ),
+            (
+                "another device, no client on this pod",
+                other,
+                lone,
+                ExitCheck::DropAndProbeSplit,
+            ),
+            (
+                "a device and a session this pod holds neither of",
+                ObjectId::new(),
+                ObjectId::new(),
+                ExitCheck::DropAndProbeSplit,
+            ),
+            (
+                "the exit and an unknown session id",
+                exit,
+                ObjectId::new(),
+                ExitCheck::DropAndProbeSplit,
+            ),
+        ];
+        for (case, device, session_id, check) in table {
+            assert_eq!(
+                check_exit_frame(&exits, &clients, device, session_id),
+                check,
+                "{case}"
+            );
+        }
     }
 }

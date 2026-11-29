@@ -168,7 +168,7 @@ pub enum IdrCause {
     Lock = 2,
     /// A force went unanswered for 4 s, and was retried.
     Backstop = 3,
-    /// The first frame through after a drop burst.
+    /// The chain rule's ask (FR-148 P4b-6 6f): at a shed, and at a withheld frame with no force pending.
     Resync = 4,
     /// The settle request: the first keepalive after a motion burst.
     Settle = 5,

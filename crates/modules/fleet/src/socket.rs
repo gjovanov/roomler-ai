@@ -60,7 +60,7 @@ pub async fn handle_agent_socket(
     let socket_tx = Arc::new(Mutex::new(socket_tx));
 
     // Wait for the agent's hello message — it announces OS + capabilities.
-    let hello = match read_next_rc(&mut socket_rx).await {
+    let hello = match read_hello(&mut socket_rx, HELLO_WAIT).await {
         Ok(ClientMsg::AgentHello {
             machine_name,
             os,
@@ -270,6 +270,12 @@ pub async fn handle_agent_socket(
     if let Some(secs) = resume_window {
         let _ = registered_tx.try_send(ServerMsg::AgentResumeWindow { secs });
         info!(%agent_id, secs, claims = resume_claims.len(), "rc resume window announced");
+    }
+    // FR-22 Part 5 — what this server accepts of the device's hand-over, for a
+    // device that asked. Silence reads as `off` on the device.
+    if let Some(say) = crate::handover::announcement(&state.settings.rc.control_ws_handover, &caps)
+    {
+        let _ = registered_tx.try_send(say);
     }
     for session_id in &refused_claims {
         let _ = registered_tx.try_send(ServerMsg::Terminate {
@@ -502,6 +508,7 @@ pub async fn handle_agent_socket(
         os,
         dialed_tid,
         conn_established_ms,
+        generation,
         tx: registered_tx.clone(),
         resume: roomler_core::AgentResume {
             window_secs: resume_window.unwrap_or(0),
@@ -1690,6 +1697,31 @@ pub async fn ws_upgrade_agent(
         })
 }
 
+/// FR-22 P5a — how long a control socket has to say its hello.
+///
+/// A device says it right after the upgrade. Before it, it closes only the
+/// sessions whose deadline has passed, 5 s each at the most, and its own
+/// watchdog calls a setup of 90 s a stall. So this ends no socket a working
+/// device is still setting up. What it ends is a socket nothing will speak
+/// on, and since P5a a network change can leave one: a hand-over probe whose
+/// path went away before its close frame was read. Its end is the warning
+/// before a hello, with `cause=no_hello` (`SocketEnd::NoHello`).
+pub(crate) const HELLO_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A control socket's first message, within `wait`. The time is the whole
+/// wait's: frames that are no hello do not start it again.
+async fn read_hello(
+    socket_rx: &mut futures::stream::SplitStream<WebSocket>,
+    wait: std::time::Duration,
+) -> Result<ClientMsg, SocketEnd> {
+    match tokio::time::timeout(wait, read_next_rc(socket_rx)).await {
+        Ok(read) => read,
+        Err(_) => Err(SocketEnd::NoHello {
+            waited_s: wait.as_secs(),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1766,11 +1798,21 @@ mod tests {
 
     // ─── #3517: how a socket ended, read off a real axum socket ──────
 
-    /// Serve axum WebSockets on loopback, each answering with what its first
-    /// `read_next_rc` returned. The client side is raw TCP, so a test decides
-    /// exactly what reaches the server: a close frame with or without a
-    /// status, or a FIN with no frame at all.
+    /// Serve axum WebSockets on loopback, each answering with what its hello
+    /// wait returned. The client side is raw TCP, so a test decides exactly
+    /// what reaches the server: a close frame with or without a status, or a
+    /// FIN with no frame at all.
     async fn hello_wait_on_loopback() -> (
+        std::net::SocketAddr,
+        mpsc::UnboundedReceiver<Result<ClientMsg, SocketEnd>>,
+    ) {
+        hello_wait_of(HELLO_WAIT).await
+    }
+
+    /// The same, with `wait` as the time a socket has for its hello.
+    async fn hello_wait_of(
+        wait: std::time::Duration,
+    ) -> (
         std::net::SocketAddr,
         mpsc::UnboundedReceiver<Result<ClientMsg, SocketEnd>>,
     ) {
@@ -1782,7 +1824,7 @@ mod tests {
                 async move {
                     ws.on_upgrade(move |socket| async move {
                         let (_sink, mut stream) = socket.split();
-                        let _ = tx.send(read_next_rc(&mut stream).await);
+                        let _ = tx.send(read_hello(&mut stream, wait).await);
                     })
                 }
             }),
@@ -1882,6 +1924,52 @@ mod tests {
             }
             other => panic!("a FIN with no close frame read {other:?}"),
         }
+    }
+
+    /// FR-22 P5a — a socket that upgrades and then says nothing is ended when
+    /// its time for a hello runs out, with the cause `no_hello` and the time
+    /// it was given.
+    #[tokio::test]
+    async fn a_socket_that_says_no_hello_is_ended_at_its_wait() {
+        let wait = std::time::Duration::from_millis(300);
+        let (addr, mut ends) = hello_wait_of(wait).await;
+        let asked = std::time::Instant::now();
+        let _open = raw_upgrade(addr).await;
+        let end = next_end(&mut ends).await;
+        assert_eq!(end, SocketEnd::NoHello { waited_s: 0 });
+        assert_eq!(end.cause(), "no_hello");
+        assert!(asked.elapsed() >= wait, "not before its time");
+    }
+
+    /// The time is the whole wait's. A socket that goes on sending frames
+    /// that are no hello (pings, and text that parses as no message) is ended
+    /// at the same moment as a silent one.
+    #[tokio::test]
+    async fn frames_that_are_no_hello_do_not_extend_the_wait() {
+        use tokio::io::AsyncWriteExt;
+        let wait = std::time::Duration::from_millis(400);
+        let (addr, mut ends) = hello_wait_of(wait).await;
+        let mut tcp = raw_upgrade(addr).await;
+        let asked = std::time::Instant::now();
+        let chatter = tokio::spawn(async move {
+            // A masked ping, then a masked text frame that is no message.
+            let ping = [0x89u8, 0x80, 0, 0, 0, 0];
+            let text = [0x81u8, 0x82, 0, 0, 0, 0, b'{', b'}'];
+            loop {
+                if tcp.write_all(&ping).await.is_err() || tcp.write_all(&text).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        });
+        let end = next_end(&mut ends).await;
+        chatter.abort();
+        assert_eq!(end.cause(), "no_hello", "{end:?}");
+        assert!(
+            asked.elapsed() < std::time::Duration::from_secs(3),
+            "ended at its wait, {:?} after the upgrade",
+            asked.elapsed()
+        );
     }
 
     /// FR-133 P2b: a removed device's daemon quotes this goodbye to a person

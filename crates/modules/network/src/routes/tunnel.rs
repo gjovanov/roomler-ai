@@ -35,6 +35,7 @@ use roomler_core::guards::require_permission;
 use roomler_core::{ApiError, extractors::auth::AuthUser};
 
 use crate::NetworkState;
+use crate::tunnel_admission;
 use crate::tunnel_enrollment::{
     self, Action, By, Cap, Found, IfTaken, InstanceRead, KeyedBy, Need, Refusal, Scope, Step,
 };
@@ -570,11 +571,12 @@ pub async fn list_tenant_agents(
 }
 
 /// FR-103 — the tunnel-client twin of fleet's `accepted_agent`: the row the
-/// claims name, refused if it is deleted or quarantined (the same rule the
-/// tunnel-client socket applies at connect) or if the token predates the
-/// client's removal (`generation_refusal`). A lookup FAILURE is a 500, never
-/// a 401: a database wobble must not tell a healthy client its credential is
-/// dead. `NotFound` is the authoritative "no such client".
+/// claims name, refused with 401 and the rule's reason when the tunnel-client
+/// admission rule ([`tunnel_admission::refusal`]), asked with the token's
+/// generation, refuses it. It is the rule the tunnel-client socket applies at its
+/// upgrade, at every 60 s check and at each `rc:tunnel.open`. A lookup FAILURE
+/// is a 500, never a 401: a database wobble must not tell a healthy client its
+/// credential is dead. `NotFound` is the authoritative "no such client".
 async fn accepted_tunnel_client(
     state: &NetworkState,
     sub: &str,
@@ -595,23 +597,12 @@ async fn accepted_tunnel_client(
             }
             other => ApiError::Internal(format!("tunnel-client lookup: {other}")),
         })?;
-    if client.deleted_at.is_some()
-        || matches!(
-            client.status,
-            roomler_ai_remote_control::models::AgentStatus::Quarantined
-        )
-    {
-        return Err(ApiError::Unauthorized(
-            "tunnel client has been deleted or quarantined".to_string(),
-        ));
-    }
-    if let Some(reason) = roomler_ai_mod_fleet::auth_agent::generation_refusal(
+    if let Some(refusal) = tunnel_admission::refusal(
+        &client,
         generation,
-        client.token_gen,
-        false, // a tunnel client does not rotate (FR-155)
         state.fleet.settings.rc.token_generation_check,
     ) {
-        return Err(ApiError::Unauthorized(reason.to_string()));
+        return Err(ApiError::Unauthorized(refusal.reason().to_string()));
     }
     Ok(client)
 }

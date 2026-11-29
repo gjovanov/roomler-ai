@@ -96,6 +96,10 @@ pub mod free_space;
 #[cfg(any(target_os = "linux", all(unix, feature = "recording")))]
 pub(crate) mod fs_identity;
 pub mod gpu_clock;
+/// FR-22 Part 5 — the control socket's hand-over: at a MAJOR network change a
+/// replacement is dialled beside the old socket and the two race. In shadow
+/// (P5a) the replacement is closed unused and the race is one log line.
+pub(crate) mod handover;
 /// FR-67 P5 / #3332 — the last install's verdict and the crash ladder's state,
 /// read off the signalling loop for every caps announcement.
 pub mod health_words;
@@ -158,6 +162,9 @@ pub mod media_paths;
 /// FR-135 R2 — `rc:media-plan`: what a session promised its viewer, and every
 /// step it took down from there.
 pub mod media_plan;
+/// FR-148 P0 step 4b-3 — the open-time train's task beside a session, and
+/// every way it ends. No session calls it yet.
+pub mod media_probe;
 /// FR-148 P0 step 4a — the open-time train's reading, as a pure state
 /// machine over SCTP's acknowledgement clock and gauges. No session runs it.
 pub mod media_train;

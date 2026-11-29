@@ -93,7 +93,7 @@ impl AgentMsgHandler for NetworkAgentSocket {
             relay_tunnel_client_msg_from_agent(state, orig.as_ref(), sessions, transports, msg)
                 .await?;
         // This agent as a tunnel TARGET.
-        let msg = relay_tunnel_msg_from_agent(state, msg).await?;
+        let msg = relay_tunnel_msg_from_agent(state, ctx.agent_id, msg).await?;
         // The overlay node behind this socket.
         let msg = crate::overlay::relay_overlay_msg_from_node(
             state,
@@ -107,7 +107,14 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 None
             }
             ClientMsg::DerpTicketRequest {} => {
-                handle_derp_ticket_request(state, ctx.agent_id, &ctx.tx).await;
+                handle_derp_ticket_request(
+                    state,
+                    ctx.agent_id,
+                    ctx.tenant_id,
+                    ctx.generation,
+                    &ctx.tx,
+                )
+                .await;
                 None
             }
             ClientMsg::SshRequest {
@@ -216,6 +223,7 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
             dialed_tid: ctx.dialed_tid.clone(),
             conn_established_ms: ctx.conn_established_ms,
             server_ended: ctx.server_ended.clone(),
+            reply_deadline: None,
         };
         self.conns.insert(
             ctx.conn_id.clone(),

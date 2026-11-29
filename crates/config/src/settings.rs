@@ -965,12 +965,22 @@ impl Default for ReleasesSettings {
 /// waits. Env: `ROOMLER__RC__WS_RX_DEADLINE_SECS` etc.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RcSettings {
-    /// Reap an agent/tunnel WS after this many seconds without ANY
-    /// inbound frame (the agent pings every 25 s and heartbeats every
-    /// 30 s, so a healthy leg is never silent this long).
+    /// Reap an agent WS after this many seconds without ANY inbound frame
+    /// (the agent pings every 25 s and heartbeats every 30 s, so a healthy
+    /// leg is never silent this long). A tunnel client's socket has its own
+    /// deadline, below.
     pub ws_rx_deadline_secs: u64,
     /// How often the read loop checks the deadline.
     pub ws_liveness_tick_secs: u64,
+    /// #4571 — a test's period for the server's keepalive Ping on a tunnel
+    /// client's socket, which then ends after three periods with no frame
+    /// from the client. `None` everywhere else: a deployment runs the
+    /// network module's own 30 s, so 90 s (`TUNNEL_PING_EVERY`,
+    /// `crates/modules/network/src/tunnel.rs`), and `serde(skip)` keeps this
+    /// out of the environment and every config file, so no deployment can
+    /// set it. The two-pod integration tests set it short.
+    #[serde(skip)]
+    pub tunnel_ping_every: Option<std::time::Duration>,
     /// P4 — per-tenant coalescing window for `device:presence` fan-out.
     /// A pod roll reconnects a whole fleet within seconds; batching turns
     /// that into one WS event per tenant instead of one per agent.
@@ -1137,10 +1147,48 @@ pub struct RcSettings {
     /// Env: `ROOMLER__RC__TUNNEL_INSTANCE_ID`.
     #[serde(default = "default_true")]
     pub tunnel_instance_id: bool,
+    /// FR-22 Part 5 — how far this server accepts a control socket's
+    /// hand-over: `off`, `shadow` or `act`. It is told after the hello to a
+    /// device that advertises `ws-handover` (`rc:agent.handover`), and the
+    /// device then does the lower of this level and its own
+    /// `control_ws_handover` key. Default **shadow**: such a device opens a
+    /// second control socket at a network change, times it and closes it
+    /// unused. `off` is the fleet-wide switch: nothing is announced, and from
+    /// its next connection no device opens a second socket. A word that names
+    /// no level is read as `off`. Env: `ROOMLER__RC__CONTROL_WS_HANDOVER`.
+    #[serde(default = "default_control_ws_handover")]
+    pub control_ws_handover: String,
+    /// #4649 — a test's send deadline for a tunnel client's socket: how long
+    /// one write to it may take before the socket ends as a lost link. `None`
+    /// everywhere else: a deployment runs the network module's own 30 s
+    /// (`TUNNEL_SEND_DEADLINE`, `crates/modules/network/src/tunnel.rs`), and,
+    /// as for `tunnel_ping_every`, `serde(skip)` keeps this out of the
+    /// environment and every config file. The integration tests set it short.
+    #[serde(skip)]
+    pub tunnel_send_deadline: Option<std::time::Duration>,
+    /// #4600 — a test's period for the server's Ping on a user socket (`/ws`
+    /// with no `role`), which then ends after three periods with no frame from
+    /// the client. `None` everywhere else: a deployment runs core's own 30 s, so
+    /// 90 s (`USER_SOCKET_PING_EVERY`, `crates/core/src/ws/writer.rs`), and, as
+    /// for `tunnel_ping_every`, `serde(skip)` keeps this out of the environment
+    /// and every config file. The integration tests set it short.
+    #[serde(skip)]
+    pub user_socket_ping_every: Option<std::time::Duration>,
+    /// #4657 — a test's send deadline for a user socket: how long one write to
+    /// it may take before the connection ends as a lost link. `None` everywhere
+    /// else: a deployment runs core's own 30 s (`USER_SOCKET_SEND_DEADLINE`,
+    /// `crates/core/src/ws/writer.rs`), and `serde(skip)` keeps this out of the
+    /// environment and every config file. The integration tests set it short.
+    #[serde(skip)]
+    pub user_socket_send_deadline: Option<std::time::Duration>,
 }
 
 fn default_agent_token_ttl_secs() -> u64 {
     365 * 24 * 60 * 60
+}
+
+fn default_control_ws_handover() -> String {
+    "shadow".to_string()
 }
 
 impl Default for RcSettings {
@@ -1148,6 +1196,7 @@ impl Default for RcSettings {
         Self {
             ws_rx_deadline_secs: 90,
             ws_liveness_tick_secs: 30,
+            tunnel_ping_every: None,
             presence_batch_ms: 2000,
             presence_sweep_secs: 30,
             rehome_direction_guard_ms: 5000,
@@ -1171,6 +1220,10 @@ impl Default for RcSettings {
             session_resume_secs: 0,
             gui_worker_read: false,
             tunnel_instance_id: true,
+            control_ws_handover: default_control_ws_handover(),
+            tunnel_send_deadline: None,
+            user_socket_ping_every: None,
+            user_socket_send_deadline: None,
         }
     }
 }
@@ -1681,6 +1734,7 @@ impl Settings {
             .set_default("rc.session_resume_secs", 0)?
             .set_default("rc.gui_worker_read", false)?
             .set_default("rc.tunnel_instance_id", true)?
+            .set_default("rc.control_ws_handover", "shadow")?
             .set_default("s3.enabled", false)?
             .set_default("s3.endpoint", "http://localhost:9000")?
             .set_default("s3.access_key", "minioadmin")?

@@ -590,6 +590,122 @@ async fn a_tunnel_client_renews_and_a_removal_ends_its_tokens() {
     assert_eq!(renew_client(new).await.status(), 200);
 }
 
+/// #4574 — a tunnel client's HTTP routes, the renewal and the agent roster,
+/// ask the tunnel-client admission rule (`tunnel_admission::refusal`) with the
+/// generation of the token they are given. One client per refusal the rule
+/// gives, each named by its refusal and its row changed so that the rule gives
+/// it (the generation's row stays live): both routes answer 401 with the
+/// rule's reason. A client whose row the rule admits renews and reads the
+/// roster.
+#[tokio::test]
+async fn a_tunnel_clients_routes_refuse_what_the_admission_rule_refuses() {
+    use crate::tunnel_policy_permission_tests::assert_no_problems;
+    use crate::tunnel_tests::{enroll_tunnel_client_with_token, tunnel_client_row};
+    use bson::{doc, oid::ObjectId};
+    use roomler_ai_mod_network::tunnel_admission::{Refusal, refusal};
+
+    /// A route's status and its JSON body (`null` when there is none).
+    async fn answer(req: reqwest::RequestBuilder) -> (u16, Value) {
+        let resp = req.send().await.unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("tunnel-routes-rule").await;
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let network = app.state.network();
+    let clients = app.db.collection::<bson::Document>("tunnel_clients");
+    // `rc.token_generation_check`, on in every test app.
+    let enforced = app.state.settings.rc.token_generation_check;
+    assert!(enforced, "the generation's case needs the switch on");
+    let routes = |token: &str| {
+        [
+            (
+                "the renewal",
+                app.auth_post("/api/tunnel-client/renew", token),
+            ),
+            (
+                "the agent roster",
+                app.auth_get("/api/tunnel-client/agents", token),
+            ),
+        ]
+    };
+
+    // A client whose row the rule admits.
+    let (_, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "mach-routes-rule-admits", "Admitted").await;
+    for (route, req) in routes(&token) {
+        let (status, body) = answer(req).await;
+        assert_eq!(status, 200, "the rule admits the row: {route}: {body}");
+    }
+
+    // One client per refusal the rule gives, named by it.
+    let generation = Refusal::Generation(
+        roomler_ai_mod_fleet::auth_agent::generation_refusal(0, 1, false, true)
+            .expect("fleet's generation reason"),
+    );
+    let mut wrong = Vec::new();
+    for want in [
+        Refusal::Deleted,
+        Refusal::Quarantined,
+        Refusal::Unenrolled,
+        generation,
+    ] {
+        let name = match want {
+            Refusal::Deleted => "Deleted",
+            Refusal::Quarantined => "Quarantined",
+            Refusal::Unenrolled => "Unenrolled",
+            Refusal::Generation(_) => "Generation",
+        };
+        let machine = format!("mach-routes-rule-{name}");
+        let (id, token) = enroll_tunnel_client_with_token(&app, &seeded, &machine, name).await;
+        let cid = ObjectId::parse_str(&id).unwrap();
+        // Enrollment mints the token at the row's generation.
+        let token_gen = tunnel_client_row(&app, tid, cid).await.token_gen;
+        match want {
+            Refusal::Deleted => {
+                assert!(network.tunnel_clients.soft_delete(tid, cid).await.unwrap());
+            }
+            Refusal::Quarantined => {
+                assert!(network.tunnel_clients.quarantine(tid, cid).await.unwrap());
+            }
+            Refusal::Unenrolled => {
+                clients
+                    .update_one(
+                        doc! { "_id": cid },
+                        doc! { "$set": { "status": "unenrolled" } },
+                    )
+                    .await
+                    .unwrap();
+            }
+            // The row stays live, at a later generation.
+            Refusal::Generation(_) => {
+                clients
+                    .update_one(doc! { "_id": cid }, doc! { "$inc": { "token_gen": 1 } })
+                    .await
+                    .unwrap();
+            }
+        }
+        let row = tunnel_client_row(&app, tid, cid).await;
+        assert_eq!(
+            refusal(&row, token_gen, enforced),
+            Some(want),
+            "{name}: the rule gives it for the changed row"
+        );
+        for (route, req) in routes(&token) {
+            let (status, body) = answer(req).await;
+            if (status, body["message"].as_str()) != (401, Some(want.reason())) {
+                wrong.push(format!(
+                    "{name}: {route} answers {status} {body}, not 401 with the rule's reason {:?}",
+                    want.reason()
+                ));
+            }
+        }
+    }
+    assert_no_problems("a route the admission rule refuses", &wrong);
+}
+
 // ---------------------------------------------------------------------------
 // FR-103 P2 — the DEVICE's half: the real `roomlerd` renewal code against
 // this server.

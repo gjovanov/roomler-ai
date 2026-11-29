@@ -343,11 +343,11 @@ impl TunnelClientDao {
     }
 
     /// The per-client lookup that also returns a TOMBSTONE — for the readers
-    /// whose job is the tombstone, and nothing else: the tunnel WS
-    /// connect-time check and the 60 s revocation poll (`ws::tunnel`), and
-    /// `accepted_tunnel_client`, which refuses a tunnel client's own HTTP
-    /// requests the same way (FR-103). They read `deleted_at` to refuse a
-    /// removed client with its reason: the socket sends the typed
+    /// whose job is the tombstone, and nothing else: the callers of the
+    /// tunnel-client admission rule (the socket's upgrade, its 60 s poll and
+    /// each `rc:tunnel.open` in `network::tunnel`, and `accepted_tunnel_client`
+    /// behind the client's own HTTP requests, FR-103). They read `deleted_at`
+    /// to refuse a removed client with its reason: the socket sends the typed
     /// `rc:tunnel.revoked` the CLI logs and stops reconnecting on. With a LIVE
     /// lookup a removal would reach them as `Err(NotFound)` — the poll keeps
     /// the socket OPEN on an error (a Mongo blip must not revoke a healthy
