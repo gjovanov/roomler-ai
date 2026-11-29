@@ -435,12 +435,12 @@ it when a process dies.
 **As built (2026-11-29, P3-2, #4691).** Step 1 is `before_connect`
 (`agents/roomlerd/src/credential_rotation.rs:401`), run at the top of each `[[orgs]]` loop of root's daemon on a Mac,
 before each connect attempt that dials, with what the last connection kept served meanwhile
-(`agents/roomlerd/src/signaling.rs:1396-1416`). An attempt that starts on a hand-over's socket (FR-22 P5b) takes no
+(`agents/roomlerd/src/signaling.rs:1414-1434`). An attempt that starts on a hand-over's socket (FR-22 P5b) takes no
 look, so that it starts at once and on the token its upgrade carried: a look that asks can take up to its request's
 limit (20 s, below), and one that is answered changes the loop's token to a later generation's. Step 2 is
 `reconnect_due` (`agents/roomlerd/src/credential_rotation.rs:704`),
 polled while connected every 10 s while the loop's entry is `pending` or `requested`, and every 60 s otherwise
-(`agents/roomlerd/src/signaling.rs:2974`). When it is due it takes the one-row lock and hands it to the look that
+(`agents/roomlerd/src/signaling.rs:2992`). When it is due it takes the one-row lock and hands it to the look that
 follows, so no other loop and no run takes it between the two, and the connection ends as `ConnExit::Rekey`
 (`agents/roomlerd/src/session_table.rs:186`): a transient exit, which keeps what the connection held as a lost path
 does, after Q1 found no live work. A take of the lock gives a `WritePermit` (`agents/roomlerd/src/one_row.rs:154`):

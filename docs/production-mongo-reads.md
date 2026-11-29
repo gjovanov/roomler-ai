@@ -173,6 +173,7 @@ can prevent it:
 | `scripts/resource-watch-read.cjs` | FR-134's hourly handle lines (`docs/resource-watch.md` §3) | the same, with `scripts/resource-watch-read.cjs` |
 | `scripts/handover-shadow-read.cjs` | FR-22 Part 5's hand-over records, the shadow races and the hand-overs that were done, read against the bar (§9) | the same, with `scripts/handover-shadow-read.cjs`. `--env HANDOVER_TENANT=HEX` narrows it to one org's devices |
 | `scripts/peer-close-census.cjs` | what a peer's close did, across the fleet: closes given up by a clock jump, and tunnel sweeps that held the control loop (§10) | the same, with `scripts/peer-close-census.cjs`. Paced and gated: `--env CLOSE_EXPLAIN=1` first, then one day, then the week |
+| `scripts/socket-budget-read.cjs` | FR-162's socket hours: for each socket role, how many identities peaked at how many sockets, and what the budget did or would have done (§11) | the same, with `scripts/socket-budget-read.cjs`. `--env SOCKETS_HOURS=1` adds one line per hour, pod and role |
 | `scripts/fr65-stall-census.sh` + `.cjs` | FR-65's stall census (`docs/stall-watch.md` §7) | `--mars --yes` ships the census and the runner in one `roomler ssh`. `--kubectl` hands the census to the runner (`scripts/fr65-stall-census.sh:93`) |
 | `scripts/rc-shadow-report.sh` + `.cjs` | FR-63's shadow report and its verdict: the flip criterion's agreement, and FR-148's under-drive clause (per class, spent ≤ 1.25 × shadow in ≥ 90 % of the clean windows at the class's gate, 2 Mbit/s direct and 0.5 Mbit/s constrained, over ≥ 20 sessions), whose thresholds were published on 2026-11-02, before the seven-day read (`docs/rate-control.md`) | the same shape (`scripts/rc-shadow-report.sh:142`) |
 | `scripts/fr97-caps-census.sh` | FR-97's capability words by OS | on mars. The aggregation goes to the runner on stdin with `--db` (`scripts/fr97-caps-census.sh:78`). It no longer reads the app's database URL, which holds the password, from `roomler2` |
@@ -325,13 +326,13 @@ bash scripts/rc-path-report.sh --timeline --docker NAME --seed seed.ejson --tena
 
 | Section | Lines read | What it prints | Serves |
 |---|---|---|---|
-| Carrier | `session carrier recorded (FR-102 P9c)` (`agents/roomlerd/src/session_carrier.rs:732`), `per-session ICE path detected` (`agents/roomlerd/src/carrier_rank.rs:282`), `rc ICE: overlay …` (`agents/roomlerd/src/peer.rs:516`), `rc ICE: carrier rank (FR-148 P4)` and its 10 s line (`agents/roomlerd/src/rc_overlay.rs:359`, `:752`) | each line at its time, the carrier line with its `relay_transport`: what carries the agent's own TURN allocation (FR-148 P0); when the carrier was recorded, counted from the session's first line | AC22, AC23, O11 |
+| Carrier | `session carrier recorded (FR-102 P9c)` (`agents/roomlerd/src/session_carrier.rs:732`), `per-session ICE path detected` (`agents/roomlerd/src/carrier_rank.rs:282`), `rc ICE: overlay …` (`agents/roomlerd/src/peer.rs:520`), `rc ICE: carrier rank (FR-148 P4)` and its 10 s line (`agents/roomlerd/src/rc_overlay.rs:359`, `:752`) | each line at its time, the carrier line with its `relay_transport`: what carries the agent's own TURN allocation (FR-148 P0); when the carrier was recorded, counted from the session's first line | AC22, AC23, O11 |
 | Encoder | `ffmpeg encoder opened (…)` (`agents/roomlerd/src/encode/ffmpeg/encoder.rs:1702`), `FR-148: the QSV encoder opened at QVBR…` (`:3597`), `ffmpeg open_as_with rejected the quality options…` (`:2025`) | every open with its size, frame rate and cap, a later open as `REOPEN`, the QVBR open's rate and cap, each rejected option set | AC13 |
-| Rate | `FFmpeg DC pump heartbeat` and `VP9-444 DC pump heartbeat` (`agents/roomlerd/src/peer.rs:10469`, `:5489`) | the sent bit rate and frame rate from the cumulative `bytes_written` and `frames_sent`, per minute (each interval with `--intervals`). A counter that drops is a new pump or a reopen, and the interval across it is not rated. Every change of `pipe_state`, `readings_refuted` or `link_unoffered` is its own row, with `pipe_measured` | AC6, AC8 (the opening), AC22 (transit-stalled windows) |
-| Target | `VP9-444 set_bitrate (AIMD)` and `VP9-444 AIMD decrease (DC buffer over high watermark)` (`agents/roomlerd/src/peer.rs:5105`, `:5294`), `FFmpeg DC pump set_bitrate (AIMD)` (`:9682`), the two lines where a held FFmpeg target goes to the encoder once the scene is quiet, `FFmpeg DC pump: deferred bitrate scheduled (background rebuild)` and `FFmpeg DC pump: deferred bitrate applied at quiet` (`:9722`, `:9735`), and each heartbeat's `target_moves` (`:5429`, `:10271`) | each move a target line hands out as its own row, `a -> b bps why=…`, with `why` as the line carries it ([Why the target moved](rate-control.md#why-the-target-moved-fr-148-p0--every-move-of-the-live-target-says-why)) and the FFmpeg line's `deferred`. A line from an agent before 0.4.230 carries no `why` and prints "(reason: not logged)". A change a heartbeat shows with no target line is its own row, with that heartbeat's `target_moves`; a held target landing prints as `held b bps …` with its `why`, and is no new move | FR-148 P0's move causes (#4161) |
+| Rate | `FFmpeg DC pump heartbeat` and `VP9-444 DC pump heartbeat` (`agents/roomlerd/src/peer.rs:10473`, `:5493`) | the sent bit rate and frame rate from the cumulative `bytes_written` and `frames_sent`, per minute (each interval with `--intervals`). A counter that drops is a new pump or a reopen, and the interval across it is not rated. Every change of `pipe_state`, `readings_refuted` or `link_unoffered` is its own row, with `pipe_measured` | AC6, AC8 (the opening), AC22 (transit-stalled windows) |
+| Target | `VP9-444 set_bitrate (AIMD)` and `VP9-444 AIMD decrease (DC buffer over high watermark)` (`agents/roomlerd/src/peer.rs:5109`, `:5298`), `FFmpeg DC pump set_bitrate (AIMD)` (`:9686`), the two lines where a held FFmpeg target goes to the encoder once the scene is quiet, `FFmpeg DC pump: deferred bitrate scheduled (background rebuild)` and `FFmpeg DC pump: deferred bitrate applied at quiet` (`:9726`, `:9739`), and each heartbeat's `target_moves` (`:5433`, `:10275`) | each move a target line hands out as its own row, `a -> b bps why=…`, with `why` as the line carries it ([Why the target moved](rate-control.md#why-the-target-moved-fr-148-p0--every-move-of-the-live-target-says-why)) and the FFmpeg line's `deferred`. A line from an agent before 0.4.230 carries no `why` and prints "(reason: not logged)". A change a heartbeat shows with no target line is its own row, with that heartbeat's `target_moves`; a held target landing prints as `held b bps …` with its `why`, and is no new move | FR-148 P0's move causes (#4161) |
 | Delivery | `path delivery (FR-148 P0, shadow, ≈10s)` and `path model (…)` (`agents/roomlerd/src/media_delivery.rs:88`, `:1489`) | each window with stalled time as a row, and each window with a queued sample as a `queue` row with its `queued`, `standing_ms`, `inflight`, `cwnd`, `rwnd_low` and `ack_ms` (`:1428`); each window with an SCTP loss or a one-packet window as a `loss` row with its `span_ms`, `stalled_ms`, `acked_bytes`, `loss` (fast retransmissions, T3-rtx expiries), `cwnd` and `pending_high` (`:1421`, `:1436`, `:1435`), with `; T3` when `loss` counts an expiry or `cwnd`'s low is one packet: 1,228 bytes, the vendored SCTP's MTU (`crates/vendored/webrtc-sctp/src/association/mod.rs:62`), which only a T3-rtx expiry sets the window to (`association_internal.rs:2621`); the windows, the stalled ones, their share and the longest stall; the windows with a queued sample, the windows that carry the standing queue's fields, and the highest standing; `viewer_rx_bps` with its basis and age, `model_capacity_bps` with its basis, `model_floor_push_back`, `model_rule` (`agents/roomlerd/src/media_delivery.rs:1555`, `:1560`), `model_fell` (FR-148 D50, #4231) and `pipe_measured_by` (the measured reading's source: `goodput`, `budget` or `arrival`; FR-148 D51 B4g), as a row where a basis, the push-back, the rule, the fall or the source changes, or a rule or a fall starts anew (its start, the line's time less its age, moves over 1 s) | AC3, AC4, AC22, O11 |
 | /derp | `overlay derp: carrier frames dropped (stale, full, backpressure, unrouted)` (`agents/roomlerd/src/derp.rs:255`, FR-148 D52), which the /derp WS owner's keepalive tick writes when any of its four counts moved (`DropLine::due`, `:232`; every 25 s from the connect: `:56`, `:457`, `:522`), and the line it replaced, `overlay derp: shed stale carrier frames (queue age bound)`, which an agent before D52 writes when its one count moved; the owner's lifecycle lines: `/derp WS connected + registered` (`:455`), `registration send failed` (`:443`), `suspend/resume detected` (`:484`), `no inbound frames within the RX deadline` with the agent itself frozen (`:499`) or the WS half-open (`:507`), `keepalive ping failed` (`:528`), `/derp WS closed` (`:594`), `/derp connect failed` (`:601`), `the load balancer has no pod for this org yet` (`:609`) and `/derp connect timed out` (`:615`) | each drop line as a `drops` row with the four counts, each the relay node's drops since its mux started (`dropped_stale`, `dropped_full`, `dropped_backpressure`, `dropped_unrouted`), and each count's move since the line before (`since_last` the stale count's, as on the shed line, then `full_since_last`, `backpressure_since_last` and `unrouted_since_last`); each shed line as a `shed` row with `dropped_stale` and `since_last`; each lifecycle line as a `derp` row with a state word (`connected`, `registration-failed`, `suspend-resume`, `frozen`, `half-open`, `ping-failed`, `closed`, `connect-failed`, `lb-no-pod`, `connect-timed-out`) and the counts it carries (`napped_s`, `silent_s`, `paused_s`, `wait_ms`, `left`). The lines name no session, so each prints in the session its time falls in. On the mesh relay (carrier `derp`) each T3 row says, for each node read, which line that told a move (a drop line with a count moved, or a shed line with `since_last` above 0) comes nearest: within 25 s after it, only before it inside its span, or `none moved`; which causes moved in it (`stale`, `full`, `backpressure`, `unrouted`); and whether a lifecycle line falls between. With `--viewer-agent` the viewer's node, the other end of the mesh relay pair, is read over the same window for its /derp lines only, and its rows print as `v.drops`, `v.shed` and `v.derp`; a T3 row across which no count moved on either node ends `no count moved on either node: a hold, or a loss below the overlay`. The relay node's name and a failed connect's error stay in the database (What leaves, below) | AC4 |
-| Open path | `path open (FR-148 P0, O10)` (`agents/roomlerd/src/media_delivery.rs:1584`), once a pump at its first media write (`agents/roomlerd/src/peer.rs:5331`, `:10026`) | each line at its time with every field it carries; the session's first one in its summary, and the device's sessions counted by `open_path` | O10 |
+| Open path | `path open (FR-148 P0, O10)` (`agents/roomlerd/src/media_delivery.rs:1584`), once a pump at its first media write (`agents/roomlerd/src/peer.rs:5335`, `:10030`) | each line at its time with every field it carries; the session's first one in its summary, and the device's sessions counted by `open_path` | O10 |
 | Path memory | `FR-148 P1 path memory: the pair's entry at the open` and `…: what the close wrote` (`agents/roomlerd/src/media_pair_memory.rs:48`, `:50`), `FR-148 P1 rate memory: …` (`agents/roomlerd/src/encode/rate_memory.rs:182`) | every field the line carries, as it is, so a field or a `why` value added later prints too. Both generations read. Release 0.4.225's close carries `samples_not_counted` only; #4029 adds the counted and set-aside counts and `taken_why`, and FR-148 D46 B2 `samples_counted_p1` and `samples_counted_p3` (`CLOSE_FIELDS`, `agents/roomlerd/src/media_pair_memory.rs:1396`) | AC7, O7 |
 | Keepalive | the heartbeat's `frames_keepalive` and `keepalive_bytes`, counted per window (`agents/roomlerd/src/media_window.rs:320` resets them) | frames, bytes, and bytes per frame beside `maxrate ÷ fps ÷ 8` | AC13 |
 
@@ -767,11 +768,11 @@ its queue, is missing altogether. So every count is a floor.
 **Held to the daemon by three tests.** The census finds a line by the start of its message,
 reads a sweep by its fields' names, and tells a wait by design by the `exit` its line names. A
 change in the daemon alone would leave it counting nothing, or counting on the wrong side.
-Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:11393`):
+Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:11462`):
 
 | Test | It fails unless |
 |---|---|
-| `the_census_names_the_exits_whose_sweep_waits_by_design` | the census's waits by design are the exits whose closes `tunnel_sweep_at` (`agents/roomlerd/src/signaling.rs:7007`) does not send off together, and the word of the net's own sweep (`connection_ended`) is none of them |
+| `the_census_names_the_exits_whose_sweep_waits_by_design` | the census's waits by design are the exits whose closes `tunnel_sweep_at` (`agents/roomlerd/src/signaling.rs:7028`) does not send off together, and the word of the net's own sweep (`connection_ended`) is none of them |
 | `the_census_looks_for_lines_the_daemon_writes` | each of its ten phrases starts a message the daemon writes |
 | `the_census_reads_a_sweep_by_the_fields_its_lines_carry` | a sweep that met a slow close writes both of its lines with the reason and the fields the census reads them by, and the net's line carries its two counts |
 
@@ -814,3 +815,82 @@ are among the numbers above. The class is an inference from the order of two lin
 sweep leaves a close at its 5 s budget, 55 s before the ceiling. So the `ceiling` row keeps
 `jump_alone` apart from `jump`, and the answer `q1` counts both as cut by a jump. It changes
 no query: the week read on production held no ceiling line at all.
+
+## 11. The socket hours: what each identity held
+
+A pod counts the sockets each identity holds
+([FR-162](fr/FR-162-socket-budget-per-identity.md)). As each hour of the clock ends it writes
+one document of `stats_sockets`: for each socket role, how many identities peaked at how many
+sockets, and what the socket budget did or, at `shadow`, would have done (`hour_document`,
+`crates/core/src/ws/budget_record.rs:90`). A record holds counts and no identity.
+`scripts/socket-budget-read.cjs` reads a window of those records and folds it into what a
+role's number is chosen from.
+
+```bash
+scripts/prod-mongo-read.sh --mars --yes scripts/socket-budget-read.cjs | grep -o 'OUT .*'                        # the last 7 days
+scripts/prod-mongo-read.sh --mars --yes --env SOCKETS_HOURS=1 scripts/socket-budget-read.cjs | grep -o 'OUT .*'    # and one line per hour, pod and role
+node scripts/socket-budget-read.cjs --self-test    # the fold, the stops and the window, on invented records (45 checks)
+node scripts/socket-budget-read.cjs --fixtures     # those records as `stats_sockets` documents, stamped into the last hours: a rehearsal's seed
+node scripts/socket-budget-read.cjs --want         # the lines a read of that seed prints, the window's own line aside (`--want-hours`: with `SOCKETS_HOURS=1`)
+```
+
+**What bounds it.** The collection is small by construction: one document per pod, process and
+hour, kept 90 days. Two pods write 48 a day, and a restarted pod adds one short record. The
+reader sizes the collection first (`estimatedDocumentCount`), then runs one `find` on the `ts`
+index, sorted by it (`mongoMain`, `scripts/socket-budget-read.cjs:216`).
+
+| Bound | Value | Where |
+|---|---|---|
+| the window | 31 days. Over it the read is refused before any query | `MAX_WINDOW_DAYS`, `scripts/socket-budget-read.cjs:54` |
+| the records of a window | 10 000. Over it the read ends with `OUT STOPPED the window holds over 10000 records` and folds nothing, because a window folded in part would read as a quiet one | `MAX_RECORDS`, `scripts/socket-budget-read.cjs:55` |
+| the query | 30 s (`maxTimeMS`), on the `ts` index by hint | `mongoMain`, `scripts/socket-budget-read.cjs:216` |
+
+**What it prints**, each line behind `OUT ` (`fold`, `scripts/socket-budget-read.cjs:115`):
+
+| Line | What it says |
+|---|---|
+| `window`, `records` | the window, how many records from how many pods and processes, and the level they were written at |
+| `pod-N: … of … hour(s)` | the hours on record between that pod's first record and its last, and how many are missing. A missing hour is a pod that was down, stats that were off, or a write that failed. It is said, and never read as zero. A pod is named by its order in the window, because its id is its host's address |
+| `<role>: … identity-hours; peak …` | identity-hours by the most sockets held at once, in the record's buckets (1, 2, 3 to 4, 5 to 8, 9 to 16, over 16), and the most that one identity held |
+| `<role>: identity-hours over a number of … (all its sockets)` | in how many identity-hours a number of 1, 2, 4, 8 or 16 would have been passed, counting every socket the identity held. Those numbers are the buckets' tops, so each count is exact |
+| `<role>: with no work yet, peak …` | the same peaks for sockets that had carried no work yet: a device's before its hello. A device's number is measured against these |
+| `<role>: identity-hours over a number of … (sockets with no work yet)` | the same count against those peaks |
+| `<role>: the least of those numbers no identity passed with no work yet` | the smallest of the five that no identity passed in the window |
+| `<role>: no socket was held with no work yet` | the role's sockets carry work from their first frame (a person's, a tunnel client's, the relay's), so the three lines above have nothing to say |
+| `<role>: number in force …` | the number the role's owner gave the budget, by records, and what the budget counted under it: the sockets it would have ended, how many of those went on to carry work, the sockets it ended, and the youngest socket it ended or marked |
+| `NOTE … at act` | some hours in the window were written at `act`. There the budget ends the socket over the number, so no peak passes the number in force by more than one, and a larger number reads as never passed. A number is read from `shadow` hours |
+| `STOPPED … another shape` | a record of another version is in the window, and nothing is folded |
+| `NO RECORD` | the window holds none: the budget is off, stats are off, or no hour has ended since the pods started |
+
+An identity-hour is one identity on one pod in one record. An identity on both pods in one
+hour is two, because each pod's budget is its own.
+
+| Setting (`--env NAME=VALUE`) | What it does |
+|---|---|
+| `SOCKETS_SINCE`, `SOCKETS_UNTIL` | the window, by the records' hour (ISO 8601). Default: the last 7 days. Over 31 days is refused (`windowOf`, `scripts/socket-budget-read.cjs:200`) |
+| `SOCKETS_HOURS=1` | also one line per hour, pod and role |
+| `SOCKETS_URI`, `SOCKETS_DB` | another server and database: a rehearsal's |
+
+**One test holds the reader to the writer.** `the_reader_reads_the_record_the_pod_writes`
+(`crates/core/src/ws/budget_record.rs:303`) reads this script's collection, version, hour,
+roles, buckets and field lists and compares them with the document a pod writes. A field
+renamed on one side alone fails it, and so does a bucket whose top moved.
+
+**Rehearsed, and not read on production yet.** On 2026-11-29 the reader ran once against a
+throwaway `mongo:7` (server 7.0.31) on a host of its own, seeded with `--fixtures` and pointed
+at by `SOCKETS_URI` and `SOCKETS_DB`, as §9's reader had been. The seed's database had the
+one index the pods give the collection (`ts`, with the 90-day expiry).
+
+| What was read | What the real server gave |
+|---|---|
+| the default window | `est-records 6`, a window of 168 h, and every line of `--want` (18 lines) |
+| the same with `SOCKETS_HOURS=1` | every line of `--want-hours` (26 lines) |
+| a window that holds no record | `records 0 from 0 pod(s)` and `NO RECORD in the window`, and no role line |
+| a window of 40 days | refused with `the window is over 31 days` before the server was asked anything |
+| the seed in a collection with no index | the server refused the read at the hint (`hint provided does not correspond to an existing index`), and nothing was folded |
+| a window of 10 001 records | `est-records 10001`, then `STOPPED the window holds over 10000 records`, and nothing folded |
+| the seed plus one record of `v: 2` | `STOPPED 1 record(s) of another shape (v=2)`, and no role line |
+
+The first read of production comes after a roll carries the count and one hour of the clock
+has ended on each pod. A change to the reader's query or to the record's shape owes a new
+rehearsal first.

@@ -8558,6 +8558,7 @@ dependencies = [
  "roomler-ai-mod-saas",
  "roomler-ai-remote-control",
  "roomler-ai-services",
+ "roomler-ai-tunnel-core",
  "roomler-cli",
  "roomler-core",
  "roomler-log-capture",

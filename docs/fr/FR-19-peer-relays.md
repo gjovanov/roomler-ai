@@ -206,7 +206,7 @@ the "unknown" half and the code does not implement it.** The enum is a plain
 and no custom decoder. `#[serde(default)]` on `NetmapPeer.relay_strategy` (`:2196`) handles a
 *missing* field, not an *unrecognised* one. An unknown tag is a hard serde error failing the
 **entire enclosing `ServerMsg`**, and the agent's parse arm swallows it at `debug!`
-(`agents/roomlerd/src/signaling.rs:3744`).
+(`agents/roomlerd/src/signaling.rs:3762`).
 
 Add a variant carelessly and every pre-FR-19 agent **drops whole netmap frames** and stops
 installing peers — a fleet-wide outage delivered by the server, visible only at `debug!`.
@@ -250,7 +250,7 @@ population this FR targets* — can take the slot. A stolen bind black-holes the
 receives the counterparty's ciphertext, and injects arbitrary UDP at its WireGuard socket.
 
 ⚠️ The first draft also cited the key-equality assertion on DERP registration (then in
-`crates/api/src/ws/derp.rs`, now `crates/modules/network/src/derp.rs:592`) as the precedent to
+`crates/api/src/ws/derp.rs`, now `crates/modules/network/src/derp.rs:603`) as the precedent to
 copy — but that check works **because the WebSocket underneath it is already authenticated**
 by the agent JWT (`crates/modules/network/src/derp.rs:342` `verify_agent_token`, `:354` tenant
 match, `:401` refusal check). Copying the assertion without the channel copies

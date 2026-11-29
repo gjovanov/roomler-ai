@@ -928,10 +928,10 @@ receiving node's line tells `backpressure` and `unrouted`.
 |---|---|---|---|
 | sending node, `DerpConn::send_to` (`crates/tunnel-core/src/transport/derp.rs:307`) | the shared outbound queue already holds 512 frames (`OUTBOUND_QUEUE`, `:55`) | `dropped_full` (`:308`), one count for every conn of the mux | the drop line |
 | sending node, the WS writer (`agents/roomlerd/src/derp.rs:550`) | the frame waited past the age bound (above) | `dropped_stale` (`DerpMux::note_stale_drop`, `crates/tunnel-core/src/transport/derp.rs:456`) | the drop line |
-| relay, both: central `forward_frame` (`crates/modules/network/src/derp.rs:842`), regional (`crates/derp-relay/src/main.rs:1513`) | a bulk frame of an org past its plan's monthly relay (FR-115) | `derp_allowance_shaped_total` | INFO, at most one per network and source per 30 s (central) or per network per 10 s (regional) |
-| central relay only (`crates/modules/network/src/derp.rs:825`, `:860`) | the overlay ACL denies the pair; a tunnel-leg frame over its rate | the ACL drop is not counted; `derp_tunnel_shaped_total` | INFO `derp: dropped a frame the overlay ACL denies`; the shaper's INFO at most one per network and source per 30 s |
-| relay, both: central (`crates/modules/network/src/derp.rs:876`), regional (`crates/derp-relay/src/main.rs:1524`) | no registration for (network, dst) here: the peer is offline, or registered on another pod or relay | `derp_miss_total` | INFO, at most one per network and destination per 30 s; on the central relay also its census line each minute (`crates/modules/network/src/derp.rs:290`) |
-| relay, both: central (`crates/modules/network/src/derp.rs:900`), regional (`crates/derp-relay/src/main.rs:1547`) | the destination's send queue refused it: full (a slow or half-open consumer), or closed by a socket on its way out | `derp_full_total` | WARN, at most one per network and destination per 30 s; the central relay's census line |
+| relay, both: central `forward_frame` (`crates/modules/network/src/derp.rs:853`), regional (`crates/derp-relay/src/main.rs:1513`) | a bulk frame of an org past its plan's monthly relay (FR-115) | `derp_allowance_shaped_total` | INFO, at most one per network and source per 30 s (central) or per network per 10 s (regional) |
+| central relay only (`crates/modules/network/src/derp.rs:836`, `:871`) | the overlay ACL denies the pair; a tunnel-leg frame over its rate | the ACL drop is not counted; `derp_tunnel_shaped_total` | INFO `derp: dropped a frame the overlay ACL denies`; the shaper's INFO at most one per network and source per 30 s |
+| relay, both: central (`crates/modules/network/src/derp.rs:887`), regional (`crates/derp-relay/src/main.rs:1524`) | no registration for (network, dst) here: the peer is offline, or registered on another pod or relay | `derp_miss_total` | INFO, at most one per network and destination per 30 s; on the central relay also its census line each minute (`crates/modules/network/src/derp.rs:290`) |
+| relay, both: central (`crates/modules/network/src/derp.rs:911`), regional (`crates/derp-relay/src/main.rs:1547`) | the destination's send queue refused it: full (a slow or half-open consumer), or closed by a socket on its way out | `derp_full_total` | WARN, at most one per network and destination per 30 s; the central relay's census line |
 | receiving node, `DerpMux::deliver` (`crates/tunnel-core/src/transport/derp.rs:622`) | the mux holds no route for the frame's source | `dropped_unrouted` (`:623`), and `DERP_INBOUND_UNROUTED`; the runtime is told to follow that peer onto DERP | the drop line; `NodeStatus.derp_inbound_drops`, which `roomler status` prints |
 | receiving node, `DerpMux::deliver` (`crates/tunnel-core/src/transport/derp.rs:603`, `:611`) | a routed consumer's queue (256 frames, `INBOUND_QUEUE`, `:80`) is full, or closed since a better tier replaced the carrier | `dropped_backpressure` (`:604`, `:617`), and `DERP_INBOUND_BACKPRESSURE` | the drop line; `NodeStatus.derp_inbound_drops` |
 
@@ -1887,11 +1887,11 @@ Each org's list is now decided by that org's own control socket (`fn peers`,
 - **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1080`) is
   additive. Its `since_ms` is when this device lost that socket, stamped by the
   connection's guard before its flag drops
-  (`agents/roomlerd/src/signaling.rs:973`); the server's last frame came at most
+  (`agents/roomlerd/src/signaling.rs:991`); the server's last frame came at most
   the socket's 80 s receive deadline before. In a kept row `connection`,
   `stalled`, `rtt_ms` and `last_seen_ms` stay live, and `online` is the server's
   word from before the loss, never rewritten. A token refused at the upgrade is
-  kept and marked too: any HTTP 401 there refuses it (`signaling.rs:2081`), and a
+  kept and marked too: any HTTP 401 there refuses it (`signaling.rs:2099`), and a
   middlebox the machine trusts can answer one while the mesh runs on.
 - **Several orgs.** Each org's rows carry their own mark and time: the primary's
   outage no longer hides a secondary's live peers, and a secondary's outage no
@@ -1908,7 +1908,7 @@ Each org's list is now decided by that org's own control socket (`fn peers`,
   `--json` carries the mark on each kept peer, and the desktop app draws a kept
   peer's dot amber ([desktop-companion.md](desktop-companion.md#the-companions-side)).
   A remote-control session's relay-tier cap (`overlay_remote_is_relay_tier`,
-  `agents/roomlerd/src/peer.rs:2236`) and the carrier readers of FR-128 and
+  `agents/roomlerd/src/peer.rs:2240`) and the carrier readers of FR-128 and
   FR-148 read the live carrier instead of an unknown peer: a session on a relay
   stays capped through the outage rather than going uncapped at its next 5 s
   recheck.

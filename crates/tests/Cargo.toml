@@ -70,6 +70,11 @@ roomler-log-capture = { path = "../log-capture" }
 # #3656 — `upgrade_credential_tests` drive the tunnel CLI's own dial against the
 # real server. roomlerd already builds this crate, so it adds no compile.
 roomler-cli = { path = "../../agents/roomler-cli" }
+# #4611 — the tests' webrtc-rs peers gather on loopback through its
+# `confine_to_loopback`, and the agent loops they run take its `Gather`
+# (`OrgCtx::with_rc_gather`). roomlerd already builds it, and this asks for no
+# feature, so it adds no compile.
+roomler-ai-tunnel-core = { path = "../tunnel-core" }
 futures.workspace = true
 # #2552 — a test lifecycle on the agent socket holds a teardown at one step.
 async-trait.workspace = true

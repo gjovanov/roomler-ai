@@ -183,10 +183,20 @@ async fn ws_upgrade_user(
         state.settings.app.rate_limit_trusted_hops,
     );
     let analytics_tenant = tid.as_deref().and_then(|t| ObjectId::parse_str(t).ok());
+    // FR-162 — counted from here to the end of the socket's task. A person's
+    // socket has no hello to wait for: it carries work from its first frame.
+    // Taken after every refusal above, and dropped with the closure below by
+    // an upgrade that never completes.
+    let permit = state
+        .socket_budget
+        .admit_working(roomler_core::ws::budget::Role::Person, user_id);
 
     ws.max_message_size(crate::ws::MAX_WS_MESSAGE_BYTES)
         .max_frame_size(crate::ws::MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
+            // Named, so the task owns it to its end: a capture the body never
+            // names is not moved in at all.
+            let _permit = permit;
             let session =
                 crate::user_analytics::open_session(&state, user_id, analytics_tenant, &ua, ip)
                     .await;

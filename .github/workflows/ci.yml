@@ -3343,3 +3343,30 @@ jobs:
         run: bash scripts/vendored-lanes-audit.sh --selftest
       - name: Every fork has one entry, and every entry names a fork
         run: bash scripts/vendored-lanes-audit.sh
+
+  test-peers-audit:
+    # #4611 — every webrtc-rs peer a test builds gathers on loopback, and so
+    # does production's session peer when a test drives it:
+    # scripts/test-peers-audit.cjs says what it reads. The bind audit
+    # (scripts/test-binds-audit.ps1, #4500) watches the Windows
+    # `roomlerd --lib` suite and the vendored webrtc crate's tests at run time;
+    # an integration test links a roomlerd built without cfg(test), so only
+    # the test itself confines its peers, and this reads that it does. #4550
+    # extends the bind audit; this is its static counterpart. The job takes
+    # seconds, so it runs on every pull request with no `needs`, as a job of
+    # its own: a step in rust-lint would move every line below it that a doc
+    # anchors. The self-test runs first, so a green job means the audit caught
+    # every planted peer.
+    #
+    # Appended after the last job.
+    name: Every peer a test builds gathers on loopback (#4611)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prove the audit catches what it says (planted peers)
+        run: node scripts/test-peers-audit.cjs --selftest
+      - name: Every peer a test builds, and every session peer it drives, is confined
+        run: node scripts/test-peers-audit.cjs
