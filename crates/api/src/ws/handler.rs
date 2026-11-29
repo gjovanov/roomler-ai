@@ -513,7 +513,6 @@ async fn handle_client_message(
     };
 
     let msg_type = parsed.get("type").and_then(|t| t.as_str()).unwrap_or("");
-    let data = parsed.get("data");
 
     // #4402 — TRACE, as its sibling "WS message queued": one line per message.
     tracing::trace!(?user_id, %connection_id, msg_type, "WS message received");
@@ -522,30 +521,6 @@ async fn handle_client_message(
         "ping" => {
             let pong = serde_json::json!({ "type": "pong" });
             super::dispatcher::send_to_user(&state.ws_storage, user_id, &pong).await;
-        }
-        "presence:update" => {
-            if let Some(presence) = data
-                .and_then(|d| d.get("presence"))
-                .and_then(|p| p.as_str())
-            {
-                let event = serde_json::json!({
-                    "type": "presence:update",
-                    "data": {
-                        "user_id": user_id.to_hex(),
-                        "presence": presence,
-                    }
-                });
-                // S6 — broadcast-flag envelope: each pod delivers to its
-                // OWN local users. The previous recipient list was this
-                // pod's `all_user_ids()`, which silently excluded every
-                // user connected to the other pod.
-                super::dispatcher::broadcast_all_with_redis(
-                    &state.ws_storage,
-                    &state.redis_pubsub,
-                    &event,
-                )
-                .await;
-            }
         }
         _ => {
             // FR-69 — a module's namespace (`typing:*` is chat's). The host

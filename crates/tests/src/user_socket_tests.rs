@@ -5,12 +5,14 @@
 //! a client that reads every frame, as a browser does, stays connected past
 //! three receive deadlines while the server sends to it; a client that sends
 //! nothing is ended within the receive deadline and leaves the pod's
-//! connections, as a close leaves them.
+//! connections, as a close leaves them. And on the default settings: the
+//! server ignores a client's `presence:update`, which no client sends and no
+//! UI reads.
 
 use std::time::Duration;
 
 use bson::oid::ObjectId;
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -189,4 +191,67 @@ async fn a_silent_client_is_ended_within_the_receive_deadline_and_leaves_the_pod
     })
     .await;
     assert!(ended.is_ok(), "the client's socket has ended");
+}
+
+/// No client sends `presence:update`, and no UI reads it, so the server
+/// ignores it: the tenant's admin sends one and stays connected, getting the
+/// `pong` to the `ping` it sends next, and the tenant's member, connected and
+/// reading, gets no `presence:update` frame within 2 s, while the server's own
+/// message to the member comes. The server runs its default Ping period and
+/// deadlines here.
+#[tokio::test]
+async fn the_server_ignores_a_clients_presence_update() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("usersocket3").await;
+    let member_id = ObjectId::parse_str(&tenant.member.id).unwrap();
+    let mut member = connect(&app, &tenant.member.access_token).await;
+    let mut admin = connect(&app, &tenant.admin.access_token).await;
+
+    let update = serde_json::json!({ "type": "presence:update", "data": { "presence": "away" } });
+    for frame in [update, serde_json::json!({ "type": "ping" })] {
+        admin
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .expect("the admin's frame goes out");
+    }
+    // The server handles a connection's frames in order, so the `pong` comes
+    // once it has handled the `presence:update`.
+    let pong = timeout(SLACK, async {
+        while let Some(Ok(frame)) = admin.next().await {
+            if let Message::Text(t) = &frame
+                && t.contains("\"pong\"")
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert!(matches!(pong, Ok(true)), "the admin gets its pong");
+
+    let tick = serde_json::json!({ "type": "test:tick" });
+    roomler_core::ws::dispatcher::send_to_user(&app.state.ws_storage, &member_id, &tick).await;
+    let window = Duration::from_secs(2);
+    let started = Instant::now();
+    let (mut ticks, mut updates) = (0u32, Vec::new());
+    while started.elapsed() < window {
+        match timeout(SAMPLE, member.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: serde_json::Value = serde_json::from_str(&t).expect("JSON");
+                match v["type"].as_str() {
+                    Some("test:tick") => ticks += 1,
+                    Some("presence:update") => updates.push(v),
+                    _ => {}
+                }
+            }
+            Ok(Some(Ok(_))) | Err(_) => {}
+            Ok(Some(Err(e))) => panic!("the member's socket failed: {e}"),
+            Ok(None) => panic!("the member's socket ended"),
+        }
+    }
+    assert_eq!(ticks, 1, "the member reads: the server's own message came");
+    assert!(
+        updates.is_empty(),
+        "the member gets no presence:update: {updates:?}"
+    );
 }
