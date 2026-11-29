@@ -1337,6 +1337,10 @@ pub async fn run(
     loop {
         if *shutdown.borrow() {
             info!("shutdown signalled; exiting signaling loop");
+            // FR-22 P5b — a socket a hand-over left says why it goes unused.
+            if let Some(replacement) = handed.take() {
+                crate::handover::Spare::unused(replacement);
+            }
             table.close_all(ConnExit::Shutdown.label()).await;
             close_side(&mut side, ConnExit::Shutdown.label()).await;
             return Ok(());
@@ -2801,10 +2805,10 @@ async fn connect_once(
                 let _stage = watchdog::enter(ctx.pump, "handover");
                 // One more look at this socket. A frame it has ready is its
                 // answer, and is kept for the arm that reads the socket. A
-                // socket that has ended or failed is no answer: the
-                // replacement is what this device has.
+                // socket that has ended, failed or is closing is no answer:
+                // the replacement is what this device has.
                 let ready = last_look(&mut ws);
-                let answered = matches!(ready, Some(Some(Ok(_))))
+                let answered = answers(&ready)
                     || netchange_probe
                         .is_none_or(|(probed, _)| probe_answered(outstanding_ping, last_rx, probed));
                 let why = if answered {
@@ -2825,6 +2829,8 @@ async fn connect_once(
                 info!(
                     org = %ctx.label,
                     silent_ms = netchange_probe.map(|(probed, _)| probed.elapsed().as_millis() as u64),
+                    // Whether the last look found this socket ending.
+                    ending = ready.is_some(),
                     "control socket hand-over: this socket is silent since the network changed \
                      and its replacement is ready, so the next connection starts on that one \
                      (FR-22 P5b)"
@@ -7310,8 +7316,19 @@ type Inbound = Option<Result<Message, tokio_tungstenite::tungstenite::Error>>;
 /// FR-22 P5b — what the socket has to read right now, without waiting for
 /// it: one poll. `None` is a socket with nothing ready. What it did read is
 /// the loop's to handle, through [`next_inbound`].
+///
+/// ⚠️ The poll runs outside the task's cooperative budget. A task that has
+/// spent its budget is told "not ready" by every socket, so a frame that is
+/// there would read as silence, and a working socket would be handed over.
 fn last_look(ws: &mut Ws) -> Option<Inbound> {
-    futures::FutureExt::now_or_never(ws.next())
+    futures::FutureExt::now_or_never(tokio::task::unconstrained(ws.next()))
+}
+
+/// Whether what a last look read is the socket's answer: a frame, and not the
+/// one that says the socket is closing. A socket that has ended, failed or is
+/// closing is no answer.
+fn answers(ready: &Option<Inbound>) -> bool {
+    matches!(ready, Some(Some(Ok(frame))) if !frame.is_close())
 }
 
 /// The loop's next inbound: what a last look already read off the socket,
@@ -12580,5 +12597,80 @@ mod connected_guard_tests {
         drop(guard);
         assert!(lost_at.load(Ordering::Relaxed) >= stamped);
         assert!(!flag.load(Ordering::Acquire));
+    }
+}
+
+/// FR-22 P5b — the hand-over's last look at the old socket.
+#[cfg(test)]
+mod last_look_tests {
+    use super::{Inbound, Message, Ws, answers, last_look};
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Error;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    fn frame(message: Message) -> Option<Inbound> {
+        Some(Some(Ok(message)))
+    }
+
+    /// A frame is the socket's answer, whatever it carries. A socket that is
+    /// closing, has ended or has failed says nothing a hand-over waits for:
+    /// before this, a Close that was ready sent the replacement away, and the
+    /// loop then dialled a third socket.
+    #[test]
+    fn a_frame_is_an_answer_and_a_closing_socket_is_none() {
+        assert!(answers(&frame(Message::Text("{}".to_string().into()))));
+        assert!(answers(&frame(Message::Pong(Vec::<u8>::new().into()))));
+        assert!(answers(&frame(Message::Ping(Vec::<u8>::new().into()))));
+        assert!(!answers(&frame(Message::Close(None))));
+        assert!(!answers(&Some(Some(Err(Error::ConnectionClosed)))));
+        assert!(!answers(&Some(None)));
+        assert!(!answers(&None));
+    }
+
+    /// A last look reads a frame that is there even where the task has spent
+    /// its cooperative budget. tokio answers "not ready" on a spent budget, so
+    /// without the look's own allowance a working socket read as silent.
+    #[tokio::test]
+    async fn a_last_look_reads_a_ready_frame_on_a_spent_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (near, far) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let (near, (far, _)) = (near.unwrap(), far.unwrap());
+        let mut far = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+        let mut ws: Ws =
+            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(near), Role::Client, None).await;
+        assert!(last_look(&mut ws).is_none(), "nothing was sent yet");
+
+        far.send(Message::Text("{}".to_string().into()))
+            .await
+            .unwrap();
+        // The frame has arrived before the look: a peek waits for it and
+        // takes nothing off the socket.
+        let MaybeTlsStream::Plain(tcp) = ws.get_ref() else {
+            unreachable!("the socket was made plain")
+        };
+        assert!(tcp.peek(&mut [0u8; 1]).await.unwrap() > 0);
+
+        // Spend what this poll has left, without yielding.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..4096 {
+            tx.send(()).unwrap();
+        }
+        while tokio::task::coop::has_budget_remaining() {
+            assert!(
+                futures::FutureExt::now_or_never(rx.recv()).is_some(),
+                "the channel ran dry before the budget did"
+            );
+        }
+        // The premise: with the budget spent, a plain poll reads nothing.
+        assert!(futures::FutureExt::now_or_never(rx.recv()).is_none());
+
+        let ready = last_look(&mut ws);
+        assert!(
+            matches!(ready, Some(Some(Ok(Message::Text(_))))),
+            "{ready:?}"
+        );
+        assert!(answers(&ready));
     }
 }
