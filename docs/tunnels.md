@@ -1337,7 +1337,7 @@ one still in setup, and one whose exit holds no window take today's path.
 **The window.** Fleet reads the scope once per hello for both windows (`resume_hello`,
 `crates/modules/fleet/src/resume_scope.rs:380`; `windows_for`, `:447`) and sends
 `rc:agent.tunnel_resume_window {secs}` right after FR-138's `rc:agent.resume_window`
-(`crates/modules/fleet/src/socket.rs:287`), only to a connection that advertises the verb. Each connection holds its
+(`crates/modules/fleet/src/socket.rs:291`), only to a connection that advertises the verb. Each connection holds its
 window in a cell (`TunnelWindow`, `crates/core/src/agent_socket.rs:105`), shared by its context and the hub's entry. A
 scope change sets the cell and tells the device again (`reannounce_tunnel`, `resume_scope.rs:474`;
 `Hub::announce_tunnel_window`, `crates/modules/fleet/src/hub/resume.rs:400`), and a teardown reads its own
@@ -1383,7 +1383,7 @@ half (`finish_entry`, `tunnel_resume.rs:812`):
 | nobody claims it by `resume_by`: the pod's timer, which reads the record and ends it at the number read | `timer` | told, `close_connection: true` | told, `false` | `on_timer` (`tunnel_resume.rs:1010`), armed at the detach |
 | a record no pod ended by `resume_by` (its pod went away): the sweep, every `rc.presence_sweep_secs`, on one pod a cycle | `sweep` | the same, from the sweeping pod | the same | `run_sweep` (`:1111`), spawned by `spawn` (`:1079`) only while the window is on |
 | a claim the server refuses, whose device the open record names in that role | `claim` | `true`: its refusal, or told when the client claimed | `false`: its refusal, or told when the exit claimed | `claim_one` (`:1197`), from `answer_claims` (`:1157`) |
-| one of its devices is removed, at once, connected or not (O7 a), while the window is on (`removal_reads`, `:1253`): at 0 a removal reads nothing | `removed` | `true` | `false` | `end_removed` (`:1277`), from `NetworkHooks::agent_removed` (`crates/modules/network/src/hooks.rs:41`), before the row delete and the kick. Like every end the server decides, the exit is asked to close and the end is audited once; the removed device's own client half, when attached to this pod, ends with its kick's teardown, which does both |
+| one of its devices is removed, at once, connected or not (O7 a), while the window is on (`removal_reads`, `:1253`): at 0 a removal reads nothing | `removed` | `true` | `false` | `end_removed` (`:1277`), from `NetworkHooks::agent_removed` (`crates/modules/network/src/hooks.rs:47`), before the row delete and the kick. Like every end the server decides, the exit is asked to close and the end is audited once; the removed device's own client half, when attached to this pod, ends with its kick's teardown, which does both |
 | a device's own terminate | `client` or `exit` | relayed as today | relayed as today; an exit's own end of a kept session whose client is away ends the session there, and with no client to tell, nothing is relayed (its close is audited there) | `asked_end` (`:773`); the exit's from `on_exit_frame` (`:742`), before the relay |
 
 Each end the server decides is fenced at the number the pod holds or read (`EndFence`,
@@ -1815,7 +1815,7 @@ originator is matched as the person it acts for, its `owner_user_id`:
 | A device opening forwards over its own device socket: `forward --daemon`, a declared route, a supervised SOCKS5 listener ([tunnel-install.md](tunnel-install.md#declared-routes-daemon-supervised--p6)) | the device's owner, as read when the device's socket connected | a role the device's owner holds in the org | `AgentId` = this device; a `TunnelClientId` never matches it | yes |
 
 The roles come from `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1278`),
-through `TenantDao::member_live_role_ids` (`crates/services/src/dao/tenant.rs:757`),
+through `TenantDao::member_live_role_ids` (`crates/services/src/dao/tenant.rs:769`),
 the same read every gate that matches a role makes
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)):
 
@@ -1962,7 +1962,7 @@ flowchart TD
   itself takes no slot.
 
 **The claim** (`TunnelClientDao::claim`,
-`crates/services/src/dao/tunnel_client.rs:168`) is today's revival with one more
+`crates/services/src/dao/tunnel_client.rs:172`) is today's revival with one more
 field: one update that clears `deleted_at`, refreshes the OS and the version, and writes
 the `instance_id`, and that matches only while the row holds none. It never writes
 `machine_id`, so the overlay node keyed by it stays the row's, and it mints no new
@@ -2134,12 +2134,12 @@ which reads the deletion before the status.
   control socket within 5 s of the kick
   ([`device-credentials.md`](device-credentials.md#a-connected-device-is-told-at-once-and-its-socket-ends-within-5-s-2267-4670)).
   A removal writes the row before it tells the device `rc:goodbye`
-  (`remove_agent_device`, `crates/modules/fleet/src/removal.rs:45`), as an org's
+  (`remove_agent_device`, `crates/modules/fleet/src/removal.rs:52`), as an org's
   archive does for each of its devices, and the daemon stops on the goodbye: it exits 7
   for its primary org, and a secondary org's loop ends. A deleted or quarantined device
   that connects hears `rc:goodbye` at its connect
-  (`crates/modules/fleet/src/socket.rs:1694-1702`), and one whose row is gone is refused
-  401 before the upgrade (`:1630-1638`). No server path quarantines a device's row
+  (`crates/modules/fleet/src/socket.rs:1830-1838`), and one whose row is gone is refused
+  401 before the upgrade (`:1766-1774`). No server path quarantines a device's row
   while it is connected: the one writer of a device's `quarantined` is a re-enrolment
   that carries it over from a quarantined tombstone
   (`crates/services/src/dao/agent.rs:376-377`). A temporary device's removal deletes its
@@ -2204,7 +2204,7 @@ it opens once more at the next control socket the daemon is given (`Stop`,
 between its row's write and the daemon's stop on the goodbye
 ([step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639)), and a deleted or
 quarantined device that connects hears `rc:goodbye` at its connect
-(`crates/modules/fleet/src/socket.rs:1694-1702`), on which the daemon exits 7 for its
+(`crates/modules/fleet/src/socket.rs:1830-1838`), on which the daemon exits 7 for its
 primary org, and a secondary org's loop ends. So a re-armed flow serves again only on
 a control socket whose row the server admits. The supervisor's `Err` arm reads the
 classifier (`client_mgr.rs:1515`):
@@ -2383,10 +2383,8 @@ Ping of its own every 30 s from its writer, whatever its reader is doing.
   makes no write of its own: the write side, a task beside it, writes every frame,
   Ping and close, each within the send deadline, and the loop's replies wait for room
   in the queue at most as long
-  ([below](#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)). A Ping
-  sent from the read loop would wait on the socket's sink: that trap is why the agent
-  socket's server sends no Ping at all (`crates/modules/fleet/src/socket.rs:585-594`).
-  Here the Ping goes from the write side.
+  ([below](#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)). The
+  server's Ping goes from the write side too.
 - ⚠️ **A frame that has arrived wins.** The `select!` is `biased` with the deadline
   last, so a client whose frames waited while a handler ran is not ended for the wait.
 - The integration tests run the keepalive at 1 s through `rc.tunnel_ping_every`, a
@@ -2449,11 +2447,11 @@ socket as a lost link, and the client dials again, as after any lost link.
 |---|---|---|
 | The queue | 4,096 frames, and 16 MiB of them, for each socket. tokio allocates its slots 32 at a time as it fills | `OUTBOUND_CAP`, `OUTBOUND_BYTES`, `channel` (`crates/modules/network/src/tunnel/queue.rs:49`, `:60`, `:69`) |
 | The handle | one type for both registries: the overlay's `overlay_nodes_by_id` holds a tunnel client's own, by its id, and the session map `tunnel_clients_by_session` a session's originator's, by the session's id. Its two constructors, one for each kind of connection, set what a full queue does. A push puts its frame on the queue and returns at once, queued, full or closed | `OriginQueue` (`crates/modules/network/src/tunnel/queue.rs:96`), `tunnel_client` (`:227`), `device_origin` (`:247`), `send` (`:279`) |
-| Who pushes | what the session's exit relays; an overlay push to a tunnel-client node; the terminate for each session of an exit whose socket drops | `relay_into` (`crates/modules/network/src/agent_arms.rs:739`), `push_to_client_node` (`crates/modules/network/src/overlay.rs:2317`), `terminate_agent_sessions_now` (`crates/modules/network/src/tunnel.rs:2729`) |
+| Who pushes | what the session's exit relays; an overlay push to a tunnel-client node; the terminate for each session of an exit whose socket drops | `relay_into` (`crates/modules/network/src/agent_arms.rs:739`), `push_to_client_node` (`crates/modules/network/src/overlay.rs:2354`), `terminate_agent_sessions_now` (`crates/modules/network/src/tunnel.rs:2729`) |
 | A tunnel client's full queue | the first push that finds it full (4,096 frames, or a frame past 16 MiB on a queue that holds anything) ends the socket, once: the write side is ended, and the read loop leaves through the teardown a lost link takes. Every later push finds the socket ended. One INFO line names the client, the session when the frame is a session's, and the bound (`full`, `frames` or `bytes`): `a frame for the tunnel-client WS found its queue full; ending it as a lost link` | `ClientEnd::send` (`crates/modules/network/src/tunnel/queue.rs:296`), `ClientEnd::end` (`:327`), the loop's arm for the write side (`crates/modules/network/src/tunnel.rs:314`) |
 | A device origin's full queue | a session a device originates (`Principal::Agent`) has the device's own agent socket's queue, the Hub's (64 frames). A full one drops the frame, as the Hub's own sends to a device do, and the device's socket stays. One WARN line a second at most for each session, with the count since the last: `a frame for a session the device originates found its socket's queue full; dropped` | `DropLine::dropped` (`crates/modules/network/src/tunnel/queue.rs:350`), the handle the agent socket builds (`crates/modules/network/src/agent_socket.rs:231`), `send_to_agent` (`crates/modules/fleet/src/hub.rs:3385-3393`) |
 | A closed queue | the connection has ended or is ending: nothing is queued, and nothing more ends. The relay's line is at DEBUG | `Pushed::Closed` (`crates/modules/network/src/tunnel/queue.rs:127`) |
-| The overlay's count | a push that found a tunnel-client node's queue full counts as `queue_full` in its pass's line, one that found it closed as `not_here` | `Delivery::QueueFull` (`crates/modules/network/src/overlay.rs:2213`) |
+| The overlay's count | a push that found a tunnel-client node's queue full counts as `queue_full` in its pass's line, one that found it closed as `not_here` | `Delivery::QueueFull` (`crates/modules/network/src/overlay.rs:2250`) |
 
 Why these numbers. The largest burst queued for one tunnel client at once: `roomler` holds at most 256 frames for the server (`WS_OUT_CHANNEL_DEPTH`,
 `agents/roomler-cli/src/forward.rs:62`), so at most 256 forward requests go out

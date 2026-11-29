@@ -8,6 +8,9 @@ use super::base::{BaseDao, DaoError, DaoResult, PaginatedResult, PaginationParam
 
 pub struct TunnelClientDao {
     pub base: BaseDao<TunnelClient>,
+    /// The same rows, read on the primary: an overlay join's check of its
+    /// owner after its write ([`Self::find_any_in_tenant_on_the_primary`]).
+    on_the_primary: BaseDao<TunnelClient>,
 }
 
 /// Which tunnel-client row a re-enrollment may write (#3328). The enroll
@@ -51,6 +54,7 @@ impl TunnelClientDao {
     pub fn new(db: &Database) -> Self {
         Self {
             base: BaseDao::new(db, TunnelClient::COLLECTION),
+            on_the_primary: BaseDao::on_the_primary(db, TunnelClient::COLLECTION),
         }
     }
 
@@ -371,6 +375,26 @@ impl TunnelClientDao {
             .await
     }
 
+    /// [`Self::find_any_in_tenant`], read on the primary whatever the
+    /// connection string prefers. For an overlay join's check of its owner
+    /// after its write (#4674): it reads the row as the primary holds it, so a
+    /// removal that tombstoned the row before the read is seen, and it must see
+    /// a tombstone to release the node the join wrote. The agent's reader is
+    /// `AgentDao::find_any_in_tenant_on_the_primary`.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an overlay join's check after its write releases its node when its tunnel client was removed"
+    )]
+    pub async fn find_any_in_tenant_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+        client_id: ObjectId,
+    ) -> DaoResult<TunnelClient> {
+        self.on_the_primary
+            .find_any_by_id_in_tenant(tenant_id, client_id)
+            .await
+    }
+
     /// The filter every ADMIN-driven setter below writes through: this row,
     /// in this tenant, and LIVE (#1829). The routes look the client up live
     /// first; this closes the window between that read and the write, and
@@ -480,5 +504,53 @@ impl TunnelClientDao {
                 },
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mongodb::{
+        Client,
+        options::{ReadPreference, SelectionCriteria},
+    };
+
+    use super::*;
+
+    /// An overlay join's check after its write reads its tunnel client's row
+    /// on the primary whatever the connection string prefers (#4674), while
+    /// every other reader keeps the handle's preference. The driver connects
+    /// lazily: no server is needed to read where a handle reads.
+    #[tokio::test]
+    async fn a_join_check_reads_its_tunnel_client_on_the_primary() {
+        let client = Client::with_uri_str(
+            "mongodb://127.0.0.1:9/?readPreference=secondaryPreferred&w=majority",
+        )
+        .await
+        .unwrap();
+        let clients = TunnelClientDao::new(&client.database("tunnel_client_reads"));
+
+        // The control: the shared handle prefers a secondary, as the
+        // connection string says.
+        assert!(
+            matches!(
+                clients.base.collection().selection_criteria(),
+                Some(SelectionCriteria::ReadPreference(
+                    ReadPreference::SecondaryPreferred { .. }
+                ))
+            ),
+            "the shared handle reads {:?}",
+            clients.base.collection().selection_criteria()
+        );
+
+        let check = clients.on_the_primary.collection();
+        assert_eq!(check.name(), TunnelClient::COLLECTION);
+        assert!(
+            matches!(
+                check.selection_criteria(),
+                Some(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+            ),
+            "the check reads {:?}",
+            check.selection_criteria()
+        );
     }
 }
