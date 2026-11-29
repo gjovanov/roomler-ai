@@ -2,7 +2,7 @@
 
 Every enrolled device and every `roomler` tunnel client holds a long-lived credential the server issued. This page is what each one is, how it stays alive without hands on the machine (FR-103), and how it ends.
 
-> **The short version.** A device's agent token lives a year. The device renews it itself, 180 days early. A device that was off across its expiry renews within a 90-day grace when it comes back. Removing a device ends every token it was ever given, even if the same machine enrolls again and revives the row, and the revived row starts from a new device's settings (#3627). A device connected at its removal is told at once and stops (#2267).
+> **The short version.** A device's agent token lives a year. The device renews it itself, 180 days early. A device that was off across its expiry renews within a 90-day grace when it comes back. Removing a device ends every token it was ever given, even if the same machine enrolls again and revives the row, and the revived row starts from a new device's settings (#3627). A device connected at its removal is told at once and stops (#2267), and the server ends its control socket within 5 s (#4670).
 
 ## 1. The credentials
 
@@ -146,11 +146,15 @@ A holder that cannot do its part stops the enrollment with a 503 and the row sta
 
 The server logs each revive: `enroll: a removed device enrolled again and starts from a new device's settings`, with the previous owner and the names (never the values) of the grants the removed device still held.
 
-### A connected device is told at once (#2267)
+### A connected device is told at once, and its socket ends within 5 s (#2267, #4670)
 
-A removal ends with a **kick**, run on the pod the request landed on and, through the control channel, on the pod that holds the device's socket (`kick`, `crates/modules/fleet/src/removal.rs:96`). It takes the device out of the hub and queues `rc:goodbye AgentDeleted` on its socket (`Hub::kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1324`). The daemon stops on it exactly as it does when a connection is refused: it closes its peers, raises the needs-attention sentinel, drops any exit-node routes and exits 7 (`agents/roomlerd/src/signaling.rs:1486`).
+A removal ends with a **kick**, run on the pod the request landed on and, through the control channel, on the pod that holds the device's socket (`kick`, `crates/modules/fleet/src/removal.rs:98`). It takes the device out of the hub and queues `rc:goodbye AgentDeleted` on its socket (`Hub::kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1345`). The daemon stops on it exactly as it does when a connection is refused: it closes its peers, raises the needs-attention sentinel, drops any exit-node routes and exits 7 (`agents/roomlerd/src/signaling.rs:1486`).
 
-Before #2267 the kick only took the device out of the hub. The device kept its socket and heard nothing. It learned of its removal at its next connection, after a network change or a pod roll, and on a stable network that could take days. Nothing could be done through that socket, because every action re-checks the row, but the device's own status read "connected" throughout.
+Before #2267 the kick took the device out of the hub, with no goodbye.
+
+Told or not, the server ends the device's control socket within 5 s of the kick, on the pod that holds it (#4670). The kick arms that connection's own cancel to fire 5 s on (`REMOVED_CLOSE_WITHIN`, `crates/modules/fleet/src/hub.rs:424`). In that time the pump delivers what the connection had queued and then the goodbye. When the cancel fires, the read loop leaves with `cause=cancelled by=removed` ([`real-time.md`](real-time.md#how-an-agent-socket-ended-3517)) and the socket's teardown runs, as at any other end of the socket. A daemon that stops on the goodbye has closed the socket by then, and the cancel finds a connection that has already ended.
+
+The teardown ends the device's tunnel sessions (network's `closing`, `crates/modules/network/src/agent_socket.rs:255`). Each session the device opened ends at once, and its exit is told to close the QUIC connection ([`tunnels.md`](tunnels.md#a-session-the-server-ends-itself-closes-its-quic-connection-at-the-exit-4542)). Each session that targets the device ends as well, and its client is told: at once, or after `rc.tunnel_grace_secs` when that is set (`terminate_sessions_targeting_agent`, `crates/modules/network/src/tunnel.rs:2629`). The kick took the hub entry out, so the teardown writes no `Offline`, releases no presence and runs no overlay leave, as for any connection whose entry another took out: the row and the overlay lease went with the removal. The timer holds that one connection's cancel, so a connection the device opens later, after a re-enrollment, is never its to end.
 
 ```mermaid
 sequenceDiagram
@@ -162,9 +166,11 @@ sequenceDiagram
     P->>P: the holders (the overlay lease), then the row
     P->>P: kick: out of this pod's hub
     P->>Q: control channel: kick {agent_id, goodbye}
+    Q->>Q: kick: out of the hub, the connection's end set 5 s on
     Q->>D: rc:goodbye AgentDeleted, behind what was queued before
     D->>D: peers closed, sentinel, exit-node routes dropped, exit 7
-    D-->>Q: the socket closes
+    Q--xD: within 5 s of the kick, the socket ends
+    Q->>Q: teardown: the device's tunnel sessions end, their other sides told
 ```
 
 | Removal | Is the device told? | Why |
@@ -172,7 +178,11 @@ sequenceDiagram
 | the admin's `DELETE …/agent/{id}` | yes | |
 | the ephemeral reaper | yes | |
 | an organization's archive | yes | before #2267 the archive did not even take the device out of the hub (`crates/modules/fleet/src/tenant_hooks.rs:50`) |
-| an ephemeral device's own unenroll | **no** | it is already shutting down, and a goodbye racing that clean stop would turn it into exit 7 (`tells_the_device`, `crates/modules/fleet/src/removal.rs:111`) |
+| an ephemeral device's own unenroll | **no** | it is already shutting down, and a goodbye racing that clean stop would turn it into exit 7 (`tells_the_device`, `crates/modules/fleet/src/removal.rs:113`) |
+
+Whichever the removal, the device's socket ends within 5 s of the kick.
+
+The cells. On paused time: `a_kick_ends_the_removed_connection_once_its_bound_passes` (`crates/modules/fleet/src/hub.rs:7937`, for each kick outcome that finds a connection), `a_kick_that_finds_no_connection_ends_nothing` (`:7961`), `the_goodbye_is_queued_before_the_removed_connection_ends` (`:7976`), `a_kick_ends_only_the_connection_it_removed` (`:7995`) and `the_kick_control_event_ends_the_removed_connection_once_its_bound_passes` (`:8013`). On real servers: one cell for each row of the table and for the switch, the goodbye heard first where the device is told and then the socket's end within the bound (`crates/tests/src/agent_removal_tests.rs:122`, `:150`, `:179`, `:212`, `:238`), and `a_re_enrolled_devices_new_connection_is_served_past_the_removals_bound` (`:284`). Then `a_removal_ends_the_devices_tunnel_sessions_within_its_bound` (`crates/tests/src/tunnel_tests.rs:1826`): the sessions the device opened end, and each exit is told to close its QUIC connection.
 
 What happens after exit 7 depends on how the daemon is installed. The device stays down until it is re-enrolled, and on some installs it needs a hand to start again. `roomlerd re-enroll` ends by naming the right step for the install it runs on, and so does the removal's needs-attention sentinel (`Install`, `agents/roomlerd/src/service.rs`; #2293):
 
@@ -201,7 +211,7 @@ A first `roomlerd enroll` ends the same way, by naming the step that connects th
 
 `roomlerd run` is named last, for a host without the package.
 
-> ⚠️ Linux's "start it again" is not new. Before #2267 the same exit happened at the device's next connection, so a remove → `re-enroll` sequence kept running without a start only while the socket happened to stay up between the two steps.
+> ⚠️ On Linux a remove → `re-enroll` sequence needs a start, as the table of what follows exit 7 says: the removal ends the daemon with exit 7, and neither unit starts it again.
 
 > ⚠️ A device is told only on a socket it holds. One that is offline at its removal hears it at its next connection, as before.
 
@@ -212,7 +222,7 @@ A first `roomlerd enroll` ends the same way, by naming the step that connects th
 | server | `rc.token_renewal` (`ROOMLER__RC__TOKEN_RENEWAL`) | on | both renew routes answer 404; devices keep the token they have |
 | server | `rc.token_generation_check` | on | the generation is not compared; removal no longer ends earlier tokens |
 | server | `rc.agent_token_ttl_secs` | one year | test knob: the TTL tokens are minted with. Prod is never shortened |
-| server | `rc.removal_goodbye` (`ROOMLER__RC__REMOVAL_GOODBYE`) | on | a removal's kick only takes the device out of the hub, and a connected device keeps its socket until something else drops it, as before #2267 |
+| server | `rc.removal_goodbye` (`ROOMLER__RC__REMOVAL_GOODBYE`) | on | the device is not told at the kick. Its socket still ends within 5 s of the kick, and the device hears of its removal at its next connection, which is refused |
 | device | `ROOMLERD_TOKEN_RENEWAL=0` | on | no renewal and no adopting a token from the file: the token it started with, as before FR-103 |
 | device | `ROOMLERD_TOKEN_RENEW_BEFORE_DAYS=N` | unset | renew exactly *N* days before expiry (testing) |
 

@@ -57,6 +57,12 @@
 //!   originating agent (its device removed), the teardown's terminate carries
 //!   `close_connection: true`.
 //!
+//! * `a_removal_ends_the_devices_tunnel_sessions_within_its_bound` (#4670) —
+//!   the server ends a removed device's control socket within its bound, and
+//!   the socket's teardown ends every tunnel session the device holds: each
+//!   exit of a session it opened is told `close_connection: true`, and the
+//!   client of a session it is the exit of is told the session ended.
+//!
 //! * `the_exits_frames_reach_its_sessions_client_and_again_after_it_reconnects`
 //!   (#4608) — one frame of each kind the server relays from a session's exit
 //!   reaches the session's client, and again from the exit's next control
@@ -109,6 +115,7 @@
 use crate::fixtures::test_app::TestApp;
 use crate::tunnel_policy_permission_tests::{Ws as TunnelWs, connect_tunnel_client};
 use futures::{SinkExt, StreamExt};
+use roomler_ai_mod_fleet::hub::REMOVED_CLOSE_WITHIN;
 use roomlerd::config::AgentConfig;
 use roomlerd::encode::EncoderPreference;
 use roomlerd::tunnel::client_mgr::TunnelClientHub;
@@ -1778,6 +1785,104 @@ async fn an_exit_is_asked_to_close_the_connection_of_a_session_the_server_ends()
         torn["close_connection"],
         json!(true),
         "a session the server ends asks the exit to close the connection: {torn}"
+    );
+}
+
+/// The `rc:tunnel.terminate` frames `ws` hears for `sessions` until each has
+/// one or `deadline` passes, by session id. Other frames are skipped.
+async fn terminates_by(
+    ws: &mut AgentWs,
+    sessions: &[&str],
+    deadline: tokio::time::Instant,
+) -> std::collections::HashMap<String, Value> {
+    let mut heard = std::collections::HashMap::new();
+    while heard.len() < sessions.len() {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left, ws.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&text)
+                    && v["t"] == "rc:tunnel.terminate"
+                    && let Some(sid) = v["session_id"].as_str()
+                    && sessions.contains(&sid)
+                {
+                    heard.insert(sid.to_string(), v);
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+        }
+    }
+    heard
+}
+
+/// #4670 — a removal ends the device's control socket within its bound, and
+/// the socket's teardown ends every tunnel session the device holds. Each exit
+/// of a session the device opened is told `rc:tunnel.terminate` with
+/// `close_connection: true`, and the client of a session the device is the
+/// exit of is told its session ended.
+#[tokio::test]
+async fn a_removal_ends_the_devices_tunnel_sessions_within_its_bound() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4670-ends").await;
+    let (a_id, a_tok) = enroll_agent(&app, &seeded, "mach-4670-A", "removed-A").await;
+    let (b_id, b_tok) = enroll_agent(&app, &seeded, "mach-4670-B", "exit-B").await;
+    let (c_id, c_tok) = enroll_agent(&app, &seeded, "mach-4670-C", "exit-C").await;
+    let mut a_ws = connect_agent_ws(&app, &a_tok, "removed-A").await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    let mut c_ws = connect_agent_ws(&app, &c_tok, "exit-C").await;
+    for id in [&a_id, &b_id, &c_id] {
+        wait_agent_online(&app, &seeded, id).await;
+    }
+    let hello = json!({
+        "t": "rc:tunnel.hello",
+        "role": "client",
+        "version": "0.3.0",
+        "supported_transports": ["webrtc-dc-v1"],
+    });
+    send_frame(&mut a_ws, hello.clone()).await;
+    send_frame(&mut b_ws, hello).await;
+    let to_b = open_tunnel_from(&mut a_ws, &b_id).await;
+    let to_c = open_tunnel_from(&mut a_ws, &c_id).await;
+    // And one that B opens to A: A is that session's exit.
+    let from_b = open_tunnel_from(&mut b_ws, &a_id).await;
+
+    let resp = app
+        .auth_delete(
+            &format!("/api/tenant/{}/agent/{}", seeded.tenant_id, a_id),
+            &seeded.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "the removal itself");
+    let deadline = tokio::time::Instant::now() + REMOVED_CLOSE_WITHIN + Duration::from_secs(3);
+    assert!(
+        read_until(&mut a_ws, "rc:goodbye").await.is_some(),
+        "the removed device is told"
+    );
+
+    let at_c = terminates_by(&mut c_ws, &[to_c.as_str()], deadline).await;
+    let at_b = terminates_by(&mut b_ws, &[to_b.as_str(), from_b.as_str()], deadline).await;
+    for (exit, heard, session) in [("C", &at_c, &to_c), ("B", &at_b, &to_b)] {
+        let told = heard.get(session).unwrap_or_else(|| {
+            panic!(
+                "exit {exit} is told within the bound that the session {session} the \
+                 removed device opened ended; heard {heard:?}"
+            )
+        });
+        assert_eq!(
+            told["close_connection"],
+            json!(true),
+            "exit {exit} is asked to close the session's connection: {told}"
+        );
+    }
+    assert!(
+        at_b.contains_key(&from_b),
+        "the client of a session the removed device is the exit of is told it ended \
+         within the bound; heard {at_b:?}"
     );
 }
 
