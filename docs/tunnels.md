@@ -1119,7 +1119,7 @@ of them shown red on the code before them:
 The two #1754 sections free the per-session *peer* when a session ends. They do
 not free a *flow* still live at that moment — and that is the same leak again,
 one layer in. A `webrtc-dc-v1` session torn down mid-flow left the flow's
-[`run_flow`](../crates/tunnel-core/src/forward.rs) `forward.rs:581` hanging
+[`run_flow`](../crates/tunnel-core/src/forward.rs) `forward.rs:603` hanging
 **forever** on both ends: `pump_dc_to_tcp` ends only when its mailbox closes,
 and the one sender lives in the DC's `on_message` closure that the flow's own
 `dc: Arc<RTCDataChannel>` keeps alive; `pump_tcp_to_dc` ends only on a `read`
@@ -1132,8 +1132,8 @@ getting no EOF.
 
 **The rule: when a WebRTC-DC session ends, its live flows end — both halves,
 promptly.** A session-scoped cancellation —
-[`FlowCanceller`](../crates/tunnel-core/src/forward.rs) `forward.rs:508` →
-[`FlowCancel`] `forward.rs:536` — is handed to every `run_flow`, which `select`s
+[`FlowCanceller`](../crates/tunnel-core/src/forward.rs) `forward.rs:530` →
+[`FlowCancel`] `forward.rs:558` — is handed to every `run_flow`, which `select`s
 it against its two pumps. When it fires both pumps are aborted: dropping each
 pump's `TcpStream` half closes the local socket in **both** directions (the app
 or the dst sees EOF/RST, no CLOSE-WAIT), and `run_flow` returns, releasing this
@@ -1235,7 +1235,7 @@ sequenceDiagram
 
 A `SessionLink` (`agents/roomlerd/src/tunnel/quic_peer.rs:87`) holds a `Weak` to the
 connection and the stop every flow runs under (`run_flow_quic_until`,
-`crates/tunnel-core/src/forward.rs:777`, for TCP; a `select` for UDP,
+`crates/tunnel-core/src/forward.rs:801`, for TCP; a `select` for UDP,
 `agents/roomlerd/src/tunnel/acceptor.rs:519`), so a kept link holds no socket. A
 forward still waiting for its stream (`take_flow`,
 `agents/roomlerd/src/tunnel/quic_peer.rs:595` and `:608`) returns when the session
