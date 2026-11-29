@@ -47,10 +47,14 @@
 //! enrollments ([`splice_current`]: the same server host, tenant and agent
 //! id), made durable first. Root keeps a spliced config again, `record.json`
 //! last ([`keep_again`]); on a Mac an older release converted, the person's
-//! own process writes theirs (`refresh-legacy`). With
-//! `ROOMLERD_ONE_ROW_SPLICE=0`, a revert that would splice is refused before
-//! anything changes. The undo gives the same splice, from root's file as it
-//! reads it before that file goes back.
+//! own process writes theirs (`refresh-legacy`). P2b: root writes the spliced
+//! config and its `record.json` in full to `next.json` before that keep and
+//! removes it after ([`keep_spliced`]), so a stop at any point of it leaves
+//! the person's folder with a `record.json` that parses or a complete
+//! `next.json`, and a revert run again puts `next.json` in place before
+//! anything else ([`put_next`]). With `ROOMLERD_ONE_ROW_SPLICE=0`, a revert
+//! that would splice is refused before anything changes. The undo gives the
+//! same splice, from root's file as it reads it before that file goes back.
 //!
 //! The command cannot delete a row: a device holds no user credential, and
 //! `POST /api/agent/self/unenroll` refuses a permanent row on purpose. A row it
@@ -113,6 +117,8 @@ pub const LOG: &str = "/var/log/roomler/one-row.log";
 /// FR-147 — the format of root's records. A self-update can land between a
 /// conversion and its revert, so a later release reads this one.
 pub const RECORD_FORMAT: u32 = 1;
+/// FR-155 P2b — the name of [`RootFile::Next`] in a person's folder.
+pub const NEXT_NAME: &str = "next.json";
 /// FR-147 — the section of the docs a refusal names where it prints no
 /// command, in the package's words (`packaging/macos/postinstall:259`).
 pub const INSTALL_DOC: &str =
@@ -131,6 +137,10 @@ pub enum RootFile {
     RootRecord,
     /// One of the files root keeps for a person, under their uid.
     Person { uid: u32, part: Part },
+    /// FR-155 P2b — [`NEXT_NAME`] under a person's uid ([`NextRecord`]): the
+    /// config and `record.json` a revert's step 2 keeps next, written in full
+    /// before that folder changes and removed once it holds them.
+    Next { uid: u32 },
     /// The command's own log.
     Log,
 }
@@ -170,6 +180,7 @@ pub fn root_path(file: RootFile) -> PathBuf {
         RootFile::Kept => kept_path(Path::new(ROOT_CONFIG)),
         RootFile::RootRecord => Path::new(RECORDS).join("root.json"),
         RootFile::Person { uid, part } => person_records(uid).join(part.name()),
+        RootFile::Next { uid } => person_records(uid).join(NEXT_NAME),
         RootFile::Log => PathBuf::from(LOG),
     }
 }
@@ -275,6 +286,20 @@ pub struct AfterRecord {
     pub v: u32,
     /// The sha256 `convert` reported for the config it wrote.
     pub config_sha256: Option<String>,
+}
+
+/// FR-155 P2b — `next.json`: what a revert's step 2 keeps of a person next,
+/// in full: the spliced config's text and the `record.json` that names it.
+/// Root writes it before it changes their folder and removes it once that
+/// folder holds both ([`keep_spliced`]), so every stop leaves the folder
+/// with a `record.json` that parses or this file complete. No `Debug`: the
+/// config holds tokens and keys.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NextRecord {
+    pub v: u32,
+    pub config: String,
+    pub record: PersonRecord,
 }
 
 /// One account's half on this Mac, as its own `read` child reported it. FR-147:
@@ -2178,6 +2203,10 @@ pub fn revert_digest(r: &Revert) -> u64 {
             Back::Legacy => "legacy".hash(&mut h),
         }
     }
+    // FR-155 P2b — each `next.json` that goes in place first.
+    for n in &r.next {
+        (n.uid, sha256_hex(&n.bytes)).hash(&mut h);
+    }
     // FR-155 P2 — what each half takes of root's file as the plan read it:
     // root's file changed after the plan was said is another plan.
     for s in &r.splices {
@@ -2510,7 +2539,8 @@ fn rekeep<H: Host>(
 /// #4097, FR-155 P2 — the config root keeps of `uid` replaced by `config`, in
 /// [`rekeep`]'s order: `record.json` removed, then the config, the new config
 /// written, and `record` written last. `--revert`'s step 2 keeps a spliced
-/// config this way, so the check in [`give_back`] holds for its bytes.
+/// config this way, so the check in [`give_back`] holds for its bytes, and
+/// since P2b only between `next.json` written and removed ([`keep_spliced`]).
 fn keep_again<H: Host>(
     host: &mut H,
     uid: u32,
@@ -2524,6 +2554,36 @@ fn keep_again<H: Host>(
         host.write_root(file(Part::Config), bytes)?;
     }
     host.write_root(file(Part::Record), &json(record)?)
+}
+
+/// FR-155 P2b — a spliced config kept by `--revert`'s step 2 so that a stop
+/// at any point leaves `uid`'s folder with a `record.json` that parses or a
+/// complete `next.json`: `next.json` first, create-only, holding `config`
+/// and `record` in full; then [`keep_again`]; then `next.json` removed
+/// ([`put_next`]).
+fn keep_spliced<H: Host>(
+    host: &mut H,
+    uid: u32,
+    config: &[u8],
+    record: &PersonRecord,
+) -> Result<()> {
+    let next = NextRecord {
+        v: RECORD_FORMAT,
+        config: std::str::from_utf8(config)
+            .context("a spliced config is text")?
+            .to_string(),
+        record: record.clone(),
+    };
+    host.write_root(RootFile::Next { uid }, &json(&next)?)?;
+    put_next(host, uid, &next)
+}
+
+/// FR-155 P2b — what `next.json` holds, put in place in [`rekeep`]'s order
+/// ([`keep_again`]), and `next.json` removed only after `record.json` names
+/// its config.
+fn put_next<H: Host>(host: &mut H, uid: u32, next: &NextRecord) -> Result<()> {
+    keep_again(host, uid, Some(next.config.as_bytes()), &next.record)?;
+    host.remove_root(RootFile::Next { uid })
 }
 
 /// #4097 — the line a person kept again is said with.
@@ -3037,6 +3097,9 @@ pub struct Revert {
     /// release kept in their folder, so a revert without it is not complete.
     pub unread: Vec<(u32, String, String)>,
     pub console_uid: Option<u32>,
+    /// FR-155 P2b — each `next.json` an earlier revert's step 2 wrote and did
+    /// not remove, in uid order: put in place first, before any splice.
+    pub next: Vec<NextKeep>,
     /// FR-155 P2 — step 2: each half whose kept files take root's current
     /// credentials, in uid order, made durable before anything else changes.
     pub splices: Vec<Splice>,
@@ -3089,6 +3152,61 @@ impl std::fmt::Debug for Splice {
     }
 }
 
+/// FR-155 P2b — one person's `next.json`, as the plan read it.
+#[derive(Clone)]
+pub struct NextKeep {
+    pub uid: u32,
+    /// The account's name now, else the record's.
+    pub name: String,
+    /// The file's bytes, which the plan's digest covers.
+    pub bytes: Vec<u8>,
+    pub next: NextRecord,
+}
+
+/// Never the bytes: `next.json` holds tokens and keys.
+impl std::fmt::Debug for NextKeep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "NextKeep {{ uid: {}, name: {:?}, {} bytes }}",
+            self.uid,
+            self.name,
+            self.bytes.len()
+        )
+    }
+}
+
+/// FR-155 P2b — `uid`'s `next.json` as read: a keep an earlier revert's step
+/// 2 began, whose record names `uid` and whose config is the one that record
+/// names. Anything else refuses the revert before anything changes: the file
+/// may hold that person's config in full, so root keeps it. The line asks
+/// whether a later release wrote it only where this release cannot read it.
+fn next_of(uid: u32, bytes: &[u8]) -> Result<NextRecord> {
+    let refused = |why: &str, unreadable: bool| {
+        let then = if unreadable {
+            ": a later release wrote it?"
+        } else {
+            "."
+        };
+        anyhow::anyhow!(
+            "{RECORDS}/{uid}/{NEXT_NAME} {why}{then} It may hold uid {uid}'s config in full, so it \
+             stays. Nothing has changed"
+        )
+    };
+    let next =
+        serde_json::from_slice::<NextRecord>(bytes).map_err(|_| refused("does not parse", true))?;
+    if next.v != RECORD_FORMAT || next.record.v != RECORD_FORMAT {
+        return Err(refused("is of another format", true));
+    }
+    if next.record.uid != uid {
+        return Err(refused("names another uid", false));
+    }
+    if !next.record.config.matches(Some(next.config.as_bytes())) {
+        return Err(refused("does not hold the config its record names", false));
+    }
+    Ok(next)
+}
+
 impl Revert {
     /// Nothing to put back or clear: only people whose process gave no answer.
     fn only_unread(&self) -> bool {
@@ -3115,13 +3233,29 @@ pub async fn revert_plan<H: Host>(host: &mut H) -> Result<Option<Revert>> {
     };
     let mut records = Vec::new();
     let mut unfinished = Vec::new();
+    // FR-155 P2b — `(uid, bytes, next)`: a keep an earlier revert's step 2
+    // began. Its record is that person's, whatever `record.json` says, so
+    // their folder is never taken for a Keep that never finished.
+    let mut nexts = Vec::new();
     let mut uids = host.record_uids()?;
     uids.sort_unstable();
     for uid in uids {
         let part = Part::Record;
-        let record = host
-            .read_root(RootFile::Person { uid, part })?
-            .and_then(|b| serde_json::from_slice::<PersonRecord>(&b).ok());
+        let next_record = match host.read_root(RootFile::Next { uid })? {
+            Some(bytes) => {
+                let next = next_of(uid, &bytes)?;
+                let record = next.record.clone();
+                nexts.push((uid, bytes, next));
+                Some(record)
+            }
+            None => None,
+        };
+        let record = match next_record {
+            Some(record) => Some(record),
+            None => host
+                .read_root(RootFile::Person { uid, part })?
+                .and_then(|b| serde_json::from_slice::<PersonRecord>(&b).ok()),
+        };
         match record {
             Some(record) if record.uid == uid => {
                 let after = host
@@ -3231,7 +3365,18 @@ pub async fn revert_plan<H: Host>(host: &mut H) -> Result<Option<Revert>> {
     let agent_loaded = bootstrap_after_revert(supervised, console_uid)
         .filter(|uid| people.iter().any(|p| p.uid == *uid))
         .is_some_and(|uid| host.agent_loaded(uid));
-    let (splices, splice_stop) = splice_plan(host, &people, &unread_records)?;
+    let next: Vec<NextKeep> = nexts
+        .into_iter()
+        .map(|(uid, bytes, next)| NextKeep {
+            uid,
+            name: host
+                .account(uid)
+                .map_or_else(|| next.record.name.clone(), |a| a.name),
+            bytes,
+            next,
+        })
+        .collect();
+    let (splices, splice_stop) = splice_plan(host, &people, &unread_records, &next)?;
     Ok(Some(Revert {
         root_kept,
         root_record,
@@ -3244,6 +3389,7 @@ pub async fn revert_plan<H: Host>(host: &mut H) -> Result<Option<Revert>> {
         strays,
         unread,
         console_uid,
+        next,
         splices,
         splice_stop,
     }))
@@ -3273,11 +3419,14 @@ enum Candidate<'a> {
 /// answered: they are root's. A record whose stored config is not the one
 /// `record.json` names is left to [`give_back`], which refuses it. The second
 /// value: the line that stops the revert before anything changes. Root's file
-/// is read only when there is a kept config to splice.
+/// is read only when there is a kept config to splice. P2b: where `next` holds
+/// a person's `next.json`, their stored config is the one it holds, which
+/// step 2 puts in place first.
 fn splice_plan<H: Host>(
     host: &H,
     people: &[RevertPerson],
     unread_records: &[(String, PersonRecord)],
+    next: &[NextKeep],
 ) -> Result<(Vec<Splice>, Option<String>)> {
     use crate::one_row_home::{Held, ReadError};
     let mut candidates = Vec::new();
@@ -3291,10 +3440,13 @@ fn splice_plan<H: Host>(
         .chain(unread_records.iter().map(|(name, r)| (name.as_str(), r)));
     for (name, record) in records {
         let uid = record.uid;
-        let stored = host.read_root(RootFile::Person {
-            uid,
-            part: Part::Config,
-        })?;
+        let stored = match next.iter().find(|n| n.uid == uid) {
+            Some(n) => Some(n.next.config.as_bytes().to_vec()),
+            None => host.read_root(RootFile::Person {
+                uid,
+                part: Part::Config,
+            })?,
+        };
         if let Some(stored) = stored
             && record.config.matches(Some(&stored))
         {
@@ -3503,6 +3655,14 @@ pub fn describe_revert(r: &Revert) -> Vec<String> {
             "{RECORDS}/{name} is removed: a temporary file an interrupted write left"
         ));
     }
+    // FR-155 P2b — step 2 begins with each keep an earlier revert began.
+    for n in &r.next {
+        out.push(format!(
+            "{} (uid {}): {RECORDS}/{}/{NEXT_NAME} goes in place first, by root: the config and \
+             record.json an earlier --revert wrote there in full before it stopped",
+            n.name, n.uid, n.uid
+        ));
+    }
     // FR-155 P2 — step 2, before root's kept file.
     for s in &r.splices {
         let into = match &s.how {
@@ -3686,8 +3846,22 @@ async fn give_back<H: Host>(
     Ok(plist_back)
 }
 
+/// FR-155 P2b — the line of a keep in `--revert`'s step 2 that did not
+/// finish, `what` naming whose config: what it leaves, and what a run again
+/// does with it.
+fn step_2_unfinished(what: &str, uid: u32, e: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{what} did not finish ({e:#}): root holds it complete in {RECORDS}/{uid}, in config.toml \
+         with its record.json or in {NEXT_NAME}, and {ROOT_CONFIG} and the config.toml in each \
+         person's home are as they were. `sudo roomlerd one-row --revert` again puts {NEXT_NAME} \
+         in place where it is there, gives each half root's credentials as {ROOT_CONFIG} holds \
+         them then, and goes on"
+    )
+}
+
 /// `--revert` (the spec's six steps), after FR-155 P2's splice made durable
-/// ([`Revert::splices`]): unfinished uid folders removed; root's
+/// ([`Revert::splices`], each `next.json` an earlier run left put in place
+/// before it, P2b's [`Revert::next`]): unfinished uid folders removed; root's
 /// file back first, as a copy of its kept bytes checked against `root.json`;
 /// each person in uid order, one who fails named and the others going on;
 /// the restart; then, only once it answered, the console person's LaunchAgent
@@ -3696,11 +3870,31 @@ async fn give_back<H: Host>(
 /// given back, and `root.json` and the kept copy if nobody failed.
 pub async fn revert<H: Host>(host: &mut H, r: &Revert) -> Result<()> {
     // FR-155 P2 — step 2, before anything else changes: each half's kept
-    // config with root's current credentials, made durable. Root keeps a
-    // spliced config again with `record.json` last ([`keep_again`]); an
-    // earlier release's conversion is spliced by the person's own process
-    // (`refresh-legacy`). One that fails stops the revert here, before root's
-    // kept file goes back, and a run again goes on from what is kept.
+    // config with root's current credentials, made durable. P2b: first each
+    // `next.json` an earlier run's step 2 left goes in place ([`put_next`]);
+    // then root keeps each spliced config with `next.json` written first and
+    // removed last ([`keep_spliced`]), so at every point the person's folder
+    // holds a `record.json` that parses or a complete `next.json`. An earlier
+    // release's conversion is spliced by the person's own process
+    // (`refresh-legacy`), which writes that file in full or not at all. One
+    // that fails stops the revert here, before root's kept file goes back,
+    // and a run again goes on from what is kept.
+    for n in &r.next {
+        put_next(host, n.uid, &n.next).map_err(|e| {
+            step_2_unfinished(
+                &format!(
+                    "putting {}'s config in place from {RECORDS}/{}/{NEXT_NAME}",
+                    n.name, n.uid
+                ),
+                n.uid,
+                &e,
+            )
+        })?;
+        host.say(&format!(
+            "put in place: {}'s config and record.json from {RECORDS}/{}/{NEXT_NAME}",
+            n.name, n.uid
+        ));
+    }
     let (release, at) = written_by();
     let mut people = r.people.clone();
     let mut refreshed = Vec::new();
@@ -3718,11 +3912,14 @@ pub async fn revert<H: Host>(host: &mut H, r: &Revert) -> Result<()> {
                     at: at.clone(),
                     ..(**record).clone()
                 };
-                keep_again(host, s.uid, Some(config.as_slice()), &kept).with_context(|| {
-                    format!(
-                        "keeping {}'s config with root's current credentials: nothing more has \
-                         changed, and `sudo roomlerd one-row --revert` tries again",
-                        s.name
+                keep_spliced(host, s.uid, config, &kept).map_err(|e| {
+                    step_2_unfinished(
+                        &format!(
+                            "keeping {}'s config with root's current credentials",
+                            s.name
+                        ),
+                        s.uid,
+                        &e,
                     )
                 })?;
                 // What `give_back` checks root's stored files against.
@@ -3737,9 +3934,12 @@ pub async fn revert<H: Host>(host: &mut H, r: &Revert) -> Result<()> {
             SpliceHow::Legacy { account, stdin } => {
                 if let Err(f) = ask(host, account, Verb::RefreshLegacy, stdin).await {
                     bail!(
-                        "{}'s config.toml.{KEPT_EXT} did not take root's current credentials: \
-                         {}. Nothing more has changed; `sudo roomlerd one-row --revert` tries \
-                         again",
+                        "{}'s config.toml.{KEPT_EXT} did not take root's current credentials \
+                         ({}): their own process writes that file in full or not at all, so it \
+                         holds the credentials it held or root's current ones, and \
+                         {ROOT_CONFIG} and the config.toml in each person's home are as they \
+                         were. `sudo roomlerd one-row --revert` again gives each half root's \
+                         credentials as {ROOT_CONFIG} holds them then, and goes on",
                         s.name,
                         f.why
                     );
@@ -4453,7 +4653,7 @@ mod mac {
             let path = root_path(file);
             match file {
                 RootFile::RootRecord => private_dir(Path::new(RECORDS))?,
-                RootFile::Person { uid, .. } => {
+                RootFile::Person { uid, .. } | RootFile::Next { uid } => {
                     private_dir(Path::new(RECORDS))?;
                     private_dir(&person_records(uid))?;
                 }
@@ -5628,17 +5828,19 @@ mod tests {
                 .root
                 .keys()
                 .filter_map(|f| match f {
-                    RootFile::Person { uid, .. } => Some(*uid),
+                    RootFile::Person { uid, .. } | RootFile::Next { uid } => Some(*uid),
                     _ => None,
                 })
                 .collect();
+            uids.sort_unstable();
             uids.dedup();
             Ok(uids)
         }
         fn remove_records_of(&mut self, uid: u32) -> Result<()> {
             self.effect(|| format!("remove records {uid}"))?;
-            self.root
-                .retain(|f, _| !matches!(f, RootFile::Person { uid: u, .. } if *u == uid));
+            self.root.retain(|f, _| {
+                !matches!(f, RootFile::Person { uid: u, .. } | RootFile::Next { uid: u } if *u == uid)
+            });
             self.calls.push(format!("remove records {uid}"));
             Ok(())
         }
@@ -7711,6 +7913,110 @@ mod tests {
         }
     }
 
+    /// FR-155 P2b — a revert that stopped inside casey's keep left their
+    /// `next.json`: the plan says it goes in place first, before root's kept
+    /// file goes back, and the run says it put it in place.
+    #[tokio::test]
+    async fn the_plan_says_the_next_json_it_puts_in_place_first() {
+        let next = RootFile::Next { uid: 501 };
+        let (mut mac, at) = stopped_at(3).await;
+        assert!(
+            mac.root.contains_key(&next),
+            "stopped at {at}: casey's next.json is there"
+        );
+        let plan = revert_plan(&mut mac)
+            .await
+            .unwrap()
+            .expect("a revert to run");
+        let lines = describe_revert(&plan);
+        let first = lines
+            .iter()
+            .position(|l| {
+                l == "casey (uid 501): /etc/roomler/one-row/501/next.json goes in place first, by \
+                      root: the config and record.json an earlier --revert wrote there in full \
+                      before it stopped"
+            })
+            .unwrap_or_else(|| panic!("the plan names casey's next.json: {lines:#?}"));
+        let kept = lines
+            .iter()
+            .position(|l| l.ends_with("goes back over /etc/roomler/config.toml"))
+            .expect("root's kept file goes back");
+        assert!(first < kept, "{lines:#?}");
+        mac.said.clear();
+        revert_now(&mut mac).await.unwrap();
+        assert!(
+            mac.said.iter().any(|l| l
+                == "put in place: casey's config and record.json from \
+                    /etc/roomler/one-row/501/next.json"),
+            "{:#?}",
+            mac.said
+        );
+        assert!(!mac.root.contains_key(&next), "{:?}", mac.calls);
+    }
+
+    /// FR-155 P2b — a `next.json` that does not parse, is of another format,
+    /// names another uid, or does not hold the config its record names, with
+    /// casey's `record.json` beside it or not: the revert is refused before
+    /// anything changes, its line names the file and says it stays, and root
+    /// keeps it. The line asks whether a later release wrote the file only
+    /// where this release cannot read it.
+    #[tokio::test]
+    async fn a_next_json_that_does_not_hold_its_config_refuses_the_revert_and_stays() {
+        let next = RootFile::Next { uid: 501 };
+        // A stop at effect 2 leaves `record.json` beside it; at 3, not.
+        for n in [2, 3] {
+            let (mac, at) = stopped_at(n).await;
+            let complete: NextRecord = serde_json::from_slice(&mac.root[&next]).unwrap();
+            let edited = |edit: &dyn Fn(&mut NextRecord)| {
+                let mut k = complete.clone();
+                edit(&mut k);
+                json(&k).unwrap()
+            };
+            for (why, bytes) in [
+                ("does not parse", b"{\"v\": 1, \"config\": ".to_vec()),
+                ("is of another format", edited(&|k| k.v = RECORD_FORMAT + 1)),
+                ("names another uid", edited(&|k| k.record.uid = 502)),
+                (
+                    "does not hold the config its record names",
+                    edited(&|k| k.config.push_str("# more\n")),
+                ),
+            ] {
+                let (mut mac, _) = stopped_at(n).await;
+                mac.root.insert(next, bytes.clone());
+                let before = mac.files();
+                mac.calls.clear();
+                let line = format!("{:#}", revert_now(&mut mac).await.unwrap_err());
+                for want in [
+                    format!("/etc/roomler/one-row/501/next.json {why}"),
+                    "It may hold uid 501's config in full, so it stays. Nothing has changed"
+                        .to_string(),
+                ] {
+                    assert!(
+                        line.contains(&want),
+                        "stopped at {at}, {why}: {want:?}: {line}"
+                    );
+                }
+                assert_eq!(
+                    line.contains("a later release wrote it?"),
+                    matches!(why, "does not parse" | "is of another format"),
+                    "stopped at {at}, {why}: a later release is asked about only for a file this \
+                     one cannot read: {line}"
+                );
+                assert_eq!(
+                    mac.files(),
+                    before,
+                    "stopped at {at}, {why}: nothing changes"
+                );
+                assert!(!mac.wrote(), "stopped at {at}, {why}: {:?}", mac.calls);
+                assert_eq!(
+                    mac.root.get(&next),
+                    Some(&bytes),
+                    "stopped at {at}, {why}: it stays"
+                );
+            }
+        }
+    }
+
     /// T19: a `convert` that fails, answers nothing a parent can read, answers
     /// as another account, or never answers: the undo runs. #4097: one that
     /// refused before any change (exit 3) is not put back.
@@ -8932,6 +9238,7 @@ mod tests {
             strays: Vec::new(),
             unread: Vec::new(),
             console_uid: Some(501),
+            next: Vec::new(),
             splices: Vec::new(),
             splice_stop: None,
         };
@@ -8969,6 +9276,28 @@ mod tests {
         let mut r5 = r.clone();
         r5.splices.push(spliced(b"two"));
         assert_ne!(revert_digest(&r4), revert_digest(&r5));
+        // FR-155 P2b — so is each `next.json` that goes in place first.
+        let next = |bytes: &[u8]| {
+            let SpliceHow::Record { record, .. } = spliced(b"kept").how else {
+                unreachable!("a record's splice")
+            };
+            NextKeep {
+                uid: 501,
+                name: "casey".to_string(),
+                bytes: bytes.to_vec(),
+                next: NextRecord {
+                    v: RECORD_FORMAT,
+                    config: "kept".to_string(),
+                    record: *record,
+                },
+            }
+        };
+        let mut r6 = r.clone();
+        r6.next.push(next(b"one"));
+        assert_ne!(revert_digest(&r), revert_digest(&r6));
+        let mut r7 = r.clone();
+        r7.next.push(next(b"two"));
+        assert_ne!(revert_digest(&r6), revert_digest(&r7));
     }
 
     #[test]
@@ -9087,6 +9416,7 @@ mod tests {
         ];
         for uid in [501, 0, u32::MAX] {
             every.extend(Part::ALL.map(|part| RootFile::Person { uid, part }));
+            every.push(RootFile::Next { uid });
         }
         for file in every {
             let path = root_path(file);
