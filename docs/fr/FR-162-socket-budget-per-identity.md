@@ -1,7 +1,7 @@
 # FR-162: An identity holds a bounded number of sockets on a pod, and its newest one is always let in
 
-**Issue:** [#4686](https://github.com/gjovanov/roomler-ai/issues/4686) · **Status:** claimed 2026-11-29. Nothing is
-built. P0 counts first, and no budget acts before its week of counts is read.
+**Issue:** [#4686](https://github.com/gjovanov/roomler-ai/issues/4686) · **Status:** P0 is built and on master (2026-11-29,
+#4693), at level `shadow`: it counts, and ends no socket. No budget acts before its week of counts is read.
 **Builds on:** [FR-69](FR-69-modular-monolith.md) (one mechanism in the core, a policy with each role's owner)
 **Related:** [FR-22](FR-22-time-to-first-frame.md) Part 5 (a daemon's second socket at a network change),
 [FR-138](FR-138-the-session-outlives-its-control-socket.md) (what a device's hello claims back),
