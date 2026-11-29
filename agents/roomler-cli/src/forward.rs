@@ -44,7 +44,7 @@ use tokio_tungstenite::tungstenite::http::{HeaderValue, header};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async, tungstenite, tungstenite::Message,
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use tunnel_core::driver::{SessionOutcome, SessionParams, Target, run_tunnel_session};
 use tunnel_core::signaling_link::{TunnelSignalingSink, TunnelSignalingSource};
 use tunnel_core::transport::TRANSPORT_WEBRTC_DC_V1;
@@ -157,7 +157,8 @@ impl TunnelSignalingSource for WsSource {
     }
 }
 
-/// `roomler forward` — one static local→remote TCP forward.
+/// `roomler forward` — one static local→remote TCP forward. A refusal that
+/// cannot heal ends the process ([`end_on_refusal`], #4639).
 pub async fn run(
     cfg: TunnelConfig,
     agent_hex: &str,
@@ -166,20 +167,34 @@ pub async fn run(
     transport: TransportPref,
 ) -> Result<()> {
     let (host, port) = parse_remote(remote)?;
-    run_forward(
+    let ended = run_forward(
         cfg,
         agent_hex,
         local,
         Target::Static { host, port },
         transport,
     )
-    .await
+    .await;
+    end_on_refusal(ended)
 }
 
 /// `roomler socks5` — the userspace-mode SOCKS5 proxy. Same transport +
 /// server policy + agent allowlist as a static forward; the destination is taken
-/// from each connection's SOCKS5 CONNECT instead of a fixed `--remote`.
+/// from each connection's SOCKS5 CONNECT instead of a fixed `--remote`. A
+/// refusal that cannot heal ends the process ([`end_on_refusal`], #4639).
 pub async fn run_socks5(
+    cfg: TunnelConfig,
+    agent_hex: &str,
+    local: u16,
+    transport: TransportPref,
+) -> Result<()> {
+    end_on_refusal(run_agent_proxy(cfg, agent_hex, local, transport).await)
+}
+
+/// One device's SOCKS5 proxy: `roomler socks5 --agent`, and each of the mesh's
+/// per-device proxies (`mesh::get_or_spawn_proxy`). It hands a refusal that
+/// cannot heal back to its caller, which decides what that ends.
+pub(crate) async fn run_agent_proxy(
     cfg: TunnelConfig,
     agent_hex: &str,
     local: u16,
@@ -189,10 +204,8 @@ pub async fn run_socks5(
 }
 
 /// Shared driver for `forward` (static target) and `socks5` (per-connection
-/// target). Runs sessions in an **auto-reconnect loop**: each session serves
-/// local TCP connections until its WS control channel drops (idle-reap by a WS
-/// proxy / corp VPN, a network blip, a VPN reconnect), then re-establishes with
-/// backoff. Ctrl-C kills the process, which ends the loop.
+/// target): sessions in an **auto-reconnect loop** ([`reconnect`]). It returns
+/// a setup error, or a refusal that cannot heal (#4639), and nothing else.
 async fn run_forward(
     cfg: TunnelConfig,
     agent_hex: &str,
@@ -212,14 +225,35 @@ async fn run_forward(
         "roomler forward starting"
     );
 
+    Err(reconnect(|| run_one_session(&cfg, agent_id, local, &target, transport)).await)
+}
+
+/// The auto-reconnect loop, apart from what one attempt is (the seam its tests
+/// drive): each session serves local TCP connections until its WS control
+/// channel drops (idle-reap by a WS proxy / corp VPN, a network blip, a VPN
+/// reconnect), then re-establishes with backoff. Ctrl-C kills the process,
+/// which ends the loop. #4639: a refusal that cannot heal
+/// ([`tunnel_core::refusal::refused_for_good`]) ends it too, and is returned.
+async fn reconnect<F, Fut>(mut attempt: F) -> anyhow::Error
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     let mut backoff = RECONNECT_BACKOFF_MIN;
     loop {
-        match run_one_session(&cfg, agent_id, local, &target, transport).await {
+        match attempt().await {
             // A session that established then dropped resets the backoff so the
             // reconnect is near-instant; a repeated setup failure grows it.
             Ok(()) => {
                 info!("tunnel session ended; reconnecting");
                 backoff = RECONNECT_BACKOFF_MIN;
+            }
+            // #4639 — the server said no for good: the next dial would hear
+            // the same answer, every backoff tick, forever.
+            Err(e) if tunnel_core::refusal::refused_for_good(&e).is_some() => {
+                let error = format!("{e:#}");
+                error!(%error, "tunnel session refused for good; not dialling again");
+                return e;
             }
             Err(e) => {
                 warn!(%e, backoff_s = backoff.as_secs(), "tunnel session failed; retrying");
@@ -230,10 +264,54 @@ async fn run_forward(
     }
 }
 
+/// #4639 — the exit status of `roomler forward` and `roomler socks5` when the
+/// server refused them for good. It is the daemon's own status for a row the
+/// server removed (`roomlerd`'s `AGENT_DELETED_EXIT_CODE`, which a test there
+/// pins it to), so a service unit that runs either names it as the daemon's
+/// units do, `RestartPreventExitStatus=7`, and is not restarted against a
+/// server that already said no. Every other failure exits 1, and a forward
+/// that runs never ends by itself.
+pub const REFUSED_EXIT_CODE: i32 = 7;
+
+/// `ended`, unless it is a refusal that cannot heal (#4639): then the process
+/// ends here, its last line on stderr saying what was refused and the way
+/// back, with [`REFUSED_EXIT_CODE`].
+fn end_on_refusal(ended: Result<()>) -> Result<()> {
+    if let Err(e) = &ended
+        && let Some(refused) = tunnel_core::refusal::refused_for_good(e)
+    {
+        exit_refused(e, refused);
+    }
+    ended
+}
+
+/// End the process on a refusal that cannot heal: [`refused_line`] on stderr,
+/// then [`REFUSED_EXIT_CODE`].
+pub(crate) fn exit_refused(e: &anyhow::Error, refused: tunnel_core::refusal::Refused) -> ! {
+    eprintln!("{}", refused_line(e, refused));
+    std::process::exit(REFUSED_EXIT_CODE)
+}
+
+/// The last line of a client the server refused for good: the refusal, and
+/// the way back.
+fn refused_line(e: &anyhow::Error, refused: tunnel_core::refusal::Refused) -> String {
+    let way_back = match refused {
+        tunnel_core::refusal::Refused::Origin => {
+            "The server no longer admits this tunnel client: re-enrol it (`roomler enroll`), \
+             or have an admin lift its quarantine, then run this command again."
+        }
+        tunnel_core::refusal::Refused::Target => {
+            "The device belongs to another org than this tunnel client: name a device of its \
+             org, or enrol a tunnel client into the device's org (`roomler enroll`)."
+        }
+    };
+    format!("roomler: refused for good, not dialling again: {e:#}. {way_back}")
+}
+
 /// One session attempt: request the preferred transport (Auto → QUIC →
 /// WebRTC-DC fallback) and serve local TCP connections until the control
 /// channel drops. Returns `Ok(())` when a session ran and ended (→ reconnect),
-/// `Err` on a setup failure (→ backoff + retry).
+/// `Err` on a setup failure (→ backoff + retry) or a refusal that cannot heal (→ end, #4639).
 async fn run_one_session(
     cfg: &TunnelConfig,
     agent_id: ObjectId,
@@ -774,5 +852,144 @@ mod tests {
         assert_eq!(tenant_id_from_jwt(&jwt2), None);
         // Not a JWT at all.
         assert_eq!(tenant_id_from_jwt("hello"), None);
+    }
+
+    /// #4639 — a refusal that cannot heal ends the reconnect loop after the
+    /// one attempt that met it, and the loop hands that refusal back.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_that_cannot_heal_ends_the_reconnect_loop_after_one_attempt() {
+        use tunnel_core::refusal::{OpenRefusal, Refused, refused_for_good};
+        let cells = [
+            (
+                OpenRefusal::Revoked {
+                    reason: "tunnel-client row was deleted or quarantined; re-enrol to revive"
+                        .into(),
+                },
+                Refused::Origin,
+            ),
+            (
+                OpenRefusal::Error {
+                    code: "origin_revoked".into(),
+                    message: "tunnel client has been deleted".into(),
+                },
+                Refused::Origin,
+            ),
+            (
+                OpenRefusal::Error {
+                    code: "cross_tenant".into(),
+                    message: "device belongs to a different tenant".into(),
+                },
+                Refused::Target,
+            ),
+        ];
+        for (refusal, want) in cells {
+            let mut attempts = 0u32;
+            let ended = tokio::time::timeout(
+                Duration::from_secs(3600),
+                reconnect(|| {
+                    attempts += 1;
+                    let refusal = refusal.clone();
+                    async move { Err(refusal.into()) }
+                }),
+            )
+            .await
+            .expect("a refusal that cannot heal ends the loop; it never dials again");
+            assert_eq!(attempts, 1, "{refusal}");
+            assert_eq!(refused_for_good(&ended), Some(want), "{ended:#}");
+            assert_eq!(format!("{ended:#}"), refusal.to_string());
+        }
+    }
+
+    /// #4639 — every other error keeps the retry and its backoff: a lost link,
+    /// a code the classifier does not name, a pod that does not hold the
+    /// device, a TLS error that says `Revoked`, then a session that ran (which
+    /// resets the backoff), and only then the refusal that ends the loop.
+    #[tokio::test(start_paused = true)]
+    async fn a_retryable_error_keeps_the_reconnect_loop_dialling() {
+        use tunnel_core::refusal::{OpenRefusal, Refused, refused_for_good};
+        let open_error = |code: &str, message: &str| -> anyhow::Error {
+            OpenRefusal::Error {
+                code: code.into(),
+                message: message.into(),
+            }
+            .into()
+        };
+        let mut script = vec![
+            Err(anyhow::anyhow!("WS closed before rc:tunnel.opened")),
+            Err(open_error(
+                "origin_unavailable",
+                "originating device is quarantined or deleted",
+            )),
+            Err(open_error(
+                "agent_on_other_pod",
+                "device is homed on another pod; re-dial and retry",
+            )),
+            Err(anyhow::anyhow!("invalid peer certificate: Revoked")
+                .context("WS connect to wss://roomler.invalid/ws")),
+            Ok(()),
+            Err(open_error(
+                "origin_revoked",
+                "tunnel client has been deleted",
+            )),
+        ]
+        .into_iter();
+        let mut attempts = 0u32;
+        let started = tokio::time::Instant::now();
+        let ended = reconnect(|| {
+            attempts += 1;
+            let next = script.next().expect("the loop dialled past its script");
+            async move { next }
+        })
+        .await;
+        assert_eq!(attempts, 6);
+        assert_eq!(refused_for_good(&ended), Some(Refused::Origin));
+        // The ladder slept 1, 2, 4 and 8 s after the four failures, then 1 s
+        // after the session that ran: today's backoff, step for step.
+        assert_eq!(started.elapsed(), Duration::from_secs(16));
+    }
+
+    /// #4639 — the last line names the refusal and the way back, for what
+    /// each refusal refused; the exit status is the one the docs name.
+    #[test]
+    fn the_last_line_of_a_refused_client_names_the_refusal_and_the_way_back() {
+        use tunnel_core::refusal::{OpenRefusal, Refused};
+        let revoked: anyhow::Error = OpenRefusal::Revoked {
+            reason: "tunnel-client row was deleted or quarantined; re-enrol to revive".into(),
+        }
+        .into();
+        assert_eq!(
+            refused_line(&revoked, Refused::Origin),
+            "roomler: refused for good, not dialling again: tunnel revoked by server during \
+             open: tunnel-client row was deleted or quarantined; re-enrol to revive. The server \
+             no longer admits this tunnel client: re-enrol it (`roomler enroll`), or have an \
+             admin lift its quarantine, then run this command again."
+        );
+        let cross: anyhow::Error = OpenRefusal::Error {
+            code: "cross_tenant".into(),
+            message: "device belongs to a different tenant".into(),
+        }
+        .into();
+        assert_eq!(
+            refused_line(&cross, Refused::Target),
+            "roomler: refused for good, not dialling again: server error during tunnel.open: \
+             cross_tenant: device belongs to a different tenant. The device belongs to another \
+             org than this tunnel client: name a device of its org, or enrol a tunnel client \
+             into the device's org (`roomler enroll`)."
+        );
+        assert_eq!(REFUSED_EXIT_CODE, 7);
+    }
+
+    /// #4639 — any other end of the command is handed back as it was, to exit
+    /// as it always did.
+    #[test]
+    fn an_end_that_is_not_a_refusal_is_handed_back_unchanged() {
+        let ended = end_on_refusal(Err(anyhow::anyhow!(
+            "--agent must be a 24-hex ObjectId, got x"
+        )));
+        assert_eq!(
+            format!("{:#}", ended.expect_err("an error stays an error")),
+            "--agent must be a 24-hex ObjectId, got x"
+        );
+        assert!(end_on_refusal(Ok(())).is_ok());
     }
 }

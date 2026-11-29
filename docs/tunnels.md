@@ -1920,13 +1920,72 @@ never a lookup failure.
 | the client's HTTP routes, `POST /api/tunnel-client/renew` and `GET /api/tunnel-client/agents` | the request's | 401 with the rule's reason | 500; a row that does not exist is 401 `no such tunnel client` | `accepted_tunnel_client`, `crates/modules/network/src/routes/tunnel.rs:600` |
 
 The rule's reasons are `tunnel client has been deleted`, `tunnel client is
-quarantined`, `tunnel client is unenrolled` and the generation test's own. The open's
-two codes follow the one client that sorts open errors, roomlerd's flow supervisor
-(`permanent_session_error`, `agents/roomlerd/src/tunnel/client_mgr.rs:1764`): an
-error that names `revoked` or `cross_tenant` is permanent and any other is retried,
-so `origin_revoked` reads as permanent and `origin_lookup_failed` as a retry.
-`roomler forward` and `roomler socks5`, which hold a tunnel-client socket, retry every
-error, and their next dial meets the upgrade.
+quarantined`, `tunnel client is unenrolled` and the generation test's own. Every tunnel
+client reads the open's two codes through one classifier, by the code and never by an
+error's text ([below](#a-refusal-that-cannot-heal-ends-the-client-4639)):
+`origin_revoked` is a refusal that cannot heal, and `origin_lookup_failed`, like every
+code the classifier does not name, is retried. `roomler forward` and `roomler socks5`,
+which hold a tunnel-client socket, end on `origin_revoked` and on the upgrade's
+`rc:tunnel.revoked`, so the first dial a removed client makes is its last.
+
+### A refusal that cannot heal ends the client (#4639)
+
+Every tunnel client sorts a refused open with ONE classifier, `refused_for_good`
+(`crates/tunnel-core/src/refusal.rs:89`): `roomler forward` and `roomler socks5` in
+their reconnect loop, and `roomlerd`'s flow supervisor. The driver returns the open's
+two typed answers as an `OpenRefusal` (`crates/tunnel-core/src/driver.rs:1026-1036`,
+`refusal.rs:36`), whose text is the text those errors always had, and the classifier
+finds one in the error's chain and compares its code with `==`. It never reads an
+error's text: a TLS error that says `Revoked`, a message that holds a code, or a code
+that only starts with one (`origin_revoked_x`) is a failure like any other, and is
+retried. So is every code the classifier does not name, so a server that answers with
+a new code never stops a client.
+
+| The open's answer | What it refused | `roomler forward`, `roomler socks5 --agent` | `roomler socks5` (the mesh) | `roomlerd`'s flow |
+|---|---|---|---|---|
+| `rc:tunnel.revoked`, the upgrade's goodbye before close 4003 | the client itself | ends, exit 7 | ends, exit 7 | never meets it: the frame carries no open nonce |
+| `rc:error` `origin_revoked` | the client's own row | ends, exit 7 | ends, exit 7 | stops for good |
+| `rc:error` `cross_tenant` | the device: it is in another org | ends, exit 7 | that device's proxy ends; the mesh serves on | stops for good |
+| any other code (`origin_unavailable`, `agent_unavailable`, `agent_on_other_pod`, `origin_lookup_failed`, one it does not know), a lost link, a timeout | nothing for good | retried: 1 s, doubling to 30 s, and 1 s again after a session that ran | retried, per device | retried on its ladder: 1 s to 30 s, sooner after a network change |
+
+A client removed while it holds a session hears `rc:tunnel.revoked` from the 60 s
+check ([one rule](#one-rule-admits-a-tunnel-client-4574)). That ends the session, not
+the process: the next dial meets the upgrade's goodbye, and that ends it.
+
+**The exit status.** `REFUSED_EXIT_CODE` is 7
+(`agents/roomler-cli/src/forward.rs:274`), the daemon's own status for a row the
+server removed (`AGENT_DELETED_EXIT_CODE`, `agents/roomlerd/src/watchdog.rs:121`); a
+daemon cell pins the two together
+(`a_refused_tunnel_client_exits_with_the_status_of_a_removed_row`,
+`agents/roomlerd/src/tunnel/client_mgr.rs:2928`). A service unit that runs `roomler
+forward` names it the way the daemon's units do, `RestartPreventExitStatus=7`, and is
+not restarted against a server that already said no. Every other failure exits 1, and
+a forward that runs never ends by itself. The last line, on stderr, names the refusal
+and the way back (`refused_line`, `forward.rs:297`; the loop's refusal arm is `:253`,
+the process ends in `end_on_refusal`, `:279`):
+
+```text
+roomler: refused for good, not dialling again: tunnel revoked by server during open: tunnel-client row was deleted or quarantined; re-enrol to revive. The server no longer admits this tunnel client: re-enrol it (`roomler enroll`), or have an admin lift its quarantine, then run this command again.
+```
+
+The mesh (`roomler socks5` without `--agent`) runs one proxy per device it is asked
+for. A refusal of the client itself ends the process the same way; a refused device,
+a device id of another org named as the SOCKS host, ends that device's proxy only
+(`get_or_spawn_proxy`, `agents/roomler-cli/src/mesh.rs:394`).
+
+**The daemon's flow.** The supervisor's `Err` arm reads the classifier
+(`agents/roomlerd/src/tunnel/client_mgr.rs:1512`) where it read the error's text: a
+flow refused for good stops and reads refused, with the reason and no countdown
+(`failed` in `roomler flows`, `FAILED: <reason>` in `route ls`), and a declared route
+stays failed until `route enable` (`route_reconciler.rs:453`). Every other error keeps
+the flow's backoff.
+
+The cells: the classifier's in `crates/tunnel-core/src/refusal.rs` (among them
+`a_text_that_holds_revoked_is_not_a_refusal` and
+`a_code_that_only_starts_with_or_holds_a_permanent_code_is_retried`), the driver's
+`the_opens_refusals_leave_the_driver_typed` (`driver.rs:3516`), the reconnect loop's
+two in `forward.rs` (`:860`, `:908`), and the refused target's beside `publish_sink`'s
+tests in `client_mgr.rs` (`:2899`).
 
 ## How a tunnel client's presence is read (#4553)
 
@@ -2110,7 +2169,7 @@ cannot be siblings. (Before rc.454 the macOS `.pkg` shipped **no** CLI at all.) 
 | Verb | Purpose |
 |---|---|
 | `enroll --server --token --name` | Enroll this machine as a tunnel client |
-| `forward` / `socks5` | Open flows (above); `--transport auto\|quic\|webrtc`; `--daemon` hands ownership to `roomlerd` |
+| `forward` / `socks5` | Open flows (above); `--transport auto\|quic\|webrtc`; `--daemon` hands ownership to `roomlerd`; refused for good, they exit 7 ([#4639](#a-refusal-that-cannot-heal-ends-the-client-4639)) |
 | `route add/rm/ls/enable/disable/edit` | Declared routes |
 | `status` / `peers` / `flows` / `ping` (`--json`) | Live node state via LocalAPI |
 | `devices` | The devices this node's mesh can see, with display names, from the server (FR-84) |
