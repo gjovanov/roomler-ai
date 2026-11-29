@@ -1299,7 +1299,8 @@ pub struct EncodedPacket {
 
 /// FR-148 P4b-6 step 6d — the temporal-layer switch the VP9 pump owns and hands
 /// each libvpx encoder it builds, and what a discardable packet changes: the
-/// record's bit 1 and the shed arms' key-frame ask. Nothing turns it on yet.
+/// record's bit 1 and the shed arms' key-frame ask. Step 6e: only the lane's
+/// layering verdict turns it on, under `on`.
 #[cfg_attr(not(feature = "vp9-444"), allow(dead_code))]
 pub mod layering;
 
