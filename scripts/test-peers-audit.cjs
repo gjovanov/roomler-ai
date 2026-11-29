@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // test-peers-audit.cjs — #4611: every webrtc-rs peer a test builds gathers on loopback, and so
-// does production's session peer when a test drives it.
+// does production's session peer when a test drives it. #4631: so do the agent's tunnel peers.
 //
 // WHY THIS EXISTS
 //
@@ -35,6 +35,14 @@
 //      loopback (production's loops are given nothing, and gather on every interface).
 //   3. `AgentPeer::new(`: it is passed `Gather::LoopbackOnly`, or the function that calls it puts the
 //      session on a vnet with mDNS off through the L0 hook (`l0::set_setting_engine_hook`).
+//   4. `TunnelClientHub::new(`: the agent's tunnel client builds the offering peer of every webrtc
+//      flow it drives, and a hub built with `new` gives that peer every interface. A test builds its
+//      hub with `TunnelClientHub::new_with(.., Gather::LoopbackOnly)`; a `new_with(` not passed
+//      `Gather::LoopbackOnly` is a fault too (#4631).
+//   5. `TunnelPeer::new(`: outside tunnel-core's own tests it gathers on every interface. A tunnel
+//      peer a test builds itself is `TunnelPeer::new_with(.., Gather::LoopbackOnly)`, and an answerer
+//      `AgentTunnelPeer::accept_offer(.., Gather::LoopbackOnly)`; either one passed anything else is a
+//      fault (#4631).
 //
 //   What it cannot see: a peer built through an alias or a `use` of these paths, or an engine made in
 //   another file. Write a test's peers in the forms above.
@@ -324,7 +332,7 @@ function auditFile(rel, src) {
   const starts = lineStarts(src);
   const fns = fnItems(t);
   const faults = [];
-  const seen = { peers: 0, loops: 0, sessions: 0 };
+  const seen = { peers: 0, loops: 0, sessions: 0, hubs: 0, tunnels: 0 };
   // The function an offset sits in, from its `{` up to the offset, and where that text starts.
   const upTo = (off) => {
     let best = null;
@@ -333,6 +341,11 @@ function auditFile(rel, src) {
     return { text: t.slice(at, off), at, fn: best };
   };
   const fault = (off, rule, msg) => faults.push(`${rel}:${lineOf(starts, off)}: rule ${rule}: ${msg}`);
+  // Is `Gather::LoopbackOnly` among the arguments of the call whose `(` is at `open`?
+  const passesLoopback = (open) => {
+    const close = closing(t, open);
+    return LOOPBACK_ONLY.test(t.slice(open + 1, close < 0 ? t.length : close - 1));
+  };
 
   let m;
   const builders = /\bAPIBuilder::new\s*\(\s*\)/g;
@@ -402,18 +415,48 @@ function auditFile(rel, src) {
       );
     }
   }
+
+  const hubs = /\bTunnelClientHub::(new|new_with)\s*\(/g;
+  while ((m = hubs.exec(t))) {
+    seen.hubs++;
+    if (m[1] === 'new_with' && passesLoopback(hubs.lastIndex - 1)) continue;
+    fault(
+      m.index,
+      4,
+      m[1] === 'new'
+        ? 'a webrtc flow this hub drives builds its peer on every interface. ' +
+            'Build the hub with TunnelClientHub::new_with(.., Gather::LoopbackOnly).'
+        : 'a webrtc flow this hub drives builds its peer on every interface. Pass it Gather::LoopbackOnly.'
+    );
+  }
+
+  const tunnels = /\b(TunnelPeer::new|TunnelPeer::new_with|AgentTunnelPeer::accept_offer)\s*\(/g;
+  while ((m = tunnels.exec(t))) {
+    seen.tunnels++;
+    if (m[1] !== 'TunnelPeer::new' && passesLoopback(tunnels.lastIndex - 1)) continue;
+    fault(
+      m.index,
+      5,
+      m[1] === 'TunnelPeer::new'
+        ? "outside tunnel-core's own tests this tunnel peer gathers on every interface. " +
+            'Build it with TunnelPeer::new_with(.., Gather::LoopbackOnly).'
+        : 'this tunnel peer gathers on every interface. Pass it Gather::LoopbackOnly.'
+    );
+  }
   return { faults, seen };
 }
 
 function audit(root) {
   const faults = [];
-  const seen = { files: 0, peers: 0, loops: 0, sessions: 0 };
+  const seen = { files: 0, peers: 0, loops: 0, sessions: 0, hubs: 0, tunnels: 0 };
   for (const rel of testSources(root)) {
     const r = auditFile(rel, fs.readFileSync(path.join(root, rel), 'utf8'));
     seen.files++;
     seen.peers += r.seen.peers;
     seen.loops += r.seen.loops;
     seen.sessions += r.seen.sessions;
+    seen.hubs += r.seen.hubs;
+    seen.tunnels += r.seen.tunnels;
     faults.push(...r.faults);
   }
   return { faults, seen };
@@ -495,6 +538,40 @@ const CELLS = [
       '    let peer = AgentPeer::new(id, &[], tx, Gather::AllInterfaces).await;\n}\n',
   },
   {
+    name: "a tunnel client hub built with production's constructor (#4631)",
+    rel: 'crates/tests/src/planted_tests.rs',
+    rule: 4,
+    src: 'async fn agent() {\n    let hub = roomlerd::tunnel::client_mgr::TunnelClientHub::new("0.3.0-test".into());\n}\n',
+  },
+  {
+    name: 'a tunnel client hub asked for every interface',
+    rel: 'crates/tests/src/planted_tests.rs',
+    rule: 4,
+    src: 'fn hub() -> TunnelClientHub {\n    TunnelClientHub::new_with("test".into(), Gather::AllInterfaces)\n}\n',
+  },
+  {
+    name: "a tunnel peer built with tunnel-core's constructor, outside its tests",
+    rel: 'crates/tunnel-core/tests/planted.rs',
+    rule: 5,
+    src: 'async fn offer() {\n    let peer = TunnelPeer::new(vec![]).await.unwrap();\n}\n',
+  },
+  {
+    name: 'a tunnel peer asked for every interface',
+    rel: 'agents/roomler-cli/tests/planted.rs',
+    rule: 5,
+    src:
+      'async fn offer() {\n    let peer = tunnel_core::transport::webrtc_dc::TunnelPeer::new_with(\n' +
+      '        vec![],\n        Gather::AllInterfaces,\n    )\n    .await;\n}\n',
+  },
+  {
+    name: 'a tunnel answerer asked for every interface',
+    rel: 'crates/tests/src/planted_tests.rs',
+    rule: 5,
+    src:
+      'async fn answer() {\n    let (peer, sdp) =\n' +
+      '        AgentTunnelPeer::accept_offer(id, &offer, vec![], tx, reap_tx, Gather::AllInterfaces).await?;\n}\n',
+  },
+  {
     name: 'an engine confined in the function',
     rel: 'agents/roomlerd/tests/sound.rs',
     src:
@@ -554,6 +631,28 @@ const CELLS = [
       '    let peer = AgentPeer::new(id, &[], tx, Gather::AllInterfaces).await;\n}\n',
   },
   {
+    name: 'a tunnel client hub built for loopback',
+    rel: 'crates/tests/src/sound_tests.rs',
+    src:
+      'async fn agent() {\n    let hub = roomlerd::tunnel::client_mgr::TunnelClientHub::new_with(\n' +
+      '        "0.3.0-test".into(),\n        Gather::LoopbackOnly,\n    );\n}\n',
+  },
+  {
+    name: 'a tunnel peer built for loopback',
+    rel: 'crates/tunnel-core/tests/sound.rs',
+    src:
+      'async fn offer() {\n' +
+      '    let peer = TunnelPeer::new_with(vec![], webrtc_dc::Gather::LoopbackOnly).await.unwrap();\n}\n',
+  },
+  {
+    name: 'a tunnel answerer built for loopback',
+    rel: 'crates/tests/src/sound_tests.rs',
+    src:
+      'async fn answer() {\n    let (peer, sdp) = roomlerd::tunnel::peer::AgentTunnelPeer::accept_offer(\n' +
+      '        id,\n        &offer,\n        vec![],\n        tx,\n        reap_tx,\n        Gather::LoopbackOnly,\n' +
+      '    )\n    .await?;\n}\n',
+  },
+  {
     name: 'peers named in comments and strings, and one in a vendored crate',
     rel: 'agents/roomlerd/tests/sound.rs',
     extra: {
@@ -563,9 +662,11 @@ const CELLS = [
     src:
       '/// Built from `APIBuilder::new()`, as `signaling::run(` does.\n' +
       '/* AgentPeer::new( in a block comment /* nested */ */\n' +
+      '// A hub from `TunnelClientHub::new(`, and a peer from `TunnelPeer::new(`.\n' +
       'fn f() {\n    let s = "APIBuilder::new() in a string";\n' +
       "    let r = r#\"signaling::run( in a raw string\"#;\n    let c = '\"';\n" +
-      "    let l: &'static str = \"AgentPeer::new(\";\n}\n",
+      "    let l: &'static str = \"AgentPeer::new(\";\n" +
+      '    let h = "TunnelClientHub::new( and TunnelPeer::new( in a string";\n}\n',
   },
 ];
 
@@ -624,7 +725,8 @@ function main(argv) {
   for (const f of faults) console.log(f);
   console.log(
     `test-peers-audit: ${seen.files} test sources, ${seen.peers} peers built, ${seen.loops} agent loops run, ` +
-      `${seen.sessions} session peers built; ${faults.length} fault${faults.length === 1 ? '' : 's'}`
+      `${seen.sessions} session peers built, ${seen.hubs} tunnel hubs built, ${seen.tunnels} tunnel peers built; ` +
+      `${faults.length} fault${faults.length === 1 ? '' : 's'}`
   );
   return faults.length ? 1 : 0;
 }
