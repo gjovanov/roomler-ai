@@ -66,6 +66,16 @@
 //!   wall holds for an agent origin (a tenant-1 agent must not open a
 //!   tunnel to a tenant-2 agent).
 //!
+//! * `an_open_from_an_agent_origin_whose_row_is_refused_is_answered_origin_revoked`
+//!   (#4639) — step 3b asks fleet's rule for devices about the originating
+//!   device's own row: a row it refuses (quarantined, deleted, or both) while
+//!   the device's socket stays up is answered `rc:error` `origin_revoked` with
+//!   the rule's reason, and no session starts.
+//!
+//! * `an_open_from_an_agent_origin_whose_row_is_gone_is_answered_origin_lookup_failed`
+//!   (#4639) — a row that cannot be read, here gone outright, is answered
+//!   `origin_lookup_failed`, which every client retries, and no session starts.
+//!
 //! * `agent_daemon_originated_forward_reaches_target` (P3b-2 PR-C) — the
 //!   DAEMON consumer end-to-end: origin A's REAL signaling loop runs with a
 //!   `TunnelClientHub`, the test drives `create_forward` on it (the LocalAPI
@@ -1946,6 +1956,166 @@ async fn agent_tunnel_open_cross_tenant_rejected() {
         Some("cross_tenant"),
         "cross-tenant open must be refused with code=cross_tenant"
     );
+}
+
+/// What a test does to an originating device's row while the device's agent
+/// socket stays up. No removal runs, so no kick ends the socket.
+enum OriginRow {
+    /// `$set` these fields on the row.
+    Set(bson::Document),
+    /// Delete the row outright, as a temporary device's removal does.
+    Gone,
+}
+
+/// #4639 — an originating device of `seeded`'s org, online, whose row is then
+/// changed as `row` says: the answer to the `rc:tunnel.open` it sends next to
+/// `target_id` over its own agent socket ([`open_answer`]), and whether a
+/// session started for it (the by-origin index holds one, or a `peer_open` is
+/// audited for it).
+async fn open_from_an_origin_whose_row(
+    app: &TestApp,
+    seeded: &crate::fixtures::seed::SeededTenant,
+    target_id: &str,
+    name: &str,
+    row: OriginRow,
+) -> (Value, bool) {
+    use bson::{doc, oid::ObjectId};
+
+    let machine = format!("mach-4639-origin-{name}");
+    let (origin_id, token) = enroll_agent(app, seeded, &machine, name).await;
+    let oid = ObjectId::parse_str(&origin_id).unwrap();
+    let mut ws = connect_agent_ws(app, &token, name).await;
+    // Online: the upgrade admitted the socket, and the hub registered it.
+    wait_agent_online(app, seeded, &origin_id).await;
+    let agents = app.db.collection::<bson::Document>("agents");
+    match row {
+        OriginRow::Set(fields) => {
+            let changed = agents
+                .update_one(doc! { "_id": oid }, doc! { "$set": fields })
+                .await
+                .unwrap();
+            assert_eq!(changed.matched_count, 1, "{name}: the row is changed");
+        }
+        OriginRow::Gone => {
+            let deleted = agents.delete_one(doc! { "_id": oid }).await.unwrap();
+            assert_eq!(deleted.deleted_count, 1, "{name}: the row is deleted");
+        }
+    }
+    send_frame(
+        &mut ws,
+        json!({
+            "t": "rc:tunnel.open",
+            "agent_id": target_id,
+            "transport": "webrtc-dc-v1",
+        }),
+    )
+    .await;
+    let answer = open_answer(&mut ws).await;
+    let indexed = app
+        .state
+        .network()
+        .tunnel_sessions_by_origin_agent
+        .get(&oid)
+        .is_some_and(|sessions| !sessions.is_empty());
+    let audited = app
+        .db
+        .collection::<bson::Document>("tunnel_audit")
+        .count_documents(doc! { "origin_agent_id": oid, "kind": "peer_open" })
+        .await
+        .unwrap();
+    (answer, indexed || audited > 0)
+}
+
+/// #4639 — each `rc:tunnel.open` a device sends over its own agent socket asks
+/// fleet's rule for devices (`auth_agent::refusal_reason`) about the device's
+/// own row, at step 3b of the open, as a tunnel client's open asks the
+/// admission rule. A row the rule refuses while the socket stays up is answered
+/// `rc:error` with code `origin_revoked` and the rule's reason, and no session
+/// starts. One origin per refusal, each named by it; the rule reads the
+/// deletion before the status. A live origin's open opens
+/// (`agent_originates_tunnel_authorized_and_relayed_to_target`).
+#[tokio::test]
+async fn an_open_from_an_agent_origin_whose_row_is_refused_is_answered_origin_revoked() {
+    use crate::tunnel_policy_permission_tests::assert_no_problems;
+    use bson::doc;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4639-origin-refused").await;
+    // The device every open names: of the org, live and online.
+    let (target_id, target_token) =
+        enroll_agent(&app, &seeded, "mach-4639-refused-target", "target").await;
+    let _target = connect_agent_ws(&app, &target_token, "target").await;
+    wait_agent_online(&app, &seeded, &target_id).await;
+
+    let mut wrong = Vec::new();
+    for (name, fields, reason) in [
+        (
+            "Quarantined",
+            doc! { "status": "quarantined" },
+            "device is quarantined",
+        ),
+        // A tombstone that still reads `online`.
+        (
+            "Deleted",
+            doc! { "deleted_at": bson::DateTime::now() },
+            "device has been deleted",
+        ),
+        (
+            "DeletedQuarantined",
+            doc! { "deleted_at": bson::DateTime::now(), "status": "quarantined" },
+            "device has been deleted",
+        ),
+    ] {
+        let (answer, started) =
+            open_from_an_origin_whose_row(&app, &seeded, &target_id, name, OriginRow::Set(fields))
+                .await;
+        let told = (
+            answer["t"].as_str(),
+            answer["code"].as_str(),
+            answer["message"].as_str(),
+        );
+        if told != (Some("rc:error"), Some("origin_revoked"), Some(reason)) {
+            wrong.push(format!(
+                "{name}: wants rc:error origin_revoked with {reason:?}"
+            ));
+        }
+        if started {
+            wrong.push(format!("{name}: wants no session"));
+        }
+    }
+    assert_no_problems("an open whose origin's row is refused", &wrong);
+}
+
+/// #4639 — an originating device whose row cannot be read is answered
+/// `rc:error` with code `origin_lookup_failed`, which every client retries,
+/// and never `origin_revoked`, which ends a route: here the row is gone outright
+/// while the socket stays up, as a temporary device's is between its removal's
+/// delete and the kick. No session starts.
+#[tokio::test]
+async fn an_open_from_an_agent_origin_whose_row_is_gone_is_answered_origin_lookup_failed() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4639-origin-gone").await;
+    let (target_id, target_token) =
+        enroll_agent(&app, &seeded, "mach-4639-gone-target", "target").await;
+    let _target = connect_agent_ws(&app, &target_token, "target").await;
+    wait_agent_online(&app, &seeded, &target_id).await;
+
+    let (answer, started) =
+        open_from_an_origin_whose_row(&app, &seeded, &target_id, "Gone", OriginRow::Gone).await;
+    assert_eq!(
+        (
+            answer["t"].as_str(),
+            answer["code"].as_str(),
+            answer["message"].as_str(),
+        ),
+        (
+            Some("rc:error"),
+            Some("origin_lookup_failed"),
+            Some("originating device could not be read; retry the open"),
+        ),
+        "a row that cannot be read is retried, never refused for good"
+    );
+    assert!(!started, "no session starts");
 }
 
 /// Enroll an agent via the agent LIBRARY (returns a full `AgentConfig` pointed
