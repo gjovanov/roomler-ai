@@ -94,7 +94,9 @@ Delivery across pods: WS sessions are pod-local; chat, presence, and notificatio
 events fan out through Redis pub/sub so every pod pushes to its own sockets. Each pod's
 subscriber probes its own connection, so one that a lost Redis left deaf is found and subscribes
 again within a minute of Redis answering, losing the events in between (at-most-once)
-([multi-pod-scale-out.md](multi-pod-scale-out.md#the-subscriptions-3952)).
+([multi-pod-scale-out.md](multi-pod-scale-out.md#the-subscriptions-3952)). On the pod
+that holds a user socket, a delivery puts its message on that connection's queue and
+returns, and the connection's writer sends it (#4657, [below](#connection-hygiene)).
 
 ## User plane (browser)
 
@@ -111,7 +113,6 @@ JSON messages, `{"type": "...", ...}`.
 | `media:producer_pause` | FR-30 — the OWNER paused or resumed one of their producers (camera off, mic muted); the room is told as `media:producer_paused` |
 | `media:view` | FR-127 P1 — the viewer's WHOLE rendered set, `{ room_id, seq, video: [{ producer_id, w, h }] }`: the server resumes those video consumers and pauses the viewer's others; no reply |
 | `media:play_audio` / `media:stop_audio` | Bot/audio playback control |
-| `presence:update` | Presence state |
 | `ping` | Keepalive |
 
 **Server → client** (consumed by `ui/src/stores/ws.ts`)
@@ -1067,6 +1068,16 @@ A registration that a rotation ended closes with
   in two windows of 10 s, instead of trusting it for another keepalive. Beside
   that it dials a replacement socket, in shadow for now
   ([below](#the-control-socket-at-a-network-change-fr-22-part-5)).
+- Browser tabs keep one WSS socket each (`/ws` with no `role`). Each has its own
+  writer, with a bounded queue: a delivery puts its message on the queue and returns,
+  and the writer sends it (#4657, `crates/core/src/ws/writer.rs:290`). A full queue
+  (4,096 messages, or 16 MiB of queued messages: `crates/core/src/ws/writer.rs:79`, `:88`),
+  or a write past the 30 s send deadline (`crates/core/src/ws/writer.rs:55`), ends
+  that socket as a lost link. The server pings the socket every 30 s and ends one
+  that has delivered no frame for 90 s, as a lost link (#4600,
+  `crates/core/src/ws/writer.rs:31`, `:40`). The page sends its own `ping` every 30 s
+  (`ui/src/stores/ws.ts:181`) and dials again 3 s after any close (`:217`). Every
+  end of the socket runs its cleanup once (`crates/api/src/ws/handler.rs:324`).
 
 ### The control socket at a network change (FR-22 Part 5)
 
