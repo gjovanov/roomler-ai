@@ -475,6 +475,15 @@ The periodic check runs at a 1-hour interval, as #3429's AC7 read set it.
 Each lab cell's RED is read before its phase asks for its merge, and the GREEN after publication; each box below is
 ticked only with its log lines in the field log.
 
+Until a release newer than the candidate is published, no newer real package can be offered: an artifact carries
+its version inside its signed bytes (`agents/roomlerd/src/artifact_version.rs`, `verify_artifact_version`), so a package
+relabelled as newer is refused. A cell's feed is therefore a lab feed on the guest's loopback
+(`ROOMLERD_UPDATE_URL`) that offers a fake newer release whose package nothing serves. The gate's go-ahead reads as
+that download refused, followed by the early recheck. A hold reads as the gate's defer line. Nothing installs. P1
+changes what the gate counts, not the download or the install. The install of a real newer release over the
+candidate is read when the next release is published, from the fleet's own rollout and on a lab guest kept on the
+candidate, and is logged under the same box; a failure there reopens it.
+
 ## Phases
 
 Ship order: P1 first, since it is #4469's fix and the input every other phase reads; then P2, P3, P4 and P5. Each
@@ -485,7 +494,7 @@ rule.
 | Phase | What | Kill switch, or back-out | Status |
 |---|---|---|---|
 | P0 | this spec and its row in `docs/fr/README.md` | none | this pull request |
-| P1 | proven liveness: the keepalives and the read stamp, the connections' registry and its window; the flows' stamps, the process-wide list and the SOCKS front's counting copy; `Busy.tunnel_flows`, `LiveWorkInfo.tunnel_flows` and the helper's mapping; S1–S4, T1–T3, B1, U1, H1, L1 | `ROOMLERD_LIVE_WORK_PROOF=0` | PR [#4523](https://github.com/gjovanov/roomler-ai/pull/4523), not yet field-verified |
+| P1 | proven liveness: the keepalives and the read stamp, the connections' registry and its window; the flows' stamps, the process-wide list and the SOCKS front's counting copy; `Busy.tunnel_flows`, `LiveWorkInfo.tunnel_flows` and the helper's mapping; S1–S4, T1–T3, B1, U1, H1, L1 | `ROOMLERD_LIVE_WORK_PROOF=0` | merged 2026-11-28 ([#4523](https://github.com/gjovanov/roomler-ai/pull/4523), `05c2e6fdf`), not yet field-verified |
 | P1b | D4: #4457's hold retired or kept, once F1 is GREEN on Windows and Linux | the hold's own code, kept until then | — |
 | P2 | the push's deadline: the wire, the daemon's push arm, the wedge rule on every path and the cap, the Mac helper's deadline rule, the server's routes and the row's report, the dashboard; W1–W14 | `ROOMLERD_UPDATE_DEADLINE=0`; `rc.update_wait` | — |
 | P3 | the notice and the update end: the arm, the viewer's countdown and its retry rule, the host's surfaces, SSH's line and disconnect with the Windows carry's frame, the Mac's verb, the hub's `update` limit and its announcement; N1–N8 | `ROOMLERD_UPDATE_NOTICE=0`; `rc.update_end` | — |

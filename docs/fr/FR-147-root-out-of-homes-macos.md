@@ -278,7 +278,7 @@ the root half holds is refused too.
 
 One stop comes after the plan was said, from the person's own process (#4184). `convert` writes the new config as
 its `.prev` before it writes it as the config, both the way every write of the child goes (`RealFs::write`,
-`agents/roomlerd/src/one_row_home.rs:1872-1896`; `write_temp`, `:1746-1759`): a new temporary file in the folder,
+`agents/roomlerd/src/one_row_home.rs:1884-1908`; `write_temp`, `:1758-1771`): a new temporary file in the folder,
 `fsync`, then a `rename` over the name. A rename asks only for write on the folder, which `convert` checks before it
 changes anything, so a `.prev` the person may not write, one another account owns among them, is replaced. Where the
 name still cannot be replaced (a folder there, a file locked by a flag, a full disk), what is there may be an older
@@ -312,10 +312,10 @@ console or not, through `spawn_person` (`sweep_plan`, `sweep_run`, `one_row.rs:1
 in `/var/log/roomler/one-row.log`, `ask`'s, which quotes what the child said; a child that fails is its line, the
 next person goes on, and the next start asks again. Nothing is recorded. A daemon stop cancels the task, and a
 child it started ends by its own deadline, `CHILD_DEADLINE`, which every child arms as its first step (`end_by`,
-`one_row_home.rs:938`, `:1572`): the runtime's shutdown leaves a blocking task behind after 3 s (#2718), and with it the
+`one_row_home.rs:950`, `:1584`): the runtime's shutdown leaves a blocking task behind after 3 s (#2718), and with it the
 wait that would have stopped the child.
 
-**The child, in order** (`blank_prev`, `one_row_home.rs:1275`):
+**The child, in order** (`blank_prev`, `one_row_home.rs:1287`):
 
 | It finds | It does |
 |---|---|

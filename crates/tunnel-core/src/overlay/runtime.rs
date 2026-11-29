@@ -4094,9 +4094,9 @@ impl OverlayRuntime {
                 },
                 // Phase A — an authenticated inbound direct handshake initiation
                 // forwarded by a demux loop (a NAT'd client dialing our public
-                // endpoint, or a peer roaming to a new port). `pending()` when
-                // the public-direct tier is off, so this branch is inert on the
-                // fleet default.
+                // endpoint, or a peer roaming to a new port). Wired when a public-dial
+                // tier is on and the node has direct sockets (`direct_events`); srflx is
+                // on by default (`direct::srflx_enabled`), so this branch is live by default.
                 maybe_init = async {
                     match direct_events.as_mut() {
                         Some(rx) => rx.recv().await,
