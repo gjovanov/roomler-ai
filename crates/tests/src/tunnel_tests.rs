@@ -68,6 +68,11 @@
 //!   reaches the session's client, and again from the exit's next control
 //!   socket after it reconnects within `rc.tunnel_grace_secs`.
 //!
+//! * `a_tunnel_client_that_reads_stays_connected_while_the_exit_relays_to_it`
+//!   (#4662) — a tunnel client's own socket takes a burst of 768 frames from
+//!   a session's exit (256 flows, three frames each), in order, and one frame
+//!   of each relayed kind, and stays connected, its queue still registered.
+//!
 //! * `agent_tunnel_open_cross_tenant_rejected` (P3b-2) — the cross-tenant
 //!   wall holds for an agent origin (a tenant-1 agent must not open a
 //!   tunnel to a tenant-2 agent).
@@ -1241,6 +1246,124 @@ async fn a_new_open_ends_the_session_it_replaces() {
         Some(second.to_hex().as_str()),
         "the next terminate the exit is told is the held session's: {torn}"
     );
+}
+
+/// #4662 — a tunnel client that reads stays connected while its session's
+/// exit relays to it. A burst of 768 frames, 256 flows opened at once and each
+/// accepted, half-closed and closed (the flows' part of the burst the queue is
+/// sized for, `OUTBOUND_CAP`), reaches the client in the order the exit sent
+/// it; the socket is then still served, and its queue is still registered for
+/// the session and the overlay; and one frame of each kind the server relays
+/// reaches it too.
+#[tokio::test]
+async fn a_tunnel_client_that_reads_stays_connected_while_the_exit_relays_to_it() {
+    use bson::oid::ObjectId;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("tunnel-client-relays").await;
+    let network = app.state.network();
+    let (exit_id, exit_token) = enroll_agent(&app, &seeded, "mach-relays-exit", "exit").await;
+    let mut exit = connect_agent_ws(&app, &exit_token, "exit").await;
+    wait_agent_online(&app, &seeded, &exit_id).await;
+    let (client_id, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "mach-relays-client", "Reads").await;
+    let mut client = connect_tunnel_client(&app, &token).await;
+    send_frame(
+        &mut client,
+        json!({
+            "t": "rc:tunnel.open",
+            "agent_id": exit_id,
+            "transport": "webrtc-dc-v1",
+        }),
+    )
+    .await;
+    let opened = open_answer(&mut client).await;
+    assert_eq!(opened["t"], "rc:tunnel.opened", "the open opens: {opened}");
+    let session = opened["session_id"]
+        .as_str()
+        .expect("the session's id")
+        .to_owned();
+
+    // The exit relays the burst while the client reads it.
+    let burst: Vec<Value> = (0..256u64)
+        .flat_map(|flow| {
+            [
+                json!({
+                    "t": "rc:tunnel.tcp.accept",
+                    "session_id": session,
+                    "flow_id": flow,
+                    "dc_index": 1,
+                }),
+                json!({
+                    "t": "rc:tunnel.tcp.half_close",
+                    "session_id": session,
+                    "flow_id": flow,
+                    "direction": "dst_to_src",
+                }),
+                json!({
+                    "t": "rc:tunnel.tcp.closed",
+                    "session_id": session,
+                    "flow_id": flow,
+                    "reason": "eof",
+                }),
+            ]
+        })
+        .collect();
+    let sent: Vec<(String, u64)> = burst
+        .iter()
+        .map(|f| {
+            (
+                f["t"].as_str().unwrap().to_owned(),
+                f["flow_id"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let exit_relays = tokio::spawn(async move {
+        for frame in burst {
+            send_frame(&mut exit, frame).await;
+        }
+        exit
+    });
+    let mut read = Vec::new();
+    let until = tokio::time::Instant::now() + Duration::from_secs(30);
+    while read.len() < sent.len() {
+        match tokio::time::timeout_at(until, client.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+                if v["session_id"] == json!(session)
+                    && let (Some(name), Some(flow)) = (v["t"].as_str(), v["flow_id"].as_u64())
+                {
+                    read.push((name.to_owned(), flow));
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            other => panic!(
+                "the burst did not reach the client: {} of {} frames, then {other:?}",
+                read.len(),
+                sent.len()
+            ),
+        }
+    }
+    assert_eq!(
+        read, sent,
+        "every frame reaches the client, in the exit's order"
+    );
+    let mut exit = exit_relays.await.unwrap();
+    served_unrevoked(&mut client)
+        .await
+        .expect("the client's socket is still served");
+    let session_oid = ObjectId::parse_str(&session).unwrap();
+    let client_oid = ObjectId::parse_str(&client_id).unwrap();
+    assert!(
+        network.tunnel_clients_by_session.contains_key(&session_oid),
+        "the client's queue is still registered for the session"
+    );
+    assert!(
+        network.overlay_nodes_by_id.contains_key(&client_oid),
+        "the client's queue is still registered for the overlay"
+    );
+
+    exit_frames_reach_the_client(&mut exit, &mut client, &session, 1000).await;
 }
 
 #[tokio::test]

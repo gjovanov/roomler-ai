@@ -1900,7 +1900,7 @@ by the updater, where msiexec runs as LocalSystem, was not run. Each step now lo
 own log (`ServiceLogRole::Installer`, `crates/agent-core/src/logging.rs:134`). Since FR-145 P2
 a step writes it as the service writes its own: below `service-logs`, held by handle for the
 step's whole run and never reached through a link
-(`crates/agent-core/src/logging/held_logs.rs:298`). A link above `service-logs` sends the
+(`crates/agent-core/src/logging/held_logs.rs:302`). A link above `service-logs` sends the
 step's log to LocalSystem's profile instead, its first line naming the link (#3073). The steps:
 
 | Custom action | The verb | When it runs |
@@ -1991,7 +1991,7 @@ error chain in the file (`crates/agent-core/src/logging.rs:2215`); run with a co
 step shows what it always showed (`crates/agent-core/src/logging.rs:2245`). A daemon's `init`,
 run in a child with a log file and a console, leaves tracing at the default filter's own level,
 INFO, not TRACE (`crates/agent-core/src/logging.rs:2288`). The Windows lane runs the module
-beside `stderr_capture` (`.github/workflows/ci.yml:1980`). In `roomlerd`,
+beside `stderr_capture` (`.github/workflows/ci.yml:1989`). In `roomlerd`,
 `the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:8140`) and
 `a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:8173`)
 pin the role per command and the end line of a failure.
@@ -2326,7 +2326,7 @@ neither line: its CLI names itself after an install (`installed: roomler <v>`, `
 dash, bash 5 and bash 3.2 (macOS's `/bin/sh`), both bashes in POSIX mode, against stand-ins for the
 feed, the downloads, `sudo` and the daemon. It checks every line above, that no control byte but newline
 and tab reaches the output, and that each case runs the commands `scripts/install-sh-output-check.calls`
-records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3165-3176`).
+records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3174-3185`).
 Since #3931 it also runs every mode with every stand-in reading its stdin on every call, under dash
 with the script padded so that one of dash's 8 KiB reads ends inside the main block (from the
 `# ─── main ─` line to the end), and with the script cut short at sampled lines above the main block,
@@ -2385,7 +2385,7 @@ and with `set -o pipefail` (bash, zsh) the pipeline's status is curl's.
 
 The daemon's `.deb` has to start on a host with nothing on it: a bare server, a
 container, a cluster node. FFmpeg, libvpx and libva ride in the package, so
-`depends` is short (`agents/roomlerd/Cargo.toml:956`), and every name in it backs
+`depends` is short (`agents/roomlerd/Cargo.toml:958`), and every name in it backs
 a library the binary links directly:
 
 | `Depends` | Why it reads this way |
@@ -3006,8 +3006,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:7578`](../agents/roomlerd/src/signaling.rs#L7578)), built
-into the caps by one function ([`:7638`](../agents/roomlerd/src/signaling.rs#L7638)).
+`rc_*` floor ([`signaling.rs:7760`](../agents/roomlerd/src/signaling.rs#L7760)), built
+into the caps by one function ([`:7820`](../agents/roomlerd/src/signaling.rs#L7820)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
@@ -3971,7 +3971,7 @@ flowchart TD
 - **The recheck after a long control-socket outage waits too (#4245).** A
   daemon whose control socket comes back after an hour or more down checks for
   an update at once, for a push it may have missed while the socket was down
-  (`UPDATE_RECHECK_AFTER_DOWN`, `agents/roomlerd/src/signaling.rs:613`). That
+  (`UPDATE_RECHECK_AFTER_DOWN`, `agents/roomlerd/src/signaling.rs:675`). That
   check is the periodic one run early: the same gate, the same cooldown, and
   the same seven defers, so a recheck that defers spends one, and one at the
   cap installs anyway as the timer's would. Until #4245 it took the push's way
@@ -4322,9 +4322,9 @@ SIGPIPE, and the failed pipe read as "idle", as did a print that failed.
 container: a case for each reading, one where launchctl writes its answer in
 pieces, and a daemon that hangs on shutdown. CI's "macOS post-install roads"
 job runs it under the container's bash and again under bash 3.2, the version
-macOS ships (`--bash 3.2`, `.github/workflows/ci.yml:3163-3164`), and "macOS overlay
+macOS ships (`--bash 3.2`, `.github/workflows/ci.yml:3172-3173`), and "macOS overlay
 compile check" parses the script with a Mac's own `/bin/bash` (`bash -n`,
-`:1564-1569`).
+`:1573-1578`).
 
 **A helper that waits for live work reads `running` too** (FR-151). An install
 the helper did not start finds it so during a chain, and leaves it alone. The

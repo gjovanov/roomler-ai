@@ -824,12 +824,12 @@ fn finish_entry(state: &NetworkState, session_id: ObjectId, k: Kept, tell_exit: 
             .send_to_agent(k.exit.agent_id, exit_end_terminate(session_id));
     }
     if k.client.conn.is_some() {
-        let tx = state
+        let queue = state
             .tunnel_clients_by_session
             .get(&session_id)
             .map(|e| e.value().clone());
-        if let Some(tx) = tx {
-            let _ = tx.try_send(client_terminate(session_id));
+        if let Some(queue) = queue {
+            let _ = queue.send(client_terminate(session_id));
         }
     } else if k.live {
         spawn_close_audit(state, session_id, &k);
