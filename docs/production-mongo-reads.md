@@ -172,6 +172,7 @@ can prevent it:
 | `scripts/rtp-reach-read.cjs` | how far the RTP path reaches (`docs/encoders.md`, "Reading RTP's reach") | `scripts/prod-mongo-read.sh --mars --yes scripts/rtp-reach-read.cjs \| grep -o 'OUT .*'` |
 | `scripts/resource-watch-read.cjs` | FR-134's hourly handle lines (`docs/resource-watch.md` §3) | the same, with `scripts/resource-watch-read.cjs` |
 | `scripts/handover-shadow-read.cjs` | FR-22 P5a's hand-over records, read against the bar (§9) | the same, with `scripts/handover-shadow-read.cjs`. `--env HANDOVER_TENANT=HEX` narrows it to one org's devices |
+| `scripts/peer-close-census.cjs` | what a peer's close did, across the fleet: closes given up by a clock jump, and tunnel sweeps that held the control loop (§10) | the same, with `scripts/peer-close-census.cjs`. Paced and gated: `--env CLOSE_EXPLAIN=1` first, then one day, then the week |
 | `scripts/fr65-stall-census.sh` + `.cjs` | FR-65's stall census (`docs/stall-watch.md` §7) | `--mars --yes` ships the census and the runner in one `roomler ssh`. `--kubectl` hands the census to the runner (`scripts/fr65-stall-census.sh:93`) |
 | `scripts/rc-shadow-report.sh` + `.cjs` | FR-63's shadow report and its verdict: the flip criterion's agreement, and FR-148's under-drive clause (per class, spent ≤ 1.25 × shadow in ≥ 90 % of the clean windows at the class's gate, 2 Mbit/s direct and 0.5 Mbit/s constrained, over ≥ 20 sessions), whose thresholds were published on 2026-11-02, before the seven-day read (`docs/rate-control.md`) | the same shape (`scripts/rc-shadow-report.sh:142`) |
 | `scripts/fr97-caps-census.sh` | FR-97's capability words by OS | on mars. The aggregation goes to the runner on stdin with `--db` (`scripts/fr97-caps-census.sh:78`). It no longer reads the app's database URL, which holds the password, from `roomler2` |
@@ -350,7 +351,7 @@ printed `undefined` and NaN for it.
 |---|---|---|
 | Scope | one `--tenant` and exactly one `--agent`, and both ends of the window. With `--viewer-agent`, one more agent, the viewer's node, read for its /derp lines only, under `--viewer-tenant`'s org or else `--tenant`'s (a node uploads its lines under its primary enrollment). The wrapper refuses anything else, and `--json`, before it looks at the target: an option given twice, a `--viewer-agent` or `--viewer-tenant` that is not a 24-hex id, either one without `--timeline`, a `--viewer-tenant` without `--viewer-agent`, and a window end that is not `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS[.sss]]` with `Z` or `+HH:MM` (JavaScript would read a time without a zone in the zone of the machine running the read). The read checks the same, and refuses a viewer agent that is `--agent`, and every value bound for `--mars`'s remote command line is plain characters only | `scripts/rc-path-report.sh:176`, `:132`, `:187`, `:158`, `:179`, `:181`, `scripts/rc-path-timeline.cjs:1669` |
 | Window | at most 24 h from `--from` to `--to`. A longer day is read in parts | `scripts/rc-path-timeline.cjs:1682` |
-| Index | `tenant_id_1_agent_id_1_created_at_-1` (`crates/modules/fleet/src/lib.rs:924`), pinned with `hint`. Both leading keys are equalities, so the index serves the `$sort` on `created_at`. The viewer node's read is the same pipeline on its own org and agent, with the same hint, and `--explain` prints its plan apart | `scripts/rc-path-timeline.cjs:1527`, `:1718` |
+| Index | `tenant_id_1_agent_id_1_created_at_-1` (`crates/modules/fleet/src/lib.rs:925`), pinned with `hint`. Both leading keys are equalities, so the index serves the `$sort` on `created_at`. The viewer node's read is the same pipeline on its own org and agent, with the same hint, and `--explain` prints its plan apart | `scripts/rc-path-timeline.cjs:1527`, `:1718` |
 | Match | `tenant_id`, `agent_id`, and `created_at` from 10 min before the window to 10 min after it (a batch is stored after its lines). Each line's `ts` is then compared as a BSON Date. A line whose batch was stored outside that range, uploaded over 10 min late or stamped by a clock over 10 min fast, is not read and leaves no mark, so the report's header prints the range read (`batches read: stored … -> …`) | `scripts/rc-path-timeline.cjs:1478`, `:1492`, `:1340` |
 | Memory | `allowDiskUse: false`. After the match only streaming stages run (`$project` with `$filter`, `$unwind`, `$project`, `$limit`), with no `$group`. The second `$project` picks each line's fields by its kind, a `$switch` on its message, one row at a time; the viewer node's read keeps only the /derp kinds in both | `scripts/rc-path-timeline.cjs:1464`, `:1469` |
 | Time | `maxTimeMS` 240,000, each read | `scripts/rc-path-timeline.cjs:1527` |
@@ -485,7 +486,7 @@ flowchart LR
 
 **Which index a read is pinned to.** Every key before `created_at` is an equality of the
 match, so each index returns a day in store-time order and the `$sort` never blocks. All
-three are the fleet module's (`crates/modules/fleet/src/lib.rs:921`).
+three are the fleet module's (`crates/modules/fleet/src/lib.rs:922`).
 
 | The read | Its index |
 |---|---|
@@ -588,14 +589,185 @@ verdict over nothing. `the_reader_reads_the_record_the_daemon_writes`
 phrase starts the daemon's message, its field names are the record's in a line's order, and
 its three times are the rule's.
 
-**Self-tested, not rehearsed on a server, not run on production (2026-11-28).** The fold
-passes its checks on invented races: a wrong hand-over, a look too late for the bar's 15 s, a
-failed and a timed-out dial, one loop with four hand-overs in ten minutes, the window's edge
-at 634 s and 635 s, and an empty window. No fleet record exists before the release and the
-image that carry Part 5a. Before its first production read it runs once against a throwaway
+**Rehearsed on a server, and run on production once for its before side (2026-11-29).** The
+fold passes its checks on invented races: a wrong hand-over, a look too late for the bar's
+15 s, a failed and a timed-out dial, one loop with four hand-overs in ten minutes, the
+window's edge at 634 s and 635 s, and an empty window. A rehearsal against a throwaway
 `mongo:7` that holds the fleet module's indexes and the seed
-(`HANDOVER_URI=mongodb://127.0.0.1:PORT mongosh --nodb --quiet --file scripts/handover-shadow-read.cjs`):
-first with `HANDOVER_EXPLAIN=stats`, which must read an index scan on the pinned index and
-`blocking-sort none`, and then the read itself. The plan lines are checked against explains
-written by hand, in both shapes a server answers in. A real server's answer is first read at
-that rehearsal. On production the first run is `HANDOVER_EXPLAIN=1`.
+(`HANDOVER_URI=mongodb://127.0.0.1:PORT mongosh --nodb --quiet --file scripts/handover-shadow-read.cjs`)
+read an index scan on the pinned index and `blocking-sort none` in each of the four shapes
+of read, and its reads gave the seed's counts (25 checks). On production, before any release
+wrote the record: `HANDOVER_EXPLAIN=1` read `created_at_1` with no sort stage, and one day
+(2026-11-28) held 0 records, read in 313 ms. Both bars read `NO VERDICT (no hand-over)`. The
+7-day read against the bar waits for the release and the image that carry Part 5a. Give a
+hand-picked window both of its ends: the reader has no rest between its day queries, and a
+window given by its start alone gets one more short query for its tail.
+## 10. The close census: what a peer's close did, across the fleet
+
+A WebRTC peer's close that stalls, or that is given up, shows on no test host: it needs a path
+that died under a live peer, or a computer that slept with one. The fleet meets both every
+day, and every daemon uploads its lines with the batch's `agent_version` beside them.
+`scripts/peer-close-census.cjs` reads up to 8 days of those lines and answers three questions.
+The first two are asked of the builds before a fix and of the builds that carry it. The third
+can be asked only of the builds that carry its fix.
+
+| Question | The lines it reads | What it counts |
+|---|---|---|
+| **1. Was a close given up by a clock jump?** (#4593) A close has a 5 s budget and a 60 s ceiling. Awake, a session's two lines lie 55 s apart. Where the clock counts a sleep, both timers are spent while the computer sleeps, so the lines come together at the wake. Where the wake reads the ceiling first, the budget line is never written: the ceiling line stands alone, with its sweep's line right behind it | `peer close overran its budget`, `peer close did not finish within its ceiling`, and the line of a close that finished late | ceiling lines that ran their minute, and those a jump cut. On a build that counts the ceiling in 1 s steps: the closes that met a jump and still finished |
+| **2. Did a tunnel sweep hold the control loop?** (FR-22 P5-0, #4586) At a control connection's end the daemon closes that connection's tunnel peers. Before P5-0 the loop waited for each close in turn. Since then the closes run on tasks of their own | `torn down agent tunnel peers on ws disconnect`, and the same device's connection lines near it | slow sweeps that `held` the loop, those that left it `free`, and the waits that are by design: a shutdown, a goodbye, and the closes before a sleep |
+| **3. Did a connection end without its exit arm?** (#4592) A control connection ends through one of its exits, and each exit closes that connection's tunnel peers. A connection can also end on an error on its way out, past every exit. Since #4647 the org's loop owns the two maps of tunnel peers and closes what such an end leaves in them | `a connection ended without its exit arm` | those lines, the devices that wrote them, and the WebRTC and QUIC peers they name. A build before #4647 dropped the maps without a line, so it has no count: a zero speaks only for the builds with that net, and how many devices ran those is the server's to say |
+
+```bash
+scripts/prod-mongo-read.sh --mars --yes --env CLOSE_EXPLAIN=1 scripts/peer-close-census.cjs | grep -o 'OUT .*'       # both plans; reads nothing
+scripts/prod-mongo-read.sh --mars --yes --env CLOSE_SINCE=2026-11-28T00:00:00Z --env CLOSE_UNTIL=2026-11-29T00:00:00Z scripts/peer-close-census.cjs | grep -o 'OUT .*' | grep -v '^OUT worst '   # one day first, both ends given
+scripts/prod-mongo-read.sh --mars --yes scripts/peer-close-census.cjs | grep -o 'OUT .*' | grep -v '^OUT worst '     # the last 7 days
+node scripts/peer-close-census.cjs --self-test             # the classifier, the fold, both queries, the plan gate and the pace (104 checks)
+node scripts/peer-close-census.cjs --from-logs --version 0.4.240 --class windows FILE...   # a host's rolling log text, through the same classifier
+node scripts/peer-close-census.cjs --fixtures              # invented lines as `agent_logs` batches: a rehearsal's seed
+node scripts/peer-close-census.cjs --fixtures-agents       # and their devices' rows
+node scripts/peer-close-census.cjs --want                  # the report those fixtures must give
+```
+
+```mermaid
+flowchart TD
+    G["the plan of the window's first day<br/>queryPlanner: nothing is read"]
+    G -->|"it sorts, scans no index,<br/>or reads another index"| X["OUT STOPPED: nothing read"]
+    G -->|"the pinned index, no sort"| C["a day: its batches,<br/>counted on the index alone"]
+    C --> D["the day's query<br/>60 s at most, no disk use"]
+    D -->|"over 60 s, or over<br/>200 000 lines"| Y["OUT STOPPED day: no count"]
+    D -->|"30 s of rest,<br/>then the next day"| C
+    D --> N["each slow sweep: its device's batches<br/>3 min before to 15 min after"]
+    N --> A["the devices' rows,<br/>500 a read: the OS class"]
+    A --> F["the fold: counts by build<br/>and by class"]
+```
+
+**The day query is §9's, with other patterns.** It matches a day of daemon batches by store
+time, keeps the batches that hold one of six rare lines, and returns each such line as its
+time, its first 64 characters and ten named fields (`pipelineFor`,
+`scripts/peer-close-census.cjs:410`). It pins the same three indexes as §9, by the same rule
+(`hintFor`, `scripts/peer-close-census.cjs:450`). A second read then fetches, for each slow
+sweep, the connection lines of that sweep's device from the batches stored near the sweep's
+own. A daemon uploads a batch every 5 s, so the line that ended the connection is seldom in
+the sweep's batch. That read goes through the index that leads with the org and the device
+(`NEAR_HINT`, `scripts/peer-close-census.cjs:435`).
+
+**Gated before it reads.** Before the first day, the script asks the server for that day's
+plan and prints it. It reads nothing when the plan sorts in memory, scans no index, or scans
+another index than the pinned one (`planFault`, `scripts/peer-close-census.cjs:484`). It
+prints `OUT STOPPED <the fault>: nothing read` and ends with an error. A pinned index the
+server does not hold fails earlier, at the plan itself.
+
+**Paced on production.** One query is in flight at a time, and the server rests between
+them. A rehearsal (`CLOSE_URI`) runs without the pauses unless `CLOSE_PACE=1` asks for them.
+
+| Bound | Value | Constant |
+|---|---|---|
+| a day's query | 60 s, no disk use. Over it, the read ends with `OUT STOPPED day … took over 60 s` | `DAY_MAX_MS`, `scripts/peer-close-census.cjs:135` |
+| the lines of one day | 200 000. Over it, the read ends with `OUT STOPPED day … holds over 200000 lines` | `MAX_LINES_A_DAY`, `scripts/peer-close-census.cjs:122` |
+| between two day queries | 30 s | `DAY_PAUSE_MS`, `scripts/peer-close-census.cjs:133` |
+| before each small read (a day's count, a read near a sweep, the device rows) | 1 s | `SMALL_PAUSE_MS`, `scripts/peer-close-census.cjs:134` |
+| the reads near slow sweeps | 400 reads, 4 000 lines a read, 60 s a read | `NEAR_READS`, `scripts/peer-close-census.cjs:129` |
+| the window | 8 days | `MAX_WINDOW_DAYS`, `scripts/peer-close-census.cjs:110` |
+| the device rows | 500 a read | `AGENT_ROWS_A_READ`, `scripts/peer-close-census.cjs:123` |
+
+⚠️ **Never beside another read of production.** The pace holds one query in flight only for
+this script. Two readers started together are two queries.
+
+**A day says what it cost.** Each day prints
+`OUT day <start> <n> lines in <ms> ms, of <b> batches in its range`. The batches are what the
+day's query walks on its index. They are counted on the index's own keys, so the server
+answers from the index and fetches no document (`countFilterFor`,
+`scripts/peer-close-census.cjs:458`). A first read of production goes in this order:
+`CLOSE_EXPLAIN=1`, then one day, then the 7 days. Read the one day's seconds and batches
+before the week is started. Give the one day both of its ends, 24 hours apart: a window
+given by `CLOSE_SINCE` alone ends when the script starts, a little later than the start was
+worked out, and that tail becomes one more short day query with its own 30 s rest. The
+week lasts several minutes by design: six rests of 30 s, and a rest of 1 s before each of
+up to 400 small reads.
+
+**What it prints, and what it never prints.** Counts by build and by the device's class (its
+OS, as the device's row says it), and times in milliseconds. Never a line's text, a session's
+id or a device's name. Only the `worst` lines name a device, by its row id: they stay on the
+host that ran the read, and no public text carries them.
+
+| Line | What it says |
+|---|---|
+| `est-batches N` | the collection's size, from its metadata |
+| `plan …`, `blocking-sort …` | the plan of the window's first day: the index it scans, and whether a stage sorts in memory |
+| `day <start> <n> lines in <ms> ms, of <b> batches in its range` | one day: the rare lines found, the query's time, and the batches its index holds in the day's range |
+| `near reads R lines L sweeps not read U` | the second read: how many reads it made, the connection lines they returned, and the sweeps a bound left unread |
+| `lines N devices D stored <since> to <until>` | the size of what was read |
+| `budget <build> class=<c> <why>=<n> …` | the closes that overran their 5 s budget, by the reason their caller gave |
+| `ceiling <build> class=<c> …` | the closes that met their 60 s ceiling: `ran` their minute, cut by a `jump` (the session's two lines are not 55 s apart), cut by a jump as `jump_alone` (no budget line of the session, and a sweep's line within 2 s behind the ceiling line), or `unpaired` (no budget line and no such sweep line). On a build with the step count: `steps_awake` and `steps_after_jump` |
+| `late <build> class=<c> …` | the closes that finished late: `awake` or `after_jump`. On a build without the step count they are `old`, and `old_past_ceiling` where one took longer than its ceiling |
+| `sweep <build> class=<c> …` | the tunnel sweeps: `quick`, and the slow ones as `held`, `free`, `waits` (by design) or `unpaired` |
+| `net <build> class=<c> …` | the connections that ended without their exit arm (#4592), by the maps that still held a peer: `webrtc`, `quic` or `both` |
+| `q1 …`, `q2 …` | the first two answers, each once for the builds before the fix and once for the builds with it. `q2` also gives the time from a sweep to the next dial |
+| `q3 …` | the third answer, for the builds with the net: the connections that ended without their exit arm, the devices that wrote the line, and the peers the two maps still held |
+| `worst <row id> …` | the devices with the most cut closes and held sweeps. Kept where the read ran |
+
+**What it cannot see.** A sweep's connection lines are looked for in its device's batches from
+3 min before the sweep's batch to 15 min after it. A sweep with no end line there, or with one
+on both sides, counts as `unpaired`. One whose batches were not read (over the bound of reads,
+or of lines in one read, or a batch that names no device row) counts as `not read`. Neither is
+guessed. A daemon that could not upload, because its path was dead and the lines aged out of
+its queue, is missing altogether. So every count is a floor.
+
+| Setting (`--env NAME=VALUE`) | What it does |
+|---|---|
+| `CLOSE_SINCE`, `CLOSE_UNTIL` | the window, by the batches' store time (ISO 8601). Default: the last 7 days. Give both for a hand-picked window. Over 8 days is refused (`windowOf`, `scripts/peer-close-census.cjs:535`) |
+| `CLOSE_TENANT`, `CLOSE_AGENTS` | one org (hex), and devices of it (hex, comma-separated): a lab cell's read |
+| `CLOSE_URI`, `CLOSE_DB` | another server and database: a rehearsal's. Never a production address, which holds a password and would sit in an argument list |
+| `CLOSE_EXPLAIN` | `1`: both plans and the gate's verdict (`OUT plan-verdict …`), and no read. `stats`: the first day is also run and what it examined is printed; refused without `CLOSE_URI` |
+| `CLOSE_PACE` | `1`: a rehearsal keeps production's pauses |
+
+**Held to the daemon by three tests.** The census finds a line by the start of its message,
+reads a sweep by its fields' names, and tells a wait by design by the `exit` its line names. A
+change in the daemon alone would leave it counting nothing, or counting on the wrong side.
+Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:11131`):
+
+| Test | It fails unless |
+|---|---|
+| `the_census_names_the_exits_whose_sweep_waits_by_design` | the census's waits by design are the exits whose closes `tunnel_sweep_at` (`agents/roomlerd/src/signaling.rs:6767`) does not send off together, and the word of the net's own sweep (`connection_ended`) is none of them |
+| `the_census_looks_for_lines_the_daemon_writes` | each of its ten phrases starts a message the daemon writes |
+| `the_census_reads_a_sweep_by_the_fields_its_lines_carry` | a sweep that met a slow close writes both of its lines with the reason and the fields the census reads them by, and the net's line carries its two counts |
+
+**Rehearsed on a server and run on production once (2026-11-29).** The classifier, the
+fold, both queries' shape, the plan gate and the pace pass 104 checks on invented lines, and
+each of 58 one-line changes to the script fails at least one of them. A rehearsal against a
+throwaway `mongo:7` that holds the fleet module's indexes and the seed read an index scan on
+the pinned index and `blocking-sort none` in each shape of read, and its reads' report
+equalled `--want` line for line (51 checks). On production, in the order above: the plan
+(`created_at_1` with no sort stage; the second read's plan
+`tenant_id_1_agent_id_1_created_at_-1`, with no sort stage), one day (493 ms for the 74,396
+batches in its range), then the 7 days (0.3 s to 1.6 s a day, for 54,703 to 100,769 batches
+a day). It found 76 lines on 10 devices, every one the sleep goodbye, and no budget,
+ceiling, late-close or sweep line on any build: neither question had a case in that week.
+So the second read, the lines near a slow sweep, has not run on production yet: only its
+plan was read there, and its reads ran at the rehearsal.
+
+**The third question is newer than that rehearsal and that read.** It adds one phrase to the
+day query's pattern and two named fields. Its seven checks and its ten one-line changes are
+among the numbers above. Its report has not been read from a server yet: the rehearsal's 51
+checks compared the report as it was before. A rehearsal against `--want` comes before its
+first read of production, and that read can count nothing until a build with #4647 is on
+devices.
+
+**An invented line must lie inside the fixtures' lead.** `--fixtures` stamps the invented
+lines from 5 h before the moment it runs (`FIXTURE_LEAD_MS`), so a line laid later than
+that is stored in the server's future, where no read's window holds it. The self-test
+would still pass, because it folds the lines without a server. Two of the lines added for
+the third question were laid that late, and a dry run of the server path caught it before
+any rehearsal. They lie earlier now, and one check holds every invented line inside the
+lead.
+
+**The lone ceiling line is newer too, and it comes from a read.** In two lab cells of
+2026-11-29 a daemon on 0.4.240 was stopped for 90 s, 2 s into a sweep's close. One wake wrote
+the budget line and the ceiling line together. The other wrote the ceiling line alone, with
+the sweep's line 113 µs behind it, and the census counted that close as `unpaired`. It now
+counts such a line as `jump_alone`, and through `--from-logs` the two cells' own log files
+read as 2 ceiling lines, both cut by a jump. Its three checks and its ten one-line changes
+are among the numbers above. The class is an inference from the order of two lines: awake, a
+sweep leaves a close at its 5 s budget, 55 s before the ceiling. So the `ceiling` row keeps
+`jump_alone` apart from `jump`, and the answer `q1` counts both as cut by a jump. It changes
+no query: the week read on production held no ceiling line at all.
