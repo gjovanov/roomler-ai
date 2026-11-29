@@ -11,7 +11,7 @@ use bson::oid::ObjectId;
 use roomler_ai_remote_control::signaling::{ClientMsg, RelayRegionRtt, ServerMsg};
 use tracing::{debug, info, warn};
 
-use crate::NetworkState;
+use crate::{NetworkState, TunnelClientOutbound, tunnel::Pushed};
 
 // FR-69 P5a: the rc control pair (publish + apply) is the fleet module's now;
 // re-exported so every path in this crate reads as before.
@@ -422,9 +422,9 @@ enum ExitCheck {
 /// `clients` (this pod's [`NetworkState::tunnel_clients_by_session`]) holds
 /// the session's client. Both lookups end inside this call, so the result
 /// holds no map guard.
-fn check_exit_frame(
+fn check_exit_frame<Client>(
     exits: &dashmap::DashMap<ObjectId, std::collections::HashSet<ObjectId>>,
-    clients: &dashmap::DashMap<ObjectId, tokio::sync::mpsc::Sender<ServerMsg>>,
+    clients: &dashmap::DashMap<ObjectId, Client>,
     device: ObjectId,
     session_id: ObjectId,
 ) -> ExitCheck {
@@ -722,18 +722,33 @@ pub async fn relay_tunnel_msg_from_agent(
 /// `session_id`. No-op when the client has gone away (peer torn
 /// down between agent emit + relay).
 async fn relay_to_client(state: &NetworkState, session_id: bson::oid::ObjectId, msg: ServerMsg) {
-    let Some(tx) = state
-        .tunnel_clients_by_session
-        .get(&session_id)
-        .map(|entry| entry.value().clone())
-    else {
+    if relay_into(&state.tunnel_clients_by_session, session_id, msg)
+        .await
+        .is_none()
+    {
         debug!(%session_id, "agent → client relay: no registered tunnel-client; dropping");
         probe_split_evidence(state, session_id);
-        return;
-    };
-    if let Err(e) = tx.send(msg).await {
-        debug!(%session_id, %e, "agent → client relay: channel closed");
     }
+}
+
+/// #4662 — [`relay_to_client`]'s push: `msg` onto the queue `clients` holds
+/// for `session_id`, which returns at once
+/// ([`crate::tunnel::OriginQueue::send`]): a full queue ends a tunnel client's
+/// socket, and drops a device origin's frame. `None` when no client is
+/// registered for the session.
+async fn relay_into(
+    clients: &TunnelClientOutbound,
+    session_id: ObjectId,
+    msg: ServerMsg,
+) -> Option<Pushed> {
+    let queue = clients
+        .get(&session_id)
+        .map(|entry| entry.value().clone())?;
+    let pushed = queue.send(msg);
+    if pushed == Pushed::Closed {
+        debug!(%session_id, "agent → client relay: channel closed");
+    }
+    Some(pushed)
 }
 
 /// C-3 split evidence for a tunnel frame dropped because this pod holds no

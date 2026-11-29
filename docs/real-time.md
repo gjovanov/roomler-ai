@@ -1060,6 +1060,10 @@ A registration that a rotation ended closes with
   ends the socket the same way; the server's own end of the socket completes within
   10 s (#4649,
   [tunnels.md](tunnels.md#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)).
+  A frame from outside the connection (what the session's exit relays, an overlay
+  push) is put on its queue at once, and a full queue (4,096 frames, or 16 MiB) ends
+  the socket as a lost link (#4662, `crates/modules/network/src/tunnel/queue.rs:279`,
+  [tunnels.md](tunnels.md#every-push-returns-at-once-and-a-full-queue-ends-the-socket-4662)).
   The agent socket's server sends no ping and reaps a socket silent past
   `rc.ws_rx_deadline_secs` ([below](#how-an-agent-socket-ended-3517)).
 - `rc:goodbye` close reasons distinguish *replaced by newer connection* (benign

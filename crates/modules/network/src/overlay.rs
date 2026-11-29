@@ -58,7 +58,7 @@ use tunnel_core::policy::{
 
 use roomler_core::turn::build_turn_config;
 
-use crate::NetworkState;
+use crate::{NetworkState, tunnel::Pushed};
 
 /// Which underlying host an overlay message arrived from, captured at
 /// the WS handler so the broker can resolve the node + route replies.
@@ -2209,7 +2209,7 @@ enum Delivery {
     /// that pod's own refresh.
     NotHere,
     /// A socket on this pod that did not take the push, its queue full: a
-    /// live node missed this delta.
+    /// live node missed this delta. A tunnel-client node's socket ends for it.
     QueueFull,
 }
 
@@ -2305,32 +2305,45 @@ async fn push_to_node(
             }
         },
         NodeRef::TunnelClient { tunnel_client_id } => {
-            // Clone the Sender out of the DashMap Ref so the shard guard
-            // isn't held across the `.await` (the established pattern in
-            // `remote_control::relay_to_client`).
-            let tx = state
-                .overlay_nodes_by_id
-                .get(tunnel_client_id)
-                .map(|e| e.value().clone());
-            match tx {
-                Some(tx) => match tx.send(msg).await {
-                    Ok(()) => Delivery::Sent,
-                    Err(e) => {
-                        miss_line!(
-                            miss_at_debug(in_fan, Delivery::NotHere),
-                            %tunnel_client_id, %e, "overlay: client node channel closed; skipped"
-                        );
-                        Delivery::NotHere
-                    }
-                },
-                None => {
-                    miss_line!(
-                        miss_at_debug(in_fan, Delivery::NotHere),
-                        %tunnel_client_id, "overlay: client node not connected; skipped"
-                    );
-                    Delivery::NotHere
-                }
-            }
+            push_to_client_node(&state.overlay_nodes_by_id, tunnel_client_id, msg, in_fan).await
+        }
+    }
+}
+
+/// #4662 — [`push_to_node`] for a tunnel-client node: `msg` onto the queue
+/// `nodes` holds for it, which returns at once
+/// ([`crate::tunnel::OriginQueue::send`]). A full queue ends the node's socket
+/// and counts as [`Delivery::QueueFull`].
+async fn push_to_client_node(
+    nodes: &crate::TunnelClientOutbound,
+    tunnel_client_id: &ObjectId,
+    msg: ServerMsg,
+    in_fan: bool,
+) -> Delivery {
+    // Clone the queue out of the DashMap Ref, so the shard guard is held for
+    // the clone alone.
+    let Some(queue) = nodes.get(tunnel_client_id).map(|e| e.value().clone()) else {
+        miss_line!(
+            miss_at_debug(in_fan, Delivery::NotHere),
+            %tunnel_client_id, "overlay: client node not connected; skipped"
+        );
+        return Delivery::NotHere;
+    };
+    match queue.send(msg) {
+        Pushed::Queued => Delivery::Sent,
+        Pushed::Full => {
+            miss_line!(
+                miss_at_debug(in_fan, Delivery::QueueFull),
+                %tunnel_client_id, "overlay: client node queue full; skipped"
+            );
+            Delivery::QueueFull
+        }
+        Pushed::Closed => {
+            miss_line!(
+                miss_at_debug(in_fan, Delivery::NotHere),
+                %tunnel_client_id, "overlay: client node channel closed; skipped"
+            );
+            Delivery::NotHere
         }
     }
 }

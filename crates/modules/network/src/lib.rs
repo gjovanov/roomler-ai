@@ -22,6 +22,7 @@
 
 use std::sync::Arc;
 
+use crate::tunnel::OriginQueue;
 use axum::{
     Router,
     extract::FromRef,
@@ -35,7 +36,6 @@ use roomler_ai_db::indexes::{
     index_unique_partial_named,
 };
 use roomler_ai_mod_fleet::FleetState;
-use roomler_ai_remote_control::signaling::ServerMsg;
 use roomler_ai_services::dao::{
     key_rotation_audit::KeyRotationAuditDao, overlay_network::OverlayNetworkDao,
     overlay_node::OverlayNodeDao, overlay_policy::OverlayPolicyDao,
@@ -79,10 +79,10 @@ pub mod routes {
     pub mod tunnel;
 }
 
-/// Outbound channel for a connected node, keyed by its id. Used here for
-/// **tunnel-client** overlay nodes (`overlay_nodes_by_id`); the host keeps
-/// an alias of the same shape for its per-forward-session map until P7b.
-pub type TunnelClientOutbound = Arc<DashMap<ObjectId, mpsc::Sender<ServerMsg>>>;
+/// A connection's queue, as the server's other parts reach it ([`OriginQueue`]):
+/// a tunnel client's own, by its id, in `overlay_nodes_by_id`; a session's
+/// originator's, by the session's id, in `tunnel_clients_by_session`.
+pub type TunnelClientOutbound = Arc<DashMap<ObjectId, OriginQueue>>;
 
 /// The module's state: the core, the fleet module it is built on, and what
 /// network owns.
@@ -198,7 +198,7 @@ pub struct NetworkState {
     pub tunnel_presence_tokens: Arc<DashMap<ObjectId, String>>,
     /// Per-tunnel-session WS outbound channels, keyed by the
     /// `tunnel_session_id` issued on `rc:tunnel.open`. The tunnel WS handler
-    /// registers its sender on TunnelOpen success and unregisters on
+    /// registers its queue on TunnelOpen success and unregisters on
     /// disconnect / TunnelTerminate; the agent socket's tunnel relay reads
     /// this map to relay `TcpForwardAccept` / `TcpForwardReject` /
     /// `TcpHalfClose` / `TcpClosed` / `TunnelTerminate` from agent → client.
