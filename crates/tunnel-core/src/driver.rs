@@ -3581,6 +3581,7 @@ mod tests {
                     client_version: "test".into(),
                     derp: None,
                     on_listening: None,
+                    gather: Gather::LoopbackOnly,
                 },
                 vec![TRANSPORT_WEBRTC_DC_V1.to_string()],
                 TRANSPORT_WEBRTC_DC_V1,
