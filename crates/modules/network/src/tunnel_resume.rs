@@ -1193,13 +1193,38 @@ fn refuse(ctx: &AgentCtx, claim: KeptTunnel) {
     let _ = ctx.tx.try_send(refusal(claim.session_id, claim.role));
 }
 
+/// O7 (a) at window 0: whether a device's removal reads `tunnel_sessions`.
+/// Only while the tunnel window is on, as the sweep runs only then
+/// ([`spawn`]): at 0 nothing is kept, so a removal reads nothing, and a row
+/// an earlier window left runs out at its `expires_at` (O7 b).
+pub fn removal_reads(tunnel_resume_secs: u64) -> bool {
+    roomler_ai_mod_fleet::resume_scope::capped_window(tunnel_resume_secs) > 0
+}
+
 /// O7 (a) — a device is being removed (`NetworkHooks::agent_removed`, before
 /// the row delete and the kick): every open record naming it as either half
-/// ends (`removed`), connected or not, and the halves this pod holds are
-/// told. A half of the removed device that is attached here is left to its
-/// kick's teardown, which ends the session as today (the exit asked to
-/// close), so nothing is told twice.
+/// ends (`removed`), connected or not, and the kept sessions this pod holds
+/// end like every end the server decides: the exit is asked to close, and the
+/// end is audited once. At window 0 it reads nothing ([`removal_reads`]).
+///
+/// One half is left to the kick: the removed device's client half, when it
+/// is attached here. That connection's teardown ends the session as today,
+/// with the end flag the kick sets, so the exit is asked to close and the end
+/// is audited there. Every other half is finished here (`finish_entry`),
+/// which takes the session out of the exit's set, so the kick's teardown of
+/// a removed exit finds nothing left to end. Each half is told once, and the
+/// end is audited once:
+///
+/// | Removed, attached here | The other half | Here | The kick's teardown |
+/// |---|---|---|---|
+/// | the client | attached | the entry goes | the exit asked to close, the end audited |
+/// | the client | away | the entry goes | the same: the exit device told if it is on this pod |
+/// | the exit | attached | the exit asked to close, the client told (its answer audits the end) | nothing for this session |
+/// | the exit | away | the exit asked to close, the end audited | nothing for this session |
 pub async fn end_removed(state: &NetworkState, tenant_id: ObjectId, agent_id: ObjectId) {
+    if !removal_reads(state.settings.rc.tunnel_resume_secs) {
+        return;
+    }
     let rows = match state
         .tunnel_sessions
         .open_naming(agent_id, REMOVED_LIMIT)
@@ -1234,9 +1259,8 @@ pub async fn end_removed(state: &NetworkState, tenant_id: ObjectId, agent_id: Ob
             }
         }
         if let Some((_, k)) = state.tunnel_kept.remove(&row.id) {
-            let attached_here = (k.client.agent_id == agent_id && k.client.conn.is_some())
-                || (k.exit.agent_id == agent_id && k.exit.conn.is_some());
-            if !attached_here {
+            let left_to_the_kick = k.client.agent_id == agent_id && k.client.conn.is_some();
+            if !left_to_the_kick {
                 finish_entry(state, row.id, k, true);
             }
         }
@@ -1481,6 +1505,18 @@ mod tests {
         assert_eq!(fields(refusal(sid, KeptRole::Unknown)), (sid, ended, false));
         assert_eq!(fields(exit_end_terminate(sid)), (sid, ended, true));
         assert_eq!(fields(client_terminate(sid)), (sid, ended, false));
+    }
+
+    /// O7 (a) at window 0: a removal reads nothing, as the sweep does not
+    /// run; with a window it reads the device's open records.
+    #[test]
+    fn a_removal_reads_the_records_only_while_the_window_is_on() {
+        assert!(!removal_reads(0), "at window 0 a removal reads nothing");
+        assert!(removal_reads(60), "with a window it reads them");
+        assert!(
+            removal_reads(u64::MAX),
+            "a setting above the cap is a window too"
+        );
     }
 
     #[test]
