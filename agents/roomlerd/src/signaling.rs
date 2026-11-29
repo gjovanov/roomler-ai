@@ -1838,7 +1838,7 @@ async fn connect_once(
     // B1 — this connection publishes its downgraded overlay event sender
     // here (the RTT prober bridge reads it).
     rtt_sample_slot: RttSampleSlot,
-    // This connection's part in the DERP ticket; rc.307 (B) slot (see run()).
+    // #4569 — this connection's part in the DERP ticket; its slot spans reconnects (see run()).
     mut derp_ticket: crate::relay_probe::DerpTicketConn,
     tunnel_hub: crate::tunnel::client_mgr::TunnelClientHub,
     // Slowness-cycle treadmill counter (see [`WS_SLOWNESS_TREADMILL_CAP`]) —
@@ -5303,10 +5303,13 @@ async fn handle_server_msg(
         // when the set actually changed (rev), else let the periodic
         // re-prober use the stored copy.
         ServerMsg::RelayRegions { regions, rev } => {
-            // Multi-region DERP: any region carrying a derp_url ⇒ fetch an
-            // admission ticket (once; the reply arm schedules refreshes).
-            // Only when this build can actually dial regional relays.
-            // `DerpTicketConn::on_regions` decides, and says when it asked.
+            // Multi-region DERP (#4569): any region carrying a derp_url ⇒ this
+            // control connection asks for an admission ticket of its own, once:
+            // at the first list that names one, whatever the org's slot holds,
+            // and the reply arm renews that ticket on this connection. A request
+            // the queue could not take is asked again at the next list. Only
+            // when this build can actually dial regional relays
+            // (`DerpTicketConn::on_regions`).
             #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
             if tunnel_core::overlay::direct::derp_enabled()
                 && derp_ticket.on_regions(&regions, outbound_tx)
@@ -5330,10 +5333,17 @@ async fn handle_server_msg(
             }
         }
 
-        // Multi-region DERP: cache the admission ticket + schedule a refresh
-        // at ~90 % of its remaining validity (the refresher dies with the
-        // connection — its send fails once the outbound channel closes).
-        // `DerpTicketConn::on_ticket` does both.
+        // Multi-region DERP: cache the admission ticket in the org's slot (the
+        // regional dialer reads it at each connect attempt) and schedule its
+        // renewal on THIS connection, at ~90 % of its remaining validity.
+        //
+        // #4569 — the renewal belongs to this connection: it sends only on this
+        // connection's queue and ends when the connection does. So a later
+        // connection asks for its own ticket without waiting on it, and no
+        // renewal scheduled on an ended connection reaches a live one. With one
+        // ask per connection (the `rc:relay.regions` arm above), the tickets
+        // minted stay about one per connection, plus one renewal per ~90 % of a
+        // ticket's validity while the connection lives (`DerpTicketConn`).
         ServerMsg::DerpTicket { ticket, exp } => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
