@@ -1852,11 +1852,11 @@ Each org's list is now decided by that org's own control socket (`fn peers`,
 - **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1055`) is
   additive. Its `since_ms` is when this device lost that socket, stamped by the
   connection's guard before its flag drops
-  (`agents/roomlerd/src/signaling.rs:897`); the server's last frame came at most
+  (`agents/roomlerd/src/signaling.rs:960`); the server's last frame came at most
   the socket's 80 s receive deadline before. In a kept row `connection`,
   `stalled`, `rtt_ms` and `last_seen_ms` stay live, and `online` is the server's
   word from before the loss, never rewritten. A token refused at the upgrade is
-  kept and marked too: any HTTP 401 there refuses it (`signaling.rs:1923`), and a
+  kept and marked too: any HTTP 401 there refuses it (`signaling.rs:2027`), and a
   middlebox the machine trusts can answer one while the mesh runs on.
 - **Several orgs.** Each org's rows carry their own mark and time: the primary's
   outage no longer hides a secondary's live peers, and a secondary's outage no

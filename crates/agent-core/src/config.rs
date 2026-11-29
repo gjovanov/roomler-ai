@@ -645,12 +645,12 @@ pub struct AgentConfig {
     #[serde(default)]
     pub rc_sessions_survive_reattach: Option<bool>,
     /// FR-22 Part 5 — the device's own say on the hand-over of its control
-    /// socket: `off`, or `shadow` (unset; the default). In `shadow`, on a
-    /// connection whose server says so too, a MAJOR network change also dials
-    /// a replacement socket, times it against the old one's answer, closes it
-    /// unused and writes one log line. Live: `off` stops it at the next
-    /// change, with no restart. Local only. See `control_ws_handover` in the
-    /// config surface.
+    /// socket: `off`, `shadow` (unset; the default) or `act`. On a connection
+    /// whose server says so too, a MAJOR network change also dials a
+    /// replacement socket and times it against the old one's answer. `shadow`
+    /// closes it unused and writes one log line. `act` continues on it when
+    /// the old socket stays silent. Live: read at each change, no restart.
+    /// Local only. See `control_ws_handover` in the config surface.
     #[serde(default)]
     pub control_ws_handover: Option<String>,
     /// C4 stage 1 — the standing warm TURN/UDP allocation, established
