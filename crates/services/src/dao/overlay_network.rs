@@ -2,7 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 use bson::{DateTime, doc, oid::ObjectId};
 use mongodb::Database;
-use mongodb::options::ReturnDocument;
+use mongodb::options::{ReadPreference, ReturnDocument, SelectionCriteria};
 use roomler_ai_remote_control::models::{
     BlockList, OverlayAclMode, OverlayNetwork, PeerRelayMode, RetiredKeyMode,
 };
@@ -483,5 +483,20 @@ impl OverlayNetworkDao {
             )
             .await?;
         Ok(res.modified_count > 0)
+    }
+
+    /// [`Self::find_for_tenant`], read on the primary whatever the connection
+    /// string prefers. For an org's archive (network's `tenant_archived`,
+    /// #4674), which releases the nodes of the network it finds.
+    pub async fn find_for_tenant_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+    ) -> DaoResult<Option<OverlayNetwork>> {
+        Ok(self
+            .base
+            .collection()
+            .find_one(doc! { "tenant_id": tenant_id })
+            .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+            .await?)
     }
 }
