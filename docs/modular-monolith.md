@@ -351,8 +351,9 @@ forces a catch-all in every consumer everywhere — too invasive for the existin
 
 Core never calls a module, so the cascades that cross modules are **hooks** core invokes in
 `hooks::HOOK_ORDER`: session holders → lease holders → the record owner. A failing holder stops
-the cascade, with one exception: a deleted room (`room_removed`) is gone whatever a holder
-answers, so every holder runs and the caller reports each failure.
+the cascade, with two exceptions: a deleted room (`room_removed`) and a removed agent's row
+(`agent_row_removed`, #4674) are gone whatever a holder answers, so every holder runs and the
+caller reports each failure.
 
 ```mermaid
 sequenceDiagram
@@ -364,8 +365,11 @@ sequenceDiagram
     O->>C: agent_removed(agent)
     C->>R: FleetLifecycle — end RC sessions
     C->>N: FleetLifecycle — release the overlay lease (tombstone, pool the host, netmap_delta removes)
-    C->>F: FleetLifecycle — delete the row, kick the socket
-    Note over C,F: the overlay lease releases BEFORE the row delete and BEFORE the kick — written once, in removal.rs
+    O->>F: delete the row
+    O->>C: agent_row_removed(agent), #35;4674
+    C->>N: FleetLifecycle — release the machine's node once more, normally none (a failure is logged)
+    O->>F: kick the socket
+    Note over C,F: the overlay lease releases BEFORE the row delete and once more after it, both BEFORE the kick — written once, in removal.rs
 ```
 
 Three more shapes the registry carries:

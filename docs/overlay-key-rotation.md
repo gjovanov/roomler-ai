@@ -175,7 +175,7 @@ The device's report is a **claim** (the `ssh_activity` sense). What the server c
 *verify* is the join: `rc:overlay.join` under the new public key passes
 `wg_key_taken_by_other` (machine-scoped, so a device rotating its own key is admitted
 — `security-baseline.md` §4), and the server stamps what the device presented onto
-the agent row as `overlay_identity` (`crates/modules/network/src/overlay.rs:654-677`
+the agent row as `overlay_identity` (`crates/modules/network/src/overlay.rs:676-699`
 → `dao/agent.rs:1269`). It is stamped on **every** join, not only after a rotation, so
 the grid can always show the device's current key.
 
@@ -296,8 +296,8 @@ sequenceDiagram
 an **accepted join under a different key**, the verified identity change P1c made the
 proof — in the same write that installs the new key: a compare-and-set on
 `{_id, wg_public_key: <old>, retired_keys.public_key ≠ <old>}` that `$push`es the old key
-and keeps the newest 64 (`crates/services/src/dao/overlay_node.rs:387-413`,
-`crates/modules/network/src/overlay.rs:444-475`). Never on a device's report, which is a
+and keeps the newest 64 (`crates/services/src/dao/overlay_node.rs:391-420`,
+`crates/modules/network/src/overlay.rs:454-485`). Never on a device's report, which is a
 claim. `reason` is `rotate` when the join is the one that satisfies the device's standing
 order and `rejoin` otherwise; it is forensic, and nothing acts on it. Tombstones keep
 their entries: removal is not a pardon. The ledger records in **every** mode, `off`
@@ -321,7 +321,7 @@ refused join holds no lease.
 **The refusal** is `rc:overlay.join_refused { reason: key_retired, detail }`
 (`crates/remote_control/src/signaling.rs:488`). It is not retryable: the same key is
 refused again, and the way out is a new key. The detail says when and why the key retired
-and names no key (`crates/modules/network/src/overlay.rs:813`). A ledger read that fails refuses `store_unavailable`
+and names no key (`crates/modules/network/src/overlay.rs:835`). A ledger read that fails refuses `store_unavailable`
 under `enforce`, failing closed like the uniqueness check above it.
 
 ⚠️ **Old agents survive the new reason.** Agents from 0.4.41 run a decoder whose unknown
@@ -334,7 +334,7 @@ server's log and audit carry the reason.
 
 **The self-heal** is the route's own order path. `place_order`
 (`crates/modules/network/src/routes/overlay_key.rs:156`) is what the route calls and what
-the join calls for a refused agent (`crates/modules/network/src/overlay.rs:883`): the shared one-a-minute ceiling,
+the join calls for a refused agent (`crates/modules/network/src/overlay.rs:905`): the shared one-a-minute ceiling,
 `decide()`'s cells, the order on the row as desired state, the push, and ONE audit row.
 The server places it as nobody — `OrderedBy::Server`, the zero `user_id`, and
 `trigger: key_retired` on both the order and its audit row (`overlay_key.rs:114`) — and
@@ -442,7 +442,7 @@ The server cannot see the device switch, so a switched-off device is still order
 | route, `decide()`, the 409 bodies, the audit call site | `crates/modules/network/src/routes/overlay_key.rs` |
 | reconcile-on-connect | `crates/modules/fleet/src/socket.rs:402-418`, `:483-504` |
 | report ingest | `crates/modules/network/src/agent_socket.rs:188` → `agent_arms.rs:81-125` |
-| identity stamp at the join | `crates/modules/network/src/overlay.rs:654-677`; `crates/services/src/dao/agent.rs:1269` |
+| identity stamp at the join | `crates/modules/network/src/overlay.rs:676-699`; `crates/services/src/dao/agent.rs:1269` |
 | the conditional report write | `crates/services/src/dao/agent.rs:1234-1264` |
 | state resolver + grid view | `crates/modules/fleet/src/agent.rs:1581-1742`, `:2898-2906` |
 | audit DAO + index plan | `crates/services/src/dao/key_rotation_audit.rs`; `crates/modules/network/src/lib.rs:901-909` |
@@ -452,10 +452,10 @@ The server cannot see the device switch, so a switched-off device is still order
 | UI: action, dialog, chip, store | `ui/src/components/admin/AgentsSection.vue:178`, `:1354-1381`, `:2197-2298`; `ui/src/stores/agents.ts:1350-1364` |
 | P2 models: ledger entry · reason · the switch · `trigger` · `order_in_flight` · their tests | `crates/remote_control/src/models.rs:3614`, `:3632`, `:4364`, `:3597`, `:11511`, `:11793`; the node and network fields `:7615`, `:7862` |
 | P2 wire: `key_retired` | `crates/remote_control/src/signaling.rs:488`, `:503`, test `:7564` |
-| P2 join: the check · the refusal · the ledger write · detail · reason · the self-heal | `crates/modules/network/src/overlay.rs:381-423`, `:444-475`, `:813`, `:834`, `:883` |
+| P2 join: the check · the refusal · the ledger write · detail · reason · the self-heal | `crates/modules/network/src/overlay.rs:381-423`, `:454-485`, `:835`, `:856`, `:905` |
 | P2 order path: `OrderedBy` · `place_order` · the switch route | `crates/modules/network/src/routes/overlay_key.rs:114`, `:156`, `:353`, `:383`; nest `crates/modules/network/src/lib.rs:590`, `:648` |
 | P2 DERP | `crates/modules/network/src/derp.rs:451`, `:592-628` |
-| P2 DAO: the check · the CAS write · the switch | `crates/services/src/dao/overlay_node.rs:170`, `:387-413`; `crates/services/src/dao/overlay_network.rs:326` |
+| P2 DAO: the check · the CAS write · the switch | `crates/services/src/dao/overlay_node.rs:170`, `:391-420`; `crates/services/src/dao/overlay_network.rs:326` |
 | P2 indexes | `crates/modules/network/src/lib.rs:848-852` |
 | P2 integration tests | `crates/tests/src/retired_key_tests.rs` |
 
