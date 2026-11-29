@@ -253,10 +253,13 @@ leaves a warning with no ending.
       ([the read](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7261490802)).
 - [ ] **Part 5, shadow (P5a).** On a MAJOR network change an agent dials the replacement, closes
       it unused, and records `T`, what the old socket then did, and whether the rule of § Part 5
-      would have handed over. Over at least 7 days of fleet records, on every host class that
-      produced a MAJOR change: of the changes where it would have handed over, **at most 1 in 20**
+      would have handed over. A host class is judged once its records hold at least 20 changes
+      where it would have handed over and one full working day (with fewer, and none of them
+      wrong, the read says `THIN`, which is no verdict): of those changes, **at most 1 in 20**
       had an old socket that answered later, and no control loop would have handed over more
-      than 3 times in any 10 minutes. A device in several orgs runs one loop per org, and each
+      than 3 times in any 10 minutes. The read is taken again at 7 days, which is as long as the
+      records are kept. A class that is still `THIN` then is named as not read, and the
+      hand-over is not offered to it by default (P5c). A device in several orgs runs one loop per org, and each
       races on its own, so the count is a loop's (2026-11-28, before any record existed: one
       change on a device in four orgs is four hand-overs). The read is
       `scripts/handover-shadow-read.cjs` (`docs/production-mongo-reads.md` §9), which also says
@@ -265,7 +268,8 @@ leaves a warning with no ending.
       with the key at `shadow`: the after-drop reconnect's `session_created → ready` from the
       part-4 records (`hidden:false`) reads 11–16 s. Then, with the key at `act`, the same read is
       **< 3 s**, a live session whose own connection survived the change is still live after it,
-      and over a working week that host's wrong hand-overs never reach the hold.
+      and over at least 20 MAJOR changes on that host, with a night's idle and a resume after
+      sleep among them, its wrong hand-overs never reach the hold.
 - [ ] **Part 5, docs.** `docs/remote-control.md` says how a control socket is replaced after a
       network change: the race, its diagram, the config key, the shadow record's fields and the
       hold, in house style with `file:line` anchors, and `docs/README.md`'s row names it.
