@@ -171,7 +171,7 @@ can prevent it:
 |---|---|---|
 | `scripts/rtp-reach-read.cjs` | how far the RTP path reaches (`docs/encoders.md`, "Reading RTP's reach") | `scripts/prod-mongo-read.sh --mars --yes scripts/rtp-reach-read.cjs \| grep -o 'OUT .*'` |
 | `scripts/resource-watch-read.cjs` | FR-134's hourly handle lines (`docs/resource-watch.md` §3) | the same, with `scripts/resource-watch-read.cjs` |
-| `scripts/handover-shadow-read.cjs` | FR-22 P5a's hand-over records, read against the bar (§9) | the same, with `scripts/handover-shadow-read.cjs`. `--env HANDOVER_TENANT=HEX` narrows it to one org's devices |
+| `scripts/handover-shadow-read.cjs` | FR-22 Part 5's hand-over records, the shadow races and the hand-overs that were done, read against the bar (§9) | the same, with `scripts/handover-shadow-read.cjs`. `--env HANDOVER_TENANT=HEX` narrows it to one org's devices |
 | `scripts/peer-close-census.cjs` | what a peer's close did, across the fleet: closes given up by a clock jump, and tunnel sweeps that held the control loop (§10) | the same, with `scripts/peer-close-census.cjs`. Paced and gated: `--env CLOSE_EXPLAIN=1` first, then one day, then the week |
 | `scripts/fr65-stall-census.sh` + `.cjs` | FR-65's stall census (`docs/stall-watch.md` §7) | `--mars --yes` ships the census and the runner in one `roomler ssh`. `--kubectl` hands the census to the runner (`scripts/fr65-stall-census.sh:93`) |
 | `scripts/rc-shadow-report.sh` + `.cjs` | FR-63's shadow report and its verdict: the flip criterion's agreement, and FR-148's under-drive clause (per class, spent ≤ 1.25 × shadow in ≥ 90 % of the clean windows at the class's gate, 2 Mbit/s direct and 0.5 Mbit/s constrained, over ≥ 20 sessions), whose thresholds were published on 2026-11-02, before the seven-day read (`docs/rate-control.md`) | the same shape (`scripts/rc-shadow-report.sh:142`) |
@@ -460,17 +460,23 @@ leaves one line in `agent_logs`. `scripts/handover-shadow-read.cjs` reads up to 
 them and judges the bar of FR-22 P5a, which decides whether the hand-over may go on to act
 ([the spec](fr/FR-22-time-to-first-frame.md)).
 
+At `act` (P5b) a race hands over where the old socket is still silent at the rule's moment, and
+the same line records it, with three fields more. A loop whose hand-overs keep going wrong is
+held, and the hold writes a WARN line of its own. The read takes both lines, so one pass reads a
+fleet of mixed versions and levels, and for a host at `act` it is P5b's acceptance read too
+(**Reading a host at `act`**, below).
+
 ```bash
 scripts/prod-mongo-read.sh --mars --yes --env HANDOVER_EXPLAIN=1 scripts/handover-shadow-read.cjs | grep -o 'OUT .*'   # one day's plan; reads nothing
 scripts/prod-mongo-read.sh --mars --yes scripts/handover-shadow-read.cjs | grep -o 'OUT .*'
-node scripts/handover-shadow-read.cjs --self-test          # the fold, the query's shape, index and plan, and the window, on invented races (50 checks)
-node scripts/handover-shadow-read.cjs --fixtures           # those races as `agent_logs` batches: a rehearsal's seed
+node scripts/handover-shadow-read.cjs --self-test          # the fold, the query's shape, index and plan, and the window, on invented races and holds (75 checks)
+node scripts/handover-shadow-read.cjs --fixtures           # those races and a hold as `agent_logs` batches: a rehearsal's seed
 node scripts/handover-shadow-read.cjs --fixtures-agents    # and their devices' rows
 ```
 
 **The query is the stall census's** (`scripts/fr65-stall-census.cjs:850`), with
-another pattern and other fields (`pipelineFor`, `scripts/handover-shadow-read.cjs:210`).
-Unlike the census it pins its index (`hintFor`, `scripts/handover-shadow-read.cjs:236`), as
+another pattern and other fields (`pipelineFor`, `scripts/handover-shadow-read.cjs:254`).
+Unlike the census it pins its index (`hintFor`, `scripts/handover-shadow-read.cjs:280`), as
 `scripts/rc-path-report.cjs` pins its own (§8). And it matches only the batches a daemon
 uploads (`source: agent`): the record is the daemon's own line.
 
@@ -478,8 +484,8 @@ uploads (`source: agent`): the record is the daemon's own line.
 flowchart LR
     W["the window<br/>8 days at most"] --> D["one query a day<br/>maxTimeMS 240 s, no disk use"]
     D --> M["match and sort on created_at<br/>over a pinned index"]
-    M --> F["filter: the lines whose msg<br/>starts with the phrase"]
-    F --> P["project: the record's<br/>16 fields and no other"]
+    M --> F["filter: the lines whose msg<br/>starts with either phrase"]
+    F --> P["project: the record's<br/>19 fields and a hold's mark"]
     P --> K["limit: one race past<br/>the day's cap"]
     K --> C["the client folds and judges,<br/>or refuses a day over the cap"]
 ```
@@ -510,7 +516,7 @@ it is a rehearsal's and never production's.
 self-test fails a pipeline that holds `$text`.
 
 ⚠️ **A day over the cap is refused, never read short.** A day's pipeline ends one race past
-`MAX_RACES_A_DAY` (`scripts/handover-shadow-read.cjs:71`; 100 000: a loop starts one race a minute at the most, so this is some
+`MAX_RACES_A_DAY` (`scripts/handover-shadow-read.cjs:88`; 100 000: a loop starts one race a minute at the most, so this is some
 seventy loops racing through a whole day). When a day returns more, the read prints
 `OUT STOPPED day …` and ends with an error and no verdict. A daemon that writes records
 without end is a finding of its own, and a day cut at the cap would be a verdict over part
@@ -519,7 +525,7 @@ The devices' rows are read 500 at a time.
 
 | Setting (`--env NAME=VALUE`) | What it does |
 |---|---|
-| `HANDOVER_SINCE`, `HANDOVER_UNTIL` | the window, by the batches' store time (ISO 8601). Default: the last 7 days. Over 8 days is refused (`windowOf`, `scripts/handover-shadow-read.cjs:280`) |
+| `HANDOVER_SINCE`, `HANDOVER_UNTIL` | the window, by the batches' store time (ISO 8601). Default: the last 7 days. Over 8 days is refused (`windowOf`, `scripts/handover-shadow-read.cjs:324`) |
 | `HANDOVER_TENANT`, `HANDOVER_AGENTS` | one org (hex), and devices of it (hex, comma-separated): a lab cell's read |
 | `HANDOVER_URI`, `HANDOVER_DB` | another server and database: a rehearsal's. Never a production address, which holds a password and would sit in an argument list |
 | `HANDOVER_EXPLAIN` | `1`: the plan of the window's first day, and no read. `stats`: that day is also run and what it examined is printed; refused without `HANDOVER_URI` |
@@ -530,15 +536,18 @@ The devices' rows are read 500 at a time.
 | `OUT plan …` | with `HANDOVER_EXPLAIN`: the stages of one day's query, the outermost first |
 | `OUT blocking-sort …` | with `HANDOVER_EXPLAIN`: `none`, or `YES` for a `SORT` stage in the plan or a `$sort` the server left in the pipeline. `YES` is a finding: the read is not run |
 | `OUT examined …` | with `HANDOVER_EXPLAIN=stats`: the index keys and the batches that one day's plan examined, and how many it handed on (batches, where the plan ends before the pipeline's own stages) |
-| `OUT day …` | one day's query: how many races it returned, and how long it took |
+| `OUT day …` | one day's query: how many races it returned, and how many holds when there were any, and how long it took |
 | `OUT STOPPED day …` | a day over the cap: nothing is judged, and the read ends with an error |
 | `OUT race …` | one race: its line's time, its device's id, the daemon's version, the device's class, then the record's own fields |
 | `OUT races … devices … stored …` | the window's size |
 | `OUT dial …` | how the replacements' dials ended, a failed one by its kind and an HTTP answer by its status |
 | `OUT dial_ms …` | `T`, over the dials that were ready |
 | `OUT old …` | what the old sockets did first |
-| `OUT hand-overs … wrong … cut-short … keeps …` | the races the rule would have handed over; how many of those the old socket answered after; how many were watched for less than the bar's 15 s; and how many had a session to keep |
-| `OUT saved_ms …` | the old connection's end less the look: how much sooner than today's rule a hand-over would have come |
+| `OUT hand-overs … wrong … cut-short … keeps …` | the races the rule handed over or would have; how many of those the old socket answered after; how many were watched for less than the bar's 15 s; and how many had a session to keep |
+| `OUT acted … wrong … bye …` | P5b: the hand-overs that were done; how many of those the old socket answered after (bar 1 counts them with the rest); and after how many the server's goodbye to the replaced connection reached the old socket, which is never an answer. `\| not acted by …` follows when a race at `act` that the rule decided for did no hand-over: how many, by the daemon's word for why |
+| `OUT holds …` | how many times a loop's hand-overs were held in the window: every hold, and none of them counted as a race |
+| `OUT hold …` | one hold, the oldest first and 10 at the most: its line's time, its device's id, the daemon's version, the device's class and the loop's org |
+| `OUT saved_ms …` | the old connection's end less the look: how much sooner than today's rule a hand-over would have come. A hand-over that was done is left out: its connection ended by the hand-over |
 | `OUT bar-1 …` | the first verdict |
 | `OUT bar-2 …` | the second verdict, with the loop and the window that read highest |
 | `OUT by-device …` | the same count over a whole device, all its loops |
@@ -548,7 +557,7 @@ The devices' rows are read 500 at a time.
 A query that runs out of its `maxTimeMS` throws, and the read ends with no verdict. It never
 returns a part of a day as the whole.
 
-**The verdicts** (`verdictWrong`, `scripts/handover-shadow-read.cjs:115`).
+**The verdicts** (`verdictWrong`, `scripts/handover-shadow-read.cjs:134`).
 
 | Word | When |
 |---|---|
@@ -566,7 +575,7 @@ returns a part of a day as the whole.
   whole log on one row, its first enrollment's, so the row names the device. The host
   name's hash is used only for a batch that names no row: two devices that share a host
   name, clones or an image's default, would otherwise read as one loop.
-- **The window is 635 s, not 600** (`busiest`, `scripts/handover-shadow-read.cjs:102`).
+- **The window is 635 s, not 600** (`busiest`, `scripts/handover-shadow-read.cjs:121`).
   A record's time is its line's, written when the race settled: within 35 s of its probe (the
   30 s watch and one pong's 5 s grace). Hand-overs that lie inside 10 minutes can so have
   lines up to 635 s apart. The read takes the wider window, and its count can only overstate.
@@ -577,17 +586,40 @@ returns a part of a day as the whole.
 - **`cut-short` is the bar's blind spot, counted.** In shadow the old socket still ends by
   today's rule at about 20 s, so a look later than 5 s leaves less than 15 s to see an answer
   in, and a wrong hand-over among those can read as right. A high `cut-short` beside a low
-  `wrong` is weak evidence.
+  `wrong` is weak evidence. A hand-over that was done is never cut short: after it the old
+  socket is read the whole 15 s past the rule's moment.
 - **The window is by store time.** A device that was offline uploads its lines when it is back,
   so a record can be stored well after its race. Its line's own time is what `race` prints and
   what bar 2 counts by.
 
+**Reading a host at `act`.** A race that handed over writes the same line as one that would
+have, with `acted=true`, so both bars count it like any other: `wrong` has one meaning at both
+levels, a frame on the old socket within 15 s of the rule's moment. `OUT acted …` says how many
+of the window's hand-overs were done and how many of those were wrong. Its `bye` is how often
+the server's goodbye to the replaced connection still reached the old socket: the hand-over's
+own echo, which shows only that the path delivers to the device, and after a route change a
+socket is often dead one way only, so it is never read as an answer. `not acted by` gives the
+daemon's word for each race at `act` that the rule decided for and that did not hand over:
+`held` (the loop is held), `no_window` (the connection keeps no session through its loss, so it
+never hands over), `answered` (the old socket spoke between the rule's look and the loop's),
+`token` (the device's token changed after the dial), `ended` (the connection ended first) or
+`untaken` (the loop never came for the replacement).
+
+**Holds, and P5b's acceptance read.** Three wrong hand-overs of one loop
+inside 600 s hold that loop's hand-overs for an hour, in the daemon's memory only (a restart
+forgets it), and the hold writes one WARN line. A held loop races as at `shadow`, and its records
+say `why=held`. The read never counts a hold as a race: `OUT holds …` counts every one in the
+window, and `OUT hold …` names the oldest 10 by device, version, class and org. For a host at
+`act` the acceptance read is `OUT holds 0` over a working week of that host's records
+(`HANDOVER_TENANT` and `HANDOVER_AGENTS`, a window given both its ends), together with
+`OUT bar-1 …`.
+
 **Held to the daemon by a test.** The read finds a record by the start of its message and
 reads it by its fields' names. A rename in the daemon alone would leave it with no race, and a
 verdict over nothing. `the_reader_reads_the_record_the_daemon_writes`
-(`agents/roomlerd/src/handover.rs:1420`) includes this script and fails unless its
-phrase starts the daemon's message, its field names are the record's in a line's order, and
-its three times are the rule's.
+(`agents/roomlerd/src/handover.rs:2512`) includes this script and fails unless its
+phrase starts the daemon's message, its hold phrase starts the hold's, its field names are the
+record's in a line's order, and its three times are the rule's.
 
 **Rehearsed on a server, and run on production once for its before side (2026-11-29).** The
 fold passes its checks on invented races: a wrong hand-over, a look too late for the bar's
@@ -602,6 +634,17 @@ wrote the record: `HANDOVER_EXPLAIN=1` read `created_at_1` with no sort stage, a
 7-day read against the bar waits for the release and the image that carry Part 5a. Give a
 hand-picked window both of its ends: the reader has no rest between its day queries, and a
 window given by its start alone gets one more short query for its tail.
+
+**Changed for P5b, so rehearse it again before it reads production.** The rehearsal above read
+the P5a script. This one's filter also takes the hold's phrase, its last `$project` adds the
+`held` mark, its fold counts holds apart, and its seed adds four races at `act` and a hold
+(16 batches, and 4 rows from `--fixtures-agents`). Before a production read with it, run it
+on a throwaway `mongo:7` that holds the fleet module's indexes and the new seed:
+`HANDOVER_EXPLAIN=1` and `stats` on the pinned index with `blocking-sort none` in each shape of
+read, then a read of the seed's window. The fold's counts over that seed are
+`OUT races 15 devices 5 …`, `OUT acted 2 wrong 1 bye 1 | not acted by held=1 no_window=1` and
+`OUT holds 1`.
+
 ## 10. The close census: what a peer's close did, across the fleet
 
 A WebRTC peer's close that stalls, or that is given up, shows on no test host: it needs a path
@@ -724,11 +767,11 @@ its queue, is missing altogether. So every count is a floor.
 **Held to the daemon by three tests.** The census finds a line by the start of its message,
 reads a sweep by its fields' names, and tells a wait by design by the `exit` its line names. A
 change in the daemon alone would leave it counting nothing, or counting on the wrong side.
-Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:11131`):
+Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:11334`):
 
 | Test | It fails unless |
 |---|---|
-| `the_census_names_the_exits_whose_sweep_waits_by_design` | the census's waits by design are the exits whose closes `tunnel_sweep_at` (`agents/roomlerd/src/signaling.rs:6767`) does not send off together, and the word of the net's own sweep (`connection_ended`) is none of them |
+| `the_census_names_the_exits_whose_sweep_waits_by_design` | the census's waits by design are the exits whose closes `tunnel_sweep_at` (`agents/roomlerd/src/signaling.rs:6927`) does not send off together, and the word of the net's own sweep (`connection_ended`) is none of them |
 | `the_census_looks_for_lines_the_daemon_writes` | each of its ten phrases starts a message the daemon writes |
 | `the_census_reads_a_sweep_by_the_fields_its_lines_carry` | a sweep that met a slow close writes both of its lines with the reason and the fields the census reads them by, and the net's line carries its two counts |
 

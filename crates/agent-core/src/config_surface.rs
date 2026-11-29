@@ -736,8 +736,8 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Advanced,
         // LIVE: every MAJOR network change reads the value at that moment.
         live: true,
-        kind: "enum:off|shadow",
-        description: "FR-22 Part 5 - this device's say on the hand-over of its control socket: `shadow` (empty; the default) or `off`. In `shadow`, on a connection whose server says so too, a MAJOR network change also dials a replacement control socket beside the old one, times it against the old socket's answer, closes it unused, and writes one log line saying what a hand-over would have done. Nothing else changes: the old socket is judged as before. `off` dials no second socket from the next network change on, with no restart; `shadow` again takes effect at the device's next connection. The server's own setting (`rc.control_ws_handover`) is the fleet-wide switch, and the lower of the two decides.",
+        kind: "enum:off|shadow|act",
+        description: "FR-22 Part 5 - this device's say on the hand-over of its control socket: `shadow` (empty; the default), `act` or `off`. On a connection whose server says so too, a MAJOR network change also dials a replacement control socket beside the old one and times it against the old socket's answer. In `shadow` the replacement is closed unused and one log line says what a hand-over would have done; the old socket is judged as before. In `act`, where the server says `act` too and the connection keeps its sessions, a replacement that is ready while the old socket has been silent for 2 s and for twice the dial takes over: the device says hello on it and stays reachable, instead of waiting out the 20 s rule and a redial. A hand-over whose old socket answers within 15 s of the moment it was decided is counted, and three inside ten minutes stop the hand-overs of that organisation's control connection for an hour. `off` dials no second socket from the next network change on, with no restart. `act` after `shadow` takes effect at the next network change; anything after `off` at the device's next connection. The server's own setting (`rc.control_ws_handover`) is the fleet-wide switch, and the lower of the two decides.",
     },
     KeyMeta {
         key: "overlay_warm_relay",
@@ -5209,10 +5209,10 @@ mod tests {
         }
     }
 
-    /// FR-22 Part 5 — `control_ws_handover`: `off` and `shadow` are stored,
-    /// blank clears the key (the default, `shadow`), and anything else is
-    /// refused, `act` included: this build does no more than `shadow`. It is
-    /// live, so a change needs no restart.
+    /// FR-22 Part 5 — `control_ws_handover`: `off`, `shadow` and `act` are
+    /// stored, blank clears the key (the default, `shadow`), and anything
+    /// else is refused rather than read as `off` without a word. It is live,
+    /// so a change needs no restart.
     #[test]
     fn control_ws_handover_set_echo_clear_and_validate() {
         let key = "control_ws_handover";
@@ -5229,9 +5229,11 @@ mod tests {
             Some("shadow"),
             "kept, not cleared"
         );
+        apply(&mut cfg, key, Some(" Act ")).unwrap();
+        assert_eq!(cfg.control_ws_handover.as_deref(), Some("act"));
         apply(&mut cfg, key, Some("")).unwrap();
         assert_eq!(cfg.control_ws_handover, None, "blank clears to the default");
-        for bad in ["act", "on", "1", "true", "shadow,off"] {
+        for bad in ["on", "1", "true", "shadow,off", "acts"] {
             assert!(
                 apply(&mut cfg, key, Some(bad)).is_err(),
                 "{bad:?} must be refused"
