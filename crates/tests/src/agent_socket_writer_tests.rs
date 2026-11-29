@@ -7,7 +7,8 @@
 //! that does not read while the server sends to it is ended within the
 //! deadline of the write in progress, and the server marks it offline; and a
 //! newer connection for the same device ends the old one within its bound
-//! while a write to the old one is in progress.
+//! while a write to the old one is in progress. And on the default settings:
+//! a device's Ping is answered by one Pong, with its payload.
 
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::agent_presence_tests::{connect_agent, enroll};
+use crate::agent_removal_tests::Ws;
 use crate::fixtures::seed::SeededTenant;
 use crate::fixtures::test_app::TestApp;
 use crate::session_media_plan_tests::Logged;
@@ -43,6 +45,8 @@ const PACE: Duration = Duration::from_millis(250);
 const SAMPLE: Duration = Duration::from_millis(50);
 /// The agent socket's disconnect line (#3517).
 const DISCONNECTED: &str = "remote-control agent WS disconnected";
+/// How long a cell listens for the Pongs to its Ping.
+const PONGS_WITHIN: Duration = Duration::from_secs(2);
 
 async fn spawn(send_deadline: Duration) -> TestApp {
     TestApp::spawn_with_settings(|s| {
@@ -117,6 +121,25 @@ async fn row(app: &TestApp, seeded: &SeededTenant, agent_id: &str) -> Value {
     .json()
     .await
     .unwrap()
+}
+
+/// The payloads of the Pongs `ws` hears within [`PONGS_WITHIN`], in order.
+/// Every other frame is skipped.
+pub(crate) async fn pongs_within(ws: &mut Ws) -> Vec<String> {
+    let until = Instant::now() + PONGS_WITHIN;
+    let mut pongs = Vec::new();
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match timeout(left, ws.next()).await {
+            Err(_) => return pongs,
+            Ok(Some(Ok(Message::Pong(data)))) => {
+                pongs.push(String::from_utf8_lossy(&data).into_owned());
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(e))) => panic!("the socket failed: {e}"),
+            Ok(None) => panic!("the socket ended"),
+        }
+    }
 }
 
 /// This thread's disconnect lines for `agent_id`, once there are `n` of them,
@@ -309,4 +332,33 @@ async fn a_newer_connection_ends_the_old_one_while_a_write_to_it_is_in_progress(
     let row = row(&app, &seeded, &agent_id).await;
     assert_eq!(row["status"], "online", "row: {row}");
     let _ = new.close(None).await;
+}
+
+/// A registered device sends a Ping with a payload of its own: within the
+/// next 2 s it hears exactly one Pong, with that payload. The server runs its
+/// default settings here.
+#[tokio::test]
+async fn a_devices_ping_is_answered_by_one_pong() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("agentwriter4").await;
+    let (agent_id, token) = enroll(&app, &seeded, "mach-4675-ping").await;
+    let aid = ObjectId::parse_str(&agent_id).unwrap();
+    let hub = app.state.fleet().rc_hub.clone();
+    let mut ws = connect_agent(&app, &token).await;
+    assert!(
+        within(SLACK, || hub.is_agent_online(aid)).await,
+        "the Hub holds the device"
+    );
+
+    ws.send(Message::Ping(b"4675".to_vec().into()))
+        .await
+        .expect("the Ping goes out");
+    let pongs = pongs_within(&mut ws).await;
+    assert_eq!(
+        pongs,
+        ["4675"],
+        "one Pong, with the Ping's payload: heard {} Pongs",
+        pongs.len()
+    );
+    let _ = ws.close(None).await;
 }

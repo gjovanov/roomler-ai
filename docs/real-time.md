@@ -1077,21 +1077,23 @@ A registration that a rotation ended closes with
   [tunnels.md](tunnels.md#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)).
 - Each agent's control socket (`/ws?role=agent`) has its own writer on the server, with
   a bounded queue in front of it (#4675, core's writer with no Ping period,
-  `crates/modules/fleet/src/socket.rs:376-380`). The pump puts each of the Hub's
+  `crates/modules/fleet/src/socket.rs:377-381`). The pump puts each of the Hub's
   messages to the device on the queue and returns, and the writer sends it
-  (`pump_server_messages`, `:1513`); a device's Ping gets its Pong through the queue.
-  The queue holds 64 messages, as many as the Hub's channel to a device
-  (`SERVER_TX_CAPACITY`, `crates/modules/fleet/src/hub.rs:46`), and 16 MiB. A full
-  queue drops the message, as a full channel to a device does, and the socket stays;
-  one WARN a second at most counts the drops (`agent WS queue full: messages dropped`,
-  with `dropped`). Each write has a send deadline of 30 s plus its size at 32 KiB/s
-  (`AGENT_SOCKET_SEND_DEADLINE`, `AGENT_SOCKET_SEND_FLOOR`, `socket.rs:1483`, `:1494`),
-  so the netmap a large organisation sends at each join, several MB, gets the time a
-  slow link needs. A write that misses it ends the socket as a lost link
-  (`cause=send_deadline`, [below](#how-an-agent-socket-ended-3517)), and the device
-  dials again. The server sends no Ping on this socket: the device's own pings and
-  heartbeats feed its receive deadline, and a socket silent past
-  `rc.ws_rx_deadline_secs` is reaped.
+  (`pump_server_messages`, `:1528`). The queue holds 64 messages, as many as the Hub's
+  channel to a device (`SERVER_TX_CAPACITY`, `crates/modules/fleet/src/hub.rs:46`), and
+  16 MiB. A full queue drops the message, as a full channel to a device does, and the
+  socket stays; one WARN a second at most counts the drops (`agent WS queue full:
+  messages dropped`, with `dropped`). Each write has a send deadline of 30 s plus its
+  size at 32 KiB/s (`AGENT_SOCKET_SEND_DEADLINE`, `AGENT_SOCKET_SEND_FLOOR`,
+  `socket.rs:1498`, `:1509`), so the netmap a large organisation sends at each join,
+  several MB, gets the time a slow link needs. A write that misses it ends the socket as
+  a lost link (`cause=send_deadline`, [below](#how-an-agent-socket-ended-3517)), and the
+  device dials again. At the teardown the writer writes what is queued, within 1 s,
+  then ends; a device that does not read is cut at the bound (`socket.rs:1129-1143`).
+  The server sends no Ping on this socket: the device's own pings and heartbeats feed
+  its receive deadline, and a socket silent past `rc.ws_rx_deadline_secs` is reaped. A
+  device's Ping is answered by the WebSocket library's own Pong, and the read loop
+  sends none (`socket.rs:1093`).
 - `rc:goodbye` close reasons distinguish *replaced by newer connection* (benign
   restart) from *deleted / policy-rejected* (stop retrying).
 - At a MAJOR network change an agent pings its control link at once and judges it
@@ -1277,14 +1279,14 @@ the fleet.
 ### How an agent socket ended (#3517)
 
 Every end of a registered agent socket leaves one line on the pod that held it, at the
-end of its teardown (`crates/modules/fleet/src/socket.rs:1188-1200`), and its `cause`
+end of its teardown (`crates/modules/fleet/src/socket.rs:1203-1215`), and its `cause`
 says how the socket ended:
 
 ```
 INFO roomler_ai_mod_fleet::socket: remote-control agent WS disconnected agent_id=… cause=error kind=eof error="…"
 ```
 
-Each exit of the read loop (`socket.rs:625`) breaks with a `SocketEnd`
+Each exit of the read loop (`socket.rs:626`) breaks with a `SocketEnd`
 (`crates/modules/fleet/src/socket_end.rs:34`), so an exit added later does not compile
 until it names its cause. `cause` is always on the line. Every other field appears only
 with the cause it belongs to, so the line never carries a field that means nothing for
@@ -1310,8 +1312,8 @@ flowchart LR
 | `close` | `code`, `reason` (quoted) | the device sent a close frame with a status code |
 | `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2383`) |
 | `error` | `kind`, `error` (quoted) | the read failed; `kind` below |
-| `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:659`). The check runs on a tick, so `elapsed_s` reads past the deadline |
-| `send_deadline` | — | a write to the device did not complete within its send deadline, 30 s plus the write's size at 32 KiB/s ([above](#connection-hygiene), #4675): a lost link. The loop sees the writer's end in the arm right after the cancel's (`socket.rs:644`), and the device dials again |
+| `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:660`). The check runs on a tick, so `elapsed_s` reads past the deadline |
+| `send_deadline` | — | a write to the device did not complete within its send deadline, 30 s plus the write's size at 32 KiB/s ([above](#connection-hygiene), #4675): a lost link. The loop sees the writer's end in the arm right after the cancel's (`socket.rs:645`), and the device dials again |
 | `write_error` | — | a write to the device failed: a lost link (#4675) |
 | `queue_full` · `writer_ended` · `queue_closed` · `writer_panicked` | — | the writer's other ends (`WriteEnd`, `crates/core/src/ws/writer.rs:209`), none expected here: the agent socket's queue drops a message that does not fit, the server ends the writer only in the teardown, and the loop holds a handle to the queue while it runs. `writer_panicked` is a panic in the writer's task |
 | `cancelled` | `by` | the Hub cancelled the loop; `by` below |
@@ -1356,12 +1358,12 @@ pins. If axum moves to another one, every error reads `other`, and the loopback 
 `socket::tests::a_dropped_tcp_leg_reads_eof` fails first.
 
 **Before the hello.** A socket that ends before its `rc:agent.hello` registered nothing,
-so it gets no disconnect line. The hello wait (`read_hello`, `socket.rs:1866`,
-over `read_next_rc`, `:1460`) says how it ended on its own warn line,
+so it gets no disconnect line. The hello wait (`read_hello`, `socket.rs:1875`,
+over `read_next_rc`, `:1475`) says how it ended on its own warn line,
 `agent opened WS without rc:agent.hello — closing`, with the same `cause`, `code`,
 `reason`, `kind` and `error`. Before #3517 that line read `other=None` for every end.
 
-A control socket has 120 s to say its hello (`HELLO_WAIT`, `socket.rs:1862`,
+A control socket has 120 s to say its hello (`HELLO_WAIT`, `socket.rs:1871`,
 FR-22 P5a). One that says none and does not end either is closed then, with
 `cause=no_hello elapsed_s=120` on that warning. The time is the whole wait's: frames that
 are no hello do not start it again. A device says its hello right after the upgrade.
@@ -1422,7 +1424,7 @@ either, and gets no disconnect line; its own line says why. `refusing agent WS: 
 generation this pod admits for the device`, with `floor`, is the Hub's refusal
 (`socket.rs:268`): a rotation's floor (P1b) or, while the rotation is on, the entry of a
 higher generation, which stays (P1c). While the rotation is on, the registration first
-reads the row after the hello (`registration_generation`, `socket.rs:1418`), and its
+reads the row after the hello (`registration_generation`, `socket.rs:1433`), and its
 refusals carry `at=registration`: `refusing agent WS: token of another generation`, with
 the upgrade's `reason` and `row_gen`, and `refusing agent WS: row gone (a reaped ephemeral
 device?)`.

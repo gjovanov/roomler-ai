@@ -35,7 +35,7 @@ use crate::socket_end::SocketEnd;
 use axum::{extract::WebSocketUpgrade, response::Response};
 use roomler_core::ws::upgrade::{MAX_WS_MESSAGE_BYTES, send_goodbye_and_close, tid_matches_claim};
 use roomler_core::ws::writer::{
-    Queued, SendDeadline, USER_SOCKET_QUEUE_BYTES, WsSender, end_writer, write_side,
+    Queued, SendDeadline, USER_SOCKET_QUEUE_BYTES, WRITER_ENDS_WITHIN, WsSender, write_side,
 };
 
 /// Handle a socket that authenticated as an agent.
@@ -372,7 +372,8 @@ pub async fn handle_agent_socket(
     // #4675 — the socket's one writer, which alone owns its write half, and
     // the queue in front of it: as many messages as the Hub's channel to the
     // device holds, and a full queue drops a message as that channel does.
-    // The pump puts the Hub's messages on it; a device's Ping puts its Pong.
+    // The pump puts the Hub's messages on it; the loop's `sender` keeps it
+    // open until the teardown.
     let (sender, queue) =
         WsSender::dropping(crate::hub::SERVER_TX_CAPACITY, USER_SOCKET_QUEUE_BYTES);
     let deadline = send_deadline(&state.settings.rc);
@@ -1087,7 +1088,9 @@ pub async fn handle_agent_socket(
                             debug!(%agent_id, %e, "ignoring non-rc:* message on agent socket");
                         }
                     },
-                    Ok(Message::Ping(data)) => answer_ping(&sender, data),
+                    // The WebSocket library's own Pong answers the Ping. A
+                    // Pong that the loop wrote would be a second one.
+                    Ok(Message::Ping(_)) => {}
                     Ok(Message::Close(frame)) => break SocketEnd::of_close(frame),
                     Err(e) => break SocketEnd::of_error(&e),
                     _ => {}
@@ -1104,8 +1107,9 @@ pub async fn handle_agent_socket(
     // explicitly — but the `pump.abort()` is kept as a belt-and-
     // suspenders for the case where the tx-identity check skipped
     // the removal and the pump is still wired to the live channel.
-    // #4675 — the writer ends right after it (`end_writer`, within 1 s),
-    // unless the writer's own end ended the loop.
+    // #4675 — then, unless the writer's own end ended the loop, the writer
+    // writes what is queued, within 1 s, then ends; a device that does not
+    // read is cut at the bound.
     // FR-69 P5c — the holders release first, BEFORE the Hub unregistration
     // and regardless of who owns the slot: `network` tears down the tunnel
     // sessions this connection originated (P3b-2 — they live on its peers)
@@ -1124,7 +1128,18 @@ pub async fn handle_agent_socket(
         .unregister_agent(agent_id, Some(&registered_tx));
     pump.abort();
     if !matches!(end, SocketEnd::Writer(_)) {
-        end_writer(&sender, writer).await;
+        // The pump's clone and the loop's `sender` are the queue's only
+        // senders, so dropping both closes the queue. The writer then writes
+        // what is queued and ends with `QueueClosed`. A new holder of a sender
+        // must drop before this point, or every teardown waits its full second.
+        let _ = pump.await;
+        drop(sender);
+        if tokio::time::timeout(WRITER_ENDS_WITHIN, &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
+        }
     }
     // FR-69 P5c — the holders learn whether this removal was ours: `network`
     // runs the overlay leave only then (rc.307 B — a displaced connection's
@@ -1590,12 +1605,6 @@ fn say_drops(agent_id: ObjectId, dropped: Option<u64>) {
     if let Some(dropped) = dropped {
         warn!(%agent_id, dropped, "agent WS queue full: messages dropped");
     }
-}
-
-/// #4675 — a device's Ping: its Pong goes on the socket's queue, and the
-/// socket's writer sends it.
-fn answer_ping(sender: &WsSender, data: axum::body::Bytes) {
-    let _ = sender.send(Message::Pong(data));
 }
 
 /// FR-92 — does this agent parse the org's keep-busy policy? Equality on
@@ -2322,22 +2331,6 @@ mod tests {
             .await
             .expect("the pump ends with the Hub's sender")
             .unwrap();
-    }
-
-    /// A device's Ping puts its Pong, with the Ping's payload, on the socket's
-    /// queue, and the writer sends it.
-    #[tokio::test]
-    async fn a_devices_ping_puts_its_pong_on_the_queue() {
-        let (sender, queue) = agent_queue();
-        let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
-        let _writer = tokio::spawn(write_side(sink, queue, None, SendDeadline::fixed(HOUR)));
-
-        answer_ping(&sender, axum::body::Bytes::from_static(b"probe"));
-
-        assert_eq!(
-            next_written(&mut written).await,
-            Message::Pong(axum::body::Bytes::from_static(b"probe"))
-        );
     }
 
     /// While a write to the socket is in progress, the pump goes on taking
