@@ -253,7 +253,7 @@ remote session, and nothing is kept unless all three are on:
 
 | Switch | Where it lives | Default | Off, fast |
 |---|---|---|---|
-| **The tunnel window**, `rc.tunnel_resume_secs` (`ROOMLER__RC__TUNNEL_RESUME_SECS`), in seconds | the server's config, read once at boot (`crates/config/src/settings.rs:1138`); at most 120 s is announced, as for FR-138's | 0: off. Nothing is announced or recorded, the sweep does not run, and a socket loss ends a session as before | 0, with the roll that restarts the pods |
+| **The tunnel window**, `rc.tunnel_resume_secs` (`ROOMLER__RC__TUNNEL_RESUME_SECS`), in seconds | the server's config, read once at boot (`crates/config/src/settings.rs:1138`); at most 120 s is announced, as for FR-138's | 0: off. Nothing is announced or recorded, the sweep does not run, a socket loss ends a session as before, and a device's removal reads nothing | 0, with the roll that restarts the pods |
 | **The resume scope**, FR-138's list (`/api/admin/rc-resume-scope`) | the `rc_resume_scope` collection | empty | a `PUT` without the entry: each device it covered is told a tunnel window of 0 on its live connection, with no roll |
 | **The verb** `tunnel-resume`, said by the device in its hello | the agent release | not said by any release before FR-158 P3 | — |
 

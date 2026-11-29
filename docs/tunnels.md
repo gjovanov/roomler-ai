@@ -1234,7 +1234,7 @@ it ends itself, and no other:
 | a tunnel-client connection the server ends: the connection loop tells the exit at once, or the end does once 5 s pass without the loop's answer; the exit is told once, whoever gets there first, and the client is told after it | `true` | `exit_end` (`crates/modules/network/src/tunnel.rs:1895`), from the end-signal arm of `handle_tunnel_client_socket` (`:290`) and from `end_socket` (`:2108`); `signal_end` (`:1913`) sets the flag first and waits for that arm at most 5 s (`END_TOLD_WITHIN`, `:104`) |
 | that connection's teardown, for a session the end has not told (one opened after it) | `true` | `Originator::exit_terminate` (`crates/modules/network/src/tunnel.rs:763`), which reads `Originator::server_ended`; a session the end told is told nothing more, on the client's ack or at the teardown (`Held::terminate`, `:662`) |
 | an agent connection the server ends itself: `Hub::kick_removed_agent` sets the connection's `ServerEnded` (`crates/modules/fleet/src/hub.rs:1361`), which `AgentCtx::server_ended` shares (`crates/core/src/agent_socket.rs:79`); the agent's relays from then on, and its teardown, which runs within 5 s of the kick (#4670) | `true` | `relay_tunnel_client_msg_from_agent` (`crates/modules/network/src/tunnel.rs:2327`), `teardown_agent_originated_sessions` (`:2568`) |
-| a kept session the server ends (FR-158 P2): nobody claimed it by `resume_by`, the sweep, a removed device, or the other half of a refused claim | `true` to the exit, `false` to the client | `exit_end_terminate` and `client_terminate` (`crates/modules/network/src/tunnel_resume.rs:228`, `:237`), from `finish_entry` (`:775`) |
+| a kept session the server ends (FR-158 P2): nobody claimed it by `resume_by`, the sweep, a removed device (whose own client half on this pod ends with its connection's teardown, the row above), or the other half of a refused claim | `true` to the exit, `false` to the client | `exit_end_terminate` and `client_terminate` (`crates/modules/network/src/tunnel_resume.rs:228`, `:237`), from `finish_entry` (`:812`) |
 | a claim the server refuses (FR-158 P2), to the device that claimed | `true` for a claim as `exit`, `false` for one as `client` | `refusal` (`crates/modules/network/src/tunnel_resume.rs:219`) |
 | every other relay and teardown: a socket that drops, a roll, a replacement, for a session that is not kept (a kept session's drop sends nothing, [below](#a-tunnel-session-outlives-its-control-sockets-for-a-window-fr-158-p2)) | `false` | the same sites |
 | a push to a client (`terminate_agent_sessions_now`, the relays in `agent_arms.rs`) | `false` | `crates/modules/network/src/tunnel.rs:2671`, `crates/modules/network/src/agent_arms.rs` |
@@ -1316,7 +1316,7 @@ P3. No device advertises `tunnel-resume` before P3, so until then nothing is kep
 
 | Switch | Where it lives | Default | Off |
 |---|---|---|---|
-| **The window**, `rc.tunnel_resume_secs` (`ROOMLER__RC__TUNNEL_RESUME_SECS`), in seconds | the server's config, read at boot (`crates/config/src/settings.rs:1138`); at most 120 s is announced (`capped_window`, `crates/modules/fleet/src/resume_scope.rs:492`) | 0: nothing is announced or recorded, the sweep does not run, a socket loss ends every session as before, and a claim is refused with nothing read | 0, with the roll that restarts the pods |
+| **The window**, `rc.tunnel_resume_secs` (`ROOMLER__RC__TUNNEL_RESUME_SECS`), in seconds | the server's config, read at boot (`crates/config/src/settings.rs:1138`); at most 120 s is announced (`capped_window`, `crates/modules/fleet/src/resume_scope.rs:492`) | 0: nothing is announced or recorded, the sweep does not run, a socket loss ends every session as before, a claim is refused with nothing read, and a device's removal reads nothing | 0, with the roll that restarts the pods |
 | **The resume scope**, FR-138's list (`GET` / `PUT /api/admin/rc-resume-scope`) | `rc_resume_scope` | empty | a `PUT` without the device or org: each connection it covered is told a window of 0, which withdraws it |
 | **The verb** `tunnel-resume` in `AgentCaps.rpc` | the device's hello | not advertised before P3 | a connection without it is never told a window |
 
@@ -1354,8 +1354,8 @@ A session that stays whole for 30 days without one drop loses its row, and at it
 
 | A control socket drops | What the server does | Where |
 |---|---|---|
-| the opener's | its half is detached: `client.conn` cleared, `resume_by = now + window`, the reply path and the by-origin index dropped | `on_client_teardown` (`tunnel_resume.rs:516`), from `teardown_agent_originated_sessions` (`crates/modules/network/src/tunnel.rs:2317`) |
-| the exit's | its half is detached the same way and leaves the device's by-target set, so today's path does not end it | `on_exit_teardown` (`tunnel_resume.rs:601`), before `terminate_sessions_targeting_agent` (`crates/modules/network/src/agent_socket.rs:276`) |
+| the opener's | its half is detached: `client.conn` cleared, `resume_by = now + window`, the reply path and the by-origin index dropped | `on_client_teardown` (`tunnel_resume.rs:518`), from `teardown_agent_originated_sessions` (`crates/modules/network/src/tunnel.rs:2317`) |
+| the exit's | its half is detached the same way and leaves the device's by-target set, so today's path does not end it | `on_exit_teardown` (`tunnel_resume.rs:621`), before `terminate_sessions_targeting_agent` (`crates/modules/network/src/agent_socket.rs:281`) |
 | either, on a connection with no window (a scope change can withdraw one), or one the server ended | the session ends as today, and its record ends (`drop`, or `removed`) | the same |
 | either, for a session whole for 30 days | the session ends as today, and nothing is written: the record may be gone | the same |
 
@@ -1367,22 +1367,24 @@ it matches only the open record at the number the pod holds, whose half names th
 **Every end.** Each end the server decides asks the exit to close the session's connection, and never the client
 (#4542, [above](#a-session-the-server-ends-itself-closes-its-quic-connection-at-the-exit-4542)). The pod that holds
 the session tells the exit device on its current connection to that pod, whether or not that connection holds the
-half (`finish_entry`, `tunnel_resume.rs:775`):
+half (`finish_entry`, `tunnel_resume.rs:812`):
 
 | What ends a kept session | `end_source` | The exit | The client | Where |
 |---|---|---|---|---|
-| nobody claims it by `resume_by`: the pod's timer, which reads the record and ends it at the number read | `timer` | told, `close_connection: true` | told, `false` | `on_timer` (`tunnel_resume.rs:957`), armed at the detach |
-| a record no pod ended by `resume_by` (its pod went away): the sweep, every `rc.presence_sweep_secs`, on one pod a cycle | `sweep` | the same, from the sweeping pod | the same | `run_sweep` (`:1058`), spawned by `spawn` (`:1026`) only while the window is on |
-| a claim the server refuses, whose device the open record names in that role | `claim` | `true`: its refusal, or told when the client claimed | `false`: its refusal, or told when the exit claimed | `claim_one` (`:1144`), from `answer_claims` (`:1104`) |
-| one of its devices is removed, at once, connected or not (O7 a) | `removed` | `true` | `false` | `end_removed` (`:1202`), from `NetworkHooks::agent_removed` (`crates/modules/network/src/hooks.rs:40`), before the row delete and the kick; a half of the removed device attached to this pod is ended by its kick's teardown |
-| a device's own terminate | `client` or `exit` | relayed as today | relayed as today | `asked_end` (`:738`) |
+| nobody claims it by `resume_by`: the pod's timer, which reads the record and ends it at the number read | `timer` | told, `close_connection: true` | told, `false` | `on_timer` (`tunnel_resume.rs:1010`), armed at the detach |
+| a record no pod ended by `resume_by` (its pod went away): the sweep, every `rc.presence_sweep_secs`, on one pod a cycle | `sweep` | the same, from the sweeping pod | the same | `run_sweep` (`:1111`), spawned by `spawn` (`:1079`) only while the window is on |
+| a claim the server refuses, whose device the open record names in that role | `claim` | `true`: its refusal, or told when the client claimed | `false`: its refusal, or told when the exit claimed | `claim_one` (`:1197`), from `answer_claims` (`:1157`) |
+| one of its devices is removed, at once, connected or not (O7 a), while the window is on (`removal_reads`, `:1253`): at 0 a removal reads nothing | `removed` | `true` | `false` | `end_removed` (`:1277`), from `NetworkHooks::agent_removed` (`crates/modules/network/src/hooks.rs:41`), before the row delete and the kick. Like every end the server decides, the exit is asked to close and the end is audited once; the removed device's own client half, when attached to this pod, ends with its kick's teardown, which does both |
+| a device's own terminate | `client` or `exit` | relayed as today | relayed as today; an exit's own end of a kept session whose client is away ends the session there, and with no client to tell, nothing is relayed (its close is audited there) | `asked_end` (`:773`); the exit's from `on_exit_frame` (`:742`), before the relay |
 
 Each end the server decides is fenced at the number the pod holds or read (`EndFence`,
 `crates/services/src/dao/tunnel_session.rs:34`; the end at `resume_by` also on `resume_by <= now`), so a late write
 from an older connection or pod matches nothing. A device's own terminate and a removal end the open record at any
 number. A detach that matched nothing reads the record again and gives up only what its connection held
 (`after_lost_write`, `tunnel_resume.rs:276`): an ended or absent record ends what this pod holds, a number moved by
-the other half's claim is tried once more, and a half that moved to another connection is given up.
+the other half's claim is tried once more, and a half that moved to another connection is given up. A give-up takes
+the entry only by compare-and-set, while its half is still away at a number no newer than the lost write's
+(`gives_up`, `:968`).
 
 **The claim, in P2a.** A device names the sessions it kept in its hello
 (`kept_tunnels: [{session_id, role: client | exit}]`, `crates/remote_control/src/signaling.rs:101`), each session once
@@ -1413,16 +1415,21 @@ sequenceDiagram
 ```
 
 Locked by lib tests: `only_a_live_quic_session_opened_by_a_device_with_both_windows_is_kept`,
-`a_claim_is_decided_from_its_row_as_the_table_says`, `a_refused_claim_asks_an_exit_to_close_and_never_a_client` and
-`a_write_that_matched_nothing_gives_up_only_what_its_connection_held`
-(`crates/modules/network/src/tunnel_resume.rs`); `a_tunnel_window_needs_the_setting_the_verb_and_the_scope`,
+`a_claim_is_decided_from_its_row_as_the_table_says`, `a_refused_claim_asks_an_exit_to_close_and_never_a_client`,
+`a_write_that_matched_nothing_gives_up_only_what_its_connection_held`,
+`a_removal_reads_the_records_only_while_the_window_is_on`,
+`an_exits_own_end_of_a_kept_session_whose_client_is_away_is_not_relayed`,
+`a_lost_detach_gives_up_its_entry_only_while_its_half_is_still_away` and
+`a_client_teardown_leaves_a_half_a_newer_connection_took_alone` (`crates/modules/network/src/tunnel_resume.rs`);
+`a_tunnel_window_needs_the_setting_the_verb_and_the_scope`,
 `a_scope_change_tells_only_the_connections_whose_tunnel_window_changes` and
 `a_connection_without_the_verb_is_never_sent_a_tunnel_window` (`crates/modules/fleet/src/resume_scope.rs`);
 `tunnel_resume_is_spelled_once_and_matched_by_equality` (`crates/remote_control/src/models.rs`),
 `the_hello_names_kept_tunnels_only_when_it_kept_some`, `a_kept_tunnel_with_an_unknown_role_decodes_as_unknown` and
 `the_tunnel_window_has_its_wire_shape` (`crates/remote_control/src/signaling.rs`); `the_tunnel_window_defaults_to_off`
-(`crates/config/src/settings.rs`); and the integration cells A1-A12, A10b (a device removed while offline) and R2 (a
-hello's claims are answered in the hello) in `crates/tests/src/tunnel_resume_tests.rs`.
+(`crates/config/src/settings.rs`); and the integration cells A1-A12, A10b (a device removed while offline), A10c (a
+removed exit whose client is away) and R2 (a hello's claims are answered in the hello) in
+`crates/tests/src/tunnel_resume_tests.rs`.
 
 ### An update waits for a flow that moves bytes (FR-156 P1)
 
