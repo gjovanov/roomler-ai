@@ -64,15 +64,23 @@ pub struct Settings {
     /// [`crate::key_order::KeyOrders::for_orgs_entry`]).
     pub enabled: bool,
     /// After an answer that does not finish the re-key, the next planned look
-    /// is this far away: the renewal's retry period.
+    /// is this far away: the renewal's retry period. A 404 to a first request
+    /// waits [`Settings::interval`] instead.
     pub retry: Duration,
+    /// FR-155 P3-4 — after a 404 to a first request, the next planned look
+    /// is this far away: the renewal's interval, after which the renewal
+    /// looks again once its own route answered 404
+    /// ([`crate::token_renewal::Reply::Unsupported`]).
+    pub interval: Duration,
 }
 
 impl Default for Settings {
     fn default() -> Self {
+        let renewal = crate::token_renewal::Settings::default();
         Self {
             enabled: true,
-            retry: crate::token_renewal::Settings::default().retry,
+            retry: renewal.retry,
+            interval: renewal.interval,
         }
     }
 }
@@ -373,6 +381,17 @@ fn mint() -> String {
     base64::engine::general_purpose::STANDARD.encode(rand::random::<[u8; 32]>())
 }
 
+/// A period as a log line names it: in hours where it is whole hours, else
+/// in seconds.
+fn span(period: Duration) -> String {
+    let secs = period.as_secs();
+    if secs >= 3600 && secs.is_multiple_of(3600) {
+        format!("{} h", secs / 3600)
+    } else {
+        format!("{secs} s")
+    }
+}
+
 /// The loop's entry moved to `state`, with `key` (only `requested` carries
 /// one), stamped with this release and the time: one replace of
 /// `rekey.json` under the one-row lock (`permit`), which leaves every other
@@ -571,7 +590,8 @@ async fn look(carry: &mut Carry, lock: &mut Locked<'_>, at: &Look<'_>) -> bool {
     );
     let answer = at.server.rotate(&entry.server_url, &file_token, &key).await;
     // Until an answer finishes the re-key, the next planned look is a retry
-    // period away.
+    // period away; after a 404 to a first request, the renewal's interval
+    // (below).
     carry.look_after(at.settings.retry);
     match answer {
         Answer::Http {
@@ -652,10 +672,21 @@ async fn look(carry: &mut Carry, lock: &mut Locked<'_>, at: &Look<'_>) -> bool {
             {
                 carry.say(at.label, format!("writing rekey.json: {e:#}"));
             }
+            // FR-155 P3-4 — a 404 to a first request is read as the renewal
+            // reads its own 404, "unsupported", and the next look waits the
+            // renewal's interval. A 429, a 400 and a 404 to a replay keep the
+            // retry period.
+            let (period, wait) = if minted && status == 404 {
+                ("the renewal's interval", at.settings.interval)
+            } else {
+                ("the retry period", at.settings.retry)
+            };
+            carry.look_after(wait);
             info!(
                 org = %at.label,
                 status,
-                "credential rotation: the server rotates nothing now; the next look is after the retry period"
+                "credential rotation: the server rotates nothing now; the next look is after {period}, {}",
+                span(wait)
             );
         }
         // No answer, a 5xx, a 403, a 2xx that carries no later generation:

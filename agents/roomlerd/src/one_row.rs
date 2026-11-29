@@ -26,11 +26,12 @@
 //! | Keep | root's kept copy, `root.json`, then one folder per uid under [`RECORDS`], its `record.json` last | | puts back what it did, and stops |
 //! | LaunchAgent | booted out by label | | the same |
 //! | Read again | where an agent's save as it stopped moved only its own run state, that person's files kept again, `record.json` last ([`since_read`], #4097) | `read` again, for each person whose agent was booted out | the same; anything else that moved stops it here |
+//! | `rekey.json` | FR-155 P3-4: one `pending` entry per moved enrollment whose token's generation reads ([`rekey_record`]) | | the same; the undo removes it first |
 //! | Root's file | both switches on, moved enrollments appended to `[[orgs]]` | | the same |
 //! | People's files | | `convert`, over the bytes root kept last: identity blanked, `[[orgs]]` emptied, every other key kept, the new file kept as its `.prev` too (#4184); the plist removed. A `.prev` it cannot replace stops it before the config (exit 1) | `put-back` for every person started, answered or not, but one whose process refused before any change ([`before_any_change`]) |
 //! | Restart | `launchctl kickstart -k`, which ends live sessions | | puts everything back, and restarts |
 //! | Verify | within 60 s: connected, the worker attached, `screen-capture` | | the same, and says what it saw |
-//! | Report | each retired row, and where a person deletes it | | |
+//! | Report | each retired row, and where a person deletes it. FR-155 P3-4: then the one-row lock is let go, and within [`REKEY_WITHIN`] where each moved enrollment's new credentials stand ([`settle`]) | | |
 //!
 //! Root's records go only after a restart answered, so a stop part-way leaves
 //! what the next `--revert` reads; an undo that could not put root's file back
@@ -62,10 +63,24 @@
 //! leftovers. `--revert` reads it in its plan and is refused before anything
 //! changes while an entry is `requested` ([`rekey_in_flight`]) or while it is
 //! a file this release cannot read; it removes it last, after `root.json` and
-//! root's kept file. The conversion and `--revert` hold the one-row lock
-//! ([`ONE_ROW_LOCK`]) from before their read to their end, in the process that
-//! applies; a `--dry-run` takes none. A run that finds the lock held waits for
-//! it [`LOCK_WITHIN`] at most, then is refused with nothing changed.
+//! root's kept file. `--revert` holds the one-row lock ([`ONE_ROW_LOCK`]) from
+//! before its read to its end, and the conversion from before its read to its
+//! report (P3-4, below), in the process that applies; a `--dry-run` takes
+//! none. A run that finds the lock held waits for it [`LOCK_WITHIN`] at most,
+//! then is refused with nothing changed.
+//!
+//! FR-155 P3-4 — the conversion writes `rekey.json` after the second read and
+//! before root's file ([`rekey_record`]): one `pending` entry for each moved
+//! enrollment whose token's generation reads
+//! ([`crate::jwt_introspect::generation`]), named as root's file names it after
+//! the move, from which root's daemon gives each its new credentials
+//! ([`crate::credential_rotation`]). With `ROOMLERD_CREDENTIAL_ROTATION=0`
+//! ([`Host::rekey_on`]) it writes none, and converts as before P3. Its undo
+//! removes it first. Once its report is said, the conversion lets go of the
+//! one-row lock, which root's daemon's looks take, and reads `Status` for
+//! [`REKEY_WITHIN`] at most to say where each moved enrollment's new
+//! credentials stand ([`settle`]). Nothing it reads there undoes the
+//! conversion, and it ends in success either way.
 //!
 //! The command cannot delete a row: a device holds no user credential, and
 //! `POST /api/agent/self/unenroll` refuses a permanent row on purpose. A row it
@@ -94,7 +109,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use tunnel_core::localapi::{DaemonInstance, NodeStatus};
+use tunnel_core::localapi::{Credentials as StatusCredentials, DaemonInstance, NodeStatus};
 
 use crate::config::{AgentConfig, OrgEntry, OrgOverlayMode, PRIMARY_ORG_LABEL, sanitize_org_label};
 use crate::one_row_home::Verb;
@@ -133,9 +148,9 @@ pub const NEXT_NAME: &str = "next.json";
 /// FR-155 P3 — the name of [`RootFile::Rekey`] in [`RECORDS`].
 pub const REKEY_NAME: &str = "rekey.json";
 /// FR-155 P3 — the one-row lock: `flock(LOCK_EX)` on this file, beside the
-/// records' folder. The conversion and `--revert` hold it from their read to
-/// their end; root's daemon takes it without waiting for each look of a
-/// re-key.
+/// records' folder. `--revert` holds it from its read to its end, and the
+/// conversion from its read to its report (P3-4); root's daemon takes it
+/// without waiting for each look of a re-key.
 pub const ONE_ROW_LOCK: &str = "/etc/roomler/one-row.lock";
 /// FR-155 P3 — how long a conversion or a revert waits for the one-row lock
 /// before it refuses, with nothing changed.
@@ -632,6 +647,23 @@ pub struct Plan {
     pub converts: Vec<Convert>,
     /// What a person should know before saying yes.
     pub notes: Vec<String>,
+    /// FR-155 P3-4 — each moved enrollment `rekey.json` records, in the order
+    /// of [`Plan::items`]: every moved one whose token's generation reads.
+    /// Empty with `ROOMLERD_CREDENTIAL_ROTATION=0` ([`migrate`]).
+    pub rekey: Vec<PlannedRekey>,
+}
+
+/// FR-155 P3-4 — one moved enrollment whose new credentials root's daemon
+/// asks for: named as root's `[[orgs]]` entry names it after the move, which
+/// is how root's daemon finds it in root's file, with the generation (the
+/// `gen` claim) of the token the conversion moves.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PlannedRekey {
+    pub label: String,
+    pub server_url: String,
+    pub tenant_id: String,
+    pub agent_id: String,
+    pub from_gen: u32,
 }
 
 /// FR-147 — one person's `convert`, on the bytes Read kept of each file:
@@ -657,6 +689,11 @@ impl Plan {
 
     pub fn retired(&self) -> impl Iterator<Item = &Item> {
         self.items.iter().filter(|i| i.fate == Fate::Retired)
+    }
+
+    /// FR-155 P3-4 — the labels `rekey.json` records, in plan order.
+    pub fn rekey_labels(&self) -> Vec<String> {
+        self.rekey.iter().map(|r| r.label.clone()).collect()
     }
 }
 
@@ -1090,12 +1127,33 @@ pub fn plan(root: &AgentConfig, people: &[Person]) -> Result<Plan> {
             plist: Expect::of(present(&p.seen.plist).map(|(b, _)| b)),
         })
         .collect();
+    // FR-155 P3-4 — each moved enrollment, as root's file names it after the
+    // move. One whose token carries no generation this release reads, which
+    // no token the server mints does, gets no entry: root's daemon would
+    // never ask for it.
+    let rekey = items
+        .iter()
+        .filter_map(|i| match &i.fate {
+            Fate::Moved { label } => root_after.find_org(label),
+            Fate::Retired => None,
+        })
+        .filter_map(|o| {
+            Some(PlannedRekey {
+                label: o.label.clone(),
+                server_url: o.server_url.clone(),
+                tenant_id: o.tenant_id.clone(),
+                agent_id: o.agent_id.clone(),
+                from_gen: crate::jwt_introspect::generation(&o.agent_token)?,
+            })
+        })
+        .collect();
     Ok(Plan {
         items,
         root_after,
         people_after,
         converts,
         notes,
+        rekey,
     })
 }
 
@@ -1207,6 +1265,16 @@ pub fn describe(read: &Read, plan: &Plan) -> Vec<String> {
                  unchanged. It keeps its row"
             ),
         });
+        // FR-155 P3-4 — a moved enrollment `rekey.json` records.
+        if let Fate::Moved { label } = &item.fate
+            && plan.rekey.iter().any(|r| &r.label == label)
+        {
+            out.push(
+                "    then new credentials: root's daemon asks its server for them once the \
+                 conversion is done, and the row keeps working meanwhile"
+                    .to_string(),
+            );
+        }
     }
     for person in read.people.iter().filter(|p| p.has_plist) {
         out.push(format!(
@@ -2204,6 +2272,8 @@ struct Done {
     /// keeps it instead of Read's, `convert` acts on it, and the undo puts it
     /// back.
     reread: Vec<(usize, crate::one_row_home::ReadAnswer)>,
+    /// FR-155 P3-4 — `rekey.json` was written: marked before the write.
+    wrote_rekey: bool,
     /// Root's file was written.
     wrote_root: bool,
     /// Indexes into [`Read::people`], each pushed before its `convert` is
@@ -2263,9 +2333,34 @@ fn person_record(
     }
 }
 
+/// FR-155 P3-4 — `rekey.json` as the conversion writes it: one `pending` entry
+/// per [`Plan::rekey`], in its order, with no rotation key, stamped as root's
+/// other records of the run are.
+fn rekey_record(plan: &Plan, release: &str, at: &str) -> RekeyRecord {
+    RekeyRecord {
+        v: RECORD_FORMAT,
+        entries: plan
+            .rekey
+            .iter()
+            .map(|r| RekeyEntry {
+                label: r.label.clone(),
+                server_url: r.server_url.clone(),
+                tenant_id: r.tenant_id.clone(),
+                agent_id: r.agent_id.clone(),
+                from_gen: r.from_gen,
+                state: RekeyState::Pending,
+                rotation_key: None,
+                release: release.to_string(),
+                at: at.to_string(),
+            })
+            .collect(),
+    }
+}
+
 /// The conversion as the command runs it: Read ([`read_mac`]), then
 /// [`migrate`]. FR-155 P3: a run that can change something holds the one-row
-/// lock from before its Read to its end ([`take_one_row_lock`]); a
+/// lock from before its Read ([`take_one_row_lock`]) to its report, where
+/// [`apply`] lets go of it (P3-4), or to its end where it ends sooner; a
 /// `--dry-run` takes none and never waits.
 pub async fn convert_main<H: Host>(
     host: &mut H,
@@ -2320,7 +2415,13 @@ pub async fn migrate<H: Host>(
     dry_run: bool,
     confirm: impl FnOnce(&Plan) -> Result<()>,
 ) -> Result<()> {
-    let plan = plan(&read.root, &read.people)?;
+    let mut plan = plan(&read.root, &read.people)?;
+    // FR-155 P3-4 — with the re-key's switch at 0 the conversion records no
+    // new credentials, and converts as before P3. Read once, here: what is
+    // said, confirmed and applied all follow it.
+    if !host.rekey_on() {
+        plan.rekey.clear();
+    }
     for line in describe(read, &plan) {
         host.say(&line);
     }
@@ -2408,6 +2509,9 @@ pub fn plan_digest(plan: &Plan) -> u64 {
             }
         }
     }
+    // FR-155 P3-4 — the new credentials `rekey.json` records: the copy
+    // records only those that were said.
+    plan.rekey.hash(&mut h);
     h.finish()
 }
 
@@ -2452,12 +2556,17 @@ pub fn revert_digest(r: &Revert) -> u64 {
 }
 
 /// From Keep to Report. Any step that fails puts back everything done before
-/// it, so the Mac is as it was.
+/// it, so the Mac is as it was. FR-155 P3-4: once the report is said, the
+/// one-row lock is let go, so root's daemon's looks can take it, and
+/// [`settle`] says where each moved enrollment's new credentials stand. The
+/// conversion has taken by then: whatever it reads, the apply succeeds.
 pub async fn apply<H: Host>(host: &mut H, read: &Read, plan: &Plan) -> Result<()> {
     let mut done = Done::default();
     match steps(host, read, plan, &mut done).await {
         Ok(after) => {
             report(host, read, plan, &after);
+            host.unlock_one_row();
+            settle(host, plan, &after).await;
             Ok(())
         }
         Err(e) => {
@@ -2582,6 +2691,19 @@ async fn steps<H: Host>(
             }
             Since::Changed(what) => return Err(changed(what)),
         }
+    }
+    // FR-155 P3-4 — `rekey.json`, before root's file, in one replace through
+    // P3-2's writer, under the one-row lock this run holds. A stop from here
+    // on leaves it with each entry `pending`, from which root's daemon gives
+    // the new credentials once root's file holds the moved enrollments.
+    if !plan.rekey.is_empty() {
+        done.wrote_rekey = true;
+        host.replace_root(RootFile::Rekey, &json(&rekey_record(plan, &release, &at))?)
+            .with_context(|| format!("writing {RECORDS}/{REKEY_NAME}"))?;
+        host.say(&format!(
+            "written: {RECORDS}/{REKEY_NAME}: new credentials pending for {}",
+            labels_words(&plan.rekey_labels())
+        ));
     }
     // Root's file.
     done.wrote_root = true;
@@ -2862,8 +2984,24 @@ pub fn before_any_change(exit: crate::one_row_home::Exit) -> bool {
 /// conversion gives no enrollment other credentials before it commits, so
 /// that splice is the kept bytes, and the undo's result does not rest on the
 /// order of its steps.
+///
+/// FR-155 P3-4 — `rekey.json`, where the run wrote it, is removed before all
+/// of that, so every road out of the undo leaves none. Where the Mac then
+/// stays converted, its moved enrollments keep the credentials they had.
 async fn undo<H: Host>(host: &mut H, read: &Read, done: &Done) -> Vec<String> {
     let mut problems = Vec::new();
+    // FR-155 P3-4 — `rekey.json` goes first, so no road out of the undo leaves
+    // it. The run holds the one-row lock through its undo, so root's daemon
+    // has written nothing to it: each entry is `pending`, as written.
+    if done.wrote_rekey {
+        match host.remove_root(RootFile::Rekey) {
+            Ok(()) => host.say(&format!(
+                "{RECORDS}/{REKEY_NAME} is gone: root's daemon asks no new credentials for what \
+                 this run moved"
+            )),
+            Err(e) => problems.push(format!("{RECORDS}/{REKEY_NAME}: {e:#}")),
+        }
+    }
     let mut root_back = true;
     // FR-155 P2 — root's file as the undo reads it, before it goes back: each
     // person put back gets the splice of it, as `--revert` gives. One that is
@@ -3243,6 +3381,15 @@ fn report<H: Host>(host: &mut H, read: &Read, plan: &Plan, after: &NodeStatus) {
             moved.join(", ")
         ));
     }
+    // FR-155 P3-4 — what `rekey.json` records, and the wait that follows.
+    if !plan.rekey.is_empty() {
+        host.say(&format!(
+            "new credentials pending for {}: root's daemon asks for them from here on, and this \
+             run waits {} s at most to say where they stand",
+            labels_words(&plan.rekey_labels()),
+            REKEY_WITHIN.as_secs()
+        ));
+    }
     let retired: Vec<&Item> = plan.retired().collect();
     if !retired.is_empty() {
         host.say("the rows this Mac no longer uses read offline until a person deletes them:");
@@ -3263,6 +3410,106 @@ fn report<H: Host>(host: &mut H, read: &Read, plan: &Plan, after: &NodeStatus) {
              `sudo roomlerd one-row --revert` puts the two rows back",
         );
     }
+}
+
+/// FR-155 P3-4 (D6) — after the report, with the one-row lock let go: where
+/// each re-key `rekey.json` records stands. `Status` every [`POLL`] on the
+/// host's clock, for [`REKEY_WITHIN`] at most, from the verify's own reading
+/// (`after`): no read starts with less of the wait left than its own bound
+/// ([`STATUS_WITHIN`]), so none carries the wait past [`REKEY_WITHIN`]. Each
+/// answer gives each label its last word, its `credentials`
+/// (none where the label or the field is missing, or the word is one this
+/// release does not know); an answer that does not come leaves them as they
+/// were. The wait ends once each label reads `current` or `rekey_refused`.
+/// Then `rekey.json` is read once, and one line per label says where it
+/// stands ([`standing`]). It changes nothing and fails nothing.
+async fn settle<H: Host>(host: &mut H, plan: &Plan, after: &NodeStatus) {
+    if plan.rekey.is_empty() {
+        return;
+    }
+    fn word_of(status: &NodeStatus, label: &str) -> Option<StatusCredentials> {
+        status
+            .orgs
+            .iter()
+            .find(|o| o.label == label)
+            .and_then(|o| o.credentials)
+            .filter(|c| *c != StatusCredentials::Unknown)
+    }
+    let mut words: Vec<Option<StatusCredentials>> = plan
+        .rekey
+        .iter()
+        .map(|r| word_of(after, &r.label))
+        .collect();
+    let start = host.now();
+    // What is left of the wait at `at`, on the host's clock.
+    let left = |at: Duration| REKEY_WITHIN.saturating_sub(at.saturating_sub(start));
+    loop {
+        if let Ok(status) = host.status().await {
+            for (word, r) in words.iter_mut().zip(&plan.rekey) {
+                *word = word_of(&status, &r.label);
+            }
+        }
+        let settled = words.iter().all(|w| {
+            matches!(
+                w,
+                Some(StatusCredentials::Current | StatusCredentials::RekeyRefused)
+            )
+        });
+        // The next read comes after a poll; and a sleep can take longer than
+        // it was asked to, so what is left is checked again after it.
+        if settled || left(host.now() + POLL) < STATUS_WITHIN {
+            break;
+        }
+        host.sleep(POLL).await;
+        if left(host.now()) < STATUS_WITHIN {
+            break;
+        }
+    }
+    // One complete record: root's daemon replaces it whole.
+    let record = host
+        .read_root(RootFile::Rekey)
+        .ok()
+        .flatten()
+        .and_then(|bytes| rekey_of(&bytes).ok());
+    for (r, word) in plan.rekey.iter().zip(&words) {
+        let state = record
+            .as_ref()
+            .and_then(|rec| rec.entries.iter().find(|e| e.label == r.label))
+            .map(|e| e.state);
+        host.say(&standing(&r.label, state, *word));
+    }
+}
+
+/// FR-155 P3-4 — the line that says where one recorded label's new
+/// credentials stand: `state` is its entry in `rekey.json` (`None`: no entry,
+/// or the record is gone or does not read), `word` the last `credentials`
+/// `Status` gave for it (`None`: not reported). In place only for `done`:
+/// `Status` reads `current` for `moot` too.
+fn standing(label: &str, state: Option<RekeyState>, word: Option<StatusCredentials>) -> String {
+    let what = match state {
+        Some(RekeyState::Done) => "new credentials, in place".to_string(),
+        Some(RekeyState::Refused) => "the server refused new credentials (`roomler status` \
+             reads `rekey_refused`); the remedy is an administrator's: remove the row and \
+             enroll root's half again"
+            .to_string(),
+        Some(RekeyState::Pending | RekeyState::Requested) => match word {
+            Some(StatusCredentials::RekeyPending) => {
+                "new credentials pending: root's daemon finishes them once the server gives \
+                 them, and where live work on this Mac holds them, once that work ends; the row \
+                 keeps working meanwhile"
+            }
+            _ => {
+                "new credentials pending: root's daemon has not reported on them, so `roomler \
+                 status` shows where they stand; the row keeps working meanwhile"
+            }
+        }
+        .to_string(),
+        Some(RekeyState::Moot) | None => format!(
+            "{RECORDS}/{REKEY_NAME} does not show new credentials for it; `roomler status` \
+             shows where they stand"
+        ),
+    };
+    format!("`{label}`: {what}")
 }
 
 /// FR-147 — how one person's files come back.
@@ -5221,7 +5468,7 @@ mod mac {
                 .await?;
                 client.request(&Request::Status).await
             };
-            match tokio::time::timeout(Duration::from_secs(5), ask).await {
+            match tokio::time::timeout(STATUS_WITHIN, ask).await {
                 Ok(Ok(Response::Status(status))) => Ok(*status),
                 Ok(Ok(other)) => bail!("the daemon answered Status with {other:?}"),
                 Ok(Err(e)) => Err(e.into()),
