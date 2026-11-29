@@ -1,9 +1,10 @@
 # FR-161: A cold resume or a login change never re-reads a context that a pack would replace
 
 **Issue:** [#4573](https://github.com/gjovanov/roomler-ai/issues/4573) · **Status:** claimed 2026-11-28 on the
-operator's word of that morning, which also decided D1. D2 and D3 are taken as recommended. P0 to P4 are being built,
-from 2026-11-28, in the tools' dev and staging copies. Cache Keeper's part installs when it is ready, and hub-guard's
-after FR-152's AC8 window ends on 2026-11-30 18:17Z.
+operator's word of that morning, which also decided D1. D2 and D3 are taken as recommended. Installed on 2026-11-28:
+P1 and P2 (Cache Keeper 0.5.0, then 0.5.1), P7, P8's parts in acct-sync and hub-handoff, and P10's waits rule.
+hub-guard's part (P3, P4, and the hub's halves of P8 and P10) installs after FR-152's AC8 window ends on 2026-11-30
+18:17Z. AC2 is field-verified. The other criteria wait for their field cases and for the ledger's weeks.
 
 Builds on:
 - [FR-152](FR-152-cold-hub-continues-from-handoff.md): the cold rotation of a hub, the one path covered today;
@@ -190,15 +191,25 @@ changes there. The exception is a login that cannot be compared: acct-sync's war
 as the rule says.
 
 **The agents' long waits.** An Agent-tool agent's cache lives 5 minutes. In the baseline week, 56 cold re-reads of 150k
-or more ($73.17) came from agents whose own wait outlived it:
+or more ($73.17 a week) came from agents whose cache expired between two of their own requests. The ledger (1.2.0)
+splits each gap where the first request's response ends:
 
-- 25 were one foreground call longer than 5 minutes;
-- 31 were agents that had ended their turn and were woken by their own background task. Claude Code delivers a
-  task's notification to the agent that started it, never to its parent.
+| Where the time went | Re-reads | A week |
+|---|---|---|
+| the response itself: max-effort thinking of 5.2 to 14.9 minutes | 16 | $19.88 |
+| after the response: one foreground call longer than 5 minutes | 7 | $9.31 |
+| after the response: the agent had ended its turn, and its own background task woke it | 30 | $40.19 |
+| neither part alone, only the two together | 3 | $3.81 |
 
-A TTL change cannot pay (P7). Rotating the agent before the wait (its notes, then a fresh agent) would save $34.58 a
-week. Polling the wait saves about $52 a week and keeps the agent's context: one poll at 300k is a cache read of about
-$0.06.
+Claude Code delivers a task's notification to the agent that started it, never to its parent.
+
+The first row is out of reach. No TTL pays for it (P7: an hour for every subagent costs $473.56 a week more, and the
+best choice per agent, made in hindsight, saves $30.95). Nothing asks an agent to think less. The ledger logs it, by
+design, like P9's compaction.
+
+The other rows are the waits. A TTL change cannot pay for them either. Rotating the agent before the wait (its notes,
+then a fresh agent) saves at most $32.19 a week on them. Polling the wait saves about $37.07 a week and keeps the
+agent's context: one poll at 300k is a cache read of about $0.06.
 
 So every brief for a background agent carries the rule:
 
@@ -217,6 +228,9 @@ A read-only scan of every transcript, subagents' included, lists each cold re-re
 - cause: the clock, a login change, or unknown (warm by both but cold in fact);
 - what it wrote, and what a pack would have cost.
 
+Since 1.2.0 it also splits each gap where the earlier response ends. Either that response's own generation outlived
+the cache, or the time after it did (P10).
+
 It is the baseline and the acceptance measure.
 
 ### Kill switches
@@ -228,24 +242,28 @@ dated backup for a rollback.
 
 | Phase | Scope | Status | Kill switch |
 |---|---|---|---|
-| P0 | The ledger, and its baseline from 2026-11-21 | built: ledger 1.1.0 (2026-11-28), with a TTL what-if | it only reads |
+| P0 | The ledger, and its baseline from 2026-11-21 | built: ledger 1.1.0 (2026-11-28), with a TTL what-if; 1.2.0 splits an agent's gap at the end of its response (P10) | it only reads |
 | P1 | Warmth knows the login: Cache Keeper's snapshot, strip, warning and hold | installed 2026-11-28 13:17Z (Cache Keeper 0.5.0) | Cache Keeper's off file |
-| P2 | The gate for normal sessions and its replay, Pack & Clear's queue, crestore's cold restores | installed 2026-11-28 13:17Z (Cache Keeper 0.5.0, acct-sync, crestore). 0.5.1 is built and being fixed after its review; it installs when the fixes pass. It fails open when the queue cannot be written, counts a replay the engine refuses as a failure, backs a failing replay off and then hands the prompt to the person (a parked prompt never stops the session), holds only origins nobody types, and names itself in the replay | Cache Keeper's off file |
+| P2 | The gate for normal sessions and its replay, Pack & Clear's queue, crestore's cold restores | installed 2026-11-28 13:17Z (Cache Keeper 0.5.0, acct-sync, crestore). 0.5.1, installed 17:25Z with the fixes of its review, fails open when the queue cannot be written, counts a replay the engine refuses as a failure, backs a failing replay off and then hands the prompt to the person (a parked prompt never stops the session), holds only origins nobody types, and names itself in the replay. First field run 21:28Z (AC2) | Cache Keeper's off file |
 | P3 | hub-guard 0.7.0, on top of 0.6.1: the rotation aware of the login, no idle handoff on a cold cache, the logged quiet path, a cold worker's mail through the hub | built; installs after FR-152 closes on 2026-11-30 | hub-guard's off file |
 | P4 | A message that would wake a cold subagent or agent is refused | built; installs with P3 | hub-guard's off file |
-| P5 | Field: a real login change, the cold prompts of each kind of session, and seven days of the ledger | started 2026-11-28 | - |
+| P5 | Field: a real login change, the cold prompts of each kind of session, and seven days of the ledger | started 2026-11-28; a normal session's cold prompt verified (AC2) | - |
 | P6 | Docs: the session-tools section of `agent-hub.md` §12, and links from FR-152 and FR-154 | not started | - |
 | P7 | The main thread's cache at an hour in overage too: the user setting `promptCacheTtl` | installed 2026-11-28 13:41Z | the kit's rollback removes the key |
 | P8 | A fresh context loads the browser tools in its first call: acct-sync's pack, the hub-handoff document, the hub's rotation | acct-sync and hub-handoff installed 2026-11-28 16:04Z; the hub's part installs with P3 | each kit's rollback |
 | P9 | Compaction re-reads | measured 2026-11-28: by design, no change | - |
-| P10 | Resumes: no change but the unknown login (installed with P8). The agents' long waits: polled with the `waitfor` helper and a rule in every brief | `waitfor` installed 2026-11-28 16:09Z; the rule in the briefs from 2026-11-28; the hub's copy installs with P3 | the brief lines' removal |
+| P10 | Resumes: no change but the unknown login (installed with P8). The agents' long waits: polled with the `waitfor` helper and a rule in every brief | `waitfor` installed 2026-11-28 16:09Z; the rule in the briefs from 2026-11-28; the hub's copy installs with P3. An agent's response that thinks past its cache is logged, by design (ledger 1.2.0) | the brief lines' removal |
 
 ## Acceptance criteria
 
 - [ ] **AC1** After a real login change with hubs, workers and normal sessions open, no session's next prompt re-reads
   150k or more, unless a person chose to send it.
-- [ ] **AC2** A prompt nobody typed that meets a cold context of 150k or more in a normal session continues from a pack,
-  and the prompt reaches the fresh context.
+- [x] **AC2** A prompt nobody typed that meets a cold context of 150k or more in a normal session continues from a pack,
+  and the prompt reaches the fresh context. **Verified** on Cache Keeper 0.5.1, 2026-11-28 21:28Z, read from the
+  journal and both transcripts. Another session's message reached a normal session whose 156k context had been cold
+  by the clock for 14.6 h. The gate held it, and its Pack & Clear ended ok 2.1 s later with one prompt kept. The
+  message was replayed into the fresh context 59 s after it arrived, and the fresh context acted on it. Its first
+  request wrote 59k, beside the shared prefix read from the cache. The old session made no request after the clear.
 - [ ] **AC3** The same in a hub worker: the hub rotates it, and the mail reaches the new generation.
 - [ ] **AC4** A Pack & Clear armed while a prompt nobody typed waits never loses to it, and a context that is warm
   under the current login is never cleared without a person's word.
@@ -262,7 +280,10 @@ dated backup for a rollback.
 - [ ] **AC11** (P8) Seven days after the installs, the first browser-tools load of a session started from a pack, a
   rotation or a handoff document happens at about 95k or less.
 - [ ] **AC12** (P10) Seven and fourteen days after the waits rule is in the briefs, the agents' cold re-reads of 150k
-  or more from their own waits cost $50 a week or less, against $73.17.
+  or more from their own waits cost $33 a week or less, against $53.31. A wait is the time after a response (the
+  ledger's `wait` and `both`); a response that thinks past the cache is not a wait. This was restated on 2026-11-28 from
+  "$50, against $73.17": that figure also counted 16 responses that thought for over 5 minutes, which the rule cannot
+  change. The bar keeps its rule: at least $20 and 25 % lower.
 
 ## Open decisions
 
@@ -296,6 +317,10 @@ FR-152 and FR-154. `agent-hub.md` already has its `docs/README.md` row.
 | 2026-11-28 | P7 installed (13:41Z) | No cache break without a cause (the clock, a login change, tools, a compaction or the model) in the next 41 min. |
 | 2026-11-28 | P10 measured: 94 resumes on disk, and the agents' 56 cold waits of the baseline week | Warm resumes hit (31 of 32 at 150k or more); the rule for the agents' waits decided. |
 | 2026-11-28 | P8 (acct-sync, hub-handoff) and the `waitfor` helper installed (16:04Z, 16:09Z) | Each kit's checks passed in place. |
+| 2026-11-28 | Cache Keeper 0.5.1 installed (17:25Z), with the fixes of its review; 285 tests passed in the installed copy | 28 of 30 running sessions loaded it within 11 min, and all 31 running at 22:11Z had it. |
+| 2026-11-28 | The gate's first field run (21:28Z): the journal and both transcripts | AC2 verified: a message from another session met a normal session's 156k context, cold for 14.6 h. It was held, the session was packed and cleared, and the message was replayed into the fresh context, which acted on it. |
+| 2026-11-28 | The ledger from Cache Keeper 0.5.0's install to 22:13Z | No cold re-read of 150k or more in a normal session, a hub worker or a coordinator. Agents: 9 ($15.06). One was a coordinator's message to a cold agent (P4, which installs with P3). Of the agents' own 8, 6 were a response thinking for over 5 minutes (5.6 to 14.8 min), and the 2 waits came before the rule. |
+| 2026-11-28 | P10's bucket split where each gap's first response ends (ledger 1.2.0) | The baseline's 56: 16 responses that thought past the cache, 40 waits. Since the rule (16:09Z to 22:47Z): no wait, and 4 responses that thought past the cache ($5.47). AC12 restated to the waits. |
 
 ## Related
 

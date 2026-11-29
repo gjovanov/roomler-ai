@@ -644,6 +644,15 @@ pub struct AgentConfig {
     /// `rc_sessions_survive_reattach` in the config surface.
     #[serde(default)]
     pub rc_sessions_survive_reattach: Option<bool>,
+    /// FR-22 Part 5 — the device's own say on the hand-over of its control
+    /// socket: `off`, or `shadow` (unset; the default). In `shadow`, on a
+    /// connection whose server says so too, a MAJOR network change also dials
+    /// a replacement socket, times it against the old one's answer, closes it
+    /// unused and writes one log line. Live: `off` stops it at the next
+    /// change, with no restart. Local only. See `control_ws_handover` in the
+    /// config surface.
+    #[serde(default)]
+    pub control_ws_handover: Option<String>,
     /// C4 stage 1 — the standing warm TURN/UDP allocation, established
     /// while UDP works and kept alive so corp-VPN flow-grandfathering
     /// preserves a UDP relay leg across a VPN connect. Measurement-only
@@ -3100,6 +3109,7 @@ pub fn test_fixture() -> AgentConfig {
         ws_replaced_exit: None,
         ws_flat_redial: None,
         rc_sessions_survive_reattach: None,
+        control_ws_handover: None,
         overlay_warm_relay: None,
         overlay_quic_async: None,
         overlay_vpn_vantage: None,
