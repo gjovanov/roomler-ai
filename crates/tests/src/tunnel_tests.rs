@@ -68,8 +68,8 @@
 //!
 //! * `an_open_from_an_agent_origin_whose_row_is_refused_is_answered_origin_revoked`
 //!   (#4639) — step 3b asks fleet's rule for devices about the originating
-//!   device's own row: a row it refuses (quarantined, deleted, or both) while
-//!   the device's socket stays up is answered `rc:error` `origin_revoked` with
+//!   device's own row: a row it refuses (quarantined, deleted, or both), written
+//!   while the device is connected, is answered `rc:error` `origin_revoked` with
 //!   the rule's reason, and no session starts.
 //!
 //! * `an_open_from_an_agent_origin_whose_row_is_gone_is_answered_origin_lookup_failed`
@@ -1958,8 +1958,8 @@ async fn agent_tunnel_open_cross_tenant_rejected() {
     );
 }
 
-/// What a test does to an originating device's row while the device's agent
-/// socket stays up. No removal runs, so no kick ends the socket.
+/// What a test writes to an originating device's row, directly, while the device
+/// is connected: the window a removal's write opens before its `rc:goodbye`.
 enum OriginRow {
     /// `$set` these fields on the row.
     Set(bson::Document),
@@ -2029,10 +2029,10 @@ async fn open_from_an_origin_whose_row(
 /// #4639 — each `rc:tunnel.open` a device sends over its own agent socket asks
 /// fleet's rule for devices (`auth_agent::refusal_reason`) about the device's
 /// own row, at step 3b of the open, as a tunnel client's open asks the
-/// admission rule. A row the rule refuses while the socket stays up is answered
-/// `rc:error` with code `origin_revoked` and the rule's reason, and no session
-/// starts. One origin per refusal, each named by it; the rule reads the
-/// deletion before the status. A live origin's open opens
+/// admission rule. A row the rule refuses, written while the device is connected,
+/// is answered `rc:error` with code `origin_revoked` and the rule's reason, and
+/// no session starts. One origin per refusal, each named by it; the rule reads
+/// the deletion before the status. A live origin's open opens
 /// (`agent_originates_tunnel_authorized_and_relayed_to_target`).
 #[tokio::test]
 async fn an_open_from_an_agent_origin_whose_row_is_refused_is_answered_origin_revoked() {
@@ -2088,9 +2088,9 @@ async fn an_open_from_an_agent_origin_whose_row_is_refused_is_answered_origin_re
 
 /// #4639 — an originating device whose row cannot be read is answered
 /// `rc:error` with code `origin_lookup_failed`, which every client retries,
-/// and never `origin_revoked`, which ends a route: here the row is gone outright
-/// while the socket stays up, as a temporary device's is between its removal's
-/// delete and the kick. No session starts.
+/// and never `origin_revoked`, which ends a route: here the row is deleted
+/// outright while the device is connected, as a temporary device's removal
+/// deletes it. No session starts.
 #[tokio::test]
 async fn an_open_from_an_agent_origin_whose_row_is_gone_is_answered_origin_lookup_failed() {
     let app = TestApp::spawn().await;

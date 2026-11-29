@@ -1992,22 +1992,18 @@ which reads the deletion before the status.
   `origin_lookup_failed` is retried. A daemon that predates the classifier sorts by
   text: it reads `revoked` in `origin_revoked` and stops the flow with no re-arm, so
   only `route enable`, a new flow or a restart brings it back.
-- **A refused row reaches step 3b only while the device's control socket stays up.**
-  A removal writes the row and then kicks the device's socket
+- **A refused row reaches step 3b between the row's write and the daemon's stop on the
+  goodbye.** A removal writes the row before it tells the device `rc:goodbye`
   (`remove_agent_device`, `crates/modules/fleet/src/removal.rs:43`), as an org's
-  archive does for each of its devices. The kick ends the socket by telling the device
-  `rc:goodbye`, unless the removal's goodbye is switched off (`rc.removal_goodbye`),
-  the device removed itself (a temporary device's unenroll), or the socket's queue
-  cannot take the goodbye (`kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1324`).
-  So a device's own open meets its refused row from the row write until its socket
-  ends: before the kick, before a told daemon has closed it, or for as long as a kick
-  that did not tell it leaves it up. A deleted or quarantined device that connects
-  hears `rc:goodbye` at its connect (`crates/modules/fleet/src/socket.rs:1668-1676`),
-  and no server path quarantines a device's row while its socket is up: the one writer
-  of a device's `quarantined` is a re-enrolment that carries it over from a
-  quarantined tombstone (`crates/services/src/dao/agent.rs:376-377`). A temporary
-  device's removal deletes its row outright, so its open in that window is answered
-  `origin_lookup_failed`.
+  archive does for each of its devices, and the daemon stops on the goodbye: it exits 7
+  for its primary org, and a secondary org's loop ends. A deleted or quarantined device
+  that connects hears `rc:goodbye` at its connect
+  (`crates/modules/fleet/src/socket.rs:1668-1676`), and one whose row is gone is refused
+  401 before the upgrade (`:1604-1612`). No server path quarantines a device's row
+  while it is connected: the one writer of a device's `quarantined` is a re-enrolment
+  that carries it over from a quarantined tombstone
+  (`crates/services/src/dao/agent.rs:376-377`). A temporary device's removal deletes its
+  row outright, so its open in that window is answered `origin_lookup_failed`.
 - **A server that predates this** answers a refused row and an unreadable one alike,
   `origin_unavailable`, which every client retries.
 
@@ -2064,14 +2060,14 @@ a device id of another org named as the SOCKS host, ends that device's proxy onl
 
 **The daemon's re-arm.** A flow stopped on `origin_revoked` is not stopped for good:
 it opens once more at the next control socket the daemon is given (`Stop`,
-`agents/roomlerd/src/tunnel/client_mgr.rs:1875`). A removal kicks the device's socket
-once the row is written ([step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639)
-names when that leaves the socket up), and a deleted or quarantined device that
-connects hears `rc:goodbye` at its connect (`crates/modules/fleet/src/socket.rs:1668-1676`),
-on which the daemon exits 7 for its primary org, and a secondary org's loop ends. So
-the re-arm fires only for a device whose control socket stays up while its row is
-refused, at the next control socket the server accepts. The supervisor's `Err` arm
-reads the classifier (`client_mgr.rs:1515`):
+`agents/roomlerd/src/tunnel/client_mgr.rs:1875`). A flow meets `origin_revoked` only
+between its row's write and the daemon's stop on the goodbye
+([step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639)), and a deleted or
+quarantined device that connects hears `rc:goodbye` at its connect
+(`crates/modules/fleet/src/socket.rs:1668-1676`), on which the daemon exits 7 for its
+primary org, and a secondary org's loop ends. So a re-armed flow serves again only on
+a control socket whose row the server admits. The supervisor's `Err` arm reads the
+classifier (`client_mgr.rs:1515`):
 
 ```mermaid
 stateDiagram-v2
@@ -2107,8 +2103,8 @@ What never re-arms:
   (`route_state_for_flow`, `route_reconciler.rs:1035`) until the flow opens again.
   Stopped as a refused target's flow is, it would leave the re-arm no flow to start. A
   `route enable` or an edit still builds the route a fresh flow at once.
-- **A device whose row stays refused.** Step 3b answers its own open `origin_revoked`,
-  and only a device whose control socket stays up while its row is refused reaches it
+- **A device whose row stays refused.** Step 3b answers its own open `origin_revoked`
+  between the row's write and the daemon's stop on the goodbye
   ([step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639)). Its next connect
   hears `rc:goodbye` while the row is refused, so no flow of it is served again until
   the row is admitted. Its open is answered `origin_lookup_failed` when the row cannot

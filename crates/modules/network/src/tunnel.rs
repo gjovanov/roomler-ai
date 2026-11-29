@@ -918,11 +918,11 @@ async fn handle_tunnel_open(
 
     // 3b. Defence-in-depth for an AGENT origin (P3b-2 Risk 7): refuse if
     // the ORIGINATING device's own row refuses it (`agent_origin_refusal`).
-    // Its WS auth already gated it at connect and a removal kicks its socket,
-    // but a row refused while that socket is still up must not spawn a fresh
-    // tunnel. A tunnel-client origin is asked the tunnel-client admission rule
-    // by its socket's loop (`open_refusal`), which hands this function only an
-    // open the rule admits.
+    // Its WS auth already gated it at connect, and an open it sends between
+    // its row's write and its daemon's stop on `rc:goodbye` must not spawn a
+    // fresh tunnel. A tunnel-client origin is asked the tunnel-client admission
+    // rule by its socket's loop (`open_refusal`), which hands this function
+    // only an open the rule admits.
     if let Principal::Agent(origin_id) = orig.principal
         && let Some((code, message)) = agent_origin_refusal(state, origin_id).await
     {
@@ -1958,7 +1958,7 @@ async fn open_refusal(
 /// - the row cannot be read, a missing one included: `origin_lookup_failed`,
 ///   which every client retries, so a database wobble never ends a healthy
 ///   device's route. A row that is gone is a removed temporary device's: its
-///   removal deletes the row outright, and then kicks the device's socket.
+///   removal deletes the row outright.
 async fn agent_origin_refusal(
     state: &NetworkState,
     origin_id: ObjectId,
