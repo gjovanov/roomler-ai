@@ -14,12 +14,16 @@ use super::base::{BaseDao, DaoResult};
 /// `(tenant_id, machine_id)` like `agents` / `tunnel_clients`.
 pub struct OverlayNodeDao {
     pub base: BaseDao<OverlayNode>,
+    /// The same rows, read on the primary: a token rotation's floors
+    /// ([`Self::find_live_by_tenant_and_machine_on_the_primary`]).
+    on_the_primary: BaseDao<OverlayNode>,
 }
 
 impl OverlayNodeDao {
     pub fn new(db: &Database) -> Self {
         Self {
             base: BaseDao::new(db, OverlayNode::COLLECTION),
+            on_the_primary: BaseDao::on_the_primary(db, OverlayNode::COLLECTION),
         }
     }
 
@@ -43,6 +47,24 @@ impl OverlayNodeDao {
         machine_id: &str,
     ) -> DaoResult<Option<OverlayNode>> {
         self.base
+            .find_one(doc! {
+                "tenant_id": tenant_id,
+                "machine_id": machine_id,
+                "deleted_at": null,
+            })
+            .await
+    }
+
+    /// [`Self::find_live_by_tenant_and_machine`], read on the primary whatever
+    /// the connection string prefers. For a token rotation's floors (FR-155
+    /// P1e), which name the node's keys as the primary holds them, as the
+    /// rotation reads its row (`AgentDao::find_any_in_tenant_on_the_primary`).
+    pub async fn find_live_by_tenant_and_machine_on_the_primary(
+        &self,
+        tenant_id: ObjectId,
+        machine_id: &str,
+    ) -> DaoResult<Option<OverlayNode>> {
+        self.on_the_primary
             .find_one(doc! {
                 "tenant_id": tenant_id,
                 "machine_id": machine_id,
