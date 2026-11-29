@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tunnel_core::transport::webrtc_dc::{Gather, confine_to_loopback};
 use webrtc::peer_connection::RTCPeerConnection;
 
 pub(crate) type Ws =
@@ -50,9 +51,11 @@ pub(crate) fn spawn_agent_signaling(
         let exec_enabled = cfg.exec_enabled;
         let remote_config_enabled = cfg.remote_config_enabled;
         let _ = signaling::run(
+            // #4611 — every session peer this loop builds gathers on loopback.
             signaling::OrgCtx::primary(roomlerd::token_slot::TokenSlot::new(
                 cfg.agent_token.clone(),
-            )),
+            ))
+            .with_rc_gather(Gather::LoopbackOnly),
             roomlerd::delegate::Delegation::Off,
             cfg,
             EncoderPreference::Software,
@@ -152,12 +155,19 @@ async fn go_live(
 ) -> (Ws, String, Value, Arc<RTCPeerConnection>) {
     use webrtc::api::APIBuilder;
     use webrtc::api::media_engine::MediaEngine;
+    use webrtc::api::setting_engine::SettingEngine;
     use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
     use webrtc::peer_connection::configuration::RTCConfiguration;
 
     let mut me = MediaEngine::default();
     me.register_default_codecs().unwrap();
-    let api = APIBuilder::new().with_media_engine(me).build();
+    // #4500, #4611 — host candidates on loopback only, and no mDNS socket.
+    let mut setting = SettingEngine::default();
+    confine_to_loopback(&mut setting);
+    let api = APIBuilder::new()
+        .with_media_engine(me)
+        .with_setting_engine(setting)
+        .build();
     let pc = Arc::new(
         api.new_peer_connection(RTCConfiguration::default())
             .await

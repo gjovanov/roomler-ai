@@ -21,8 +21,10 @@ use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tunnel_core::transport::webrtc_dc::confine_to_loopback;
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::{MIME_TYPE_VP8, MediaEngine};
+use webrtc::api::setting_engine::SettingEngine;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
 use webrtc::rtp_transceiver::rtp_codec::{
@@ -56,7 +58,13 @@ async fn browser_offer(vp8_only: bool) -> String {
     } else {
         engine.register_default_codecs().unwrap();
     }
-    let api = APIBuilder::new().with_media_engine(engine).build();
+    // #4500, #4611 — host candidates on loopback only, and no mDNS socket.
+    let mut setting = SettingEngine::default();
+    confine_to_loopback(&mut setting);
+    let api = APIBuilder::new()
+        .with_media_engine(engine)
+        .with_setting_engine(setting)
+        .build();
     let pc = api
         .new_peer_connection(RTCConfiguration::default())
         .await
