@@ -405,6 +405,11 @@ pub(crate) struct PathSample {
     pub rtt_max_ms: Option<f64>,
 }
 
+/// Past this many outstanding rounds, [`Prober::sent`] sweeps out the old ones.
+const PENDING_SWEEP_AT: usize = 512;
+/// An unanswered round older than this goes at the next sweep.
+const PENDING_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// C2 — the prober: one round per peer per tick over that peer's CURRENT
 /// direct-carrier path, plus the windowed table of what came back.
 ///
@@ -457,14 +462,32 @@ impl Prober {
 
     /// Record that the round actually went out to `dst`.
     pub(crate) fn sent(&mut self, peer: [u8; 32], dst: SocketAddr, nonce: [u8; 8]) {
+        self.sent_at(peer, dst, nonce, std::time::Instant::now());
+    }
+
+    /// [`Self::sent`] at `now`, which the young-clock tests set.
+    fn sent_at(
+        &mut self,
+        peer: [u8; 32],
+        dst: SocketAddr,
+        nonce: [u8; 8],
+        now: std::time::Instant,
+    ) {
+        use roomler_ai_remote_control::clock::cutoff_before;
         self.table.entry((peer, dst)).or_default().on_sent(nonce);
-        self.pending
-            .insert(nonce, (peer, dst, std::time::Instant::now()));
+        self.pending.insert(nonce, (peer, dst, now));
         // Bound the pending map: a path that never answers would otherwise
         // accumulate one entry per round forever.
-        if self.pending.len() > 512 {
-            let cutoff = std::time::Instant::now() - std::time::Duration::from_secs(120);
-            self.pending.retain(|_, (_, _, at)| *at > cutoff);
+        if self.pending.len() > PENDING_SWEEP_AT {
+            // `None` is a clock younger than the age: a Windows host in its
+            // first two minutes, whose `Instant` cannot reach back that far
+            // (#4637). Every round here was sent after the clock's origin, so
+            // none is that old, and the retain would keep them all. The map
+            // stays bounded as it always was, by age: past the bound it holds
+            // only the rounds of the last `PENDING_MAX_AGE`.
+            if let Some(cutoff) = cutoff_before(now, PENDING_MAX_AGE) {
+                self.pending.retain(|_, (_, _, at)| *at > cutoff);
+            }
         }
     }
 
@@ -1011,5 +1034,65 @@ mod tests {
             let f = build(KIND_PONG, [0u8; 8], a_p.as_bytes(), Some(sa), &sh);
             assert_eq!(parse(&f, &sh).unwrap().observed, Some(sa));
         }
+    }
+
+    /// #4637: the pending bound on a young clock. A Windows `Instant` cannot
+    /// go below its origin, so in a host's first two minutes `now - 120 s`
+    /// does not exist, and the bound panicked once 512 rounds were pending.
+    /// No round can be older than the clock, so the bound keeps every one.
+    #[test]
+    fn a_young_clock_keeps_every_pending_round() {
+        use roomler_ai_remote_control::clock::young_clock;
+        let (a_s, a_p) = kp();
+        let (_b_s, b_p) = kp();
+        let peer = *b_p.as_bytes();
+        let dst: SocketAddr = "203.0.113.9:41000".parse().unwrap();
+        let mut pr = Prober::default();
+        // A host up 30 s sends rounds past the bound, and nobody answers.
+        let now = young_clock(std::time::Duration::from_secs(30));
+        let rounds = PENDING_SWEEP_AT + 88;
+        for _ in 0..rounds {
+            let (nonce, _) = pr.next_ping(&peer, &a_s, &a_p);
+            pr.sent_at(peer, dst, nonce, now);
+        }
+        assert_eq!(
+            pr.pending.len(),
+            rounds,
+            "nothing on a 30 s clock is 120 s old"
+        );
+    }
+
+    /// Where the clock can reach back, the bound drops the rounds sent at or
+    /// before the cutoff and keeps the newer ones. The equal case goes: the
+    /// retain is a strict `>`.
+    #[test]
+    fn the_bound_drops_rounds_at_or_before_the_cutoff() {
+        use roomler_ai_remote_control::clock::young_clock;
+        let (a_s, a_p) = kp();
+        let (_b_s, b_p) = kp();
+        let peer = *b_p.as_bytes();
+        let dst: SocketAddr = "203.0.113.9:41000".parse().unwrap();
+        let mut pr = Prober::default();
+        // 300 rounds at 10 s of uptime and 300 at 11 s: past the bound, and
+        // all of them younger than the age.
+        let old = young_clock(std::time::Duration::from_secs(10));
+        let newer = old + std::time::Duration::from_secs(1);
+        for at in [old, newer] {
+            for _ in 0..300 {
+                let (nonce, _) = pr.next_ping(&peer, &a_s, &a_p);
+                pr.sent_at(peer, dst, nonce, at);
+            }
+        }
+        assert_eq!(pr.pending.len(), 600, "a clock up 11 s keeps them all");
+        // One more round, `PENDING_MAX_AGE` after the old ones: the cutoff is
+        // exactly `old`.
+        let (nonce, _) = pr.next_ping(&peer, &a_s, &a_p);
+        pr.sent_at(peer, dst, nonce, old + PENDING_MAX_AGE);
+        assert_eq!(
+            pr.pending.len(),
+            301,
+            "the 300 at the cutoff go; the newer 300 and this one stay"
+        );
+        assert!(pr.pending.values().all(|(_, _, at)| *at > old));
     }
 }

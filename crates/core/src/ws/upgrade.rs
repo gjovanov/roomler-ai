@@ -131,8 +131,8 @@ pub fn with_challenge(mut resp: Response, presented: bool) -> Response {
 /// rc.53: push a server-initiated close frame WITH a structured
 /// `ServerMsg` text frame in front of it, so the agent / tunnel-client
 /// learns WHY the connection is being closed before the socket
-/// drops. Used at the WS-handler refusal sites (the agent and
-/// tunnel-client upgrades) when the row is deleted or quarantined.
+/// drops. Used at the WS-handler refusal sites: the agent upgrade on a deleted
+/// or quarantined row, the tunnel-client upgrade on any admission-rule refusal.
 ///
 /// Tungstenite serialises both frames into the same outbound TCP
 /// buffer; the OS delivers them in order. No `sleep` guard is needed
