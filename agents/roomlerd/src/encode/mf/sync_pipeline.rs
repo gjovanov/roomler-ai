@@ -697,6 +697,7 @@ fn read_packet_from_sample(
             // Follow-up if the MF lane ever needs QP telemetry: read
             // MFSampleExtension_VideoEncodeQP off the output sample.
             qp: None,
+            discardable: false,
         }))
     }
 }

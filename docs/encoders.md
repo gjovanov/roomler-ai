@@ -1624,7 +1624,7 @@ colour-manages by primaries and transfer (FR-130 §2.5).
 | FFmpeg, every backend | the codec context's four fields in `build_encoder` (`agents/roomlerd/src/encode/ffmpeg/encoder.rs:1929`), before the open, for every cell, rebuild, probe, recording and GPU form | NVENC, D3D12 and Vulkan: set S exactly (H.264, HEVC and AV1; NVENC 4:4:4 too). QSV (AV1, H.264) and VideoToolbox (HEVC, H.264): set S, as Chrome's decoder reads it in the field when it is told nothing. `hevc_amf`: S's values, with the matrix under code 5 (BT.470 BG, the same coefficients). `h264_amf`: matrix 2 (unspecified), AMD's runtime's choice. `vp9_qsv`, `vp9_vaapi`: nothing, because FFmpeg 9.0.1 cannot tag VP9 there. VAAPI: not yet read |
 | Media Foundation | `MF_MT_YUV_MATRIX`, `MF_MT_VIDEO_NOMINAL_RANGE`, `MF_MT_VIDEO_PRIMARIES` and `MF_MT_TRANSFER_FUNCTION` on both media types (`agents/roomlerd/src/encode/mf/sync_pipeline.rs:619`), and again on the renegotiated output type | Microsoft's H.264 and HEVC encoders ignore the attributes and write no description. NVIDIA's and AMD's MF encoders did not open on neo16, so they are unread |
 | openh264, live | the SPS VUI (`agents/roomlerd/src/encode/openh264_backend.rs:116`) | set S |
-| libvpx VP9 | `VP9E_SET_COLOR_SPACE` and `VP9E_SET_COLOR_RANGE` (`agents/roomlerd/src/encode/libvpx.rs:461`) | SMPTE 170M at studio range. VP9's header has no primaries or transfer field, and Chrome's WebCodecs ignores its colour space anyway |
+| libvpx VP9 | `VP9E_SET_COLOR_SPACE` and `VP9E_SET_COLOR_RANGE` (`agents/roomlerd/src/encode/libvpx.rs:508`) | SMPTE 170M at studio range. VP9's header has no primaries or transfer field, and Chrome's WebCodecs ignores its colour space anyway |
 | openh264, recording | its own VUI and the MP4 `colr` box, unchanged since FR-85 | SMPTE 170M at limited range |
 
 A vendor runtime that refuses the description opens the encoder without it rather than failing the open.
@@ -1755,7 +1755,7 @@ What a rate move costs decided the shape of the rate-control code: nine of its
 heuristics exist only to ration that cost
 ([FR-62](fr/FR-62-encoder-rate-changes-without-an-idr.md)). The pump hands every
 AIMD target to `FfmpegEncoder::set_bitrate`
-(`agents/roomlerd/src/encode/ffmpeg/encoder.rs:3026`), which snaps it to the
+(`agents/roomlerd/src/encode/ffmpeg/encoder.rs:3027`), which snaps it to the
 ladder first (`encode/aimd.rs:507` — 100 k … 25 M, `coarsen_bitrate` at `:527`)
 and returns when the rung is the one already running. Only a rung crossing reaches
 the backend's arm, resolved once at open by `resolve_rate_mode` (`encoder.rs:869`).
@@ -1860,7 +1860,7 @@ FFmpeg it links cannot disagree. The macOS builder carries no patch today.
 | `encoder_inplace_rate` / `ROOMLERD_ENCODER_INPLACE_RATE` (`encode/mod.rs:361`) | off | ON: QSV applies in place (measured broken on Iris Xe) and NVENC sizes its buffer to the open's window (`inplace_rate_bufsize`, `:374`). OFF is the pre-A1 behaviour, pinned by `encode::tests::inplace_rate_off_writes_the_pre_a1_one_times_window` and `encoder::tests::rate_mode_resolves_per_backend_and_flag` | QSV has an in-place path (patch 0004) or the arm is dropped |
 | `ROOMLERD_ENCODER_NVENC_ASSUME_IDR` (`:371`) | off | reverts NVENC to the IDR-rationing pump path | a release of constrained NVENC heartbeats with `idr_count` flat across `rate_moves` |
 | `bg_rebuild_constrained` (`:515`) | on | a constrained session's rebuild runs off-thread (#1254), adopted at quiet | never while a rebuild backend exists |
-| `qsv_rate_mode` / `ROOMLERD_QSV_RATE_MODE` (`encode/ffmpeg/encoder.rs:3479`) | `cbr` | `qvbr`: an HEVC or H.264 QSV open leaves constant bitrate for QVBR, its target at 0.9 × the cap, and every rebuild follows ([below](#qsv-off-constant-bitrate-fr-148-p2)). `cbr` is today's open, byte for byte | FR-148 P5 deletes the constant-bitrate path, and the switch with it |
+| `qsv_rate_mode` / `ROOMLERD_QSV_RATE_MODE` (`encode/ffmpeg/encoder.rs:3480`) | `cbr` | `qvbr`: an HEVC or H.264 QSV open leaves constant bitrate for QVBR, its target at 0.9 × the cap, and every rebuild follows ([below](#qsv-off-constant-bitrate-fr-148-p2)). `cbr` is today's open, byte for byte | FR-148 P5 deletes the constant-bitrate path, and the switch with it |
 
 **Open**: QSV's `mfxExtEncoderResetOption` (patch 0004, an FFmpeg-level change),
 VideoToolbox's A0 on a Mac, and A4's per-backend retirements — NVENC can shed its
@@ -1883,11 +1883,11 @@ is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:984
 a rebuild-bound rate apply that waits for quiet waits for good: 0 rate moves in 16,719 s.
 
 `qsv_rate_mode = qvbr` (`ROOMLERD_QSV_RATE_MODE`) opens HEVC and H.264 QSV off that
-equality. `QsvRateOpen` (`encoder.rs:3452`) decides it once per open inside
+equality. `QsvRateOpen` (`encoder.rs:3453`) decides it once per open inside
 `build_encoder`, so every open that function makes is decided the same way: a session's
 first open (`new_with_dispatch_opts`, `encoder.rs:1676`), the probe's, the
-make-before-break rebuild (`open_rebuilt`, `:2612`), the rate, resolution and GPU-device
-reopens (`reopen`, `:2655`), the `vp9_qsv` probe (`:1431`) and a recording's.
+make-before-break rebuild (`open_rebuilt`, `:2613`), the rate, resolution and GPU-device
+reopens (`reopen`, `:2656`), the `vp9_qsv` probe (`:1431`) and a recording's.
 
 ```mermaid
 flowchart TD
@@ -1984,7 +1984,7 @@ That charge does not reach the FFmpeg pump, so O18 asked what its encoders do wi
 same gap.
 
 **Every NVENC and AMF encoder holds, to the byte.** `o18_spend_after_a_hold`
-(`encoder.rs:4890-5308`) opens each encoder as a relayed session does (`new_preferred`
+(`encoder.rs:4891-5309`) opens each encoder as a relayed session does (`new_preferred`
 with `constrained`, as `FfmpegDcCodec::open` does at
 `agents/roomlerd/src/peer.rs:5553-5556`; `hevc_nvenc`
 4:4:4 through `new_hevc_adaptive`) and feeds it two arms, a fresh encoder each: three
@@ -2459,6 +2459,39 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   800×600 and 0.99× at 1920×1080, where a capture is coded at q 253 rather
   than borrowing its way to q 221. No pixels are copied. Pinned by
   `issue3472_repeated_pts_keepalives_hold_the_target`.
+- **FR-148 P4b-6 step 6d — two temporal layers, when a switch asks.** The VP9
+  4:4:4 data-channel pump's lanes own a switch, `Layering`
+  (`agents/roomlerd/src/encode/layering.rs:22`, an `Arc<AtomicBool>`, off when
+  made; `media_deadline::Pump::layering`,
+  `agents/roomlerd/src/media_deadline.rs:1234`), and the pump hands it to every
+  encoder it builds (`Vp9Encoder::with_layering`,
+  `agents/roomlerd/src/encode/libvpx.rs:400`, at `peer.rs:4882`), so a rebuilt
+  encoder keeps it. While it is on, frames alternate TL0 and TL1 from a key
+  frame. A TL1 frame is asked with `VP8_EFLAG_NO_UPD_LAST`, `_GF`, `_ARF` and
+  `_ENTROPY` (`TL1_FLAGS`, `libvpx.rs:901`): it refreshes no reference slot and
+  stores no probabilities, and its packet is `EncodedPacket::discardable`
+  (`agents/roomlerd/src/encode/mod.rs:1297`). A forced key frame takes the TL0
+  slot and restarts the pattern, so no key frame is discardable, and a change of
+  the switch lands on a key frame (D5, `libvpx.rs:783`). Error resilience goes
+  on with the layering and off with it (`set_error_resilient`, `libvpx.rs:412`),
+  because the slots are not the only link: a VP9 frame that is not error
+  resilient takes motion-vector candidates from the frame decoded just before
+  it, which for a TL0 frame is the TL1 frame a decoder that drops TL1 never
+  saw. Without it the motion clip (text scrolling under a dragged window) decoded
+  TL0 alone differently from frame 2 on and was refused as corrupt at frame 4,
+  though libvpx's own `VPX_FRAME_IS_DROPPABLE` marked every TL1 frame; with it
+  every TL0 frame decodes byte for byte the same with TL1 dropped, in both
+  chroma forms (`tl0_decodes_the_same_without_tl1`, `libvpx.rs:2714`). The
+  pump's `video-bytes` record sets bit 1 on a discardable packet
+  (`encode::layering::record_bytes`, `layering.rs:45`, at `peer.rs:5321`), and
+  its four shed arms ask a key frame only when a frame they shed is referenced
+  (`layering.rs:56`; `peer.rs:5266`, `:5272`, `:5301`, `:5353`). The layers
+  cost bytes: at equal quantizer the layered stream spends 1.72–2.46× the
+  unlayered stream's bytes per frame on the clip's scroll, 1.41–1.47× on the
+  dragged window alone and up to 4.33× on a full-frame pan; error resilience
+  on an unlayered stream costs 1.14–3.43× by itself (`fr148_6d_layer_cost`,
+  `libvpx.rs:2980`). Nothing turns the switch on yet, so every frame is TL0 and
+  nothing is marked.
 
 Bindgen (`vp9-444-bindgen` feature) generates bindings against system headers on
 Linux/macOS; Windows links the vendored prebuilt libvpx.
