@@ -214,8 +214,8 @@ installing peers — a fleet-wide outage delivered by the server, visible only a
 Four requirements, all in P0:
 
 1. A **`supports_org_relay` hello bit** (`#[serde(default)] bool`, the shape of
-   `supports_server_relay_strategy`, `crates/remote_control/src/signaling.rs:1685`), gated at the existing both-ends
-   gate in `server_relay_verdict` (`crates/modules/network/src/overlay.rs:2869-2871`). The gate is
+   `supports_server_relay_strategy`, `crates/remote_control/src/signaling.rs:1677`), gated at the existing both-ends
+   gate in `server_relay_verdict` (`crates/modules/network/src/overlay.rs:2906-2908`). The gate is
    **permanent**, not "until everyone upgrades".
 2. `#[serde(other)] Unknown` (or a `deserialize_with` mapping unknown → `None`), making the
    documented behaviour real. **This is a bug fix worth landing even if FR-19 never ships.**
@@ -223,7 +223,7 @@ Four requirements, all in P0:
    `rc:overlay.relay_session` message keyed by node id. ⚠️ `RelayStrategyWire` derives
    **`Copy`** (`crates/remote_control/src/signaling.rs:3955`); a `session` payload would break that derive and ripple through
    `netmap.rs:92`, `relay_link.rs:1312-1315` and three by-value returns at
-   `crates/modules/network/src/overlay.rs:2833/2966/3038` — and would also change the JSON from a string tag to a map.
+   `crates/modules/network/src/overlay.rs:2870/3003/3075` — and would also change the JSON from a string tag to a map.
 4. A test decoding `"org-relay"` against a **pre-FR-19 `NetmapPeer` shape**.
 
 ---
@@ -369,10 +369,10 @@ Verdict machinery to extend, verified against master:
 
 | what | anchor |
 |---|---|
-| Server verdict entry point | `crates/modules/network/src/overlay.rs:2833` `server_relay_verdict` |
-| …delegating to the pure decision | `crates/modules/network/src/overlay.rs:3038` `relay_verdict_core` |
-| Measured caps supersede presence | `crates/modules/network/src/overlay.rs:2983-2994` (in `verdict_from_nodes`, `:2966`) |
-| Wire verdict enum | `crates/remote_control/src/signaling.rs:3957` `RelayStrategyWire` |
+| Server verdict entry point | `crates/modules/network/src/overlay.rs:2870` `server_relay_verdict` |
+| …delegating to the pure decision | `crates/modules/network/src/overlay.rs:3075` `relay_verdict_core` |
+| Measured caps supersede presence | `crates/modules/network/src/overlay.rs:3020-3031` (in `verdict_from_nodes`, `:3003`) |
+| Wire verdict enum | `crates/remote_control/src/signaling.rs:3949` `RelayStrategyWire` |
 | Client-side cascade consuming it | `crates/tunnel-core/src/overlay/relay_link.rs:1289` `relay_strategy` |
 
 ### 2. Gates — and an honest account of which are actually armed
@@ -424,13 +424,13 @@ the first:
 
 ⚠️ **"Fail closed" is not implementable through the API the first draft prescribed.**
 `load_acl` returns `AclCtx` — **not** `Result` — and its error path returns `AclCtx::off()`,
-logging *"failing OPEN"* (`crates/modules/network/src/overlay.rs:2653-2659`, the log at `:2657`). That is byte-identical to a
+logging *"failing OPEN"* (`crates/modules/network/src/overlay.rs:2690-2696`, the log at `:2694`). That is byte-identical to a
 tenant that genuinely has ACLs disabled, so a caller shaped like the existing precedent
-(the relay request's ACL gate, `crates/modules/network/src/overlay.rs:1153-1177`) takes the "no ACL configured" branch on a Mongo blip and **grants**,
+(the relay request's ACL gate, `crates/modules/network/src/overlay.rs:1175-1199`) takes the "no ACL configured" branch on a Mongo blip and **grants**,
 while its author believes it fails closed. Required: a `try_load_acl(…) -> Result<AclCtx, _>`
 for the new gate, with the two existing callers keeping their posture via an explicit
 `.unwrap_or_else(|_| AclCtx::off())` — which also turns their fail-open into a visible
-decision. Same for `overlay_source_of` (`crates/modules/network/src/overlay.rs:2762`), which swallows both errors
+decision. Same for `overlay_source_of` (`crates/modules/network/src/overlay.rs:2799`), which swallows both errors
 (`.ok()` → `owner_user_id: None`; `unwrap_or_default()` → empty roles), silently failing to
 match a `UserId`/`RoleId`-scoped grant with no log — against `feedback_log_every_silent_drop`.
 
@@ -711,7 +711,7 @@ device has N per-tenant rows with independently-set names; resolving from any ot
 leak tenant A's label for a shared device to tenant B, against `docs/multi-org.md:144-146`.
 It does: the name is the one this network's netmap gives the relay node
 (`crates/tunnel-core/src/overlay/runtime.rs:3305`, `:4489`), and the netmap takes it from that
-network's own row (`to_netmap_peer`, `crates/modules/network/src/overlay.rs:3200-3204`). A
+network's own row (`to_netmap_peer`, `crates/modules/network/src/overlay.rs:3237-3241`). A
 relay node missing from the map shows as its node id in hex.
 
 ### 9. Where the code goes — implementation map

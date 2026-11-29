@@ -19,6 +19,7 @@
 use axum::extract::ws::CloseFrame;
 use bson::oid::ObjectId;
 use roomler_ai_remote_control::ws_close::UNUSED_HANDOVER_PROBE;
+use roomler_core::ws::writer::WriteEnd;
 use tracing::{debug, warn};
 
 use crate::hub::CancelReason;
@@ -56,6 +57,12 @@ pub(crate) enum SocketEnd {
     /// (`HELLO_WAIT` in the socket module), and did not end either. Nothing
     /// was registered for it, so only the line before a hello ever says this.
     NoHello { waited_s: u64 },
+    /// #4675 — the socket's writer ended, with its end: a write that failed
+    /// or did not complete within its send deadline (each a lost link), a
+    /// full queue, the server's end or a closed queue. `None` if the writer
+    /// panicked. The agent socket's queue drops a message that does not fit,
+    /// so a full queue does not end it.
+    Writer(Option<WriteEnd>),
 }
 
 impl SocketEnd {
@@ -89,6 +96,12 @@ impl SocketEnd {
             SocketEnd::CloseNoFrame => "close_no_frame",
             SocketEnd::Error { .. } => "error",
             SocketEnd::NoHello { .. } => "no_hello",
+            SocketEnd::Writer(Some(WriteEnd::Lost { timed_out: false })) => "write_error",
+            SocketEnd::Writer(Some(WriteEnd::Lost { timed_out: true })) => "send_deadline",
+            SocketEnd::Writer(Some(WriteEnd::Full)) => "queue_full",
+            SocketEnd::Writer(Some(WriteEnd::Ended)) => "writer_ended",
+            SocketEnd::Writer(Some(WriteEnd::QueueClosed)) => "queue_closed",
+            SocketEnd::Writer(None) => "writer_panicked",
         }
     }
 
@@ -248,6 +261,12 @@ mod tests {
                 detail: "IO error: Connection reset by peer (os error 104)".into(),
             },
             SocketEnd::NoHello { waited_s: 120 },
+            SocketEnd::Writer(Some(WriteEnd::Lost { timed_out: false })),
+            SocketEnd::Writer(Some(WriteEnd::Lost { timed_out: true })),
+            SocketEnd::Writer(Some(WriteEnd::Full)),
+            SocketEnd::Writer(Some(WriteEnd::Ended)),
+            SocketEnd::Writer(Some(WriteEnd::QueueClosed)),
+            SocketEnd::Writer(None),
         ];
         let rendered: Vec<String> = ends.iter().map(fields).collect();
         assert_eq!(
@@ -261,6 +280,12 @@ mod tests {
                 "cause=close_no_frame",
                 "cause=error kind=reset error=\"IO error: Connection reset by peer (os error 104)\"",
                 "cause=no_hello elapsed_s=120",
+                "cause=write_error",
+                "cause=send_deadline",
+                "cause=queue_full",
+                "cause=writer_ended",
+                "cause=queue_closed",
+                "cause=writer_panicked",
             ]
         );
     }
