@@ -56,6 +56,17 @@
 //! that would splice is refused before anything changes. The undo gives the
 //! same splice, from root's file as it reads it before that file goes back.
 //!
+//! FR-155 P3 — `rekey.json` in [`RECORDS`] ([`RekeyRecord`]) is one of root's
+//! records: each enrollment a conversion moved, and where root's daemon stands
+//! with its new credentials. A conversion run again names it among the
+//! leftovers. `--revert` reads it in its plan and is refused before anything
+//! changes while an entry is `requested` ([`rekey_in_flight`]) or while it is
+//! a file this release cannot read; it removes it last, after `root.json` and
+//! root's kept file. The conversion and `--revert` hold the one-row lock
+//! ([`ONE_ROW_LOCK`]) from before their read to their end, in the process that
+//! applies; a `--dry-run` takes none. A run that finds the lock held waits for
+//! it [`LOCK_WITHIN`] at most, then is refused with nothing changed.
+//!
 //! The command cannot delete a row: a device holds no user credential, and
 //! `POST /api/agent/self/unenroll` refuses a permanent row on purpose. A row it
 //! retires reads offline until a person deletes it, and until then `--revert`
@@ -217,10 +228,11 @@ pub enum RecordName {
 
 /// FR-147 — what `name` is under [`RECORDS`]; `folder` when it is a folder,
 /// read without following a link (a link named like a uid is a stray).
+/// FR-155 P3: `rekey.json` is one of root's records, as `root.json` is.
 pub fn record_name(name: &str, folder: bool) -> RecordName {
     match name.parse::<u32>() {
         Ok(uid) if folder && uid.to_string() == name => RecordName::Uid(uid),
-        _ if name == "root.json" => RecordName::Record,
+        _ if name == "root.json" || name == REKEY_NAME => RecordName::Record,
         _ => RecordName::Stray,
     }
 }
@@ -295,10 +307,17 @@ pub enum RekeyState {
 }
 
 /// FR-155 P3 — a rotation key: the standard base64 of 32 random bytes, which
-/// `POST /api/agent/self/rotate` takes. A secret, as the token is.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// `POST /api/agent/self/rotate` takes. A secret, as the token is: its
+/// `Debug` never shows it.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct RotationKey(String);
+
+impl std::fmt::Debug for RotationKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RotationKey(<redacted>)")
+    }
+}
 
 impl RotationKey {
     pub fn new(text: String) -> Self {
@@ -1187,10 +1206,12 @@ pub fn describe(read: &Read, plan: &Plan) -> Vec<String> {
 /// [`RECORDS`] (a temporary file a power loss left), and every old copy a
 /// person's child reports. A refusal, before anything changes: they are the
 /// only way back from that conversion, and `--revert` clears each of them.
-/// FR-147: root opens nothing in a home for it.
+/// FR-147: root opens nothing in a home for it. FR-155 P3: `rekey.json` is
+/// one of them, named after `root.json`.
 pub fn leftover_copies(
     kept: bool,
     root_record: bool,
+    rekey: bool,
     record_uids: &[u32],
     strays: &[String],
     people: &[Person],
@@ -1202,6 +1223,9 @@ pub fn leftover_copies(
     }
     if root_record {
         out.push(format!("{RECORDS}/root.json"));
+    }
+    if rekey {
+        out.push(format!("{RECORDS}/{REKEY_NAME}"));
     }
     out.extend(record_uids.iter().map(|uid| format!("{RECORDS}/{uid}")));
     out.extend(strays.iter().map(|name| format!("{RECORDS}/{name}")));
@@ -2111,12 +2135,10 @@ pub trait Host: Send {
     /// FR-155 P3 — the one-row lock ([`ONE_ROW_LOCK`]), tried once without
     /// waiting: `Ok(true)` once this run holds it, `Ok(false)` while another
     /// process does. Held until [`Host::unlock_one_row`] or this process's
-    /// end.
-    fn try_lock_one_row(&mut self) -> Result<bool> {
-        Ok(true)
-    }
+    /// end. [`take_one_row_lock`] waits for it.
+    fn try_lock_one_row(&mut self) -> Result<bool>;
     /// FR-155 P3 — lets go of the one-row lock, where this run holds it.
-    fn unlock_one_row(&mut self) {}
+    fn unlock_one_row(&mut self);
 }
 
 /// What the apply has done so far, which is exactly what its undo puts back.
@@ -2192,14 +2214,51 @@ fn person_record(
 }
 
 /// The conversion as the command runs it: Read ([`read_mac`]), then
-/// [`migrate`].
+/// [`migrate`]. FR-155 P3: a run that can change something holds the one-row
+/// lock from before its Read to its end ([`take_one_row_lock`]); a
+/// `--dry-run` takes none and never waits.
 pub async fn convert_main<H: Host>(
     host: &mut H,
     dry_run: bool,
     confirm: impl FnOnce(&Plan) -> Result<()>,
 ) -> Result<()> {
-    let read = read_mac(host).await?;
-    migrate(host, &read, dry_run, confirm).await
+    if dry_run {
+        let read = read_mac(host).await?;
+        return migrate(host, &read, true, confirm).await;
+    }
+    take_one_row_lock(host).await?;
+    let ran = async {
+        let read = read_mac(host).await?;
+        migrate(host, &read, false, confirm).await
+    }
+    .await;
+    host.unlock_one_row();
+    ran
+}
+
+/// FR-155 P3 — the one-row lock ([`ONE_ROW_LOCK`]) for a conversion or a
+/// revert that can change something: tried every [`POLL`] on the host's
+/// clock, for [`LOCK_WITHIN`] at most. Past it the run is refused before it
+/// reads anything, so nothing has changed.
+async fn take_one_row_lock<H: Host>(host: &mut H) -> Result<()> {
+    let start = host.now();
+    loop {
+        let taken = host.try_lock_one_row().with_context(|| {
+            format!("taking the one-row lock {ONE_ROW_LOCK}: nothing has changed")
+        })?;
+        if taken {
+            return Ok(());
+        }
+        if host.now().saturating_sub(start) >= LOCK_WITHIN {
+            bail!(
+                "another `roomlerd one-row`, or root's daemon finishing new credentials, holds \
+                 {ONE_ROW_LOCK}: waited {} s for it. Nothing has changed: run this again once \
+                 it is done",
+                LOCK_WITHIN.as_secs()
+            );
+        }
+        host.sleep(POLL).await;
+    }
 }
 
 /// Everything after Read: the plan, said, and its refusals; then, unless only
@@ -2218,6 +2277,7 @@ pub async fn migrate<H: Host>(
     let leftovers = leftover_copies(
         host.read_root(RootFile::Kept)?.is_some(),
         host.read_root(RootFile::RootRecord)?.is_some(),
+        host.read_root(RootFile::Rekey)?.is_some(),
         &host.record_uids()?,
         &host.record_strays()?,
         &read.people,
@@ -2335,6 +2395,9 @@ pub fn revert_digest(r: &Revert) -> u64 {
         }
     }
     r.splice_stop.is_some().hash(&mut h);
+    // FR-155 P3 — whether `rekey.json` goes with root's records. Its entries'
+    // states decide only the refusal, which the applying run reads again.
+    r.rekey.is_some().hash(&mut h);
     h.finish()
 }
 
@@ -3225,6 +3288,10 @@ pub struct Revert {
     /// root's current credentials could not be read, or a file a half takes
     /// them into cannot be.
     pub splice_stop: Option<String>,
+    /// FR-155 P3 — `rekey.json` as the plan read it: removed last, after
+    /// root's other records and only when they go. An entry `requested`
+    /// refuses the revert before anything changes ([`rekey_in_flight`]).
+    pub rekey: Option<RekeyRecord>,
 }
 
 /// FR-155 P2 — one person's kept files with root's current credentials.
@@ -3325,11 +3392,29 @@ fn next_of(uid: u32, bytes: &[u8]) -> Result<NextRecord> {
     Ok(next)
 }
 
+/// FR-155 P3 — `rekey.json` as read. One this release cannot read refuses the
+/// revert before anything changes, and stays with root's other records.
+fn rekey_of(bytes: &[u8]) -> Result<RekeyRecord> {
+    let refused = |why: &str| {
+        anyhow::anyhow!(
+            "{RECORDS}/{REKEY_NAME} {why}: a later release wrote it? It stays with root's other \
+             records. Nothing has changed"
+        )
+    };
+    let record =
+        serde_json::from_slice::<RekeyRecord>(bytes).map_err(|_| refused("does not parse"))?;
+    if record.v != RECORD_FORMAT {
+        return Err(refused("is of another format"));
+    }
+    Ok(record)
+}
+
 impl Revert {
     /// Nothing to put back or clear: only people whose process gave no answer.
     fn only_unread(&self) -> bool {
         self.root_kept.is_none()
             && self.root_record.is_none()
+            && self.rekey.is_none()
             && self.people.is_empty()
             && self.unfinished.is_empty()
             && self.strays.is_empty()
@@ -3340,13 +3425,19 @@ impl Revert {
 /// uid folder or other entry under [`RECORDS`], no old copy any person's
 /// child reports, and nobody whose child gave no answer. FR-155 P2: the plan
 /// holds the splice of each half too ([`splice_plan`]), so `--dry-run` says
-/// it and the plan's digest covers it.
+/// it and the plan's digest covers it. FR-155 P3: `rekey.json` alone is
+/// something to revert too, and one this release cannot read refuses it.
 pub async fn revert_plan<H: Host>(host: &mut H) -> Result<Option<Revert>> {
     let root_kept = host.read_root(RootFile::Kept)?;
     let root_record = match host.read_root(RootFile::RootRecord)? {
         Some(bytes) => Some(serde_json::from_slice::<RootRecord>(&bytes).with_context(|| {
             format!("{RECORDS}/root.json does not parse: a later release wrote it? Nothing has changed")
         })?),
+        None => None,
+    };
+    // FR-155 P3 — read before anyone's process is asked anything.
+    let rekey = match host.read_root(RootFile::Rekey)? {
+        Some(bytes) => Some(rekey_of(&bytes)?),
         None => None,
     };
     let mut records = Vec::new();
@@ -3442,6 +3533,7 @@ pub async fn revert_plan<H: Host>(host: &mut H) -> Result<Option<Revert>> {
     people.sort_by_key(|p| p.uid);
     if root_kept.is_none()
         && root_record.is_none()
+        && rekey.is_none()
         && people.is_empty()
         && unfinished.is_empty()
         && strays.is_empty()
@@ -3510,6 +3602,7 @@ pub async fn revert_plan<H: Host>(host: &mut H) -> Result<Option<Revert>> {
         next,
         splices,
         splice_stop,
+        rekey,
     }))
 }
 
@@ -3832,6 +3925,21 @@ pub fn describe_revert(r: &Revert) -> Vec<String> {
             "not given back: {name} (uid {uid}): their own process gave no answer ({why}), and \
              only it sees what an earlier conversion left in their folder. Root keeps any record \
              of theirs, and the command ends in exit 1"
+        ));
+    }
+    // FR-155 P3 — after root's other records.
+    if let Some(rekey) = &r.rekey {
+        let labels: Vec<String> = rekey.entries.iter().map(|e| e.label.clone()).collect();
+        let of = if labels.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ": where the new credentials of {} stand",
+                labels_words(&labels)
+            )
+        };
+        out.push(format!(
+            "{RECORDS}/{REKEY_NAME} is removed last, after root's other records{of}"
         ));
     }
     out.push(
@@ -4190,7 +4298,14 @@ pub async fn revert<H: Host>(host: &mut H, r: &Revert) -> Result<()> {
             .with_context(|| format!("removing {RECORDS}/{uid}"))?;
     }
     if failed.is_empty() {
-        for file in [RootFile::RootRecord, RootFile::Kept] {
+        // FR-155 P3 — `rekey.json`, where the plan read it, last: at a stop
+        // anywhere here, while any of root's other records is there,
+        // `rekey.json` is there too.
+        let mut files = vec![RootFile::RootRecord, RootFile::Kept];
+        if r.rekey.is_some() {
+            files.push(RootFile::Rekey);
+        }
+        for file in files {
             host.remove_root(file)
                 .with_context(|| format!("removing {}", root_path(file).display()))?;
         }
@@ -4257,8 +4372,27 @@ fn ephemeral_revert<H: Host>(host: &H, r: &Revert) -> Result<Option<String>> {
 }
 
 /// `--revert` as the command runs it: the plan, said, then `confirm` and the
-/// revert, unless only the plan was asked for.
+/// revert, unless only the plan was asked for. FR-155 P3: a run that can
+/// change something holds the one-row lock from before its plan's read to its
+/// end ([`take_one_row_lock`]); a `--dry-run` takes none and never waits.
 pub async fn revert_main<H: Host>(
+    host: &mut H,
+    dry_run: bool,
+    confirm: impl FnOnce(&Revert) -> Result<()>,
+) -> Result<()> {
+    if dry_run {
+        return revert_said(host, true, confirm).await;
+    }
+    take_one_row_lock(host).await?;
+    let ran = revert_said(host, false, confirm).await;
+    host.unlock_one_row();
+    ran
+}
+
+/// [`revert_main`] once it may read: the plan, said, and its refusals, each
+/// before anything changes; then `confirm` and the revert, unless only the
+/// plan was asked for.
+async fn revert_said<H: Host>(
     host: &mut H,
     dry_run: bool,
     confirm: impl FnOnce(&Revert) -> Result<()>,
@@ -4271,6 +4405,10 @@ pub async fn revert_main<H: Host>(
     };
     for line in describe_revert(&r) {
         host.say(&line);
+    }
+    // FR-155 P3 — the first refusal: a re-key in flight.
+    if let Some(line) = rekey_in_flight(&r) {
+        bail!("{line}");
     }
     if r.only_unread() {
         // Nothing to put back, so nothing to restart onto; and no claim that
@@ -4298,6 +4436,36 @@ pub async fn revert_main<H: Host>(
     }
     confirm(&r)?;
     revert(host, &r).await
+}
+
+/// FR-155 P3 — the line that refuses `--revert` before anything changes
+/// while a re-key is in flight: an entry of `rekey.json` is `requested`, and
+/// root's file does not hold its new credentials yet. The revert gives each
+/// half root's credentials as root's file holds them, so it runs once that
+/// file holds the new ones, which `roomler status` reads as `current`. A
+/// release whose daemon does not finish the request reads no such state, so
+/// the line names roomlerd's latest release too, which finishes it. `None`
+/// for every other state.
+fn rekey_in_flight(r: &Revert) -> Option<String> {
+    let labels: Vec<String> = r
+        .rekey
+        .as_ref()?
+        .entries
+        .iter()
+        .filter(|e| e.state == RekeyState::Requested)
+        .map(|e| e.label.clone())
+        .collect();
+    if labels.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "--revert is refused for now: the re-key of {} is in flight, and {ROOT_CONFIG} does not \
+         hold its new credentials yet. Run `sudo roomlerd one-row --revert` again once \
+         `roomler status` reads `current` for {}, or update roomlerd to its latest release, \
+         which finishes the re-key. Nothing has changed",
+        labels_words(&labels),
+        if labels.len() == 1 { "it" } else { "each" }
+    ))
 }
 
 /// FR-155 P2 — with `ROOMLERD_ONE_ROW_SPLICE=0`, a revert that would give a
@@ -4389,8 +4557,7 @@ mod mac {
             })
             .await;
         }
-        let read = read_mac(&mut host).await?;
-        migrate(&mut host, &read, dry_run, |plan| {
+        convert_main(&mut host, dry_run, |plan| {
             go_ahead(yes, plan_digest(plan), &["one-row", "--yes"])
         })
         .await
@@ -4535,7 +4702,8 @@ mod mac {
     }
 
     /// What [`RECORDS`] holds: its uid folders, and every other name but
-    /// `root.json`. A folder that is not there holds nothing.
+    /// root's own records ([`record_name`]). A folder that is not there holds
+    /// nothing.
     fn records_listing() -> Result<(Vec<u32>, Vec<String>)> {
         let entries = match std::fs::read_dir(RECORDS) {
             Ok(entries) => entries,
@@ -4550,10 +4718,10 @@ mod mac {
             let name = entry.file_name().to_string_lossy().into_owned();
             // Not followed: a link named like a uid is a stray.
             let folder = entry.file_type().is_ok_and(|t| t.is_dir());
-            match name.parse::<u32>() {
-                Ok(uid) if folder && uid.to_string() == name => uids.push(uid),
-                _ if name == "root.json" => {}
-                _ => strays.push(name),
+            match record_name(&name, folder) {
+                RecordName::Uid(uid) => uids.push(uid),
+                RecordName::Record => {}
+                RecordName::Stray => strays.push(name),
             }
         }
         uids.sort_unstable();
@@ -4679,6 +4847,13 @@ mod mac {
         /// sweep's go to the log alone.
         print: bool,
         started: std::time::Instant,
+        /// FR-155 P3 — this process applies a plan ([`DETACHED`] is set),
+        /// so it takes the one-row lock. The process that says the plan and
+        /// hands it over waits for the detached run and takes none, so the
+        /// lock is free for that run to take.
+        applies: bool,
+        /// FR-155 P3 — the one-row lock, while this process holds it.
+        lock: Option<crate::instance_lock::InstanceLock>,
     }
 
     /// [`LOG`], opened to append, made 600 where it is missing.
@@ -4701,6 +4876,8 @@ mod mac {
                 log: Some(open_log()),
                 print: true,
                 started: std::time::Instant::now(),
+                applies: std::env::var_os(DETACHED).is_some(),
+                lock: None,
             }
         }
 
@@ -4710,6 +4887,8 @@ mod mac {
                 log: None,
                 print: false,
                 started: std::time::Instant::now(),
+                applies: false,
+                lock: None,
             }
         }
     }
@@ -4770,7 +4949,7 @@ mod mac {
         fn write_root(&mut self, file: RootFile, bytes: &[u8]) -> Result<()> {
             let path = root_path(file);
             match file {
-                RootFile::RootRecord => private_dir(Path::new(RECORDS))?,
+                RootFile::RootRecord | RootFile::Rekey => private_dir(Path::new(RECORDS))?,
                 RootFile::Person { uid, .. } | RootFile::Next { uid } => {
                     private_dir(Path::new(RECORDS))?;
                     private_dir(&person_records(uid))?;
@@ -4817,8 +4996,9 @@ mod mac {
                     );
                 }
             }
-            if file == RootFile::RootRecord {
-                // The records' folder goes with its last record.
+            if matches!(file, RootFile::RootRecord | RootFile::Rekey) {
+                // The records' folder goes with its last record: `root.json`,
+                // or `rekey.json` after it (FR-155 P3).
                 let _ = std::fs::remove_dir(RECORDS);
             }
             Ok(())
@@ -5001,6 +5181,47 @@ mod mac {
 
         fn splice_on(&self) -> bool {
             tunnel_core::env::flag("ONE_ROW_SPLICE", true)
+        }
+
+        /// `flock(LOCK_EX | LOCK_NB)` on [`ONE_ROW_LOCK`], made mode 600
+        /// where nothing is there, so only root opens it, then taken through
+        /// `instance_lock`'s hardened open: a regular file of root's with one
+        /// name; anything else is refused and left as it is. A file found
+        /// there with another mode is made 600 once it is taken. The kernel
+        /// lets go of it when this process ends.
+        fn try_lock_one_row(&mut self) -> Result<bool> {
+            if !self.applies || self.lock.is_some() {
+                return Ok(true);
+            }
+            let path = Path::new(ONE_ROW_LOCK);
+            // `create_new` follows no link at the name: one that is there,
+            // of whatever kind, is left to `lock_at`'s checks.
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+            {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(anyhow::Error::from(e).context(format!("making {ONE_ROW_LOCK}")));
+                }
+            }
+            match crate::instance_lock::lock_at(path, 0)? {
+                crate::instance_lock::AcquireOutcome::Acquired(lock) => {
+                    // Through the descriptor `lock_at` checked.
+                    lock.keep_mode(0o600)
+                        .with_context(|| format!("making {ONE_ROW_LOCK} mode 600"))?;
+                    self.lock = Some(lock);
+                    Ok(true)
+                }
+                crate::instance_lock::AcquireOutcome::AlreadyRunning => Ok(false),
+            }
+        }
+
+        fn unlock_one_row(&mut self) {
+            self.lock = None;
         }
     }
 }
@@ -9419,6 +9640,7 @@ mod tests {
             next: Vec::new(),
             splices: Vec::new(),
             splice_stop: None,
+            rekey: None,
         };
         let mut r2 = r.clone();
         assert_eq!(revert_digest(&r), revert_digest(&r2));
@@ -9590,6 +9812,7 @@ mod tests {
             RootFile::Config,
             RootFile::Kept,
             RootFile::RootRecord,
+            RootFile::Rekey,
             RootFile::Log,
         ];
         for uid in [501, 0, u32::MAX] {
@@ -9620,6 +9843,10 @@ mod tests {
         assert_eq!(
             root_path(RootFile::Kept),
             Path::new("/etc/roomler/config.toml.pre-one-row")
+        );
+        assert_eq!(
+            root_path(RootFile::Rekey),
+            Path::new("/etc/roomler/one-row/rekey.json")
         );
     }
 
