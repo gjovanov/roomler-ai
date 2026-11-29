@@ -1907,9 +1907,9 @@ never a lookup failure.
 
 | Asked by | The token's generation | When the rule refuses | When the row cannot be read | Where it asks |
 |---|---|---|---|---|
-| the socket's upgrade | the one the upgrade is handed | `rc:tunnel.revoked` and close 4003; the socket does not start | no frame; the socket is dropped | `ws_upgrade_tunnel_client`, `crates/modules/network/src/tunnel.rs:2411` |
-| the 60 s check, on every tick while the socket is open | the one the upgrade admitted | the session's exit is told first, then `rc:tunnel.revoked` with the rule's reason; the socket closes | the socket stays open | `spawn_revocation_check`, `crates/modules/network/src/tunnel.rs:1806` |
-| each `rc:tunnel.open` on the socket | the one the upgrade admitted | `rc:error` `origin_revoked` with the rule's reason; no session starts | `rc:error` `origin_lookup_failed`; no session starts | `open_refusal`, `crates/modules/network/src/tunnel.rs:1758` |
+| the socket's upgrade | the one the upgrade is handed | `rc:tunnel.revoked` and close 4003; the socket does not start | no frame; the socket is dropped | `ws_upgrade_tunnel_client`, `crates/modules/network/src/tunnel.rs:2496` |
+| the 60 s check, on every tick while the socket is open | the one the upgrade admitted | the session's exit is told first, then `rc:tunnel.revoked` with the rule's reason; the socket closes | the socket stays open | `spawn_revocation_check`, `crates/modules/network/src/tunnel.rs:1891` |
+| each `rc:tunnel.open` on the socket | the one the upgrade admitted | `rc:error` `origin_revoked` with the rule's reason; no session starts | `rc:error` `origin_lookup_failed`; no session starts | `open_refusal`, `crates/modules/network/src/tunnel.rs:1817` |
 | the client's HTTP routes, `POST /api/tunnel-client/renew` and `GET /api/tunnel-client/agents` | the request's | 401 with the rule's reason | 500; a row that does not exist is 401 `no such tunnel client` | `accepted_tunnel_client`, `crates/modules/network/src/routes/tunnel.rs:600` |
 
 The rule's reasons are `tunnel client has been deleted`, `tunnel client is
