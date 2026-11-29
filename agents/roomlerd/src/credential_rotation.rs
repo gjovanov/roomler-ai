@@ -1739,13 +1739,15 @@ mod tests {
         assert_eq!(r.asked().len(), 1, "nothing more is asked");
     }
 
-    /// FR-155 P3-2 (M13, Decision A) — a 404, a 429 or a 400 to the first
-    /// request with a new key: `pending` again, the key dropped, `Status`
-    /// reads `rekey_pending`, and neither a reconnect nor a request is made
-    /// before the retry period; after it, the reconnect is planned.
+    /// FR-155 P3-2 (M13, Decision A) — a 429 or a 400 to the first request
+    /// with a new key: `pending` again, the key dropped, `Status` reads
+    /// `rekey_pending`, and neither a reconnect nor a request is made before
+    /// the retry period; after it, the reconnect is planned. FR-155 P3-4: a
+    /// 404 is M58's, and this is its control, the retry period standing for
+    /// these two.
     #[tokio::test(start_paused = true)]
     async fn a_server_that_does_not_rotate_now_leaves_the_rekey_pending() {
-        for status in [404, 429, 400] {
+        for status in [429, 400] {
             let mut r = Rig::new(
                 RekeyState::Pending,
                 None,
@@ -1775,6 +1777,101 @@ mod tests {
             tokio::time::advance(Duration::from_secs(2)).await;
             assert!(r.due().await, "{status}: after the period, the reconnect");
         }
+    }
+
+    /// FR-155 P3-4 (M58) — a 404 to the first request with a new key: the
+    /// entry is `pending` again, the key dropped, and `Status` reads
+    /// `rekey_pending`. Its next look is the renewal's interval away, as the
+    /// renewal looks again after its own 404: no reconnect is planned at the
+    /// retry period's end, nor up to 1 s before the interval's end, and a
+    /// look on a reconnect meanwhile asks nothing. After the interval, the
+    /// reconnect is planned, and the look before the next connect asks.
+    #[tokio::test(start_paused = true)]
+    async fn a_404_to_a_first_request_looks_again_after_the_renewals_interval() {
+        let interval = crate::token_renewal::Settings::default().interval;
+        let mut r = Rig::new(
+            RekeyState::Pending,
+            None,
+            vec![Step::Answer(Answer::Http {
+                status: 404,
+                token: None,
+            })],
+        );
+        assert!(
+            interval > r.settings.retry,
+            "the renewal's interval is the longer period"
+        );
+        r.look().await;
+        assert_eq!(r.asked().len(), 1, "{:?}", r.log.events());
+        assert_eq!(r.entry().state, RekeyState::Pending);
+        assert_eq!(r.key(), None, "the key is dropped");
+        assert_eq!(r.carry.status.get(), Some(Credentials::RekeyPending));
+        assert!(!r.due().await, "a reconnect at once");
+        r.look().await;
+        assert_eq!(r.asked().len(), 1, "a reconnect at once asks");
+
+        tokio::time::advance(r.settings.retry).await;
+        assert!(
+            !r.due().await,
+            "a reconnect planned at the retry period's end"
+        );
+        r.look().await;
+        assert_eq!(
+            r.asked().len(),
+            1,
+            "a reconnect at the retry period's end asks"
+        );
+
+        tokio::time::advance(interval - r.settings.retry - Duration::from_secs(1)).await;
+        assert!(
+            !r.due().await,
+            "a reconnect planned 1 s before the interval's end"
+        );
+        r.look().await;
+        assert_eq!(
+            r.asked().len(),
+            1,
+            "a reconnect 1 s before the interval's end asks"
+        );
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(r.due().await, "after the interval, the reconnect");
+        r.look().await;
+        assert_eq!(
+            r.asked().len(),
+            2,
+            "after the interval, the look asks: {:?}",
+            r.log.events()
+        );
+    }
+
+    /// FR-155 P3-4 (M59, Decision A) — a 404 to a replay, a `requested`
+    /// entry's key sent again: the entry stays `requested` with the same key,
+    /// and step 2 plans its reconnect after the retry period, as before. The
+    /// control for M58: a 404 to a key an earlier look sent keeps the retry
+    /// period.
+    #[tokio::test(start_paused = true)]
+    async fn a_404_to_a_replay_keeps_the_key_and_the_retry_period() {
+        let mut r = Rig::new(
+            RekeyState::Requested,
+            Some(KEY),
+            vec![Step::Answer(Answer::Http {
+                status: 404,
+                token: None,
+            })],
+        );
+        r.look().await;
+        let asked = r.asked();
+        assert_eq!(asked.len(), 1, "{:?}", r.log.events());
+        assert_eq!(asked[0].1, KEY, "the replay sends the entry's key");
+        assert_eq!(r.entry().state, RekeyState::Requested);
+        assert_eq!(r.key().as_deref(), Some(KEY), "the same key");
+        assert_eq!(r.carry.status.get(), Some(Credentials::RekeyPending));
+        assert!(!r.due().await, "a reconnect at once");
+        tokio::time::advance(r.settings.retry - Duration::from_secs(1)).await;
+        assert!(!r.due().await, "a reconnect before the retry period");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(r.due().await, "after the retry period, the reconnect");
     }
 
     /// FR-155 P3-2 (M17) — generations, never bytes: root's file holding a
