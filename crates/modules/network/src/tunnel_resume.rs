@@ -1320,6 +1320,16 @@ mod tests {
         }
     }
 
+    /// One row of the claim table: the case, the read, the role claimed, the
+    /// claiming device, and the answer.
+    type ClaimCase = (
+        &'static str,
+        Result<Option<RowView>, ()>,
+        KeptRole,
+        ObjectId,
+        ClaimAnswer,
+    );
+
     #[test]
     fn a_claim_is_decided_from_its_row_as_the_table_says() {
         let (org, client, exit, other) = (
@@ -1344,13 +1354,7 @@ mod tests {
             role,
         };
         let end = ClaimAnswer::RefuseAndEnd { seq: 3 };
-        let cases: [(
-            &str,
-            Result<Option<RowView>, ()>,
-            KeptRole,
-            ObjectId,
-            ClaimAnswer,
-        ); 12] = [
+        let cases: [ClaimCase; 12] = [
             (
                 "a read that failed",
                 Err(()),

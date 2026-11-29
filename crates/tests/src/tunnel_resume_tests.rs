@@ -571,7 +571,7 @@ async fn a_removed_device_ends_its_kept_sessions_at_once_and_its_exit_is_asked_t
     let end = next_of(&mut l.exit_ws, TERMINATE, WITHIN)
         .await
         .expect("the exit is told at once");
-    assert_eq!(told(&end, l.sid).1, true, "and asked to close: {end}");
+    assert!(told(&end, l.sid).1, "and asked to close: {end}");
     let d = row_when(&l.app, l.sid, ended).await.expect("the row ends");
     assert_eq!(d.get_str("end_source").ok(), Some("removed"), "{d}");
 }
@@ -670,7 +670,7 @@ async fn a_session_outside_the_window_is_not_kept() {
         let end = next_of(&mut client_ws, TERMINATE, WITHIN)
             .await
             .unwrap_or_else(|| panic!("{case}: the exit's drop ends the session at once"));
-        assert_eq!(told(&end, sid).1, false, "{case}");
+        assert!(!told(&end, sid).1, "{case}");
         drop_socket(client_ws).await;
     }
 }
