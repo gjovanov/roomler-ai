@@ -1,7 +1,8 @@
 # FR-156: An update never cuts live work by surprise
 
-**Issue:** [#4491](https://github.com/gjovanov/roomler-ai/issues/4491) · **Status:** spec, claimed 2026-11-27; nothing
-built. D1–D9 are open, each with a proposal.
+**Issue:** [#4491](https://github.com/gjovanov/roomler-ai/issues/4491) · **Status:** P1 built ([#4523](https://github.com/gjovanov/roomler-ai/pull/4523)), not yet
+field-verified; P1b–P5 not built. D1 and D5 are ruled (Decisions 9 and 10); D2–D4 and D6–D9 are open, each with a
+proposal.
 **From:** the issue's design, and the operator's rulings of 2026-11-27 on
 [#3429](https://github.com/gjovanov/roomler-ai/issues/3429#issuecomment-7214879318) (the push, the notice, the rejoin)
 and [#4469](https://github.com/gjovanov/roomler-ai/issues/4469#issuecomment-7214882225) (fix the count, in P1). Where
@@ -168,6 +169,35 @@ three places: where it builds a `Busy` from an answer (`Reading::counts`, `helpe
 (`:292-317`; both are full literals, which a new field breaks until they map it), and among the root half's work that
 a person's ask may not cut (`root_beyond_sessions`, `:220-226`). FR-151's ruling stands: the outage recheck on a Mac
 is an uncounted wake.
+
+The person's half reaches the helper through FR-147's child (`roomlerd one-row-home live-work`), whose reply carries
+the counts as `LiveWorkCounts` (`agents/roomlerd/src/one_row_home.rs:379-388`, every field required and unknown ones
+refused). It carries `tunnel_flows` too, bound-checked as the other counts are (`Reply::parse`, `:619-626`); the child
+is root's own version (its check of itself), so the field is required there like the others. Without it, a flow in
+the person's half would never reach the helper.
+
+#### The clock
+
+A liveness age counts the time the host slept (P1's design choice, not a ruling): a laptop that slept for an hour
+heard its client an hour ago, not just now. `std::time::Instant`, which tokio's clock reads outside tests, does not
+promise that. Its documentation says "it is also not specified whether system suspends count as elapsed time or not.
+The behavior varies across platforms and Rust versions" (std 1.95.0, `library/std/src/time.rs`), and it reads
+`CLOCK_MONOTONIC` on Linux, `CLOCK_UPTIME_RAW` on macOS and `QueryPerformanceCounter` on Windows (tokio 1.52.3,
+`src/time/clock.rs`, reads `std::time::Instant::now()` without `test-util`). So every stamp reads one seam,
+`liveness::Clock` (`crates/tunnel-core/src/liveness.rs`), whose host arm is chosen per OS:
+
+| OS | The stamp reads | Counts sleep | Source |
+|---|---|---|---|
+| Linux | `clock_gettime(CLOCK_BOOTTIME)` | yes | clock_gettime(2): `CLOCK_BOOTTIME` is "identical to `CLOCK_MONOTONIC`, except that it also includes any time that the system is suspended" (Linux 2.6.39 on; Rust's floor is 3.2), and `CLOCK_MONOTONIC`, Instant's, "does not count time that the system is suspended" |
+| macOS | `clock_gettime(CLOCK_MONOTONIC)` | yes | Apple's clock_gettime(3): `CLOCK_MONOTONIC` "will continue to increment while the system is asleep", and `CLOCK_UPTIME_RAW`, Instant's, "does not increment while the system is asleep" (macOS 10.12 on, Rust's floor) |
+| Windows | `Instant`, which is `QueryPerformanceCounter` | yes | Microsoft's "Acquiring high-resolution time stamps": QPC counts the ticks "since the Windows operating system was started, including the time when the machine was in a sleep state such as standby, hibernate, or connected standby" |
+| any other | `Instant` | not promised | no clock is chosen where none is documented; no supported device runs one |
+
+The clock is chosen once, at the first stamp. Were the kernel to refuse it (it cannot, on Rust's floor), every stamp
+reads `Instant` instead, which then does not count the host's sleep: no reading mixes two clocks. The seam's other
+arm, `Clock::Tokio`, is tokio's clock from an origin, which a paused test runtime moves: S1, S2, T1 and U1 run on it
+(C2), and C1 checks the host arm against the clock that stops while the host sleeps. A touch is one clock read and one
+relaxed store.
 
 ### One gate, a budget for each path (P2)
 
@@ -358,6 +388,14 @@ sequenceDiagram
 The device's switches read through `tunnel_core::env::flag` (`crates/tunnel-core/src/env.rs:272`, with the prefixes
 `ROOMLERD_` and `ROOMLER_NODE_`, `:197`); the server's are fields of `RcSettings` (`crates/config/src/settings.rs:967`).
 
+On Windows each process reads its own environment, and the service hands each of these device switches to a worker
+it starts as the person (P1c). The list is `tunnel_core::env::LIVE_WORK_SWITCHES`, which P2–P4 extend, and
+`worker_switches` hands each one on with the value the service's own `flag` reads, through `node_env`. So
+`roomlerd set-service-env-var`, with `roomlerd restart-service` after it, sets one for both. A machine-wide value
+reaches the service and a SystemContext worker only after a reboot. The person's worker reads one at its next start
+where the service reads none, since a value the service reads is the one handed on. A start that hands the switches
+on and fails is followed by today's start, with a WARN that says so (`start_handing_on`).
+
 ### Security
 
 | A local user or a party tries to | They get |
@@ -389,6 +427,20 @@ GREEN. The wire pins arrive with the types, and each kill-switch cell is green o
 | U1 | `updater::an_outage_recheck_beside_a_move_with_a_silent_connection_never_holds` | #4407's input with the connection unheard for 90 s: `Gated { DeferOnce, 120 s }`, not `Held` |
 | H1 | `helper_gate::a_tunnel_flow_in_either_half_defers` | either half's flow defers, and a person's ask never cuts the root half's |
 | L1 | `crates/localapi`: `live_work_without_tunnel_flows_reads_none` | an older answer parses with 0, and the new fields round-trip |
+| S5 | `ssh::a_connection_leaves_the_registry_however_it_ends` | a connection leaves the registry when its client closes it, and when its task is aborted |
+| C1 | tunnel-core `liveness::the_host_clock_keeps_real_time_and_counts_the_hosts_sleep` | the host clock keeps real time in milliseconds and never runs back; on Linux it reads no less than `CLOCK_MONOTONIC`, on macOS no less than `CLOCK_UPTIME_RAW` less 1 % (macOS's `CLOCK_MONOTONIC` follows the clock's frequency adjustments, which the RAW clocks do not): it is the clock that counts the host's sleep (P1 design, "The clock"). It runs on Linux in the agent lane, and on macOS in the macOS lane's route-monitor step |
+| C2 | tunnel-core `liveness::a_stamp_on_a_test_clock_ages_with_the_paused_runtime` | the clock's seam: a stamp on a test's clock ages only as a paused runtime moves, which S1, S2, T1 and U1 run on |
+| P1c-1 | tunnel-core `env::a_switch_the_service_reads_off_is_handed_on_off` (off Windows) | a switch the service reads off, under any off word, is handed on as `ROOMLERD_LIVE_WORK_PROOF=0` |
+| P1c-2 | tunnel-core `env::a_service_that_sets_no_switch_hands_on_nothing` (off Windows) | a service that reads none hands on nothing, so its worker starts as before, and no other knob is handed on |
+| P1c-3 | tunnel-core `env::prefers_roomlerd_then_falls_back_to_node_then_none`, `node_env`'s own (off Windows) | a switch set only under `ROOMLER_NODE_` is read, and where both spellings are set the current one wins, so what the service hands on is what it acts on. Phase A's P1c-3 and P1c-3b asserted it of the hand-on's own walk of the prefixes. Since the hand-on reads through `node_env` (phase B), they are `node_env`'s cells, and so is P1c-2b, a retired spelling read nowhere (`roomlerd_prefix_wins_and_the_retired_spelling_is_ignored_but_reported`) |
+| P1c-4 | tunnel-core `env::any_value_but_an_off_word_is_handed_on_as_on` (off Windows) | any other value, an empty one too, is handed on as `1` |
+| P1c-5 | `win_service::supervisor::the_services_live_work_switch_replaces_the_persons_own` (Windows CI) | the switch handed on replaces the person's own of that name however it is cased, so the worker's block holds one entry of it: the service's |
+| P1c-6 | tunnel-core `env::a_worker_handed_the_switches_is_started_once_with_them` (off Windows) | a start that hands the switches on gives its worker, and the plain start is never tried |
+| P1c-7 | tunnel-core `env::a_worker_the_switches_cannot_be_handed_to_is_started_as_before` (off Windows) | a start that hands them on and fails is followed by the plain start in the same attempt, after one WARN that names the error, the switch, what it costs and the way out |
+| P1c-8 | tunnel-core `env::when_both_starts_fail_the_error_is_the_plain_starts` (off Windows) | the attempt's error is the plain start's, the one the supervisor backed off on before P1c |
+| P1c-9 | tunnel-core `env::with_nothing_to_hand_on_the_worker_is_started_as_before` (off Windows) | with nothing to hand on, the plain start alone |
+| P1c-10 | tunnel-core `env::the_switches_handed_on_include_p1s` (off Windows) | the switches handed on name P1's by its constant, `liveness::SWITCH` |
+| P1c-11 | `win_service::supervisor::crash_sweep::every_worker_start_asks_for_the_sweep_first` (Windows CI) | both of the person's spawn calls follow the crash sweep, and every place each spawn call is written is checked, not only its first |
 | W1 | `updater::a_push_with_nothing_live_installs_at_once` | `Busy::IDLE`: install, no notice |
 | W2 | `updater::a_push_waits_for_live_work_and_installs_when_it_ends` | a session: wait, a look in 60 s; the next look idle: install |
 | W3 | `updater::a_push_at_its_deadline_notices_then_installs` | a session at the deadline: the notice arm, then the install 60 s later, with the warning |
@@ -442,6 +494,15 @@ The periodic check runs at a 1-hour interval, as #3429's AC7 read set it.
 Each lab cell's RED is read before its phase asks for its merge, and the GREEN after publication; each box below is
 ticked only with its log lines in the field log.
 
+Until a release newer than the candidate is published, no newer real package can be offered: an artifact carries
+its version inside its signed bytes (`agents/roomlerd/src/artifact_version.rs`, `verify_artifact_version`), so a package
+relabelled as newer is refused. A cell's feed is therefore a lab feed on the guest's loopback
+(`ROOMLERD_UPDATE_URL`) that offers a fake newer release whose package nothing serves. The gate's go-ahead reads as
+that download refused, followed by the early recheck. A hold reads as the gate's defer line. Nothing installs. P1
+changes what the gate counts, not the download or the install. The install of a real newer release over the
+candidate is read when the next release is published, from the fleet's own rollout and on a lab guest kept on the
+candidate, and is logged under the same box; a failure there reopens it.
+
 ## Phases
 
 Ship order: P1 first, since it is #4469's fix and the input every other phase reads; then P2, P3, P4 and P5. Each
@@ -452,8 +513,9 @@ rule.
 | Phase | What | Kill switch, or back-out | Status |
 |---|---|---|---|
 | P0 | this spec and its row in `docs/fr/README.md` | none | this pull request |
-| P1 | proven liveness: the keepalives and the read stamp, the connections' registry and its window; the flows' stamps, the process-wide list and the SOCKS front's counting copy; `Busy.tunnel_flows`, `LiveWorkInfo.tunnel_flows` and the helper's mapping; S1–S4, T1–T3, B1, U1, H1, L1 | `ROOMLERD_LIVE_WORK_PROOF=0` | — |
+| P1 | proven liveness: the keepalives and the read stamp, the connections' registry and its window; the flows' stamps, the process-wide list and the SOCKS front's counting copy; `Busy.tunnel_flows`, `LiveWorkInfo.tunnel_flows` and the helper's mapping; S1–S4, T1–T3, B1, U1, H1, L1 | `ROOMLERD_LIVE_WORK_PROOF=0` | merged 2026-11-28 ([#4523](https://github.com/gjovanov/roomler-ai/pull/4523), `05c2e6fdf`), not yet field-verified |
 | P1b | D4: #4457's hold retired or kept, once F1 is GREEN on Windows and Linux | the hold's own code, kept until then | — |
+| P1c | the Windows service hands the live-work switch it reads to the worker it starts as the person, and starts it as before if that fails; P1c-1–P1c-11 | the old binary (no switch of its own) | PR [#4588](https://github.com/gjovanov/roomler-ai/pull/4588) |
 | P2 | the push's deadline: the wire, the daemon's push arm, the wedge rule on every path and the cap, the Mac helper's deadline rule, the server's routes and the row's report, the dashboard; W1–W14 | `ROOMLERD_UPDATE_DEADLINE=0`; `rc.update_wait` | — |
 | P3 | the notice and the update end: the arm, the viewer's countdown and its retry rule, the host's surfaces, SSH's line and disconnect with the Windows carry's frame, the Mac's verb, the hub's `update` limit and its announcement; N1–N8 | `ROOMLERD_UPDATE_NOTICE=0`; `rc.update_end` | — |
 | P4 | the rejoin: the viewer's pause and `continues`, the server's admission, the device's record and consent as D3 decides, the audit's link, the maximum length; R1–R4 | `ROOMLERD_UPDATE_REJOIN=0`; `rc.update_rejoin` | — |
@@ -462,7 +524,8 @@ rule.
 ## Acceptance criteria
 
 - [ ] **AC1** (P1 unit cells, each RED on master first): S1, S2 and T1, with B1, H1 and U1, are RED on the seam and
-  GREEN after it. An SSH connection whose client stops answering keepalives stops counting within the window; an idle
+  GREEN after it, and P1c-1, P1c-3 and P1c-4 RED on the seam (WSL), GREEN after, as P1c-7 and P1c-8 are on phase B's
+  seam (WSL). An SSH connection whose client stops answering keepalives stops counting within the window; an idle
   SSH connection whose client answers keeps counting; a tunnel flow with bytes in the window counts, and an idle one
   does not.
 - [ ] **AC2** (P1 field, Windows and Linux): F1 and F1b. F1's RED, the hold taken, is read on the release before P1.
@@ -518,19 +581,30 @@ The operator's rulings of 2026-11-27, which bind this spec:
    outage recheck on a Mac is an uncounted wake. #4469's lab cell is P1's Mac cell (F2), and #4469 closes with it.
    #4457's hold stays until P1 is field-verified on Windows and Linux, and D4 then decides whether it retires.
 
+The operator's rulings on D1 and D5, of 2026-11-27
+([#4491](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7219804519)):
+
+9. **D1: the liveness window is 90 s.** Both servers' configs take `keepalive_interval: Some(30 s)` and
+   `keepalive_max: 0`, and `inactivity_timeout` stays 600 s. A connection counts while its client was heard within
+   90 s, and a flow while it moved bytes within the same 90 s.
+
+P1's design note on D1, not part of the ruling: a liveness age counts the time the host slept (Design, "The clock").
+
+10. **D5: accepted.** The keepalives keep an idle SSH session whose client answers open past 600 s. The 600 s stays a
+    reaper for a dead carrier, and there is no idle-limit setting.
+
 ## Open decisions
 
 | # | Question | Proposal |
 |---|---|---|
-| D1 | the liveness window | 90 s, with a keepalive every 30 s: three keepalives unanswered, which rides out a relay's reconnect (within 10 s) and a path change. The cost: a client silent for longer, such as a laptop lid shut for two minutes, is not waited for |
 | D2 | the push's deadline | 900 s by default. The longest an admin may choose is the periodic budget, 7 h |
 | D3 | consent on the rejoin | no prompt for the same controller within 2 minutes of the cut, and the host's surface says it reconnected |
 | D4 | #4457's hold, once F1 is GREEN | retire it. After P1 a connection counted at the recheck answered within the last 90 s, so the hold only delays a live session's hour by 10 minutes |
-| D5 | the SSH idle lifetime: an answering client keeps an idle session past 600 s | accept it. The 600 s is a reaper for a dead carrier, which stays. The alternative keeps the idle limit: no russh timeout, and the daemon ends a connection after 600 s with no channel data. That would also end the idle sessions of `ServerAliveInterval` clients, which it does not do today |
 | D6 | a ceiling on waiting out a wedge | none: a restart beside a move can lock a machine out. The device's report shows the wait, and the dashboard marks a device that has waited a day |
 | D7 | a per-user Linux daemon that a root helper updates, under a push's deadline | the deadline bounds the replaced-binary watch: it cuts at the deadline, with the notice, never over a wedge |
 | D8 | how the Mac helper asks the person's half to send the notice | a second verb of FR-147's child, beside `live_work` |
 | D9 | the same session id, or a linked new session | a linked new session. FR-138 keeps a row only while the device keeps its peer, and the same id would need a new peer inside a held row, with its slot, its consent and its audit |
+| D10 | should the Windows service hand on EVERY `ROOMLERD_*` value of its environment to the worker it starts as the person, the class the ICE bridge's note in `app.rs`'s `run_cmd` describes? | not taken in P1c, which hands on FR-156's switches only: it would change the behaviour of every knob an operator ever set that way on such a host, all of which have had no effect so far |
 
 ## Out of scope
 

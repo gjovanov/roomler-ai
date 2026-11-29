@@ -285,7 +285,7 @@ new name. Two changes close it:
 
 | Where | What it does |
 |---|---|
-| the daemon's start (`agents/roomlerd/src/app.rs:4158`, `crates/agent-core/src/config.rs:4680`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. |
+| the daemon's start (`agents/roomlerd/src/app.rs:4158`, `crates/agent-core/src/config.rs:4690`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. |
 | the wizard (`agents/roomler-setup/src/orchestrator_agent.rs:660`, `:996`) | On a perMachine reinstall it reads the config to fold into only once the daemon the MSI restarted answers on its LocalAPI (up to 90 s), which a daemon serves only after its startup saves, so an older daemon's save cannot land after the wizard's write either. After the write it asks that daemon to restart through its own LocalAPI (`RestartDaemon`, the companion's Apply now), as `install.sh` restarts the Linux unit. That is the internal arm: the restart is not counted as a crash, and an ephemeral device does not take it for the OS stop that unenrolls it. When the daemon declines or does not answer, the Done page says why: the enrollment is written and takes effect at its next start. |
 
 **A reinstall of the pre-logon service needs Roomler Setup run as
@@ -576,9 +576,9 @@ file is a *normal* answer for that caller.
 
 | Reader | For | When the file is absent or unreadable |
 |---|---|---|
-| `config::load` (`crates/agent-core/src/config.rs:3715`) | the config the process **runs on** | promotes `config.toml.prev` if it parses, without the copy's run marks (#4157) — ERROR *"…from the previous good copy"*, and the host carries on; with no usable previous copy, ERROR *"…the host must be enrolled (again)"* or *"…the host must be re-enrolled"* (`:3800`, `:3808`), and the load fails. Each line is worded for what happened to the live file (below) |
-| `config::read_if_present` (`crates/agent-core/src/config.rs:3839`) | a **probe** for a file that may legitimately not exist | `None`, and at most a `debug!` |
-| `config::load_without_restore` (`crates/agent-core/src/config.rs:5342`, #4379) | the config the macOS supervisor's **enrolled worker** runs on | the load fails as it is: no `config.toml.prev` is read and nothing is written, and that worker ends with exit 78 and its own line (below) |
+| `config::load` (`crates/agent-core/src/config.rs:3725`) | the config the process **runs on** | promotes `config.toml.prev` if it parses, without the copy's run marks (#4157) — ERROR *"…from the previous good copy"*, and the host carries on; with no usable previous copy, ERROR *"…the host must be enrolled (again)"* or *"…the host must be re-enrolled"* (`:3810`, `:3818`), and the load fails. Each line is worded for what happened to the live file (below) |
+| `config::read_if_present` (`crates/agent-core/src/config.rs:3849`) | a **probe** for a file that may legitimately not exist | `None`, and at most a `debug!` |
+| `config::load_without_restore` (`crates/agent-core/src/config.rs:5352`, #4379) | the config the macOS supervisor's **enrolled worker** runs on | the load fails as it is: no `config.toml.prev` is read and nothing is written, and that worker ends with exit 78 and its own line (below) |
 
 A start restores a missing file too (#4157). An enrolled device's start whose `config.toml` is missing but whose `config.toml.prev`
 loads and holds an enrollment takes the single-instance lock, then `load` restores the copy with the *"config missing — RESTORED"*
@@ -626,7 +626,7 @@ host now runs on an older config, and that must never look like a normal boot.
 
 | The live file | ERROR line | Where |
 |---|---|---|
-| **is not there**: the read's own `NotFound` | *"config missing — RESTORED from the previous good copy; the live file was not there"* | `crates/agent-core/src/config.rs:3753` |
+| **is not there**: the read's own `NotFound` | *"config missing — RESTORED from the previous good copy; the live file was not there"* | `crates/agent-core/src/config.rs:3763` |
 | **is there and does not load**: it may not be read (`PermissionDenied`), does not parse, or is all NUL | *"config unreadable — RECOVERED from the previous good copy; the live file was likely truncated by an unclean shutdown"* | `:3672` |
 
 "Not there" is read off the read's own error (`not_found`, `:3919`), never off an `exists()`
@@ -642,7 +642,7 @@ copy could not be used).
 
 | The live file | ERROR line | Where |
 |---|---|---|
-| **is not there**: the read's own `NotFound` | *"config missing and no usable previous copy — the host must be enrolled (again)"* | `crates/agent-core/src/config.rs:3800` |
+| **is not there**: the read's own `NotFound` | *"config missing and no usable previous copy — the host must be enrolled (again)"* | `crates/agent-core/src/config.rs:3810` |
 | **is there and does not load**: it may not be read, does not parse, or is all NUL | *"config unreadable and no usable previous copy — the host must be re-enrolled"* | `:3719` |
 
 Before #4102 both took the second line, so a device with no config at all, such as one never
@@ -669,9 +669,9 @@ question; two moved to `read_if_present`.
 
 `roomlerd` rewrites `config.toml` far more often than anyone edits it. It saves at every
 start, clean stop and end of its own choosing (`mark_run_starting`, `mark_clean_shutdown`,
-`crates/agent-core/src/config.rs:2683`, `:2705`), at the clean-run promotion
-(`record_clean_run_at`, `:2692`), at every `ConfigSet`, and at enrollment. The daemon, the
-desktop app and the setup wizard all write it through `config::save` (`:4632`). Each save
+`crates/agent-core/src/config.rs:2692`, `:2714`), at the clean-run promotion
+(`record_clean_run_at`, `:2701`), at every `ConfigSet`, and at enrollment. The daemon, the
+desktop app and the setup wizard all write it through `config::save` (`:4642`). Each save
 serialises the `AgentConfig` struct, and before #2078 that erased every key the running build
 does not model:
 
@@ -787,7 +787,7 @@ serving its zip. One wizard, four roles:
 |---|---|---|
 | **Daemon — system** | perMachine MSI + SystemContext enabled | SCM service `Roomler` (LocalSystem) — controls lock screen, UAC, pre-logon |
 | **Daemon — per user** | perUser MSI | the account's own Scheduled Task, `Roomler-<SID>` ([one per account](#two-accounts-on-one-machine-a-task-each-3801)), at logon (limited), with no window: [what the task runs](#what-the-per-user-scheduled-task-runs-3292) |
-| **Daemon — machine (attended)** | perMachine MSI | SCM service, no SystemContext. Its worker runs only as the person signed in at the **console**: an RDP session never gets one, and while nobody is signed in there the service runs with no worker and the device shows offline (`agents/roomlerd/src/win_service/supervisor.rs:826` spawns in the console session, `:2142` idles without a user token). A server reached only over RDP wants **Daemon — system** |
+| **Daemon — machine (attended)** | perMachine MSI | SCM service, no SystemContext. Its worker runs only as the person signed in at the **console**: an RDP session never gets one, and while nobody is signed in there the service runs with no worker and the device shows offline (`agents/roomlerd/src/win_service/supervisor.rs:826` spawns in the console session, `:2165` idles without a user token). A server reached only over RDP wants **Daemon — system** |
 | **Tunnel client** | CLI archive + PATH entry | on demand |
 
 Details worth knowing:
@@ -898,7 +898,7 @@ Details worth knowing:
   another account to change it (`machine_tree.rs:783`). With neither file, it
   leaves the tree as it is (above, #4485). It repairs the attempt
   record in every case, and what was not closed stays refused at every start and
-  tick, until an elevated save writes a closed tree. An elevated save whose config does not load takes the `.prev` beside it only where a start would, by the same rule: from one a start refuses it recovers nothing, and it says so in one line (#4453, `crates/agent-core/src/config.rs:3942`). Whatever the config's state, an elevated save sets aside a `.prev` a start would not take, as `config.toml.prev.set-aside` beside it (`-1` to `-9` when that name is taken), a name no reader loads, and says `machine tree: a config.toml.prev that a start would not take is set aside`; one it cannot move stays at its name, keeping the entries it was found with as its own, and where neither can be done the save stops, naming the file and what to do (`crates/agent-core/src/machine_tree.rs:3372`). A config that was not the
+  tick, until an elevated save writes a closed tree. An elevated save whose config does not load takes the `.prev` beside it only where a start would, by the same rule: from one a start refuses it recovers nothing, and it says so in one line (#4453, `crates/agent-core/src/config.rs:3952`). Whatever the config's state, an elevated save sets aside a `.prev` a start would not take, as `config.toml.prev.set-aside` beside it (`-1` to `-9` when that name is taken), a name no reader loads, and says `machine tree: a config.toml.prev that a start would not take is set aside`; one it cannot move stays at its name, keeping the entries it was found with as its own, and where neither can be done the save stops, naming the file and what to do (`crates/agent-core/src/machine_tree.rs:3372`). A config that was not the
   machine's is never run, never folded into (below), and `roomlerd re-enroll`
   and `roomlerd org` refuse it with nothing sent. Such a device stays without
   SYSTEM mode until the entry is removed and an elevated Setup or `roomlerd
@@ -938,7 +938,7 @@ Details worth knowing:
   step that ran the installer for one started without elevation) and
   `roomlerd enroll --machine-global` take the machine folder and
   `%PROGRAMDATA%\roomler` for Administrators before they save
-  (`crates/agent-core/src/config.rs:4996`): the repair takes over nothing
+  (`crates/agent-core/src/config.rs:5006`): the repair takes over nothing
   another account owns, and a person's daemon may have made both to stage
   received files before the service ever ran. The folder's owner and nothing
   else; for `%PROGRAMDATA%\roomler` its owner, and what it inherits derived
@@ -1845,7 +1845,7 @@ flowchart LR
 ```
 
 The service host starts the SystemContext worker with `CREATE_NO_WINDOW` and passes it
-no standard handles (`agents/roomlerd/src/win_service/supervisor.rs:353`). So the
+no standard handles (`agents/roomlerd/src/system_context/winlogon_token.rs:434-435`). So the
 worker's stdout and stderr are a console with no window, served by a `conhost.exe` of its
 own at Normal priority, and nobody reads it. Until #3438 every log line went there first.
 The console layer sat ahead of the file layer, so the file got a line only once the
@@ -2687,7 +2687,7 @@ Disconnect and its consent prompt. As that user:
   changes exactly the keys that are the person at the device's own call — where
   incoming files land, whether a controller may record, what a remote session may use,
   privacy mode, lock on end, display match, the browser check, external access
-  (`localapi::CONSOLE_PERSON_KEYS`, `crates/localapi/src/lib.rs:3654`). The
+  (`localapi::CONSOLE_PERSON_KEYS`, `crates/localapi/src/lib.rs:3658`). The
   device-owned switches — `exec_enabled`, `ssh_enabled`, `remote_config_enabled` — the
   overlay, SSH, the updater and the recordings folder are refused by name: `sudo
   roomler config set <key> <value>`. The companion's Device configuration page shows
@@ -2714,7 +2714,7 @@ dir, go straight to `/var/run/roomler/roomler.sock`. On a **per-user** install t
 daemon's socket is that runtime dir's, and a command run without one (cron, `su`)
 answers `roomler daemon not running` with a note naming `XDG_RUNTIME_DIR`: run it with
 `XDG_RUNTIME_DIR=/run/user/$(id -u)`. Root's line names what it tried instead (#3937,
-`not_running_words_for`, `crates/localapi/src/lib.rs:5157`): `sudo roomler status` on
+`not_running_words_for`, `crates/localapi/src/lib.rs:5161`): `sudo roomler status` on
 such a host answers that there is no socket at `/var/run/roomler/roomler.sock`, the
 system daemon's, and that a per-user daemon answers only its own account, without
 `sudo`. It names the account `sudo` ran for when `SUDO_USER` holds a portable user
@@ -2801,7 +2801,7 @@ two privacy grants below remain the person's; the Done page says so.
 **A Mac that is one row already gets nothing from the wizard (FR-141 P3).** Before
 it offers the device install, the wizard asks the root daemon over the person
 socket it serves the console user (`/var/run/roomler-person/<uid>.sock`), which
-answers `status` (`crates/localapi/src/lib.rs:3840-3842`) with
+answers `status` (`crates/localapi/src/lib.rs:3844-3846`) with
 `gui_worker.one_row` in it (`:553-578`). When the root daemon says one row, the
 Welcome page says "This Mac is one device already", Continue stays off for every
 device card, and pairing start and the install's preflight refuse with the same
@@ -3006,8 +3006,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:7426`](../agents/roomlerd/src/signaling.rs#L7426)), built
-into the caps by one function ([`:7485`](../agents/roomlerd/src/signaling.rs#L7485)).
+`rc_*` floor ([`signaling.rs:7498`](../agents/roomlerd/src/signaling.rs#L7498)), built
+into the caps by one function ([`:7558`](../agents/roomlerd/src/signaling.rs#L7558)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
@@ -3418,7 +3418,7 @@ console user are skipped and every root row runs as on any install
     worker makes the folder again, as the person, at its next start.
   - When it holds `com.roomler.agent.plist.pre-one-row` or
     `config.toml.pre-one-row`, which the revert reads there and nowhere else
-    (the person's own `put-back-legacy`, `agents/roomlerd/src/one_row_home.rs:1490-1532`,
+    (the person's own `put-back-legacy`, `agents/roomlerd/src/one_row_home.rs:1502-1544`,
     started by `--revert` where that person's `read` reports them,
     `agents/roomlerd/src/one_row.rs:2756`), the command stages first and
     moves last: `<test> && sudo -u '#<uid>' mkdir '<folder>.new-<stamp>' &&
@@ -3594,7 +3594,7 @@ the per-user half, every key of its file, and print the "a second roomler daemon
 is running" note that `status` and `peers` already printed — a note that had
 gone silent for the console user, because the root socket's `0700` directory
 refuses their `stat`; the root half's person socket is the evidence now
-(`crates/localapi/src/lib.rs:5911`).
+(`crates/localapi/src/lib.rs:5915`).
 
 On a **one-row Mac** (FR-43 P3a, above) there is no per-user half. What answers
 the console user's `roomler …` is the screen worker the root daemon starts for
@@ -3623,9 +3623,9 @@ The root half's device-owned switches are **root's to set by design**, not by
 omission: its LocalAPI is `/var/run/roomler` (`0700` / `0600`), and the person
 socket it serves the console user admits, besides the safety surface, exactly
 the configuration keys that are the person's own call
-(`localapi::CONSOLE_PERSON_KEYS`, `crates/localapi/src/lib.rs:3654`) — never
+(`localapi::CONSOLE_PERSON_KEYS`, `crates/localapi/src/lib.rs:3658`) — never
 `exec_enabled`, `ssh_enabled` or `remote_config_enabled`, which it serves
-read-only and refuses to set by name (`localapi::person_may`, `:3840`). Whether
+read-only and refuses to set by name (`localapi::person_may`, `:3844`). Whether
 the console user should flip those from the app is the decision left open on
 #2871; until it is taken, they stay with `sudo`.
 
@@ -3709,7 +3709,7 @@ handles SIGTERM and SIGINT, not SIGHUP (`agents/roomlerd/src/app.rs:3743`), so
 the worker is gone before the next daemon's reap looks. That exit is abrupt, and
 the next worker counts it as a crash (`crash_count=1`). This is harmless while
 `last_known_good_version` is the running release: `should_rollback` never rolls
-back to the version that is running (`crates/agent-core/src/config.rs:2768`).
+back to the version that is running (`crates/agent-core/src/config.rs:2777`).
 
 ### No pipe can stall the supervisor (#3080)
 
@@ -3883,8 +3883,8 @@ when one is needed (FR-27).
 ### An update waits for live work (#3429)
 
 An install restarts the daemon, and the restart ends what it serves: a
-remote-control session, an SSH connection, a Fleet RPC `exec` run, a file
-transfer, a recording. So the periodic check defers while any of them is live,
+remote-control session, an SSH connection, a tunnel flow, a Fleet RPC `exec`
+run, a file transfer, a recording. So the periodic check defers while any of them is live,
 on the budget transfers always had, and so does the check a daemon runs early
 when its control socket comes back after an hour or more down (#4245). It
 reads one model, `Busy` (`agents/roomlerd/src/busy.rs:32`), the same one the
@@ -3910,14 +3910,48 @@ flowchart TD
 | What is live | What the periodic check does | Where |
 |---|---|---|
 | nothing | checks, and installs a newer release | `periodic_gate`, `agents/roomlerd/src/updater.rs:3808` |
-| a remote-control session, an SSH connection, a Fleet RPC run, a transfer or a recording | defers, and checks again in 1 h | `TRANSFER_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:77` |
+| a remote-control session, an SSH connection, a tunnel flow, a Fleet RPC run, a transfer or a recording | defers, and checks again in 1 h | `TRANSFER_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:77` |
 | only a network transition in the last 10 min | defers, and checks again in 2 min (R5b) | `NET_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:98` |
 | either, after 7 defers in a row | installs anyway, and warns what it cuts: a device that is never idle still takes a release about 7 h after it was due | `MAX_CONSECUTIVE_DEFERS`, `agents/roomlerd/src/updater.rs:84` |
 | live work beside a network transition, at the recheck after a long outage, under the cap | holds once, counts no defer, and reads again in 10 min (#4407, below) | `OUTAGE_RECHECK_HOLD`, `agents/roomlerd/src/updater.rs:3843` |
 
 - **What counts.** A session in the daemon's registry. An SSH connection the
   daemon serves, or carries to the Windows service on port 2223 (FR-105,
-  `agents/roomlerd/src/ssh_service.rs:914`). A Fleet RPC command for as long as
+  `agents/roomlerd/src/ssh_service.rs:914`), while its client was heard within
+  the last 90 s (FR-156 P1): the server asks a quiet client every 30 s, and
+  any packet back is heard, so an idle session whose client answers counts, and
+  one whose client stopped answering stops counting 90 s after its last packet,
+  though it stays open until its own timeouts end it
+  ([roomler-ssh.md](roomler-ssh.md)). A tunnel flow that moved bytes, either
+  way, within the same 90 s: a forward's, a SOCKS5 listener's, the exit side's
+  for another device, and a CONNECT through the netstack's SOCKS5 front
+  ([tunnels.md](tunnels.md#an-update-waits-for-a-flow-that-moves-bytes-fr-156-p1)).
+  The 90 s are read on a clock that counts the time the host slept (Linux
+  `CLOCK_BOOTTIME`, macOS `CLOCK_MONOTONIC`, Windows `QueryPerformanceCounter`),
+  so a laptop that slept an hour does not read its last packet as recent.
+  `ROOMLERD_LIVE_WORK_PROOF=0` counts as before FR-156: every open SSH
+  connection, and no flow. Each process reads the switch from its own
+  environment. On Linux it goes in `/etc/default/roomlerd`, the system unit's
+  `EnvironmentFile` (`agents/roomlerd/packaging/linux/roomlerd.service:47`),
+  or in a drop-in of the per-user `roomler.service`. On macOS it goes in each
+  half's own launchd plist, under `EnvironmentVariables`, since each half
+  reads its own: the root daemon's
+  (`agents/roomlerd/packaging/macos/com.roomler.daemon.plist:77`) and the
+  person's LaunchAgent's
+  (`agents/roomlerd/packaging/macos/com.roomler.agent.plist:53`). A package
+  update writes both plists anew
+  (`agents/roomlerd/packaging/macos/postinstall:433`, `:628`), so set it again
+  after one. On Windows `roomlerd set-service-env-var` and `restart-service`
+  set it for the `Roomler` service and for its worker: a SystemContext worker
+  inherits the service's environment, and one started as the person is handed
+  the switch ([FR-156 P1c](fr/FR-156-update-never-cuts-live-work-by-surprise.md#kill-switches),
+  `worker_switches`, `crates/tunnel-core/src/env.rs:323`), so the 2223 server
+  and the worker's count agree. If the worker cannot be started with it, it
+  is started without it, and the service's log says so in a WARN that names
+  FR-156 P1c. A machine-wide value reaches the service and a SystemContext
+  worker only after a reboot; the person's worker reads one at its next start
+  where the service reads none, since a value the service reads is the one
+  handed on. A Fleet RPC command for as long as
   it runs, 5 min at most, counted by the exec engine for each run
   (`agents/roomlerd/src/exec.rs:2350`); a command an SSH session runs
   belongs to that connection and is not counted twice. On a Windows device
@@ -3948,7 +3982,9 @@ flowchart TD
   The daemon hears the end only once the mesh carries it: within about a
   minute when the session had output in flight, and at the SSH server's
   10-minute inactivity timeout for a quiet one
-  (`agents/roomlerd/src/ssh.rs:666`). So a recheck that the gate would defer
+  (`agents/roomlerd/src/ssh.rs:689`). Since FR-156 P1 a quiet one stops
+  counting sooner, 90 s after its client's last packet, so a recheck later
+  than that does not hold for it. So a recheck that the gate would defer
   for live work beside a move in the last 10 min holds instead. It runs no
   check, counts no defer, and reads `Busy` again after `OUTAGE_RECHECK_HOLD`,
   the move's own 10 min (`agents/roomlerd/src/updater.rs:3843`; the hold,
@@ -3984,7 +4020,7 @@ each log line are in [the helper's gate](#macos-the-root-update-helpers-gate-fr-
 | reads | the root half over `/var/run/roomler/roomler.sock`, kept only when root serves it; the console person's half through `roomlerd one-row-home live-work`, started as that person (FR-147's child: its check of itself first, no file read or written, one bounded line back) |
 | keeps | the budget in `update-defers.json` beside `update-attempt` in root's log folder (`{"v":1,"defers":3,"next_due":…}`, 0600, read strictly), so a reboot keeps the count. Only a due cycle counts: a wake inside a chain never does |
 | waits | in place after a defer: it reads again when `next_due` comes, or at a wake at most once a minute, and exits on the opt-out, a manual install, SIGTERM, or after 8 h awake. SIGTERM also ends a check or a download in progress, without installing |
-| skips the wait | an operator's push to the root half's row: over everything. A push to the person's row, or their "Apply update" (a `roomlerd self-update` as that person, which records the ask in the daemon behind their own socket): over their own sessions and the root half's remote-control sessions, never over its SSH connections, runs, transfers or recording, its network transition, or a root half it could not read. An ask the root half held lapses after 10 minutes, and the update then waits for both halves. What the command prints is in [the helper's gate](#macos-the-root-update-helpers-gate-fr-151) |
+| skips the wait | an operator's push to the root half's row: over everything. A push to the person's row, or their "Apply update" (a `roomlerd self-update` as that person, which records the ask in the daemon behind their own socket): over their own sessions and the root half's remote-control sessions, never over its SSH connections, tunnel flows, runs, transfers or recording, its network transition, or a root half it could not read. An ask the root half held lapses after 10 minutes, and the update then waits for both halves. What the command prints is in [the helper's gate](#macos-the-root-update-helpers-gate-fr-151) |
 | kill switch | `sudo touch /etc/roomler/install-over-live-work`: it installs with no reading, as before FR-151 |
 
 - **What the log says.** Each defer: `auto-updater: deferring — live work a
@@ -4037,14 +4073,14 @@ flowchart TD
 
 | Step | What the helper does | Where |
 |---|---|---|
-| the wake file | first, before every gate: the helper keeps its own file at the wake path (root's, mode 0666, one link) and takes its stamp (device, inode, size, modify and change times) as the wait's baseline. Where nothing is, it makes that file; anything else at the path is replaced once. It never removes the file and never reads it, so its own run changes nothing launchd watches, and one wake is one run (#4372). Making or replacing the file is a change at the path too, so that run may be followed by one more | `settle`, `agents/roomlerd/src/helper_gate.rs:739`; its call, `updater.rs:4416-4422` |
+| the wake file | first, before every gate: the helper keeps its own file at the wake path (root's, mode 0666, one link) and takes its stamp (device, inode, size, modify and change times) as the wait's baseline. Where nothing is, it makes that file; anything else at the path is replaced once. It never removes the file and never reads it, so its own run changes nothing launchd watches, and one wake is one run (#4372). Making or replacing the file is a change at the path too, so that run may be followed by one more | `settle`, `agents/roomlerd/src/helper_gate.rs:745`; its call, `updater.rs:4416-4422` |
 | start | holds `update-helper.lock` (`flock`) beside the budget, so one helper runs at a time. The opt-out and the 5-min install-storm cooldown end the run before the feed is asked | `mac_gate::run`, `updater.rs:4572-4586`; `take_lock`, `:4852`; `cycle`, `:4641-4656` |
-| the probe | asks the release feed before it reads a half. Up to date resets the budget, and a failed probe keeps it; either ends the run | `updater.rs:4660-4683`; `budget_after_probe`, `agents/roomlerd/src/helper_gate.rs:355` |
+| the probe | asks the release feed before it reads a half. Up to date resets the budget, and a failed probe keeps it; either ends the run | `updater.rs:4660-4683`; `budget_after_probe`, `agents/roomlerd/src/helper_gate.rs:361` |
 | the readings | `live_work` from the root half, over `/var/run/roomler/roomler.sock` and kept only when root serves it, then from the console person's half, through FR-147's child `roomlerd one-row-home live-work`, which asks the daemon behind that person's own socket. Each answer is bounded at 5 s, and the child at 30 s | `read_halves`, `updater.rs:4789`; `read_root_half`, `:4799`; `read_persons_half`, `:4817`; `ASK_TIMEOUT`, `helper_gate.rs:50`; the child's verb, `agents/roomlerd/src/one_row_home.rs:21`; `CHILD_DEADLINE`, `agents/roomlerd/src/one_row.rs:1214` |
-| the arm | a fresh ask recorded by the root half (a push to its row) forces over both halves. One recorded by the person's half (a push to their row, or their "Apply update") forces over everything their half serves and the root half's remote-control sessions, never over the root half's SSH connections, runs, transfers, recording or network transition, or a root half it could not read. A wake inside a chain installs only when nothing is live, and never counts. A due cycle takes #3429's rule, with each half it could not read as one unit of live work. An ask the root half held lapses: it is fresh for 10 minutes, and the recheck after a defer for live work comes an hour later, so that cycle and the ones after it are a plain wake's, the person's own work included (#4423) | `helper_arm`, `helper_gate.rs:205`; `ASK_FRESH` (10 min), `:48`; `Budget::due`, `:178`; `periodic_gate`, `updater.rs:3808`; `TRANSFER_DEFER_RECHECK` (1 h), `:77` |
-| the second reading | after the download, unless the arm was forced: work that came meanwhile drops the download, on the same budget | `second_arm`, `helper_gate.rs:277`; `updater.rs:4741-4767` |
-| the budget | `update-defers.json` in root's log folder: 0600, at most 4 KiB, parsed strictly, written as a new file and renamed over. It resets just before `installer(8)` runs | `read_budget`, `updater.rs:4874`; `write_budget`, `:4904`; `Budget::parse`, `helper_gate.rs:152`; `budget_for`, `:450` |
-| the wait | after a defer, a look every 5 s, in this order: SIGTERM, the opt-out, the kill switch, its own program, 8 h awake, the due time, a wake at least 60 s after the last cycle. A wake is a change to what is at the wake path since the look that decided the last cycle, its removal included; the file stays as it is, so a write during a cycle is the next look's wake | the loop, `updater.rs:4593-4636`; `next_step`, `helper_gate.rs:420`; `TICK`, `:52`; `AWAKE_CEILING`, `:56`; `woke`, `:638`; `Watch::cycled`, `:675`; `UPDATE_HELPER_MIN_GAP`, `updater.rs:307` |
+| the arm | a fresh ask recorded by the root half (a push to its row) forces over both halves. One recorded by the person's half (a push to their row, or their "Apply update") forces over everything their half serves and the root half's remote-control sessions, never over the root half's SSH connections, tunnel flows, runs, transfers, recording or network transition, or a root half it could not read. A wake inside a chain installs only when nothing is live, and never counts. A due cycle takes #3429's rule, with each half it could not read as one unit of live work. An ask the root half held lapses: it is fresh for 10 minutes, and the recheck after a defer for live work comes an hour later, so that cycle and the ones after it are a plain wake's, the person's own work included (#4423) | `helper_arm`, `helper_gate.rs:206`; `ASK_FRESH` (10 min), `:48`; `Budget::due`, `:179`; `periodic_gate`, `updater.rs:3808`; `TRANSFER_DEFER_RECHECK` (1 h), `:77` |
+| the second reading | after the download, unless the arm was forced: work that came meanwhile drops the download, on the same budget | `second_arm`, `helper_gate.rs:282`; `updater.rs:4741-4767` |
+| the budget | `update-defers.json` in root's log folder: 0600, at most 4 KiB, parsed strictly, written as a new file and renamed over. It resets just before `installer(8)` runs | `read_budget`, `updater.rs:4874`; `write_budget`, `:4904`; `Budget::parse`, `helper_gate.rs:153`; `budget_for`, `:456` |
+| the wait | after a defer, a look every 5 s, in this order: SIGTERM, the opt-out, the kill switch, its own program, 8 h awake, the due time, a wake at least 60 s after the last cycle. A wake is a change to what is at the wake path since the look that decided the last cycle, its removal included; the file stays as it is, so a write during a cycle is the next look's wake | the loop, `updater.rs:4593-4636`; `next_step`, `helper_gate.rs:426`; `TICK`, `:52`; `AWAKE_CEILING`, `:56`; `woke`, `:644`; `Watch::cycled`, `:681`; `UPDATE_HELPER_MIN_GAP`, `updater.rs:307` |
 | the install | `installer -pkg … -target /`, as before FR-151 | `install_from_helper`, `updater.rs:4946` |
 
 **The Macs it covers.** The field cells are FR-151's, read on 0.4.235 on lab
@@ -4071,10 +4107,10 @@ serves `live_work`. So the command looks where a person may. It connects to the
 person socket root serves them (`/var/run/roomler-person/<uid>.sock`, FR-97 P2g),
 keeps the connection only when root serves it, sends nothing, and gives up after
 500 ms: the evidence of a root half that `roomler status` reads
-(`macos_root_half_serves_me`, `crates/localapi/src/lib.rs:5968-5981`). The look is
-`root_half_seen` (`agents/roomlerd/src/helper_gate.rs:491-507`), the call is in
+(`macos_root_half_serves_me`, `crates/localapi/src/lib.rs:5972-5985`). The look is
+`root_half_seen` (`agents/roomlerd/src/helper_gate.rs:497-513`), the call is in
 `self_update_cmd` (`agents/roomlerd/src/app.rs:6601-6622`), and the lines are
-`ask_recorded_says` and `NO_ASK_SAYS` (`helper_gate.rs:518-546`):
+`ask_recorded_says` and `NO_ASK_SAYS` (`helper_gate.rs:524-552`):
 
 | The ask | What the look finds | The line | Why it holds |
 |---|---|---|---|
@@ -4092,19 +4128,19 @@ that comes later, never toward a wait the helper does not keep.
 
 | Line | What it means | Where |
 |---|---|---|
-| `update-helper: deferring the install: busy=1 remote-control session(s) consecutive_defers=1 next_check_secs=3600 cycle=due root=not_running person=answered` | live work in a half, or a half it could not read: no install now. `busy=` names the work, and an unread half as `the root half, unread (no_answer)`. `cycle=due` counts, and `consecutive_defers` is the count so far; `cycle=wake` is a wake inside a chain, which keeps the count and the due time. `next_check_secs` is the time to the next counted cycle. Each half reads `answered`, `not_running` (no socket, a refused one, or nobody at the console), `older` (a daemon from before FR-151) or `no_answer` (no answer within the bound, an error, or a child that failed) | `defer_line`, `helper_gate.rs:326`; `updater.rs:4696-4699` |
+| `update-helper: deferring the install: busy=1 remote-control session(s) consecutive_defers=1 next_check_secs=3600 cycle=due root=not_running person=answered` | live work in a half, or a half it could not read: no install now. `busy=` names the work, and an unread half as `the root half, unread (no_answer)`. `cycle=due` counts, and `consecutive_defers` is the count so far; `cycle=wake` is a wake inside a chain, which keeps the count and the due time. `next_check_secs` is the time to the next counted cycle. Each half reads `answered`, `not_running` (no socket, a refused one, or nobody at the console), `older` (a daemon from before FR-151) or `no_answer` (no answer within the bound, an error, or a child that failed) | `defer_line`, `helper_gate.rs:332`; `updater.rs:4696-4699` |
 | `update-helper: deferring the install after the download: …` | the same, from the second reading: work came during the download, which is dropped | `updater.rs:4757-4763` |
 | `update-helper: the install goes ahead root="not_running" person="answered"` | the first reading lets the install go: nothing live, a fresh ask it may honour, or the cap | `updater.rs:4703-4707` |
-| `update-helper: forced update proceeding despite: 1 remote-control session(s)` | a forced install, and what it cuts: the root half's push, the person's ask, or the cap after 7 counted defers. A forced install that cuts nothing logs no warning | `forced_warning`, `helper_gate.rs:320`; `updater.rs:4768-4774` |
+| `update-helper: forced update proceeding despite: 1 remote-control session(s)` | a forced install, and what it cuts: the root half's push, the person's ask, or the cap after 7 counted defers. A forced install that cuts nothing logs no warning | `forced_warning`, `helper_gate.rs:326`; `updater.rs:4768-4774` |
 | `update-helper: installing (installer -pkg … -target /)`, then `update-helper: installer(8) exited 0; …` | the install, as before FR-151. The budget reset just before it | `updater.rs:4782-4784`; `install_from_helper`, `:4946` |
 | `update-helper: installing over live work with no reading (the kill switch)` | `/etc/roomler/install-over-live-work` is there: no reading, as before FR-151. A waiting helper takes it up within 5 s | `updater.rs:4710-4713` |
-| `update-helper: stops waiting without installing; the budget stays for the next run why=Stopped consecutive_defers=1` | a waiting helper exits: `Stopped` (SIGTERM: a bootout, `install.sh --uninstall`, a shutdown), `OptedOut`, `Replaced` (an install replaced its program) or `Ceiling` (8 h awake) | `updater.rs:4611-4619`; `ExitWhy`, `helper_gate.rs:397` |
+| `update-helper: stops waiting without installing; the budget stays for the next run why=Stopped consecutive_defers=1` | a waiting helper exits: `Stopped` (SIGTERM: a bootout, `install.sh --uninstall`, a shutdown), `OptedOut`, `Replaced` (an install replaced its program) or `Ceiling` (8 h awake) | `updater.rs:4611-4619`; `ExitWhy`, `helper_gate.rs:403` |
 | `update-helper: check skipped` | the feed could not be read, or gave no answer it could use: the run ends with the budget kept. At a waiting helper's due minute, the next counted cycle then waits for launchd (below) | `updater.rs:4678-4680` |
 | `update-helper: up to date` | this Mac runs the newest release: the budget resets, and the run ends | `updater.rs:4672-4677` |
 | `update-helper: download skipped` | the download, or its verification, failed: the run ends with the budget kept | `updater.rs:4735-4737` |
 | `update-helper: SIGTERM while checking; exiting without installing`, and the same `while reading`, `while downloading` and `before installing` | SIGTERM ended a cycle: nothing installs | `updater.rs:4664`, `:4687`, `:4723`, `:4746`, `:4778` |
-| `update-helper: made its own wake file step=Create` | the run's start found nothing at the wake path, as on the first run after an install, and made the helper's own file. `step=Replace` or `step=MoveAside`: something else was there, and the helper's file took its place | `settle`, `helper_gate.rs:749` |
-| `update-helper: its own wake file could not be made; a wake is a change to what is there`, `update-helper: what was moved aside from the wake path could not be removed` | the start could not put its file at the wake path, or could not remove what it moved away. The run goes on, and the wait reads a change to whatever is there | `helper_gate.rs:753`, `:818` |
+| `update-helper: made its own wake file step=Create` | the run's start found nothing at the wake path, as on the first run after an install, and made the helper's own file. `step=Replace` or `step=MoveAside`: something else was there, and the helper's file took its place | `settle`, `helper_gate.rs:755` |
+| `update-helper: its own wake file could not be made; a wake is a change to what is there`, `update-helper: what was moved aside from the wake path could not be removed` | the start could not put its file at the wake path, or could not remove what it moved away. The run goes on, and the wait reads a change to whatever is there | `helper_gate.rs:759`, `:824` |
 | `update-helper: another update helper runs; exiting` | another helper holds the lock | `updater.rs:4578` |
 | `update-helper: suppressed by recent-install cooldown` | an install was tried in the last 5 min: the run ends | `updater.rs:4509-4515`, `:4650-4655` |
 | `auto-update opted out — exiting` | the opt-out marker is there | `updater.rs:4646-4648` |
@@ -4135,11 +4171,11 @@ that comes later, never toward a wait the helper does not keep.
   (`program_id`, `updater.rs:4932-4935`, taken at `:4591`) and compares them
   at each look (`program_replaced`, `:4604-4605`). Once the install has
   replaced the program, it logs `… why=Replaced` and exits without installing,
-  with the budget kept (`next_step`, `helper_gate.rs:430-431`;
+  with the budget kept (`next_step`, `helper_gate.rs:436-437`;
   `updater.rs:4611-4619`). So leaving it alone costs one 5 s look at most, and
   the next run is the new program's. No field cell has run such an install
   during a chain: this is the code's reading, and the unit cell C16
-  (`next_wake_spaces_wakes_and_exits_on_markers`, `helper_gate.rs:1424`) holds
+  (`next_wake_spaces_wakes_and_exits_on_markers`, `helper_gate.rs:1439`) holds
   the step.
 
 #### A command the SYSTEM service runs (#4244)
@@ -4173,7 +4209,7 @@ sequenceDiagram
 | no answer within 5 s: no service on the machine, a busy or refused doorbell, a lost pipe (`no_answer`) | the same | `service_runs`, `agents/roomlerd/src/exec_service.rs:798` |
 
 - **Read at the decision.** The gate reads it once a cycle, with the rest of
-  `Busy` (`busy::gate_now`, `agents/roomlerd/src/busy.rs:125`, read at
+  `Busy` (`busy::gate_now`, `agents/roomlerd/src/busy.rs:161`, read at
   `agents/roomlerd/src/updater.rs:3657`): one health exchange, bounded at 5 s
   (`RUNS_ASK_TIMEOUT`, `agents/roomlerd/src/exec_service.rs:793`). The
   service's answer stands over the worker's record: a service started again

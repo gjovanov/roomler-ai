@@ -1277,7 +1277,7 @@ impl Train {
 /// The cells: the train over the real vendored SCTP, through the shaped link
 /// of `media_delivery`, on both open paths. Real time; one cell at a time.
 #[cfg(test)]
-mod cells {
+pub(crate) mod cells {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
@@ -1302,9 +1302,9 @@ mod cells {
     /// to be acknowledged.
     const DRAIN: Duration = Duration::from_secs(30);
 
-    /// One cell runs at a time: the cells are timed, and a debug build of
-    /// two associations at 50 Mbit/s keeps a core busy.
-    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    /// One cell runs at a time, 4a's timed cells and `media_probe`'s real-time
+    /// ones: a timed cell must not share the cores two associations keep busy.
+    pub(crate) static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[derive(Debug, Clone, Copy)]
     struct Cell {
@@ -1505,7 +1505,7 @@ mod cells {
     /// throttling's hands, as Microsoft documents it, keeps the request
     /// honoured; the call is the process's, so once is enough.
     #[cfg(target_os = "windows")]
-    fn keep_timer_resolution() {
+    pub(crate) fn keep_timer_resolution() {
         use windows_sys::Win32::System::Threading::{
             GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
@@ -2009,7 +2009,7 @@ mod cells {
     /// runner's late SACKs capped the train in prod 1 (2/20/I's four
     /// standing samples, its window cells' one), and short of the 50 ms the
     /// rule was ranked up to.
-    const STALL: u64 = 40;
+    pub(crate) const STALL: u64 = 40;
 
     /// Each stall cell must read as its cell does without the stall: the
     /// cell's own checks and P-a to P-g. They stay measurements (D44): after
@@ -2095,21 +2095,25 @@ mod cells {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
     async fn path_i_a_window_of_0_3_s_at_80_ms_reads_a_floor() {
         assert_cell(ready_early(80, OpenPath::InitAck), ready_is_a_floor).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
     async fn path_i_a_window_of_0_3_s_at_250_ms_reads_a_floor() {
         assert_cell(ready_early(250, OpenPath::InitAck), ready_is_a_floor).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
     async fn path_c_a_window_of_0_3_s_at_80_ms_reads_a_floor() {
         assert_cell(ready_early(80, OpenPath::CookieEcho), ready_is_a_floor).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
     async fn path_c_a_window_of_0_3_s_at_250_ms_reads_a_floor() {
         assert_cell(ready_early(250, OpenPath::CookieEcho), ready_is_a_floor).await;
     }

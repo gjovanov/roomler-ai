@@ -203,8 +203,8 @@ flowchart TD
 
 Config: the cookie `map` at [`files/nginx-pod.conf:12`](../files/nginx-pod.conf) (it must
 live at `http` level, which is where `conf.d/` files land), `absolute_redirect off` at
-[`:32`](../files/nginx-pod.conf), and the locations from [`:129`](../files/nginx-pod.conf)
-(`/docs/`) to [`:165`](../files/nginx-pod.conf) (`/landing`).
+[`:32`](../files/nginx-pod.conf), and the locations from [`:85`](../files/nginx-pod.conf)
+(`/docs/`) to [`:124`](../files/nginx-pod.conf) (`/landing`).
 
 **The homepage is chosen by the session cookie.** `map $cookie_access_token $root_doc` picks
 `/home/index.html` when the HttpOnly session cookie is absent and the SPA's `index.html` when

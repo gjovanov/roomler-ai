@@ -52,6 +52,10 @@ pub(crate) enum SocketEnd {
     CloseNoFrame,
     /// The read failed: [`error_kind`]'s word for it, and the error's text.
     Error { kind: &'static str, detail: String },
+    /// FR-22 P5a — the socket said no hello in the time it has for one
+    /// (`HELLO_WAIT` in the socket module), and did not end either. Nothing
+    /// was registered for it, so only the line before a hello ever says this.
+    NoHello { waited_s: u64 },
 }
 
 impl SocketEnd {
@@ -84,6 +88,7 @@ impl SocketEnd {
             SocketEnd::Close { .. } => "close",
             SocketEnd::CloseNoFrame => "close_no_frame",
             SocketEnd::Error { .. } => "error",
+            SocketEnd::NoHello { .. } => "no_hello",
         }
     }
 
@@ -119,10 +124,12 @@ impl SocketEnd {
         }
     }
 
-    /// `elapsed_s`: how long the reaped socket had been silent.
+    /// `elapsed_s`: how long the reaped socket had been silent, or how long
+    /// one that said no hello was given to say it.
     pub(crate) fn elapsed_s(&self) -> Option<u64> {
         match self {
             SocketEnd::LivenessDeadline { elapsed_s } => Some(*elapsed_s),
+            SocketEnd::NoHello { waited_s } => Some(*waited_s),
             _ => None,
         }
     }
@@ -148,7 +155,8 @@ impl SocketEnd {
     ///
     /// FR-22 P5a — one such end is expected: a hand-over probe the device did
     /// not need, which every device sends at a network change. It is written
-    /// at debug. Every other end is the warning it has been, byte for byte.
+    /// at debug. Every other end is the warning it has been, byte for byte,
+    /// and a socket that ran out its time for a hello adds `elapsed_s` to it.
     pub(crate) fn log_before_hello(&self, agent_id: ObjectId) {
         if self.is_unused_handover_probe() {
             debug!(
@@ -169,6 +177,7 @@ impl SocketEnd {
             reason = self.reason(),
             kind = self.kind().map(tracing::field::display),
             error = self.error(),
+            elapsed_s = self.elapsed_s(),
             "agent opened WS without rc:agent.hello — closing"
         );
     }
@@ -238,6 +247,7 @@ mod tests {
                 kind: "reset",
                 detail: "IO error: Connection reset by peer (os error 104)".into(),
             },
+            SocketEnd::NoHello { waited_s: 120 },
         ];
         let rendered: Vec<String> = ends.iter().map(fields).collect();
         assert_eq!(
@@ -250,6 +260,7 @@ mod tests {
                 "cause=close code=1000 reason=\"bye\"",
                 "cause=close_no_frame",
                 "cause=error kind=reset error=\"IO error: Connection reset by peer (os error 104)\"",
+                "cause=no_hello elapsed_s=120",
             ]
         );
     }

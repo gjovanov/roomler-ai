@@ -523,10 +523,10 @@ fn slowness_treadmill_holds(cycles: &mut u32, connection_age: Duration) -> bool 
 /// loops, netmap/grant starvation, every pair "blocked" (field 2026-08-16
 /// 19:0xZ). 2×10 s convicts a genuinely dead socket in ≤20 s — still 2-4×
 /// faster than the organic path — while a slow-but-alive one survives.
-const WS_NETCHANGE_PROBE_DEADLINE: Duration = Duration::from_secs(10);
+pub(crate) const WS_NETCHANGE_PROBE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Missed probe windows before the WS is cycled (see above).
-const WS_NETCHANGE_PROBE_STRIKES: u8 = 2;
+pub(crate) const WS_NETCHANGE_PROBE_STRIKES: u8 = 2;
 
 /// netstate PR-2 — the delta receiver, feature-shaped: the overlay builds
 /// subscribe to the process-wide monitor; a no-overlay build has no
@@ -686,6 +686,11 @@ pub struct OrgCtx {
     /// FR-28 — the flat redial on a load balancer's 502, for this org's loop.
     /// As the config says unless a test passes its own ([`Self::with_flat_redial`]).
     pub flat_redial: crate::ws_connect::FlatRedial,
+    /// FR-22 Part 5 — this loop's handle on the hand-over of its control
+    /// socket ([`crate::handover`]): what this connection's server said, and
+    /// the race a MAJOR network change starts. One per loop, and every clone
+    /// of the context is the same loop's.
+    handover: crate::handover::Handover,
 }
 
 impl OrgCtx {
@@ -695,6 +700,7 @@ impl OrgCtx {
             is_primary: true,
             unenrolled: false,
             pump: "signaling",
+            handover: crate::handover::Handover::new(),
             down_since_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             control_lost_at_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -713,6 +719,7 @@ impl OrgCtx {
             // Interned (see the `pump` field doc): the watchdog registry
             // wants `&'static str`; one bounded leak per org per process.
             pump: Box::leak(format!("signaling:{label}").into_boxed_str()),
+            handover: crate::handover::Handover::new(),
             down_since_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             control_lost_at_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             updates_ignored: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -727,6 +734,9 @@ impl OrgCtx {
     /// ([`Self::unenrolled`], the field).
     pub fn unenrolled(mut self) -> Self {
         self.unenrolled = true;
+        // FR-22 Part 5 — the stand-in control plane is no fleet server: this
+        // loop says no hand-over verb and dials no replacement.
+        self.handover = crate::handover::Handover::never();
         self
     }
 
@@ -1312,6 +1322,11 @@ pub async fn run(
             &mut side,
         )
         .await;
+        // FR-22 P5a — a race this connection started learns how it ended and
+        // when, before anything here takes time. An exit that skipped its arm
+        // names none. The next connection's server has said nothing yet.
+        ctx.handover
+            .ended(table.take_end().map(|(exit, at)| (exit.label(), at)));
         // FR-138 — an exit that skipped its arm (a `?`) strands no session.
         table.close_stranded().await;
         if !matches!(attempt, Err(ConnectError::AuthRejected)) {
@@ -1951,6 +1966,11 @@ async fn connect_once(
         delegation.host().is_some(),
     );
     let kept_sessions = peers.begin_connection(survive).await;
+    // FR-22 Part 5 — this connection's server has said nothing about a
+    // hand-over yet, which reads `off`. The hello says the verb where the
+    // device's own key allows one (`control_ws_handover`), read once here
+    // like the switch above: the same word for the connection's whole life.
+    let handover_word = ctx.handover.began(remote_cfg.control_ws_handover());
     // #3992 — the hello says every word the heartbeat would: one read
     // (`Announcer::now`) and one builder (`Announcer::caps`) for both. So a
     // supervised Mac's hello carries what its attached worker has already
@@ -1966,6 +1986,7 @@ async fn connect_once(
         multi_org_tun: cfg.overlay_multi_org,
         is_primary: ctx.is_primary,
         survive,
+        handover: handover_word,
         // FR-157 P1 (D1) — a Mac's daemon says the screen-worker word on every
         // loop, the worker none, and no other platform one.
         gui_worker: crate::macos_supervisor::word_without_host(
@@ -2612,8 +2633,11 @@ async fn connect_once(
                 // covers this change.
                 if netchange_probe.is_none() {
                     info!(change = %summary, "MAJOR network change — probing the control WS now");
+                    // FR-22 P5a — this ping's stamp tells its pong from the
+                    // pong of a keepalive sent before the change.
+                    let probe_ping = ping_stamp(ws_epoch);
                     if let Err(e) =
-                        send_frame(&mut ws, Message::Ping(ping_payload(ws_epoch).into())).await
+                        send_frame(&mut ws, Message::Ping(stamped_ping(probe_ping).into())).await
                     {
                         warn!(%e, "net-change probe ping failed — reconnecting");
                         peers.end_connection(ConnExit::NetChangePingFailed).await;
@@ -2627,6 +2651,22 @@ async fn connect_once(
                     }
                     netchange_probe = Some((std::time::Instant::now(), 0));
                     keepalive.reset_after(WS_NETCHANGE_PROBE_DEADLINE);
+                    // FR-22 P5a — and where the device's key and this
+                    // connection's server both say so, a replacement is
+                    // dialled beside it, timed against the old socket's
+                    // answer, and closed unused. Nothing here waits on it,
+                    // and the verdict at the ticks is today's, unchanged.
+                    ctx.handover.probe(
+                        remote_cfg.control_ws_handover(),
+                        peers.window_open(),
+                        probe_ping,
+                        &ctx.label,
+                        |budget| {
+                            let replacement =
+                                control_dial(&cfg.ws_url(), &cfg.tenant_id, &ctx.token.get());
+                            crate::handover::dial_unused(replacement, budget)
+                        },
+                    );
                 }
             }
             // #3439 — the answer in force moved: the probe's first answer, which
@@ -3331,6 +3371,7 @@ async fn connect_once(
                 Some(Ok(Message::Text(text))) => {
                     let _stage = watchdog::enter(ctx.pump, "ws.text");
                     last_rx = std::time::Instant::now();
+                    ctx.handover.frame(None);
                     watchdog::tick(ctx.pump);
                     // FR-43 P3a — the stand-in sends none, so a text frame here
                     // is something else on its port. This process holds the
@@ -3457,6 +3498,7 @@ async fn connect_once(
                 Some(Ok(Message::Ping(data))) => {
                     let _stage = watchdog::enter(ctx.pump, "ws.ping");
                     last_rx = std::time::Instant::now();
+                    ctx.handover.frame(None);
                     if let Err(e) = send_frame(&mut ws, Message::Pong(data)).await {
                         warn!(%e, "pong reply failed — will reconnect");
                         peers.end_connection(ConnExit::PongReplyFailed).await;
@@ -3492,6 +3534,7 @@ async fn connect_once(
                 Some(Ok(Message::Pong(payload))) => {
                     let _stage = watchdog::enter(ctx.pump, "ws.pong");
                     last_rx = std::time::Instant::now();
+                    ctx.handover.frame(pong_stamp(&payload));
                     outstanding_ping = None;
                     // Zombie-slow WS detector (see [`WS_PONG_RTT_DEGRADED`]):
                     // a pong echoing one of OUR stamped pings measures the
@@ -3544,6 +3587,7 @@ async fn connect_once(
                 Some(Ok(_)) => {
                     let _stage = watchdog::enter(ctx.pump, "ws.other");
                     last_rx = std::time::Instant::now();
+                    ctx.handover.frame(None);
                 }
             }
         }
@@ -5221,6 +5265,13 @@ async fn handle_server_msg(
         // to; 0 withdraws it. The table caps it at two minutes.
         ServerMsg::AgentResumeWindow { secs } => {
             peers.set_window(secs);
+        }
+        // FR-22 Part 5 — how far this connection's server accepts a hand-over
+        // of the control socket. A server that says nothing reads `off`, and
+        // so does a word this build does not know.
+        ServerMsg::AgentHandover { level } => {
+            ctx.handover
+                .server_said(&level, remote_cfg.control_ws_handover());
         }
         // FR-138 — the server accepted a kept session's claim: it goes on
         // under its own id, every sender it holds pointed at this connection.
@@ -7247,18 +7298,33 @@ async fn send_msg(ws: &mut Ws, msg: &ClientMsg) -> Result<()> {
     send_frame(ws, Message::text(json)).await
 }
 
+/// A ping's stamp: its `ws_epoch`-relative send time in millis.
+fn ping_stamp(epoch: std::time::Instant) -> u64 {
+    epoch.elapsed().as_millis() as u64
+}
+
+/// A ping's payload for a stamp: 8 bytes BE.
+fn stamped_ping(stamp: u64) -> Vec<u8> {
+    stamp.to_be_bytes().to_vec()
+}
+
 /// Keepalive ping payload: `ws_epoch`-relative send time in millis, 8 bytes
 /// BE. RFC 6455 §5.5.3 makes the peer echo it verbatim in the pong, turning
 /// every keepalive into an application-level RTT probe for free.
 fn ping_payload(epoch: std::time::Instant) -> Vec<u8> {
-    (epoch.elapsed().as_millis() as u64).to_be_bytes().to_vec()
+    stamped_ping(ping_stamp(epoch))
+}
+
+/// The stamp a pong echoes. `None` for foreign shapes (an unsolicited server
+/// pong, or a pre-upgrade peer that strips payloads).
+fn pong_stamp(payload: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(payload.try_into().ok()?))
 }
 
 /// Decode a pong payload stamped by [`ping_payload`] into the measured
-/// round trip. `None` for foreign shapes (an unsolicited server pong, or a
-/// pre-upgrade peer that strips payloads) — those simply don't vote.
+/// round trip. `None` for foreign shapes — those simply don't vote.
 fn pong_rtt(payload: &[u8], epoch: std::time::Instant) -> Option<Duration> {
-    let ms = u64::from_be_bytes(payload.try_into().ok()?);
+    let ms = pong_stamp(payload)?;
     let now = epoch.elapsed().as_millis() as u64;
     Some(Duration::from_millis(now.saturating_sub(ms)))
 }
@@ -7378,6 +7444,9 @@ struct Announced {
     /// FR-138 — `rc-resume`: the switch as this connection read it, the same
     /// for its whole life.
     resume: bool,
+    /// FR-22 Part 5 — `ws-handover`: the device's own key as this connection
+    /// read it, the same for its whole life ([`crate::handover`]).
+    handover: bool,
     /// FR-157 P1 — a Mac's screen-worker word
     /// ([`DelegateHost::gui_worker_word`](crate::delegate::DelegateHost::gui_worker_word)):
     /// the channel's attach and end, or a new decision of the supervisor,
@@ -7409,6 +7478,9 @@ struct Announcer<'a> {
     is_primary: bool,
     /// FR-138 — the switch, read once for this connection.
     survive: bool,
+    /// FR-22 Part 5 — whether this connection's hello says `ws-handover`
+    /// ([`crate::handover::Handover::says_verb`]), read once at its start.
+    handover: bool,
     /// FR-157 P1 — the screen-worker word this connection says while it holds
     /// no delegate host ([`crate::macos_supervisor::word_without_host`]):
     /// `unsupervised` on a Mac's daemon, and `None` in the worker itself and
@@ -7465,6 +7537,7 @@ impl Announcer<'_> {
                 ),
             ),
             resume: self.survive,
+            handover: self.handover,
             // FR-157 P1 — the host's word on a loop that holds it; the word
             // without one on a loop that does not; none where this process
             // says none.
@@ -7485,6 +7558,7 @@ impl Announcer<'_> {
     fn caps(&self, words: &Announced) -> AgentCaps {
         let mut caps = stub_caps(self.multi_org_tun, self.is_primary, words);
         crate::session_table::apply_resume_word(&mut caps.rpc, words.resume);
+        crate::handover::apply_word(&mut caps.rpc, words.handover);
         crate::exec_service::apply_word(&mut caps.rpc, words.exec_system);
         crate::ssh_service::apply_word(&mut caps.rpc, words.ssh_system);
         if let Some(apps) = &words.apps {
@@ -11384,6 +11458,7 @@ mod announce_tests {
             multi_org_tun: false,
             is_primary: true,
             survive: false,
+            handover: false,
             gui_worker: None,
         }
     }
