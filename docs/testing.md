@@ -301,7 +301,8 @@ Fixed since:
 A test that asserts on what it logged goes through **one helper**: the crate
 `roomler-log-capture` ([`crates/log-capture/src/lib.rs`](../crates/log-capture/src/lib.rs)), a
 dev-dependency of every crate whose tests capture and of nothing else. No other test code sets a
-scoped default, and clippy refuses one anywhere else (below).
+scoped default: clippy refuses one anywhere else, and so does a text gate that no attribute
+silences (below).
 
 | The test needs | It calls |
 |---|---|
@@ -341,6 +342,45 @@ callers carry `#[expect]`, each saying why: the clipboard's and enigo's drops on
 spawned future, which is how production hands a subscriber on, and it is no capture. A
 process-global subscriber (`try_init`, `set_global_default`) is another class, and the lint does
 not cover it.
+
+**The text gate (#4696).** clippy reports every `disallowed-methods` entry under one lint,
+`clippy::disallowed_methods`. So an `#[expect]` or `#[allow]` written for any other entry also hides
+these six for its whole scope. #3938's `fmt` entries are the ones a hand-written capture meets,
+because it builds a `fmt` subscriber, and a fn-level expect for them hides the function's
+`tracing::subscriber::set_default` beside it: clippy reports nothing. So
+[`scripts/scoped-default-audit.cjs`](../scripts/scoped-default-audit.cjs) reads the calls by name,
+whatever attribute covers them. It reads every `.rs` file under `agents/` and `crates/` except the
+vendored forks, which the workspace excludes, with comments and literals blanked. It refuses each of
+the six:
+
+| Form | Example |
+|---|---|
+| a path | `tracing::subscriber::set_default(..)`, a leading `::`, a turbofish, the function as a value, `tracing_core::dispatcher::set_default` (re-exported by `tracing`) |
+| an import | `use tracing::subscriber::set_default;` then `set_default(..)`, renamed with `as`, or through a glob |
+| a module import | `use tracing::subscriber;` then `subscriber::with_default(..)`, a renamed crate, the trait imported and called by path |
+| a crate path | `super::set_default(..)` or `crate::dispatcher::set_default(..)`, reaching a name another file imports |
+| a qualified path | `<S as SubscriberInitExt>::set_default(..)` |
+| a method | `.with_subscriber(..)`, and `.set_default()` with no argument. The config builder's `.set_default(key, value)` takes two and passes |
+| a re-export | a `pub use` of one, so that no other crate can call it by a name of its own |
+
+The callers it allows are listed by file, function and path
+([`ALLOWED`, `scoped-default-audit.cjs:86`](../scripts/scoped-default-audit.cjs#L86)): the helper's
+`scoped` and `polled`, and the three production callers above. A second call in a listed function
+is refused like any other, and a new production caller is a reviewed edit of that list. The audit also
+fails when its six differ from #3403's entries in the root `clippy.toml`, or when a listed caller is
+no longer in the tree. A fault names the file, the line, the form, the path and the fix: move the
+capture onto `roomler_log_capture`, or, for production code that is no capture, add the caller to the
+list in review. The job `scoped-default-audit`
+([`ci.yml:3346`](../.github/workflows/ci.yml#L3346)) runs the self-test and then the audit on every
+PR and master push, docs-only ones too. The self-test plants 37 cells: #4696's shape (a
+fn-level #3938 expect over a `fmt` subscriber and `tracing::subscriber::set_default`), each form above, a
+listed path in an unlisted function, and both drifts, each of which must read exactly one fault. It
+also plants the sound forms, which must read none: the config builder, the helper's own names, the
+paths in comments and strings, the look-alikes and a vendored fork.
+
+```bash
+node scripts/scoped-default-audit.cjs --selftest && node scripts/scoped-default-audit.cjs
+```
 
 ### Tests that change a real desktop (#3813)
 
@@ -489,6 +529,7 @@ directly, outside cargo, the binary needs `CARGO_MANIFEST_DIR`.
 | **The desktop companion on Windows** (#3940, `ci.yml` job `windows-overlay-clippy`, step "The desktop companion on Windows — clippy + unit tests (#3940)", [`ci.yml:2041`](../.github/workflows/ci.yml#L2041)) | `cargo clippy -p roomler-desktop --all-targets -- -D warnings`, then `cargo test -p roomler-desktop --bins`, natively on Windows and with no features, as the release builds the companion. Before it no lane compiled the companion's `#[cfg(windows)]` code: its unit tests ran on Linux (step "Test the desktop companion (roomler-desktop)") and macOS only `cargo check`ed it. So a Windows-only error or lint first showed up in the release build: in the login start (the Run key), the service start's spawn with no inherited handles, the panels' capture exclusion or the machine-wide config path. The step sits beside the setup wizard's, in a job whose cache already holds the wizard's Tauri 2 tree; the companion's adds `tray-icon` and `protocol-asset`. The job's cache cap rose to 11,000 MB with it ([build-caches.md](build-caches.md#4-growth-control-the-accretion-gc)) |
 | **The Windows jobs' shell** (#3352, [`scripts/windows-shell-guard.sh`](../scripts/windows-shell-guard.sh)) | Every `ci.yml` job on a Windows runner runs its `run:` steps in bash, which GitHub starts with `-eo pipefail`, so a step stops at its first failing command. Under the runner's default pwsh the LAST native command decided a step: six steps ran `cargo clippy … -D warnings` and then `cargo test`, and a lint was printed while the step passed with the tests. The default is set per job, because a workflow-wide bash would add `pipefail` to every Linux step. A guard in `rust-lint` fails a Windows job that leaves it out, after it has refused a planted workflow. A step that needs PowerShell says `shell: pwsh` and checks `$LASTEXITCODE` after each native command, which is also the rule in the release and installer workflows, whose Windows steps are PowerShell by design |
 | **The vendored forks' own tests** (#4503, `ci.yml` jobs `vendored-tests` and `vendored-lanes-audit`, [`ci.yml:3209`](../.github/workflows/ci.yml#L3209)) | Each crate under `crates/vendored/` that has a `Cargo.toml`, six forks, runs its own tests in an entry of one matrix job, against the workspace's `Cargo.lock`, and each entry is a check of its own, `Vendored <fork> tests`. It runs on every push to master and every PR that is not docs-only. An audit on every PR fails a fork with no entry and an entry that names no fork. Not yet in the `rust` aggregator's needs. The `webrtc` fork's tests also run on Windows, under the bind audit, in `test-binds.yml` (#4500) — [below](#the-tests-of-the-vendored-forks-4503) |
+| **A test sets a scoped default only through the capture helper** (#4696, `ci.yml` job `scoped-default-audit`, [`ci.yml:3346`](../.github/workflows/ci.yml#L3346)) | On every PR and master push, docs-only ones too, in seconds and with no `needs`: the audit's self-test on planted calls, then [`scripts/scoped-default-audit.cjs`](../scripts/scoped-default-audit.cjs) over every workspace source. It fails any of #3403's six scoped-default paths outside the capture helper and the production callers it lists, in every form clippy would see, whatever `#[expect]` or `#[allow]` covers the call, which clippy cannot do, because its six entries are one lint with every other `disallowed-methods` entry ([above](#reading-a-tests-own-log-lines-3403)) |
 
 Known environmental failures (conference specs without forwarded RTC ports,
 mailpit-dependent flows, the containerized-Chromium Google-OAuth redirect test)
