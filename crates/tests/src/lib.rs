@@ -103,6 +103,10 @@ mod agent_presence_tests;
 /// real signaling loop and a scripted front.
 #[cfg(test)]
 mod agent_redial_tests;
+/// #4685 — a device's control socket registers only while its row is live:
+/// every registration reads the row on the primary after the Hub admits it.
+#[cfg(test)]
+mod agent_registration_tests;
 /// #2267 — a removal (or an archive) tells a connected device at once with
 /// `rc:goodbye AgentDeleted`, instead of leaving it its socket.
 #[cfg(test)]
