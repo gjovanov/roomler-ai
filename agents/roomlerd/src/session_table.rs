@@ -776,7 +776,8 @@ impl<P: TablePeer> SessionTable<P> {
     }
 
     /// FR-138 P2b — whether the table keeps a record of this delegated session.
-    #[cfg(test)]
+    /// #4690 — its GUI worker holds the peer, so the daemon keeps the
+    /// session's setup while it does (`signaling::session_held`).
     pub(crate) fn holds_record(&self, session_id: &ObjectId) -> bool {
         self.records.contains_key(session_id)
     }

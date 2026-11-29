@@ -1032,27 +1032,27 @@ struct SessionSetup {
 type Setups = crate::session_setup::SessionSetups<SessionSetup>;
 
 /// #4690 — how long a setup waits for its offer, from its request's consent
-/// window (`None`: params a daemon handed this GUI worker, which carry none,
-/// so the server's longest).
+/// window. `None` is the params a daemon handed this GUI worker, which carry
+/// no window, so the longest window a request is taken at its word for
+/// ([`crate::session_setup::CONSENT_WINDOW_CAP`]).
 fn setup_wait(consent_timeout_secs: Option<u32>) -> Duration {
-    let window = consent_timeout_secs.map_or_else(
-        || {
-            roomler_ai_remote_control::consent::ASYNC_CONSENT_TIMEOUT
-                .max(roomler_ai_remote_control::consent::DEFAULT_CONSENT_TIMEOUT)
-        },
-        |secs| Duration::from_secs(u64::from(secs)),
-    );
+    let window = consent_timeout_secs.map_or(crate::session_setup::CONSENT_WINDOW_CAP, |secs| {
+        Duration::from_secs(u64::from(secs))
+    });
     crate::session_setup::offer_wait_after(window)
 }
 
-/// #4690 — whether a peer of this loop still holds `session`: the org's
-/// table, attached or kept, or a GUI worker's delegated side.
+/// #4690 — whether a peer still holds `session` for this loop: the org's
+/// table, attached or kept; a delegated session the table keeps a record of,
+/// whose GUI worker holds the peer; or a GUI worker's delegated side.
 fn session_held(
     table: &SessionTable,
     side: &Option<DelegatedSide>,
     session: &bson::oid::ObjectId,
 ) -> bool {
-    table.holds(session) || side.as_ref().is_some_and(|s| s.table.holds(session))
+    table.holds(session)
+        || table.holds_record(session)
+        || side.as_ref().is_some_and(|s| s.table.holds(session))
 }
 
 /// #3468, from review — will the peer a re-offer builds carry the session's
@@ -1322,7 +1322,9 @@ pub async fn run(
     // #4690 — this org's session setups, owned here and lent to each
     // connection like the table: a session's request and its offer can come
     // on two connections. After every connection the loop drops what no offer
-    // can use (`sweep`); an exit that ends every session clears them.
+    // can use (`sweep`). They are all cleared only where the device's
+    // standing ends (a goodbye that removes it) or where the store's clock
+    // cannot be trusted (a sleep, a resume from suspend).
     let mut setups = Setups::default();
     // Operator-consent broker: created in `run_cmd` and passed in (P2b), so the
     // LocalAPI shares the SAME instance and its live `pending` set. Lives across
@@ -1408,7 +1410,10 @@ pub async fn run(
             }
             table.close_all(ConnExit::Sleep.label()).await;
             close_side(&mut side, ConnExit::Sleep.label()).await;
-            // #4690 — and so does every setup a session is waiting with.
+            // #4690 — and every setup goes. A setup's deadline is a monotonic
+            // `Instant`, which stops during a suspend on Linux and macOS, so its
+            // time limit cannot be trusted across a sleep; and the server's
+            // 30 s negotiating window has ended for all but the shortest sleeps.
             setups.clear();
             tokio::select! {
                 _ = serving_delegated(&mut hold, &mut side) => {},
@@ -1503,8 +1508,14 @@ pub async fn run(
                 // FR-138 — a refused token: the device's credential is gone,
                 // so the sessions it kept go with it.
                 table.close_all("token_refused").await;
-                // #4690 — and every setup a session is waiting with.
-                setups.clear();
+                // #4690 — and their setups with them, by the sweep. A session
+                // still waiting for its offer keeps its own: the token may be
+                // replaced within a second (a newer one in the config file, or a
+                // renewal), and the device's standing goes on. A GUI worker's
+                // delegated sessions keep theirs while its side holds their peers.
+                setups.sweep(std::time::Instant::now(), |s| {
+                    session_held(&table, &side, s)
+                });
                 // FR-103 — before the ladder: a newer token in the config file
                 // (re-enrolled while this ran), else a renewal, which the
                 // server grants up to 90 days past expiry. Either puts a
@@ -2541,8 +2552,11 @@ async fn connect_once(
                 }
                 peers.end_connection(ConnExit::Sleep).await;
                 close_side(side, ConnExit::Sleep.label()).await;
-                // #4690 — the computer goes to sleep: every session ends, and
-                // every setup with it.
+                // #4690 — and every setup goes. A setup's deadline is a
+                // monotonic `Instant`, which stops during a suspend on Linux and
+                // macOS, so its time limit cannot be trusted across a sleep; and
+                // the server's 30 s negotiating window has ended for all but the
+                // shortest sleeps.
                 setups.clear();
                 close_all_tunnel_peers(tunnel_peers, ConnExit::Sleep).await;
                 park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
@@ -2600,8 +2614,11 @@ async fn connect_once(
                     );
                     peers.end_connection(ConnExit::ResumeFromSuspend).await;
                     close_side(side, ConnExit::ResumeFromSuspend.label()).await;
-                    // #4690 — a resume from suspend ends every session, and every
-                    // setup with it.
+                    // #4690 — and every setup goes. A setup's deadline is a
+                    // monotonic `Instant`, which stopped during the suspend, so
+                    // its time limit cannot be trusted now; and the server's 30 s
+                    // negotiating window has ended for every session but one
+                    // whose consent came in the nap's last 30 s.
                     setups.clear();
                     close_all_tunnel_peers(tunnel_peers, ConnExit::ResumeFromSuspend).await;
                     park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
@@ -2641,7 +2658,13 @@ async fn connect_once(
                     peers.end_connection(ConnExit::after_rx_deadline(paused)).await;
                     if ConnExit::after_rx_deadline(paused) == ConnExit::ResumeFromSuspend {
                         close_side(side, ConnExit::ResumeFromSuspend.label()).await;
-                        // #4690 — and every setup, as at the wall-clock check.
+                        // #4690 — and every setup goes, as at the wall-clock
+                        // check. After a pause this long (`RESUME_SKEW_MIN`), a
+                        // setup's monotonic deadline cannot be trusted where it
+                        // stops during a suspend (Linux and macOS), and the
+                        // server's 30 s negotiating window has ended for every
+                        // session but one whose consent came in the pause's
+                        // last 30 s.
                         setups.clear();
                     }
                     close_all_tunnel_peers(tunnel_peers, ConnExit::after_rx_deadline(paused))
@@ -3472,7 +3495,8 @@ async fn connect_once(
                                 // #4690 — kept as the `Request` arm keeps its
                                 // own, for the session's life: the offer this
                                 // worker is handed reads it. The params carry no
-                                // consent window, so the server's longest.
+                                // consent window, so it waits out the longest
+                                // one a request is taken at its word for.
                                 setups.store(
                                     sid,
                                     SessionSetup {
@@ -4154,6 +4178,10 @@ async fn handle_server_msg(
         // FR-138 P2b (A3) — a keepable session's offer crossed: the daemon
         // keeps a record of it, to claim it through this socket's loss.
         if let ServerMsg::SdpOffer { session_id, .. } = &msg {
+            // #4690 — and its own setup counts as read: the worker builds the
+            // peer from the params it was handed, and the daemon keeps the
+            // setup while the session is held, by its record included.
+            setups.mark_read(session_id, std::time::Instant::now());
             peers.cross_offer(*session_id, offer_generation);
         }
         return Ok(());
@@ -4867,12 +4895,14 @@ async fn handle_server_msg(
             // FR-100 P1b — already noted there too, for the answer's signature.
             peer_auth: _,
         } => {
-            info!(%session_id, sdp_len = sdp.len(), "rc:sdp.offer — creating peer");
+            info!(%session_id, sdp_len = sdp.len(), "rc:sdp.offer — received");
 
             // #4690 — the setup the session's request left, on this control
             // connection or an earlier one. An offer for a session the device
-            // holds no setup for is refused before anything else is read or
-            // built: a peer is built only from what a request resolved.
+            // holds no setup for is refused here, before any peer is built or
+            // replaced and before this arm uses its SDP (only the checks every
+            // offer meets ahead of the delegation gate have read it): a peer
+            // is built only from what a request resolved.
             let Some(setup) = setups.for_offer(&session_id, std::time::Instant::now()) else {
                 warn!(
                     %session_id,
@@ -5430,11 +5460,11 @@ async fn handle_server_msg(
             peers.end_connection(ConnExit::Goodbye).await;
             close_all_tunnel_peers(tunnel_peers, ConnExit::Goodbye).await;
             close_all_tunnel_quic_peers(tunnel_quic_peers).await;
-            // #4690 — a goodbye that removes this device ends every session,
-            // and every setup goes with it. A connection the server replaced
-            // keeps the setups of the sessions still waiting for their offer,
-            // for the next connection; `run` drops those of the sessions whose
-            // peers this exit closed.
+            // #4690 — a goodbye that removes this device ends its standing:
+            // every session ends, and every setup goes with it. A connection
+            // the server replaced keeps the setups of the sessions still
+            // waiting for their offer, for the next connection; `run` drops
+            // those of the sessions whose peers this exit closed.
             if !matches!(reason, AgentCloseReason::ReplacedByNewerConnection) {
                 setups.clear();
             }
@@ -6754,12 +6784,13 @@ async fn handle_server_msg(
                 peers.end_connection(ConnExit::KeyRotated).await;
                 close_all_tunnel_peers(tunnel_peers, ConnExit::KeyRotated).await;
                 close_all_tunnel_quic_peers(tunnel_quic_peers).await;
-                // #4690 — this teardown closes every remote-control peer, kept
-                // ones included, so every session it serves ends here; the
-                // setups of the sessions still waiting for their offer go too,
-                // and such a session's offer under the new key is refused as
-                // one with no request.
-                setups.clear();
+                // #4690 — the setups are left to the sweep after this
+                // connection (`run`). This teardown closes every remote-control
+                // peer, kept ones included, so those sessions' setups go there; a
+                // session still waiting for its offer keeps its own, for its
+                // offer under the new key, since the device's standing goes on.
+                // A GUI worker's delegated sessions keep theirs while its side
+                // holds their peers.
                 return Err(ConnectError::KeyRotated {
                     secret_base64: new_secret,
                     key_epoch,
@@ -8905,18 +8936,30 @@ mod tests {
         assert!(reoffer_carries_record(&setup(record, true)));
     }
 
-    /// #4690 (C4) — every exit that ends every session the org serves clears
-    /// the setups too, beside its teardown, and a connection the server
-    /// replaced keeps them for the next connection.
+    /// #4690 (C4) — every setup is cleared only where the device's standing
+    /// ends (a goodbye that removes it) or where the store's clock cannot be
+    /// trusted (a sleep, a resume from suspend), beside that exit's teardown.
+    /// Every other exit sweeps: a refused token sweeps once it has closed every
+    /// peer, the key rotation leaves the setups to the sweep after every
+    /// connection, and a connection the server replaced keeps them.
     #[test]
-    fn every_exit_that_ends_every_session_clears_the_setups() {
+    fn only_a_removed_device_or_a_sleep_clears_the_setups_and_every_other_exit_sweeps() {
         let code: String = include_str!("signaling.rs")
             .split("\nmod tests {")
             .next()
             .unwrap()
             .split_whitespace()
             .collect();
-        for (exit, teardown, until) in [
+        let window = |exit: &str, teardown: &str, until: &str| -> String {
+            code.split(teardown)
+                .nth(1)
+                .unwrap_or_else(|| panic!("{exit}: its teardown"))
+                .split(until)
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let clears = [
             (
                 "sleep",
                 "peers.end_connection(ConnExit::Sleep).await;close_side(side,ConnExit::Sleep.label()).await;",
@@ -8938,42 +8981,87 @@ mod tests {
                 "}",
             ),
             (
-                "a refused token",
-                "table.close_all(\"token_refused\").await;",
-                "//FR-103",
-            ),
-            (
-                "the key rotation",
-                "peers.end_connection(ConnExit::KeyRotated).await;",
-                "returnErr(ConnectError::KeyRotated{",
-            ),
-            (
                 "a goodbye that removes the device",
                 "peers.end_connection(ConnExit::Goodbye).await;",
                 "returnmatchreason{",
             ),
-        ] {
-            let window = code
-                .split(teardown)
-                .nth(1)
-                .unwrap_or_else(|| panic!("{exit}: its teardown"))
-                .split(until)
-                .next()
-                .unwrap();
-            assert!(window.contains("setups.clear();"), "{exit}");
+        ];
+        for (exit, teardown, until) in clears {
+            assert!(
+                window(exit, teardown, until).contains("setups.clear();"),
+                "{exit}"
+            );
         }
-        let goodbye = code
-            .split("peers.end_connection(ConnExit::Goodbye).await;")
-            .nth(1)
-            .unwrap()
-            .split("returnmatchreason{")
-            .next()
-            .unwrap();
+        assert_eq!(
+            code.matches("setups.clear();").count(),
+            clears.len(),
+            "no other exit clears them"
+        );
+        let (exit, teardown, until) = clears[clears.len() - 1];
         assert!(
-            goodbye.contains(
+            window(exit, teardown, until).contains(
                 "if!matches!(reason,AgentCloseReason::ReplacedByNewerConnection){setups.clear();}"
             ),
             "a replaced connection keeps them"
+        );
+        assert!(
+            window(
+                "a refused token",
+                "table.close_all(\"token_refused\").await;",
+                "//FR-103",
+            )
+            .contains("setups.sweep("),
+            "a refused token sweeps"
+        );
+        assert!(
+            !window(
+                "the key rotation",
+                "peers.end_connection(ConnExit::KeyRotated).await;",
+                "returnErr(ConnectError::KeyRotated{",
+            )
+            .contains("setups.clear();"),
+            "the key rotation sweeps"
+        );
+        assert!(
+            window(
+                "every connection",
+                "letattempt=connect_once(",
+                "matchattempt{"
+            )
+            .contains("setups.sweep("),
+            "the sweep after every connection"
+        );
+    }
+
+    /// #4690 — a GUI worker's setup from the daemon's params waits for its
+    /// offer as long as a setup whose request asked the longest consent window
+    /// the device takes at its word: the params carry no window, so no consent
+    /// the server may ask outlasts the wait. It is bounded all the same.
+    #[test]
+    fn a_setup_from_the_daemons_params_waits_out_the_longest_consent_window() {
+        use crate::session_setup::{
+            CONSENT_WINDOW_CAP, OFFER_WAIT, SessionSetups, offer_wait_after,
+        };
+        let wait = setup_wait(None);
+        assert_eq!(wait, offer_wait_after(CONSENT_WINDOW_CAP));
+        let t0 = std::time::Instant::now();
+        let session = bson::oid::ObjectId::new();
+        let mut setups = SessionSetups::default();
+        setups.store(session, "the params' setup".to_string(), wait, t0);
+        // An offer after ten minutes of consent, longer than any window a
+        // server asks today.
+        let late = t0 + Duration::from_secs(600) + OFFER_WAIT;
+        assert_eq!(setups.sweep(late, |_| false), 0, "still waiting");
+        assert_eq!(
+            setups.for_offer(&session, late).as_deref(),
+            Some("the params' setup")
+        );
+        let mut setups = SessionSetups::default();
+        setups.store(session, "never offered".to_string(), wait, t0);
+        assert_eq!(
+            setups.sweep(t0 + CONSENT_WINDOW_CAP + OFFER_WAIT, |_| false),
+            1,
+            "bounded"
         );
     }
 

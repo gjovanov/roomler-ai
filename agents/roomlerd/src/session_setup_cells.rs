@@ -9,12 +9,12 @@
 //! The probe offer, [`NO_CODEC_OFFER`], is one the device can never answer on
 //! the RTP track: it reads the session's setup, then refuses the offer as
 //! `no_common_codec`. An offer for a session the device holds no setup for is
-//! refused as `no_request`, before anything else is read. Which of the two the
+//! refused as `no_request`, before any peer is built. Which of the two the
 //! device says tells whether it held a setup for the session, and neither
 //! builds a peer.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bson::oid::ObjectId;
@@ -23,6 +23,7 @@ use roomler_ai_remote_control::permissions::Permissions;
 use roomler_ai_remote_control::signaling::ServerMsg;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 
 use crate::rc_sessions::RcSessionRegistry;
 
@@ -30,9 +31,11 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// Long enough for a loop that read a frame to have answered it.
 const QUIET: Duration = Duration::from_secs(2);
 /// Long enough for a loop to have read every frame the plane sent it.
+#[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
 const SETTLED: Duration = Duration::from_millis(500);
 /// The device's line when its next connection starts on the replacement
 /// socket it dialled.
+#[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
 const MOVED_TO_REPLACEMENT: &str =
     "its replacement is ready, so the next connection starts on that one";
 
@@ -115,12 +118,20 @@ async fn browser_offer() -> (Arc<webrtc::peer_connection::RTCPeerConnection>, St
 struct Conn {
     to_device: mpsc::Sender<String>,
     said: mpsc::Receiver<String>,
+    #[cfg_attr(
+        any(feature = "overlay-l3", feature = "overlay-netstack"),
+        expect(
+            dead_code,
+            reason = "only the replacement-socket cell mutes a connection, and it runs without the overlay"
+        )
+    )]
     mute: watch::Sender<bool>,
 }
 
 impl Conn {
     /// From now on the plane neither reads nor writes this socket, and keeps
     /// it open: no ping on it is answered, as on a path that went away.
+    #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
     fn mute(&self) {
         let _ = self.mute.send(true);
     }
@@ -174,6 +185,7 @@ impl Conn {
 /// The stand-in control plane: each dial is a new [`Conn`].
 struct Plane {
     conns: mpsc::Receiver<Conn>,
+    refuse: Arc<AtomicBool>,
 }
 
 impl Plane {
@@ -183,6 +195,12 @@ impl Plane {
             .expect("the device dials within PATIENCE")
             .expect("the plane is up")
     }
+
+    /// The device's next dial is refused as a server refuses a token it no
+    /// longer takes: a 401 on the upgrade.
+    fn refuse_next_dial(&self) {
+        self.refuse.store(true, Ordering::SeqCst);
+    }
 }
 
 async fn plane() -> (String, String, Plane) {
@@ -191,12 +209,37 @@ async fn plane() -> (String, String, Plane) {
         .unwrap();
     let port = listener.local_addr().unwrap().port();
     let (conn_tx, conns) = mpsc::channel(8);
+    let refuse = Arc::new(AtomicBool::new(false));
+    let refusing = refuse.clone();
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
-            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+            // Asked only of a WebSocket upgrade, so a refusal the test set up
+            // is spent on the device's dial and on nothing else.
+            let refusing = refusing.clone();
+            // tungstenite's handshake `Callback` fixes the closure's error type.
+            #[allow(clippy::result_large_err)]
+            let answer = move |_: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+                if !refusing.swap(false, Ordering::SeqCst) {
+                    return Ok(resp);
+                }
+                // As the server refuses one: a 401 whose challenge says the
+                // token arrived and was refused, so the device does not take
+                // it for a header lost on the way (#3656).
+                use tokio_tungstenite::tungstenite::http;
+                let mut refused = ErrorResponse::new(None);
+                *refused.status_mut() = http::StatusCode::UNAUTHORIZED;
+                refused.headers_mut().insert(
+                    http::header::WWW_AUTHENTICATE,
+                    http::HeaderValue::from_static(
+                        roomler_ai_remote_control::upgrade_auth::CHALLENGE_REFUSED,
+                    ),
+                );
+                Err(refused)
+            };
+            let Ok(ws) = tokio_tungstenite::accept_hdr_async(stream, answer).await else {
                 continue;
             };
             let (to_device, mut outgoing) = mpsc::channel::<String>(16);
@@ -250,7 +293,7 @@ async fn plane() -> (String, String, Plane) {
     (
         format!("http://127.0.0.1:{port}"),
         format!("ws://127.0.0.1:{port}/ws"),
-        Plane { conns },
+        Plane { conns, refuse },
     )
 }
 
@@ -260,9 +303,10 @@ struct Device {
     stopping: watch::Sender<bool>,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
     sessions: RcSessionRegistry,
-    tenant: String,
+    /// The config the loop started with.
+    config: crate::config::AgentConfig,
     _view: watch::Receiver<tunnel_core::localapi::OverlayView>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Device {
@@ -296,7 +340,7 @@ impl Device {
             cfg.control_ws_handover = Some(level.to_string());
             remote_cfg.adopt_local(&cfg);
         }
-        let tenant = cfg.tenant_id.clone();
+        let config = cfg.clone();
         let sessions = RcSessionRegistry::new();
         let task = tokio::spawn(crate::signaling::run(
             crate::signaling::OrgCtx::secondary("acme", crate::token_slot::TokenSlot::new("tok")),
@@ -316,11 +360,20 @@ impl Device {
             stopping,
             task,
             sessions,
-            tenant,
+            config,
             _view: view,
-            _dir: dir,
+            dir,
         };
         (device, plane)
+    }
+
+    /// A newer token for this enrollment in the device's config file, as a
+    /// re-enrollment leaves one: a token the server refuses is then replaced
+    /// with it, and the device dials again at once.
+    fn newer_token_on_disk(&self, token: &str) {
+        let mut cfg = self.config.clone();
+        cfg.agent_token = token.into();
+        crate::config::save(&self.dir.path().join("config.toml"), &cfg).expect("the config file");
     }
 
     /// The session's entry in the device's live sessions, once its peer is
@@ -387,51 +440,28 @@ async fn offered(
 
 /// The lines logged on this thread while it lives. The loop fixture's runtime
 /// polls every task it spawns on this thread, so the loop's lines land here
-/// too. Two dispatchers, never one: with one, a callsite's interest is taken
-/// once for every thread.
+/// too. Through the one capture helper (#3403).
 struct Logged {
-    buf: Arc<std::sync::Mutex<Vec<u8>>>,
-    _default: tracing::subscriber::DefaultGuard,
-    _second: tracing::Dispatch,
-}
-
-#[derive(Clone)]
-struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogBuf {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    log: roomler_log_capture::Captured,
+    _scope: roomler_log_capture::Scope,
 }
 
 impl Logged {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test's own log capture, never a console (root clippy.toml, #3938)"
-    )]
     fn start() -> Self {
-        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let writer = LogBuf(buf.clone());
-        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let subscriber = tracing_subscriber::fmt()
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone())
             .with_target(false)
-            .with_ansi(false)
             .without_time()
-            .with_writer(move || writer.clone())
             .finish();
         Self {
-            buf,
-            _default: tracing::subscriber::set_default(subscriber),
-            _second: second,
+            log,
+            _scope: roomler_log_capture::set_default(subscriber),
         }
     }
 
     fn lines_with(&self, needle: &str) -> Vec<String> {
-        String::from_utf8_lossy(&self.buf.lock().unwrap())
+        self.log
+            .text()
             .lines()
             .filter(|l| l.contains(needle))
             .map(str::to_string)
@@ -484,6 +514,12 @@ fn an_offer_on_the_next_connection_is_built_from_the_requests_setup() {
 /// C1, over a control connection the device replaced with a socket it dialled
 /// itself: the offer comes on the replacement, and the peer is built from the
 /// request's setup.
+///
+/// It runs only in a build without the overlay. The cell tells the loop that
+/// the network moved through `signaling::simulate::major_netchange`, and a
+/// loop listens there only when no network monitor is built in. A build with
+/// the overlay listens to the real monitor, which a lib test cannot move.
+#[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
 #[test]
 fn an_offer_on_a_replacement_control_socket_is_built_from_the_requests_setup() {
     let probe = crate::encode::caps::loop_fixture();
@@ -509,7 +545,10 @@ fn an_offer_on_a_replacement_control_socket_is_built_from_the_requests_setup() {
         tokio::time::sleep(SETTLED).await;
         first.mute();
         assert!(
-            crate::signaling::simulate::major_netchange(&device.tenant, "the route moved") > 0,
+            crate::signaling::simulate::major_netchange(
+                &device.config.tenant_id,
+                "the route moved"
+            ) > 0,
             "the loop is listening"
         );
         let mut next = plane.next().await;
@@ -686,6 +725,49 @@ fn a_connection_end_that_closes_a_sessions_peer_removes_its_setup() {
         let mut next = plane.next().await;
         next.send(offer_line(closed, NO_CODEC_OFFER)).await;
         assert_eq!(next.refusal(closed).await, Some(NO_REQUEST), "closed");
+        next.send(offer_line(waiting, NO_CODEC_OFFER)).await;
+        assert_eq!(
+            next.refusal(waiting).await,
+            Some(NO_COMMON_CODEC),
+            "still waiting: its setup was read"
+        );
+        let _ = browser.close().await;
+        device.stop().await;
+    });
+}
+
+/// C4 — a refused token closes every peer, kept ones included, and their
+/// sessions' setups go with them, while a session still waiting for its offer
+/// keeps its own: the offer on the connection after the refusal reads it.
+/// The config file holds a newer token, so the device dials again at once.
+#[test]
+fn a_refused_token_keeps_the_setup_of_a_session_waiting_for_its_offer() {
+    let probe = crate::encode::caps::loop_fixture();
+    probe.block_on(async {
+        let (device, mut plane) = Device::start().await;
+        let mut first = plane.next().await;
+        assert!(
+            first.says(&["rc:agent.hello"], PATIENCE).await.is_some(),
+            "the hello"
+        );
+        let window = ServerMsg::AgentResumeWindow { secs: 60 };
+        first.send(serde_json::to_string(&window).unwrap()).await;
+        let kept = ObjectId::new();
+        asked(&mut first, kept).await;
+        let browser = offered(&mut first, kept).await;
+        let waiting = ObjectId::new();
+        asked(&mut first, waiting).await;
+        device.newer_token_on_disk("tok2");
+        plane.refuse_next_dial();
+        drop(first);
+        let mut next = plane.next().await;
+        device.ended(kept).await;
+        next.send(offer_line(kept, NO_CODEC_OFFER)).await;
+        assert_eq!(
+            next.refusal(kept).await,
+            Some(NO_REQUEST),
+            "its peer closed at the refusal"
+        );
         next.send(offer_line(waiting, NO_CODEC_OFFER)).await;
         assert_eq!(
             next.refusal(waiting).await,

@@ -16,8 +16,9 @@
 //!   second offer for the same session is built from the same setup;
 //! - an offer for a session the device holds no setup for is refused and
 //!   builds no peer (the caller does that, in `signaling.rs`);
-//! - the session's end removes it ([`SessionSetups::end`]), and an exit that
-//!   ends every session clears them all ([`SessionSetups::clear`]);
+//! - the session's end removes it ([`SessionSetups::end`]); they are all
+//!   cleared ([`SessionSetups::clear`]) only where the device's standing ends
+//!   or where this store's clock cannot be trusted (a sleep);
 //! - a setup whose offer never came is dropped at its deadline, and one whose
 //!   offer came is dropped once no peer of the device holds its session
 //!   ([`SessionSetups::sweep`]), so an end the device never heard cannot
@@ -102,12 +103,21 @@ impl<S: Clone> SessionSetups<S> {
         Some(entry.setup.clone())
     }
 
+    /// An offer for `session` went to a process that builds the peer from its
+    /// own copy of the setup (a GUI worker): this one counts as read, as
+    /// [`Self::for_offer`] reads it, and stays while the session is held.
+    /// Whether there was one.
+    pub(crate) fn mark_read(&mut self, session: &ObjectId, now: Instant) -> bool {
+        self.for_offer(session, now).is_some()
+    }
+
     /// The session ended: its setup goes. Whether there was one.
     pub(crate) fn end(&mut self, session: &ObjectId) -> bool {
         self.entries.remove(session).is_some()
     }
 
-    /// Every session ended at once: an exit that ends them all.
+    /// Every setup goes at once: an exit where the device's standing ends, or
+    /// one after which this store's deadlines cannot be trusted (a sleep).
     pub(crate) fn clear(&mut self) {
         if !self.entries.is_empty() {
             tracing::info!(
@@ -212,7 +222,7 @@ mod tests {
     }
 
     /// C4 (the store's half) — each way a session ends removes its setup: its
-    /// own end, an exit that ends every session, and, once an offer read it, a
+    /// own end, an exit that clears them all, and, once an offer read it, a
     /// sweep that finds no peer holding the session.
     #[test]
     fn each_end_of_a_session_removes_its_setup() {
@@ -226,7 +236,7 @@ mod tests {
         let b = ObjectId::new();
         setups.store(b, "b".to_string(), WAIT, t0);
         setups.clear();
-        assert_eq!(setups.len(), 0, "an exit that ends them all");
+        assert_eq!(setups.len(), 0, "an exit that clears them all");
         assert_eq!(setups.for_offer(&a, t0), None);
 
         let (mut setups, offered) = stored("offered", t0);
@@ -270,6 +280,20 @@ mod tests {
             Some("again"),
             "the request sent again waits from its own arrival"
         );
+    }
+
+    /// An offer handed to another process marks the setup read: no deadline
+    /// applies to it any more, and it stays while its session is held.
+    #[test]
+    fn a_setup_marked_read_stays_while_its_session_is_held() {
+        let t0 = Instant::now();
+        let (mut setups, session) = stored("crossed", t0);
+        assert!(setups.mark_read(&session, t0));
+        let later = t0 + WAIT + Duration::from_secs(60);
+        assert_eq!(setups.sweep(later, |s| *s == session), 0, "held");
+        assert!(setups.holds(&session));
+        assert_eq!(setups.sweep(later, |_| false), 1, "no longer held");
+        assert!(!setups.mark_read(&ObjectId::new(), t0), "none to mark");
     }
 
     /// The wait is the request's consent window, at most an hour, then
