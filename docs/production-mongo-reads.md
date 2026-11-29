@@ -584,7 +584,7 @@ returns a part of a day as the whole.
 **Held to the daemon by a test.** The read finds a record by the start of its message and
 reads it by its fields' names. A rename in the daemon alone would leave it with no race, and a
 verdict over nothing. `the_reader_reads_the_record_the_daemon_writes`
-(`agents/roomlerd/src/handover.rs:1420`) includes this script and fails unless its
+(`agents/roomlerd/src/handover.rs:1417`) includes this script and fails unless its
 phrase starts the daemon's message, its field names are the record's in a line's order, and
 its three times are the rule's.
 

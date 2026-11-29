@@ -1210,7 +1210,7 @@ connection that began with it at `off` races from the next connection on.
 ([production-mongo-reads.md §9](production-mongo-reads.md#9-fr-22s-hand-over-records-read-against-the-bar)).
 It finds a record by the start of its message and reads it by the names above, so one test
 holds the two together (`the_reader_reads_the_record_the_daemon_writes`,
-`handover.rs:1420`): the script's phrase, its field names in a line's order, and the
+`handover.rs:1417`): the script's phrase, its field names in a line's order, and the
 three times it reads a record by.
 
 **Tests.** The rule, the race on a paused clock and the loop's handle are unit tests in
