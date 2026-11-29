@@ -213,6 +213,11 @@ struct Table {
     hour: [Tally; 4],
     /// The youngest socket the budget ended or marked this hour.
     youngest_ms: [Option<u64>; 4],
+    /// When the hour being counted began, in Unix milliseconds.
+    since_ms: i64,
+    /// The number each role's owner last gave: what an hour's ended and
+    /// marked sockets were measured against.
+    numbers: [Option<u32>; 4],
 }
 
 struct Shared {
@@ -233,6 +238,11 @@ fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
+/// The wall clock, in Unix milliseconds.
+pub fn wall_ms() -> i64 {
+    bson::DateTime::now().timestamp_millis()
+}
+
 /// What to say, after the lock, about one socket over its identity's number.
 struct Over {
     age_ms: u64,
@@ -246,10 +256,18 @@ pub struct SocketBudget(Arc<Shared>);
 
 impl SocketBudget {
     pub fn new(level: Level) -> Self {
+        Self::starting_at(level, wall_ms())
+    }
+
+    /// A table whose first hour began at `since_ms` (Unix milliseconds).
+    pub fn starting_at(level: Level, since_ms: i64) -> Self {
         Self(Arc::new(Shared {
             level,
             next: AtomicU64::new(1),
-            table: Mutex::new(Table::default()),
+            table: Mutex::new(Table {
+                since_ms,
+                ..Table::default()
+            }),
         }))
     }
 
@@ -305,7 +323,10 @@ impl SocketBudget {
                 boot,
                 hour,
                 youngest_ms,
+                numbers,
+                ..
             } = &mut *table;
+            numbers[r] = policy.waiting_at_most.map(count);
             let slots = held.entry(key).or_default();
             slots.push(Slot {
                 id,
@@ -426,18 +447,31 @@ impl SocketBudget {
         roles
     }
 
-    /// The hour's record, and the start of the next one: what each role's
-    /// identities held at most, in [`PEAK_BUCKETS`], with counts and no
-    /// identity. The next hour starts from what is held now.
-    pub fn take_hour(&self) -> Hour {
+    /// When the hour being counted began, in Unix milliseconds.
+    pub fn hour_began_ms(&self) -> i64 {
+        self.0.table().since_ms
+    }
+
+    /// The hour's record, and the start of the next one at `now_ms`: what
+    /// each role's identities held at most, in [`PEAK_BUCKETS`], with counts
+    /// and no identity. The next hour starts from what is held now.
+    ///
+    /// The peaks are kept for each identity, also one that has left, so a
+    /// table whose hour is never taken keeps every identity it ever saw:
+    /// whoever builds a table that counts takes its hours
+    /// (`ws::budget_record`).
+    pub fn take_hour(&self, now_ms: i64) -> Hour {
         let mut roles: [HourOfRole; 4] = Default::default();
+        let from_ms;
         {
             let mut table = self.0.table();
+            from_ms = std::mem::replace(&mut table.since_ms, now_ms);
             let Table {
                 held,
                 peaks,
                 hour,
                 youngest_ms,
+                numbers,
                 ..
             } = &mut *table;
             for ((role, _), peak) in peaks.drain() {
@@ -460,6 +494,7 @@ impl SocketBudget {
                 roles[r].ended = tally.ended;
                 roles[r].ended_then_worked = tally.ended_then_worked;
                 roles[r].youngest_ms = youngest_ms[r].take();
+                roles[r].number = numbers[r];
             }
             for (key, slots) in held.iter() {
                 peaks.insert(
@@ -474,6 +509,8 @@ impl SocketBudget {
         }
         let [device, person, tunnel_client, relay] = roles;
         Hour {
+            from_ms,
+            to_ms: now_ms,
             device,
             person,
             tunnel_client,
@@ -538,11 +575,18 @@ pub struct HourOfRole {
     /// How long the youngest socket the budget ended, or marked, had been
     /// held.
     pub youngest_ms: Option<u64>,
+    /// The number the role's owner last gave: what the four counts above
+    /// were measured against. `None`: the role is counted only.
+    pub number: Option<u32>,
 }
 
 /// One pod's hour: counts, and no identity.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct Hour {
+    /// When it began and when it was taken, in Unix milliseconds. A pod's
+    /// first hour begins when the pod does.
+    pub from_ms: i64,
+    pub to_ms: i64,
     pub device: HourOfRole,
     pub person: HourOfRole,
     pub tunnel_client: HourOfRole,
@@ -705,7 +749,11 @@ mod tests {
         );
         assert!(budget.admit(Role::Device, id, Policy::COUNTED).is_none());
         assert_eq!(budget.gauges(Role::Device), Gauges::default());
-        assert_eq!(budget.take_hour(), Hour::default());
+        let hour = budget.take_hour(wall_ms());
+        assert_eq!(
+            (hour.device, hour.person, hour.tunnel_client, hour.relay),
+            Default::default()
+        );
     }
 
     #[test]
@@ -909,7 +957,8 @@ mod tests {
 
     #[test]
     fn an_hours_record_holds_peaks_in_buckets_and_the_next_starts_from_what_is_held() {
-        let budget = SocketBudget::new(Level::Shadow);
+        let budget = SocketBudget::starting_at(Level::Shadow, 1_000);
+        assert_eq!(budget.hour_began_ms(), 1_000);
         let policy = Policy::waiting_at_most(2);
         let (a, b, c) = (who(), who(), who());
         // `a` peaks at five and keeps its oldest. `b` holds one and leaves.
@@ -923,12 +972,15 @@ mod tests {
         }
         let person = let_in(&budget, Role::Person, who(), Policy::COUNTED, 17);
 
-        let hour = budget.take_hour();
+        let hour = budget.take_hour(3_601_000);
+        assert_eq!((hour.from_ms, hour.to_ms), (1_000, 3_601_000));
+        assert_eq!(budget.hour_began_ms(), 3_601_000);
         assert_eq!(hour.device.identities, 3);
         assert_eq!(hour.device.peaks, [1, 1, 0, 1, 0, 0], "b 1, c 2, a 5");
         assert_eq!(hour.device.waiting_peaks, [1, 1, 0, 1, 0, 0]);
         assert_eq!((hour.device.most, hour.device.most_waiting), (5, 5));
         assert_eq!(hour.device.would_end, 3, "a's third, fourth and fifth");
+        assert_eq!((hour.device.number, hour.person.number), (Some(2), None));
         assert!(hour.device.youngest_ms.is_some());
         assert_eq!(hour.person.peaks, [0, 0, 0, 0, 0, 1]);
         assert_eq!((hour.person.identities, hour.person.most), (1, 17));
@@ -936,11 +988,17 @@ mod tests {
 
         // The next hour: `b` is gone, `a` holds one that waits, `c` two that
         // work, and nothing was over a number in it.
-        let next = budget.take_hour();
+        let next = budget.take_hour(7_200_000);
+        assert_eq!((next.from_ms, next.to_ms), (3_601_000, 7_200_000));
         assert_eq!(next.device.identities, 2);
         assert_eq!(next.device.peaks, [1, 1, 0, 0, 0, 0]);
         assert_eq!(next.device.waiting_peaks, [1, 0, 0, 0, 0, 0]);
         assert_eq!((next.device.would_end, next.device.youngest_ms), (0, None));
+        assert_eq!(
+            next.device.number,
+            Some(2),
+            "nobody was let in, and it stays"
+        );
         assert_eq!(next.person.peaks, [0, 0, 0, 0, 0, 1]);
 
         // The record holds counts and no identity.

@@ -486,6 +486,10 @@ impl AppState {
         // singleton per cycle via the same DB-name-scoped claim pattern.
         // No-op task when `stats.enabled=false`.
         crate::stats_rollup::spawn_stats_rollup(state.clone());
+        // FR-162 — this pod's socket hours, taken as the clock's hours end
+        // and written to `stats_sockets`. Nothing at `ws.socket_budget=off`;
+        // counted and not written at `stats.enabled=false`.
+        roomler_core::ws::budget_record::spawn_recorder(&state);
         // FR-102 P1d — the daily growth digest: once the clock passes
         // `growth.digest_hour_utc`, yesterday's digest is computed, stored
         // and mailed once (the `growth_digests._id` insert decides which pod).
@@ -537,6 +541,9 @@ pub async fn shutdown_cleanup(state: &AppState) {
     // them Offline, compare-DEL their presence claims), then conference its
     // media claims. The host holds nothing of its own to release any more.
     state.modules.shutdown().await;
+    // FR-162 — the pod's last socket hour, a short one, goes on record: a
+    // roll would otherwise leave a gap in every pod's count. Bounded.
+    roomler_core::ws::budget_record::record_now(state).await;
 }
 
 #[cfg(test)]
