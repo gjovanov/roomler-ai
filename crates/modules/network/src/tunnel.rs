@@ -61,10 +61,10 @@ use roomler_core::cluster::directory::{
 };
 use roomler_core::ws::upgrade::{MAX_WS_MESSAGE_BYTES, send_goodbye_and_close, tid_matches_claim};
 
-/// Outbound channel capacity. Per-tunnel-client. Generous because a
-/// single peer multiplexes many flows; the dominant traffic is per-
-/// flow audit relays + ICE trickle, both small and sporadic.
-const OUTBOUND_CAP: usize = 256;
+/// #4662 — a tunnel client's queue, as the server's other parts reach it.
+mod queue;
+pub use queue::OriginQueue;
+pub(crate) use queue::{Pushed, QueuedBytes};
 
 /// Cadence of the revocation re-check. 60 s is the v1 default —
 /// cheap (one Mongo find_by_id per minute per active connection)
@@ -165,11 +165,11 @@ pub async fn handle_tunnel_client_socket(
     // Outbound channel pattern — mirrors the agent WS handler's
     // Hub-owned mpsc. All `ServerMsg` writes go through `outbound_tx`;
     // the socket's write side drains the receiver onto the socket. Once
-    // the tunnel-session is established we register a clone of
-    // `outbound_tx` in `NetworkState::tunnel_clients_by_session` so the
+    // the tunnel-session is established we register the connection's
+    // queue in `NetworkState::tunnel_clients_by_session` so the
     // agent's WS handler can push relayed `TcpForwardAccept` etc.
     // back to this client.
-    let (outbound_tx, outbound_rx) = mpsc::channel::<ServerMsg>(OUTBOUND_CAP);
+    let (outbound_tx, outbound_rx, queued) = queue::channel();
     // #4649 — the write side is the socket's one writer: the queue's frames,
     // #4571's keepalive Ping and the server's end, each write within the send
     // deadline. The read loop below ends the socket once the client has been
@@ -180,6 +180,7 @@ pub async fn handle_tunnel_client_socket(
     let mut writer = tokio::spawn(write_side(
         socket_tx,
         outbound_rx,
+        queued.clone(),
         end_write_rx,
         ping_every,
         deadline,
@@ -188,6 +189,16 @@ pub async fn handle_tunnel_client_socket(
         end: end_write_tx,
         abort: writer.abort_handle(),
     };
+    // #4662 — the queue as the server's other parts reach it: the overlay's
+    // pushes, and what the session's exit relays. Each puts its frame on it
+    // and returns at once, and a full queue ends this socket as a lost link,
+    // once, through the write side's end.
+    let queue = OriginQueue::tunnel_client(
+        tunnel_client_id,
+        outbound_tx.clone(),
+        queued,
+        write.abort.clone(),
+    );
 
     // Register this connection in the overlay registry (keyed by
     // tunnel_client_id) so the overlay broker can fan netmaps/deltas to
@@ -195,7 +206,7 @@ pub async fn handle_tunnel_client_socket(
     // removed on disconnect below.
     state
         .overlay_nodes_by_id
-        .insert(tunnel_client_id, outbound_tx.clone());
+        .insert(tunnel_client_id, queue.clone());
 
     // Look up tunnel-client metadata once for audit-row enrichment
     // (client_version + client_os). Best-effort — audit rows still
@@ -245,6 +256,7 @@ pub async fn handle_tunnel_client_socket(
         client_version,
         client_os,
         outbound_tx: outbound_tx.clone(),
+        queue,
         dialed_tid,
         conn_established_ms,
         server_ended: roomler_core::ServerEnded::default(),
@@ -693,12 +705,18 @@ pub struct Originator {
     pub owner_user_id: ObjectId,
     pub client_version: String,
     pub client_os: OsKind,
-    /// The originator's outbound `ServerMsg` channel. For a tunnel-client
-    /// WS this is its per-connection `outbound_tx`; for an agent it is a
-    /// clone of the agent's Hub-owned `registered_tx`, so a target's
-    /// answers relayed via `tunnel_clients_by_session[session_id]` reach
-    /// the agent's socket through its EXISTING pump — no target-side change.
+    /// The originator's outbound `ServerMsg` channel, which its own replies
+    /// go on ([`Self::reply`]). For a tunnel-client WS this is its
+    /// per-connection `outbound_tx`; for an agent it is a clone of the
+    /// agent's Hub-owned `registered_tx`.
     pub outbound_tx: mpsc::Sender<ServerMsg>,
+    /// #4662 — the same channel as the server's other parts reach it
+    /// ([`OriginQueue`]): `tunnel_clients_by_session[session_id]` holds it for
+    /// each session the originator opens, so a target's answers reach an
+    /// agent origin's socket through its EXISTING pump — no target-side
+    /// change. Built by the constructor of the originator's kind, which sets
+    /// what a full queue does.
+    pub queue: OriginQueue,
     /// PR-1 rehome — the affinity key this conn DIALED with (`None` =
     /// key-less legacy dial that hashed on client IP) and when it
     /// established. Direction inputs for the cross-pod open-reject: only
@@ -1032,10 +1050,10 @@ async fn handle_tunnel_open(
         None
     };
 
-    // 4. Create the session id + register the outbound channel so the
+    // 4. Create the session id + register the originator's queue so the
     // agent WS handler can relay TcpForwardAccept/Reject/HalfClose/Closed
     // (+ TunnelQuicReady) back to the originator. For an agent origin this
-    // channel IS the agent's own socket, so the existing target->client
+    // queue IS the agent's own socket's, so the existing target->client
     // relay path serves it unchanged. The caller stores the returned
     // session (in its `Option` or its per-agent session map).
     let tunnel_session_id = ObjectId::new();
@@ -1047,7 +1065,7 @@ async fn handle_tunnel_open(
     };
     state
         .tunnel_clients_by_session
-        .insert(tunnel_session_id, orig.outbound_tx.clone());
+        .insert(tunnel_session_id, orig.queue.for_session(tunnel_session_id));
     // C-3 — ownership record: which pod owns this session's WS legs
     // (observability + the C-6 metrics; refreshed by the directory
     // heartbeat while the map entry above lives, TTL-reaped after).
@@ -2019,10 +2037,12 @@ enum WriteEnd {
 /// [`WriteEnd::Lost`] and the connection loop, which selects on this task,
 /// ends the socket as a lost link. A client answers each Ping while it reads
 /// (tungstenite does it), so every released `roomler` stays inside the
-/// receive deadline.
+/// receive deadline. #4662 — each frame's bytes leave `bytes` as the frame
+/// leaves the queue.
 async fn write_side<S>(
     mut sink: S,
     mut queue: mpsc::Receiver<ServerMsg>,
+    bytes: QueuedBytes,
     mut end: mpsc::Receiver<oneshot::Sender<()>>,
     ping_every: Duration,
     deadline: Duration,
@@ -2045,7 +2065,7 @@ where
                 let mut written = true;
                 while written {
                     let Ok(msg) = queue.try_recv() else { break };
-                    if let Some(frame) = text_frame(&msg) {
+                    if let Some(frame) = bytes.take(&msg) {
                         written = write(&mut sink, frame, deadline).await.is_ok();
                     }
                 }
@@ -2057,7 +2077,7 @@ where
             }
             _ = tick.tick() => Message::Ping(Vec::new().into()),
             msg = queue.recv() => match msg {
-                Some(msg) => match text_frame(&msg) {
+                Some(msg) => match bytes.take(&msg) {
                     Some(frame) => frame,
                     None => continue,
                 },
@@ -2721,27 +2741,26 @@ async fn terminate_agent_sessions_now(state: &NetworkState, agent_id: ObjectId) 
             .extend(kept);
     }
     for sid in session_ids {
-        // Clone the tx out of the map guard before awaiting — holding a
-        // DashMap ref across an await point can deadlock the shard.
-        let tx = state
+        // Clone the queue out of the map guard: the guard is held for the
+        // clone alone.
+        let queue = state
             .tunnel_clients_by_session
             .get(&sid)
             .map(|e| e.value().clone());
-        if let Some(tx) = tx {
+        if let Some(queue) = queue {
             info!(%agent_id, session_id = %sid, "target agent WS dropped — terminating tunnel session");
-            // try_send, not send: this runs on the AGENT's WS teardown path,
-            // and an awaited send on a wedged client channel (blackholed
-            // socket, full cap-256 buffer) would stall unregister +
-            // mark_status(offline) behind an unrelated client. A dropped
-            // push is fine — the client still heals via the session-gone
-            // reject on its next forward.
+            // The push returns at once ([`OriginQueue::send`]). A full queue
+            // ends a tunnel client's socket, which dials again, and drops a
+            // device origin's frame; that client still heals via the
+            // session-gone reject on its next forward.
             let msg = ServerMsg::TunnelTerminate {
                 session_id: sid,
                 reason: CloseReason::ServerTerminated,
                 close_connection: false,
             };
-            if let Err(e) = tx.try_send(msg) {
-                debug!(%agent_id, session_id = %sid, %e, "terminate push dropped (client channel full/closed)");
+            let pushed = queue.send(msg);
+            if pushed != Pushed::Queued {
+                debug!(%agent_id, session_id = %sid, ?pushed, "terminate push not queued");
             }
         }
     }
@@ -2898,6 +2917,9 @@ mod tests {
             owner_user_id: ObjectId::new(),
             client_version: String::new(),
             client_os: OsKind::Linux,
+            // No cell built on this puts a frame on `queue`; a device
+            // origin's needs no write side.
+            queue: OriginQueue::device_origin(ObjectId::new(), outbound_tx.clone()),
             outbound_tx,
             dialed_tid: None,
             conn_established_ms: 0,
@@ -3142,6 +3164,11 @@ mod tests {
         }
     }
 
+    /// A queue's byte count that no cell of the send deadline reaches.
+    fn any_bytes() -> QueuedBytes {
+        QueuedBytes::new(usize::MAX)
+    }
+
     /// A deployment gives each write 30 s; only a test's deadline replaces it.
     #[test]
     fn a_deployment_gives_each_write_30_s() {
@@ -3156,7 +3183,14 @@ mod tests {
         let (queue_tx, queue) = mpsc::channel(4);
         let (_end_tx, end) = mpsc::channel(1);
         let started = tokio::time::Instant::now();
-        let writer = tokio::spawn(write_side(NeverWrites, queue, end, HOUR, BOUND));
+        let writer = tokio::spawn(write_side(
+            NeverWrites,
+            queue,
+            any_bytes(),
+            end,
+            HOUR,
+            BOUND,
+        ));
         queue_tx.try_send(reply_n(0)).unwrap();
 
         let ended = tokio::time::timeout(BOUND + SLACK, writer)
@@ -3176,7 +3210,7 @@ mod tests {
 
         let ended = tokio::time::timeout(
             2 * BOUND + SLACK,
-            write_side(NeverWrites, queue, end, BOUND, BOUND),
+            write_side(NeverWrites, queue, any_bytes(), end, BOUND, BOUND),
         )
         .await
         .expect("the write side ends within the period and the deadline");
@@ -3194,7 +3228,14 @@ mod tests {
         // takes the first frame and holds it, and the second fills the queue.
         let (queue_tx, queue) = mpsc::channel(1);
         let (_end_tx, end) = mpsc::channel(1);
-        let writer = tokio::spawn(write_side(NeverWrites, queue, end, HOUR, 4 * WAIT));
+        let writer = tokio::spawn(write_side(
+            NeverWrites,
+            queue,
+            any_bytes(),
+            end,
+            HOUR,
+            4 * WAIT,
+        ));
         queue_tx.try_send(reply_n(0)).unwrap();
         tokio::time::timeout(WAIT, async {
             while queue_tx.capacity() == 0 {
@@ -3240,7 +3281,7 @@ mod tests {
         let (sink, read) = futures::channel::mpsc::unbounded::<Message>();
         let (queue_tx, queue) = mpsc::channel(8);
         let (_end_tx, end) = mpsc::channel(1);
-        let writer = tokio::spawn(write_side(sink, queue, end, BOUND / 2, BOUND));
+        let writer = tokio::spawn(write_side(sink, queue, any_bytes(), end, BOUND / 2, BOUND));
         let mut sent = Vec::new();
         let started = tokio::time::Instant::now();
         while started.elapsed() < 6 * BOUND {
@@ -3286,7 +3327,14 @@ mod tests {
     async fn the_servers_end_completes_within_its_bound_and_tells_the_exit_once() {
         let (queue_tx, queue) = mpsc::channel(4);
         let (end_write_tx, end_write) = mpsc::channel(1);
-        let writer = tokio::spawn(write_side(NeverWrites, queue, end_write, HOUR, 4 * WAIT));
+        let writer = tokio::spawn(write_side(
+            NeverWrites,
+            queue,
+            any_bytes(),
+            end_write,
+            HOUR,
+            4 * WAIT,
+        ));
         let write = WriteSide {
             end: end_write_tx,
             abort: writer.abort_handle(),
@@ -3345,7 +3393,7 @@ mod tests {
         let (sink, read) = futures::channel::mpsc::unbounded::<Message>();
         let (queue_tx, queue) = mpsc::channel(4);
         let (end_write_tx, end_write) = mpsc::channel(1);
-        let writer = tokio::spawn(write_side(sink, queue, end_write, HOUR, BOUND));
+        let writer = tokio::spawn(write_side(sink, queue, any_bytes(), end_write, HOUR, BOUND));
         let write = WriteSide {
             end: end_write_tx,
             abort: writer.abort_handle(),
@@ -3445,6 +3493,301 @@ mod tests {
         );
     }
 
+    // ─── #4662: a connection's queue, as the server's other parts reach it ──
+
+    use queue::{DROP_LINE_EVERY, OUTBOUND_BYTES, OUTBOUND_CAP, frame_len};
+
+    /// What a tunnel client's full queue writes, once.
+    const END_LINE: &str = "found its queue full; ending it as a lost link";
+    /// What a device origin's full queue writes, at most once a second.
+    const DROP_LINE: &str = "found its socket's queue full; dropped";
+
+    /// Tunnel client `id`'s queue of `frames` frames and `bytes` bytes, which
+    /// the cell fills itself, and a stand-in for its write side that runs
+    /// until the queue ends it.
+    fn client_queue(
+        id: ObjectId,
+        frames: usize,
+        bytes: usize,
+    ) -> (
+        OriginQueue,
+        mpsc::Receiver<ServerMsg>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (tx, rx) = mpsc::channel(frames);
+        let write_side = tokio::spawn(std::future::pending::<()>());
+        let queue =
+            OriginQueue::tunnel_client(id, tx, QueuedBytes::new(bytes), write_side.abort_handle());
+        (queue, rx, write_side)
+    }
+
+    /// The accept a session's exit relays for flow `n`.
+    fn accept(session_id: ObjectId, n: u32) -> ServerMsg {
+        ServerMsg::TcpForwardAccept {
+            session_id,
+            flow_id: n,
+            dc_index: 0,
+        }
+    }
+
+    /// A frame of about `len` bytes.
+    fn sized(len: usize) -> ServerMsg {
+        ServerMsg::Error {
+            session_id: None,
+            code: "bad_request".into(),
+            message: "x".repeat(len),
+            open_nonce: None,
+        }
+    }
+
+    /// The flow ids of the accepts `rx` holds, in order.
+    fn queued_flows(rx: &mut mpsc::Receiver<ServerMsg>) -> Vec<u32> {
+        let mut flows = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                ServerMsg::TcpForwardAccept { flow_id, .. } => flows.push(flow_id),
+                other => panic!("expected rc:tunnel.tcp.accept, got {other:?}"),
+            }
+        }
+        flows
+    }
+
+    /// The lines of `text` that carry `words`.
+    fn lines_with(text: &str, words: &str) -> usize {
+        text.lines().filter(|l| l.contains(words)).count()
+    }
+
+    /// The stand-in write side has ended, as a full queue ends it.
+    async fn assert_ended(write_side: tokio::task::JoinHandle<()>) {
+        let ended = tokio::time::timeout(WAIT, write_side)
+            .await
+            .expect("the write side ends");
+        assert!(
+            ended.is_err_and(|e| e.is_cancelled()),
+            "only the queue ends the stand-in"
+        );
+    }
+
+    /// The stand-in write side still runs.
+    async fn assert_runs(write_side: &mut tokio::task::JoinHandle<()>) {
+        assert!(
+            tokio::time::timeout(BOUND, write_side).await.is_err(),
+            "nothing ends the write side"
+        );
+    }
+
+    /// A deployment's tunnel client queues 4,096 frames and 16 MiB, never
+    /// fewer frames than `roomler` queues for the server.
+    #[test]
+    fn a_deployment_queues_4096_frames_and_16_mib_for_a_tunnel_client() {
+        assert_eq!((OUTBOUND_CAP, OUTBOUND_BYTES), (4096, 16 << 20));
+        const { assert!(OUTBOUND_CAP >= 256) };
+    }
+
+    /// A full queue ends a tunnel client's socket, once: one line, naming the
+    /// client and the session, and the write side ends. Every handle of the
+    /// connection then finds the socket ended, and nothing more is queued.
+    #[tokio::test]
+    async fn a_full_tunnel_client_queue_ends_that_socket_once() {
+        let (id, session_id) = (ObjectId::new(), ObjectId::new());
+        let (queue, mut rx, write_side) = client_queue(id, 2, OUTBOUND_BYTES);
+        let session = queue.for_session(session_id);
+        assert_eq!(session.send(accept(session_id, 0)), Pushed::Queued);
+        assert_eq!(session.send(accept(session_id, 1)), Pushed::Queued);
+
+        let (pushed, lines) = capture(tracing::Level::INFO, || session.send(accept(session_id, 2)));
+
+        assert_eq!(pushed, Pushed::Full);
+        assert_eq!(lines_with(&lines, END_LINE), 1, "one line: {lines}");
+        assert!(
+            lines.contains(&id.to_hex()) && lines.contains(&session_id.to_hex()),
+            "the line names the client and the session: {lines}"
+        );
+        assert_ended(write_side).await;
+        let (later, lines) = capture(tracing::Level::INFO, || {
+            [session.send(accept(session_id, 3)), queue.send(reply_n(4))]
+        });
+        assert_eq!(
+            later,
+            [Pushed::Closed, Pushed::Closed],
+            "every handle finds the socket ended"
+        );
+        assert!(lines.is_empty(), "the end writes its line once: {lines}");
+        assert_eq!(queued_flows(&mut rx), [0, 1], "nothing more is queued");
+    }
+
+    /// The byte bound: a frame that would take a queue holding anything past
+    /// `bytes` ends the socket, once, as a full queue does.
+    #[tokio::test]
+    async fn a_frame_past_the_queues_byte_bound_ends_that_socket_once() {
+        let (id, session_id) = (ObjectId::new(), ObjectId::new());
+        let len = frame_len(&accept(session_id, 7));
+        let (queue, mut rx, write_side) = client_queue(id, 16, 3 * len);
+        let session = queue.for_session(session_id);
+        for _ in 0..3 {
+            assert_eq!(session.send(accept(session_id, 7)), Pushed::Queued);
+        }
+
+        let (pushed, lines) = capture(tracing::Level::INFO, || session.send(accept(session_id, 7)));
+
+        assert_eq!(pushed, Pushed::Full);
+        assert_eq!(lines_with(&lines, END_LINE), 1, "one line: {lines}");
+        assert!(lines.contains("bytes"), "the line names the bound: {lines}");
+        assert_ended(write_side).await;
+        assert_eq!(session.send(accept(session_id, 7)), Pushed::Closed);
+        assert_eq!(queued_flows(&mut rx), [7, 7, 7], "nothing more is queued");
+    }
+
+    /// An empty queue takes one frame of any size, as the user socket's does.
+    #[tokio::test]
+    async fn an_empty_queue_takes_one_frame_of_any_size() {
+        let (queue, mut rx, mut write_side) = client_queue(ObjectId::new(), 4, 1024);
+        assert_eq!(queue.send(sized(64 * 1024)), Pushed::Queued);
+        assert_runs(&mut write_side).await;
+        assert!(rx.try_recv().is_ok(), "the frame is queued");
+    }
+
+    /// The count of a queue's bytes is the text frames' lengths: the handles
+    /// add each frame's as they queue it, and the write side takes it off as
+    /// it takes the frame, so a client that reads never meets the bound.
+    #[tokio::test]
+    async fn the_write_side_takes_each_frames_bytes_off_the_queue() {
+        for msg in [accept(ObjectId::new(), 7), sized(100), reply_n(3)] {
+            assert_eq!(frame_len(&msg), serde_json::to_string(&msg).unwrap().len());
+        }
+        let session_id = ObjectId::new();
+        let len = frame_len(&accept(session_id, 7));
+        let (sink, read) = futures::channel::mpsc::unbounded::<Message>();
+        let (queue_tx, queue_rx) = mpsc::channel(4);
+        let (_end_tx, end) = mpsc::channel(1);
+        let bytes = QueuedBytes::new(2 * len);
+        let writer = tokio::spawn(write_side(sink, queue_rx, bytes.clone(), end, HOUR, WAIT));
+        let queue = OriginQueue::tunnel_client(
+            ObjectId::new(),
+            queue_tx,
+            bytes.clone(),
+            writer.abort_handle(),
+        )
+        .for_session(session_id);
+
+        for n in 0..20 {
+            assert_eq!(queue.send(accept(session_id, n)), Pushed::Queued);
+            assert!(bytes.held() > 0, "the queue's count holds the frame");
+            tokio::time::timeout(WAIT, async {
+                while bytes.held() > 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the write side takes the frame's bytes off");
+        }
+        drop(queue);
+        let ended = tokio::time::timeout(WAIT, writer)
+            .await
+            .expect("the write side ends with its queue")
+            .unwrap();
+        assert_eq!(
+            ended,
+            WriteEnd::QueueClosed,
+            "a client that reads is never ended"
+        );
+        let written: Vec<Message> = read.collect().await;
+        assert_eq!(written.len(), 20, "every frame is written");
+    }
+
+    /// A full queue for a session a device originates drops the frame and
+    /// writes one line a second at most, with the count since the last; the
+    /// device's socket stays, and takes frames once it has room.
+    #[tokio::test]
+    async fn a_full_device_origin_queue_drops_the_frame_with_one_line_a_second() {
+        let (agent_id, session_id) = (ObjectId::new(), ObjectId::new());
+        let (tx, mut rx) = mpsc::channel(1);
+        let queue = OriginQueue::device_origin(agent_id, tx).for_session(session_id);
+        assert_eq!(queue.send(accept(session_id, 0)), Pushed::Queued);
+
+        let (pushed, lines) = capture_warns(|| {
+            (1..=5)
+                .map(|n| queue.send(accept(session_id, n)))
+                .collect::<Vec<_>>()
+        });
+
+        assert_eq!(pushed, [Pushed::Full; 5], "each frame is dropped");
+        assert_eq!(lines_with(&lines, DROP_LINE), 1, "one line: {lines}");
+        assert!(
+            lines.contains(&agent_id.to_hex()) && lines.contains(&session_id.to_hex()),
+            "the line names the device and the session: {lines}"
+        );
+        assert!(lines.contains("dropped=1"), "{lines}");
+        tokio::time::sleep(DROP_LINE_EVERY + Duration::from_millis(50)).await;
+        let (pushed, lines) = capture_warns(|| queue.send(accept(session_id, 6)));
+        assert_eq!(pushed, Pushed::Full);
+        assert_eq!(lines_with(&lines, DROP_LINE), 1, "{lines}");
+        assert!(
+            lines.contains("dropped=5"),
+            "the count since the last line: {lines}"
+        );
+
+        assert_eq!(queued_flows(&mut rx), [0], "a dropped frame is not queued");
+        assert_eq!(
+            queue.send(accept(session_id, 7)),
+            Pushed::Queued,
+            "the device's socket takes frames once it has room"
+        );
+        assert_eq!(queued_flows(&mut rx), [7]);
+    }
+
+    /// A queue with room takes every frame in order, from every handle of the
+    /// connection, and ends nothing.
+    #[tokio::test]
+    async fn a_queue_with_room_takes_every_frame_in_order_and_ends_nothing() {
+        let session_id = ObjectId::new();
+        let (queue, mut rx, mut write_side) = client_queue(ObjectId::new(), 8, OUTBOUND_BYTES);
+        let session = queue.for_session(session_id);
+        let (tx, mut device_rx) = mpsc::channel(8);
+        let device = OriginQueue::device_origin(ObjectId::new(), tx).for_session(session_id);
+
+        let (pushed, lines) = capture(tracing::Level::INFO, || {
+            (0..8)
+                .flat_map(|n| {
+                    [
+                        session.send(accept(session_id, n)),
+                        device.send(accept(session_id, n)),
+                    ]
+                })
+                .collect::<Vec<_>>()
+        });
+
+        assert_eq!(pushed, [Pushed::Queued; 16]);
+        assert!(lines.is_empty(), "{lines}");
+        assert_eq!(queued_flows(&mut rx), (0..8).collect::<Vec<_>>());
+        assert_eq!(queued_flows(&mut device_rx), (0..8).collect::<Vec<_>>());
+        assert_runs(&mut write_side).await;
+    }
+
+    /// A closed queue takes nothing and ends nothing: no line, and the write
+    /// side runs on.
+    #[tokio::test]
+    async fn a_closed_queue_takes_nothing_and_ends_nothing() {
+        let session_id = ObjectId::new();
+        let (queue, rx, mut write_side) = client_queue(ObjectId::new(), 1, OUTBOUND_BYTES);
+        drop(rx);
+        let (tx, device_rx) = mpsc::channel(1);
+        drop(device_rx);
+        let device = OriginQueue::device_origin(ObjectId::new(), tx).for_session(session_id);
+
+        let (pushed, lines) = capture(tracing::Level::INFO, || {
+            [
+                queue.for_session(session_id).send(accept(session_id, 0)),
+                queue.send(reply_n(1)),
+                device.send(accept(session_id, 2)),
+            ]
+        });
+
+        assert_eq!(pushed, [Pushed::Closed; 3]);
+        assert!(lines.is_empty(), "{lines}");
+        assert_runs(&mut write_side).await;
+    }
+
     /// A policy granting `127.0.0.1:port` on every device to `subjects`.
     fn policy(subjects: Vec<PolicySubject>, port: u16) -> TunnelPolicy {
         let now = DateTime::now();
@@ -3506,12 +3849,17 @@ mod tests {
     }
 
     /// Run `f` with every WARN+ event captured; return its value and the text.
-    /// Installed thread-scoped, through the one capture helper (#3403), so a
-    /// parallel test's events never land in it.
     fn capture_warns<T>(f: impl FnOnce() -> T) -> (T, String) {
+        capture(tracing::Level::WARN, f)
+    }
+
+    /// Run `f` with every event at `level` or above captured; return its
+    /// value and the text. Installed thread-scoped, through the one capture
+    /// helper (#3403), so a parallel test's events never land in it.
+    fn capture<T>(level: tracing::Level, f: impl FnOnce() -> T) -> (T, String) {
         let buf = roomler_log_capture::Captured::default();
         let subscriber = roomler_log_capture::fmt(buf.clone())
-            .with_max_level(tracing::Level::WARN)
+            .with_max_level(level)
             .finish();
         let out = roomler_log_capture::with_default(subscriber, f);
         (out, buf.text())
