@@ -335,7 +335,7 @@ Omit `--remote` for a supervised SOCKS5 listener toward the node. The
 | `active (fl-N)` | the tunnel session is up and the listener is bound | **yes** |
 | `retrying (fl-N, attempt K, next in Ss): <error>` | the session failed K times in a row — the node is offline, the daemon's control connection is down, or the transport setup failed; `<error>` is the last attempt's | no |
 | `backoff Ss: <error>` | the flow itself could not be created — its local port is taken (`route still cannot bind its local port` in the log names the holder: another process, or one of this daemon's own flows with what it is to the routes, [#1035](tunnels.md#one-writer-owns-the-route-to-flow-map-1035)) | no |
-| `FAILED: <reason>` | terminal — a failure that cannot heal by retrying (enrollment revoked, cross-tenant); fix the cause and `route enable` | no |
+| `FAILED: <reason>` | a refusal that cannot heal by retrying ([#4639](tunnels.md#a-refusal-that-cannot-heal-ends-the-client-4639)). A device in another org (`cross_tenant`) is terminal: fix the cause and `route enable`. A refusal of this device's own row (`origin_revoked`) opens the route once more when the daemon next connects to the server | no |
 | `disabled` | declared, not supervised | no |
 
 ⚠️ Before #1685 `active` meant "a hub flow exists for this route", so a

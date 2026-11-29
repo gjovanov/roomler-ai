@@ -13,12 +13,12 @@
 //! - the ONLY net-new retry is around **flow creation** (`create_forward`
 //!   fails fast on a taken port / bad input) — a transiently-taken port at
 //!   boot must not permanently skip a declared route.
-//! - a flow whose supervisor stopped on a PERMANENT failure
-//!   (`FlowLive.fatal`: enrollment revoked, cross-tenant) becomes the
-//!   terminal [`RouteState::Failed`] — cleared only by an operator
-//!   `route enable` (or remove). Without the terminal state, a revoked
-//!   route would hammer the server with a doomed TunnelOpen every 30 s,
-//!   across reboots, forever.
+//! - a flow whose supervisor stopped on a refusal that cannot heal
+//!   (`FlowLive.fatal`, #4639) reads [`RouteState::Failed`]. A refused target
+//!   (cross-tenant) is terminal, cleared only by an operator `route enable`
+//!   (or remove); a refusal of this daemon's own row keeps the route's flow,
+//!   which opens once more at the next control socket. Without it, a revoked
+//!   route would hammer the server with a doomed TunnelOpen every 30 s forever.
 //!
 //! #1035 — ONE writer owns the map from declared routes to hub flows: the
 //! reconcile task. The verbs (`add`, `replace`, `remove`, `set_enabled`)
@@ -1592,6 +1592,119 @@ mod tests {
         r.reconcile_pass().await;
         route_flow(&r, "a");
         assert_eq!(creates(&r), 1);
+    }
+
+    // ---- #4639: a route's flow refused for good ----------------------------
+
+    use roomler_ai_remote_control::signaling::{ClientMsg, ServerMsg};
+
+    /// The nonce of the next `rc:tunnel.open` the daemon sends on `socket`,
+    /// waiting at most 5 s.
+    async fn next_open(socket: &mut tokio::sync::mpsc::Receiver<ClientMsg>) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match tokio::time::timeout_at(deadline, socket.recv()).await {
+                Ok(Some(ClientMsg::TunnelOpen { open_nonce, .. })) => return open_nonce,
+                Ok(Some(_)) => {} // the `rc:tunnel.hello` before it
+                Ok(None) | Err(_) => return None,
+            }
+        }
+    }
+
+    /// Refuse the open `nonce` as the server does, through the signaling
+    /// loop's hook into the hub's demux.
+    fn refuse(r: &RouteReconciler, nonce: String, code: &str) {
+        let refusal = ServerMsg::Error {
+            session_id: None,
+            code: code.into(),
+            message: "the server says no".into(),
+            open_nonce: Some(nonce),
+        };
+        assert!(
+            super::super::client_mgr::intercept_server_msg(&r.inner.hub, refusal).is_none(),
+            "the demux hands the refusal to its open"
+        );
+    }
+
+    /// #4639 — a declared route whose flow is refused for this daemon's own row
+    /// (`origin_revoked`) reads `failed` with the reason, and a pass leaves the
+    /// flow in place: the next control socket opens that same flow again, and
+    /// the route is never created twice.
+    #[tokio::test]
+    async fn a_route_refused_for_its_own_row_keeps_its_flow_for_the_next_socket() {
+        let [p] = free_ports();
+        let (r, _dir) = reconciler(vec![desc("a", p, true)]);
+        r.reconcile_pass().await;
+        let flow = route_flow(&r, "a");
+        let (tx, mut socket) = tokio::sync::mpsc::channel::<ClientMsg>(16);
+        let published = r.inner.hub.publish_sink(tx);
+        let nonce = next_open(&mut socket)
+            .await
+            .expect("the route's flow opens");
+        refuse(&r, nonce, "origin_revoked");
+        eventually("the route reads failed", || {
+            matches!(r.list()[0].state, RouteState::Failed { .. })
+        })
+        .await;
+
+        r.reconcile_pass().await;
+        assert!(
+            matches!(&r.list()[0].state, RouteState::Failed { reason }
+                if reason.contains("origin_revoked")),
+            "{:?}",
+            r.list()[0].state
+        );
+        assert_eq!(
+            hub_flows(&r),
+            vec![flow.clone()],
+            "the pass leaves it in place"
+        );
+
+        drop(published);
+        let (tx, mut socket) = tokio::sync::mpsc::channel::<ClientMsg>(16);
+        let _published = r.inner.hub.publish_sink(tx);
+        assert!(
+            next_open(&mut socket).await.is_some(),
+            "the next control socket opens the route's flow again"
+        );
+        r.reconcile_pass().await;
+        assert_eq!(route_flow(&r, "a"), flow, "the same flow, no longer failed");
+        assert_eq!(creates(&r), 1, "never created twice");
+    }
+
+    /// #4639 — a declared route whose flow is refused for its target
+    /// (`cross_tenant`) is the terminal `failed`: a pass stops the flow, and
+    /// only `route enable` (or an edit) builds the route a flow again.
+    #[tokio::test]
+    async fn a_route_refused_for_its_target_is_failed_for_good() {
+        let [p] = free_ports();
+        let (r, _dir) = reconciler(vec![desc("a", p, true)]);
+        r.reconcile_pass().await;
+        let flow = route_flow(&r, "a");
+        let (tx, mut socket) = tokio::sync::mpsc::channel::<ClientMsg>(16);
+        let _published = r.inner.hub.publish_sink(tx);
+        let nonce = next_open(&mut socket)
+            .await
+            .expect("the route's flow opens");
+        refuse(&r, nonce, "cross_tenant");
+        eventually("the flow stops for good", || {
+            r.inner.hub.flow_fatal(&flow).is_some()
+        })
+        .await;
+
+        r.reconcile_pass().await;
+        assert!(
+            matches!(&r.list()[0].state, RouteState::Failed { reason }
+                if reason.contains("cross_tenant")),
+            "{:?}",
+            r.list()[0].state
+        );
+        assert!(
+            hub_flows(&r).is_empty(),
+            "the pass stops a refused target's flow"
+        );
+        r.reconcile_pass().await;
+        assert_eq!(creates(&r), 1, "a terminal route is not created again");
     }
 
     // ---- #1035: one writer owns the route→flow map --------------------------

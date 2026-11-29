@@ -60,7 +60,7 @@ header whose value is marked sensitive: the daemon's control socket
 (`agents/roomlerd/src/signaling.rs:1917`), its central and regional DERP sockets
 (`agents/roomlerd/src/derp.rs:424`) and the CLI's tunnel-client socket. The URL
 names the role and the tenant only. The rule is one function in each client
-(`agents/roomlerd/src/ws_connect.rs:224`, `agents/roomler-cli/src/forward.rs:442`):
+(`agents/roomlerd/src/ws_connect.rs:224`, `agents/roomler-cli/src/forward.rs:520`):
 
 | The header-only dial hears | The client |
 |---|---|
