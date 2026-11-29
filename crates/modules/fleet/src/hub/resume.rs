@@ -398,8 +398,17 @@ impl Hub {
     /// this pod does not hold the device's socket, or the connection does not
     /// advertise `tunnel-resume`.
     pub fn announce_tunnel_window(&self, agent_id: ObjectId, secs: u32) -> bool {
-        let _ = (agent_id, secs);
-        false
+        let Some(a) = self.inner.agents.get(&agent_id) else {
+            return false;
+        };
+        // The cell is installed only on a connection that advertises
+        // `tunnel-resume` (`set_agent_tunnel_resume`): none, no frame.
+        let Some(cell) = a.tunnel_window.as_ref() else {
+            return false;
+        };
+        cell.set(secs);
+        let _ = a.tx.try_send(ServerMsg::AgentTunnelResumeWindow { secs });
+        true
     }
 
     /// FR-158 P2 — every device connection on this pod that advertises

@@ -57,13 +57,17 @@ pub struct ScopeRow {
 pub struct ScopeResponse {
     /// `rc.session_resume_secs`. 0 is off, whatever the list holds.
     pub window_secs: u64,
+    /// FR-158 P2 — `rc.tunnel_resume_secs`, the tunnel window the same list
+    /// scopes. 0 is off, whatever the list holds.
+    pub tunnel_window_secs: u64,
     pub entries: Vec<ScopeRow>,
 }
 
 impl ScopeResponse {
-    fn of(window_secs: u64, entries: &[ResumeScopeEntry]) -> Self {
+    fn of(window_secs: u64, tunnel_window_secs: u64, entries: &[ResumeScopeEntry]) -> Self {
         Self {
             window_secs,
+            tunnel_window_secs,
             entries: entries
                 .iter()
                 .map(|e| ScopeRow {
@@ -87,6 +91,7 @@ pub async fn get_scope(
     let entries = state.rc_resume_scope.list().await?;
     Ok(Json(ScopeResponse::of(
         state.settings.rc.session_resume_secs,
+        state.settings.rc.tunnel_resume_secs,
         &entries,
     )))
 }
@@ -121,6 +126,7 @@ pub async fn put_scope(
     scope_changed(&state, auth.user_id, &before, &after).await;
     Ok(Json(ScopeResponse::of(
         state.settings.rc.session_resume_secs,
+        state.settings.rc.tunnel_resume_secs,
         &after,
     )))
 }
@@ -162,9 +168,17 @@ async fn scope_changed(
         told,
         "rc resume scope saved"
     );
-    if capped_window(state.settings.rc.session_resume_secs) > 0 {
+    if any_window(state) {
         crate::ctrl::publish_rc_ctrl(state, "resume_scope", serde_json::json!({})).await;
     }
+}
+
+/// FR-158 P2 — whether either window the scope serves is on: FR-138's
+/// (`rc.session_resume_secs`) or the tunnel window (`rc.tunnel_resume_secs`).
+/// With both at 0 nothing reads the scope again and nobody is told.
+fn any_window(state: &FleetState) -> bool {
+    capped_window(state.settings.rc.session_resume_secs) > 0
+        || capped_window(state.settings.rc.tunnel_resume_secs) > 0
 }
 
 /// FR-138 P1b-2 (review 2, N2) — tell every connection on THIS pod that
@@ -175,9 +189,15 @@ async fn scope_changed(
 /// (`FleetState::rc_resume_reconcile`), so the last one applies the newest
 /// list. A store that cannot be read changes nothing: the next reading
 /// tries again. How many were told.
+///
+/// FR-158 P2 — the same reading tells the connections that advertise
+/// `tunnel-resume` their tunnel window again ([`reannounce_tunnel`]), under
+/// this pod's own `rc.tunnel_resume_secs`; it runs while either window is
+/// above 0, and each window's re-announce only while its own is.
 pub async fn reconcile(state: &FleetState) -> usize {
     let window = capped_window(state.settings.rc.session_resume_secs);
-    if window == 0 {
+    let tunnel = capped_window(state.settings.rc.tunnel_resume_secs);
+    if window == 0 && tunnel == 0 {
         return 0;
     }
     let _turn = state.rc_resume_reconcile.lock().await;
@@ -189,15 +209,22 @@ pub async fn reconcile(state: &FleetState) -> usize {
         }
     };
     let targets: Vec<ScopeTarget> = entries.iter().map(|e| (e.kind, e.id)).collect();
-    reannounce(&state.rc_hub, window, &targets)
+    let mut told = 0;
+    if window > 0 {
+        told += reannounce(&state.rc_hub, window, &targets);
+    }
+    if tunnel > 0 {
+        told += reannounce_tunnel(&state.rc_hub, tunnel, &targets);
+    }
+    told
 }
 
 /// FR-138 P1b-2 (review 2, N2) — another pod saved the scope (`resume_scope`
 /// on the rc ctrl lane, through [`crate::ctrl::apply_rc_ctrl_on`]): read it
 /// here and tell this pod's connections ([`reconcile`]). Whatever the event
-/// carries is ignored. Nothing at window 0.
+/// carries is ignored. Nothing with both windows at 0.
 pub fn nudge(state: &FleetState) {
-    if capped_window(state.settings.rc.session_resume_secs) == 0 {
+    if !any_window(state) {
         return;
     }
     let state = state.clone();
@@ -217,8 +244,9 @@ pub fn nudge(state: &FleetState) {
 /// connection whose window changed: a change whose event was lost reaches the
 /// device all the same. Not spawned at window 0, which the setting fixes for
 /// the process. Every pod runs its own: each tells only its own connections.
+/// FR-158 P2: spawned while either window is on.
 pub fn spawn_reconciler(state: FleetState) {
-    if capped_window(state.settings.rc.session_resume_secs) == 0 {
+    if !any_window(&state) {
         return;
     }
     let every = std::time::Duration::from_secs(state.settings.rc.presence_sweep_secs.max(5));
@@ -343,6 +371,12 @@ pub fn validate_entries(
 /// at 0, or without the verb, nothing is read. A scope that cannot be read
 /// announces nothing: the session then ends at a socket loss as it always
 /// has, never kept on a guess.
+///
+/// FR-158 P2 — the same reading decides the tunnel window
+/// (`rc.tunnel_resume_secs`, announced only to a device that advertises
+/// `tunnel-resume`): the scope is read once when either window could be
+/// announced ([`scope_read_needed`]), and an unreadable scope announces
+/// neither ([`windows_for`]).
 pub async fn resume_hello(
     state: &FleetState,
     tenant_id: ObjectId,
@@ -350,9 +384,13 @@ pub async fn resume_hello(
     caps: &AgentCaps,
     kept: Vec<ObjectId>,
 ) -> HelloWindows {
-    let advertised = caps.has_rpc(RpcCap::RcResume);
-    let setting = state.settings.rc.session_resume_secs;
-    let covered = if advertised && setting > 0 {
+    let inputs = WindowInputs {
+        session_setting: state.settings.rc.session_resume_secs,
+        tunnel_setting: state.settings.rc.tunnel_resume_secs,
+        rc_advertised: caps.has_rpc(RpcCap::RcResume),
+        tunnel_advertised: caps.has_rpc(RpcCap::TunnelResume),
+    };
+    let covered = if scope_read_needed(inputs) {
         match state.rc_resume_scope.covers(tenant_id, agent_id).await {
             Ok(covered) => covered,
             Err(e) => {
@@ -363,14 +401,15 @@ pub async fn resume_hello(
     } else {
         false
     };
+    let (window, tunnel) = windows_for(inputs, covered);
     HelloWindows {
         resume: ResumeHello {
-            advertised,
-            window: window_for(setting, advertised, covered),
+            advertised: inputs.rc_advertised,
+            window,
             kept,
         },
-        tunnel_advertised: caps.has_rpc(RpcCap::TunnelResume),
-        tunnel: None,
+        tunnel_advertised: inputs.tunnel_advertised,
+        tunnel,
     }
 }
 
@@ -399,7 +438,7 @@ pub struct WindowInputs {
 /// FR-158 P2 — whether a hello's scope must be read at all: for either
 /// window whose setting is above 0 and whose verb the device advertises.
 pub fn scope_read_needed(i: WindowInputs) -> bool {
-    i.rc_advertised && i.session_setting > 0
+    (i.rc_advertised && i.session_setting > 0) || (i.tunnel_advertised && i.tunnel_setting > 0)
 }
 
 /// FR-158 P2 — the two windows a hello is told, from the one answer of the
@@ -408,29 +447,24 @@ pub fn scope_read_needed(i: WindowInputs) -> bool {
 pub fn windows_for(i: WindowInputs, covered: bool) -> (Option<u32>, Option<u32>) {
     (
         window_for(i.session_setting, i.rc_advertised, covered),
-        None,
+        window_for(i.tunnel_setting, i.tunnel_advertised, covered),
     )
 }
 
-/// FR-158 P2 — the most tunnel claims one hello carries into its answer:
-/// past this the hello is no device's, and the rest are refused.
+/// FR-158 P2 — the most tunnel claims of one hello whose records are read;
+/// the rest are refused at once (a device keeps far fewer).
 pub const MAX_TUNNEL_CLAIMS: usize = 256;
 
 /// FR-158 P2 — a hello's `kept_tunnels` as its claims: each session once (the
-/// first naming wins), at most [`MAX_TUNNEL_CLAIMS`], in the hello's order.
+/// first naming wins), in the hello's order. The network module reads the
+/// first [`MAX_TUNNEL_CLAIMS`] and refuses the rest.
 pub fn tunnel_claims(
     kept: Vec<roomler_ai_remote_control::signaling::KeptTunnel>,
 ) -> Vec<roomler_ai_remote_control::signaling::KeptTunnel> {
-    let mut out: Vec<roomler_ai_remote_control::signaling::KeptTunnel> = Vec::new();
-    for k in kept {
-        if out.len() == MAX_TUNNEL_CLAIMS {
-            break;
-        }
-        if !out.iter().any(|o| o.session_id == k.session_id) {
-            out.push(k);
-        }
-    }
-    out
+    let mut seen = std::collections::HashSet::new();
+    kept.into_iter()
+        .filter(|k| seen.insert(k.session_id))
+        .collect()
 }
 
 /// FR-158 P2 — the tunnel twin of [`reannounce`]: tell every connection on
@@ -438,8 +472,14 @@ pub fn tunnel_claims(
 /// when `targets` cover its device and 0 when they no longer do. Only a
 /// connection whose window changes is told. How many were told.
 pub fn reannounce_tunnel(hub: &crate::hub::Hub, window: u32, targets: &[ScopeTarget]) -> usize {
-    let _ = (hub, window, targets);
-    0
+    let mut told = 0;
+    for (agent_id, tenant_id, held) in hub.tunnel_connections() {
+        let want = (window > 0 && covered_by(targets, tenant_id, agent_id)).then_some(window);
+        if want != held && hub.announce_tunnel_window(agent_id, want.unwrap_or(0)) {
+            told += 1;
+        }
+    }
+    told
 }
 
 /// The longest window the server announces, in seconds: the device caps what
@@ -786,8 +826,9 @@ mod tests {
         .into_iter()
         .map(|e| ResumeScopeEntry { by, ..e })
         .collect::<Vec<_>>();
-        let v = serde_json::to_value(ScopeResponse::of(60, &entries)).unwrap();
+        let v = serde_json::to_value(ScopeResponse::of(60, 30, &entries)).unwrap();
         assert_eq!(v["window_secs"], 60);
+        assert_eq!(v["tunnel_window_secs"], 30);
         assert_eq!(v["entries"][0]["kind"], "all");
         assert!(v["entries"][0].get("id").is_none() && v["entries"][0].get("note").is_none());
         assert_eq!(v["entries"][1]["id"], DEVICE);

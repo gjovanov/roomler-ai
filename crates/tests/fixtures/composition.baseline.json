@@ -2967,6 +2967,37 @@
         ]
       },
       {
+        "collection": "tunnel_sessions",
+        "indexes": [
+          {
+            "key": {
+              "client.id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "exit.agent_id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "ended_at": 1,
+              "resume_by": 1
+            }
+          },
+          {
+            "key": {
+              "expires_at": 1
+            },
+            "expireAfterSeconds": 0
+          }
+        ]
+      },
+      {
         "collection": "used_tokens",
         "indexes": [
           {
@@ -4984,6 +5015,37 @@
               "tenant_id": 1,
               "name": 1
             }
+          }
+        ]
+      },
+      {
+        "collection": "tunnel_sessions",
+        "indexes": [
+          {
+            "key": {
+              "client.id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "exit.agent_id": 1,
+              "ended_at": 1,
+              "created_at": 1
+            }
+          },
+          {
+            "key": {
+              "ended_at": 1,
+              "resume_by": 1
+            }
+          },
+          {
+            "key": {
+              "expires_at": 1
+            },
+            "expireAfterSeconds": 0
           }
         ]
       },

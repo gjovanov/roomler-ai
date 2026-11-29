@@ -276,20 +276,27 @@ pub async fn handle_agent_socket(
         let _ = registered_tx.try_send(ServerMsg::AgentResumeWindow { secs });
         info!(%agent_id, secs, claims = resume_claims.len(), "rc resume window announced");
     }
+    // FR-158 P2 — the tunnel window, right after FR-138's and before anything
+    // answers a tunnel claim (the network module's `hello`, below). Only a
+    // connection that advertises `tunnel-resume` is told one. Then its cell
+    // goes on the hub's entry, so a scope change can set it: a re-announce
+    // that finds the cell comes after this frame, and one that ran before
+    // found none and the next reading corrects it.
+    let tunnel_cell = roomler_core::TunnelWindow::new(tunnel_window.unwrap_or(0));
+    if let Some(secs) = tunnel_window {
+        let _ = registered_tx.try_send(ServerMsg::AgentTunnelResumeWindow { secs });
+        info!(%agent_id, secs, claims = kept_tunnels.len(), "tunnel resume window announced");
+    }
+    if tunnel_advertised {
+        state
+            .rc_hub
+            .set_agent_tunnel_resume(agent_id, &registered_tx, &tunnel_cell);
+    }
     // FR-22 Part 5 — what this server accepts of the device's hand-over, for a
     // device that asked. Silence reads as `off` on the device.
     if let Some(say) = crate::handover::announcement(&state.settings.rc.control_ws_handover, &caps)
     {
         let _ = registered_tx.try_send(say);
-    }
-    // FR-158 P2 — this connection's tunnel window cell, installed on the
-    // hub's entry for a connection that advertises `tunnel-resume`, so a
-    // scope change can set it.
-    let tunnel_cell = roomler_core::TunnelWindow::new(tunnel_window.unwrap_or(0));
-    if tunnel_advertised {
-        state
-            .rc_hub
-            .set_agent_tunnel_resume(agent_id, &registered_tx, &tunnel_cell);
     }
     for session_id in &refused_claims {
         let _ = registered_tx.try_send(ServerMsg::Terminate {

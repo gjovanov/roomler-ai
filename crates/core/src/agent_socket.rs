@@ -129,8 +129,9 @@ pub struct TunnelResume {
     /// The window this connection holds ([`TunnelWindow`]).
     pub window: TunnelWindow,
     /// The tunnel sessions the hello claims back, whatever the window:
-    /// deduplicated, at most 256. A connection announced none still has its
-    /// claims answered.
+    /// deduplicated, in the hello's order. Each is answered once: the first
+    /// 256 from their records, the rest refused at once. A connection
+    /// announced none still has its claims answered.
     pub claims: Vec<KeptTunnel>,
     /// The Hub's clock when it registered this connection, set when a tunnel
     /// window was announced: a record created before it belongs to an earlier

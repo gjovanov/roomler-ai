@@ -252,6 +252,9 @@ pub async fn handle_tunnel_client_socket(
             within: deadline,
             write_side: write.abort.clone(),
         }),
+        // FR-158 P2 keeps no tunnel client's session.
+        tunnel_window: roomler_core::TunnelWindow::default(),
+        conn_id: String::new(),
     };
 
     // Periodic revocation re-check task — same as T1 stub, but now
@@ -713,6 +716,13 @@ pub struct Originator {
     /// in its queue ([`Self::reply`]). `None` for an agent, whose replies wait
     /// for room in its agent socket's queue.
     pub reply_deadline: Option<ReplyDeadline>,
+    /// FR-158 P2 — the tunnel window the originating connection holds
+    /// ([`roomler_core::AgentCtx::tunnel`]); 0 for a tunnel client.
+    pub tunnel_window: roomler_core::TunnelWindow,
+    /// FR-158 P2 — the originating connection ([`roomler_core::AgentCtx::conn_id`]),
+    /// the one that holds a kept session's client half; empty for a tunnel
+    /// client.
+    pub conn_id: String,
 }
 
 /// #4649 — the bound on a tunnel-client WS's replies: a reply that cannot be
@@ -1065,6 +1075,15 @@ async fn handle_tunnel_open(
         .entry(agent_id)
         .or_default()
         .insert(tunnel_session_id);
+    // FR-158 P2 — a session that may be kept across its sockets' drops is
+    // tracked from here; it is kept once its exit says ready.
+    crate::tunnel_resume::track_open(
+        state,
+        orig,
+        tunnel_session_id,
+        agent_id,
+        &negotiated_transport,
+    );
 
     // 5. Audit the open. RelayMode is "Direct" until ICE finishes —
     // T2.7 updates this after candidate selection.
@@ -2535,6 +2554,17 @@ pub async fn relay_tunnel_client_msg_from_agent(
         }
         ClientMsg::TunnelTerminate { session_id, reason } => {
             if let Some(s) = sessions.remove(&session_id) {
+                // FR-158 P2 — the opener's own end ends a kept session's
+                // record too.
+                if let Some(origin_agent) = orig.origin_agent_id() {
+                    crate::tunnel_resume::asked_end(
+                        state,
+                        s.tunnel_session_id,
+                        origin_agent,
+                        roomler_ai_remote_control::models::TunnelEndSource::Client,
+                        reason,
+                    );
+                }
                 // We originated this session — tear it down like the
                 // tunnel-client socket's terminate arm: tell the target
                 // agent, drop the reply-channel registration, audit close.
@@ -2570,13 +2600,20 @@ pub async fn relay_tunnel_client_msg_from_agent(
 /// Tear down every tunnel session an agent originated when its WS drops.
 /// Mirrors the tunnel-client socket's disconnect path: for each session,
 /// tell the target agent, drop the reply-channel registration, and audit
-/// the close. Consumes the map.
+/// the close. Consumes the map. FR-158 P2: a kept session whose client half
+/// this connection holds is detached for its window instead, and one another
+/// connection holds is left to it ([`crate::tunnel_resume::on_client_teardown`]).
 pub async fn teardown_agent_originated_sessions(
     state: &NetworkState,
     orig: &Originator,
     sessions: std::collections::HashMap<ObjectId, TunnelSession>,
 ) {
     for (_session_id, s) in sessions {
+        match crate::tunnel_resume::on_client_teardown(state, orig, s.tunnel_session_id) {
+            crate::tunnel_resume::Teardown::Today => {}
+            crate::tunnel_resume::Teardown::Detached
+            | crate::tunnel_resume::Teardown::LeftAlone => continue,
+        }
         state.tunnel_clients_by_session.remove(&s.tunnel_session_id);
         unindex_session_target(
             &state.tunnel_sessions_by_target_agent,
@@ -2604,7 +2641,7 @@ pub async fn teardown_agent_originated_sessions(
 /// `NetworkState::tunnel_sessions_by_target_agent`), tidying away the agent's
 /// entry once its set is empty. The guard is dropped before `remove_if` so
 /// the two DashMap operations never overlap on the same shard.
-fn unindex_session_target(
+pub(crate) fn unindex_session_target(
     index: &dashmap::DashMap<ObjectId, std::collections::HashSet<ObjectId>>,
     agent_id: ObjectId,
     session_id: ObjectId,
@@ -2673,6 +2710,16 @@ async fn terminate_agent_sessions_now(state: &NetworkState, agent_id: ObjectId) 
     let Some((_, session_ids)) = state.tunnel_sessions_by_target_agent.remove(&agent_id) else {
         return;
     };
+    // FR-158 P2 — a kept session stays indexed and goes on: the socket's own
+    // teardown already took out what it held ([`crate::tunnel_resume`]).
+    let (kept, session_ids) = crate::tunnel_resume::split_kept(state, session_ids);
+    if !kept.is_empty() {
+        state
+            .tunnel_sessions_by_target_agent
+            .entry(agent_id)
+            .or_default()
+            .extend(kept);
+    }
     for sid in session_ids {
         // Clone the tx out of the map guard before awaiting — holding a
         // DashMap ref across an await point can deadlock the shard.
@@ -2856,6 +2903,8 @@ mod tests {
             conn_established_ms: 0,
             server_ended: roomler_core::ServerEnded::default(),
             reply_deadline: None,
+            tunnel_window: roomler_core::TunnelWindow::default(),
+            conn_id: String::new(),
         }
     }
 

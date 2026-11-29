@@ -5425,6 +5425,134 @@ impl TunnelAuditEvent {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
+// FR-158 P2 — a tunnel session kept across its sockets' drops
+// ────────────────────────────────────────────────────────────────────────────
+
+/// FR-158 P2 — who opened a kept tunnel session: a device. `tunnel_client`
+/// is reserved for the phase that keeps a tunnel client's sessions.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelOpenerKind {
+    Agent,
+    TunnelClient,
+}
+
+/// FR-158 P2 — the client half of a kept session's record: the opener, the
+/// connection and pod that hold the half (`conn` is null while it is away),
+/// when it last attached, and when it left.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TunnelSessionClient {
+    pub kind: TunnelOpenerKind,
+    pub id: ObjectId,
+    pub conn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod: Option<String>,
+    pub attached_at: DateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_at: Option<DateTime>,
+}
+
+/// FR-158 P2 — the exit half of a kept session's record: the target device,
+/// in the client half's shape.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TunnelSessionExit {
+    pub agent_id: ObjectId,
+    pub conn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod: Option<String>,
+    pub attached_at: DateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_at: Option<DateTime>,
+}
+
+/// FR-158 P2 — what ended a kept session's record.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelEndSource {
+    /// The opener's own terminate.
+    Client,
+    /// The exit's own terminate.
+    Exit,
+    /// A socket loss the session was not kept across.
+    Drop,
+    /// One of its devices was removed.
+    Removed,
+    /// A claim was refused.
+    Claim,
+    /// The pod that held a waiting half, at `resume_by`.
+    Timer,
+    /// The sweep, for a record no pod ended at `resume_by`.
+    Sweep,
+    /// A device's registration that did not claim it (P2b).
+    Registration,
+}
+
+impl TunnelEndSource {
+    /// The word the record stores.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Exit => "exit",
+            Self::Drop => "drop",
+            Self::Removed => "removed",
+            Self::Claim => "claim",
+            Self::Timer => "timer",
+            Self::Sweep => "sweep",
+            Self::Registration => "registration",
+        }
+    }
+}
+
+/// FR-158 P2 — one record per tunnel session kept across its sockets' drops
+/// (`tunnel_sessions`), `_id` the session id. Inserted when the session goes
+/// live, written at each detach and claim, ended once. A session that is not
+/// kept has none. `attach_seq` fences every write a pod decides.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TunnelSessionRecord {
+    #[serde(rename = "_id")]
+    pub id: ObjectId,
+    /// The org both devices are in.
+    pub tenant_id: ObjectId,
+    pub client: TunnelSessionClient,
+    pub exit: TunnelSessionExit,
+    /// The opener's owner: the subject a user policy matches.
+    pub owner_user_id: ObjectId,
+    /// `quic-v1`, the only transport kept.
+    pub transport: String,
+    /// The fencing number: 0 at the insert, bumped by each claim.
+    pub attach_seq: i64,
+    /// The earliest detach of a half still away; absent while whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_at: Option<DateTime>,
+    /// When the session ends unless claimed; absent while whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_by: Option<DateTime>,
+    pub created_at: DateTime,
+    /// Always written: null until the end.
+    #[serde(default)]
+    pub ended_at: Option<DateTime>,
+    /// The `CloseReason` word the end sent, when it sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_source: Option<TunnelEndSource>,
+    /// Retention, always set: the last attach plus 30 days while whole,
+    /// `resume_by` plus a day while a half is away, `ended_at` plus a week
+    /// once ended.
+    pub expires_at: DateTime,
+}
+
+impl TunnelSessionRecord {
+    pub const COLLECTION: &'static str = "tunnel_sessions";
+    /// While whole, a record is kept this long past its last attach.
+    pub const WHOLE_RETENTION_MS: i64 = 30 * 86_400_000;
+    /// While a half is away, this long past `resume_by`.
+    pub const AWAY_RETENTION_MS: i64 = 86_400_000;
+    /// Once ended, this long past `ended_at`.
+    pub const ENDED_RETENTION_MS: i64 = 7 * 86_400_000;
+}
+
+// ────────────────────────────────────────────────────────────────────────────
 // Fleet-RPC audit
 // ────────────────────────────────────────────────────────────────────────────
 
