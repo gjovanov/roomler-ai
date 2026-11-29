@@ -1972,8 +1972,8 @@ which hold a tunnel-client socket, end on `origin_revoked` and on the upgrade's
 A device that opens a tunnel over its own agent socket, a daemon's flow (a declared
 route, or a forward or SOCKS5 listener handed to the daemon with `--daemon`), is not a
 tunnel client, and the rule above does not ask about it. Step 3b of
-`handle_tunnel_open` (`crates/modules/network/src/tunnel.rs:926`) asks
-`agent_origin_refusal` (`:1962`) instead, which splits its answer as `open_refusal`
+`handle_tunnel_open` (`crates/modules/network/src/tunnel.rs:944`) asks
+`agent_origin_refusal` (`:1980`) instead, which splits its answer as `open_refusal`
 does: the device's row is read deleted or not (`find_by_id`), and judged by fleet's
 one rule for a device, `refusal_reason` (`crates/modules/fleet/src/auth_agent.rs:60`),
 which reads the deletion before the status.
@@ -2008,10 +2008,10 @@ which reads the deletion before the status.
   `origin_unavailable`, which every client retries.
 
 The cells: `an_open_from_an_agent_origin_whose_row_is_refused_is_answered_origin_revoked`
-(`crates/tests/src/tunnel_tests.rs:2038`, a row quarantined, deleted, and both) and
+(`crates/tests/src/tunnel_tests.rs:2161`, a row quarantined, deleted, and both) and
 `an_open_from_an_agent_origin_whose_row_is_gone_is_answered_origin_lookup_failed`
-(`:2095`). A live device's open opens in
-`agent_originates_tunnel_authorized_and_relayed_to_target` (`:1588`).
+(`:2218`). A live device's open opens in
+`agent_originates_tunnel_authorized_and_relayed_to_target` (`:1711`).
 
 ### A refusal that cannot heal ends the client (#4639)
 
@@ -2309,7 +2309,7 @@ socket as a lost link, and the client dials again, as after any lost link.
 |---|---|---|
 | The queue | 4,096 frames, and 16 MiB of them, for each socket. tokio allocates its slots 32 at a time as it fills | `OUTBOUND_CAP`, `OUTBOUND_BYTES`, `channel` (`crates/modules/network/src/tunnel/queue.rs:49`, `:60`, `:69`) |
 | The handle | one type for both registries: the overlay's `overlay_nodes_by_id` holds a tunnel client's own, by its id, and the session map `tunnel_clients_by_session` a session's originator's, by the session's id. Its two constructors, one for each kind of connection, set what a full queue does. A push puts its frame on the queue and returns at once, queued, full or closed | `OriginQueue` (`crates/modules/network/src/tunnel/queue.rs:96`), `tunnel_client` (`:227`), `device_origin` (`:247`), `send` (`:279`) |
-| Who pushes | what the session's exit relays; an overlay push to a tunnel-client node; the terminate for each session of an exit whose socket drops | `relay_into` (`crates/modules/network/src/agent_arms.rs:739`), `push_to_client_node` (`crates/modules/network/src/overlay.rs:2317`), `terminate_agent_sessions_now` (`crates/modules/network/src/tunnel.rs:2654`) |
+| Who pushes | what the session's exit relays; an overlay push to a tunnel-client node; the terminate for each session of an exit whose socket drops | `relay_into` (`crates/modules/network/src/agent_arms.rs:739`), `push_to_client_node` (`crates/modules/network/src/overlay.rs:2317`), `terminate_agent_sessions_now` (`crates/modules/network/src/tunnel.rs:2692`) |
 | A tunnel client's full queue | the first push that finds it full (4,096 frames, or a frame past 16 MiB on a queue that holds anything) ends the socket, once: the write side is ended, and the read loop leaves through the teardown a lost link takes. Every later push finds the socket ended. One INFO line names the client, the session when the frame is a session's, and the bound (`full`, `frames` or `bytes`): `a frame for the tunnel-client WS found its queue full; ending it as a lost link` | `ClientEnd::send` (`crates/modules/network/src/tunnel/queue.rs:296`), `ClientEnd::end` (`:327`), the loop's arm for the write side (`crates/modules/network/src/tunnel.rs:311`) |
 | A device origin's full queue | a session a device originates (`Principal::Agent`) has the device's own agent socket's queue, the Hub's (64 frames). A full one drops the frame, as the Hub's own sends to a device do, and the device's socket stays. One WARN line a second at most for each session, with the count since the last: `a frame for a session the device originates found its socket's queue full; dropped` | `DropLine::dropped` (`crates/modules/network/src/tunnel/queue.rs:350`), the handle the agent socket builds (`crates/modules/network/src/agent_socket.rs:225`), `send_to_agent` (`crates/modules/fleet/src/hub.rs:3343-3351`) |
 | A closed queue | the connection has ended or is ending: nothing is queued, and nothing more ends. The relay's line is at DEBUG | `Pushed::Closed` (`crates/modules/network/src/tunnel/queue.rs:127`) |
