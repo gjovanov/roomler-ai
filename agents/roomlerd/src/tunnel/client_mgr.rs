@@ -200,13 +200,13 @@ pub(crate) struct FlowLive {
     /// `bytes_in`/`bytes_out` accumulate across WS reconnects; `active_flows`
     /// is the live connection gauge. Read by [`TunnelClientHub::flows_snapshot`].
     throughput: Arc<SessionThroughput>,
-    /// P6: set when the supervisor hit a PERMANENT open-failure (enrollment
-    /// revoked, cross-tenant) and exited its retry loop — retrying would
-    /// hammer the server with a doomed TunnelOpen every backoff tick
-    /// forever. Read by `flows_snapshot` (transport column shows `failed`)
-    /// and by the route reconciler, which turns it into the terminal
-    /// `RouteState::Failed` for a declared route.
-    fatal: Mutex<Option<String>>,
+    /// P6, #4639: set when the supervisor stopped on a refusal that cannot
+    /// heal ([`Stop`]) — retrying would hammer the server with a doomed
+    /// TunnelOpen every backoff tick forever. Read by `flows_snapshot`
+    /// (transport column shows `failed`) and by the route reconciler: a stop
+    /// that does not re-arm becomes the terminal `RouteState::Failed` of a
+    /// declared route; one that does reads `Failed` until the next socket.
+    fatal: Mutex<Option<Stop>>,
     /// #1685 — consecutive session attempts that failed (or died on arrival)
     /// since the flow last served; reset when a carrier comes up. Read by
     /// the route reconciler as `RouteState::Backoff::attempts`.
@@ -253,7 +253,7 @@ pub struct FlowReport {
     /// connections arriving before a carrier are held; this is still the
     /// "it serves" bit the reconciler maps to `active`.)
     pub listening: bool,
-    /// The supervisor stopped on a permanent failure (terminal).
+    /// The supervisor stopped on a refusal (#4639): for good, or until the next socket.
     pub fatal: Option<String>,
     /// Consecutive session attempts that failed since the flow last served.
     pub failures: u32,
@@ -537,15 +537,15 @@ impl TunnelClientHub {
         self.inner.flows.lock().unwrap().contains_key(id)
     }
 
-    /// The flow's permanent-failure reason, if its supervisor stopped on
-    /// one (P6). `None` for a healthy/retrying flow or an unknown id.
+    /// The flow's permanent-failure reason, if its supervisor stopped on one
+    /// that does not re-arm (P6, #4639: a refused target). `None` for a
+    /// healthy/retrying flow, for one that waits for the next control socket
+    /// (`Stop::rearms`: it is still the route's flow, and the reconciler must
+    /// not stop it), or for an unknown id.
     pub fn flow_fatal(&self, id: &str) -> Option<String> {
-        self.inner
-            .flows
-            .lock()
-            .unwrap()
-            .get(id)
-            .and_then(|h| h.live.fatal.lock().unwrap().clone())
+        let flows = self.inner.flows.lock().unwrap();
+        let stop = flows.get(id)?.live.fatal.lock().unwrap().clone()?;
+        (!stop.rearms).then_some(stop.reason)
     }
 
     /// #1685 — what the route reconciler needs to tell the truth about a
@@ -560,7 +560,7 @@ impl TunnelClientHub {
         let live = &flows.get(id)?.live;
         Some(FlowReport {
             listening: *live.status.lock().unwrap() == FlowStatus::Up,
-            fatal: live.fatal.lock().unwrap().clone(),
+            fatal: live.fatal.lock().unwrap().clone().map(|s| s.reason),
             failures: live.failures.load(Ordering::Relaxed),
             last_error: live.last_error.lock().unwrap().clone(),
             next_retry_in: live
@@ -1505,15 +1505,46 @@ async fn run_flow_supervisor(
             }
             Err(e) => {
                 // P6, #4639: a refusal that cannot heal, read by its typed code
-                // (`tunnel_core::refusal`, never the error's text), retried is a
-                // doomed TunnelOpen every backoff tick, forever. Record it and
-                // stop supervising; the operator re-creates the flow / re-enables
-                // the route after fixing the cause. Other errors keep the backoff.
-                if tunnel_core::refusal::refused_for_good(&e).is_some() {
-                    let reason = format!("{e:#}");
-                    warn!(flow = %flow_id, %reason, "tunnel session refused for good; supervisor stopping");
-                    *live.fatal.lock().unwrap() = Some(reason);
-                    return;
+                // (`tunnel_core::refusal`, never the error's text). Retrying it
+                // is a doomed TunnelOpen against the server every backoff tick,
+                // forever (and reboot-surviving for a declared route). A refused
+                // target stops the flow for good: the operator re-creates it /
+                // re-enables the route after fixing the cause. A refusal of this
+                // daemon's own row stops it until the next control socket, where
+                // it opens once more (`Stop`). Retryable errors keep the backoff.
+                if let Some(refused) = tunnel_core::refusal::refused_for_good(&e) {
+                    let stop = Stop {
+                        reason: format!("{e:#}"),
+                        rearms: refused == tunnel_core::refusal::Refused::Origin,
+                    };
+                    *live.fatal.lock().unwrap() = Some(stop.clone());
+                    if !stop.rearms {
+                        warn!(
+                            flow = %flow_id, reason = %stop.reason,
+                            "tunnel session refused for good; supervisor stopping"
+                        );
+                        return;
+                    }
+                    warn!(
+                        flow = %flow_id, reason = %stop.reason,
+                        "tunnel session refused for good; the flow waits for the next control socket"
+                    );
+                    // Stopped as a flow that ends is: its port closes, and a
+                    // probe in flight and the carriers draining end with it.
+                    listener = None;
+                    cand_task = None;
+                    while cand_rx.try_recv().is_ok() {}
+                    drains.clear();
+                    if !wait_for_next_socket(&mut sink_rx).await {
+                        return; // hub dropped — the daemon is shutting down
+                    }
+                    *live.fatal.lock().unwrap() = None;
+                    info!(
+                        flow = %flow_id,
+                        "a new control socket: the refused flow opens once more"
+                    );
+                    backoff = RECONNECT_BACKOFF_MIN;
+                    continue;
                 }
                 warn!(flow = %flow_id, %e, backoff_s = backoff.as_secs(), "tunnel session failed; retrying");
                 live.note_failure(session_error_summary(&e));
@@ -1835,6 +1866,25 @@ fn flow_retry_jitter(flow_id: &str, attempt: u64) -> Duration {
     Duration::from_millis(h.finish() % 2000)
 }
 
+/// #4639 — why a flow's supervisor stopped (`FlowLive::fatal`): a refusal that
+/// cannot heal, as `tunnel_core::refusal::refused_for_good` reads it by its
+/// typed code. Per-flow ACL denies are NOT one: they arrive as
+/// `TcpForwardReject` per connection while the session stays up, and a
+/// policy edit heals them live. Anything unrecognised stays retryable.
+#[derive(Debug, Clone)]
+struct Stop {
+    /// The refusal, `{e:#}`: what `roomler flows` and `route ls` show.
+    reason: String,
+    /// A refusal of this daemon's own row (`Refused::Origin`; to a daemon's
+    /// flow that is `origin_revoked`, as `rc:tunnel.revoked` carries no open
+    /// nonce): the flow opens once more at the next control socket
+    /// ([`wait_for_next_socket`]), and stops again if that open is refused
+    /// again. A refused target (`Refused::Target`: `cross_tenant`) never
+    /// re-arms. An operator's stop or removal (`kill_flow`) ends the
+    /// supervisor, so nothing re-arms it either.
+    rearms: bool,
+}
+
 /// #1685 — the error a reader sees in `route ls` / the Routes page for a
 /// retrying route. `{e:#}` prints the whole context chain; its outermost link
 /// is `drive_one`'s `tunnel session (flow fl-N): `, which the row already
@@ -1860,6 +1910,25 @@ async fn wait_for_sink(
         }
         if sink_rx.changed().await.is_err() {
             return None;
+        }
+    }
+}
+
+/// #4639 — wait for the next control socket after the one a refused open went
+/// out on: a live sink published after the last value this flow's supervisor
+/// saw ([`wait_for_sink`] marks it seen). A socket published while the
+/// refusal was being read counts, since `changed` returns at once for a value
+/// not yet seen, so a flow opens once on each socket and never twice on one.
+/// `false` once the hub's sink sender is dropped (daemon shutdown).
+async fn wait_for_next_socket(
+    sink_rx: &mut watch::Receiver<Option<mpsc::Sender<ClientMsg>>>,
+) -> bool {
+    loop {
+        if sink_rx.changed().await.is_err() {
+            return false;
+        }
+        if sink_rx.borrow_and_update().is_some() {
+            return true;
         }
     }
 }
@@ -2817,7 +2886,7 @@ mod tests {
         }
     }
 
-    // ---- #4639: a refusal that cannot heal ----------------------------------
+    // ---- #4639: a refusal that cannot heal, and the re-arm ------------------
 
     /// A control socket the test plays the server on: the hub's published
     /// sink, and what the daemon sends on it. Dropping it is the socket
@@ -2892,6 +2961,74 @@ mod tests {
         panic!("flow {id} never read refused");
     }
 
+    /// #4639 — a flow refused for this daemon's own row (`origin_revoked`: its
+    /// tunnel-client row deleted or quarantined) reads refused, with the
+    /// reason and no countdown, and opens nothing more on that socket. The
+    /// next control socket starts it again: one open, and it no longer reads
+    /// refused. It stays the route's flow all along (`flow_fatal` is `None`),
+    /// so the route reconciler leaves it to re-arm instead of killing it.
+    #[tokio::test(start_paused = true)]
+    async fn a_flow_refused_for_its_own_row_opens_once_more_at_the_next_socket() {
+        let hub = TunnelClientHub::new("t".into());
+        let id = a_forward(&hub).await;
+        let mut socket = a_socket(&hub);
+        let nonce = next_open(&mut socket).await.expect("the flow opens");
+        refuse(&hub, nonce, "origin_revoked");
+
+        let reason = refused(&hub, &id).await;
+        assert!(
+            reason.contains("origin_revoked: the server says no"),
+            "{reason}"
+        );
+        let report = hub.flow_report(&id).unwrap();
+        assert_eq!(report.next_retry_in, None, "a refused flow is not retrying");
+        assert!(!report.listening);
+        assert_eq!(hub.flows_snapshot()[0].transport, "failed");
+        assert_eq!(
+            hub.flow_fatal(&id),
+            None,
+            "it re-arms: still the route's flow"
+        );
+        assert_eq!(
+            next_open(&mut socket).await,
+            None,
+            "the socket that refused it hears no second open"
+        );
+
+        drop(socket);
+        let mut socket = a_socket(&hub);
+        assert!(
+            next_open(&mut socket).await.is_some(),
+            "the next control socket starts the flow again"
+        );
+        assert_eq!(hub.flow_report(&id).unwrap().fatal, None, "re-armed");
+        assert!(hub.kill_flow(&id));
+    }
+
+    /// #4639 — a re-armed flow that is refused again stops again and waits for
+    /// the next socket: one open on each control socket, never a loop.
+    #[tokio::test(start_paused = true)]
+    async fn a_rearmed_flow_refused_again_stops_again_and_waits_for_the_next_socket() {
+        let hub = TunnelClientHub::new("t".into());
+        let id = a_forward(&hub).await;
+        let mut socket = a_socket(&hub);
+        for n in 1..=3 {
+            let nonce = next_open(&mut socket)
+                .await
+                .unwrap_or_else(|| panic!("socket {n}: the flow opens"));
+            refuse(&hub, nonce, "origin_revoked");
+            refused(&hub, &id).await;
+            assert_eq!(
+                next_open(&mut socket).await,
+                None,
+                "socket {n}: one open, never a second"
+            );
+            drop(socket);
+            socket = a_socket(&hub);
+        }
+        assert!(hub.kill_flow(&id));
+    }
+
     /// #4639 — a flow refused for its target (`cross_tenant`: the device is in
     /// another org) stops for good: terminal for the route reconciler, and
     /// the next control socket opens nothing.
@@ -2919,6 +3056,37 @@ mod tests {
             "a refused target never re-arms"
         );
         assert_eq!(hub.flows_snapshot()[0].transport, "failed");
+    }
+
+    /// #4639 — a flow the operator stopped or removed (`kill_flow`: `roomler
+    /// flows` kill, `route rm`, `route disable`) is never started again by the
+    /// re-arm: neither one stopped while it waited on a refusal, nor one
+    /// stopped mid-open.
+    #[tokio::test(start_paused = true)]
+    async fn a_flow_the_operator_stopped_is_not_started_again_at_the_next_socket() {
+        let hub = TunnelClientHub::new("t".into());
+        let waiting = a_forward(&hub).await;
+        let mut socket = a_socket(&hub);
+        let nonce = next_open(&mut socket).await.expect("the flow opens");
+        refuse(&hub, nonce, "origin_revoked");
+        refused(&hub, &waiting).await;
+        assert!(hub.kill_flow(&waiting));
+
+        let opening = a_forward(&hub).await;
+        assert!(
+            next_open(&mut socket).await.is_some(),
+            "the second flow opens"
+        );
+        assert!(hub.kill_flow(&opening));
+
+        drop(socket);
+        let mut socket = a_socket(&hub);
+        assert_eq!(
+            next_open(&mut socket).await,
+            None,
+            "a stopped flow is not started again"
+        );
+        assert!(hub.flows_snapshot().is_empty());
     }
 
     /// #4639 — `roomler forward` and `roomler socks5`, refused for good, exit
