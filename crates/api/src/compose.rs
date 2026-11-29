@@ -739,7 +739,8 @@ pub type ControllerRegistration = (
 /// the tab's connection queue, serialised, and the connection's writer sends
 /// it. The pump ends with the Hub's sender, or once the connection takes
 /// nothing more; a reply that finds the queue full ends the connection, as
-/// any delivery does. Fleet's `pump_server_messages` is the agent socket's.
+/// any delivery does. Fleet's `pump_server_messages` is the agent socket's
+/// (#4675): the same shape, on a queue that drops a message that does not fit.
 #[cfg(feature = "fleet")]
 async fn pump_controller_replies(
     mut rx: tokio::sync::mpsc::Receiver<roomler_ai_remote_control::ServerMsg>,

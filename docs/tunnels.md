@@ -1998,8 +1998,8 @@ which reads the deletion before the status.
   archive does for each of its devices, and the daemon stops on the goodbye: it exits 7
   for its primary org, and a secondary org's loop ends. A deleted or quarantined device
   that connects hears `rc:goodbye` at its connect
-  (`crates/modules/fleet/src/socket.rs:1668-1676`), and one whose row is gone is refused
-  401 before the upgrade (`:1604-1612`). No server path quarantines a device's row
+  (`crates/modules/fleet/src/socket.rs:1795-1803`), and one whose row is gone is refused
+  401 before the upgrade (`:1731-1739`). No server path quarantines a device's row
   while it is connected: the one writer of a device's `quarantined` is a re-enrolment
   that carries it over from a quarantined tombstone
   (`crates/services/src/dao/agent.rs:376-377`). A temporary device's removal deletes its
@@ -2064,7 +2064,7 @@ it opens once more at the next control socket the daemon is given (`Stop`,
 between its row's write and the daemon's stop on the goodbye
 ([step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639)), and a deleted or
 quarantined device that connects hears `rc:goodbye` at its connect
-(`crates/modules/fleet/src/socket.rs:1668-1676`), on which the daemon exits 7 for its
+(`crates/modules/fleet/src/socket.rs:1795-1803`), on which the daemon exits 7 for its
 primary org, and a secondary org's loop ends. So a re-armed flow serves again only on
 a control socket whose row the server admits. The supervisor's `Err` arm reads the
 classifier (`client_mgr.rs:1515`):
@@ -2243,10 +2243,8 @@ Ping of its own every 30 s from its writer, whatever its reader is doing.
   makes no write of its own: the write side, a task beside it, writes every frame,
   Ping and close, each within the send deadline, and the loop's replies wait for room
   in the queue at most as long
-  ([below](#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)). A Ping
-  sent from the read loop would wait on the socket's sink: that trap is why the agent
-  socket's server sends no Ping at all (`crates/modules/fleet/src/socket.rs:559-568`).
-  Here the Ping goes from the write side.
+  ([below](#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)). The
+  server's Ping goes from the write side too.
 - ⚠️ **A frame that has arrived wins.** The `select!` is `biased` with the deadline
   last, so a client whose frames waited while a handler ran is not ended for the wait.
 - The integration tests run the keepalive at 1 s through `rc.tunnel_ping_every`, a
