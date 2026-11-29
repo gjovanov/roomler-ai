@@ -1011,6 +1011,26 @@ bound — and must be reported as `pc_failed` no earlier than 20 s in),
 `the_reclaim_drops_a_parked_quic_peer_whose_connection_ended`
 (`agents/roomlerd/src/signaling.rs`).
 
+### A new open ends the session it replaces, as a close does (#4649)
+
+A tunnel client's socket holds one session at a time: `roomler` opens one on each
+socket it dials. An `rc:tunnel.open` on a socket that holds a session ends that session
+first, through the code a close takes (`end_session`,
+`crates/modules/network/src/tunnel.rs:1588`), then opens the new one, which is never
+refused for it.
+
+| The end of the session it replaces | Where |
+|---|---|
+| its exit is told `rc:tunnel.terminate` with reason `client_shutdown` (a close relays the client's own reason), and `close_connection: false` unless the server is ending the socket ([below](#a-session-the-server-ends-itself-closes-its-quic-connection-at-the-exit-4542)) | `Held::terminate` (`crates/modules/network/src/tunnel.rs:659`) |
+| it leaves the session map and the by-exit index, so the directory heartbeat drops its token and its record ends with its TTL | `end_session` (`crates/modules/network/src/tunnel.rs:1588`), the heartbeat (`crates/modules/network/src/lib.rs:385-396`) |
+| its close is audited, `peer_close` | `audit_peer_close` (`crates/modules/network/src/tunnel.rs:1553`) |
+
+An open the admission rule refuses ([below](#one-rule-admits-a-tunnel-client-4574))
+leaves the held session as it is. The open's arm is in `handle_tunnel_client_socket`
+(`crates/modules/network/src/tunnel.rs:397-401`). The integration cell
+`a_new_open_ends_the_session_it_replaces` (`crates/tests/src/tunnel_tests.rs`) opens
+twice on one socket, then once more past a refusal, then closes it.
+
 ### A control connection's end closes its tunnel peers off the loop, and waits only where the process may end (FR-22 P5-0)
 
 A WebRTC tunnel peer is welded to the control connection it was offered on: its flows

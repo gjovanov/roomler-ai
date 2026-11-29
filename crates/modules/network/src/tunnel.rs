@@ -394,6 +394,11 @@ pub async fn handle_tunnel_client_socket(
                     })
                     .await;
                 } else {
+                    // #4649 — a new open ends the session the socket holds,
+                    // as a close does, before it opens its own.
+                    if let Some(ended) = held.take() {
+                        end_session(&state, &orig, ended, Some(CloseReason::ClientShutdown)).await;
+                    }
                     held.hold(
                         handle_tunnel_open(
                             &state,
@@ -1577,8 +1582,9 @@ async fn audit_peer_close(state: &NetworkState, session: &TunnelSession, orig: &
 
 /// The end of a session a tunnel client's socket held: its exit is told the
 /// session ended, with `reason` (not told without one), the session leaves the
-/// session map and the by-exit index, and its close is audited. The close arm
-/// and the socket's teardown each end a session through here.
+/// session map and the by-exit index, and its close is audited. The close arm,
+/// a new open (for the session it replaces) and the socket's teardown each end
+/// a session through here.
 async fn end_session(
     state: &NetworkState,
     orig: &Originator,
