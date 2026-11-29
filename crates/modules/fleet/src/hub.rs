@@ -43,7 +43,7 @@ use roomler_ai_remote_control::turn_creds::{
     self, RelayLoadMap, TurnConfig, TurnMap, ice_servers_for_session, pick_region_with_load,
 };
 
-const SERVER_TX_CAPACITY: usize = 64;
+pub(crate) const SERVER_TX_CAPACITY: usize = 64;
 
 // The consent windows (`DEFAULT_CONSENT_TIMEOUT`, `ASYNC_CONSENT_TIMEOUT`,
 // `HOST_PROMPT_TIMEOUT`) live in `roomler_ai_remote_control::consent` — FR-27 moved
@@ -973,7 +973,7 @@ impl Hub {
     ///   * `cancel` — `Arc<AgentCancel>` the WS handler `select!`s on so a
     ///     displacement triggers an immediate read-loop exit, NOT a 25 s
     ///     wait for the agent's own keepalive ping to fail.
-    ///   * `rx` — pump source for `pump_server_messages`.
+    ///   * `rx` — what `pump_server_messages` puts on the socket's queue.
     // Eight positional args, all of them distinct facts about the connecting
     // agent that the Hub must hold. Bundling them into a struct would move the
     // "did you pass the right bool?" hazard from the call site to the literal

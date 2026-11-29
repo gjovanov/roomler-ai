@@ -1195,6 +1195,16 @@ pub struct RcSettings {
     /// environment and every config file. The integration tests set it short.
     #[serde(skip)]
     pub user_socket_send_deadline: Option<std::time::Duration>,
+    /// #4675 — a test's base send deadline for a device's control socket (the
+    /// agent socket): one write to it may take this long plus the time its
+    /// bytes take at the floor rate, before the socket ends as a lost link.
+    /// `None` everywhere else: a deployment runs the fleet module's own 30 s
+    /// (`AGENT_SOCKET_SEND_DEADLINE`, `crates/modules/fleet/src/socket.rs`),
+    /// and `serde(skip)` keeps this out of the environment and every config
+    /// file. It sets the base only; the floor rate stays. The integration tests
+    /// set it short.
+    #[serde(skip)]
+    pub agent_socket_send_deadline: Option<std::time::Duration>,
 }
 
 fn default_agent_token_ttl_secs() -> u64 {
@@ -1239,6 +1249,7 @@ impl Default for RcSettings {
             tunnel_send_deadline: None,
             user_socket_ping_every: None,
             user_socket_send_deadline: None,
+            agent_socket_send_deadline: None,
         }
     }
 }
