@@ -278,6 +278,9 @@ pub mod session_idle;
 /// FR-101 P2b — the session policy for clipboard, files and audio, the
 /// device's half: the owner's floor, and the masking every grant goes through.
 pub mod session_policy;
+/// #4690 — a remote-control session's setup, kept for the session's life,
+/// whichever control connection carries its offer.
+pub(crate) mod session_setup;
 /// FR-138 P2a — the org loop's remote-control sessions, kept through the loss
 /// of the control socket until the server answers their claim.
 pub(crate) mod session_table;
@@ -581,6 +584,10 @@ pub mod media_deadline;
 /// FR-133 — every needs-attention notice, rendered and read back whole.
 #[cfg(test)]
 mod notice_text_tests;
+/// #4690 — a session's setup in the real signalling loop, across its control
+/// connections.
+#[cfg(test)]
+mod session_setup_cells;
 /// #4500 — how this crate's tests bind: on loopback (docs/testing.md, "How
 /// tests bind"). Its switches into production code are the identity outside
 /// the lib's own tests.

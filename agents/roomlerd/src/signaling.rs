@@ -16,7 +16,10 @@ use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
 use roomler_ai_remote_control::{
     models::{AgentCaps, DisplayInfo, EndReason, OsKind, RpcCap},
-    signaling::{AgentCloseReason, ClientMsg, CloseReason, LIMIT_NO_COMMON_CODEC, ServerMsg},
+    signaling::{
+        AgentCloseReason, ClientMsg, CloseReason, LIMIT_NO_COMMON_CODEC, LIMIT_NO_REQUEST,
+        ServerMsg,
+    },
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -340,7 +343,7 @@ pub(crate) async fn close_within_budget(
 /// surface", which is the same thing the operator experiences.
 pub(crate) const COMPANION_START_BUDGET: Duration = Duration::from_secs(3);
 
-/// What `rc:request` resolves for a session and `rc:sdp.offer` consumes:
+/// What `rc:request` resolves for a session and `rc:sdp.offer` reads:
 /// P6's controller display name and the device policy's input mode, FR-27's
 /// asking org (the "Being viewed by" banner is raised at peer-build time, not
 /// request time), FR-85 P3b's record-channel context, #1882's overlay
@@ -362,7 +365,7 @@ type SessionMeta = (
 );
 
 /// FR-85 P3b — what a session's `record` channel needs, resolved when the
-/// session is requested and consumed when its peer is built.
+/// session is requested and read when its peer is built.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(not(feature = "recording"), allow(dead_code))]
 pub(crate) struct RecordMeta {
@@ -993,7 +996,8 @@ pub(crate) fn live_on_this_host(
     }
 }
 
-/// What `rc:session.request` picked for a session, until its offer takes it.
+/// What `rc:session.request` picked for a session, read at its offer.
+#[derive(Clone)]
 struct PendingCodec {
     chosen: String,
     /// What the browser takes, to pick again from. `None` when the daemon picked and
@@ -1002,47 +1006,85 @@ struct PendingCodec {
     browser_caps: Option<Vec<String>>,
 }
 
-/// #3468, from review — will the peer a re-offer builds carry the session's
-/// recording? Only with RECORD in its grant AND a record context, both stashed
-/// by a request that came before this offer. A second offer for a session has
-/// neither: the first one took both, and the peer gets the default grant and
-/// no context. The hub never forwards one (`admit_offer`), so today this is
-/// always `false`, and a replaced channel's end is the recording's end.
-#[cfg_attr(not(feature = "recording"), allow(dead_code))]
-fn reoffer_carries_record(
-    permissions: Option<&roomler_ai_remote_control::permissions::Permissions>,
-    meta: Option<&SessionMeta>,
+/// #4690 — everything a session's request resolved that its peer is built
+/// from, after the device's session policy. Kept by session id in the org
+/// loop's [`Setups`] for the session's life, whichever control connection
+/// carries its offer (`crate::session_setup`).
+#[derive(Clone)]
+struct SessionSetup {
+    codec: PendingCodec,
+    /// Y.3 — the negotiated video transport; `None` is the WebRTC video track.
+    transport: Option<String>,
+    /// rc.62 — the per-session VP9 chroma override; `None` is the
+    /// `ROOMLERD_VP9_CHROMA` default.
+    chroma: Option<String>,
+    /// FR-17 — whether this controller parses the framed DataChannel format.
+    chunk_framing: bool,
+    /// The opt-in system audio, as negotiated and masked.
+    audio: bool,
+    /// The grant, after the session policy's mask (FR-101 P2b).
+    permissions: roomler_ai_remote_control::permissions::Permissions,
+    meta: SessionMeta,
+}
+
+/// #4690 — the org loop's session setups, owned by [`run`] and lent to each
+/// connection.
+type Setups = crate::session_setup::SessionSetups<SessionSetup>;
+
+/// #4690 — how long a setup waits for its offer, from its request's consent
+/// window (`None`: params a daemon handed this GUI worker, which carry none,
+/// so the server's longest).
+fn setup_wait(consent_timeout_secs: Option<u32>) -> Duration {
+    let window = consent_timeout_secs.map_or_else(
+        || {
+            roomler_ai_remote_control::consent::ASYNC_CONSENT_TIMEOUT
+                .max(roomler_ai_remote_control::consent::DEFAULT_CONSENT_TIMEOUT)
+        },
+        |secs| Duration::from_secs(u64::from(secs)),
+    );
+    crate::session_setup::offer_wait_after(window)
+}
+
+/// #4690 — whether a peer of this loop still holds `session`: the org's
+/// table, attached or kept, or a GUI worker's delegated side.
+fn session_held(
+    table: &SessionTable,
+    side: &Option<DelegatedSide>,
+    session: &bson::oid::ObjectId,
 ) -> bool {
-    permissions
-        .is_some_and(|p| p.contains(roomler_ai_remote_control::permissions::Permissions::RECORD))
-        && meta.is_some_and(|m| m.3.is_some())
+    table.holds(session) || side.as_ref().is_some_and(|s| s.table.holds(session))
+}
+
+/// #3468, from review — will the peer a re-offer builds carry the session's
+/// recording? Only with RECORD in its grant AND a record context, both in the
+/// setup its request left (#4690): a re-offer is built from that same setup.
+#[cfg_attr(not(feature = "recording"), allow(dead_code))]
+fn reoffer_carries_record(setup: &SessionSetup) -> bool {
+    setup
+        .permissions
+        .contains(roomler_ai_remote_control::permissions::Permissions::RECORD)
+        && setup.meta.3.is_some()
 }
 
 /// #3280 — the codec and transport a session's offer builds its peer with. The
 /// request's picks, unless the answer in force has since stopped offering them
-/// ([`crate::encode::caps::picks_at_the_offer`]).
-///
-/// A session that skipped the request (some test harnesses do) or a broken message
-/// order gets "h264" so the peer still works: the universal fallback the browser
-/// understands. No transport is the legacy WebRTC track, the silent default for older
-/// controllers and for sessions that arrived without `preferred_transport`.
+/// ([`crate::encode::caps::picks_at_the_offer`]). No transport is the legacy
+/// WebRTC track, the silent default for older controllers and for sessions that
+/// arrived without `preferred_transport`.
 fn picks_for_the_offer(
-    pending_codecs: &mut HashMap<bson::oid::ObjectId, PendingCodec>,
-    pending_transports: &mut HashMap<bson::oid::ObjectId, Option<String>>,
+    setup: &SessionSetup,
     session_id: bson::oid::ObjectId,
     in_force: impl FnOnce() -> roomler_ai_remote_control::models::AgentCaps,
 ) -> (String, Option<String>) {
-    let transport = pending_transports.remove(&session_id).unwrap_or(None);
-    let Some(pending) = pending_codecs.remove(&session_id) else {
-        return ("h264".to_string(), transport);
-    };
-    let Some(browser_caps) = pending.browser_caps else {
-        return (pending.chosen, transport);
+    let transport = setup.transport.clone();
+    let pending = &setup.codec;
+    let Some(browser_caps) = &pending.browser_caps else {
+        return (pending.chosen.clone(), transport);
     };
     let picks = crate::encode::caps::picks_at_the_offer(
         pending.chosen.clone(),
         transport.clone(),
-        &browser_caps,
+        browser_caps,
         &in_force(),
     );
     if picks.0 != pending.chosen || picks.1 != transport {
@@ -1277,6 +1319,11 @@ pub async fn run(
             channel,
         )
     });
+    // #4690 — this org's session setups, owned here and lent to each
+    // connection like the table: a session's request and its offer can come
+    // on two connections. After every connection the loop drops what no offer
+    // can use (`sweep`); an exit that ends every session clears them.
+    let mut setups = Setups::default();
     // Operator-consent broker: created in `run_cmd` and passed in (P2b), so the
     // LocalAPI shares the SAME instance and its live `pending` set. Lives across
     // reconnects, so a sentinel dropped while the WS was down is still honoured.
@@ -1361,6 +1408,8 @@ pub async fn run(
             }
             table.close_all(ConnExit::Sleep.label()).await;
             close_side(&mut side, ConnExit::Sleep.label()).await;
+            // #4690 — and so does every setup a session is waiting with.
+            setups.clear();
             tokio::select! {
                 _ = serving_delegated(&mut hold, &mut side) => {},
                 _ = shutdown.changed() => {
@@ -1402,6 +1451,7 @@ pub async fn run(
             &mut carrier_ready_rx,
             &mut table,
             &mut side,
+            &mut setups,
             &mut tunnel_peers,
             &mut tunnel_quic_peers,
             handed.take(),
@@ -1418,6 +1468,11 @@ pub async fn run(
         // this dial does not wait for it.
         close_stranded_tunnel_peers(&mut tunnel_peers, &mut tunnel_quic_peers, &cfg.tenant_id)
             .await;
+        // #4690 — a session still waiting for its offer keeps its setup for
+        // the next connection; one whose peer this exit closed is gone.
+        setups.sweep(std::time::Instant::now(), |s| {
+            session_held(&table, &side, s)
+        });
         if !matches!(attempt, Err(ConnectError::AuthRejected)) {
             recovered_last = false;
         }
@@ -1448,6 +1503,8 @@ pub async fn run(
                 // FR-138 — a refused token: the device's credential is gone,
                 // so the sessions it kept go with it.
                 table.close_all("token_refused").await;
+                // #4690 — and every setup a session is waiting with.
+                setups.clear();
                 // FR-103 — before the ladder: a newer token in the config file
                 // (re-enrolled while this ran), else a renewal, which the
                 // server grants up to 90 days past expiry. Either puts a
@@ -1973,6 +2030,9 @@ async fn connect_once(
     // claim, borrowed from `run`: this connection's exits leave them alone,
     // but for the machine's own (B8).
     side: &mut Option<DelegatedSide>,
+    // #4690 — the org's session setups, borrowed from `run`: what a request
+    // on this connection resolved, for an offer on this one or a later one.
+    setups: &mut Setups,
     // #4592 — this org's tunnel peers, owned by `run` and swept by it after
     // every connection, so no way out of this function can leave one unclosed.
     // T2.10d: one `AgentTunnelPeer` per active `roomler` session. Distinct
@@ -2300,6 +2360,10 @@ async fn connect_once(
         &indicator,
     )
     .await;
+    // #4690 — a session the device ended while this connection came up (its
+    // deadline, or the person, in `serving_kept`) leaves no setup for an offer
+    // on it.
+    setups.sweep(std::time::Instant::now(), |s| session_held(peers, side, s));
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     watchdog::stage(ctx.pump, "setup");
     // B1 — install THIS connection's RTT-sample sink: a hook wrapping a
@@ -2336,48 +2400,9 @@ async fn connect_once(
     // kept (FR-138); release any GPU-clock pin a previous iteration left
     // engaged for sessions that have since ended.
     crate::gpu_clock::on_sessions_changed(peers.len());
-    // Codec selected for each pending session (computed from the
-    // browser∩agent intersection when `rc:session.request` arrives, read
-    // at `rc:sdp.offer` time to drive the track + encoder). Entries are
-    // removed when the peer is built; orphaned entries (session
-    // cancelled before SDP) get cleaned when the session is terminated.
-    let mut pending_codecs: HashMap<bson::oid::ObjectId, PendingCodec> = HashMap::new();
-    // Y.3: same lifecycle as `pending_codecs` but for the negotiated
-    // video transport. Inserted when `rc:session.request` arrives,
-    // consumed when `rc:sdp.offer` builds the AgentPeer + media pump.
-    // `Some("data-channel-vp9-444")` flips the pump into DC mode;
-    // None is the legacy WebRTC track.
-    let mut pending_transports: HashMap<bson::oid::ObjectId, Option<String>> = HashMap::new();
-    // rc.62: same lifecycle as `pending_transports` but for the
-    // per-session VP9 chroma override forwarded from the controller's
-    // `rc:session.request.chroma_pref`. `None` → fall back to the
-    // agent's `ROOMLERD_VP9_CHROMA` env-var default.
-    let mut pending_chroma: HashMap<bson::oid::ObjectId, Option<String>> = HashMap::new();
-    // FR-17 — whether THIS controller can parse the framed DataChannel wire
-    // format. Same lifecycle as `pending_chroma`: stashed by the Request
-    // handler, consumed when the peer is built, cleared on WS teardown.
-    let mut pending_chunk_framing: HashMap<bson::oid::ObjectId, bool> = HashMap::new();
-    // Same lifecycle as `pending_transports`/`pending_chroma` but for the
-    // opt-in system-audio flag forwarded from the controller's
-    // `rc:session.request.audio_enabled`. `false`/missing → no audio
-    // track. Inserted when `rc:request` arrives, consumed at
-    // `rc:sdp.offer` time where the AgentPeer + (optional) audio pump
-    // are built.
-    let mut pending_audio: HashMap<bson::oid::ObjectId, bool> = HashMap::new();
-    // Clipboard-v2 hardening: session permission bitfield from
-    // `rc:request`, consumed at `rc:sdp.offer` time so the AgentPeer's
-    // DC handlers can enforce it (today: the clipboard handler).
-    // Missing entry (test harness skipped rc:request) → the
-    // `Permissions` default (VIEW | INPUT | CLIPBOARD), which matches
-    // pre-v2 behavior.
-    let mut pending_permissions: HashMap<
-        bson::oid::ObjectId,
-        roomler_ai_remote_control::permissions::Permissions,
-    > = HashMap::new();
-    // P6 — (controller display name, device-policy input mode) from
-    // `rc:request`, consumed at `rc:sdp.offer` so AgentPeer can register
-    // the session with the InputArbiter (participants rail + mode seed).
-    let mut pending_session_meta: HashMap<bson::oid::ObjectId, SessionMeta> = HashMap::new();
+    // #4690 — what each session's request resolved lives in `setups`, which
+    // `run` owns: the offer that builds the peer reads it, on this connection
+    // or a later one, and the session's end removes it.
     // The tunnel peers' two maps are `run`'s (#4592), empty at this point.
     // R3 — reclaim any QUIC peers stashed by a prior session's TRANSIENT exit
     // (empty unless `tunnel_peers_survive_reattach` is on ⇒ pre-R3 identical).
@@ -2516,6 +2541,9 @@ async fn connect_once(
                 }
                 peers.end_connection(ConnExit::Sleep).await;
                 close_side(side, ConnExit::Sleep.label()).await;
+                // #4690 — the computer goes to sleep: every session ends, and
+                // every setup with it.
+                setups.clear();
                 close_all_tunnel_peers(tunnel_peers, ConnExit::Sleep).await;
                 park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                 let _ = send_frame(&mut ws, Message::Close(None)).await;
@@ -2572,6 +2600,9 @@ async fn connect_once(
                     );
                     peers.end_connection(ConnExit::ResumeFromSuspend).await;
                     close_side(side, ConnExit::ResumeFromSuspend.label()).await;
+                    // #4690 — a resume from suspend ends every session, and every
+                    // setup with it.
+                    setups.clear();
                     close_all_tunnel_peers(tunnel_peers, ConnExit::ResumeFromSuspend).await;
                     park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
                     return Err(ConnectError::Transient(anyhow::Error::new(AgentDidNotRun(
@@ -2610,6 +2641,8 @@ async fn connect_once(
                     peers.end_connection(ConnExit::after_rx_deadline(paused)).await;
                     if ConnExit::after_rx_deadline(paused) == ConnExit::ResumeFromSuspend {
                         close_side(side, ConnExit::ResumeFromSuspend.label()).await;
+                        // #4690 — and every setup, as at the wall-clock check.
+                        setups.clear();
                     }
                     close_all_tunnel_peers(tunnel_peers, ConnExit::after_rx_deadline(paused))
                         .await;
@@ -2864,13 +2897,7 @@ async fn connect_once(
                             &mut ws,
                             request,
                             peers,
-                            &mut pending_codecs,
-                            &mut pending_transports,
-                            &mut pending_chroma,
-                            &mut pending_chunk_framing,
-                            &mut pending_audio,
-                            &mut pending_permissions,
-                            &mut pending_session_meta,
+                            setups,
                             tunnel_peers,
                             tunnel_quic_peers,
                             &outbound_tx,
@@ -2911,6 +2938,9 @@ async fn connect_once(
             }
             _ = heartbeat.tick() => {
                 let _stage = watchdog::enter(ctx.pump, "heartbeat");
+                // #4690 — a setup whose offer did not come in time, or whose
+                // session no peer holds any more, goes.
+                setups.sweep(std::time::Instant::now(), |s| session_held(peers, side, s));
                 // #2551 — the first named stall froze in this arm, so each
                 // step of it is a stage of its own.
                 watchdog::stage(ctx.pump, "heartbeat.flows");
@@ -3184,11 +3214,7 @@ async fn connect_once(
                     && s.table.holds(&sid)
                 {
                     end_delegated_by_device(&mut s.table, sid, end, true).await;
-                    pending_codecs.remove(&sid);
-                    pending_transports.remove(&sid);
-                    pending_audio.remove(&sid);
-                    pending_permissions.remove(&sid);
-                    pending_session_meta.remove(&sid);
+                    setups.end(&sid);
                     crate::extauth::end_session(remote_cfg, sid);
                     watchdog::tick(ctx.pump);
                     continue;
@@ -3224,6 +3250,7 @@ async fn connect_once(
                 // FR-138 — a session the last connection kept, its claim not
                 // answered yet: it ends as in a gap, and its end goes out here.
                 if peers.end_kept_by_device(sid, end.terminate(sid), end.label(), host_disconnect_grace()) {
+                    setups.end(&sid);
                     crate::gpu_clock::on_sessions_changed(peers.len());
                     watchdog::tick(ctx.pump);
                     continue;
@@ -3301,11 +3328,7 @@ async fn connect_once(
                     });
                 }
                 crate::gpu_clock::on_sessions_changed(peers.len());
-                pending_codecs.remove(&sid);
-                pending_transports.remove(&sid);
-                pending_audio.remove(&sid);
-                pending_permissions.remove(&sid);
-                pending_session_meta.remove(&sid);
+                setups.end(&sid);
                 crate::extauth::end_session(remote_cfg, sid);
                 indicator.hide_session(sid.to_hex());
                 watchdog::tick(ctx.pump);
@@ -3420,24 +3443,12 @@ async fn connect_once(
                 watchdog::tick(ctx.pump);
                 let delegated_msg = match inbound {
                     // The parameters the daemon resolved, arriving ahead of the
-                    // offer that consumes them. Populating the SAME maps the
+                    // offer that reads them. Storing the SAME setup the
                     // `Request` arm would have means the `SdpOffer` handler
                     // needs no delegation-specific branch at all.
                     crate::delegate::WorkerInbound::Params(p) => {
                         match bson::oid::ObjectId::parse_str(&p.session_id) {
                             Ok(sid) => {
-                                pending_codecs.insert(
-                                    sid,
-                                    PendingCodec {
-                                        chosen: p.codec,
-                                        browser_caps: None,
-                                    },
-                                );
-                                pending_transports.insert(sid, p.transport);
-                                pending_chroma.insert(sid, p.chroma);
-                                pending_chunk_framing.insert(sid, p.chunk_framing);
-                                pending_audio.insert(sid, p.audio);
-                                pending_permissions.insert(sid, p.permissions);
                                 // FR-138 P2b (B2) — the daemon will claim this
                                 // one: its messages go to the delegated table.
                                 if let Some(s) = side.as_mut() {
@@ -3458,30 +3469,48 @@ async fn connect_once(
                                         prompt_window: r.prompt_window_ms.map(Duration::from_millis),
                                     })
                                 });
-                                // #1882 — the daemon's overlay decision, with its
-                                // overlay blocks: this worker runs no overlay to
-                                // read them from. An older daemon sends none,
-                                // which is the default — off.
-                                pending_session_meta.insert(
+                                // #4690 — kept as the `Request` arm keeps its
+                                // own, for the session's life: the offer this
+                                // worker is handed reads it. The params carry no
+                                // consent window, so the server's longest.
+                                setups.store(
                                     sid,
-                                    (
-                                        p.controller_name,
-                                        p.input_mode,
-                                        p.asking_org,
-                                        record,
-                                        p.rc_overlay.unwrap_or_default(),
-                                        // FR-101 P4b-2 — the idle limit is
-                                        // this worker's to keep: it owns the
-                                        // peer, the input and the screen. An
-                                        // older daemon sends none.
-                                        p.idle_secs,
-                                        // FR-99 P3b — and so is the lock ask.
-                                        p.lock_on_end,
-                                        // FR-135 §7.1 — the daemon's legacy
-                                        // entries, added to this worker's own
-                                        // at the offer.
-                                        p.media_legacy,
-                                    ),
+                                    SessionSetup {
+                                        codec: PendingCodec {
+                                            chosen: p.codec,
+                                            browser_caps: None,
+                                        },
+                                        transport: p.transport,
+                                        chroma: p.chroma,
+                                        chunk_framing: p.chunk_framing,
+                                        audio: p.audio,
+                                        permissions: p.permissions,
+                                        meta: (
+                                            p.controller_name,
+                                            p.input_mode,
+                                            p.asking_org,
+                                            record,
+                                            // #1882 — the daemon's overlay
+                                            // decision, with its overlay blocks:
+                                            // this worker runs no overlay to read
+                                            // them from. An older daemon sends
+                                            // none, which is the default — off.
+                                            p.rc_overlay.unwrap_or_default(),
+                                            // FR-101 P4b-2 — the idle limit is
+                                            // this worker's to keep: it owns the
+                                            // peer, the input and the screen. An
+                                            // older daemon sends none.
+                                            p.idle_secs,
+                                            // FR-99 P3b — and so is the lock ask.
+                                            p.lock_on_end,
+                                            // FR-135 §7.1 — the daemon's legacy
+                                            // entries, added to this worker's own
+                                            // at the offer.
+                                            p.media_legacy,
+                                        ),
+                                    },
+                                    setup_wait(None),
+                                    std::time::Instant::now(),
                                 );
                                 info!(session_id = %sid, "delegation: session params received");
                             }
@@ -3512,13 +3541,7 @@ async fn connect_once(
                     &mut ws,
                     delegated_msg,
                     table,
-                    &mut pending_codecs,
-                    &mut pending_transports,
-                    &mut pending_chroma,
-                    &mut pending_chunk_framing,
-                    &mut pending_audio,
-                    &mut pending_permissions,
-                    &mut pending_session_meta,
+                    setups,
                     tunnel_peers,
                     tunnel_quic_peers,
                     &outbound_tx,
@@ -3610,13 +3633,7 @@ async fn connect_once(
                                 &mut ws,
                                 parsed,
                                 peers,
-                                &mut pending_codecs,
-                                &mut pending_transports,
-                                &mut pending_chroma,
-                                &mut pending_chunk_framing,
-                                &mut pending_audio,
-                                &mut pending_permissions,
-                                &mut pending_session_meta,
+                                setups,
                                 tunnel_peers,
                                 tunnel_quic_peers,
                                 &outbound_tx,
@@ -3926,16 +3943,9 @@ async fn handle_server_msg(
     >,
     msg: ServerMsg,
     peers: &mut SessionTable,
-    pending_codecs: &mut HashMap<bson::oid::ObjectId, PendingCodec>,
-    pending_transports: &mut HashMap<bson::oid::ObjectId, Option<String>>,
-    pending_chroma: &mut HashMap<bson::oid::ObjectId, Option<String>>,
-    pending_chunk_framing: &mut HashMap<bson::oid::ObjectId, bool>,
-    pending_audio: &mut HashMap<bson::oid::ObjectId, bool>,
-    pending_permissions: &mut HashMap<
-        bson::oid::ObjectId,
-        roomler_ai_remote_control::permissions::Permissions,
-    >,
-    pending_session_meta: &mut HashMap<bson::oid::ObjectId, SessionMeta>,
+    // #4690 — the org's session setups: a request stores one, an offer reads
+    // it, and the session's end removes it.
+    setups: &mut Setups,
     tunnel_peers: &mut HashMap<bson::oid::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>>,
     tunnel_quic_peers: &mut HashMap<
         bson::oid::ObjectId,
@@ -4021,6 +4031,8 @@ async fn handle_server_msg(
     {
         warn!(%session_id, why, "external session: offer refused; ending the session");
         crate::extauth::end_session(remote_cfg, *session_id);
+        // #4690 — the session ends here, and its setup with it.
+        setups.end(session_id);
         let _ = reply_for_session(
             ws,
             delegated,
@@ -4066,9 +4078,12 @@ async fn handle_server_msg(
     // …and a session's end ends its binding HERE, for the same reason: a
     // delegated `Terminate` never reaches the arm below. (A no-op for every
     // session that was not external.) FR-100 P1b's notes end with it.
+    // #4690 — and its setup goes with it, here for the same reason: whichever
+    // process serves the session, the end removes the setup this one kept.
     if let ServerMsg::Terminate { session_id, .. } = &msg {
         crate::extauth::end_session(remote_cfg, *session_id);
         remote_cfg.peer_auth_offers().forget(*session_id);
+        setups.end(session_id);
     }
 
     // #3280 — a session asked, before anything that could wait on a person: a
@@ -4290,34 +4305,17 @@ async fn handle_server_msg(
             // Pick the codec for this session. #3245 — after the transport,
             // because the transport decides what can open it: the RTP track's
             // opener knows fewer encoders than `our_caps.codecs` advertises.
-            // Stashed per session_id so the rc:sdp.offer handler can read it
-            // back when building the peer: that's where the track codec +
-            // encoder backend are actually bound.
+            // Kept in the session's setup (#4690, stored below) so the
+            // rc:sdp.offer handler reads it when building the peer: that's
+            // where the track codec + encoder backend are actually bound. So
+            // are the negotiated transport (Y.3: the media pump's branch) and
+            // rc.62's chroma override, which reaches the VP9-444 media pump
+            // and is ignored on any other transport.
             let chosen = crate::peer::session_codec(
                 &browser_caps,
                 &our_caps,
                 negotiated_transport.as_deref(),
             );
-            pending_codecs.insert(
-                session_id,
-                PendingCodec {
-                    chosen: chosen.clone(),
-                    browser_caps: Some(browser_caps.clone()),
-                },
-            );
-            // Stash for the upcoming SdpOffer handler — that's where
-            // AgentPeer::new is called and the media pump is built.
-            // Without this stash the negotiation result was logged but
-            // not actually applied (the bug Y.3's media-pump branch
-            // surfaces).
-            pending_transports.insert(session_id, negotiated_transport.clone());
-            // rc.62 — stash per-session chroma override so the
-            // SdpOffer handler can pass it into `AgentPeer::new` and
-            // ultimately into the VP9-444 media pump. Only meaningful
-            // when negotiated_transport == data-channel-vp9-444;
-            // ignored otherwise.
-            pending_chroma.insert(session_id, chroma_pref.clone());
-            pending_chunk_framing.insert(session_id, chunk_framing.unwrap_or(false));
             // Opt-in system audio. Only honour the controller's request
             // when the agent actually advertises an audio codec
             // (`AgentCaps.audio` non-empty ⇒ the `audio` feature is
@@ -4344,29 +4342,6 @@ async fn handle_server_msg(
                 && (external_consent.is_none()
                     || permissions
                         .contains(roomler_ai_remote_control::permissions::Permissions::AUDIO));
-            pending_audio.insert(session_id, audio_negotiated);
-            // Clipboard-v2 hardening — stash the session's permission
-            // bitfield so the SdpOffer handler can hand it to the
-            // AgentPeer's DC handlers for enforcement.
-            pending_permissions.insert(session_id, permissions);
-            // P6 — controller name (participants rail / ghost labels) +
-            // the device policy's input arbitration mode.
-            pending_session_meta.insert(
-                session_id,
-                (
-                    controller_name.clone(),
-                    input_mode,
-                    asking_org.clone(),
-                    None,
-                    rc_overlay.clone(),
-                    // FR-101 P4b-2 — `None` from an older server: no limit.
-                    idle_secs,
-                    // FR-99 P3b — `None` from an older server: no ask.
-                    lock_on_end,
-                    // FR-135 §7.1 — resolved here, from this process's keys.
-                    None,
-                ),
-            );
             info!(
                 %session_id, %controller_user_id, %controller_name,
                 ?permissions, consent_timeout_secs,
@@ -4394,7 +4369,7 @@ async fn handle_server_msg(
             // every mode uniformly: auto-grant reaches peer-build within ~1 ms
             // (the banner still appears at once, its only defence-in-depth
             // case), while prompt / email / push reach it only after approval.
-            // `asking_org` is stashed in `pending_session_meta` for that call.
+            // `asking_org` is kept in the session's setup for that call (#4690).
             // Spawn a task to run the broker decision in the
             // background; auto-grant resolves <1ms, prompt mode can
             // take up to 30s — we MUST NOT block the WS read loop.
@@ -4460,7 +4435,7 @@ async fn handle_server_msg(
             );
             // FR-101 P2b — the session policy, the org's (on the request) and
             // the device owner's floor, applied to the grant BEFORE anything
-            // below reads it: the stash the channels enforce, the worker's
+            // below reads it: the setup the channels enforce, the worker's
             // params, the prompt. The stricter wins, and `ask` survives only a
             // prompt the person here answers, which then names it. The hub has
             // stripped what the org refuses already; this is the half that
@@ -4490,8 +4465,6 @@ async fn handle_server_msg(
             }
             let permissions = masked.permissions;
             let audio_negotiated = masked.audio_enabled && audio_negotiated;
-            pending_permissions.insert(session_id, permissions);
-            pending_audio.insert(session_id, audio_negotiated);
             let features_line =
                 crate::session_policy::consent_line(&masked.ask).unwrap_or_default();
             // FR-85 P3b — a recording's prompt follows the session's own: a
@@ -4502,12 +4475,44 @@ async fn handle_server_msg(
                 crate::consent::Mode::AutoGrant => None,
                 crate::consent::Mode::Prompt { timeout } => Some(timeout),
             };
-            if let Some(meta) = pending_session_meta.get_mut(&session_id) {
-                meta.3 = Some(RecordMeta {
-                    controller_user_id,
-                    prompt_window: record_prompt_window,
-                });
-            }
+            // #4690 — the session's setup, whole: after the mask, with the
+            // record context. Kept for the session's life, whichever control
+            // connection carries its offer, which is due within the request's
+            // consent window and then `session_setup::OFFER_WAIT`.
+            setups.store(
+                session_id,
+                SessionSetup {
+                    codec: PendingCodec {
+                        chosen: chosen.clone(),
+                        browser_caps: Some(browser_caps.clone()),
+                    },
+                    transport: negotiated_transport.clone(),
+                    chroma: chroma_pref.clone(),
+                    chunk_framing: chunk_framing.unwrap_or(false),
+                    audio: audio_negotiated,
+                    permissions,
+                    // P6 — controller name (participants rail / ghost labels) +
+                    // the device policy's input arbitration mode.
+                    meta: (
+                        controller_name.clone(),
+                        input_mode,
+                        asking_org.clone(),
+                        Some(RecordMeta {
+                            controller_user_id,
+                            prompt_window: record_prompt_window,
+                        }),
+                        rc_overlay.clone(),
+                        // FR-101 P4b-2 — `None` from an older server: no limit.
+                        idle_secs,
+                        // FR-99 P3b — `None` from an older server: no ask.
+                        lock_on_end,
+                        // FR-135 §7.1 — resolved here, from this process's keys.
+                        None,
+                    ),
+                },
+                setup_wait(Some(consent_timeout_secs)),
+                std::time::Instant::now(),
+            );
             // FR-43 P2b-3 — hand the SAME resolved values to the GUI worker, if
             // one is attached. `Request` is not delegated (consent and the
             // upstream reply belong to the daemon, which is the enrolled
@@ -4585,7 +4590,7 @@ async fn handle_server_msg(
             // must NOT decide — no prompt, no `.pending`, no `rc:consent`. It
             // just waits; when the owner approves, the server sends `rc:ready`,
             // the controller offers, and the agent builds the peer from the
-            // media context stashed above.
+            // session's setup kept above.
             //
             // ⚠️ FR-52 P4 — never for an external session, whatever the server
             // says: the device decides that one itself, and an offer it did
@@ -4864,6 +4869,28 @@ async fn handle_server_msg(
         } => {
             info!(%session_id, sdp_len = sdp.len(), "rc:sdp.offer — creating peer");
 
+            // #4690 — the setup the session's request left, on this control
+            // connection or an earlier one. An offer for a session the device
+            // holds no setup for is refused before anything else is read or
+            // built: a peer is built only from what a request resolved.
+            let Some(setup) = setups.for_offer(&session_id, std::time::Instant::now()) else {
+                warn!(
+                    %session_id,
+                    "rc:sdp.offer — no request for this session; refusing"
+                );
+                let _ = reply_for_session(
+                    ws,
+                    delegated,
+                    &ClientMsg::Terminate {
+                        session_id,
+                        reason: EndReason::Error,
+                        limit: Some(LIMIT_NO_REQUEST.to_string()),
+                    },
+                )
+                .await;
+                return Ok(());
+            };
+
             // Build a fresh peer for this session. If an old one somehow
             // exists (controller retry?), close it first so the browser sees
             // a clean answer.
@@ -4873,19 +4900,12 @@ async fn handle_server_msg(
                 // launching for it carries on under the new peer.
                 //
                 // ⚠️ Only when the new peer carries the recording (#3468, from
-                // review). The hub forwards one offer per session
-                // (`admit_offer`), so a second one comes only from an older or
-                // hostile server, and the peer built from it gets the default
-                // grant, without RECORD, and no record context: nothing on it
-                // can pick the recording up. Said for that peer, a recording
-                // launching under the old one waited in the grace past the
-                // host's Disconnect. Not said, the old channel's end is the
-                // session's end for the recording, as on master.
+                // review): RECORD in the session's grant and a record context,
+                // both in the setup this offer is built from (#4690). The hub
+                // forwards one offer per session (`admit_offer`). Not said,
+                // the old channel's end is the session's end for the recording.
                 #[cfg(feature = "recording")]
-                if reoffer_carries_record(
-                    pending_permissions.get(&session_id),
-                    pending_session_meta.get(&session_id),
-                ) {
+                if reoffer_carries_record(&setup) {
                     crate::recording::remote::peer_replaced(session_id);
                 }
                 // FR-101 P3 — the session goes on under a new peer, and the
@@ -4904,8 +4924,7 @@ async fn handle_server_msg(
 
             // Read back what `rc:session.request` picked. Y.3: the transport too.
             let (chosen_codec, negotiated_transport) = picks_for_the_offer(
-                pending_codecs,
-                pending_transports,
+                &setup,
                 session_id,
                 // #3439 — never a wait on the probe inside this loop.
                 crate::encode::caps::answer_now,
@@ -4916,30 +4935,22 @@ async fn handle_server_msg(
             // that will never carry a frame.
             let track_codec =
                 crate::peer::rtp_track_codec(&chosen_codec, negotiated_transport.as_deref(), &sdp);
-            // rc.62 — pull the per-session chroma override stashed by
-            // the Request handler. `None` → AgentPeer falls back to
-            // `ROOMLERD_VP9_CHROMA` env-var default.
-            let chroma_pref = pending_chroma.remove(&session_id).unwrap_or(None);
-            // FR-17 — absent (older controller, or a test harness that skipped
-            // rc:request) means the legacy unframed format, which is the only
-            // safe default: framing bytes a peer cannot parse is unrecoverable.
-            let chunk_framing = pending_chunk_framing.remove(&session_id).unwrap_or(false);
-            // Pull the opt-in audio flag stashed by the Request handler.
-            // Missing (session skipped rc:request in a test harness) →
-            // no audio track, the safe default.
-            let audio_enabled = pending_audio.remove(&session_id).unwrap_or(false);
-            // Pull the session permissions stashed by the Request
-            // handler. Missing (harness skipped rc:request) → the
-            // Permissions default (VIEW | INPUT | CLIPBOARD) so those
-            // flows behave exactly as pre-v2.
-            let permissions = pending_permissions.remove(&session_id).unwrap_or_default();
+            // The rest of the session's setup. rc.62 — the chroma override:
+            // `None` → AgentPeer falls back to the `ROOMLERD_VP9_CHROMA`
+            // default. FR-17 — whether this controller parses the framed
+            // DataChannel format. The opt-in audio, and the grant the peer's
+            // channels enforce, both after the session policy (FR-101 P2b).
+            let SessionSetup {
+                chroma: chroma_pref,
+                chunk_framing,
+                audio: audio_enabled,
+                permissions,
+                meta,
+                ..
+            } = setup;
             // P6 — controller name + policy input mode for the arbiter
-            // registration. Missing (harness skipped rc:request) → an
-            // anonymous label + the agent-default (free) mode.
-            // #1882 — and the overlay decision; missing means off, with this
-            // process's own overlay blocks.
-            // FR-101 P4b-2 — and the idle limit; missing means none.
-            // FR-99 P3b — and the lock ask; missing means none.
+            // registration. #1882 — and the overlay decision. FR-101 P4b-2 —
+            // and the idle limit. FR-99 P3b — and the lock ask.
             #[cfg_attr(not(feature = "recording"), allow(unused_variables))]
             let (
                 controller_name,
@@ -4950,18 +4961,21 @@ async fn handle_server_msg(
                 idle_secs,
                 lock_ask,
                 delegated_media_legacy,
-            ) = pending_session_meta.remove(&session_id).unwrap_or_else(|| {
-                (
-                    "Controller".to_string(),
-                    None,
-                    None,
-                    None,
-                    crate::rc_overlay::RcOverlay::resolve(false),
-                    None,
-                    None,
-                    None,
-                )
-            });
+            ) = meta;
+            info!(
+                %session_id,
+                codec = %chosen_codec,
+                transport = ?negotiated_transport,
+                chroma = ?chroma_pref,
+                chunk_framing,
+                audio = audio_enabled,
+                permissions = %permissions.wire_names(),
+                controller = %controller_name,
+                input_mode = ?input_mode,
+                idle_secs = ?idle_secs,
+                lock_on_end = ?lock_ask,
+                "rc:sdp.offer — the peer is built from the session's setup"
+            );
             // FR-128 — an `auto` session decides HERE, at its offer, in the
             // process that builds the peer (a delegated GUI worker runs this
             // handler too): one LocalAPI lookup, bounded at 400 ms. The peer
@@ -4979,7 +4993,7 @@ async fn handle_server_msg(
             // `create_answer` failed below, the session ended as a bare
             // `Error`, and the viewer asked again into the same failure.
             // Refuse before building the peer, naming the cause the viewer
-            // reads as final. Every stash above is already taken.
+            // reads as final. The session ends here, and its setup with it below.
             if crate::peer::rtp_track_unanswerable(
                 &track_codec,
                 negotiated_transport.as_deref(),
@@ -5004,6 +5018,8 @@ async fn handle_server_msg(
                 // #3468, from review — the session ends here, for a recording it held too.
                 #[cfg(feature = "recording")]
                 crate::recording::remote::session_ended(session_id);
+                // #4690 — and its setup goes with it.
+                setups.end(&session_id);
                 return Ok(());
             }
 
@@ -5079,6 +5095,8 @@ async fn handle_server_msg(
                     // #3468, from review — the session ends here, for a recording it held too.
                     #[cfg(feature = "recording")]
                     crate::recording::remote::session_ended(session_id);
+                    // #4690 — and its setup goes with it.
+                    setups.end(&session_id);
                     return Ok(());
                 }
             };
@@ -5148,6 +5166,8 @@ async fn handle_server_msg(
                     // #3468, from review — the session ends here, for a recording it held too.
                     #[cfg(feature = "recording")]
                     crate::recording::remote::session_ended(session_id);
+                    // #4690 — and its setup goes with it.
+                    setups.end(&session_id);
                     return Ok(());
                 }
             };
@@ -5180,6 +5200,8 @@ async fn handle_server_msg(
                     // #3468, from review — the session ends here, for a recording it held too.
                     #[cfg(feature = "recording")]
                     crate::recording::remote::session_ended(session_id);
+                    // #4690 — and its setup goes with it.
+                    setups.end(&session_id);
                     return Ok(());
                 }
             };
@@ -5251,6 +5273,8 @@ async fn handle_server_msg(
                 // #3468, from review — the session ends here, for a recording it held too.
                 #[cfg(feature = "recording")]
                 crate::recording::remote::session_ended(session_id);
+                // #4690 — and its setup goes with it.
+                setups.end(&session_id);
                 return Err(ConnectError::Transient(e.context("sending answer")));
             }
             // FR-101 P4b-2 — the session is live: its idle limit runs from
@@ -5354,15 +5378,8 @@ async fn handle_server_msg(
             // 2026-07-27 — last session gone → release the GPU-clock pin
             // (Drop resets the locked clocks).
             crate::gpu_clock::on_sessions_changed(peers.len());
-            // Drop any orphaned pending-codec / transport entry for
-            // this session so the maps don't accumulate under long-
-            // running agents (e.g. sessions cancelled before SDP is
-            // exchanged).
-            pending_codecs.remove(&session_id);
-            pending_transports.remove(&session_id);
-            pending_audio.remove(&session_id);
-            pending_permissions.remove(&session_id);
-            pending_session_meta.remove(&session_id);
+            // #4690 — its setup went ahead of the delegation gate, with its
+            // binding, whichever process served the session.
             // (FR-52 P4 — an external session's binding already ended ahead
             // of the delegation branch, which a delegated Terminate never
             // gets past.)
@@ -5413,14 +5430,14 @@ async fn handle_server_msg(
             peers.end_connection(ConnExit::Goodbye).await;
             close_all_tunnel_peers(tunnel_peers, ConnExit::Goodbye).await;
             close_all_tunnel_quic_peers(tunnel_quic_peers).await;
-            // Drop pending codec / transport entries too; they're tied
-            // to in-flight session_ids that no longer have peers.
-            pending_codecs.clear();
-            pending_transports.clear();
-            pending_chroma.clear();
-            pending_chunk_framing.clear();
-            pending_audio.clear();
-            pending_permissions.clear();
+            // #4690 — a goodbye that removes this device ends every session,
+            // and every setup goes with it. A connection the server replaced
+            // keeps the setups of the sessions still waiting for their offer,
+            // for the next connection; `run` drops those of the sessions whose
+            // peers this exit closed.
+            if !matches!(reason, AgentCloseReason::ReplacedByNewerConnection) {
+                setups.clear();
+            }
             return match reason {
                 AgentCloseReason::AgentDeleted | AgentCloseReason::PolicyRejected => {
                     Err(ConnectError::FatalGoodbye { reason, message })
@@ -6737,12 +6754,12 @@ async fn handle_server_msg(
                 peers.end_connection(ConnExit::KeyRotated).await;
                 close_all_tunnel_peers(tunnel_peers, ConnExit::KeyRotated).await;
                 close_all_tunnel_quic_peers(tunnel_quic_peers).await;
-                pending_codecs.clear();
-                pending_transports.clear();
-                pending_chroma.clear();
-                pending_chunk_framing.clear();
-                pending_audio.clear();
-                pending_permissions.clear();
+                // #4690 — this teardown closes every remote-control peer, kept
+                // ones included, so every session it serves ends here; the
+                // setups of the sessions still waiting for their offer go too,
+                // and such a session's offer under the new key is refused as
+                // one with no request.
+                setups.clear();
                 return Err(ConnectError::KeyRotated {
                     secret_base64: new_secret,
                     key_epoch,
@@ -8785,74 +8802,26 @@ mod tests {
         }
     }
 
-    /// #3280 — a later try took Media Foundation while a person decided, and the offer
-    /// comes minutes after the pick. A track bound to `av1` would carry no video and a
-    /// pump for a transport with no cell left would end, so each is picked again. A
-    /// pick that still stands is not asked about.
-    #[test]
-    fn an_offer_reads_its_picks_again_against_the_answer_in_force() {
-        let session = bson::oid::ObjectId::new();
-        let browser = vec!["av1".to_string(), "h265".to_string(), "h264".to_string()];
-        let picked = |codec: &str, browser: Option<Vec<String>>| {
-            HashMap::from([(
-                session,
-                PendingCodec {
-                    chosen: codec.to_string(),
-                    browser_caps: browser,
-                },
-            )])
-        };
-        let hevc_dc = || HashMap::from([(session, Some("data-channel-hevc".to_string()))]);
-        let (mut codecs, mut transports) = (picked("av1", Some(browser.clone())), hevc_dc());
-        assert_eq!(
-            picks_for_the_offer(&mut codecs, &mut transports, session, || {
-                caps_offering(&["h265", "h264"], &[])
-            }),
-            ("h264".to_string(), None),
-            "gone from the answer in force, so picked again, by the RTP track's rule"
-        );
-        assert!(
-            codecs.is_empty() && transports.is_empty(),
-            "the stash is taken"
-        );
-
-        let (mut codecs, mut transports) = (picked("h265", Some(browser.clone())), hevc_dc());
-        assert_eq!(
-            picks_for_the_offer(&mut codecs, &mut transports, session, || {
-                caps_offering(&["av1", "h265", "h264"], &["data-channel-hevc"])
-            }),
-            ("h265".to_string(), Some("data-channel-hevc".to_string())),
-            "still offered, so it stands, even with a better one there now"
-        );
-
-        // A GUI worker's picks are the daemon's, from an answer it does not hold.
-        let (mut codecs, mut transports) = (picked("av1", None), hevc_dc());
-        assert_eq!(
-            picks_for_the_offer(&mut codecs, &mut transports, session, || {
-                panic!("a worker does not ask its own answer")
-            }),
-            ("av1".to_string(), Some("data-channel-hevc".to_string())),
-        );
-
-        // A session that skipped its request.
-        assert_eq!(
-            picks_for_the_offer(&mut HashMap::new(), &mut HashMap::new(), session, || {
-                panic!("nothing to read again")
-            }),
-            ("h264".to_string(), None),
-        );
-    }
-
-    /// #3468, from review — a re-offer's peer carries the recording only with
-    /// RECORD in its grant AND a record context. A second offer, the only way
-    /// a re-offer comes, finds neither stashed (the first one took them), so
-    /// the old channel's end stays the recording's end. Red when the grant
-    /// alone, or nothing at all, counts.
-    #[test]
-    fn only_a_reoffer_with_record_and_its_context_carries_the_recording() {
-        use roomler_ai_remote_control::permissions::Permissions;
-        let meta = |record: bool| -> SessionMeta {
-            (
+    /// A session's setup with the given codec pick, transport, grant and record
+    /// context; the rest as an older server's request leaves it.
+    fn a_setup(
+        codec: &str,
+        browser_caps: Option<Vec<String>>,
+        transport: Option<&str>,
+        permissions: roomler_ai_remote_control::permissions::Permissions,
+        record: bool,
+    ) -> SessionSetup {
+        SessionSetup {
+            codec: PendingCodec {
+                chosen: codec.to_string(),
+                browser_caps,
+            },
+            transport: transport.map(str::to_string),
+            chroma: None,
+            chunk_framing: false,
+            audio: false,
+            permissions,
+            meta: (
                 "Controller".to_string(),
                 None,
                 None,
@@ -8864,17 +8833,148 @@ mod tests {
                 None,
                 None,
                 None,
-            )
-        };
-        let record = Permissions::default() | Permissions::RECORD;
-        assert!(!reoffer_carries_record(None, None), "a second offer");
-        assert!(!reoffer_carries_record(
-            Some(&Permissions::default()),
-            Some(&meta(true))
-        ));
-        assert!(!reoffer_carries_record(Some(&record), Some(&meta(false))));
-        assert!(!reoffer_carries_record(Some(&record), None));
-        assert!(reoffer_carries_record(Some(&record), Some(&meta(true))));
+            ),
+        }
+    }
+
+    /// #3280 — a later try took Media Foundation while a person decided, and the offer
+    /// comes minutes after the pick. A track bound to `av1` would carry no video and a
+    /// pump for a transport with no cell left would end, so each is picked again. A
+    /// pick that still stands is not asked about. #4690 — the setup they come from is
+    /// read, never taken.
+    #[test]
+    fn an_offer_reads_its_picks_again_against_the_answer_in_force() {
+        use roomler_ai_remote_control::permissions::Permissions;
+        let session = bson::oid::ObjectId::new();
+        let browser = vec!["av1".to_string(), "h265".to_string(), "h264".to_string()];
+        let hevc_dc = Some("data-channel-hevc");
+        let setup = a_setup(
+            "av1",
+            Some(browser.clone()),
+            hevc_dc,
+            Permissions::VIEW,
+            false,
+        );
+        assert_eq!(
+            picks_for_the_offer(&setup, session, || caps_offering(&["h265", "h264"], &[])),
+            ("h264".to_string(), None),
+            "gone from the answer in force, so picked again, by the RTP track's rule"
+        );
+        assert_eq!(
+            setup.codec.chosen, "av1",
+            "the setup stays as the request left it"
+        );
+        assert_eq!(setup.transport.as_deref(), hevc_dc);
+
+        let setup = a_setup(
+            "h265",
+            Some(browser.clone()),
+            hevc_dc,
+            Permissions::VIEW,
+            false,
+        );
+        assert_eq!(
+            picks_for_the_offer(&setup, session, || {
+                caps_offering(&["av1", "h265", "h264"], &["data-channel-hevc"])
+            }),
+            ("h265".to_string(), Some("data-channel-hevc".to_string())),
+            "still offered, so it stands, even with a better one there now"
+        );
+
+        // A GUI worker's picks are the daemon's, from an answer it does not hold.
+        let setup = a_setup("av1", None, hevc_dc, Permissions::VIEW, false);
+        assert_eq!(
+            picks_for_the_offer(&setup, session, || {
+                panic!("a worker does not ask its own answer")
+            }),
+            ("av1".to_string(), Some("data-channel-hevc".to_string())),
+        );
+    }
+
+    /// #3468, from review — a re-offer's peer carries the recording only with
+    /// RECORD in its grant AND a record context, both in the session's setup,
+    /// which a re-offer is built from (#4690). Red when the grant alone, or the
+    /// context alone, counts.
+    #[test]
+    fn only_a_reoffer_with_record_and_its_context_carries_the_recording() {
+        use roomler_ai_remote_control::permissions::Permissions;
+        let record = Permissions::VIEW | Permissions::RECORD;
+        let setup = |permissions, context| a_setup("h264", None, None, permissions, context);
+        assert!(!reoffer_carries_record(&setup(Permissions::VIEW, true)));
+        assert!(!reoffer_carries_record(&setup(record, false)));
+        assert!(reoffer_carries_record(&setup(record, true)));
+    }
+
+    /// #4690 (C4) — every exit that ends every session the org serves clears
+    /// the setups too, beside its teardown, and a connection the server
+    /// replaced keeps them for the next connection.
+    #[test]
+    fn every_exit_that_ends_every_session_clears_the_setups() {
+        let code: String = include_str!("signaling.rs")
+            .split("\nmod tests {")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        for (exit, teardown, until) in [
+            (
+                "sleep",
+                "peers.end_connection(ConnExit::Sleep).await;close_side(side,ConnExit::Sleep.label()).await;",
+                "returnOk(());",
+            ),
+            (
+                "the sleep hold",
+                "table.close_all(ConnExit::Sleep.label()).await;close_side(&mutside,ConnExit::Sleep.label()).await;",
+                "tokio::select!{",
+            ),
+            (
+                "resume from suspend",
+                "peers.end_connection(ConnExit::ResumeFromSuspend).await;close_side(side,ConnExit::ResumeFromSuspend.label()).await;",
+                "returnErr(",
+            ),
+            (
+                "resume from suspend at the RX deadline",
+                "ifConnExit::after_rx_deadline(paused)==ConnExit::ResumeFromSuspend{close_side(side,ConnExit::ResumeFromSuspend.label()).await;",
+                "}",
+            ),
+            (
+                "a refused token",
+                "table.close_all(\"token_refused\").await;",
+                "//FR-103",
+            ),
+            (
+                "the key rotation",
+                "peers.end_connection(ConnExit::KeyRotated).await;",
+                "returnErr(ConnectError::KeyRotated{",
+            ),
+            (
+                "a goodbye that removes the device",
+                "peers.end_connection(ConnExit::Goodbye).await;",
+                "returnmatchreason{",
+            ),
+        ] {
+            let window = code
+                .split(teardown)
+                .nth(1)
+                .unwrap_or_else(|| panic!("{exit}: its teardown"))
+                .split(until)
+                .next()
+                .unwrap();
+            assert!(window.contains("setups.clear();"), "{exit}");
+        }
+        let goodbye = code
+            .split("peers.end_connection(ConnExit::Goodbye).await;")
+            .nth(1)
+            .unwrap()
+            .split("returnmatchreason{")
+            .next()
+            .unwrap();
+        assert!(
+            goodbye.contains(
+                "if!matches!(reason,AgentCloseReason::ReplacedByNewerConnection){setups.clear();}"
+            ),
+            "a replaced connection keeps them"
+        );
     }
 
     /// #2551 — a `ws.text` stage is refined to the message's wire tag, read
