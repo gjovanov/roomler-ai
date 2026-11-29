@@ -79,7 +79,7 @@ to **approved subnet routes**.
   no-op, and the joiner is refused `AddressSpaceExhausted`.
 - **Renumber-after-grow `seq` collision.** The renumber route
   (`crates/api/src/routes/overlay_block.rs:538-552`) uses the **singular**
-  `find_assigned_for_network` and stamps `seq: 0`; `crates/db/src/indexes.rs:408` is a
+  `find_assigned_for_network` and stamps `seq: 0`; `crates/db/src/indexes.rs:417` is a
   plain, non-unique `{network_id, seq}`. A tie on the sort key silently re-points every
   ordinal above it — the exact failure `seq` exists to prevent.
 - **The one-way door.** `ensure_indexes(db, false)` after a network holds two assigned

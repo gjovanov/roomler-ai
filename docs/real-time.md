@@ -620,7 +620,7 @@ sequenceDiagram
   30 s TTL ends the claim. Each connection
   that was seated hears `room:call_ended` with `reason: "room_deleted"` (`revoke.rs:170`
   `deleted_rooms_call_ended`), and the call's stats record closes by the room
-  (`dao/stats.rs:462`), because the room's `current_call_id` went with its document. The
+  (`dao/stats.rs:473`), because the room's `current_call_id` went with its document. The
   member list went too, so the connections to tell come from the call's media, and they are
   told wherever their sockets are (`send_to_connection_routed`).
 - **The other pod.** A delete that reaches the pod not serving the call asks the one serving
@@ -698,7 +698,7 @@ without a seam in production code. What they miss, the reconcile reaps within tw
 
 Each socket has a token bucket for its `media:*` frames: `[meetings] media_frame_burst`
 frames at once (400), refilled at `media_frame_rate` a second (20)
-(`crates/config/src/settings.rs:319`, `:324`; env `ROOMLER__MEETINGS__MEDIA_FRAME_BURST` and
+(`crates/config/src/settings.rs:323`, `:328`; env `ROOMLER__MEETINGS__MEDIA_FRAME_BURST` and
 `…_RATE`; `0` turns the limit off). A frame is counted on the pod that holds the socket, as it
 arrives and before anything is looked up for it (`ws_media.rs:56`), so a frame forwarded to
 the call's owner pod is counted once, where it came in.
@@ -1419,7 +1419,7 @@ says the `ws-handover` verb in its hello (`RpcCap::WsHandover`,
 `crates/remote_control/src/models.rs:1254`), and the server answers after the
 registration with `rc:agent.handover {level}` (`ServerMsg::AgentHandover`,
 `crates/remote_control/src/signaling.rs:2720`; the send, `socket.rs:297`). The level is
-the server's `rc.control_ws_handover` setting (`crates/config/src/settings.rs:1170`), one
+the server's `rc.control_ws_handover` setting (`crates/config/src/settings.rs:1174`), one
 word of `Level` (`crates/remote_control/src/handover.rs:21`):
 
 | The hello says `ws-handover` | `rc.control_ws_handover` | The device is told |

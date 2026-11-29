@@ -1325,7 +1325,7 @@ P3. No device advertises `tunnel-resume` before P3, so until then nothing is kep
 
 | Switch | Where it lives | Default | Off |
 |---|---|---|---|
-| **The window**, `rc.tunnel_resume_secs` (`ROOMLER__RC__TUNNEL_RESUME_SECS`), in seconds | the server's config, read at boot (`crates/config/src/settings.rs:1138`); at most 120 s is announced (`capped_window`, `crates/modules/fleet/src/resume_scope.rs:492`) | 0: nothing is announced or recorded, the sweep does not run, a socket loss ends every session as before, a claim is refused with nothing read, and a device's removal reads nothing | 0, with the roll that restarts the pods |
+| **The window**, `rc.tunnel_resume_secs` (`ROOMLER__RC__TUNNEL_RESUME_SECS`), in seconds | the server's config, read at boot (`crates/config/src/settings.rs:1142`); at most 120 s is announced (`capped_window`, `crates/modules/fleet/src/resume_scope.rs:492`) | 0: nothing is announced or recorded, the sweep does not run, a socket loss ends every session as before, a claim is refused with nothing read, and a device's removal reads nothing | 0, with the roll that restarts the pods |
 | **The resume scope**, FR-138's list (`GET` / `PUT /api/admin/rc-resume-scope`) | `rc_resume_scope` | empty | a `PUT` without the device or org: each connection it covered is told a window of 0, which withdraws it |
 | **The verb** `tunnel-resume` in `AgentCaps.rpc` | the device's hello | not advertised before P3 | a connection without it is never told a window |
 
@@ -2014,7 +2014,7 @@ Today's clients ignore fields they do not know.
 
 | switch | default | off means |
 |---|---|---|
-| `rc.tunnel_instance_id` (`ROOMLER__RC__TUNNEL_INSTANCE_ID`, `crates/config/src/settings.rs:1159`) | on | every request is looked up as an older client's, by `machine_id` alone; no `instance_id` is written and none is refused 400; a request that carried one is answered `keyed_by: machine_id`. A row keyed by an instance id is then not found by the legacy hash, so its client gets a new row at its next enrollment: the switch is for a fault, not a setting to leave off |
+| `rc.tunnel_instance_id` (`ROOMLER__RC__TUNNEL_INSTANCE_ID`, `crates/config/src/settings.rs:1163`) | on | every request is looked up as an older client's, by `machine_id` alone; no `instance_id` is written and none is refused 400; a request that carried one is answered `keyed_by: machine_id`. A row keyed by an instance id is then not found by the legacy hash, so its client gets a new row at its next enrollment: the switch is for a fault, not a setting to leave off |
 
 The tests: the decision's table in `tunnel_enrollment.rs`, and the integration tests from
 `two_installs_with_one_legacy_hash_get_two_rows` on in
@@ -2390,8 +2390,8 @@ Ping of its own every 30 s from its writer, whatever its reader is doing.
 - ⚠️ **A frame that has arrived wins.** The `select!` is `biased` with the deadline
   last, so a client whose frames waited while a handler ran is not ended for the wait.
 - The integration tests run the keepalive at 1 s through `rc.tunnel_ping_every`, a
-  `serde(skip)` field (`crates/config/src/settings.rs:983`), and the send deadline at
-  0.5 s through `rc.tunnel_send_deadline` (`:1178`), another: no environment variable or
+  `serde(skip)` field (`crates/config/src/settings.rs:987`), and the send deadline at
+  0.5 s through `rc.tunnel_send_deadline` (`:1182`), another: no environment variable or
   file can set either, so a deployment always runs 30 s, 90 s and 30 s.
 
 #### Each write has a deadline, and the server's end is bounded (#4649)
