@@ -3642,6 +3642,82 @@ mod tests {
         assert_eq!(Delivery::QueueFull.label(), "queue_full");
     }
 
+    /// A pass's delta that removes node `n`.
+    fn delta(n: u64) -> ServerMsg {
+        ServerMsg::OverlayNetmapDelta {
+            epoch: n,
+            upserts: Vec::new(),
+            removes: vec![ObjectId::new()],
+        }
+    }
+
+    /// One push to tunnel-client node `id`, as a fan-out pass pushes, which
+    /// returns at once.
+    async fn push_now(
+        nodes: &crate::TunnelClientOutbound,
+        id: ObjectId,
+        msg: ServerMsg,
+    ) -> Delivery {
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            push_to_client_node(nodes, &id, msg, true),
+        )
+        .await
+        .expect("the push returns at once")
+    }
+
+    /// #4662 — an overlay push to a tunnel-client node whose queue is full
+    /// returns at once, ends that node's socket, once, and counts as a full
+    /// queue; a later push finds the socket ended, as one to a node with no
+    /// socket here finds none.
+    #[tokio::test]
+    async fn an_overlay_push_to_a_full_tunnel_client_node_ends_that_socket_once() {
+        let id = ObjectId::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let write_side = tokio::spawn(std::future::pending::<()>());
+        let nodes = crate::TunnelClientOutbound::default();
+        nodes.insert(
+            id,
+            crate::tunnel::OriginQueue::tunnel_client(
+                id,
+                tx,
+                crate::tunnel::QueuedBytes::new(usize::MAX),
+                write_side.abort_handle(),
+            ),
+        );
+
+        let mut fanned = FanCount::default();
+        for n in 0..2 {
+            fanned.note(push_now(&nodes, id, delta(n)).await);
+        }
+
+        assert_eq!(
+            fanned,
+            FanCount {
+                sent: 1,
+                not_here: 0,
+                queue_full: 1
+            }
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(5), write_side)
+            .await
+            .expect("the full queue ends the node's socket");
+        assert!(ended.is_err_and(|e| e.is_cancelled()));
+        assert_eq!(push_now(&nodes, id, delta(2)).await, Delivery::NotHere);
+        assert_eq!(
+            push_now(&nodes, ObjectId::new(), delta(3)).await,
+            Delivery::NotHere
+        );
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(ServerMsg::OverlayNetmapDelta { epoch: 0, .. })
+            ),
+            "the first delta is queued"
+        );
+        assert!(rx.try_recv().is_err(), "nothing more is queued");
+    }
+
     /// A node row with just enough shape for `to_netmap_peer`.
     fn node(name: &str, ip: &str) -> OverlayNode {
         let now = bson::DateTime::now();

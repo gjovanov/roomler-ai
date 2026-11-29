@@ -177,6 +177,14 @@ impl QueuedBytes {
     }
 }
 
+#[cfg(test)]
+impl QueuedBytes {
+    /// What the queue holds, in bytes.
+    pub(super) fn held(&self) -> usize {
+        self.held.load(Ordering::Acquire)
+    }
+}
+
 /// The bytes `msg` takes as the text frame the socket carries
 /// ([`text_frame`](super::text_frame)), counted without building it: 0 for a
 /// frame that does not serialise, which the write side skips.
