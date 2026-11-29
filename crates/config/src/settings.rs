@@ -1158,6 +1158,29 @@ pub struct RcSettings {
     /// no level is read as `off`. Env: `ROOMLER__RC__CONTROL_WS_HANDOVER`.
     #[serde(default = "default_control_ws_handover")]
     pub control_ws_handover: String,
+    /// #4649 — a test's send deadline for a tunnel client's socket: how long
+    /// one write to it may take before the socket ends as a lost link. `None`
+    /// everywhere else: a deployment runs the network module's own 30 s
+    /// (`TUNNEL_SEND_DEADLINE`, `crates/modules/network/src/tunnel.rs`), and,
+    /// as for `tunnel_ping_every`, `serde(skip)` keeps this out of the
+    /// environment and every config file. The integration tests set it short.
+    #[serde(skip)]
+    pub tunnel_send_deadline: Option<std::time::Duration>,
+    /// #4600 — a test's period for the server's Ping on a user socket (`/ws`
+    /// with no `role`), which then ends after three periods with no frame from
+    /// the client. `None` everywhere else: a deployment runs core's own 30 s, so
+    /// 90 s (`USER_SOCKET_PING_EVERY`, `crates/core/src/ws/writer.rs`), and, as
+    /// for `tunnel_ping_every`, `serde(skip)` keeps this out of the environment
+    /// and every config file. The integration tests set it short.
+    #[serde(skip)]
+    pub user_socket_ping_every: Option<std::time::Duration>,
+    /// #4657 — a test's send deadline for a user socket: how long one write to
+    /// it may take before the connection ends as a lost link. `None` everywhere
+    /// else: a deployment runs core's own 30 s (`USER_SOCKET_SEND_DEADLINE`,
+    /// `crates/core/src/ws/writer.rs`), and `serde(skip)` keeps this out of the
+    /// environment and every config file. The integration tests set it short.
+    #[serde(skip)]
+    pub user_socket_send_deadline: Option<std::time::Duration>,
 }
 
 fn default_agent_token_ttl_secs() -> u64 {
@@ -1198,6 +1221,9 @@ impl Default for RcSettings {
             gui_worker_read: false,
             tunnel_instance_id: true,
             control_ws_handover: default_control_ws_handover(),
+            tunnel_send_deadline: None,
+            user_socket_ping_every: None,
+            user_socket_send_deadline: None,
         }
     }
 }

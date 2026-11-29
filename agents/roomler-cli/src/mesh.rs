@@ -23,6 +23,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
+use tunnel_core::refusal::Refused;
 
 use crate::config::TunnelConfig;
 use crate::forward::{self, TransportPref};
@@ -382,10 +383,17 @@ async fn get_or_spawn_proxy(
     let cfg = cfg.clone();
     let agent_hex = agent_id.to_hex();
     tokio::spawn(async move {
-        // `run_socks5` reconnects internally (v1.1); it only returns on a fatal
-        // setup error (e.g. a bad config), in which case this agent's proxy is
-        // gone until re-requested.
-        if let Err(e) = forward::run_socks5(cfg, &agent_hex, port, transport).await {
+        // `run_agent_proxy` reconnects internally (v1.1); it only returns on a
+        // fatal setup error (e.g. a bad config) or a refusal that cannot heal
+        // (#4639), in which case this agent's proxy is gone.
+        if let Err(e) = forward::run_agent_proxy(cfg, &agent_hex, port, transport).await {
+            // #4639 — the server refused this tunnel client itself for good:
+            // every device's open would be refused, so the mesh ends as
+            // `roomler socks5 --agent` does. A refused device (`cross_tenant`,
+            // a foreign id named as the SOCKS host) ends its own proxy only.
+            if let Some(Refused::Origin) = tunnel_core::refusal::refused_for_good(&e) {
+                forward::exit_refused(&e, Refused::Origin);
+            }
             warn!(%agent_hex, %e, "per-agent proxy exited");
         }
     });

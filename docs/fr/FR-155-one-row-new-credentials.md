@@ -2,7 +2,9 @@
 
 **Issue:** [#4467](https://github.com/gjovanov/roomler-ai/issues/4467) · **Status:** claimed 2026-11-25; P1a merged
 (#4470), P1b merged (#4517), P1c merged (#4530), P1d merged (#4557), P1e-1 merged (#4565, the work a commit
-starts), P1e-2 in review (#4568, the regional relays), P1f (the switch on, D5) after it. D1–D3, D5 and D6 were decided on 2026-11-25, with two requirements added (Q1, Q2); D4 is open, for P4.
+starts), P1e-2 merged (#4568, the regional relays), P1f (the switch on, D5) after it, P2 merged (#4618), ahead of
+P1f, and P2b in review (#4655). D1–D3, D5 and D6 were decided on 2026-11-25, with two requirements added (Q1, Q2);
+D4 is open, for P4.
 **Builds on:** [FR-43](FR-43-macos-single-enrollment.md) P3c (`sudo roomlerd one-row`),
 [FR-147](FR-147-root-out-of-homes-macos.md) (root's records, the person's child),
 [FR-103](FR-103-device-credentials-renew-themselves.md) (the token generation),
@@ -486,23 +488,45 @@ made.
 `splice_current(kept, root_now)` is a pure function. For each enrollment of `kept` (its primary when it is not
 blank, and each `[[orgs]]` entry) whose identity matches one of `root_now`'s `[[orgs]]` (the server host as
 `host_of` compares it, `one_row.rs:516-523`, the tenant and the agent id), it takes `agent_token`,
-`overlay_wg_secret_key` and `overlay_wg_key_epoch` from root's entry. Everything else in `kept` stays as it is.
+`overlay_wg_secret_key` and `overlay_wg_key_epoch` from root's entry. Everything else in `kept` stays as it is. The
+primary counts when it holds an enrollment, as the conversion moves it, and the first match in root's `[[orgs]]`
+order gives the credentials. A kept file the splice does not change goes back byte for byte; one it changes is
+written again by `config::serialise_over`, which keeps the keys this build does not know where it can, and the
+revert's lines name any it could not keep.
 
-**`--revert`**, holding the lock for its whole run:
+**`--revert`** takes no lock in P2: master has none in the conversion or in `--revert`. P3 adds the one-row lock,
+and from then on the conversion and `--revert` hold it for their whole run.
 
-1. It reads root's current config (`load_root`, `one_row.rs:3848`) before anything changes.
+1. It reads root's current config before anything changes: root's file as bytes, parsed by load's rules
+   (`config::parse_text`), never through `load_root` (`one_row.rs:3848`), which may repair the file. The plan does
+   it (`revert_plan`), so the plan's lines and `--dry-run` say what each half takes, and the digest of the detached
+   run covers it. With a kept config to splice and root's file missing or not parsing, the revert is refused before
+   anything changes.
 2. For each person, it makes the spliced half durable:
-   - a conversion with root's records: when the splice differs, `rekeep` (`one_row.rs:2249`) removes `record.json`,
-     writes the spliced config, and writes `record.json` last with its new sha, so the check in `give_back` holds
-     for the spliced bytes;
-   - a conversion by an earlier release (`config.toml.pre-one-row` in the person's folder): a new child verb,
-     `refresh-legacy`, in the verb table (`one_row_home.rs:15-23`), takes the identity-to-credentials map on stdin,
-     never in argv, and writes the credential fields of the matching enrollments into that file as the person
-     (FR-147: a root step writes nothing in a home).
+   - a conversion with root's records: when the splice differs, root keeps the person's config again in `rekeep`'s
+     order (`one_row.rs:2249`, now through `keep_again`): it removes `record.json`, writes the spliced config, and
+     writes `record.json` last with its new sha, so the check in `give_back` holds for the spliced bytes. The new
+     `record.json` keeps every field but the config's sha256 and length, and the release and time, which name this
+     run. Since P2b root writes the spliced config and that `record.json` in full to `next.json` first, and removes
+     it last ("A `--revert` that stops in its step 2 (P2b)", below). The records of a person whose own process gives
+     no answer are spliced too: they are root's;
+   - a conversion by an earlier release (`config.toml.pre-one-row` in the person's folder): the person's `read`
+     gives that file's bytes too, and a new child verb, `refresh-legacy`, in the verb table
+     (`one_row_home.rs:15-23`), takes root's current credentials for the enrollments whose credentials differ, on
+     stdin, never in argv, and writes the credential fields of the matching enrollments into that file as the
+     person (FR-147: a root step writes nothing in a home). It writes nothing when nothing changes. A file there
+     that the person's own process cannot read refuses the revert before anything changes, with the remedy; one
+     that does not parse goes back as it is.
 3. Then the order it has now: root's kept file over root's config (`one_row.rs:3113-3125`), `give_back` for each
    person (`:2978-3089`), the restart, the bootstrap, and the records removed (from P3 on, `rekey.json` with them).
 
-Step 2 is durable before step 3, so a revert that stops between them resumes with the spliced records.
+Step 2 is durable before step 3, so a revert that stops between them resumes with the spliced records. A failure or
+a stop in step 2 stops the revert there, before root's kept file goes back, and a run again goes on from what is
+kept: since P2b each `next.json` is put in place first, then the splice is planned from root's file as that run reads
+it. One stop was not covered by P2: `keep_again` removes `record.json` before it writes the spliced config and the
+new `record.json`, so a revert that stopped between those writes left a uid folder without `record.json`, and a run
+again removed it as an unfinished Keep although that person's files were converted. P2b closed that before P3
+("A `--revert` that stops in its step 2 (P2b)", below).
 
 **A re-key in flight (P3).** A revert that finds an entry `requested` stops before step 1, names the label, and asks
 to be run again once `Status` reads `current` for it: the splice must carry credentials the server admits, and only
@@ -516,8 +540,90 @@ correctness never rests on the order of steps.
 server. Root's current credentials are, by construction, the working ones.
 
 **The kill switch** `ROOMLERD_ONE_ROW_SPLICE=0` **fails closed.** When a person's kept credentials differ from
-root's current ones, the revert refuses that person with a line that names the label and the administrator's
-remedy, and writes nothing for them. A switch that put the kept credentials back would undo what P2 builds.
+root's current ones, the revert is refused before anything changes, and never puts the kept ones back. Its line
+names each such person with the label, and the administrator's remedy: the revert again, without the switch. It
+refuses the whole revert, not that person alone: once root's kept file goes back, root's file no longer holds that
+half's current credentials, and no later revert could give them. The switch is read as `ROOMLERD_TOKEN_RENEWAL` is
+(`tunnel_core::env::flag`), and it governs `--revert` alone: the undo always splices. A switch that put the kept
+credentials back would undo what P2 builds.
+
+### A `--revert` that stops in its step 2 (P2b)
+
+*This section reads its anchors at `02c4def4a` (P2b's fix, 2026-11-29), in `agents/roomlerd/src/one_row.rs` unless
+named.*
+
+**Goal.** A stop or an error at any point of `--revert`'s step 2, for any person and for either kind of splice,
+leaves a state from which `sudo roomlerd one-row --revert` again gives every person their half with root's current
+credentials, the same as a run that never stopped gives it, and removes nothing a converted person needs.
+
+**What P2 left.** P2 kept a spliced config in `rekeep`'s order: `record.json` removed, then the config, the spliced
+config written, and `record.json` written last. A stop after the first removal and before the last write left the
+person's folder without a `record.json` that parses, and a run again removed it as a Keep that never finished,
+though that person was converted: their home held the blank file, and root's kept file holds none of their
+enrollments.
+
+**A keep in two phases.** At revert time root writes what it keeps next in full before it changes the person's
+folder, and removes it once the folder holds it (`keep_spliced` `:2559-2579`):
+
+| Step | Effect | The folder holds |
+|---|---|---|
+| 1 | `write_root(RootFile::Next { uid })`, create-only: `/etc/roomler/one-row/<uid>/next.json`, the spliced config's text and its new `record.json` (`NextRecord` `:291-303`) | `record.json`, `config.toml`, `next.json` |
+| 2 to 5 | `keep_again` as P2 has it (`:2539-2557`): `record.json` removed, `config.toml` removed, the spliced `config.toml` written, the new `record.json` written | a complete `next.json` throughout |
+| 6 | `remove_root(RootFile::Next { uid })` (`put_next` `:2581-2587`) | the new `record.json` and `config.toml` |
+
+So every point of a keep leaves a `record.json` that parses or a complete `next.json`.
+
+**A run again.** `revert_plan` reads `next.json` first (`:3236-3258`, `next_of` `:3179-3208`). One whose record
+names the folder's uid and whose config has the sha256 and length that record names is a keep an earlier step 2
+began: that person's record is its record, their stored config is its config (`splice_plan` `:3443-3449`), and
+step 2 puts it in place before anything else (`revert` `:3882-3897`), whatever `record.json` says. The splice is
+then planned as P2 plans it, from root's file as the run reads it then: before step 3 root's file still holds every
+moved enrollment, so a credential renewed since the stop is the one given back, and a `next.json` whose credentials
+root's file holds gives no new splice. After step 3 no `next.json` is there, and a run again resumes with what step 2
+made durable, as P2 has it (M3).
+
+A `next.json` that does not parse, is of another format, names another uid, or does not hold the config its record
+names refuses the revert before anything changes, as a `root.json` that does not parse does: it may hold that
+person's config in full, so it stays. Its line asks whether a later release wrote it only where this release cannot
+read it: for the first two. A folder with neither a `record.json` that parses nor a `next.json` is a Keep that never
+finished, removed as before, with #4122's `unfinished_agent`. A conversion never writes `next.json`, so `rekeep` and
+a conversion's unfinished Keep are unchanged.
+
+**Its line** (`step_2_unfinished` `:3849-3860`), for a keep or a put-in-place that does not finish:
+
+> keeping casey's config with root's current credentials did not finish (`<why>`): root holds it complete in
+> /etc/roomler/one-row/501, in config.toml with its record.json or in next.json, and /etc/roomler/config.toml and the
+> config.toml in each person's home are as they were. `sudo roomlerd one-row --revert` again puts next.json in place
+> where it is there, gives each half root's credentials as /etc/roomler/config.toml holds them then, and goes on
+
+A put-in-place's line begins `putting casey's config in place from /etc/roomler/one-row/501/next.json did not
+finish`. Before P2b the keep's line and the `refresh-legacy` line each said that nothing more had changed, which was
+not so once a keep's first removal, or a refresh's write, had run.
+
+**The legacy path** keeps its order. `refresh-legacy` writes `config.toml.pre-one-row` in the person's own process
+through `Fs::write`: a temporary file of its own, `fsync`, `rename`, then an `fsync` of the folder
+(`one_row_home.rs:2065-2089`, `write_temp` `:1939-1952`). A stop leaves that file with the credentials it held or
+with root's current ones, and its line says so (`revert` `:3935-3946`): `casey's config.toml.pre-one-row did not take
+root's current credentials (<why>): their own process writes that file in full or not at all, so it holds the
+credentials it held or root's current ones`, then the same files as they were and the same run again.
+
+**The switch.** `ROOMLERD_ONE_ROW_SPLICE=0` is read in `revert_main` (`:4174-4176`), before `revert` changes anything,
+so a revert that would splice is still refused in full, before anything is put in place. A `next.json` whose
+credentials root's file holds changes no credential, and the switch lets that revert through; a credential root
+renewed since is a splice, and is refused.
+
+**What the plan says.** `--dry-run` and the plan name each `next.json` that goes in place first (`describe_revert`
+`:3658-3665`), and `revert_digest` covers its bytes (`:2206-2209`), so a detached run whose plan reads another
+`next.json` changes nothing and says that the Mac changed after the plan was said. The undo is unchanged.
+
+**The Mac host.** `write_root` (`:4652-4689`, the arm `:4656`) takes `Next { uid }` through the arm that checks
+`/etc/roomler/one-row` and the uid's folder before the write; its temporary file, `fsync` and link are unchanged.
+`remove_records_of` (`:4713-4722`) removes the folder with all it holds, `next.json` included.
+
+**Kill switch:** none of its own. P2's `ROOMLERD_ONE_ROW_SPLICE=0` governs the splice, and P2b changes only the
+order in which root writes the records of a splice it makes. Back-out: the PR reverted.
+
+**Cells:** M22 to M28 below.
 
 ### Macs converted by an earlier release (P4)
 
@@ -550,7 +656,7 @@ A Mac whose root records are all gone does not read as converted (`converted_roo
 
 ### Tests
 
-Each cell fails on master before its PR and passes on it, except M6 and M16, which pass on master too: they pin
+Each cell fails on master before its PR and passes on it, except M6, M16 and M26, which pass on master too: they pin
 what the design rests on. T1's P1b half, T14, T18, T22 and T32 pass on master too. FR-103's check already answers 401 to a
 token of G once the row is at G+1 (run [46001191285](https://github.com/gjovanov/roomler-ai/actions/runs/46001191285),
 at P1b's cells), and T14 and T18 pin that with the switch off nothing changes. T15, T16 and T17 fail on P1b's code,
@@ -623,13 +729,28 @@ under vp9-444" (`:673`), and on Windows in `windows-agent-sessions`, step "Agent
 --lib suite)" (`:2135-2139`). A new module (`credential_rotation::`) runs in the whole-`--lib` steps on Linux and
 Windows, and joins the macOS step's filter (`:1664`) in the same PR.
 
+M1 to M5, and M4's part in the child, fail at P2's cells, before its change, by their assertions in all three lanes
+(run [46181048983](https://github.com/gjovanov/roomler-ai/actions/runs/46181048983): Linux
+[job 141100519778](https://github.com/gjovanov/roomler-ai/actions/runs/46181048983/job/141100519778), macOS
+[job 141100519744](https://github.com/gjovanov/roomler-ai/actions/runs/46181048983/job/141100519744), Windows
+[job 141100519895](https://github.com/gjovanov/roomler-ai/actions/runs/46181048983/job/141100519895)); M6 passes
+there, as on master.
+
+M22 to M25 fail at P2b's cells, before its change, by their assertions in all three lanes (run
+[46233476232](https://github.com/gjovanov/roomler-ai/actions/runs/46233476232): Linux
+[job 141255595868](https://github.com/gjovanov/roomler-ai/actions/runs/46233476232/job/141255595868), macOS
+[job 141255595863](https://github.com/gjovanov/roomler-ai/actions/runs/46233476232/job/141255595863), Windows
+[job 141255595872](https://github.com/gjovanov/roomler-ai/actions/runs/46233476232/job/141255595872)); M26 passes
+there, as on P2's code. M27 and M28 come with the change, since `RootFile::Next` is new in it. These cells stop or
+fail the run at its n-th effect that may change something, through a fault knob in the fake (`Fake::fault_at`).
+
 | # | Cell | Phase | Asserts |
 |---|---|---|---|
 | M1 | `splice_gives_the_restored_half_roots_current_credentials` | P2 | a primary and two `[[orgs]]` entries, one of them not root's (left alone); every other field byte-identical |
 | M2 | `a_revert_gives_each_person_roots_current_credentials` | P2 | root's moved entry differs from the kept one: after the revert, the person's file holds root's credentials, and `rekeep` (`record.json` last) comes before root's kept file is written |
 | M3 | `a_revert_that_stops_after_the_splice_resumes_with_it` | P2 | a failure after `rekeep`, then a second revert: the person gets the spliced credentials |
-| M4 | `a_legacy_revert_refreshes_the_kept_file_before_roots_kept_goes_back` | P2 | a conversion by an earlier release: `refresh-legacy`, with its map on stdin, comes before root's kept file; the child changes only the credential fields of matching identities |
-| M5 | `the_splice_switch_off_refuses_rather_than_restores_other_credentials` | P2 | the switch off with differing credentials: that person is refused with the line, and nothing is written for them |
+| M4 | `a_legacy_revert_refreshes_the_kept_file_before_roots_kept_goes_back` | P2 | a conversion by an earlier release: `refresh-legacy`, with its map on stdin, comes before root's kept file; the child changes only the credential fields of matching identities (its own cell in `one_row_home.rs`'s tests, `refresh_legacy_changes_only_the_credentials_of_the_enrollments_named`) |
+| M5 | `the_splice_switch_off_refuses_rather_than_restores_other_credentials` | P2 | the switch off with differing credentials: the revert is refused before anything changes, its line names the person, the label and the remedy, and nothing is written; with the switch on, the same Mac reverts with root's credentials |
 | M6 | `the_undo_restores_the_credentials_root_holds` | P2 | the verify fails and the undo runs: the person gets the splice of root's file as the undo read it, which is the kept bytes (green on master; it pins the order) |
 | M7 | `a_conversion_records_each_moved_enrollment_before_roots_file` | P3 | two people, each with a primary and an `[[orgs]]` entry: `rekey.json` lists every moved label as `pending`, written before `save_root` |
 | M8 | `an_undone_conversion_leaves_nothing_to_rekey` | P3 | the verify fails and the undo runs: no `rekey.json` remains |
@@ -646,6 +767,13 @@ Windows, and joins the macOS step's filter (`:1664`) in the same PR.
 | M19 | `a_revert_waits_for_a_rekey_in_flight` | P3 | an entry `requested`: the revert writes nothing, names the label and exits with an error. `pending`, `done`, `refused` or `moot`: the revert runs |
 | M20 | `a_mac_converted_earlier_records_its_moved_enrollments_once` | P4 | records exist and `rekey.json` does not: after the clean-run gate, `pending` entries for the moved labels by each identification rule, never the primary. A second start changes nothing |
 | M21 | `the_existing_mac_switch_off_records_nothing` | P4 | the switch off: no `rekey.json` |
+| M22 | `a_revert_stopped_at_any_point_of_its_step_2_is_finished_by_a_run_again` | P2b | two people whose moved enrollments root renewed; a stop, then an error, at each effect of the run in turn, up to the first give-back: the plan read after it removes no folder of theirs and its `--dry-run` writes nothing, and the run again gives each person root's current credentials and the rest of their config as kept, and leaves every file as a run that never stopped leaves it |
+| M23 | `a_run_again_before_roots_kept_file_goes_back_gives_the_credentials_root_holds_then` | P2b | a stop at each effect up to root's kept file, then a newer credential in root's file: the run again gives the newer one |
+| M24 | `the_line_of_a_step_2_that_does_not_finish_says_what_is_left` | P2b | an error at each effect of step 2, in a first run and in a run again after a stop at each effect of the first, and a `refresh-legacy` that refuses, fails after it wrote, or does not start: the line says where root holds the person's config, that root's file and the `config.toml` in each person's home are as they were, and what a run again does; never "nothing more has changed" |
+| M25 | `the_splice_switch_off_after_a_stop_refuses_a_new_splice_and_lets_through_what_was_kept` | P2b | after a stop at each effect, the switch off: a credential root renewed since is refused before anything changes, the line naming the person, the label and the remedy, and the switch on gives it; with root's file as the stop left it, a run that splices nothing goes through and gives root's current credentials |
+| M26 | `a_legacy_revert_stopped_at_any_point_of_its_step_2_is_finished_by_a_run_again` | P2b | a conversion by an earlier release: a stop and an error at each effect up to the first give-back, and a `refresh-legacy` that stops or fails after it wrote: the run again gives root's current credentials and every file as a run that never stopped leaves it (green on P2's code: it pins the order P2b rests on) |
+| M27 | `the_plan_says_the_next_json_it_puts_in_place_first` | P2b | after a stop inside a keep: the plan names the `next.json` that goes in place first, before root's kept file, and the run says it put it in place |
+| M28 | `a_next_json_that_does_not_hold_its_config_refuses_the_revert_and_stays` | P2b | a `next.json` that does not parse, is of another format, names another uid, or does not hold the config its record names, with `record.json` beside it or not: the revert is refused before anything changes, the line names the file, asks whether a later release wrote it only for the first two, and the file stays |
 
 ### Lab cells
 
@@ -674,8 +802,11 @@ read in the field with P3's cells.
 
 ## Phases
 
-Ship order: P1a, P1b, P1c, P1d, P1e, P1f, then P2, P3, P3b, P4 and P5. P2 lands before P3 because a revert must splice
-before any rotation exists; without P3 the splice changes nothing, so P2 is safe alone.
+Ship order: P1a, P1b, P1c, P1d, P1e, P1f, then P2, P2b, P3, P3b, P4 and P5. P2 lands before P3 because a revert must splice
+before any rotation exists; without P3 the splice changes nothing, so P2 is safe alone. P2 ships ahead of P1f
+(2026-11-28, #4618) because it is safe alone, and P1f waits on deployment time: every app pod on P1e for longer than
+a ticket's window, and every regional relay on P1e's relay. P2 still lands before P3. P2b lands before P3 too: from P3
+on, every revert after a re-key splices, so a stop in its step 2 must leave what a run again gives back.
 
 P1c was added on 2026-11-27, between P1b and the hook's phase, which is now P1d. D5, the issue's body and P1a's PR
 call the hook's phase P1c.
@@ -703,9 +834,10 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
 | P1b | Server: each control socket records its generation; the commit ends the agent's sockets below the new generation on every pod (`end_below_generation`), and each pod keeps a floor at registration; T1's second half (the agent socket's upgrade and a DERP dial admit G+1 and refuse G, and a renewal with the token of G after the commit is refused) | the same switch, off by default | MERGED (#4517) |
 | P1c | Server: only the device's current generation holds its Hub entry, on every pod. The registration reads the row after the hello and judges the generation by FR-103's rule; the entry of a higher generation stays; every pod's check ends an entry below its row's generation within N, one period of `rc.presence_sweep_secs`; T15 to T18 | the same switch, off by default: with it off, nothing of P1c runs | MERGED (#4530) |
 | P1d | Server: the core hook `agent_credentials_rotated`, called once after a commit; the network module takes the node offline, ends its DERP registrations below the new generation and queues an FR-40 order (`credential_rotation`, placed once more after a rate-limit refusal); a failure logged, counted (`credential_rotation_hook_failed_total`) and audited (`hook_failed`). Only the device's current generation holds its DERP registration, on every pod: the end through P1b's event and the sync hook `end_below_generation`, the floor, the read at the registration, the registration of a higher generation stays, every pod's check; T4's DERP half, T5, T10, T19 to T23 | the same switch, off by default: with it off, nothing of P1d's DERP half runs, and no commit calls the hook | MERGED (#4557) |
-| P1e | Server, in two PRs. **P1e-1:** the work a commit starts runs in a task of its own to its end, and the route answers after it; an answer asked again waits for that work on every pod, by the task's end or the row's mark (`token_rotation.settled_at`), at most 10 s (`credential_rotation_replay_unsettled_total` past it); T24, T25. **P1e-2:** a DERP ticket carries the generation of the control socket it was minted to; every regional DERP relay admits a registration only at the device's current generation, and ends one below it within one poll plus the push's bound: the commit stores a floor per key where every pod reads it and pushes it to every relay that takes floors before the route answers, every poll pushes the live floors again, a relay merges them by the higher generation and keeps them in a file across a restart, and while a set is live the registration of the higher generation stays; T26 to T32 | the same switch, off by default: with it off, no work starts and a replay is answered at once, and no floor is stored or pushed | P1e-1 MERGED (#4565); P1e-2 in review (#4568) |
+| P1e | Server, in two PRs. **P1e-1:** the work a commit starts runs in a task of its own to its end, and the route answers after it; an answer asked again waits for that work on every pod, by the task's end or the row's mark (`token_rotation.settled_at`), at most 10 s (`credential_rotation_replay_unsettled_total` past it); T24, T25. **P1e-2:** a DERP ticket carries the generation of the control socket it was minted to; every regional DERP relay admits a registration only at the device's current generation, and ends one below it within one poll plus the push's bound: the commit stores a floor per key where every pod reads it and pushes it to every relay that takes floors before the route answers, every poll pushes the live floors again, a relay merges them by the higher generation and keeps them in a file across a restart, and while a set is live the registration of the higher generation stays; T26 to T32 | the same switch, off by default: with it off, no work starts and a replay is answered at once, and no floor is stored or pushed | P1e-1 MERGED (#4565); P1e-2 MERGED (#4568) |
 | P1f | Server: **the switch on by default** (D5), `rc.agent_token_rotation`. Before it: every app pod runs P1e, and has for longer than `DERP_TICKET_TTL` plus `DERP_TICKET_LEEWAY_SECS`, and every regional relay runs P1e's relay (the note above) | `rc.agent_token_rotation` off: 404, fleet-wide | — |
-| P2 | Device: `splice_current` in the undo and `--revert`; the child verb `refresh-legacy` | `ROOMLERD_ONE_ROW_SPLICE=0`, which fails closed | — |
+| P2 | Device: `splice_current` in the undo and `--revert`; the child verb `refresh-legacy` | `ROOMLERD_ONE_ROW_SPLICE=0`, which fails closed | MERGED (#4618) |
+| P2b | Device: a `--revert` that stops in its step 2 leaves what a run again gives back: `next.json` written in full before a person's records change and removed after them, read first by the plan; step 2's lines say what is left | none of its own: P2's `ROOMLERD_ONE_ROW_SPLICE=0` governs the splice; back-out, the PR reverted | in review (#4655) |
 | P3 | Device: `rekey.json`, the one-row lock, the re-key in each moved enrollment's loop (Q1), `Status`'s `credentials`, the conversion's bounded wait and its report; the release notes' line on `--revert`. Before any agent rotates, a daemon's first connection at its new generation holds a ticket of that generation (#4569) | `ROOMLERD_CREDENTIAL_ROTATION=0` | — |
 | P3b | Device: every root-daemon config write takes the one-row lock (D2) | its own PR names it | — |
 | P4 | Device: Macs converted by an earlier release, at start; D4's count | `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` | — |
@@ -739,8 +871,9 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
 - [ ] **AC10**: each phase's switch is proven both ways: P1's by T6 (P1c's parts by T15 to T17 on, and T18 off;
   P1d's DERP half by T19 to T21 on, and T22 off; P1e-1 by T24 and T25 on, and T6's replay off; P1e-2 by T26 to T31
   on, and T32 off), P2's by M5, P3's by F6, P4's by M21.
-- [ ] **AC11**: the test cells above, M6, M16, T14, T18, T22, T32 and T1's P1b half aside, fail on master before their PR,
-  and every cell passes in the lane named.
+- [ ] **AC11**: the test cells above, M6, M16, M26, T14, T18, T22, T32 and T1's P1b half aside, fail on master before
+  their PR, and every cell passes in the lane named. M27 and M28 come with P2b's change, since `RootFile::Next` is new
+  in it.
 - [ ] **AC12** — Docs updated in house style (tables, the commit's sequence as a mermaid diagram, `file:line`
   anchors): `docs/device-credentials.md`'s rotation section, `docs/installation.md`'s one-row Mac (what a
   conversion does to credentials, and `--revert`), `docs/api.md`'s route, this spec's field log, and a row in
@@ -775,6 +908,11 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
   when the request that committed drops: the `first` row, the node Offline, the `credential_rotation` order queued
   and the control event's end on every other pod. An answer asked again, on the pod that committed or on any other,
   is given once that work has ended, and at the latest after 10 s. With the switch off, a replay is answered at once.
+- [ ] **AC20** (P2b, M22 to M28): a stop or an error at any point of `--revert`'s step 2, for any person and either
+  kind of splice, leaves a state from which `--revert` again gives every person their half with root's current
+  credentials, the same as a run that never stopped; no record of a converted person is removed; the line says what
+  is left and what a run again does; and `ROOMLERD_ONE_ROW_SPLICE=0` still refuses a revert that would splice, before
+  anything changes.
 
 ## Decisions
 
