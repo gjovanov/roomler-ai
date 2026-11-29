@@ -67,12 +67,14 @@ use roomlerd::peer::{AgentPeer, l0};
 use roomlerd::rc_overlay::RcOverlay;
 use roomlerd::rc_transport::{self, Policy};
 use tokio::sync::{Mutex, mpsc};
+use tunnel_core::transport::webrtc_dc::Gather;
 use webrtc::api::APIBuilder;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::dtls::cipher_suite::CipherSuiteId;
+use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::RTCPeerConnection;
@@ -683,6 +685,9 @@ async fn controller_peer(net: Arc<Net>) -> Result<Arc<RTCPeerConnection>> {
     let registry = register_default_interceptors(Registry::new(), &mut engine)?;
     let mut setting = SettingEngine::default();
     setting.set_vnet(Some(net));
+    // #4500, #4611 — a vnet's addresses are virtual, but its mDNS socket
+    // would be a real one.
+    setting.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
     ice_timeouts(&mut setting);
     let api = APIBuilder::new()
         .with_media_engine(engine)
@@ -715,6 +720,8 @@ async fn run_cell(cell: Cell) -> Result<Run> {
     let replay_off = cell.replay_off;
     l0::set_setting_engine_hook(Some(Arc::new(move |s: &mut SettingEngine| {
         s.set_vnet(Some(Arc::clone(&agent_net)));
+        // #4500, #4611 — the session's mDNS socket would be real on a vnet too.
+        s.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
         ice_timeouts(s);
         if replay_off {
             s.disable_srtp_replay_protection(true);
@@ -751,6 +758,9 @@ async fn run_cell(cell: Cell) -> Result<Run> {
         mpsc::channel(1).0,
         // FR-135 §7.1 — neither key set: every built-in default.
         roomlerd::media_paths::MediaPaths::default(),
+        // #4611 — the session is on the L0 hook's vnet, with mDNS off: a
+        // loopback filter would leave the vnet no address.
+        Gather::AllInterfaces,
     )
     .await
     .context("AgentPeer::new")?;

@@ -14,6 +14,7 @@ use crate::fixtures::test_app::TestApp;
 use roomlerd::{config::AgentConfig, encode::EncoderPreference, enrollment, signaling};
 use serde_json::{Value, json};
 use std::time::Duration;
+use tunnel_core::transport::webrtc_dc::Gather;
 
 /// A command that prints `hello` on whichever shell the host defaults to.
 /// CI is Linux, the dev box is Windows, and the agent resolves `""` to the
@@ -45,9 +46,11 @@ fn spawn_agent(
         let exec_enabled = cfg.exec_enabled;
         let remote_config_enabled = cfg.remote_config_enabled;
         let _ = signaling::run(
+            // #4611 — every session peer this loop builds gathers on loopback.
             signaling::OrgCtx::primary(roomlerd::token_slot::TokenSlot::new(
                 cfg.agent_token.clone(),
-            )),
+            ))
+            .with_rc_gather(Gather::LoopbackOnly),
             // FR-43 P2b — no GUI-worker delegation in tests: `Off` is not a
             // stub but the real production value on every platform except a
             // macOS daemon supervising a worker, or the worker it supervises.
