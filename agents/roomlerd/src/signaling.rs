@@ -9394,17 +9394,19 @@ mod tests {
     }
 
     /// A QUIC tunnel peer on loopback, as the `TunnelQuicSetup` arm builds
-    /// one, for the map helpers below.
+    /// one, for the map helpers below. On the loopback test socket, so nothing
+    /// it does binds off loopback (#4548).
     fn quic_peer_for(
         sid: bson::oid::ObjectId,
         reap_tx: &crate::tunnel::reap::ReapSender,
     ) -> Arc<crate::tunnel::quic_peer::AgentQuicPeer> {
         Arc::new(
-            crate::tunnel::quic_peer::AgentQuicPeer::setup(
+            crate::tunnel::quic_peer::AgentQuicPeer::setup_with(
                 sid,
                 "tok".to_string(),
                 "127.0.0.1:0".parse().unwrap(),
                 reap_tx.clone(),
+                tunnel_core::transport::quic::QuicSocket::Loopback,
             )
             .expect("quic peer on loopback"),
         )
@@ -9528,7 +9530,7 @@ mod tests {
 
     async fn exit_rig(over_relay: bool) -> ExitRig {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tunnel_core::transport::quic::{self, QuicPeer};
+        use tunnel_core::transport::quic::{self, QuicPeer, QuicSocket};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dst_port = listener.local_addr().unwrap().port();
@@ -9563,8 +9565,12 @@ mod tests {
         } else {
             let peer = quic_peer_for(sid, &reap_tx);
             let addr: std::net::SocketAddr = peer.addrs()[0].parse().unwrap();
-            let client =
-                QuicPeer::client("127.0.0.1:0".parse().unwrap(), peer.cert_fingerprint()).unwrap();
+            let client = QuicPeer::client_with(
+                "127.0.0.1:0".parse().unwrap(),
+                peer.cert_fingerprint(),
+                QuicSocket::Loopback,
+            )
+            .unwrap();
             (peer, client, addr, None)
         };
         let conn = client.connect(addr).await.unwrap();
@@ -9760,10 +9766,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_terminate_that_asks_to_close_closes_the_connection_and_what_runs_on_it() {
         for reason in ["server_terminated", "client_shutdown"] {
             let mut rig = exit_rig(false).await;
@@ -9773,10 +9775,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn terminates_that_do_not_ask_and_a_control_socket_drop_keep_the_connection_open() {
         for reason in ["server_terminated", "client_shutdown"] {
             for field in [None, Some(false)] {
@@ -9798,10 +9796,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_terminate_that_asks_to_close_closes_a_peer_r3_kept() {
         let mut rig = exit_rig(false).await;
         park_quic_peers(&mut rig.map, &rig.tenant, true).await;
@@ -9811,10 +9805,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_terminate_that_asks_to_close_after_one_that_did_not_still_closes() {
         let mut rig = exit_rig(false).await;
         rig.terminate("server_terminated", None);
@@ -9824,10 +9814,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_reap_on_a_live_connection_does_not_close_it() {
         let mut rig = exit_rig(false).await;
         rig.reap_while_up();
@@ -9835,10 +9821,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_terminate_that_asks_to_close_after_a_reap_of_a_live_connection_still_closes() {
         let mut rig = exit_rig(false).await;
         rig.reap_while_up();
@@ -9847,10 +9829,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_reap_of_a_connection_that_ended_stops_its_flows() {
         let mut rig = exit_rig(false).await;
         rig.conn.close(0u32.into(), b"done");
@@ -9861,10 +9839,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_session_end_releases_what_the_exit_held_for_it() {
         for over_relay in [false, true] {
             let mut rig = exit_rig(over_relay).await;

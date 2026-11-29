@@ -657,13 +657,9 @@ mod tests {
     /// `handle_forward_request` has no equivalent test here because its
     /// post-decide path is covered by `peer::tests`.
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn quic_forward_request_accepts_then_pumps_to_dst() {
         use crate::tunnel::quic_peer::AgentQuicPeer;
-        use tunnel_core::transport::quic::{self, QuicPeer};
+        use tunnel_core::transport::quic::{self, QuicPeer, QuicSocket};
 
         // dst: a loopback TCP echo server (echoes whatever it reads,
         // then closes when its peer half-closes).
@@ -680,17 +676,22 @@ mod tests {
         let token = "tok-quic-accept";
         let (reap_tx, _reap_rx) = mpsc::channel(8);
         let agent = Arc::new(
-            AgentQuicPeer::setup(
+            AgentQuicPeer::setup_with(
                 session_id,
                 token.to_string(),
                 "127.0.0.1:0".parse().unwrap(),
                 reap_tx,
+                QuicSocket::Loopback,
             )
             .unwrap(),
         );
         let addr: std::net::SocketAddr = agent.addrs()[0].parse().unwrap();
-        let client =
-            QuicPeer::client("127.0.0.1:0".parse().unwrap(), agent.cert_fingerprint()).unwrap();
+        let client = QuicPeer::client_with(
+            "127.0.0.1:0".parse().unwrap(),
+            agent.cert_fingerprint(),
+            QuicSocket::Loopback,
+        )
+        .unwrap();
         let conn = client.connect(addr).await.unwrap();
         quic::client_authenticate(&conn, token).await.unwrap();
 
