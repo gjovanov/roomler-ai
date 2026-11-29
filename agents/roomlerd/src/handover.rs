@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
-//! FR-22 Part 5, P5a — the control socket's hand-over, in shadow.
+//! FR-22 Part 5 — the control socket's hand-over.
 //!
 //! When the network changes under a control socket, the loop pings it and
 //! gives a silent one two windows of ten seconds before it lets it go
@@ -8,18 +8,29 @@
 //! once and lets the two race: the old socket's first frame, against a wait of
 //! at least two seconds and at least twice the replacement's dial.
 //!
-//! P5a runs that race and acts on none of it. The replacement is closed unused
-//! as soon as its upgrade answers, and one log line per network change says
-//! what the race saw and what the rule would have done ([`Record`]). The
-//! hand-over itself is P5b.
+//! At `shadow` (P5a) the race acts on none of it. The replacement is closed
+//! unused as soon as its upgrade answers, and one log line per network change
+//! says what the race saw and what the rule would have done ([`Record`]).
 //!
-//! Three parts:
+//! At `act` (P5b) a replacement that is ready while the old socket is still
+//! silent at the rule's moment is offered to the loop ([`Handover::offered`]).
+//! The loop looks at its own socket once more, and then either says hello on
+//! the replacement ([`Handover::took`]) or sends it away
+//! ([`Handover::declined`]). After a hand-over the old socket is read for
+//! [`Rule::wrong_within`]: a frame from it says the hand-over was wrong, and
+//! [`Rule::wrong_limit`] of those inside [`Rule::wrong_span`] hold the loop's
+//! hand-overs for [`Rule::hold`]. A loop that is held races as at `shadow`.
+//!
+//! Four parts:
 //! - [`Rule`] and [`Facts`]: the rule, and what one race saw. No clock and no
 //!   socket.
-//! - [`watch`]: one race on the clock. The dial, the old socket's frames and
-//!   its end go in, the facts come out.
+//! - [`race`]: one race on the clock. The dial, the old socket's frames and
+//!   its end go in, the facts come out, and a replacement the rule decides on
+//!   is offered at that moment.
 //! - [`Handover`]: one loop's handle. The loop tells it what it sees and never
-//!   waits on it.
+//!   waits on it, but for the offer of a race that may act.
+//! - [`Replacement`]: the second socket, upgraded and silent, on its way to
+//!   being the loop's next connection or to its goodbye.
 //!
 //! A race runs only where both sides said so: the device's own
 //! `control_ws_handover` key ([`device_level`]) and the word this connection's
@@ -31,34 +42,46 @@
 //! the query form holds the device's credential in its URL (`ws_connect`), so
 //! a record says one word for the error and no more.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use roomler_ai_remote_control::handover::Level;
 use roomler_ai_remote_control::models::RpcCap;
+use roomler_ai_remote_control::signaling::{AgentCloseReason, ServerMsg};
 use roomler_ai_remote_control::ws_close::UNUSED_HANDOVER_PROBE;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::ws_connect::{Dial, Ws};
 
 /// The log line of one race, whole: what a fleet read of `agent_logs` matches.
+///
+/// Every race writes it, one that handed over included (`acted=true`): it is
+/// the one line a read of a fleet of mixed versions matches, so its words stay
+/// as P5a wrote them.
 pub(crate) const RECORD_MSG: &str =
     "control socket hand-over, shadow: what the race at this network change saw (FR-22 P5a)";
 
-/// The most this build does with the device's key. P5b raises it to `act`.
-pub(crate) const DEVICE_CEILING: Level = Level::Shadow;
+/// The log line of a hold, whole: [`Rule::wrong_limit`] hand-overs whose old
+/// socket answered after all, inside [`Rule::wrong_span`].
+pub(crate) const HOLD_MSG: &str = "control socket hand-over, held: old sockets answered after \
+     this loop's hand-overs, so it hands over no more for a while and today's rule decides \
+     (FR-22 P5b)";
+
+/// The most this build does with the device's key: since P5b, `act`.
+pub(crate) const DEVICE_CEILING: Level = Level::Act;
 
 /// The device's own say: its `control_ws_handover` key, as this build reads it.
-/// Unset is `shadow`. `act` reads as `shadow`, the most this build does. A
-/// word that names no level is `off`, so a typo never turns a device on.
+/// Unset is `shadow`: a device hands over only where its own key says `act`.
+/// A word that names no level is `off`, so a typo never turns a device on.
 pub(crate) fn device_level(key: Option<&str>) -> Level {
     match key.map(str::trim) {
         None | Some("") => Level::Shadow,
@@ -79,8 +102,9 @@ pub(crate) fn apply_word(rpc: &mut Vec<String>, on: bool) {
     }
 }
 
-/// The rule's numbers. They are first values: P5b sets them from P5a's
-/// records, which is why a record keeps the raw times beside the verdict.
+/// The rule's numbers. They are first values, and a record keeps the raw
+/// times beside the verdict so that they can be set from the fleet's records:
+/// read P5a's against them before a device's key says `act`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Rule {
     /// The old socket's silence is never read before this.
@@ -110,6 +134,12 @@ pub(crate) struct Rule {
     /// The least time between two races of one loop. The network monitor
     /// already damps its MAJORs, and this does not rest on that.
     pub min_gap: Duration,
+    /// This many wrong hand-overs inside [`Self::wrong_span`] hold the loop's
+    /// hand-overs for [`Self::hold`]: today's rule decides meanwhile, as
+    /// `slowness_treadmill_holds` does for a socket that cycling did not help.
+    pub wrong_limit: usize,
+    pub wrong_span: Duration,
+    pub hold: Duration,
 }
 
 impl Rule {
@@ -122,6 +152,9 @@ impl Rule {
         watch: Duration::from_secs(30),
         pong_grace: Duration::from_secs(5),
         min_gap: Duration::from_secs(60),
+        wrong_limit: 3,
+        wrong_span: Duration::from_secs(600),
+        hold: Duration::from_secs(3600),
     };
 
     /// When the rule decides, for a replacement whose dial took `dial`.
@@ -185,6 +218,15 @@ pub(crate) struct Facts {
     pub pong: Option<Duration>,
     /// The old connection's end, and the exit that ended it.
     pub ended: Option<(Duration, &'static str)>,
+    /// The loop took the replacement: the hand-over, and when. From here on
+    /// `frame` and `pong` are what the old socket said after it.
+    pub took: Option<Duration>,
+    /// The loop sent the offered replacement away, and its word for why.
+    pub declined: Option<&'static str>,
+    /// After a hand-over: the server's goodbye to the replaced connection, or
+    /// its close, reached the old socket. No frame of the old connection's,
+    /// so `frame` does not hold it.
+    pub bye: Option<Duration>,
 }
 
 impl Facts {
@@ -204,8 +246,19 @@ impl Facts {
     /// connection's end settles the race at once, a frame settles it with its
     /// pong or [`Rule::pong_grace`] later, and silence settles it at
     /// [`Rule::watch`].
+    ///
+    /// After a hand-over the old socket is read to the end of the look a
+    /// record takes, [`Rule::wrong_within`] past the rule's moment, and its
+    /// pong ends that look early. The connection's end does not: the
+    /// hand-over is what ended it.
     fn settles_at(&self, rule: &Rule) -> Option<Duration> {
         let (dialled, _) = self.dial?;
+        if self.took.is_some() {
+            return Some(match self.pong {
+                Some(_) => dialled,
+                None => rule.decides_at(dialled) + rule.wrong_within,
+            });
+        }
         Some(match (self.ended, self.frame, self.pong) {
             (Some(_), _, _) | (None, Some(_), Some(_)) => dialled,
             (None, Some(frame), None) => frame + rule.pong_grace,
@@ -226,7 +279,13 @@ impl Facts {
         // By `at`, the old socket had shown life, or its connection was over.
         let spoke_by = |at: Duration| self.frame.is_some_and(|frame| frame <= at);
         let over_by = |at: Duration| self.ended.is_some_and(|(end, _)| end <= at);
-        let handover = decides.filter(|at| *at <= rule.window && !spoke_by(*at) && !over_by(*at));
+        let decided = decides.filter(|at| *at <= rule.window);
+        let handover = match self.took {
+            // A hand-over that was done was decided. The frame and the end
+            // these facts hold are what came of it.
+            Some(_) => decided,
+            None => decided.filter(|at| !spoke_by(*at) && !over_by(*at)),
+        };
         let wrong = handover.map(|at| {
             self.frame
                 .is_some_and(|frame| frame.saturating_sub(at) <= rule.wrong_within)
@@ -253,6 +312,9 @@ impl Facts {
             handover: handover.is_some(),
             at_ms: decides.map(millis),
             wrong,
+            acted: self.took.is_some(),
+            why: None,
+            bye_ms: self.bye.map(millis),
         }
     }
 }
@@ -284,8 +346,25 @@ pub(crate) struct Record {
     pub handover: bool,
     /// When the rule looked: the later of two seconds and twice `T`.
     pub at_ms: Option<u64>,
-    /// A hand-over the old socket answered after: it worked after all.
+    /// A hand-over the old socket answered after: it worked after all. The
+    /// same look for a hand-over that was done and for one that was not: a
+    /// frame inside [`Rule::wrong_within`] of the rule's moment.
     pub wrong: Option<bool>,
+    /// The replacement took over (P5b). Then `old`, `answer_ms` and `pong_ms`
+    /// are what the old socket said after it, and `exit` is `handover`.
+    pub acted: bool,
+    /// Why a race at `act` whose rule decided for a hand-over did none:
+    /// `held` (the loop's hand-overs are held), `no_window` (the connection
+    /// keeps no session through its loss), `answered` (the old socket spoke
+    /// between the rule's look and the loop's), `token` (the device's token
+    /// changed after the dial), `ended` (the connection ended first) or
+    /// `untaken` (the loop never came for the replacement).
+    pub why: Option<&'static str>,
+    /// After a hand-over that was done: when the server's goodbye to the
+    /// replaced connection reached the old socket, counted from the probe.
+    /// It is told apart from an answer and not counted as one: the path
+    /// still delivers to this device, which says nothing about the way up.
+    pub bye_ms: Option<u64>,
 }
 
 impl Record {
@@ -307,6 +386,9 @@ impl Record {
             handover = self.handover,
             at_ms = self.at_ms,
             wrong = self.wrong,
+            acted = self.acted,
+            why = self.why,
+            bye_ms = self.bye_ms,
             "{}",
             RECORD_MSG
         );
@@ -320,6 +402,13 @@ pub(crate) enum Seen {
     Frame { at: Instant, pong: bool },
     /// The old connection ended, by this exit.
     Ended { at: Instant, how: &'static str },
+    /// The loop took the replacement the race offered: the hand-over.
+    Took { at: Instant },
+    /// The loop sent the offered replacement away, and why.
+    Declined { why: &'static str },
+    /// After a hand-over: the server's goodbye to the replaced connection, or
+    /// its close, reached the old socket.
+    Bye { at: Instant },
 }
 
 /// The exit of a connection whose loop is gone: its process is stopping.
@@ -328,45 +417,118 @@ const LOOP_GONE: &str = "loop_gone";
 /// The exit of a connection that ended without naming one (a `?` way out).
 const UNNAMED: &str = "unnamed";
 
+/// A second socket that may end up not being used. Sending it away says the
+/// goodbye the server reads as exactly that ([`UNUSED_HANDOVER_PROBE`]).
+pub(crate) trait Spare: Send + 'static {
+    fn unused(self);
+}
+
 /// One race on the clock, from the probe at `started` until there is nothing
 /// more to learn ([`Facts::settles_at`]). `dial` is the replacement's dial
 /// and is cut at [`Rule::dial_budget`]. `seen` is what the loop tells of the
 /// old socket.
-pub(crate) async fn watch<D>(
+///
+/// A dial that keeps its socket (`Some`) is one that may hand over. The socket
+/// waits here for the rule's moment ([`Rule::decides_at`]) and is given to
+/// `offer` then, with that moment, if the old socket has said nothing and its
+/// connection has not ended. A frame or an end before the moment, or a moment
+/// past [`Rule::window`], sends it away unused at once: the old socket kept
+/// its place, or today's rule decides.
+///
+/// What the loop has told is read before the clock, so a frame the loop saw
+/// at the rule's moment is a frame.
+pub(crate) async fn race<D, S>(
     rule: Rule,
     started: Instant,
     dial: D,
     mut seen: mpsc::Receiver<Seen>,
+    mut offer: impl FnMut(S, Duration),
 ) -> Facts
 where
-    D: Future<Output = Dialled>,
+    D: Future<Output = (Dialled, Option<S>)>,
+    S: Spare,
 {
     let since = |at: Instant| at.saturating_duration_since(started);
     let mut facts = Facts::default();
     let dial = tokio::time::timeout_at(started + rule.dial_budget, dial);
     tokio::pin!(dial);
     let mut listening = true;
+    // A kept replacement, and the rule's moment for it.
+    let mut spare: Option<(S, Duration)> = None;
     loop {
         let settles = facts.settles_at(&rule).map(|at| started + at);
         if settles.is_some_and(|at| Instant::now() >= at) {
+            if let Some((socket, _)) = spare.take() {
+                socket.unused();
+            }
             return facts;
         }
+        let decides = spare.as_ref().map(|(_, at)| started + *at);
         tokio::select! {
-            dialled = &mut dial, if facts.dial.is_none() => {
-                let how = dialled.unwrap_or(Dialled::TimedOut);
-                facts.dial = Some((since(Instant::now()), how));
-            }
-            told = seen.recv(), if listening => match told {
-                Some(Seen::Frame { at, pong }) => facts.saw_frame(since(at), pong),
-                Some(Seen::Ended { at, how }) => facts.saw_end(since(at), how),
-                None => {
-                    listening = false;
-                    facts.saw_end(since(Instant::now()), LOOP_GONE);
+            biased;
+            told = seen.recv(), if listening => {
+                match told {
+                    Some(Seen::Frame { at, pong }) => facts.saw_frame(since(at), pong),
+                    Some(Seen::Ended { at, how }) => facts.saw_end(since(at), how),
+                    Some(Seen::Took { at }) => {
+                        facts.took.get_or_insert(since(at));
+                    }
+                    Some(Seen::Declined { why }) => {
+                        facts.declined.get_or_insert(why);
+                    }
+                    Some(Seen::Bye { at }) => {
+                        facts.bye.get_or_insert(since(at));
+                    }
+                    None => {
+                        listening = false;
+                        facts.saw_end(since(Instant::now()), LOOP_GONE);
+                    }
                 }
-            },
+                // The old socket spoke, or its connection is over, before the
+                // rule's moment: the replacement goes unused. (A take, a no
+                // and a goodbye are told only once it was offered.)
+                if let Some((socket, _)) = spare.take() {
+                    socket.unused();
+                }
+            }
+            dialled = &mut dial, if facts.dial.is_none() => {
+                let (how, socket) = dialled.unwrap_or((Dialled::TimedOut, None));
+                let at = since(Instant::now());
+                facts.dial = Some((at, how));
+                if let Some(socket) = socket {
+                    let decides = rule.decides_at(at);
+                    let quiet = facts.frame.is_none() && facts.ended.is_none();
+                    if how == Dialled::Ready && decides <= rule.window && quiet {
+                        spare = Some((socket, decides));
+                    } else {
+                        socket.unused();
+                    }
+                }
+            }
+            _ = until(decides), if spare.is_some() => {
+                if let Some((socket, at)) = spare.take() {
+                    offer(socket, at);
+                }
+            }
             _ = until(settles) => {}
         }
     }
+}
+
+/// A race that may not act: its dial keeps no socket. What P5a ran, and what
+/// the tests of the facts run.
+#[cfg(test)]
+pub(crate) async fn watch<D>(
+    rule: Rule,
+    started: Instant,
+    dial: D,
+    seen: mpsc::Receiver<Seen>,
+) -> Facts
+where
+    D: Future<Output = Dialled>,
+{
+    let dial = async { (dial.await, None::<Replacement>) };
+    race(rule, started, dial, seen, |_, _| {}).await
 }
 
 async fn until(at: Option<Instant>) {
@@ -376,28 +538,85 @@ async fn until(at: Option<Instant>) {
     }
 }
 
+/// The second socket of a race that may hand over: its upgrade has answered
+/// and nothing was said on it. It becomes the loop's next connection
+/// ([`Self::into_parts`]), or it is sent away with the goodbye an unused one
+/// says ([`Spare::unused`]).
+pub(crate) struct Replacement {
+    ws: Ws,
+    /// The token its upgrade carried, and the server accepted.
+    token: String,
+}
+
+impl Replacement {
+    /// The token this socket's upgrade carried. A loop whose token has
+    /// changed since does not take it.
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// The socket, for the connection that starts on it, and its token.
+    pub(crate) fn into_parts(self) -> (Ws, String) {
+        (self.ws, self.token)
+    }
+}
+
+impl Spare for Replacement {
+    fn unused(self) {
+        tokio::spawn(close_unused(self.ws));
+    }
+}
+
+/// Never the token.
+impl std::fmt::Debug for Replacement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Replacement")
+    }
+}
+
 /// The replacement's dial, through the loop's own dial path and up to the
 /// upgrade's answer. No hello is said on it, so the server registers nothing.
-/// It is closed at once, with the reason the server reads as exactly this
+///
+/// `keep` is whether its race may hand over. A dial that may not closes its
+/// socket at once, with the reason the server reads as exactly this
 /// ([`UNUSED_HANDOVER_PROBE`]). The goodbye runs on a task of its own, so the
-/// time this takes is the upgrade's and not the goodbye's.
+/// time this takes is the upgrade's and not the goodbye's. A dial that may
+/// keeps the socket for its race, with `token`, the one the dial carried.
 ///
 /// ⚠️ It touches no credential state. A refusal here is a fact for the record,
 /// and only the loop's own dial marks a token refused or accepted. It carries
 /// the token the way this endpoint's dials carry it now and in no other
 /// ([`crate::ws_connect::dial_as_noted`]): a dial nothing depends on never
 /// moves a token into a URL, and never notes that an endpoint needs it there.
+/// So a path that now drops the header fails this dial, nothing is handed
+/// over, and the loop's own dial finds the query form as it always did.
 /// A failed dial asks the address cache to look again, as every failed dial
 /// does, and the remembered address stays until a lookup finds another.
-pub(crate) async fn dial_unused(dial: Dial, budget: Duration) -> Dialled {
+pub(crate) async fn dial_replacement(
+    dial: Dial,
+    token: String,
+    budget: Duration,
+    keep: bool,
+) -> (Dialled, Option<Replacement>) {
     match crate::ws_connect::dial_as_noted(&dial, budget).await {
         Ok(Ok((ws, _answer))) => {
-            tokio::spawn(close_unused(ws));
-            Dialled::Ready
+            let socket = Replacement { ws, token };
+            if keep {
+                (Dialled::Ready, Some(socket))
+            } else {
+                socket.unused();
+                (Dialled::Ready, None)
+            }
         }
-        Ok(Err(e)) => Dialled::failed(&e),
-        Err(_) => Dialled::TimedOut,
+        Ok(Err(e)) => (Dialled::failed(&e), None),
+        Err(_) => (Dialled::TimedOut, None),
     }
+}
+
+/// A dial that keeps nothing: what a race at `shadow` runs.
+#[cfg(test)]
+pub(crate) async fn dial_unused(dial: Dial, budget: Duration) -> Dialled {
+    dial_replacement(dial, String::new(), budget, false).await.0
 }
 
 /// How long an unused replacement's goodbye may take.
@@ -423,31 +642,153 @@ async fn close_unused(mut ws: Ws) {
     }
 }
 
-/// What a race is ever told: its first frame, its first pong and its end. One
-/// place to spare.
-const SEEN_CAP: usize = 4;
+/// What a frame on the old socket says, after a hand-over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum After {
+    /// A pong that answers the probe's ping, or a later one: the old socket
+    /// carried our ping up and its answer down.
+    Pong,
+    /// The server's goodbye to the connection the replacement's hello
+    /// replaced, or the close that follows it. The hand-over itself caused
+    /// it, so it is no answer of the old connection's, and no race at
+    /// `shadow` ever sees one. It says that the path still delivers to this
+    /// device and nothing about the way up, and a route that moved under a
+    /// socket can leave it exactly so. It is told apart and not counted.
+    Bye,
+    /// Any other frame: what the rule reads as life.
+    Frame,
+}
+
+fn after(frame: &tungstenite::Message, ping: u64) -> After {
+    use tungstenite::Message;
+    match frame {
+        Message::Pong(payload)
+            if crate::signaling::pong_stamp(payload).is_some_and(|stamp| stamp >= ping) =>
+        {
+            After::Pong
+        }
+        Message::Close(_) => After::Bye,
+        Message::Text(text) if is_replaced_goodbye(text.as_str()) => After::Bye,
+        _ => After::Frame,
+    }
+}
+
+/// `rc:goodbye` with the reason a server gives the connection a newer hello
+/// of the same device replaced.
+fn is_replaced_goodbye(text: &str) -> bool {
+    matches!(
+        serde_json::from_str::<ServerMsg>(text),
+        Ok(ServerMsg::Goodbye {
+            reason: AgentCloseReason::ReplacedByNewerConnection,
+            ..
+        })
+    )
+}
+
+/// After a hand-over: read the old socket until `until`, and tell the race
+/// what it says. Its first frame, its pong and the server's goodbye are each
+/// told once. A pong ends the look, since there is nothing more to learn, and
+/// so does the socket's end or its error, which are no frame. The socket is
+/// dropped here, which closes it. The server closed its own end when the
+/// replacement's hello replaced the connection.
+///
+/// ⚠️ Nothing read here is acted on. The loop gave this connection up, and
+/// the server registered the device again on the replacement.
+async fn look_after<St>(mut old: St, ping: u64, until: Instant, seen: mpsc::Sender<Seen>)
+where
+    St: Stream<Item = Result<tungstenite::Message, tungstenite::Error>> + Unpin,
+{
+    let (mut frame, mut bye) = (false, false);
+    while let Ok(Some(Ok(message))) = tokio::time::timeout_at(until, old.next()).await {
+        let at = Instant::now();
+        let kind = after(&message, ping);
+        let told = match kind {
+            After::Pong => Some(Seen::Frame { at, pong: true }),
+            After::Frame if !frame => {
+                frame = true;
+                Some(Seen::Frame { at, pong: false })
+            }
+            After::Bye if !bye => {
+                bye = true;
+                Some(Seen::Bye { at })
+            }
+            After::Frame | After::Bye => None,
+        };
+        if let Some(told) = told
+            && seen.send(told).await.is_err()
+        {
+            return;
+        }
+        if kind == After::Pong {
+            return;
+        }
+    }
+}
+
+/// What a race is ever told: its first frame and its first pong, its end, the
+/// loop's take of what it offered or its no, and after a hand-over the old
+/// socket's first frame, its pong and the server's goodbye. Places to spare.
+const SEEN_CAP: usize = 8;
+
+/// A replacement its race offers the loop, at the rule's moment: its upgrade
+/// answered, and the old socket has said nothing since the probe. The loop
+/// looks at its own socket once more, and then takes the replacement
+/// ([`Handover::took`]) or sends it away ([`Handover::declined`]).
+pub(crate) struct Offer<S> {
+    race: u64,
+    socket: S,
+    /// The ear of the race that offers it.
+    seen: mpsc::Sender<Seen>,
+    /// The stamp of the ping the loop sent at that race's probe.
+    ping: u64,
+    /// After a hand-over the old socket is read until this: the rule's moment
+    /// and [`Rule::wrong_within`], which is the look a record at `shadow`
+    /// takes as well.
+    look_until: Instant,
+}
+
+impl<S> Offer<S> {
+    /// The replacement on offer.
+    pub(crate) fn socket(&self) -> &S {
+        &self.socket
+    }
+}
 
 /// One control loop's handle on the hand-over. It clones as cheaply as the
 /// `OrgCtx` that carries it, and every clone is the same loop's.
 ///
-/// The loop calls it and never waits on it. Each call takes a lock for a few
-/// instructions, and [`Self::frame`] takes none while no race is listening.
-#[derive(Clone)]
-pub(crate) struct Handover(Arc<Shared>);
+/// The loop calls it and never waits on it, but for [`Self::offered`], which
+/// it waits on only while [`Self::may_offer`] says a race may hand over. Each
+/// call takes a lock for a few instructions, and [`Self::frame`] takes none
+/// while no race is listening.
+pub(crate) struct Handover<S = Replacement>(Arc<Shared<S>>);
 
-struct Shared {
+// Written out: a derive would ask that the replacement clones.
+impl<S> Clone for Handover<S> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+struct Shared<S> {
     /// A loop that speaks to no fleet server: the stand-in control plane.
     never: bool,
     /// A race is waiting for the old socket's frames. [`Handover::frame`]
     /// reads this on every frame, so the lock is taken only while one is.
     listening: AtomicBool,
-    state: Mutex<State>,
+    /// A race that may hand over is running. The loop reads this before each
+    /// of its waits, and it is false but for the seconds after a network
+    /// change on a device and a server that both say `act`.
+    may_offer: AtomicBool,
+    /// An offer was put into [`State::offer`].
+    offer_news: Notify,
+    state: Mutex<State<S>>,
     /// A test's eyes: every record, as it was logged.
     #[cfg(test)]
     records: Mutex<Vec<Record>>,
 }
 
-struct State {
+struct State<S> {
     /// What this connection's server said. `Off` from the connection's start
     /// until the server says otherwise, and again from its end.
     server: Level,
@@ -458,6 +799,42 @@ struct State {
     race: Option<Race>,
     races: u64,
     last: Option<Instant>,
+    /// What the running race offers, until the loop comes for it. The old
+    /// socket's first frame, the connection's end and the race's own end each
+    /// take it back.
+    offer: Option<Offer<S>>,
+    /// When this loop's wrong hand-overs were found, [`Rule::wrong_span`] back.
+    wrongs: VecDeque<Instant>,
+    /// This loop hands over no more before this. In memory only: a daemon
+    /// that restarts starts with no hold and no count.
+    held_until: Option<Instant>,
+}
+
+impl<S> State<S> {
+    /// One more wrong hand-over, found at `now`. True when it starts a hold.
+    fn wrong_at(&mut self, now: Instant, rule: &Rule) -> bool {
+        self.wrongs.push_back(now);
+        let old = |first: &Instant| now.saturating_duration_since(*first) > rule.wrong_span;
+        while self.wrongs.front().is_some_and(old) {
+            self.wrongs.pop_front();
+        }
+        if self.wrongs.len() < rule.wrong_limit {
+            return false;
+        }
+        self.wrongs.clear();
+        self.held_until = Some(now + rule.hold);
+        true
+    }
+
+    /// Whether the loop's hand-overs are held at `now`. A hold that is over
+    /// is forgotten here.
+    fn held_at(&mut self, now: Instant) -> bool {
+        let held = self.held_until.is_some_and(|until| now < until);
+        if !held {
+            self.held_until = None;
+        }
+        held
+    }
 }
 
 struct Race {
@@ -469,7 +846,25 @@ struct Race {
     told_pong: bool,
 }
 
-impl Handover {
+/// Why a race at `act` whose rule decided for a hand-over did none. `stands`
+/// is what stood in its way from the start (`held`, `no_window`), `unstored`
+/// why its offer never reached the loop.
+fn why_not(
+    stands: Option<&'static str>,
+    facts: &Facts,
+    unstored: Option<&'static str>,
+) -> &'static str {
+    stands
+        .or(facts.declined)
+        .or(unstored)
+        .unwrap_or(match (facts.frame, facts.ended) {
+            (Some(_), _) => "answered",
+            (None, Some(_)) => "ended",
+            (None, None) => "untaken",
+        })
+}
+
+impl<S: Spare> Handover<S> {
     pub(crate) fn new() -> Self {
         Self::build(false)
     }
@@ -484,19 +879,24 @@ impl Handover {
         Self(Arc::new(Shared {
             never,
             listening: AtomicBool::new(false),
+            may_offer: AtomicBool::new(false),
+            offer_news: Notify::new(),
             state: Mutex::new(State {
                 server: Level::Off,
                 asked: false,
                 race: None,
                 races: 0,
                 last: None,
+                offer: None,
+                wrongs: VecDeque::new(),
+                held_until: None,
             }),
             #[cfg(test)]
             records: Mutex::new(Vec::new()),
         }))
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
+    fn state(&self) -> MutexGuard<'_, State<S>> {
         self.0.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -546,49 +946,133 @@ impl Handover {
     /// nothing after them. Its pong answers the probe's own ping or a later
     /// one: an earlier keepalive's pong may have been on its way before the
     /// change, so it is a frame and no more.
+    ///
+    /// A frame takes back a replacement the race has offered and the loop has
+    /// not come for: the old socket showed life first.
     pub(crate) fn frame(&self, pong: Option<u64>) {
         if !self.0.listening.load(Ordering::Relaxed) {
             return;
         }
-        let mut state = self.state();
-        let Some(race) = state.race.as_mut() else {
-            self.0.listening.store(false, Ordering::Relaxed);
-            return;
+        let taken_back = {
+            let mut state = self.state();
+            let Some(race) = state.race.as_mut() else {
+                self.0.listening.store(false, Ordering::Relaxed);
+                return;
+            };
+            let pong = pong.is_some_and(|stamp| stamp >= race.ping);
+            if !race.told_frame || (pong && !race.told_pong) {
+                let at = Instant::now();
+                let _ = race.seen.try_send(Seen::Frame { at, pong });
+                race.told_frame = true;
+                race.told_pong |= pong;
+            }
+            if race.told_pong {
+                self.0.listening.store(false, Ordering::Relaxed);
+            }
+            state.offer.take()
         };
-        let pong = pong.is_some_and(|stamp| stamp >= race.ping);
-        if !race.told_frame || (pong && !race.told_pong) {
-            let at = Instant::now();
-            let _ = race.seen.try_send(Seen::Frame { at, pong });
-            race.told_frame = true;
-            race.told_pong |= pong;
-        }
-        if race.told_pong {
-            self.0.listening.store(false, Ordering::Relaxed);
+        if let Some(offer) = taken_back {
+            self.0.may_offer.store(false, Ordering::Relaxed);
+            offer.socket.unused();
         }
     }
 
     /// The loop's connection ended: by the exit `how` names, at that moment,
     /// or with none named. A running race is told and goes on by itself to
-    /// its record. The next connection starts with a server that has said
+    /// its record, and a replacement it offered that the loop did not take is
+    /// sent away. The next connection starts with a server that has said
     /// nothing.
     pub(crate) fn ended(&self, how: Option<(&'static str, Instant)>) {
-        let mut state = self.state();
-        state.server = Level::Off;
-        state.asked = false;
-        self.0.listening.store(false, Ordering::Relaxed);
-        if let Some(race) = state.race.take() {
-            let (how, at) = how.unwrap_or((UNNAMED, Instant::now()));
-            let _ = race.seen.try_send(Seen::Ended { at, how });
+        let taken_back = {
+            let mut state = self.state();
+            state.server = Level::Off;
+            state.asked = false;
+            self.0.listening.store(false, Ordering::Relaxed);
+            self.0.may_offer.store(false, Ordering::Relaxed);
+            if let Some(race) = state.race.take() {
+                let (how, at) = how.unwrap_or((UNNAMED, Instant::now()));
+                let _ = race.seen.try_send(Seen::Ended { at, how });
+            }
+            state.offer.take()
+        };
+        if let Some(offer) = taken_back {
+            offer.socket.unused();
         }
+    }
+
+    /// Whether a race that may hand over is running: the loop waits on
+    /// [`Self::offered`] only then. One atomic read.
+    pub(crate) fn may_offer(&self) -> bool {
+        self.0.may_offer.load(Ordering::Relaxed)
+    }
+
+    /// The running race's offer, when it makes one. Dropping this wait loses
+    /// nothing: the offer stays where it is until the next wait, the old
+    /// socket's first frame, or the end of the connection or of the race.
+    pub(crate) async fn offered(&self) -> Offer<S> {
+        loop {
+            let news = self.0.offer_news.notified();
+            let offer = self.state().offer.take();
+            if let Some(offer) = offer {
+                return offer;
+            }
+            news.await;
+        }
+    }
+
+    /// The loop takes the offered replacement: the hand-over. `old` is the
+    /// socket it gives up, which is read from here on only to learn whether
+    /// it answers after all ([`look_after`]). Returns the replacement, for
+    /// the connection that starts on it.
+    ///
+    /// ⚠️ The loop says no close on `old` and no hello before this returns.
+    /// The server replaces the old connection at the replacement's hello,
+    /// which detaches nothing; a close that arrived first would unregister
+    /// the device and detach its sessions.
+    pub(crate) fn took<St>(&self, offer: Offer<S>, old: St) -> S
+    where
+        St: Stream<Item = Result<tungstenite::Message, tungstenite::Error>>,
+        St: Unpin + Send + 'static,
+    {
+        self.0.may_offer.store(false, Ordering::Relaxed);
+        let Offer {
+            socket,
+            seen,
+            ping,
+            look_until,
+            ..
+        } = offer;
+        if seen.try_send(Seen::Took { at: Instant::now() }).is_ok() {
+            tokio::spawn(look_after(old, ping, look_until, seen));
+        } else {
+            warn!(
+                "control socket hand-over: the race was over before its replacement took \
+                 over, so its record does not hold this hand-over and the old socket is not \
+                 read"
+            );
+        }
+        socket
+    }
+
+    /// The loop sends the offered replacement away, and says why in one word
+    /// for the race's record.
+    pub(crate) fn declined(&self, offer: Offer<S>, why: &'static str) {
+        self.0.may_offer.store(false, Ordering::Relaxed);
+        let _ = offer.seen.try_send(Seen::Declined { why });
+        offer.socket.unused();
     }
 
     /// The loop pinged its socket after a MAJOR network change. Where the
     /// device's key and this connection's server both say `shadow` or more, a
-    /// race starts: `dial` makes the replacement's dial, given its budget.
-    /// `keeps` is whether this connection keeps its sessions through its loss
-    /// (FR-138: its server's window is open now), which is where P5b will
-    /// act. `ping` is the stamp of the ping the loop just sent: the race's
+    /// race starts: `dial` makes the replacement's dial, given its budget and
+    /// whether to keep its socket. `keeps` is whether this connection keeps
+    /// its sessions through its loss (FR-138: its server's window is open
+    /// now). `ping` is the stamp of the ping the loop just sent: the race's
     /// pong is the one that answers it, or a later one ([`Self::frame`]).
+    ///
+    /// The race may hand over where both say `act`, the connection keeps its
+    /// sessions, and the loop's hand-overs are not held. Anywhere else its
+    /// dial keeps no socket, and the race is the one `shadow` runs.
     ///
     /// One race at a time for a loop, and [`Rule::min_gap`] between two starts.
     pub(crate) fn probe<D>(
@@ -597,9 +1081,9 @@ impl Handover {
         keeps: bool,
         ping: u64,
         org: &str,
-        dial: impl FnOnce(Duration) -> D,
+        dial: impl FnOnce(Duration, bool) -> D,
     ) where
-        D: Future<Output = Dialled> + Send + 'static,
+        D: Future<Output = (Dialled, Option<S>)> + Send + 'static,
     {
         self.probe_under(Rule::FIRST, device, keeps, ping, org, dial);
     }
@@ -611,15 +1095,15 @@ impl Handover {
         keeps: bool,
         ping: u64,
         org: &str,
-        dial: impl FnOnce(Duration) -> D,
+        dial: impl FnOnce(Duration, bool) -> D,
     ) where
-        D: Future<Output = Dialled> + Send + 'static,
+        D: Future<Output = (Dialled, Option<S>)> + Send + 'static,
     {
         if self.0.never {
             return;
         }
         let started = Instant::now();
-        let (id, seen, level) = {
+        let (id, seen, level, stands) = {
             let mut state = self.state();
             let level = device.both(state.server);
             if level < Level::Shadow {
@@ -641,6 +1125,16 @@ impl Handover {
                 );
                 return;
             }
+            // What stands in a hand-over's way from the start, at `act`.
+            let stands = if level < Level::Act {
+                None
+            } else if state.held_at(started) {
+                Some("held")
+            } else if !keeps {
+                Some("no_window")
+            } else {
+                None
+            };
             let (tell, seen) = mpsc::channel(SEEN_CAP);
             state.races += 1;
             state.last = Some(started);
@@ -653,39 +1147,129 @@ impl Handover {
                 told_pong: false,
             });
             self.0.listening.store(true, Ordering::Relaxed);
-            (id, seen, level)
+            (id, seen, level, stands)
         };
-        let dial = dial(rule.dial_budget);
+        let may = level >= Level::Act && stands.is_none();
+        self.0.may_offer.store(may, Ordering::Relaxed);
+        let dial = dial(rule.dial_budget, may);
         // Weak, so a loop that is gone ends its race: the queue closes.
         let shared = Arc::downgrade(&self.0);
         let org = org.to_string();
         tokio::spawn(async move {
-            let facts = watch(rule, started, dial, seen).await;
-            let record = facts.record(&rule);
+            // Why an offer never reached the loop.
+            let mut unstored = None;
+            let offer = |socket: S, at: Duration| match Weak::upgrade(&shared) {
+                Some(shared) => {
+                    let until = started + at + rule.wrong_within;
+                    unstored = Handover(shared).offer(id, socket, ping, until).err();
+                }
+                None => socket.unused(),
+            };
+            let facts = race(rule, started, dial, seen, offer).await;
+            // An offer the loop never came for goes back before the record
+            // says so. A loop that took it out a moment ago and takes over
+            // now finds the race gone, and says that itself ([`Self::took`]).
+            let loop_ = Weak::upgrade(&shared).map(Handover);
+            if let Some(offer) = loop_.as_ref().and_then(|loop_| loop_.withdraw(id)) {
+                offer.socket.unused();
+            }
+            let mut record = facts.record(&rule);
+            if level >= Level::Act && record.handover && !record.acted {
+                record.why = Some(why_not(stands, &facts, unstored));
+            }
             record.log(&org, level, keeps);
-            if let Some(shared) = Weak::upgrade(&shared) {
-                Handover(shared).finished(id, record);
+            if let Some(loop_) = loop_ {
+                loop_.finished(id, &rule, &org, &record);
             }
         });
     }
 
+    /// The race `id` offers the loop its replacement. Refused, with the word
+    /// for the record, when the old socket has spoken or the connection has
+    /// ended since the race last looked; the replacement is sent away then.
+    fn offer(
+        &self,
+        id: u64,
+        socket: S,
+        ping: u64,
+        look_until: Instant,
+    ) -> Result<(), &'static str> {
+        let refused = {
+            let mut state = self.state();
+            let ear = match state.race.as_ref() {
+                Some(race) if race.id == id && !race.told_frame => Ok(race.seen.clone()),
+                Some(race) if race.id == id => Err("answered"),
+                _ => Err("ended"),
+            };
+            match ear {
+                Ok(seen) => {
+                    state.offer = Some(Offer {
+                        race: id,
+                        socket,
+                        seen,
+                        ping,
+                        look_until,
+                    });
+                    None
+                }
+                Err(why) => Some((socket, why)),
+            }
+        };
+        match refused {
+            None => {
+                self.0.offer_news.notify_one();
+                Ok(())
+            }
+            Some((socket, why)) => {
+                socket.unused();
+                Err(why)
+            }
+        }
+    }
+
+    /// Take back what the race `id` offered, if the loop has not come for it.
+    fn withdraw(&self, id: u64) -> Option<Offer<S>> {
+        let mut state = self.state();
+        if state.offer.as_ref().is_some_and(|offer| offer.race == id) {
+            state.offer.take()
+        } else {
+            None
+        }
+    }
+
     /// A race is over. Its place is free for the next network change, unless
-    /// the connection's end freed it already.
-    #[cfg_attr(not(test), allow(unused_variables))]
-    fn finished(&self, id: u64, record: Record) {
-        {
+    /// the connection's end freed it already. A hand-over whose old socket
+    /// answered after it is counted here, and the one that fills the count
+    /// holds the loop's hand-overs ([`Rule::wrong_limit`]).
+    fn finished(&self, id: u64, rule: &Rule, org: &str, record: &Record) {
+        let wrong = record.acted && record.wrong == Some(true);
+        let held = {
             let mut state = self.state();
             if state.race.as_ref().is_some_and(|race| race.id == id) {
                 state.race = None;
                 self.0.listening.store(false, Ordering::Relaxed);
             }
+            if state.races == id {
+                self.0.may_offer.store(false, Ordering::Relaxed);
+            }
+            wrong && state.wrong_at(Instant::now(), rule)
+        };
+        if held {
+            warn!(
+                org,
+                limit = rule.wrong_limit,
+                within_s = rule.wrong_span.as_secs(),
+                hold_s = rule.hold.as_secs(),
+                "{}",
+                HOLD_MSG
+            );
         }
         #[cfg(test)]
         self.0
             .records
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .push(record);
+            .push(record.clone());
     }
 
     /// Every record so far, oldest first.
@@ -738,6 +1322,9 @@ mod tests {
         assert!(r.watch >= r.window + r.wrong_within);
         // A race is over before the next one may start.
         assert!(r.min_gap >= r.watch + r.pong_grace);
+        // A hold outlasts the span it counts in, and one wrong hand-over
+        // alone holds nothing.
+        assert!(r.wrong_limit > 1 && r.hold > r.wrong_span);
     }
 
     #[test]
@@ -754,7 +1341,7 @@ mod tests {
             dial: ready(300),
             frame: Some(ms(800)),
             pong: Some(ms(800)),
-            ended: None,
+            ..Facts::default()
         };
         let r = facts.record(&RULE);
         assert!(!r.handover);
@@ -877,7 +1464,7 @@ mod tests {
     }
 
     #[test]
-    fn the_devices_key_reads_shadow_unless_it_says_off() {
+    fn the_devices_key_reads_shadow_unless_it_says_act_or_off() {
         for (key, level) in [
             (None, Level::Shadow),
             (Some(""), Level::Shadow),
@@ -886,8 +1473,8 @@ mod tests {
             (Some(" Shadow "), Level::Shadow),
             (Some("off"), Level::Off),
             (Some("OFF"), Level::Off),
-            // The most this build does.
-            (Some("act"), Level::Shadow),
+            (Some("act"), Level::Act),
+            (Some(" ACT "), Level::Act),
             // A word that names no level turns nothing on.
             (Some("on"), Level::Off),
             (Some("shadowy"), Level::Off),
@@ -967,7 +1554,7 @@ mod tests {
                 dial: ready(400),
                 frame: Some(ms(100)),
                 pong: Some(ms(100)),
-                ended: None,
+                ..Facts::default()
             }
         );
         assert_eq!(started.elapsed(), ms(400));
@@ -1046,21 +1633,46 @@ mod tests {
         assert_eq!(started.elapsed(), secs(1));
     }
 
-    type BoxedDial = Pin<Box<dyn Future<Output = Dialled> + Send>>;
+    /// A replacement that is no socket. It counts the times one was sent away.
+    #[derive(Debug, Clone, Default)]
+    struct Fake(Arc<AtomicUsize>);
+
+    impl Spare for Fake {
+        fn unused(self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A loop whose replacements are no sockets.
+    type Loop = Handover<Fake>;
+
+    type BoxedDial = Pin<Box<dyn Future<Output = (Dialled, Option<Fake>)> + Send>>;
+
+    /// A replacement's dial that is ready `after` the probe. Where its race
+    /// may hand over it keeps a replacement that counts into `away`.
+    fn kept(away: &Arc<AtomicUsize>, after: Duration) -> impl FnOnce(Duration, bool) -> BoxedDial {
+        let away = away.clone();
+        move |_budget, keep| {
+            Box::pin(async move {
+                let how = dial_in(after, Dialled::Ready).await;
+                (how, keep.then_some(Fake(away)))
+            })
+        }
+    }
 
     /// A replacement's dial that counts its starts and is ready 300 ms later.
-    fn counted(starts: &Arc<AtomicUsize>) -> impl FnOnce(Duration) -> BoxedDial {
+    fn counted(starts: &Arc<AtomicUsize>) -> impl FnOnce(Duration, bool) -> BoxedDial {
         let starts = starts.clone();
-        move |_budget| {
+        move |budget, keep| {
             starts.fetch_add(1, Ordering::Relaxed);
-            Box::pin(dial_in(ms(300), Dialled::Ready))
+            kept(&Arc::default(), ms(300))(budget, keep)
         }
     }
 
     /// A loop whose connection is up, whose hello asked, and whose server
     /// said `word`.
-    fn told(word: &str) -> Handover {
-        let loop_ = Handover::new();
+    fn told(word: &str) -> Loop {
+        let loop_ = Loop::new();
         assert!(loop_.began(Level::Shadow));
         loop_.server_said(word, Level::Shadow);
         loop_
@@ -1070,7 +1682,7 @@ mod tests {
     const PING: u64 = 5_000;
 
     /// `probe`, under the first rule, for a connection that keeps its sessions.
-    fn probe(loop_: &Handover, device: Level, starts: &Arc<AtomicUsize>) {
+    fn probe(loop_: &Loop, device: Level, starts: &Arc<AtomicUsize>) {
         loop_.probe_under(RULE, device, true, PING, "primary", counted(starts));
     }
 
@@ -1083,7 +1695,7 @@ mod tests {
     async fn a_race_needs_both_sides_to_say_so() {
         let starts = Arc::new(AtomicUsize::new(0));
         // The server said nothing, which is off.
-        let silent = Handover::new();
+        let silent = Loop::new();
         silent.began(Level::Shadow);
         probe(&silent, Level::Shadow, &starts);
         // The server said off, or a word this build does not know.
@@ -1118,7 +1730,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_level_nobody_asked_for_is_not_stored() {
         let starts = Arc::new(AtomicUsize::new(0));
-        let loop_ = Handover::new();
+        let loop_ = Loop::new();
         assert!(!loop_.began(Level::Off), "a key at off says no verb");
         loop_.server_said("shadow", Level::Off);
         // The key now reads shadow, on the same connection.
@@ -1269,7 +1881,7 @@ mod tests {
 
     #[test]
     fn the_verb_follows_the_devices_key() {
-        let loop_ = Handover::new();
+        let loop_ = Loop::new();
         assert!(!loop_.began(Level::Off));
         assert!(loop_.began(Level::Shadow));
         assert!(loop_.began(Level::Act));
@@ -1278,7 +1890,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stand_in_loop_says_no_verb_and_races_nothing() {
         let starts = Arc::new(AtomicUsize::new(0));
-        let loop_ = Handover::never();
+        let loop_ = Loop::never();
         assert!(!loop_.began(Level::Shadow));
         loop_.server_said("shadow", Level::Shadow);
         probe(&loop_, Level::Shadow, &starts);
@@ -1384,6 +1996,486 @@ mod tests {
         );
     }
 
+    // ─── P5b: a race that may hand over ─────────────────────────────────────
+
+    /// A race that may hand over: both sides say `act` and the connection
+    /// keeps its sessions. Its replacement is ready after 300 ms, and counts
+    /// into `away` if it is sent away.
+    fn probe_act(loop_: &Loop, away: &Arc<AtomicUsize>) {
+        loop_.probe_under(RULE, Level::Act, true, PING, "primary", kept(away, ms(300)));
+    }
+
+    /// The offer of the race `probe_act` started, at the rule's moment.
+    async fn the_offer(loop_: &Loop) -> Offer<Fake> {
+        tokio::time::timeout(secs(3), loop_.offered())
+            .await
+            .expect("the race offers its replacement at the rule's moment")
+    }
+
+    type OldFrame = Result<tungstenite::Message, tungstenite::Error>;
+
+    /// The old socket's read half, and the end a test feeds it from.
+    fn old_socket() -> (
+        futures::channel::mpsc::UnboundedSender<OldFrame>,
+        futures::channel::mpsc::UnboundedReceiver<OldFrame>,
+    ) {
+        futures::channel::mpsc::unbounded()
+    }
+
+    /// The server's goodbye to a connection a newer hello replaced.
+    fn replaced_goodbye() -> tungstenite::Message {
+        let goodbye = ServerMsg::Goodbye {
+            reason: AgentCloseReason::ReplacedByNewerConnection,
+            message: "replaced".into(),
+        };
+        tungstenite::Message::Text(serde_json::to_string(&goodbye).unwrap().into())
+    }
+
+    fn pong(stamp: u64) -> tungstenite::Message {
+        tungstenite::Message::Pong(stamp.to_be_bytes().to_vec().into())
+    }
+
+    fn text(words: &str) -> tungstenite::Message {
+        tungstenite::Message::Text(words.to_string().into())
+    }
+
+    /// A hand-over that was done is read as one whatever followed it, and the
+    /// old socket's answer after it says it was wrong. The server's goodbye
+    /// is no such answer.
+    #[test]
+    fn a_hand_over_that_was_done_is_judged_by_what_the_old_socket_said_after() {
+        let done = Facts {
+            dial: ready(300),
+            took: Some(secs(2)),
+            ended: Some((secs(2), "handover")),
+            ..Facts::default()
+        };
+        let r = done.record(&RULE);
+        assert!(r.handover && r.acted);
+        assert_eq!(
+            (r.wrong, r.old, r.exit, r.why),
+            (Some(false), "ended", Some("handover"), None)
+        );
+        let answered = Facts {
+            frame: Some(secs(9)),
+            ..done
+        }
+        .record(&RULE);
+        assert_eq!((answered.wrong, answered.old), (Some(true), "answered"));
+        let bye = Facts {
+            bye: Some(ms(2400)),
+            ..done
+        }
+        .record(&RULE);
+        assert_eq!(
+            (bye.wrong, bye.old, bye.bye_ms),
+            (Some(false), "ended", Some(2400))
+        );
+        // The look ends with the pong, or fifteen seconds past the rule's
+        // moment. The connection's end does not end it: the hand-over is
+        // what ended the connection.
+        assert_eq!(done.settles_at(&RULE), Some(secs(17)));
+        let ponged = Facts {
+            frame: Some(secs(3)),
+            pong: Some(secs(3)),
+            ..done
+        };
+        assert_eq!(ponged.settles_at(&RULE), Some(ms(300)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_socket_hands_over_to_its_replacement() {
+        let away = Arc::new(AtomicUsize::new(0));
+        let loop_ = told("act");
+        let started = Instant::now();
+        probe_act(&loop_, &away);
+        assert!(loop_.may_offer());
+        // Offered at the rule's moment: two seconds, for a dial of 300 ms.
+        let offer = the_offer(&loop_).await;
+        assert_eq!(started.elapsed(), secs(2));
+        let (_feed, old) = old_socket();
+        let _next: Fake = loop_.took(offer, old);
+        assert!(!loop_.may_offer());
+        loop_.ended(Some(("handover", Instant::now())));
+        // The old socket is read for fifteen seconds past the rule's moment.
+        tokio::time::sleep(RULE.wrong_within - ms(1)).await;
+        assert!(loop_.records().is_empty());
+        tokio::time::sleep(ms(2)).await;
+        let records = loop_.records();
+        assert_eq!(records.len(), 1);
+        let r = &records[0];
+        assert!(r.handover && r.acted);
+        assert_eq!(
+            (r.at_ms, r.wrong, r.why, r.bye_ms),
+            (Some(2000), Some(false), None, None)
+        );
+        assert_eq!(
+            (r.old, r.exit, r.end_ms),
+            ("ended", Some("handover"), Some(2000))
+        );
+        // The replacement was taken, not sent away.
+        assert_eq!(away.load(Ordering::Relaxed), 0);
+    }
+
+    /// A hand-over on `loop_`, done at the rule's moment. Returns the end a
+    /// test feeds the old socket from.
+    async fn hand_over(
+        loop_: &Loop,
+        away: &Arc<AtomicUsize>,
+    ) -> futures::channel::mpsc::UnboundedSender<OldFrame> {
+        probe_act(loop_, away);
+        let offer = the_offer(loop_).await;
+        let (feed, old) = old_socket();
+        let _next: Fake = loop_.took(offer, old);
+        loop_.ended(Some(("handover", Instant::now())));
+        feed
+    }
+
+    /// The pong of the probe's own ping, after the hand-over: the old socket
+    /// carried the ping up and its answer down. The hand-over was wrong, and
+    /// there is nothing more to learn.
+    #[tokio::test(start_paused = true)]
+    async fn the_old_sockets_pong_after_a_hand_over_says_it_was_wrong() {
+        let away = Arc::new(AtomicUsize::new(0));
+        let loop_ = told("act");
+        let feed = hand_over(&loop_, &away).await;
+        tokio::time::sleep(secs(3)).await;
+        feed.unbounded_send(Ok(pong(PING))).unwrap();
+        settle().await;
+        let records = loop_.records();
+        assert_eq!(records.len(), 1, "the pong ends the look");
+        let r = &records[0];
+        assert!(r.handover && r.acted);
+        assert_eq!(
+            (r.old, r.answer_ms, r.pong_ms, r.wrong, r.bye_ms),
+            ("answered", Some(5000), Some(5000), Some(true), None)
+        );
+    }
+
+    /// Any other frame of the old connection's says the same, and the look
+    /// goes on to its end for the pong.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_after_a_hand_over_says_it_was_wrong() {
+        let away = Arc::new(AtomicUsize::new(0));
+        let loop_ = told("act");
+        let feed = hand_over(&loop_, &away).await;
+        tokio::time::sleep(secs(1)).await;
+        // A keepalive's pong from before the change is a frame like any other.
+        feed.unbounded_send(Ok(pong(PING - 1))).unwrap();
+        tokio::time::sleep(RULE.wrong_within).await;
+        let r = &loop_.records()[0];
+        assert!(r.acted);
+        assert_eq!(
+            (r.old, r.answer_ms, r.pong_ms, r.wrong),
+            ("answered", Some(3000), None, Some(true))
+        );
+    }
+
+    /// The server's goodbye to the connection the replacement replaced, and
+    /// the close after it, reach the old socket where the path still delivers
+    /// to the device. The hand-over caused them: they are told apart, and the
+    /// hand-over is not wrong by them.
+    #[tokio::test(start_paused = true)]
+    async fn the_servers_goodbye_after_a_hand_over_is_recorded_and_not_counted() {
+        let away = Arc::new(AtomicUsize::new(0));
+        let loop_ = told("act");
+        let feed = hand_over(&loop_, &away).await;
+        tokio::time::sleep(ms(400)).await;
+        feed.unbounded_send(Ok(replaced_goodbye())).unwrap();
+        feed.unbounded_send(Ok(tungstenite::Message::Close(None)))
+            .unwrap();
+        drop(feed);
+        tokio::time::sleep(RULE.wrong_within).await;
+        let records = loop_.records();
+        assert_eq!(records.len(), 1);
+        let r = &records[0];
+        assert!(r.handover && r.acted);
+        assert_eq!(
+            (r.old, r.answer_ms, r.wrong, r.bye_ms),
+            ("ended", None, Some(false), Some(2400))
+        );
+        assert_eq!(r.exit, Some("handover"));
+    }
+
+    /// The old socket's first frame takes back a replacement the loop has not
+    /// come for: it showed life first.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_before_the_loop_comes_takes_the_offer_back() {
+        let away = Arc::new(AtomicUsize::new(0));
+        let loop_ = told("act");
+        probe_act(&loop_, &away);
+        tokio::time::sleep(secs(2) + ms(1)).await;
+        assert!(loop_.may_offer(), "offered, and waiting for the loop");
+        loop_.frame(None);
+        assert!(!loop_.may_offer());
+        assert_eq!(away.load(Ordering::Relaxed), 1);
+        let none = tokio::time::timeout(ms(10), loop_.offered()).await;
+        assert!(none.is_err(), "nothing is left to take");
+        loop_.frame(Some(PING));
+        settle().await;
+        let r = &loop_.records()[0];
+        assert!(r.handover && !r.acted);
+        assert_eq!((r.why, r.wrong), (Some("answered"), Some(true)));
+    }
+
+    /// The loop's no, and its word, are the record's.
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_the_loop_sends_away_is_recorded_with_its_word() {
+        let away = Arc::new(AtomicUsize::new(0));
+        let loop_ = told("act");
+        probe_act(&loop_, &away);
+        let offer = the_offer(&loop_).await;
+        loop_.declined(offer, "token");
+        assert!(!loop_.may_offer());
+        assert_eq!(away.load(Ordering::Relaxed), 1);
+        tokio::time::sleep(secs(18)).await;
+        loop_.ended(Some(("netchange_probe", Instant::now())));
+        settle().await;
+        let r = &loop_.records()[0];
+        assert!(r.handover && !r.acted);
+        assert_eq!(
+            (r.why, r.wrong, r.exit, r.end_ms),
+            (
+                Some("token"),
+                Some(false),
+                Some("netchange_probe"),
+                Some(20_000)
+            )
+        );
+    }
+
+    /// A connection that keeps no session through its loss hands nothing
+    /// over: its race is the one `shadow` runs, and its record says why. A
+    /// race at `shadow` has no why to give.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_keeps_no_session_races_as_shadow_does() {
+        let away = Arc::new(AtomicUsize::new(0));
+        let acts = told("act");
+        acts.probe_under(
+            RULE,
+            Level::Act,
+            false,
+            PING,
+            "primary",
+            kept(&away, ms(300)),
+        );
+        let shadows = told("act");
+        shadows.probe_under(
+            RULE,
+            Level::Shadow,
+            true,
+            PING,
+            "primary",
+            kept(&away, ms(300)),
+        );
+        assert!(!acts.may_offer() && !shadows.may_offer());
+        tokio::time::sleep(secs(20)).await;
+        for loop_ in [&acts, &shadows] {
+            loop_.ended(Some(("netchange_probe", Instant::now())));
+        }
+        settle().await;
+        let (act, shadow) = (&acts.records()[0], &shadows.records()[0]);
+        assert!(act.handover && !act.acted && shadow.handover && !shadow.acted);
+        assert_eq!((act.why, shadow.why), (Some("no_window"), None));
+        assert_eq!(
+            away.load(Ordering::Relaxed),
+            0,
+            "neither dial kept a socket"
+        );
+    }
+
+    /// A replacement the loop never comes for goes back when its race ends.
+    #[tokio::test(start_paused = true)]
+    async fn an_offer_the_loop_never_takes_goes_back_with_the_race() {
+        let away = Arc::new(AtomicUsize::new(0));
+        let loop_ = told("act");
+        probe_act(&loop_, &away);
+        tokio::time::sleep(RULE.watch + ms(1)).await;
+        assert!(!loop_.may_offer());
+        assert_eq!(away.load(Ordering::Relaxed), 1);
+        let r = &loop_.records()[0];
+        assert!(r.handover && !r.acted);
+        assert_eq!((r.old, r.why), ("silent", Some("untaken")));
+    }
+
+    /// And so does one whose connection ends first, by any exit.
+    #[tokio::test(start_paused = true)]
+    async fn the_connections_end_takes_the_offer_back() {
+        let away = Arc::new(AtomicUsize::new(0));
+        let loop_ = told("act");
+        probe_act(&loop_, &away);
+        tokio::time::sleep(secs(2) + ms(1)).await;
+        loop_.ended(Some(("server_closed", Instant::now())));
+        assert!(!loop_.may_offer());
+        assert_eq!(away.load(Ordering::Relaxed), 1);
+        settle().await;
+        let r = &loop_.records()[0];
+        assert!(r.handover && !r.acted);
+        assert_eq!((r.why, r.exit), (Some("ended"), Some("server_closed")));
+    }
+
+    /// The race's offer is refused where the old socket spoke, or the
+    /// connection ended, between the race's last look and the offer.
+    #[tokio::test(start_paused = true)]
+    async fn an_offer_after_a_frame_or_the_end_is_refused() {
+        let away = Arc::new(AtomicUsize::new(0));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let loop_ = told("shadow");
+        probe(&loop_, Level::Shadow, &starts);
+        let until = Instant::now() + secs(15);
+        loop_.frame(None);
+        let refused = loop_.offer(1, Fake(away.clone()), PING, until);
+        assert_eq!(refused.err(), Some("answered"));
+        loop_.ended(None);
+        let refused = loop_.offer(1, Fake(away.clone()), PING, until);
+        assert_eq!(refused.err(), Some("ended"));
+        assert_eq!(away.load(Ordering::Relaxed), 2);
+    }
+
+    /// Wrong hand-overs count inside ten minutes, and the third holds the
+    /// loop for an hour.
+    #[test]
+    fn three_wrong_hand_overs_inside_ten_minutes_start_a_hold() {
+        let loop_ = Loop::new();
+        let mut state = loop_.state();
+        let t0 = Instant::now();
+        assert!(!state.wrong_at(t0, &RULE));
+        assert!(!state.wrong_at(t0 + secs(300), &RULE));
+        // The first is more than ten minutes old by now: two are counted.
+        assert!(!state.wrong_at(t0 + secs(601), &RULE));
+        assert!(!state.held_at(t0 + secs(601)));
+        assert!(state.wrong_at(t0 + secs(900), &RULE));
+        let held = t0 + secs(900);
+        assert!(state.held_at(held + RULE.hold - ms(1)));
+        assert!(!state.held_at(held + RULE.hold));
+        // The count started again with the hold.
+        assert!(!state.wrong_at(held + secs(1), &RULE));
+        assert!(!state.wrong_at(held + secs(2), &RULE));
+    }
+
+    /// One connection of `loop_` that says `act` on both sides.
+    fn next_connection(loop_: &Loop) {
+        assert!(loop_.began(Level::Act));
+        loop_.server_said("act", Level::Act);
+    }
+
+    /// Three hand-overs whose old socket answered after all, a minute apart:
+    /// the third holds the loop. Its next races hand nothing over and say
+    /// `held`, and after the hold the loop hands over again.
+    #[tokio::test(start_paused = true)]
+    async fn a_loop_whose_hand_overs_were_wrong_is_held_and_then_let_go() {
+        let away = Arc::new(AtomicUsize::new(0));
+        let loop_ = Loop::new();
+        for _ in 0..RULE.wrong_limit {
+            next_connection(&loop_);
+            let feed = hand_over(&loop_, &away).await;
+            tokio::time::sleep(secs(1)).await;
+            feed.unbounded_send(Ok(pong(PING))).unwrap();
+            tokio::time::sleep(RULE.min_gap).await;
+        }
+        let wrong = loop_.records();
+        assert_eq!(wrong.len(), RULE.wrong_limit);
+        assert!(wrong.iter().all(|r| r.acted && r.wrong == Some(true)));
+
+        next_connection(&loop_);
+        probe_act(&loop_, &away);
+        assert!(!loop_.may_offer(), "held");
+        tokio::time::sleep(secs(20)).await;
+        loop_.ended(Some(("netchange_probe", Instant::now())));
+        settle().await;
+        let held = loop_.records().pop().unwrap();
+        assert!(held.handover && !held.acted);
+        assert_eq!(held.why, Some("held"));
+
+        tokio::time::sleep(RULE.hold).await;
+        next_connection(&loop_);
+        probe_act(&loop_, &away);
+        assert!(loop_.may_offer(), "the hold is over");
+        assert_eq!(away.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn after_a_hand_over_the_servers_goodbye_is_told_apart_from_an_answer() {
+        use tungstenite::Message;
+        assert_eq!(after(&pong(PING), PING), After::Pong);
+        assert_eq!(after(&pong(PING + 1), PING), After::Pong);
+        // An earlier keepalive's pong, and one that echoes no stamp of ours.
+        assert_eq!(after(&pong(PING - 1), PING), After::Frame);
+        assert_eq!(
+            after(&Message::Pong(Vec::<u8>::new().into()), PING),
+            After::Frame
+        );
+        assert_eq!(after(&replaced_goodbye(), PING), After::Bye);
+        assert_eq!(after(&Message::Close(None), PING), After::Bye);
+        // Any other goodbye is a frame of the old connection's, and so is
+        // every other text and every binary frame.
+        let deleted = ServerMsg::Goodbye {
+            reason: AgentCloseReason::AgentDeleted,
+            message: "deleted".into(),
+        };
+        let deleted = text(&serde_json::to_string(&deleted).unwrap());
+        assert_eq!(after(&deleted, PING), After::Frame);
+        assert_eq!(after(&text("not json"), PING), After::Frame);
+        assert_eq!(
+            after(&Message::Binary(vec![1u8].into()), PING),
+            After::Frame
+        );
+    }
+
+    /// What a look told, in a word each.
+    fn told_words(seen: &mut mpsc::Receiver<Seen>) -> Vec<&'static str> {
+        let mut words = Vec::new();
+        while let Ok(told) = seen.try_recv() {
+            words.push(match told {
+                Seen::Bye { .. } => "bye",
+                Seen::Frame { pong: true, .. } => "pong",
+                Seen::Frame { pong: false, .. } => "frame",
+                _ => "other",
+            });
+        }
+        words
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_look_after_tells_each_thing_once_and_ends_with_the_pong() {
+        let (tell, mut seen) = mpsc::channel(SEEN_CAP);
+        let (feed, old) = old_socket();
+        let frames = [
+            replaced_goodbye(),
+            text("one"),
+            replaced_goodbye(),
+            text("two"),
+            pong(PING - 1),
+            pong(PING),
+            text("after the pong"),
+        ];
+        for frame in frames {
+            feed.unbounded_send(Ok(frame)).unwrap();
+        }
+        look_after(old, PING, Instant::now() + secs(15), tell).await;
+        assert_eq!(told_words(&mut seen), ["bye", "frame", "pong"]);
+    }
+
+    /// A silent socket is read to the deadline and no longer. A socket that
+    /// ends or fails ends the look at once, and neither is a frame.
+    #[tokio::test(start_paused = true)]
+    async fn the_look_after_ends_at_its_deadline_or_with_the_socket() {
+        let started = Instant::now();
+        let (tell, mut seen) = mpsc::channel(SEEN_CAP);
+        let (_silent, old) = old_socket();
+        look_after(old, PING, started + secs(15), tell.clone()).await;
+        assert_eq!(started.elapsed(), secs(15));
+        let (feed, old) = old_socket();
+        drop(feed);
+        look_after(old, PING, started + secs(60), tell.clone()).await;
+        let (feed, old) = old_socket();
+        feed.unbounded_send(Err(tungstenite::Error::ConnectionClosed))
+            .unwrap();
+        look_after(old, PING, started + secs(60), tell).await;
+        assert_eq!(started.elapsed(), secs(15));
+        assert!(told_words(&mut seen).is_empty());
+    }
+
     /// The names the lines `f` writes can carry, read off their events.
     fn field_names(f: impl FnOnce()) -> Vec<&'static str> {
         use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
@@ -1400,10 +2492,7 @@ mod tests {
             }
         }
         let names = Names::default();
-        // Two dispatchers, never one: with one, a callsite's interest is taken
-        // once for every thread.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(names.clone()), f);
+        roomler_log_capture::with_default(tracing_subscriber::registry().with(names.clone()), f);
         let names = names.0.lock().unwrap();
         names
             .iter()
@@ -1442,6 +2531,9 @@ mod tests {
         let record = Facts::default().record(&RULE);
         let writes = field_names(|| record.log("primary", Level::Shadow, true));
         assert_eq!(reads, writes);
+        // A hold is found by the start of its own line.
+        let hold = named("HOLD_PHRASE").trim_matches('\'');
+        assert!(HOLD_MSG.starts_with(hold), "{hold:?} starts {HOLD_MSG:?}");
         // And the three times it reads a record by are the rule's.
         let ms_of = |name: &str| named(name).parse::<u128>().unwrap();
         assert_eq!(ms_of("WRONG_WITHIN_MS"), RULE.wrong_within.as_millis());

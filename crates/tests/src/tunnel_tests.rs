@@ -57,14 +57,35 @@
 //!   originating agent (its device removed), the teardown's terminate carries
 //!   `close_connection: true`.
 //!
+//! * `a_removal_ends_the_devices_tunnel_sessions_within_its_bound` (#4670) —
+//!   the server ends a removed device's control socket within its bound, and
+//!   the socket's teardown ends every tunnel session the device holds: each
+//!   exit of a session it opened is told `close_connection: true`, and the
+//!   client of a session it is the exit of is told the session ended.
+//!
 //! * `the_exits_frames_reach_its_sessions_client_and_again_after_it_reconnects`
 //!   (#4608) — one frame of each kind the server relays from a session's exit
 //!   reaches the session's client, and again from the exit's next control
 //!   socket after it reconnects within `rc.tunnel_grace_secs`.
 //!
+//! * `a_tunnel_client_that_reads_stays_connected_while_the_exit_relays_to_it`
+//!   (#4662) — a tunnel client's own socket takes a burst of 768 frames from
+//!   a session's exit (256 flows, three frames each), in order, and one frame
+//!   of each relayed kind, and stays connected, its queue still registered.
+//!
 //! * `agent_tunnel_open_cross_tenant_rejected` (P3b-2) — the cross-tenant
 //!   wall holds for an agent origin (a tenant-1 agent must not open a
 //!   tunnel to a tenant-2 agent).
+//!
+//! * `an_open_from_an_agent_origin_whose_row_is_refused_is_answered_origin_revoked`
+//!   (#4639) — step 3b asks fleet's rule for devices about the originating
+//!   device's own row: a row it refuses (quarantined, deleted, or both), written
+//!   while the device is connected, is answered `rc:error` `origin_revoked` with
+//!   the rule's reason, and no session starts.
+//!
+//! * `an_open_from_an_agent_origin_whose_row_is_gone_is_answered_origin_lookup_failed`
+//!   (#4639) — a row that cannot be read, here gone outright, is answered
+//!   `origin_lookup_failed`, which every client retries, and no session starts.
 //!
 //! * `agent_daemon_originated_forward_reaches_target` (P3b-2 PR-C) — the
 //!   DAEMON consumer end-to-end: origin A's REAL signaling loop runs with a
@@ -99,6 +120,7 @@
 use crate::fixtures::test_app::TestApp;
 use crate::tunnel_policy_permission_tests::{Ws as TunnelWs, connect_tunnel_client};
 use futures::{SinkExt, StreamExt};
+use roomler_ai_mod_fleet::hub::REMOVED_CLOSE_WITHIN;
 use roomlerd::config::AgentConfig;
 use roomlerd::encode::EncoderPreference;
 use roomlerd::tunnel::client_mgr::TunnelClientHub;
@@ -1225,6 +1247,124 @@ async fn a_new_open_ends_the_session_it_replaces() {
     );
 }
 
+/// #4662 — a tunnel client that reads stays connected while its session's
+/// exit relays to it. A burst of 768 frames, 256 flows opened at once and each
+/// accepted, half-closed and closed (the flows' part of the burst the queue is
+/// sized for, `OUTBOUND_CAP`), reaches the client in the order the exit sent
+/// it; the socket is then still served, and its queue is still registered for
+/// the session and the overlay; and one frame of each kind the server relays
+/// reaches it too.
+#[tokio::test]
+async fn a_tunnel_client_that_reads_stays_connected_while_the_exit_relays_to_it() {
+    use bson::oid::ObjectId;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("tunnel-client-relays").await;
+    let network = app.state.network();
+    let (exit_id, exit_token) = enroll_agent(&app, &seeded, "mach-relays-exit", "exit").await;
+    let mut exit = connect_agent_ws(&app, &exit_token, "exit").await;
+    wait_agent_online(&app, &seeded, &exit_id).await;
+    let (client_id, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "mach-relays-client", "Reads").await;
+    let mut client = connect_tunnel_client(&app, &token).await;
+    send_frame(
+        &mut client,
+        json!({
+            "t": "rc:tunnel.open",
+            "agent_id": exit_id,
+            "transport": "webrtc-dc-v1",
+        }),
+    )
+    .await;
+    let opened = open_answer(&mut client).await;
+    assert_eq!(opened["t"], "rc:tunnel.opened", "the open opens: {opened}");
+    let session = opened["session_id"]
+        .as_str()
+        .expect("the session's id")
+        .to_owned();
+
+    // The exit relays the burst while the client reads it.
+    let burst: Vec<Value> = (0..256u64)
+        .flat_map(|flow| {
+            [
+                json!({
+                    "t": "rc:tunnel.tcp.accept",
+                    "session_id": session,
+                    "flow_id": flow,
+                    "dc_index": 1,
+                }),
+                json!({
+                    "t": "rc:tunnel.tcp.half_close",
+                    "session_id": session,
+                    "flow_id": flow,
+                    "direction": "dst_to_src",
+                }),
+                json!({
+                    "t": "rc:tunnel.tcp.closed",
+                    "session_id": session,
+                    "flow_id": flow,
+                    "reason": "eof",
+                }),
+            ]
+        })
+        .collect();
+    let sent: Vec<(String, u64)> = burst
+        .iter()
+        .map(|f| {
+            (
+                f["t"].as_str().unwrap().to_owned(),
+                f["flow_id"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let exit_relays = tokio::spawn(async move {
+        for frame in burst {
+            send_frame(&mut exit, frame).await;
+        }
+        exit
+    });
+    let mut read = Vec::new();
+    let until = tokio::time::Instant::now() + Duration::from_secs(30);
+    while read.len() < sent.len() {
+        match tokio::time::timeout_at(until, client.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+                if v["session_id"] == json!(session)
+                    && let (Some(name), Some(flow)) = (v["t"].as_str(), v["flow_id"].as_u64())
+                {
+                    read.push((name.to_owned(), flow));
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            other => panic!(
+                "the burst did not reach the client: {} of {} frames, then {other:?}",
+                read.len(),
+                sent.len()
+            ),
+        }
+    }
+    assert_eq!(
+        read, sent,
+        "every frame reaches the client, in the exit's order"
+    );
+    let mut exit = exit_relays.await.unwrap();
+    served_unrevoked(&mut client)
+        .await
+        .expect("the client's socket is still served");
+    let session_oid = ObjectId::parse_str(&session).unwrap();
+    let client_oid = ObjectId::parse_str(&client_id).unwrap();
+    assert!(
+        network.tunnel_clients_by_session.contains_key(&session_oid),
+        "the client's queue is still registered for the session"
+    );
+    assert!(
+        network.overlay_nodes_by_id.contains_key(&client_oid),
+        "the client's queue is still registered for the overlay"
+    );
+
+    exit_frames_reach_the_client(&mut exit, &mut client, &session, 1000).await;
+}
+
 #[tokio::test]
 async fn tunnel_client_enrollment_idempotent_on_same_machine_id() {
     let app = TestApp::spawn().await;
@@ -1770,6 +1910,104 @@ async fn an_exit_is_asked_to_close_the_connection_of_a_session_the_server_ends()
     );
 }
 
+/// The `rc:tunnel.terminate` frames `ws` hears for `sessions` until each has
+/// one or `deadline` passes, by session id. Other frames are skipped.
+async fn terminates_by(
+    ws: &mut AgentWs,
+    sessions: &[&str],
+    deadline: tokio::time::Instant,
+) -> std::collections::HashMap<String, Value> {
+    let mut heard = std::collections::HashMap::new();
+    while heard.len() < sessions.len() {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left, ws.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&text)
+                    && v["t"] == "rc:tunnel.terminate"
+                    && let Some(sid) = v["session_id"].as_str()
+                    && sessions.contains(&sid)
+                {
+                    heard.insert(sid.to_string(), v);
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+        }
+    }
+    heard
+}
+
+/// #4670 — a removal ends the device's control socket within its bound, and
+/// the socket's teardown ends every tunnel session the device holds. Each exit
+/// of a session the device opened is told `rc:tunnel.terminate` with
+/// `close_connection: true`, and the client of a session the device is the
+/// exit of is told its session ended.
+#[tokio::test]
+async fn a_removal_ends_the_devices_tunnel_sessions_within_its_bound() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4670-ends").await;
+    let (a_id, a_tok) = enroll_agent(&app, &seeded, "mach-4670-A", "removed-A").await;
+    let (b_id, b_tok) = enroll_agent(&app, &seeded, "mach-4670-B", "exit-B").await;
+    let (c_id, c_tok) = enroll_agent(&app, &seeded, "mach-4670-C", "exit-C").await;
+    let mut a_ws = connect_agent_ws(&app, &a_tok, "removed-A").await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    let mut c_ws = connect_agent_ws(&app, &c_tok, "exit-C").await;
+    for id in [&a_id, &b_id, &c_id] {
+        wait_agent_online(&app, &seeded, id).await;
+    }
+    let hello = json!({
+        "t": "rc:tunnel.hello",
+        "role": "client",
+        "version": "0.3.0",
+        "supported_transports": ["webrtc-dc-v1"],
+    });
+    send_frame(&mut a_ws, hello.clone()).await;
+    send_frame(&mut b_ws, hello).await;
+    let to_b = open_tunnel_from(&mut a_ws, &b_id).await;
+    let to_c = open_tunnel_from(&mut a_ws, &c_id).await;
+    // And one that B opens to A: A is that session's exit.
+    let from_b = open_tunnel_from(&mut b_ws, &a_id).await;
+
+    let resp = app
+        .auth_delete(
+            &format!("/api/tenant/{}/agent/{}", seeded.tenant_id, a_id),
+            &seeded.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "the removal itself");
+    let deadline = tokio::time::Instant::now() + REMOVED_CLOSE_WITHIN + Duration::from_secs(3);
+    assert!(
+        read_until(&mut a_ws, "rc:goodbye").await.is_some(),
+        "the removed device is told"
+    );
+
+    let at_c = terminates_by(&mut c_ws, &[to_c.as_str()], deadline).await;
+    let at_b = terminates_by(&mut b_ws, &[to_b.as_str(), from_b.as_str()], deadline).await;
+    for (exit, heard, session) in [("C", &at_c, &to_c), ("B", &at_b, &to_b)] {
+        let told = heard.get(session).unwrap_or_else(|| {
+            panic!(
+                "exit {exit} is told within the bound that the session {session} the \
+                 removed device opened ended; heard {heard:?}"
+            )
+        });
+        assert_eq!(
+            told["close_connection"],
+            json!(true),
+            "exit {exit} is asked to close the session's connection: {told}"
+        );
+    }
+    assert!(
+        at_b.contains_key(&from_b),
+        "the client of a session the removed device is the exit of is told it ended \
+         within the bound; heard {at_b:?}"
+    );
+}
+
 /// One frame of each kind the server relays from a session's exit, sent on
 /// `exit` for `session`. Each must reach `client` as the server's frame of the
 /// same name, carrying every field the exit set as the exit set it. `base`
@@ -1946,6 +2184,166 @@ async fn agent_tunnel_open_cross_tenant_rejected() {
         Some("cross_tenant"),
         "cross-tenant open must be refused with code=cross_tenant"
     );
+}
+
+/// What a test writes to an originating device's row, directly, while the device
+/// is connected: the window a removal's write opens before its `rc:goodbye`.
+enum OriginRow {
+    /// `$set` these fields on the row.
+    Set(bson::Document),
+    /// Delete the row outright, as a temporary device's removal does.
+    Gone,
+}
+
+/// #4639 — an originating device of `seeded`'s org, online, whose row is then
+/// changed as `row` says: the answer to the `rc:tunnel.open` it sends next to
+/// `target_id` over its own agent socket ([`open_answer`]), and whether a
+/// session started for it (the by-origin index holds one, or a `peer_open` is
+/// audited for it).
+async fn open_from_an_origin_whose_row(
+    app: &TestApp,
+    seeded: &crate::fixtures::seed::SeededTenant,
+    target_id: &str,
+    name: &str,
+    row: OriginRow,
+) -> (Value, bool) {
+    use bson::{doc, oid::ObjectId};
+
+    let machine = format!("mach-4639-origin-{name}");
+    let (origin_id, token) = enroll_agent(app, seeded, &machine, name).await;
+    let oid = ObjectId::parse_str(&origin_id).unwrap();
+    let mut ws = connect_agent_ws(app, &token, name).await;
+    // Online: the upgrade admitted the socket, and the hub registered it.
+    wait_agent_online(app, seeded, &origin_id).await;
+    let agents = app.db.collection::<bson::Document>("agents");
+    match row {
+        OriginRow::Set(fields) => {
+            let changed = agents
+                .update_one(doc! { "_id": oid }, doc! { "$set": fields })
+                .await
+                .unwrap();
+            assert_eq!(changed.matched_count, 1, "{name}: the row is changed");
+        }
+        OriginRow::Gone => {
+            let deleted = agents.delete_one(doc! { "_id": oid }).await.unwrap();
+            assert_eq!(deleted.deleted_count, 1, "{name}: the row is deleted");
+        }
+    }
+    send_frame(
+        &mut ws,
+        json!({
+            "t": "rc:tunnel.open",
+            "agent_id": target_id,
+            "transport": "webrtc-dc-v1",
+        }),
+    )
+    .await;
+    let answer = open_answer(&mut ws).await;
+    let indexed = app
+        .state
+        .network()
+        .tunnel_sessions_by_origin_agent
+        .get(&oid)
+        .is_some_and(|sessions| !sessions.is_empty());
+    let audited = app
+        .db
+        .collection::<bson::Document>("tunnel_audit")
+        .count_documents(doc! { "origin_agent_id": oid, "kind": "peer_open" })
+        .await
+        .unwrap();
+    (answer, indexed || audited > 0)
+}
+
+/// #4639 — each `rc:tunnel.open` a device sends over its own agent socket asks
+/// fleet's rule for devices (`auth_agent::refusal_reason`) about the device's
+/// own row, at step 3b of the open, as a tunnel client's open asks the
+/// admission rule. A row the rule refuses, written while the device is connected,
+/// is answered `rc:error` with code `origin_revoked` and the rule's reason, and
+/// no session starts. One origin per refusal, each named by it; the rule reads
+/// the deletion before the status. A live origin's open opens
+/// (`agent_originates_tunnel_authorized_and_relayed_to_target`).
+#[tokio::test]
+async fn an_open_from_an_agent_origin_whose_row_is_refused_is_answered_origin_revoked() {
+    use crate::tunnel_policy_permission_tests::assert_no_problems;
+    use bson::doc;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4639-origin-refused").await;
+    // The device every open names: of the org, live and online.
+    let (target_id, target_token) =
+        enroll_agent(&app, &seeded, "mach-4639-refused-target", "target").await;
+    let _target = connect_agent_ws(&app, &target_token, "target").await;
+    wait_agent_online(&app, &seeded, &target_id).await;
+
+    let mut wrong = Vec::new();
+    for (name, fields, reason) in [
+        (
+            "Quarantined",
+            doc! { "status": "quarantined" },
+            "device is quarantined",
+        ),
+        // A tombstone that still reads `online`.
+        (
+            "Deleted",
+            doc! { "deleted_at": bson::DateTime::now() },
+            "device has been deleted",
+        ),
+        (
+            "DeletedQuarantined",
+            doc! { "deleted_at": bson::DateTime::now(), "status": "quarantined" },
+            "device has been deleted",
+        ),
+    ] {
+        let (answer, started) =
+            open_from_an_origin_whose_row(&app, &seeded, &target_id, name, OriginRow::Set(fields))
+                .await;
+        let told = (
+            answer["t"].as_str(),
+            answer["code"].as_str(),
+            answer["message"].as_str(),
+        );
+        if told != (Some("rc:error"), Some("origin_revoked"), Some(reason)) {
+            wrong.push(format!(
+                "{name}: wants rc:error origin_revoked with {reason:?}"
+            ));
+        }
+        if started {
+            wrong.push(format!("{name}: wants no session"));
+        }
+    }
+    assert_no_problems("an open whose origin's row is refused", &wrong);
+}
+
+/// #4639 — an originating device whose row cannot be read is answered
+/// `rc:error` with code `origin_lookup_failed`, which every client retries,
+/// and never `origin_revoked`, which ends a route: here the row is deleted
+/// outright while the device is connected, as a temporary device's removal
+/// deletes it. No session starts.
+#[tokio::test]
+async fn an_open_from_an_agent_origin_whose_row_is_gone_is_answered_origin_lookup_failed() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4639-origin-gone").await;
+    let (target_id, target_token) =
+        enroll_agent(&app, &seeded, "mach-4639-gone-target", "target").await;
+    let _target = connect_agent_ws(&app, &target_token, "target").await;
+    wait_agent_online(&app, &seeded, &target_id).await;
+
+    let (answer, started) =
+        open_from_an_origin_whose_row(&app, &seeded, &target_id, "Gone", OriginRow::Gone).await;
+    assert_eq!(
+        (
+            answer["t"].as_str(),
+            answer["code"].as_str(),
+            answer["message"].as_str(),
+        ),
+        (
+            Some("rc:error"),
+            Some("origin_lookup_failed"),
+            Some("originating device could not be read; retry the open"),
+        ),
+        "a row that cannot be read is retried, never refused for good"
+    );
+    assert!(!started, "no session starts");
 }
 
 /// Enroll an agent via the agent LIBRARY (returns a full `AgentConfig` pointed

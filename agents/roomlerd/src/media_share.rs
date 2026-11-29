@@ -361,6 +361,14 @@ impl Pipeline {
     /// Any viewer (follower atomics + the join flag) wants an IDR. Consumes
     /// the requests, mirroring `keyframe_requested.swap(false)`.
     pub fn take_keyframe_requested(&self) -> bool {
+        self.take_keyframe_requested_counted().0
+    }
+
+    /// FR-148 P4b-6 step 6e — [`Self::take_keyframe_requested`], and the
+    /// followers counted under the same lock. [`try_join`] pushes a joiner and
+    /// raises its IDR request under that lock, so a pass that takes a joiner's
+    /// request counts the joiner too.
+    pub fn take_keyframe_requested_counted(&self) -> (bool, usize) {
         let mut inner = self.inner.lock().unwrap();
         let mut wanted = std::mem::take(&mut inner.kf_needed);
         for f in &inner.followers {
@@ -371,7 +379,7 @@ impl Pipeline {
                 wanted = true;
             }
         }
-        wanted
+        (wanted, inner.followers.len())
     }
 
     /// Floor-merge of the resolution dial: the smallest requested area wins

@@ -58,7 +58,7 @@ pub struct DamageTracker {
     conn: RustConnection,
     damage: DamageId,
     /// When we last actually let a capture through, for the safety valve.
-    last_capture: Instant,
+    last_capture: Option<Instant>,
     max_skip: Duration,
     /// Rectangles reported since the last consumed capture. Empty means
     /// nothing changed. Kept across calls because the caller may ask more
@@ -157,7 +157,7 @@ impl DamageTracker {
             conn,
             damage,
             // Start due, so the very first tick always captures.
-            last_capture: crate::clock::instant_before(max_skip),
+            last_capture: None,
             max_skip,
             rects: Vec::new(),
             overflowed: false,
@@ -177,7 +177,7 @@ impl DamageTracker {
     pub fn tick(&mut self) -> Tick {
         self.drain_events();
 
-        let valve_due = self.last_capture.elapsed() >= self.max_skip;
+        let valve_due = crate::clock::gap_passed_now(self.last_capture, self.max_skip);
         if !valve_due && self.rects.is_empty() && !self.blind {
             return Tick::Skip;
         }
@@ -249,7 +249,7 @@ impl DamageTracker {
         self.overflowed = false;
         // #3671 — a dead connection stays blind: nothing will ever say where.
         self.blind = self.dead;
-        self.last_capture = Instant::now();
+        self.last_capture = Some(Instant::now());
         if self.dead {
             return;
         }
@@ -378,39 +378,14 @@ mod tests {
 
     /// What `f` logs on this thread, as the daemon's log file writes it, with
     /// what it returned.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test's own log capture, never a console (root clippy.toml, #3938)"
-    )]
     fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
-        #[derive(Clone, Default)]
-        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        // Two dispatchers, never one: with one, a callsite's interest is
-        // taken once for every thread.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let subscriber = tracing_subscriber::fmt()
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone())
             .with_target(false)
-            .with_ansi(false)
             .without_time()
-            .with_writer(move || writer.clone())
             .finish();
-        let out = tracing::subscriber::with_default(subscriber, f);
-        let text = buf.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        (out, String::from_utf8_lossy(&text).into_owned())
+        let out = roomler_log_capture::with_default(subscriber, f);
+        (out, log.text())
     }
 
     /// #3671 — a tracker whose X server went away says so once and never

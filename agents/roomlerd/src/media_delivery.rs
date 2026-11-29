@@ -1403,9 +1403,9 @@ fn say_budget_mode(session_id: ObjectId, acts: bool) {
 /// sample of the line was read with SCTP's gauges, and are left out when none
 /// was. FR-148 D46's in-flight budget follows when its switch is not `off`,
 /// and FR-148 P4b-3's video channel closes the line when its switch is not
-/// `off`, FR-148 P4b-4's key frame asks and its rule's gap after it, and
-/// FR-148 P4b-5a's key frame ledger last; with both off the line is as
-/// before, to the byte.
+/// `off`, FR-148 P4b-4's key frame asks and its rule's gap after it,
+/// FR-148 P4b-5a's key frame ledger, and FR-148 P4b-6 step 6e's layering
+/// verdict last; with both off the line is as before, to the byte.
 pub fn emit(session_id: ObjectId, line: &LineReport) {
     // The line's fields, each group after the first in its order:
     // `path_line!([] queue(q) budget(b) deadline(d))`.
@@ -1468,6 +1468,8 @@ pub fn emit(session_id: ObjectId, line: &LineReport) {
                 viewer_kf = %crate::media_deadline::PairOrNone($d.viewer_kf),
                 disc_written = ?$d.disc_written,
                 disc_stale = $d.disc_stale,
+                layers = %crate::media_deadline::LayersOrNone($d.layers),
+                layers_toward = %crate::media_deadline::TowardOrNone($d.layers),
             ] $($rest)*)
         };
     }
@@ -1672,7 +1674,7 @@ pub fn emit_open(session_id: ObjectId, pump: Pump, gauges: Option<&Gauges>) {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use super::shaped_link::{self, OpenPath};
     use super::*;
@@ -1698,34 +1700,13 @@ mod tests {
 
     /// What `f` logs, as the daemon's log file writes it (`roomler_node_core::
     /// logging::init`'s file layer: time, level, message, fields; no target).
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test's own log capture, never a console (root clippy.toml, #3938)"
-    )]
     pub(super) fn logged(f: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        // Two dispatchers, never one: with one, a callsite's interest is taken
-        // once for every thread.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let subscriber = tracing_subscriber::fmt()
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone())
             .with_target(false)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned()
+        roomler_log_capture::with_default(subscriber, f);
+        log.text()
     }
 
     #[test]
@@ -2234,11 +2215,13 @@ mod tests {
     /// whole, a pair, and the viewer's newest count of the key frames it
     /// completed, `None` before one came. FR-148 P4b-6 — the switch's three
     /// fields, the lane's asks and the key frames dropped are gone, and the
-    /// discardable frames' ledger closes the line: written whole, a pair, and
-    /// dropped by D.
+    /// discardable frames' ledger follows them: written whole, a pair, and
+    /// dropped by D. FR-148 P4b-6 step 6e — the layering verdict closes the
+    /// line: on or off, then its windows toward on and toward off, a pair;
+    /// `None` for both on a lane with no verdict.
     #[test]
     fn the_video_channel_s_counts_close_the_line() {
-        use crate::media_deadline::{Counters, DeadlineLine, Mode};
+        use crate::media_deadline::{Counters, DeadlineLine, LayersRead, Mode};
         use crate::session_telemetry::KeyframeSplit;
         let deadline = DeadlineLine {
             forward_tsns: Some(17),
@@ -2254,6 +2237,11 @@ mod tests {
             viewer_kf: Some((7, 10)),
             disc_written: (5, 8),
             disc_stale: 9,
+            layers: Some(LayersRead {
+                on: true,
+                toward_on: 0,
+                toward_off: 4,
+            }),
         };
         let fields = [
             "forward_tsns=Some(17)",
@@ -2267,6 +2255,8 @@ mod tests {
             "viewer_kf=(7, 10)",
             "disc_written=(5, 8)",
             "disc_stale=9",
+            "layers=on",
+            "layers_toward=(0, 4)",
         ];
         let off = logged(|| emit(sid(), &busy_line()));
         for (before, line) in [
@@ -2334,13 +2324,20 @@ mod tests {
             !off.contains("late_dropped") && !off.contains("kf_"),
             "{off:?}"
         );
-        for gone in ["kf_written", "viewer_kf", "disc_written", "disc_stale"] {
+        for gone in [
+            "kf_written",
+            "viewer_kf",
+            "disc_written",
+            "disc_stale",
+            "layers",
+        ] {
             assert!(!off.contains(gone), "off: {gone:?} in {off:?}");
         }
         let none = DeadlineLine {
             forward_tsns: None,
             kf_gap_ms: None,
             viewer_kf: None,
+            layers: None,
             ..deadline
         };
         let out = logged(|| {
@@ -2355,7 +2352,11 @@ mod tests {
         assert!(out.contains("forward_tsns=None"), "{out:?}");
         assert!(out.contains("kf_gap_ms=None"), "{out:?}");
         assert!(out.contains("viewer_kf=None disc_written="), "{out:?}");
-        assert!(out.trim_end().ends_with("disc_stale=9"), "{out:?}");
+        assert!(
+            out.trim_end()
+                .ends_with("disc_stale=9 layers=None layers_toward=None"),
+            "{out:?}"
+        );
         // The pump's read: `new` carries the switch off, and so no counts.
         let sampler = DeliverySampler::new(true);
         assert_eq!(sampler.deadline().mode(), Mode::Off);

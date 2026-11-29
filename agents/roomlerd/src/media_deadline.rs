@@ -831,10 +831,16 @@ pub struct ViewerRelayReport {
     /// FR-148 P4b-6 (R-9) — the newest report's declaration, `lanes` of 2
     /// or more ([`Self::declared`]).
     lanes: AtomicBool,
+    /// FR-148 P4b-6 step 6e — the temporal-layer switch of the newest pump
+    /// that serves the session ([`Self::hold`]), which a report that stops
+    /// declaring blocks.
+    switch: Mutex<Option<Layering>>,
 }
 
 impl ViewerRelayReport {
-    /// One `rc:decodestat`, as the control channel received it.
+    /// One `rc:decodestat`, as the control channel received it. FR-148 P4b-6
+    /// step 6e — one that stops declaring `lanes` blocks layering here
+    /// ([`Block::Undeclared`]), before the pump's next encode.
     pub fn note(&self, val: &serde_json::Value) {
         self.note_at(ViewerRelay::of_decodestat(val), Instant::now());
         if let Some(kf) = viewer_kf_of(val)
@@ -843,8 +849,21 @@ impl ViewerRelayReport {
             *self.kf.lock().unwrap_or_else(PoisonError::into_inner) = Some(kf);
         }
         if self.kept.load(Relaxed) {
-            self.lanes.store(viewer_lanes_of(val), Relaxed);
+            let lanes = viewer_lanes_of(val);
+            if self.lanes.swap(lanes, Relaxed) && !lanes {
+                let switch = self.switch.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(switch) = switch.as_ref() {
+                    switch.block(Block::Undeclared);
+                }
+            }
         }
+    }
+
+    /// FR-148 P4b-6 step 6e — the switch of the pump that serves the session
+    /// from now on, which [`Self::note`] blocks when a report stops
+    /// declaring. A later pump's replaces an earlier one's.
+    fn hold(&self, switch: &Layering) {
+        *self.switch.lock().unwrap_or_else(PoisonError::into_inner) = Some(switch.clone());
     }
 
     /// FR-148 P4b-6 (R-9) — whether the viewer's newest `rc:decodestat`
@@ -962,6 +981,9 @@ pub struct Counters {
     disc_written: Ledger,
     /// FR-148 P4b-6 — discardable frames D dropped. Only `on` drops.
     disc_stale: AtomicU64,
+    /// FR-148 P4b-6 step 6e — the layering verdict as the lane's newest window
+    /// left it; `None` before one, and on a lane with no verdict.
+    layers: Mutex<Option<LayersRead>>,
 }
 
 /// FR-148 P4b-4 — what a pump's line reads of its session's key frame asks:
@@ -984,6 +1006,7 @@ impl Counters {
             kf_written: Ledger::default(),
             disc_written: Ledger::default(),
             disc_stale: AtomicU64::new(0),
+            layers: Mutex::new(None),
         }
     }
 
@@ -1010,6 +1033,7 @@ impl Counters {
             viewer_kf,
             disc_written: self.disc_written.read(),
             disc_stale: self.disc_stale.load(Relaxed),
+            layers: *self.layers.lock().unwrap_or_else(PoisonError::into_inner),
         })
     }
 
@@ -1075,6 +1099,11 @@ impl Counters {
             self.disc_written.add(channel.index());
         }
     }
+
+    /// FR-148 P4b-6 step 6e — the layering verdict as a window left it.
+    fn note_layers(&self, read: LayersRead) {
+        *self.layers.lock().unwrap_or_else(PoisonError::into_inner) = Some(read);
+    }
 }
 
 /// The video channel's part of the `path delivery` line.
@@ -1111,6 +1140,11 @@ pub struct DeadlineLine {
     /// Under `shadow` the lane drops nothing, so it stays 0: `late` carries
     /// what `on` would have dropped.
     pub disc_stale: u64,
+    /// FR-148 P4b-6 step 6e — the layering verdict as the lane's newest window
+    /// left it (under `shadow`, `on`'s): on or off, and its windows in a row
+    /// toward on and toward off; `None` on a lane with no verdict (the FFmpeg
+    /// pump's) and before its first window.
+    pub layers: Option<LayersRead>,
 }
 
 /// A pump's handle: its switch value and counters, the session it serves,
@@ -1123,8 +1157,11 @@ pub struct Pump {
     class: Arc<AtomicU8>,
     viewer: AtomicU8,
     /// FR-148 P4b-6 step 6d — the temporal-layer switch ([`Self::layering`]),
-    /// off: nothing turns it on yet.
+    /// off when made: only the lane's layering verdict turns it on (6e).
     layering: crate::encode::layering::Layering,
+    /// FR-148 P4b-6 step 6e — whether the pump's pipeline has a follower, as
+    /// the pump last said ([`Self::followed`]).
+    followed: Arc<AtomicBool>,
 }
 
 impl Pump {
@@ -1143,12 +1180,14 @@ impl Pump {
     /// The handle before its first read. Under `shadow` and `on` it finds the
     /// session's, whose key frame gate its counters follow (FR-148 P4b-4) and
     /// which keeps the viewer's report of its relay from then on (FR-148
-    /// P4b-3b); under `off` it finds none.
+    /// P4b-3b), and holds the pump's temporal-layer switch for a report that
+    /// stops declaring (FR-148 P4b-6 step 6e); under `off` it finds none.
     fn new(session_id: ObjectId, counters: &Arc<Counters>) -> Self {
         let session = match counters.mode {
             Mode::Off => None,
             Mode::Shadow | Mode::On => Session::of(session_id),
         };
+        let layering = crate::encode::layering::Layering::new();
         if let Some(session) = &session {
             counters.follow(
                 session.gate(),
@@ -1156,6 +1195,7 @@ impl Pump {
                 session.viewer_relay(),
             );
             session.viewer_relay.keep();
+            session.viewer_relay.hold(&layering);
         }
         Self {
             session_id,
@@ -1163,7 +1203,8 @@ impl Pump {
             session,
             class: Arc::new(AtomicU8::new(CarrierClass::Unknown.code())),
             viewer: AtomicU8::new(ViewerRelay::code(None)),
-            layering: crate::encode::layering::Layering::new(),
+            layering,
+            followed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1227,12 +1268,27 @@ impl Pump {
             Arc::clone(&self.class),
             framed,
         )
+        .layered(self.layering.clone(), Arc::clone(&self.followed))
     }
 
     /// FR-148 P4b-6 step 6d — the pump's temporal-layer switch, shared: the VP9
     /// pump hands it to every encoder it builds, so a rebuilt encoder keeps it.
     pub fn layering(&self) -> crate::encode::layering::Layering {
         self.layering.clone()
+    }
+
+    /// FR-148 P4b-6 step 6e — whether the pump's pipeline has a follower now.
+    /// The VP9 pump says it on every pass, from the count it takes with its
+    /// pipeline's key frame requests, before the pass's encode. A follower
+    /// that is new blocks layering here ([`Block::Follower`]), so the pass
+    /// that takes the joiner's key frame request encodes that key frame with
+    /// the switch off; the lane's layering verdict reads the fact at its
+    /// window's next close, and the flag at each close after.
+    pub fn followed(&self, follower: bool) {
+        let was = self.followed.swap(follower, Relaxed);
+        if follower && !was {
+            self.layering.block(Block::Follower);
+        }
     }
 }
 
@@ -1335,9 +1391,11 @@ pub struct Routed<W: Wire> {
     pub frame_seq: u32,
     _held: W::Held,
     /// FR-148 P4b-5a — the channel `dc` is, and the frame's kind: what
-    /// [`Lane::written`] counts.
+    /// [`Lane::written`] counts. FR-148 P4b-6 step 6e — and its length, which
+    /// a frame written whole adds to the layering verdict's window.
     channel: Channel,
     kind: FrameKind,
+    len: u64,
 }
 
 /// FR-148 P4b-5a (D60) — a still stretch: this long or longer with no lane
@@ -1538,6 +1596,13 @@ pub struct Lane<W: Wire> {
     said_refused: Vec<DeadlineMarkRefusal>,
     /// FR-148 P4b-5a (D60) — its still stretches, under `shadow` and `on`.
     wake: Wake,
+    /// FR-148 P4b-6 step 6e — the pump's temporal-layer switch and whether its
+    /// pipeline has a follower ([`Self::layered`]), and the layering verdict
+    /// with its open window: under `shadow` and `on`, from the first frame
+    /// after an encoder that can layer took the switch.
+    switch: Layering,
+    followed: Arc<AtomicBool>,
+    layers: Option<Box<Layers>>,
 }
 
 impl<W: Wire> Lane<W> {
@@ -1561,7 +1626,19 @@ impl<W: Wire> Lane<W> {
             refused: 0,
             said_refused: Vec::new(),
             wake: Wake::default(),
+            switch: Layering::new(),
+            followed: Arc::new(AtomicBool::new(false)),
+            layers: None,
         }
+    }
+
+    /// FR-148 P4b-6 step 6e — the pump's switch, which the lane's layering
+    /// verdict reads its encoder's facts from and, under `on` alone, sets; and
+    /// the pump's word on its followers.
+    pub fn layered(mut self, switch: Layering, followed: Arc<AtomicBool>) -> Self {
+        self.switch = switch;
+        self.followed = followed;
+        self
     }
 
     /// A frame's road, decided once, before its first write: `Some`, write it
@@ -1600,6 +1677,12 @@ impl<W: Wire> Lane<W> {
                     FrameKind::Discardable => self.counters.wrote_disc(out.channel),
                     FrameKind::Delta => {}
                 }
+                if let Some(layers) = self.layers.as_deref_mut() {
+                    layers.window.written += out.len; // FR-148 P4b-6 step 6e
+                    if out.channel == Channel::Bytes {
+                        layers.window.video_bytes += out.len; // the loss's chunks
+                    }
+                }
             }
             let gauges = self.wire.gauges();
             self.wake.sent(now, gauges);
@@ -1621,7 +1704,14 @@ impl<W: Wire> Lane<W> {
         now: Instant,
     ) -> Option<Routed<W>> {
         let kind = kind.into();
+        if self.counters.mode != Mode::Off {
+            self.layers_at(now); // FR-148 P4b-6 step 6e: the verdict's window
+        }
         let out = self.road(kind, enqueued_at, now).await;
+        let out = out.map(|out| Routed {
+            len: len as u64,
+            ..out
+        });
         if self.counters.mode != Mode::Off {
             let written = (kind.is_key() && out.is_some()).then_some(len as u64);
             self.wire.frame_done(now, self.scope(), written);
@@ -1648,6 +1738,9 @@ impl<W: Wire> Lane<W> {
         let (held, bytes) = self.wire.bytes().await;
         let bytes = bytes?;
         let age = now.saturating_duration_since(enqueued_at);
+        if let Some(layers) = self.layers.as_deref_mut() {
+            layers.window.age(age); // FR-148 P4b-6 step 6e
+        }
         match self.counters.mode {
             Mode::Off => Some(self.write(Channel::Bytes, kind, bytes, held)),
             Mode::Shadow => {
@@ -1667,6 +1760,7 @@ impl<W: Wire> Lane<W> {
             _held: held,
             channel,
             kind,
+            len: 0, // `route_at`'s, once the road is decided
         }
     }
 
@@ -1862,6 +1956,554 @@ impl<W: Wire> Lane<W> {
     }
 }
 
+// FR-148 P4b-6 step 6e — the layering verdict: whether the VP9 pump's encoder
+// makes discardable frames, read from what the lane measures.
+
+use crate::encode::layering::{Block, Holder, Layering, Made};
+
+/// FR-148 P4b-6 step 6e — the window the layering verdict reads: this long or
+/// longer, closed by the first frame whose turn comes at or past its end, and
+/// that frame opens the next, so no timer runs. Every number of the verdict's
+/// is a starting point, and FR-148's L3 sets them.
+const LAYER_WINDOW: Duration = Duration::from_secs(5);
+
+/// FR-148 P4b-6 step 6e — windows in a row over a bar that turn layering on.
+const LAYER_ON_WINDOWS: u32 = 2;
+
+/// FR-148 P4b-6 step 6e — a window is over the loss bar at 0.5 % or more.
+const LAYER_ON_LOSS: f64 = 0.005;
+
+/// FR-148 P4b-6 step 6e — a window is over the age bar when its frames' 90th
+/// percentile age at their road is 100 ms or more.
+const LAYER_ON_AGE: Duration = Duration::from_millis(100);
+
+/// FR-148 P4b-6 step 6e — quiet windows this long in a row turn layering off.
+const LAYER_OFF_QUIET: Duration = Duration::from_secs(30);
+
+/// FR-148 P4b-6 step 6e — [`LAYER_OFF_QUIET`] in windows.
+const LAYER_OFF_WINDOWS: u32 = (LAYER_OFF_QUIET.as_secs() / LAYER_WINDOW.as_secs()) as u32;
+
+/// FR-148 P4b-6 step 6e — a quiet window's loss is under 0.1 %.
+const LAYER_OFF_LOSS: f64 = 0.001;
+
+/// FR-148 P4b-6 step 6e — a quiet window's 90th percentile age is under 50 ms.
+const LAYER_OFF_AGE: Duration = Duration::from_millis(50);
+
+/// FR-148 P4b-6 step 6e — a window keeps its frames' ages in 1 ms steps, the
+/// last step for 1 s and more.
+const AGE_STEPS: usize = 1_001;
+
+/// FR-148 P4b-6 step 6e — why the layering verdict stands where it does: the
+/// `video layers` line's `why`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerWhy {
+    /// On: two windows in a row over a bar, the last over the loss bar.
+    Loss,
+    /// On: two windows in a row over a bar, the last over the age bar alone.
+    Age,
+    /// Off, and no fact keeps it off: since the start no two windows in a row
+    /// were over a bar, or 30 s of quiet windows turned it off.
+    Quiet,
+    /// Off at once: the viewer's newest report did not declare `lanes` of 2 or
+    /// more, or one since the last close stopped declaring.
+    Undeclared,
+    /// Off at once: the pump's pipeline has a follower, or took one since the
+    /// last close. A follower decodes a TL1 frame as an ordinary delta, so it
+    /// would pay layering's cost for nothing.
+    Follower,
+    /// Off at once: the encoder's rate control is not CBR, or an encoder built
+    /// since the last close was not, as its build read it.
+    Vbr,
+    /// Off at once: the encoder cannot layer, since libvpx refused error
+    /// resilience when the switch asked for it, now or since the last close.
+    Cell,
+    /// Off: the switch is `off`. A lane never runs a verdict under `off`, so
+    /// no line says it.
+    Mode,
+}
+
+impl LayerWhy {
+    pub fn word(self) -> &'static str {
+        match self {
+            LayerWhy::Loss => "loss",
+            LayerWhy::Age => "age",
+            LayerWhy::Quiet => "quiet",
+            LayerWhy::Undeclared => "undeclared",
+            LayerWhy::Follower => "follower",
+            LayerWhy::Vbr => "vbr",
+            LayerWhy::Cell => "cell",
+            LayerWhy::Mode => "mode",
+        }
+    }
+}
+
+/// FR-148 P4b-6 step 6e — `can_layer`, as a window's close finds it: layering
+/// is on only while every part holds. Each part but `mode` also fails when the
+/// fact that breaks it was stored since the last close and is gone by now: it
+/// turned the switch off where it was stored ([`Block`]), and the close reads
+/// it so that the verdict agrees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerFacts {
+    /// The switch, as the pump read it. `off` keeps layering off; `shadow`
+    /// decides as `on` would, and the lane sets nothing.
+    pub mode: Mode,
+    /// The viewer's newest report declared `lanes` of 2 or more
+    /// ([`Wire::declared`]).
+    pub declared: bool,
+    /// A libvpx encoder holds the switch and took error resilience when asked.
+    pub cell: bool,
+    /// The pump's pipeline has a follower ([`Pump::followed`]).
+    pub follower: bool,
+    /// The encoder's rate control is CBR, as its build read it.
+    pub cbr: bool,
+}
+
+impl LayerFacts {
+    /// The first part that fails, in `can_layer`'s order; `None` when all hold.
+    fn blocking(self) -> Option<LayerWhy> {
+        if self.mode == Mode::Off {
+            Some(LayerWhy::Mode)
+        } else if !self.declared {
+            Some(LayerWhy::Undeclared)
+        } else if !self.cell {
+            Some(LayerWhy::Cell)
+        } else if self.follower {
+            Some(LayerWhy::Follower)
+        } else if !self.cbr {
+            Some(LayerWhy::Vbr)
+        } else {
+            None
+        }
+    }
+}
+
+/// FR-148 P4b-6 step 6e — one closed window as the lane read it: the verdict's
+/// evidence, and the facts its line carries, which decide nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerWindow {
+    /// Bytes of the frames the lane wrote whole in the window, on either
+    /// channel. With none, the window is no evidence either way.
+    pub written: u64,
+    /// `Δ(fast_retransmits + t3_expiries) / (video_bytes / max_payload)`, from
+    /// the gauges a look read at the window's two ends, where `video_bytes`
+    /// counts the bytes of the frames written whole on `video-bytes` alone:
+    /// SCTP's loss events over the chunks they can count ([`loss`]). `None`
+    /// when either look found none, the association's `max_payload` is 0, or
+    /// no frame rode `video-bytes`.
+    pub loss: Option<f64>,
+    /// The 90th percentile of the window's frames' age at their road, from
+    /// their hand-off to the send task, in 1 ms steps up to 1 s; `None` with no
+    /// frame.
+    pub age_p90: Option<Duration>,
+    /// The mean QP of the packets the encoder made in the window, layered or
+    /// not; `None` with no QP read.
+    pub qp: Option<u64>,
+    /// Their mean bytes a packet; `None` with no packet.
+    pub bpf: Option<u64>,
+    /// The carrier as the pump last read it.
+    pub carrier: CarrierClass,
+    pub tcp_end: TcpEnd,
+}
+
+impl LayerWindow {
+    /// Over a bar: `Some(true)` with the loss or the age over its bar,
+    /// `Some(false)` with both read and under, `None` with one unread and the
+    /// other under.
+    fn over(&self) -> Option<bool> {
+        let loss = self.loss.map(|l| l >= LAYER_ON_LOSS);
+        let age = self.age_p90.map(|a| a >= LAYER_ON_AGE);
+        match (loss, age) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Quiet: `Some(true)` with both read and under the off bars,
+    /// `Some(false)` with either over its bar, `None` with one unread and the
+    /// other under.
+    fn quiet(&self) -> Option<bool> {
+        let loss = self.loss.map(|l| l < LAYER_OFF_LOSS);
+        let age = self.age_p90.map(|a| a < LAYER_OFF_AGE);
+        match (loss, age) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        }
+    }
+
+    /// The bar an over window is over: the loss's, else the age's.
+    fn over_by(&self) -> LayerWhy {
+        match self.loss.is_some_and(|l| l >= LAYER_ON_LOSS) {
+            true => LayerWhy::Loss,
+            false => LayerWhy::Age,
+        }
+    }
+}
+
+/// FR-148 P4b-6 step 6e — the layering verdict: fed one closed window and the
+/// facts at its close at a time, it answers on or off, and why. It reads no
+/// clock, no environment and no lock.
+///
+/// - **On**: [`LAYER_ON_WINDOWS`] windows in a row over a bar, loss at
+///   [`LAYER_ON_LOSS`] or more or age at [`LAYER_ON_AGE`] or more.
+/// - **Off**: [`LAYER_OFF_QUIET`] of quiet windows in a row, loss under
+///   [`LAYER_OFF_LOSS`] and age under [`LAYER_OFF_AGE`].
+/// - **Off at once**: at the first window whose facts fail
+///   ([`LayerFacts`]); both runs start again from nothing.
+/// - A window with no frame written is no evidence: it neither counts toward
+///   either run nor breaks one. Nor does a window whose loss is unread (no
+///   gauges at one of its ends) while its age is under the bar it would be
+///   judged by: it counts only when its age alone decides.
+/// - Each run counts toward the other state only: while off, the windows
+///   toward on; while on, the windows toward off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerVerdict {
+    on: bool,
+    why: LayerWhy,
+    toward_on: u32,
+    toward_off: u32,
+}
+
+impl Default for LayerVerdict {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LayerVerdict {
+    /// Off, and quiet.
+    pub fn new() -> Self {
+        Self {
+            on: false,
+            why: LayerWhy::Quiet,
+            toward_on: 0,
+            toward_off: 0,
+        }
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+
+    pub fn why(&self) -> LayerWhy {
+        self.why
+    }
+
+    /// The state for the `path delivery` line: on or off, and the windows in
+    /// a row toward on and toward off.
+    pub fn read_out(&self) -> LayersRead {
+        LayersRead {
+            on: self.on,
+            toward_on: self.toward_on,
+            toward_off: self.toward_off,
+        }
+    }
+
+    /// One closed window, and the facts at its close: whether the verdict
+    /// changed between on and off.
+    pub fn read(&mut self, facts: LayerFacts, window: &LayerWindow) -> bool {
+        let was = self.on;
+        if let Some(why) = facts.blocking() {
+            *self = LayerVerdict {
+                why,
+                ..LayerVerdict::new()
+            };
+            return was;
+        }
+        if !self.on {
+            self.why = LayerWhy::Quiet;
+        }
+        if window.written == 0 {
+            return false;
+        }
+        let (bar, run) = match self.on {
+            true => (window.quiet(), &mut self.toward_off),
+            false => (window.over(), &mut self.toward_on),
+        };
+        match bar {
+            Some(true) => *run += 1,
+            Some(false) => *run = 0,
+            None => {}
+        }
+        if self.on && self.toward_off >= LAYER_OFF_WINDOWS {
+            *self = LayerVerdict::new();
+        } else if !self.on && self.toward_on >= LAYER_ON_WINDOWS {
+            *self = LayerVerdict {
+                on: true,
+                why: window.over_by(),
+                ..LayerVerdict::new()
+            };
+        }
+        self.on != was
+    }
+}
+
+/// FR-148 P4b-6 step 6e — the layering verdict as a lane's newest window left
+/// it: on or off, and its windows in a row toward on and toward off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayersRead {
+    pub on: bool,
+    pub toward_on: u32,
+    pub toward_off: u32,
+}
+
+/// FR-148 P4b-6 step 6e — the verdict's state as the `path delivery` line
+/// writes it: `on`, `off`, or `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayersOrNone(pub Option<LayersRead>);
+
+impl std::fmt::Display for LayersOrNone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(read) => f.write_str(if read.on { "on" } else { "off" }),
+            None => f.write_str("None"),
+        }
+    }
+}
+
+/// FR-148 P4b-6 step 6e — the verdict's windows in a row toward on and toward
+/// off as the `path delivery` line writes them, `(<on>, <off>)`, or `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TowardOrNone(pub Option<LayersRead>);
+
+impl std::fmt::Display for TowardOrNone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pair = self
+            .0
+            .map(|read| (u64::from(read.toward_on), u64::from(read.toward_off)));
+        std::fmt::Display::fmt(&PairOrNone(pair), f)
+    }
+}
+
+/// FR-148 P4b-6 step 6e — a loss as the `video layers` line writes it, a
+/// percentage to three places (`0.512 %`), or `None`.
+struct LossOrNone(Option<f64>);
+
+impl std::fmt::Display for LossOrNone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(loss) => write!(f, "{:.3} %", loss * 100.0),
+            None => f.write_str("None"),
+        }
+    }
+}
+
+/// FR-148 P4b-6 step 6e — the `video layers` line, as a value: a lane's
+/// verdict after a window that changed it, and after its first. No field holds
+/// a String or a str, so every word comes from an enum.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayersLine {
+    pub session_id: ObjectId,
+    /// The switch as the pump read it: under `shadow`, `(shadow)` follows
+    /// `layers`.
+    pub mode: Mode,
+    pub on: bool,
+    pub why: LayerWhy,
+    /// The windows the lane has read, this one included.
+    pub windows: u64,
+    /// The window that closed.
+    pub window: LayerWindow,
+}
+
+/// FR-148 P4b-6 step 6e — `line`, at INFO.
+pub fn emit_layers(line: &LayersLine) {
+    let tag = match line.mode {
+        Mode::Shadow => " (shadow)",
+        Mode::Off | Mode::On => "",
+    };
+    info!(
+        session = %line.session_id,
+        "video layers{}: {} (why={}, loss={}, age_p90_ms={}, windows={}, qp={}, bpf={}, carrier={}, tcp_end={})",
+        tag,
+        if line.on { "on" } else { "off" },
+        line.why.word(),
+        LossOrNone(line.window.loss),
+        NumOrNone(line.window.age_p90.map(ms)),
+        line.windows,
+        NumOrNone(line.window.qp),
+        NumOrNone(line.window.bpf),
+        line.window.carrier.word(),
+        line.window.tcp_end.word(),
+    );
+}
+
+/// FR-148 P4b-6 step 6e — a lane's layering verdict, and its open window.
+struct Layers {
+    verdict: LayerVerdict,
+    /// The windows read, from the first.
+    windows: u64,
+    /// The first window's line, said.
+    said: bool,
+    window: Window,
+}
+
+/// FR-148 P4b-6 step 6e — an open window: from the frame that opened it, the
+/// gauges and what was made as they stood then, and the bytes of its frames
+/// written whole, those on `video-bytes` among them, and their ages at their
+/// road, each a counter's add.
+struct Window {
+    start: Instant,
+    gauges: Option<Gauges>,
+    made: Made,
+    written: u64,
+    /// The bytes of the frames written whole on `video-bytes`: the chunks
+    /// SCTP's loss events count ([`loss`]).
+    video_bytes: u64,
+    ages: [u32; AGE_STEPS],
+    aged: u32,
+}
+
+impl Window {
+    fn open(start: Instant, gauges: Option<Gauges>, made: Made) -> Self {
+        Self {
+            start,
+            gauges,
+            made,
+            written: 0,
+            video_bytes: 0,
+            ages: [0; AGE_STEPS],
+            aged: 0,
+        }
+    }
+
+    /// The next window, from `start`, in place.
+    fn reopen(&mut self, start: Instant, gauges: Option<Gauges>, made: Made) {
+        self.start = start;
+        self.gauges = gauges;
+        self.made = made;
+        self.written = 0;
+        self.video_bytes = 0;
+        self.ages.fill(0);
+        self.aged = 0;
+    }
+
+    /// A frame's age at its road.
+    fn age(&mut self, age: Duration) {
+        let step = usize::try_from(ms(age)).map_or(AGE_STEPS - 1, |ms| ms.min(AGE_STEPS - 1));
+        self.ages[step] = self.ages[step].saturating_add(1);
+        self.aged = self.aged.saturating_add(1);
+    }
+
+    /// The ages' 90th percentile, by nearest rank; `None` with none.
+    fn age_p90(&self) -> Option<Duration> {
+        let rank = u64::from(self.aged).saturating_mul(9).div_ceil(10);
+        if rank == 0 {
+            return None;
+        }
+        let mut seen = 0_u64;
+        let step = self.ages.iter().position(|&n| {
+            seen += u64::from(n);
+            seen >= rank
+        })?;
+        Some(Duration::from_millis(step as u64))
+    }
+
+    /// The window, read with the gauges and what was made as they stand at its
+    /// close, and the carrier as the pump last read it.
+    fn close(
+        &self,
+        gauges: Option<Gauges>,
+        made: Made,
+        carrier: (CarrierClass, TcpEnd),
+    ) -> LayerWindow {
+        let made = made.since(self.made);
+        LayerWindow {
+            written: self.written,
+            loss: loss(self.gauges, gauges, self.video_bytes),
+            age_p90: self.age_p90(),
+            qp: made.qp(),
+            bpf: made.bytes_per_frame(),
+            carrier: carrier.0,
+            tcp_end: carrier.1,
+        }
+    }
+}
+
+/// FR-148 P4b-6 step 6e — SCTP's loss events between two looks at the gauges
+/// (fast retransmissions and T3-rtx expiries, association-wide), over the
+/// chunks that `video_bytes`, the bytes of the frames written whole on
+/// `video-bytes`, fill. A `video-deadline` chunk that is reported missing is
+/// abandoned, never retransmitted, so the events count no chunk of that
+/// channel, and its bytes are not in the count either. `None` when no byte
+/// rode `video-bytes`: a window on `video-deadline` alone is decided by its
+/// age, as a window with no gauges is.
+fn loss(start: Option<Gauges>, end: Option<Gauges>, video_bytes: u64) -> Option<f64> {
+    let (start, end) = (start?, end?);
+    if end.max_payload == 0 || video_bytes == 0 {
+        return None;
+    }
+    let events = |g: Gauges| g.fast_retransmits.saturating_add(g.t3_expiries);
+    let lost = events(end).saturating_sub(events(start));
+    Some(lost as f64 * f64::from(end.max_payload) / video_bytes as f64)
+}
+
+impl<W: Wire> Lane<W> {
+    /// FR-148 P4b-6 step 6e — at a frame's turn, under `shadow` and `on`: the
+    /// layering verdict's window. The first opens at the first frame after an
+    /// encoder that can layer took the switch, so a lane whose switch no such
+    /// encoder holds (the FFmpeg pump's) never runs a verdict; each closes at
+    /// the first frame at or past its end, which opens the next. A closed
+    /// window is read with `can_layer`'s facts; its line is said at a change
+    /// and at the first window, and its state left for the `path delivery`
+    /// line. Under `on` a change sets the switch, and nothing else: the
+    /// encoder lands it on a key frame of its own. A fact that blocks layering
+    /// turned the switch off where it was stored, before the next encode
+    /// ([`Block`]); the close reads it with the facts as they stand, so a fact
+    /// gone by the close still turns the verdict off and names it.
+    fn layers_at(&mut self, now: Instant) {
+        let holder = self.switch.holder();
+        let due = match &self.layers {
+            None => holder != Holder::Unheld,
+            Some(layers) => now.saturating_duration_since(layers.window.start) >= LAYER_WINDOW,
+        };
+        if !due {
+            return;
+        }
+        let gauges = self.wire.gauges();
+        let made = self.switch.made_so_far();
+        let carrier = self.carrier();
+        // The facts that blocked layering where they were stored, since the
+        // last close, each read as failing even when gone by now.
+        let blocks = self.switch.take_blocks();
+        let facts = LayerFacts {
+            mode: self.counters.mode,
+            declared: self.wire.declared() && !blocks.has(Block::Undeclared),
+            cell: matches!(holder, Holder::Libvpx { .. }) && !blocks.has(Block::Cell),
+            follower: self.followed.load(Relaxed) || blocks.has(Block::Follower),
+            cbr: holder == Holder::Libvpx { cbr: true } && !blocks.has(Block::Vbr),
+        };
+        let Some(layers) = self.layers.as_deref_mut() else {
+            self.layers = Some(Box::new(Layers {
+                verdict: LayerVerdict::new(),
+                windows: 0,
+                said: false,
+                window: Window::open(now, gauges, made),
+            }));
+            return;
+        };
+        let window = layers.window.close(gauges, made, carrier);
+        let changed = layers.verdict.read(facts, &window);
+        layers.windows += 1;
+        if changed && self.counters.mode == Mode::On {
+            self.switch.set(layers.verdict.is_on());
+        }
+        if changed || !layers.said {
+            layers.said = true;
+            emit_layers(&LayersLine {
+                session_id: self.session_id,
+                mode: self.counters.mode,
+                on: layers.verdict.is_on(),
+                why: layers.verdict.why(),
+                windows: layers.windows,
+                window,
+            });
+        }
+        self.counters.note_layers(layers.verdict.read_out());
+        layers.window.reopen(now, gauges, made);
+    }
+}
+
 fn ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
@@ -2005,13 +2647,18 @@ mod tests {
     }
 
     /// A lane on a scripted wire, its counts and its class, and a clock that
-    /// moves 10 ms a frame.
+    /// moves 10 ms a frame. FR-148 P4b-6 step 6e — and the pump's switch,
+    /// which no encoder holds until a cell says one does, its follower flag,
+    /// and the loss events the scripted gauges have counted.
     struct Rig {
         fake: Fake,
         lane: Lane<Fake>,
         counters: Arc<Counters>,
         class: Arc<AtomicU8>,
         t: Instant,
+        switch: Layering,
+        followed: Arc<AtomicBool>,
+        lost: u64,
     }
 
     impl Rig {
@@ -2023,19 +2670,24 @@ mod tests {
             let fake = Fake::new();
             let counters = Arc::new(Counters::new(mode));
             let class = Arc::new(AtomicU8::new(C::Unknown.code()));
+            let (switch, followed) = (Layering::new(), Arc::new(AtomicBool::new(false)));
             let lane = Lane::new(
                 fake.clone(),
                 sid(),
                 Arc::clone(&counters),
                 Arc::clone(&class),
                 framed,
-            );
+            )
+            .layered(switch.clone(), Arc::clone(&followed));
             Self {
                 fake,
                 lane,
                 counters,
                 class,
                 t: Instant::now() + Duration::from_secs(60),
+                switch,
+                followed,
+                lost: 0,
             }
         }
 
@@ -2134,37 +2786,104 @@ mod tests {
             futures::executor::block_on(self.lane.route_at(kind, len, at, at))
                 .map(|r| (r.dc, r.frame_seq))
         }
+
+        /// FR-148 P4b-6 step 6e — one of the verdict's windows: `frames`
+        /// referenced deltas of one chunk each (1,200 bytes, the scripted
+        /// association's `max_payload`), one `LAYER_WINDOW / frames` after the
+        /// other, each `age_ms` old at its road and sent whole; and `lost` loss
+        /// events on the gauges after its first frame, which closes the window
+        /// before it.
+        fn window(&mut self, frames: u32, age_ms: u64, lost: u64) {
+            self.window_sent(frames, age_ms, lost, true);
+        }
+
+        /// [`Self::window`], each frame's send `ok` or failed.
+        fn window_sent(&mut self, frames: u32, age_ms: u64, lost: u64, ok: bool) {
+            let step = LAYER_WINDOW / frames;
+            for i in 0..frames {
+                self.t += step;
+                self.fake.st().gauges = Some(Gauges {
+                    max_payload: 1_200,
+                    fast_retransmits: self.lost,
+                    ..Gauges::default()
+                });
+                let enqueued = self.t - Duration::from_millis(age_ms);
+                let routed =
+                    futures::executor::block_on(self.lane.route_at(false, 1_200, enqueued, self.t));
+                if let Some(out) = routed {
+                    assert_eq!(self.lane.written_at(&out, ok, self.t), ok);
+                }
+                if i == 0 {
+                    self.lost += lost;
+                }
+            }
+        }
+
+        /// FR-148 P4b-6 step 6e — [`Self::window`], frame `i` of kind
+        /// `kind(i)` and `len` bytes long, each `age_ms` old at its road and
+        /// sent whole; its first frame closes the open window, so the window
+        /// it opens holds its frames alone: the stream each frame rode.
+        fn window_kinds(
+            &mut self,
+            frames: u32,
+            len: usize,
+            age_ms: u64,
+            lost: u64,
+            kind: impl Fn(u32) -> FrameKind,
+        ) -> Vec<u16> {
+            let step = LAYER_WINDOW / frames;
+            if let Some(layers) = self.lane.layers.as_deref() {
+                self.t = self.t.max(layers.window.start + LAYER_WINDOW - step);
+            }
+            let mut rode = Vec::new();
+            for i in 0..frames {
+                self.t += step;
+                self.fake.st().gauges = Some(Gauges {
+                    max_payload: 1_200,
+                    fast_retransmits: self.lost,
+                    ..Gauges::default()
+                });
+                let enqueued = self.t - Duration::from_millis(age_ms);
+                let routed =
+                    futures::executor::block_on(self.lane.route_at(kind(i), len, enqueued, self.t));
+                if let Some(out) = routed {
+                    rode.push(out.dc);
+                    assert!(self.lane.written_at(&out, true, self.t));
+                }
+                if i == 0 {
+                    self.lost += lost;
+                }
+            }
+            rode
+        }
+
+        /// FR-148 P4b-6 step 6e — the open window's loss, as its close reads
+        /// it with the gauges as they stand.
+        fn loss_now(&self) -> Option<f64> {
+            let layers = self.lane.layers.as_deref().expect("a verdict runs");
+            let gauges = self.fake.st().gauges;
+            let made = self.switch.made_so_far();
+            layers.window.close(gauges, made, self.lane.carrier()).loss
+        }
+
+        /// FR-148 P4b-6 step 6e — the lane takes `pump`'s switch and follower
+        /// flag, as [`Pump::lane`] gives them.
+        fn share(&mut self, pump: &Pump) {
+            self.switch = pump.layering();
+            self.followed = Arc::clone(&pump.followed);
+            self.lane.switch = pump.layering();
+            self.lane.followed = Arc::clone(&pump.followed);
+        }
     }
 
     /// What `f` logged, beside what it returned.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test's own log capture, never a console (root clippy.toml, #3938)"
-    )]
     fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        // Two dispatchers, never one: with one, a callsite's interest is taken
-        // once for every thread.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let subscriber = tracing_subscriber::fmt()
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone())
             .with_target(false)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
             .finish();
-        let out = tracing::subscriber::with_default(subscriber, f);
-        let text = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+        let out = roomler_log_capture::with_default(subscriber, f);
+        let text = log.text();
         (out, text)
     }
 
@@ -2321,14 +3040,16 @@ mod tests {
     /// pump that serves it, and a lane on a scripted wire that names the
     /// pump's reads in its lines and reads the viewer's declaration from the
     /// session's slot (FR-148 P4b-6). Each has a fresh id, since sessions are
-    /// found by id.
+    /// found by id. FR-148 P4b-6 step 6e — the lane holds the pump's switch and
+    /// follower flag, as `Pump::lane` gives them.
     fn ends(mode: Mode) -> (Arc<Session>, Pump, Rig) {
         let id = ObjectId::new();
         let session = Session::register(id, Arc::new(AtomicBool::new(false)));
-        let rig = Rig::new(mode);
+        let mut rig = Rig::new(mode);
         let mut pump = Pump::new(id, &rig.counters);
         pump.class = Arc::clone(&rig.class);
         rig.fake.st().report = Some(session.viewer_relay());
+        rig.share(&pump);
         (session, pump, rig)
     }
 
@@ -2963,35 +3684,13 @@ mod tests {
 
     /// [`logged`], for a future: what it logged while it was polled, beside
     /// its output. The tasks it spawned log to nobody.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test's own log capture, never a console (root clippy.toml, #3938)"
-    )]
     async fn logged_async<T>(f: impl Future<Output = T>) -> (T, String) {
-        use tracing::instrument::WithSubscriber;
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        // Two dispatchers, as `logged` keeps them.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let subscriber = tracing_subscriber::fmt()
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone())
             .with_target(false)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
             .finish();
-        let out = f.with_subscriber(subscriber).await;
-        let text = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
-        (out, text)
+        let out = roomler_log_capture::with_default_async(subscriber, f).await;
+        (out, log.text())
     }
 
     /// FR-148 P4b — a session's two ends, both webrtc-rs peers in this
@@ -5011,5 +5710,1102 @@ mod tests {
         }
         assert_eq!(rig.t - t1, ms(1_280), "granted once the rule's gap opens");
         assert_eq!(split(id).owed_granted, 1);
+    }
+
+    /// FR-148 P4b-6 step 6e — `can_layer` holding: `on`, a declared viewer, a
+    /// libvpx encoder that took error resilience, no follower, CBR.
+    fn can() -> LayerFacts {
+        LayerFacts {
+            mode: Mode::On,
+            declared: true,
+            cell: true,
+            follower: false,
+            cbr: true,
+        }
+    }
+
+    /// A window that wrote 60 kB on `class` (its TCP leg, if any, at the
+    /// agent's end), with `loss` and a 90th percentile age of `age_ms`.
+    fn win(class: CarrierClass, loss: Option<f64>, age_ms: Option<u64>) -> LayerWindow {
+        LayerWindow {
+            written: 60_000,
+            loss,
+            age_p90: age_ms.map(Duration::from_millis),
+            qp: Some(90),
+            bpf: Some(1_200),
+            carrier: class,
+            tcp_end: match class.is_tcp() {
+                true => TcpEnd::Agent,
+                false => TcpEnd::None,
+            },
+        }
+    }
+
+    /// Whether the verdict is on after each of `windows`, read under `facts`.
+    fn after(facts: LayerFacts, windows: &[LayerWindow]) -> Vec<bool> {
+        let mut verdict = LayerVerdict::new();
+        windows
+            .iter()
+            .map(|w| {
+                verdict.read(facts, w);
+                verdict.is_on()
+            })
+            .collect()
+    }
+
+    /// A verdict turned on by two windows of loss.
+    fn turned_on() -> LayerVerdict {
+        let lossy = win(C::Direct, Some(0.02), Some(10));
+        let mut verdict = LayerVerdict::new();
+        verdict.read(can(), &lossy);
+        assert!(verdict.read(can(), &lossy) && verdict.is_on(), "on first");
+        verdict
+    }
+
+    /// FR-148 P4b-6 step 6e, cell 1: two windows of loss at the bar turn
+    /// layering on, the carrier all UDP (direct, the agent's TURN over UDP, or
+    /// a direct mesh tier; no TCP leg at either end) and the age low; one does
+    /// not. Its why is the loss. Under D55's pick the class decided, and UDP
+    /// kept every frame on `video-bytes`.
+    #[test]
+    fn loss_on_an_all_udp_carrier_turns_layering_on() {
+        for class in [C::Direct, C::TurnUdp, C::MeshDirect] {
+            let lossy = win(class, Some(LAYER_ON_LOSS), Some(10));
+            let mut verdict = LayerVerdict::new();
+            assert!(!verdict.read(can(), &lossy), "{class:?}: one window");
+            assert!(!verdict.is_on(), "{class:?}");
+            assert!(verdict.read(can(), &lossy), "{class:?}: two in a row");
+            assert!(verdict.is_on(), "{class:?}");
+            assert_eq!(verdict.why(), LayerWhy::Loss, "{class:?}");
+        }
+    }
+
+    /// Cell 2: a TCP leg, at the agent's end (its TURN over TCP or TLS, or a
+    /// mesh tier that relays) or the viewer's, with no loss and low age, keeps
+    /// layering off however long it runs. Under D55's pick a TCP leg put the
+    /// chain on `video-deadline`.
+    #[test]
+    fn a_tcp_leg_with_no_loss_and_no_queueing_keeps_layering_off() {
+        for (class, end) in [
+            (C::TurnTcp, TcpEnd::Agent),
+            (C::TurnTls, TcpEnd::Both),
+            (C::MeshRelay, TcpEnd::Agent),
+            (C::Direct, TcpEnd::Viewer),
+        ] {
+            let clean = LayerWindow {
+                tcp_end: end,
+                ..win(class, Some(0.0), Some(10))
+            };
+            let mut verdict = LayerVerdict::new();
+            for k in 0..20 {
+                assert!(!verdict.read(can(), &clean), "{class:?} {end:?} {k}");
+                assert!(!verdict.is_on(), "{class:?} {end:?} {k}");
+                assert_eq!(verdict.why(), LayerWhy::Quiet, "{class:?} {end:?}");
+            }
+        }
+    }
+
+    /// Cell 3: one window's burst turns nothing on. A window over a bar, then
+    /// one between the bars (over the quiet bars, under the on bars) or a quiet
+    /// one, starts the count again; two over a bar in a row turn layering on,
+    /// the first by loss and the second by age as well.
+    #[test]
+    fn one_window_s_burst_turns_nothing_on_two_do() {
+        let burst = win(C::Direct, Some(0.02), Some(10));
+        let between = win(C::Direct, Some(0.003), Some(70));
+        let quiet = win(C::Direct, Some(0.0), Some(10));
+        let slow = win(C::Direct, Some(0.0), Some(150));
+        let script = [burst, between, burst, quiet, burst, between];
+        assert_eq!(after(can(), &script), [false; 6]);
+        assert_eq!(
+            after(can(), &[burst, quiet, burst, burst]),
+            [false, false, false, true]
+        );
+        assert_eq!(after(can(), &[burst, slow]), [false, true]);
+    }
+
+    /// Cell 4: age alone over its bar turns layering on: no loss at all, the
+    /// frames' 90th percentile at 100 ms twice, and its why is the age. Quiet
+    /// windows turn it off after 30 s of them, not sooner: five keep it on and
+    /// the sixth turns it off, why quiet. A window at 50 ms on the way is not
+    /// quiet, and starts the 30 s again.
+    #[test]
+    fn age_alone_over_the_bar_turns_it_on_and_quiet_for_30_s_turns_it_off_not_sooner() {
+        assert_eq!(LAYER_OFF_WINDOWS, 6, "30 s of 5 s windows");
+        let slow = win(C::Direct, Some(0.0), Some(100));
+        let quiet = win(C::Direct, Some(0.0), Some(49));
+        let between = win(C::Direct, Some(0.0), Some(50));
+        let mut verdict = LayerVerdict::new();
+        assert!(!verdict.read(can(), &slow));
+        assert!(verdict.read(can(), &slow) && verdict.is_on());
+        assert_eq!(verdict.why(), LayerWhy::Age);
+        for k in 1..LAYER_OFF_WINDOWS {
+            assert!(!verdict.read(can(), &quiet), "quiet window {k}");
+            assert!(verdict.is_on(), "on after {k} quiet windows");
+            assert_eq!(verdict.read_out().toward_off, k);
+        }
+        assert!(!verdict.read(can(), &between) && verdict.is_on());
+        assert_eq!(verdict.read_out().toward_off, 0, "50 ms starts it again");
+        for k in 1..LAYER_OFF_WINDOWS {
+            assert!(!verdict.read(can(), &quiet), "quiet window {k}, again");
+        }
+        assert!(verdict.is_on(), "five quiet windows: 25 s");
+        assert!(verdict.read(can(), &quiet), "the sixth: 30 s");
+        assert!(!verdict.is_on());
+        assert_eq!(verdict.why(), LayerWhy::Quiet);
+        assert_eq!(verdict.read_out().toward_off, 0);
+    }
+
+    /// Cell 5: an undeclared viewer, a follower, VBR, a cell that cannot layer,
+    /// and `off`, each keep layering off however many windows are over both
+    /// bars, and each turns it off at once, at the first window it fails, each
+    /// naming its why. Both runs start again: with the fact holding again it
+    /// takes two windows over a bar to turn it back on. `shadow` decides as
+    /// `on` does.
+    #[test]
+    fn an_undeclared_viewer_a_follower_vbr_or_a_cell_that_cannot_layer_keeps_it_off_and_turns_it_off_at_once()
+     {
+        let lossy = win(C::TurnTcp, Some(0.02), Some(150));
+        let unset = LayersRead {
+            on: false,
+            toward_on: 0,
+            toward_off: 0,
+        };
+        for (facts, why) in [
+            (
+                LayerFacts {
+                    declared: false,
+                    ..can()
+                },
+                LayerWhy::Undeclared,
+            ),
+            (
+                LayerFacts {
+                    follower: true,
+                    ..can()
+                },
+                LayerWhy::Follower,
+            ),
+            (
+                LayerFacts {
+                    cbr: false,
+                    ..can()
+                },
+                LayerWhy::Vbr,
+            ),
+            (
+                LayerFacts {
+                    cell: false,
+                    ..can()
+                },
+                LayerWhy::Cell,
+            ),
+            (
+                LayerFacts {
+                    mode: Mode::Off,
+                    ..can()
+                },
+                LayerWhy::Mode,
+            ),
+        ] {
+            let mut verdict = LayerVerdict::new();
+            for k in 0..5 {
+                assert!(!verdict.read(facts, &lossy), "{why:?}: window {k}");
+                assert_eq!(verdict.read_out(), unset, "{why:?}: window {k}");
+                assert_eq!(verdict.why(), why);
+            }
+            let mut verdict = turned_on();
+            assert!(verdict.read(facts, &lossy), "{why:?}: off at once");
+            assert_eq!(verdict.read_out(), unset, "{why:?}");
+            assert_eq!(verdict.why(), why);
+            assert!(!verdict.read(can(), &lossy) && !verdict.is_on(), "{why:?}");
+            assert_eq!(
+                verdict.why(),
+                LayerWhy::Quiet,
+                "{why:?}: nothing keeps it off"
+            );
+            assert!(verdict.read(can(), &lossy) && verdict.is_on(), "{why:?}");
+        }
+        let shadow = LayerFacts {
+            mode: Mode::Shadow,
+            ..can()
+        };
+        assert_eq!(after(shadow, &[lossy, lossy]), [false, true]);
+    }
+
+    /// Cell 6: a window with no frame written is no evidence either way,
+    /// whatever its loss and age read: between two windows over a bar it does
+    /// not break their run, and between quiet windows it neither counts toward
+    /// the 30 s nor breaks it. A failing fact still turns layering off at it.
+    /// A window with no gauges at one of its ends has its loss unread: its age
+    /// alone counts when that decides (over the on bar while off, over the off
+    /// bar while on), and otherwise it keeps the run where it was. At the
+    /// lane, a frame whose send failed is not written, so a window of failed
+    /// sends is no evidence either.
+    #[test]
+    fn a_window_with_no_frame_written_is_no_evidence() {
+        let burst = win(C::Direct, Some(0.02), Some(150));
+        let quiet = win(C::Direct, Some(0.0), Some(10));
+        let blanks = [
+            LayerWindow {
+                written: 0,
+                ..burst
+            },
+            LayerWindow {
+                written: 0,
+                ..quiet
+            },
+            LayerWindow {
+                written: 0,
+                loss: None,
+                age_p90: None,
+                ..quiet
+            },
+        ];
+        for blank in blanks {
+            let script = [burst, blank, blank, burst];
+            assert_eq!(
+                after(can(), &script),
+                [false, false, false, true],
+                "{blank:?}"
+            );
+            let mut verdict = turned_on();
+            for _ in 1..LAYER_OFF_WINDOWS {
+                assert!(!verdict.read(can(), &quiet) && !verdict.read(can(), &blank));
+            }
+            assert!(verdict.is_on(), "{blank:?}");
+            assert_eq!(verdict.read_out().toward_off, LAYER_OFF_WINDOWS - 1);
+            let follower = LayerFacts {
+                follower: true,
+                ..can()
+            };
+            let mut joined = verdict;
+            assert!(
+                joined.read(follower, &blank) && !joined.is_on(),
+                "{blank:?}"
+            );
+            assert!(verdict.read(can(), &quiet) && !verdict.is_on(), "{blank:?}");
+        }
+        let unread = |age_ms| win(C::Direct, None, Some(age_ms));
+        assert_eq!(after(can(), &[burst, unread(150)]), [false, true]);
+        assert_eq!(
+            after(can(), &[burst, unread(10), burst]),
+            [false, false, true]
+        );
+        assert_eq!(
+            after(can(), &[burst, unread(10), quiet, burst]),
+            [false, false, false, false]
+        );
+        let mut verdict = turned_on();
+        for _ in 1..LAYER_OFF_WINDOWS {
+            assert!(!verdict.read(can(), &quiet) && !verdict.read(can(), &unread(10)));
+        }
+        assert_eq!(verdict.read_out().toward_off, LAYER_OFF_WINDOWS - 1);
+        assert!(!verdict.read(can(), &unread(60)) && verdict.is_on());
+        assert_eq!(
+            verdict.read_out().toward_off,
+            0,
+            "its age alone breaks the run"
+        );
+        let mut rig = Rig::new(Mode::On);
+        rig.declare(true);
+        rig.switch.held_by_libvpx(true);
+        rig.window(50, 0, 1);
+        rig.window_sent(50, 0, 1, false);
+        rig.window(50, 0, 1);
+        assert!(!rig.switch.is_on(), "failed sends are no evidence");
+        rig.window(1, 0, 0);
+        assert!(rig.switch.is_on(), "nor breaks the run");
+    }
+
+    /// FR-148 P4b-6 step 6e, cell 7: the lane runs the verdict over scripted
+    /// gauges, with a libvpx stand-in holding the switch (CBR) and a declared
+    /// viewer. Under `on`, two windows of loss turn the switch on at the frame
+    /// that closes the second; the line says so, with the cost the encoder
+    /// reported over that window; and the `path delivery` line reads the state.
+    /// Under `shadow` the verdict turns on as `on`'s does, its line says so
+    /// with `(shadow)`, and the switch stays off. Under `off` the lane runs no
+    /// verdict: no look at the gauges, no line, no state. A lane whose switch
+    /// no encoder holds runs none either, under `on` too.
+    #[test]
+    fn shadow_sets_nothing_on_sets_the_switch_off_never_runs_the_verdict() {
+        for mode in [Mode::Off, Mode::Shadow, Mode::On] {
+            let mut rig = Rig::new(mode);
+            rig.declare(true);
+            rig.switch.held_by_libvpx(true);
+            let ((), out) = logged(|| {
+                rig.window(50, 0, 1);
+                rig.window(50, 0, 1);
+                for _ in 0..4 {
+                    rig.switch.made(4_100, Some(88));
+                }
+                rig.window(1, 0, 0);
+            });
+            let line = rig.counters.take(None);
+            let on = Some(LayersRead {
+                on: true,
+                toward_on: 0,
+                toward_off: 0,
+            });
+            let first = "off (why=quiet, loss=2.000 %, age_p90_ms=0, windows=1, qp=None, bpf=None, carrier=unknown, tcp_end=none)";
+            let change = "on (why=loss, loss=2.000 %, age_p90_ms=0, windows=2, qp=88, bpf=4100, carrier=unknown, tcp_end=none)";
+            match mode {
+                Mode::Off => {
+                    assert!(!rig.switch.is_on(), "off sets nothing");
+                    assert_eq!(rig.fake.st().gauge_reads, 0, "off looks at nothing");
+                    assert!(!out.contains("video layers"), "{out}");
+                    assert_eq!(line, None);
+                }
+                Mode::Shadow => {
+                    assert!(!rig.switch.is_on(), "shadow sets nothing");
+                    assert!(
+                        out.contains(&format!("video layers (shadow): {first}")),
+                        "{out}"
+                    );
+                    assert!(
+                        out.contains(&format!("video layers (shadow): {change}")),
+                        "{out}"
+                    );
+                    assert_eq!(line.and_then(|l| l.layers), on);
+                }
+                Mode::On => {
+                    assert!(rig.switch.is_on(), "on sets the switch");
+                    assert!(out.contains(&format!("video layers: {first}")), "{out}");
+                    assert!(out.contains(&format!("video layers: {change}")), "{out}");
+                    assert_eq!(line.and_then(|l| l.layers), on);
+                }
+            }
+            assert_eq!(
+                out.matches("video layers").count(),
+                (mode != Mode::Off) as usize * 2
+            );
+        }
+        let mut rig = Rig::new(Mode::On);
+        rig.declare(true);
+        let ((), out) = logged(|| {
+            for _ in 0..4 {
+                rig.window(50, 200, 5);
+            }
+        });
+        assert!(!rig.switch.is_on(), "no encoder holds the switch");
+        assert!(!out.contains("video layers"), "{out}");
+        assert_eq!(rig.counters.take(None).and_then(|l| l.layers), None);
+    }
+
+    /// Cell 7's facts, from where the lane reads them: under `on`, with the
+    /// switch on, the pump's word on a follower, the viewer's report, the
+    /// encoder's rate control and a refusal each turn it off at the next
+    /// window's close, the line naming the fact; and the `path delivery`
+    /// line's windows toward on and off follow the windows.
+    #[test]
+    fn a_fact_turns_the_switch_off_at_the_next_window_s_close() {
+        let state = |on, toward_on, toward_off| {
+            Some(LayersRead {
+                on,
+                toward_on,
+                toward_off,
+            })
+        };
+        let read = |rig: &Rig| rig.counters.take(None).and_then(|l| l.layers);
+        for why in [
+            LayerWhy::Follower,
+            LayerWhy::Undeclared,
+            LayerWhy::Vbr,
+            LayerWhy::Cell,
+        ] {
+            let mut rig = Rig::new(Mode::On);
+            rig.declare(true);
+            rig.switch.held_by_libvpx(true);
+            rig.window(50, 0, 1);
+            rig.window(50, 0, 0);
+            assert_eq!(
+                read(&rig),
+                state(false, 1, 0),
+                "{why:?}: one window of loss"
+            );
+            rig.window(50, 120, 0);
+            assert_eq!(read(&rig), state(false, 0, 0), "{why:?}: a clean one");
+            rig.window(50, 0, 1);
+            assert_eq!(read(&rig), state(false, 1, 0), "{why:?}: one of age");
+            rig.window(50, 0, 0);
+            assert!(rig.switch.is_on(), "{why:?}: on, at the second over a bar");
+            rig.window(1, 0, 0);
+            assert_eq!(read(&rig), state(true, 0, 1), "{why:?}: one quiet");
+            match why {
+                LayerWhy::Follower => rig.followed.store(true, Relaxed),
+                LayerWhy::Undeclared => rig.declare(false),
+                LayerWhy::Vbr => rig.switch.held_by_libvpx(false),
+                _ => rig.switch.refused(),
+            }
+            let ((), out) = logged(|| rig.window(1, 0, 0));
+            assert!(!rig.switch.is_on(), "{why:?}");
+            let said = format!("video layers: off (why={}, ", why.word());
+            assert!(out.contains(&said), "{why:?}: {out}");
+            assert_eq!(read(&rig), state(false, 0, 0), "{why:?}");
+        }
+    }
+
+    /// FR-148 P4b-6 step 6e, cell 8, in the `vp9-444` build: the verdict's
+    /// change reaches 6d's encoder through the switch, and the encoder's next
+    /// packet is a key frame, with a discardable TL1 after it. The lane writes
+    /// that key frame as any other: the key frame ledger counts it. The
+    /// encoder said it holds the switch under CBR, and reported each packet it
+    /// made.
+    #[cfg(feature = "vp9-444")]
+    #[test]
+    fn the_change_lands_on_a_key_frame() {
+        use crate::capture::{Damage, Frame, PixelFormat};
+        use crate::encode::libvpx::{Vp9Chroma, Vp9Encoder};
+        let frame = |k: u64| {
+            let data: Vec<u8> = (0..64 * 64_u64)
+                .flat_map(|i| {
+                    let v = ((i % 64 + i / 64 + 2 * k) % 64 * 4) as u8;
+                    [v, v / 2, 255 - v, 255]
+                })
+                .collect();
+            Frame {
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                pixel_format: PixelFormat::Bgra,
+                data: data.into(),
+                monotonic_us: 1_000 + k * 33_333,
+                monitor: 0,
+                damage: Damage::Unknown,
+                source: None,
+            }
+        };
+        let mut rig = Rig::new(Mode::On);
+        rig.declare(true);
+        let mut enc = Vp9Encoder::new_with_fps_chroma(64, 64, 30, Vp9Chroma::Yuv444)
+            .expect("init")
+            .with_layering(rig.switch.clone());
+        assert_eq!(rig.switch.holder(), Holder::Libvpx { cbr: true });
+        let (mut k, mut bytes) = (0, 0);
+        let mut next = |enc: &mut Vp9Encoder| {
+            let mut out = enc.encode_sync(&frame(k)).expect("encode");
+            k += 1;
+            assert_eq!(out.len(), 1, "one packet a frame");
+            let p = out.remove(0);
+            bytes += p.data.len() as u64;
+            p
+        };
+        assert!(next(&mut enc).is_keyframe, "the first frame");
+        for _ in 0..3 {
+            let p = next(&mut enc);
+            assert!(!p.is_keyframe && !p.discardable, "unlayered while off");
+        }
+        rig.window(50, 0, 1);
+        rig.window(50, 0, 1);
+        assert!(!rig.switch.is_on(), "the second window is not closed yet");
+        rig.window(1, 0, 0);
+        assert!(rig.switch.is_on(), "the verdict's change");
+        let key = next(&mut enc);
+        assert!(key.is_keyframe, "the change lands on a key frame");
+        let tl1 = next(&mut enc);
+        assert!(tl1.discardable && !tl1.is_keyframe, "TL1 after it");
+        let made = rig.switch.made_so_far();
+        assert_eq!((made.frames, made.bytes), (6, bytes), "every packet made");
+        let ledger = |rig: &Rig| rig.counters.take(None).unwrap().kf_written;
+        let before = ledger(&rig);
+        let wire = crate::encode::layering::record_bytes(&key, 0);
+        rig.t += Duration::from_millis(10);
+        let out = futures::executor::block_on(rig.lane.route_at(
+            FrameKind::of(&wire),
+            wire.len(),
+            rig.t,
+            rig.t,
+        ))
+        .expect("written");
+        assert_eq!(out.dc, BYTES, "a key frame rides video-bytes");
+        assert!(rig.lane.written_at(&out, true, rig.t));
+        assert_eq!(
+            ledger(&rig),
+            (before.0 + 1, before.1),
+            "the ledger counts it"
+        );
+    }
+
+    /// FR-148 P4b-6 step 6e, cell 9: the `video layers` line, as a value
+    /// (`LayersLine`), names its fields in their order and nothing after them,
+    /// on one line at INFO, with `(shadow)` after `layers` under `shadow`.
+    /// Every value is a number, `None`, a loss to three places, or a word of
+    /// its field's closed set, over every why, class and end and the numbers'
+    /// edges. And by type: the line's types name no `String` and no `str`, so
+    /// a word can only be an enum's, and nor does the fn that writes it.
+    #[test]
+    fn the_line_names_its_fields_in_order_and_carries_no_string() {
+        let full = LayersLine {
+            session_id: sid(),
+            mode: Mode::Shadow,
+            on: true,
+            why: LayerWhy::Loss,
+            windows: 7,
+            window: LayerWindow {
+                written: 60_000,
+                loss: Some(0.005_12),
+                age_p90: Some(Duration::from_millis(120)),
+                qp: Some(88),
+                bpf: Some(4_100),
+                carrier: C::TurnTcp,
+                tcp_end: TcpEnd::Agent,
+            },
+        };
+        let ((), out) = logged(|| emit_layers(&full));
+        assert_eq!(out.lines().count(), 1, "one line: {out:?}");
+        let session = ") session=65a1b2c3d4e5f60718293a4c";
+        let mut rest = out.as_str();
+        for want in [
+            " INFO ",
+            "video layers (shadow): on (",
+            "why=loss",
+            ", loss=0.512 %",
+            ", age_p90_ms=120",
+            ", windows=7",
+            ", qp=88",
+            ", bpf=4100",
+            ", carrier=turn_tcp",
+            ", tcp_end=agent",
+        ] {
+            let at = rest
+                .find(want)
+                .unwrap_or_else(|| panic!("{want:?} is not in order in {out:?}"));
+            rest = &rest[at + want.len()..];
+        }
+        assert_eq!(
+            rest.trim_end(),
+            session,
+            "nothing after the fields: {out:?}"
+        );
+        let mut lines = Vec::new();
+        for why in [
+            LayerWhy::Loss,
+            LayerWhy::Age,
+            LayerWhy::Quiet,
+            LayerWhy::Undeclared,
+            LayerWhy::Follower,
+            LayerWhy::Vbr,
+            LayerWhy::Cell,
+            LayerWhy::Mode,
+        ] {
+            lines.push(LayersLine { why, ..full });
+        }
+        for carrier in C::ALL {
+            lines.push(LayersLine {
+                window: LayerWindow {
+                    carrier,
+                    ..full.window
+                },
+                ..full
+            });
+        }
+        for tcp_end in [TcpEnd::None, TcpEnd::Agent, TcpEnd::Viewer, TcpEnd::Both] {
+            lines.push(LayersLine {
+                window: LayerWindow {
+                    tcp_end,
+                    ..full.window
+                },
+                ..full
+            });
+        }
+        for (mode, on) in [(Mode::On, true), (Mode::On, false), (Mode::Shadow, false)] {
+            lines.push(LayersLine { mode, on, ..full });
+        }
+        let edges = [
+            (None, None, None, None, 0),
+            (Some(0.0), Some(Duration::ZERO), Some(0), Some(0), 1),
+            (
+                Some(1.0e6),
+                Some(Duration::MAX),
+                Some(u64::MAX),
+                Some(u64::MAX),
+                u64::MAX,
+            ),
+        ];
+        for (loss, age_p90, qp, bpf, windows) in edges {
+            let window = LayerWindow {
+                loss,
+                age_p90,
+                qp,
+                bpf,
+                ..full.window
+            };
+            lines.push(LayersLine {
+                windows,
+                window,
+                ..full
+            });
+        }
+        let ((), out) = logged(|| lines.iter().for_each(emit_layers));
+        let printed: Vec<&str> = out.lines().collect();
+        assert_eq!(printed.len(), lines.len(), "a line each");
+        let words = |name: &str| -> Option<Vec<&'static str>> {
+            match name {
+                "why" => Some(vec![
+                    "loss",
+                    "age",
+                    "quiet",
+                    "undeclared",
+                    "follower",
+                    "vbr",
+                    "cell",
+                    "mode",
+                ]),
+                "carrier" => Some(C::ALL.iter().map(|c| c.word()).collect()),
+                "tcp_end" => Some(vec!["none", "agent", "viewer", "both"]),
+                _ => None,
+            }
+        };
+        let digits = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+        let mut bad = Vec::new();
+        for line in &printed {
+            let head = [
+                "video layers: on (",
+                "video layers: off (",
+                "video layers (shadow): on (",
+                "video layers (shadow): off (",
+            ];
+            let Some((at, head)) = head.iter().find_map(|h| line.find(h).map(|at| (at, h))) else {
+                bad.push(format!("no head: {line:?}"));
+                continue;
+            };
+            let body = &line[at + head.len()..];
+            let Some(body) = body.trim_end().strip_suffix(session) else {
+                bad.push(format!("no close: {line:?}"));
+                continue;
+            };
+            let mut names = Vec::new();
+            for field in body.split(", ") {
+                let Some((name, value)) = field.split_once('=') else {
+                    bad.push(format!("{field:?} is no name=value in {line:?}"));
+                    continue;
+                };
+                names.push(name);
+                let known = match (words(name), name) {
+                    (Some(words), _) => words.contains(&value),
+                    (None, "loss") => {
+                        value == "None"
+                            || value.strip_suffix(" %").is_some_and(|v| {
+                                v.split_once('.').is_some_and(|(int, frac)| {
+                                    digits(int) && frac.len() == 3 && digits(frac)
+                                })
+                            })
+                    }
+                    (None, "windows") => digits(value),
+                    (None, _) => value == "None" || digits(value),
+                };
+                if !known {
+                    bad.push(format!("{name}={value}: not one of the field's values"));
+                }
+            }
+            let order = [
+                "why",
+                "loss",
+                "age_p90_ms",
+                "windows",
+                "qp",
+                "bpf",
+                "carrier",
+                "tcp_end",
+            ];
+            if names != order {
+                bad.push(format!("{names:?}: not the line's fields in order"));
+            }
+        }
+        // The pin, on each type's body and the writer's, their comments left
+        // out. (Each head is built from parts, so the search never finds this
+        // cell.)
+        let src = include_str!("media_deadline.rs").replace("\r\n", "\n");
+        for (kind, name, open) in [
+            ("struct", "LayersLine", " {"),
+            ("struct", "LayerWindow", " {"),
+            ("enum", "LayerWhy", " {"),
+            ("fn", "emit_layers", "("),
+        ] {
+            let head = ["\npub ", kind, " ", name, open].concat();
+            let at = src.find(&head).unwrap_or_else(|| panic!("{head:?}"));
+            let body = &src[at + head.len()..];
+            let body = &body[..body.find("\n}").expect("the body's end")];
+            let code: Vec<&str> = body
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect();
+            let code = code.join("\n");
+            let tokens: Vec<&str> = code
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .collect();
+            for text in ["String", "str"] {
+                if tokens.contains(&text) {
+                    bad.push(format!("{kind} {name} names {text}"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}\n{out}");
+    }
+
+    /// Every second frame discardable, from a referenced one.
+    fn tl1(i: u32) -> FrameKind {
+        match i % 2 {
+            0 => FrameKind::Delta,
+            _ => FrameKind::Discardable,
+        }
+    }
+
+    /// The verdict's windows in a row toward off, as the `path delivery` line
+    /// reads them.
+    fn toward_off(rig: &Rig) -> Option<u32> {
+        rig.counters
+            .take(None)
+            .and_then(|l| l.layers)
+            .map(|read| read.toward_off)
+    }
+
+    /// FR-148 P4b-6 step 6e: the loss counts SCTP's loss events over the
+    /// chunks of the frames written whole on `video-bytes` alone, the only
+    /// channel whose chunks the events count: a `video-deadline` chunk that is
+    /// reported missing is abandoned, never retransmitted. With layering on
+    /// and every second frame on `video-deadline`, gauges that lose 1 % of
+    /// `video-bytes`' chunks read 1 %, and not the half of it that a count over
+    /// every frame written gives.
+    #[test]
+    fn the_loss_is_read_over_the_chunks_on_video_bytes_alone() {
+        let mut rig = Rig::new(Mode::On);
+        rig.declare(true);
+        rig.switch.held_by_libvpx(true);
+        rig.window(50, 0, 1);
+        rig.window(50, 0, 1);
+        let rode = rig.window_kinds(200, 1_200, 0, 1, tl1);
+        assert!(
+            rig.switch.is_on(),
+            "layering on, from the window's first frame"
+        );
+        assert_eq!(rode.iter().filter(|&&dc| dc == DL).count(), 100, "half");
+        assert_eq!(rode.iter().filter(|&&dc| dc == BYTES).count(), 100);
+        let loss = rig.loss_now().expect("read");
+        assert!(
+            (loss - 0.01).abs() < 1e-12,
+            "the loss reads {:.3} %",
+            loss * 100.0
+        );
+    }
+
+    /// FR-148 P4b-6 step 6e: the same rule, as the verdict reads it. With
+    /// layering on, a path that loses 0.15 % of the chunks on `video-bytes`
+    /// keeps it on, each window over the quiet bar (0.1 %). Read over every
+    /// frame written, half of them on `video-deadline`, it would read 0.075 %,
+    /// under that bar, and 30 s of such windows would turn layering off while
+    /// the path still loses.
+    #[test]
+    fn a_path_that_still_loses_keeps_layering_on() {
+        let mut rig = Rig::new(Mode::On);
+        rig.declare(true);
+        rig.switch.held_by_libvpx(true);
+        rig.window(50, 0, 1);
+        rig.window(50, 0, 1);
+        for n in 0..LAYER_OFF_WINDOWS + 2 {
+            // 100 frames of 8,000 bytes on `video-bytes`: 666.7 chunks, one lost.
+            rig.window_kinds(200, 8_000, 0, 1, tl1);
+            assert!(rig.switch.is_on(), "window {n}: on while the path loses");
+        }
+        let loss = rig.loss_now().expect("read");
+        assert!((loss - 0.0015).abs() < 1e-12, "{loss}");
+        assert_eq!(toward_off(&rig), Some(0), "no window was quiet");
+    }
+
+    /// FR-148 P4b-6 step 6e: with layering off every frame rides `video-bytes`,
+    /// so the loss reads as it did over every frame written. Under `shadow`,
+    /// and under `on` with the switch off, a key frame and its referenced
+    /// deltas that lose one chunk in 100 read 1 %.
+    #[test]
+    fn with_layering_off_the_loss_reads_as_before() {
+        for mode in [Mode::Shadow, Mode::On] {
+            let mut rig = Rig::new(mode);
+            rig.declare(true);
+            rig.switch.held_by_libvpx(true);
+            rig.window(50, 0, 0);
+            let key_then_deltas = |i: u32| FrameKind::from(i == 0);
+            let rode = rig.window_kinds(100, 1_200, 0, 1, key_then_deltas);
+            assert!(!rig.switch.is_on(), "{mode:?}: layering off");
+            assert!(rode.iter().all(|&dc| dc == BYTES), "{mode:?}: {rode:?}");
+            assert_eq!(rode.len(), 100, "{mode:?}");
+            let loss = rig.loss_now().expect("read");
+            assert!((loss - 0.01).abs() < 1e-12, "{mode:?}: {loss}");
+        }
+    }
+
+    /// FR-148 P4b-6 step 6e: a window whose frames all rode `video-deadline`
+    /// wrote no chunk the loss events can count, so its loss is unread, as the
+    /// loss of a window with no gauges is. It then counts only where its age
+    /// alone decides: never as quiet, so it neither ends nor breaks a run of
+    /// quiet windows with its age under the quiet bar, and with its age over
+    /// that bar it breaks the run. A window with no frame written on either
+    /// channel stays no evidence at all (cell 6).
+    #[test]
+    fn a_window_on_video_deadline_alone_reads_no_loss_and_is_never_quiet() {
+        let mut rig = Rig::new(Mode::On);
+        rig.declare(true);
+        rig.switch.held_by_libvpx(true);
+        rig.window(50, 0, 1);
+        rig.window(50, 0, 1);
+        let delta = |_| FrameKind::Delta;
+        let disc = |_| FrameKind::Discardable;
+        rig.window_kinds(50, 1_200, 0, 0, delta);
+        assert!(rig.switch.is_on(), "on");
+        for _ in 0..LAYER_OFF_WINDOWS - 2 {
+            rig.window_kinds(50, 1_200, 0, 0, delta);
+        }
+        let rode = rig.window_kinds(50, 1_200, 0, 0, disc);
+        assert!(rode.iter().all(|&dc| dc == DL), "{rode:?}");
+        assert_eq!(toward_off(&rig), Some(LAYER_OFF_WINDOWS - 1));
+        assert_eq!(rig.loss_now(), None, "no chunk the events count");
+        rig.window_kinds(50, 1_200, 60, 0, disc);
+        assert!(
+            rig.switch.is_on(),
+            "a window on video-deadline alone is never quiet"
+        );
+        assert_eq!(
+            toward_off(&rig),
+            Some(LAYER_OFF_WINDOWS - 1),
+            "nor breaks the run"
+        );
+        rig.window_kinds(50, 1_200, 0, 0, delta);
+        assert!(rig.switch.is_on());
+        assert_eq!(
+            toward_off(&rig),
+            Some(0),
+            "its age over the quiet bar breaks it"
+        );
+    }
+
+    /// A session under `mode` whose lane reads its pump's switch, with a
+    /// declared viewer, a CBR libvpx stand-in holding the switch, and two
+    /// windows of loss behind it: under `on` the switch is on.
+    fn layered(mode: Mode) -> (Arc<Session>, Pump, Rig) {
+        let (session, pump, mut rig) = ends(mode);
+        session
+            .viewer_relay()
+            .note(&lanes(Some(serde_json::json!(2))));
+        rig.switch.held_by_libvpx(true);
+        rig.window(50, 0, 1);
+        rig.window(50, 0, 1);
+        rig.window(1, 0, 0);
+        assert_eq!(rig.switch.is_on(), mode == Mode::On, "{mode:?}");
+        (session, pump, rig)
+    }
+
+    /// FR-148 P4b-6 step 6e: a follower turns layering off at the pump's pass
+    /// that stores it ([`Pump::followed`]), before that pass's encode, with no
+    /// window: the switch is off at once, and the next window's close reads
+    /// the fact and names it. A follower already there, or one leaving,
+    /// changes nothing more. Under `shadow` the switch is never on, and the
+    /// verdict reads the fact as `on`'s does.
+    #[test]
+    fn a_follower_turns_the_switch_off_at_the_pass_that_stores_it() {
+        for mode in [Mode::Shadow, Mode::On] {
+            let (_session, pump, mut rig) = layered(mode);
+            pump.followed(false);
+            assert_eq!(rig.switch.is_on(), mode == Mode::On, "{mode:?}: none yet");
+            pump.followed(true);
+            assert!(
+                !rig.switch.is_on(),
+                "{mode:?}: off at the store, before a frame"
+            );
+            pump.followed(true);
+            let ((), out) = logged(|| rig.window(1, 0, 0));
+            let tag = if mode == Mode::Shadow {
+                " (shadow)"
+            } else {
+                ""
+            };
+            let said = format!("video layers{tag}: off (why=follower, ");
+            assert!(out.contains(&said), "{mode:?}: {out}");
+            pump.followed(false);
+            rig.window(1, 0, 0);
+            assert!(!rig.switch.is_on(), "{mode:?}: a leave turns nothing on");
+        }
+    }
+
+    /// FR-148 P4b-6 step 6e: a viewer's report that stops declaring `lanes`
+    /// turns layering off where the control channel stores it
+    /// ([`ViewerRelayReport::note`]), before the pump's next encode, with no
+    /// window; one that still declares changes nothing. The next window's
+    /// close reads the fact and names it.
+    #[test]
+    fn a_report_that_stops_declaring_turns_the_switch_off_at_its_store() {
+        let (session, _pump, mut rig) = layered(Mode::On);
+        let report = session.viewer_relay();
+        report.note(&lanes(Some(serde_json::json!(3))));
+        assert!(rig.switch.is_on(), "still declared");
+        report.note(&lanes(None));
+        assert!(
+            !rig.switch.is_on(),
+            "off at the report's store, before a frame"
+        );
+        let ((), out) = logged(|| rig.window(1, 0, 0));
+        assert!(out.contains("video layers: off (why=undeclared, "), "{out}");
+    }
+
+    /// FR-148 P4b-6 step 6e: the verdict reads, at its window's close, each
+    /// blocking fact stored since the window opened, gone or not: a follower
+    /// that came and went, a report that undeclared and declared again, a VBR
+    /// build or a refusal that a CBR build followed, each inside one window,
+    /// turns the verdict off at that close, its line naming the fact. So the
+    /// verdict and the switch, which the store turned off, agree, and two
+    /// windows over a bar turn layering on again.
+    #[test]
+    fn a_fact_gone_by_the_close_still_turns_the_verdict_off_and_names_it() {
+        for why in [
+            LayerWhy::Follower,
+            LayerWhy::Undeclared,
+            LayerWhy::Vbr,
+            LayerWhy::Cell,
+        ] {
+            let (session, pump, mut rig) = layered(Mode::On);
+            let report = session.viewer_relay();
+            match why {
+                LayerWhy::Follower => {
+                    pump.followed(true);
+                    pump.followed(false);
+                }
+                LayerWhy::Undeclared => {
+                    report.note(&lanes(None));
+                    report.note(&lanes(Some(serde_json::json!(2))));
+                }
+                LayerWhy::Vbr => {
+                    rig.switch.held_by_libvpx(false);
+                    rig.switch.held_by_libvpx(true);
+                }
+                _ => {
+                    rig.switch.refused();
+                    rig.switch.held_by_libvpx(true);
+                }
+            }
+            let ((), out) = logged(|| rig.window(1, 0, 0));
+            let said = format!("video layers: off (why={}, ", why.word());
+            assert!(out.contains(&said), "{why:?}: {out}");
+            assert!(
+                !rig.switch.is_on(),
+                "{why:?}: the switch and the verdict agree"
+            );
+            let read = rig.counters.take(None).and_then(|l| l.layers);
+            assert_eq!(read.map(|read| read.on), Some(false), "{why:?}");
+            rig.window(50, 0, 1);
+            rig.window(50, 0, 1);
+            assert!(
+                rig.switch.is_on(),
+                "{why:?}: on again, once the fact is read"
+            );
+        }
+    }
+
+    /// FR-148 P4b-6 step 6e, in the `vp9-444` build: a follower joins a layered
+    /// pump. The pump's pass takes the pipeline's key frame requests with its
+    /// followers counted under the same lock, and stores the follower fact
+    /// before its encode (`peer.rs`'s pass, which `layering`'s wiring cell
+    /// pins), so libvpx finds the switch off when it lands the joiner's key
+    /// frame: the join brings one key frame, the joiner's own, and an
+    /// unlayered stream from it, past the next window's close, which names
+    /// the follower.
+    #[cfg(feature = "vp9-444")]
+    #[test]
+    fn a_join_brings_one_key_frame_the_joiner_s_own_and_an_unlayered_stream() {
+        use crate::capture::{Damage, Frame, PixelFormat};
+        use crate::encode::VideoEncoder;
+        use crate::encode::libvpx::{Vp9Chroma, Vp9Encoder};
+        use crate::media_share::{FollowerSink, Pipeline, PipelineKey};
+        let _serial = crate::media_share::test_serial();
+        let frame = |k: u64| {
+            let data: Vec<u8> = (0..64 * 64_u64)
+                .flat_map(|i| {
+                    let v = ((i % 64 + i / 64 + 2 * k) % 64 * 4) as u8;
+                    [v, v / 2, 255 - v, 255]
+                })
+                .collect();
+            Frame {
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                pixel_format: PixelFormat::Bgra,
+                data: data.into(),
+                monotonic_us: 1_000 + k * 33_333,
+                monitor: 0,
+                damage: Damage::Unknown,
+                source: None,
+            }
+        };
+        let (_session, pump, mut rig) = layered(Mode::On);
+        let key = PipelineKey::FfmpegDc("TEST-FR148-6E-JOIN");
+        let pipeline = Pipeline::register(key, pump.session_id);
+        let mut enc = Vp9Encoder::new_with_fps_chroma(64, 64, 30, Vp9Chroma::Yuv444)
+            .expect("init")
+            .with_layering(pump.layering());
+        let mut k = 0;
+        // One pass, from the pipeline's key frame requests to the encode, in
+        // the pump's order; then its packet as the send task writes it, 33 ms
+        // after the one before.
+        let mut pass = |enc: &mut Vp9Encoder, rig: &mut Rig| -> char {
+            let (shared_kf, followers) = pipeline.take_keyframe_requested_counted();
+            pump.followed(followers > 0);
+            if shared_kf {
+                enc.request_keyframe();
+            }
+            let mut out = enc.encode_sync(&frame(k)).expect("encode");
+            k += 1;
+            assert_eq!(out.len(), 1, "one packet a frame");
+            let p = out.remove(0);
+            let wire = crate::encode::layering::record_bytes(&p, 0);
+            rig.t += Duration::from_millis(33);
+            let kind = FrameKind::of(&wire);
+            let out =
+                futures::executor::block_on(rig.lane.route_at(kind, wire.len(), rig.t, rig.t))
+                    .expect("written");
+            assert!(rig.lane.written_at(&out, true, rig.t));
+            match (p.is_keyframe, p.discardable) {
+                (true, _) => 'K',
+                (false, true) => 'd',
+                (false, false) => '.',
+            }
+        };
+        let before: String = (0..6).map(|_| pass(&mut enc, &mut rig)).collect();
+        assert_eq!(before, "Kd.d.d", "layered before the join");
+        let sink = FollowerSink {
+            session_id: ObjectId::new(),
+            video_bytes_dc: Arc::new(tokio::sync::Mutex::new(None)),
+            control_dc: Arc::new(tokio::sync::Mutex::new(None)),
+            keyframe_requested: Arc::new(AtomicBool::new(false)),
+            target_resolution: Arc::new(Mutex::new(crate::peer::TargetResolution::Native)),
+            quality_state: Arc::new(AtomicU8::new(2)),
+            viewer_report: Arc::new(crate::encode::viewer_rate::ViewerFeedback::new()),
+            priority: Arc::new(AtomicU8::new(1)),
+            capture_native_dims: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            encoded_dims: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            chunk_framing: false,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime for the join");
+        let joined = runtime
+            .block_on(async { crate::media_share::try_join(key, sink, 30) })
+            .expect("joined");
+        // Two windows' frames: the first window closes about 150 frames on.
+        let frames = 2 * 152;
+        let (after, out) = logged(|| {
+            (0..frames)
+                .map(|_| pass(&mut enc, &mut rig))
+                .collect::<String>()
+        });
+        let want = format!("K{}", ".".repeat(frames - 1));
+        assert_eq!(
+            after, want,
+            "one key frame, the joiner's own, and an unlayered stream from it"
+        );
+        assert!(!rig.switch.is_on());
+        assert_eq!(
+            out.matches("video layers: off (why=follower, ").count(),
+            1,
+            "{out}"
+        );
+        drop(joined);
     }
 }

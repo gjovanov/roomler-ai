@@ -22,6 +22,7 @@
 
 use std::sync::Arc;
 
+use crate::tunnel::OriginQueue;
 use axum::{
     Router,
     extract::FromRef,
@@ -35,13 +36,12 @@ use roomler_ai_db::indexes::{
     index_unique_partial_named,
 };
 use roomler_ai_mod_fleet::FleetState;
-use roomler_ai_remote_control::signaling::ServerMsg;
 use roomler_ai_services::dao::{
     key_rotation_audit::KeyRotationAuditDao, overlay_network::OverlayNetworkDao,
     overlay_node::OverlayNodeDao, overlay_policy::OverlayPolicyDao,
     peer_relay_audit::PeerRelayAuditDao, ssh_activity::SshActivityDao, ssh_audit::SshAuditDao,
     ssh_pending::SshPendingDao, tunnel_audit::TunnelAuditDao, tunnel_client::TunnelClientDao,
-    tunnel_policy::TunnelPolicyDao,
+    tunnel_policy::TunnelPolicyDao, tunnel_session::TunnelSessionDao,
 };
 use roomler_core::{
     Capabilities, Core, Hooks, Module, TenantCtx, WsRegistration, rate_limit::RateLimiter,
@@ -68,6 +68,7 @@ pub mod ssh_grant_acks;
 pub mod tunnel;
 pub mod tunnel_admission;
 pub mod tunnel_enrollment;
+pub mod tunnel_resume;
 pub mod turn_usage;
 pub mod routes {
     pub mod agent_ssh;
@@ -79,10 +80,10 @@ pub mod routes {
     pub mod tunnel;
 }
 
-/// Outbound channel for a connected node, keyed by its id. Used here for
-/// **tunnel-client** overlay nodes (`overlay_nodes_by_id`); the host keeps
-/// an alias of the same shape for its per-forward-session map until P7b.
-pub type TunnelClientOutbound = Arc<DashMap<ObjectId, mpsc::Sender<ServerMsg>>>;
+/// A connection's queue, as the server's other parts reach it ([`OriginQueue`]):
+/// a tunnel client's own, by its id, in `overlay_nodes_by_id`; a session's
+/// originator's, by the session's id, in `tunnel_clients_by_session`.
+pub type TunnelClientOutbound = Arc<DashMap<ObjectId, OriginQueue>>;
 
 /// The module's state: the core, the fleet module it is built on, and what
 /// network owns.
@@ -97,6 +98,9 @@ pub struct NetworkState {
     pub tunnel_clients: Arc<TunnelClientDao>,
     pub tunnel_policies: Arc<TunnelPolicyDao>,
     pub tunnel_audit: Arc<TunnelAuditDao>,
+    /// FR-158 P2 — one record per tunnel session kept across its sockets'
+    /// drops ([`tunnel_resume`]).
+    pub tunnel_sessions: Arc<TunnelSessionDao>,
 
     // Overlay-network subsystem (Tailscale-style L3 mesh)
     pub overlay_networks: Arc<OverlayNetworkDao>,
@@ -198,7 +202,7 @@ pub struct NetworkState {
     pub tunnel_presence_tokens: Arc<DashMap<ObjectId, String>>,
     /// Per-tunnel-session WS outbound channels, keyed by the
     /// `tunnel_session_id` issued on `rc:tunnel.open`. The tunnel WS handler
-    /// registers its sender on TunnelOpen success and unregisters on
+    /// registers its queue on TunnelOpen success and unregisters on
     /// disconnect / TunnelTerminate; the agent socket's tunnel relay reads
     /// this map to relay `TcpForwardAccept` / `TcpForwardReject` /
     /// `TcpHalfClose` / `TcpClosed` / `TunnelTerminate` from agent → client.
@@ -220,6 +224,12 @@ pub struct NetworkState {
     /// routes-only agent read as IDLE and got its WS cycled (tearing every
     /// declared route plus its overlay carriers).
     pub tunnel_sessions_by_origin_agent: Arc<DashMap<ObjectId, HashSet<ObjectId>>>,
+    /// FR-158 P2 — the kept tunnel sessions this pod holds a half of, each
+    /// half named by the connection that holds it ([`tunnel_resume::Kept`]).
+    /// A guard here may be held while touching `tunnel_clients_by_session`
+    /// and the two indexes above, never the reverse, and never
+    /// `tunnel_presence_tokens`.
+    pub tunnel_kept: Arc<DashMap<ObjectId, tunnel_resume::Kept>>,
     /// C-5 — directory owner-tokens for LOCAL derp registrations
     /// (`roomler:own:derp:<net>:<pubkey>`); refreshed by the directory
     /// heartbeat while the registry holds the key.
@@ -289,11 +299,13 @@ impl Module for NetworkState {
             tunnel_clients_by_session: Arc::new(DashMap::new()),
             tunnel_sessions_by_target_agent: Arc::new(DashMap::new()),
             tunnel_sessions_by_origin_agent: Arc::new(DashMap::new()),
+            tunnel_kept: Arc::new(DashMap::new()),
             derp_presence_tokens: Arc::new(DashMap::new()),
             derp_rehome_cooldowns: Arc::new(DashMap::new()),
             tunnel_clients: Arc::new(TunnelClientDao::new(db)),
             tunnel_policies: Arc::new(TunnelPolicyDao::new(db)),
             tunnel_audit: Arc::new(TunnelAuditDao::new(db)),
+            tunnel_sessions: Arc::new(TunnelSessionDao::new(db)),
             // P2b — carving is opt-in per deployment. With the flag off the
             // DAO behaves exactly as it did pre-P2b (no registry reads at all).
             overlay_networks: Arc::new(
@@ -370,6 +382,9 @@ impl Module for NetworkState {
         // FR-115 P4b — coturn's statistics DB into `turn_bytes` per org.
         // Subscribes to nothing unless `relay_allowance.turn_attribution`.
         turn_usage::spawn(state.clone());
+        // FR-158 P2 — the sweep of kept tunnel sessions nobody ended at their
+        // `resume_by`. Spawned only while the tunnel window is on.
+        tunnel_resume::spawn(state.clone());
         // C-3/C-5 — the directory heartbeat for this module's classes
         // (tunnel sessions, derp registrations). The agent-presence half is
         // fleet's, spawned by its init.
@@ -377,6 +392,7 @@ impl Module for NetworkState {
             let dir = dir.clone();
             let tunnel_tokens = state.tunnel_presence_tokens.clone();
             let tunnel_sessions = state.tunnel_clients_by_session.clone();
+            let tunnel_kept = state.tunnel_kept.clone();
             let derp_tokens = state.derp_presence_tokens.clone();
             let derp_reg = state.derp_registry.clone();
             tokio::spawn(async move {
@@ -386,9 +402,14 @@ impl Module for NetworkState {
                     // map holds the session (every path that ends one drops
                     // the map entry, which stops the refresh here; the 90 s
                     // TTL then reaps the record — no explicit release).
+                    // FR-158 P2: a kept session whose client is away is
+                    // refreshed while this pod keeps it.
                     let dead: Vec<ObjectId> = tunnel_tokens
                         .iter()
-                        .filter(|e| !tunnel_sessions.contains_key(e.key()))
+                        .filter(|e| {
+                            !tunnel_sessions.contains_key(e.key())
+                                && !tunnel_kept.contains_key(e.key())
+                        })
                         .map(|e| *e.key())
                         .collect();
                     for sid in dead {
@@ -657,9 +678,10 @@ impl Module for NetworkState {
         self.indexes_for(self.settings.overlay.multi_block_enabled)
     }
 
-    /// The eleven collections this module owns, for an explicit `multi_block`
+    /// The twelve collections this module owns, for an explicit `multi_block`
     /// schema. The specs are the ones the db crate's plan held before P7a, in
-    /// the plan's order, plus the two FR-40 P2 added to `overlay_nodes`.
+    /// the plan's order, plus the two FR-40 P2 added to `overlay_nodes` and
+    /// FR-158 P2's `tunnel_sessions`.
     fn indexes_for(&self, multi_block: bool) -> Vec<IndexSet> {
         // Multi-org P2b — the GLOBAL overlay block registry. Deliberately NOT
         // tenant-scoped: its entire job is guaranteeing that two tenants can
@@ -857,6 +879,22 @@ impl Module for NetworkState {
                     index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
                 ],
             },
+            // FR-158 P2: a tunnel session kept across its sockets' drops. The
+            // two half indexes serve a device's open records as either half (a
+            // removal), `{ended_at, resume_by}` the sweep, and `expires_at`
+            // retention, always set (O7 b): 30 days past the last attach while
+            // whole, a day past `resume_by` while a half is away, a week past
+            // the end.
+            IndexSet {
+                collection: "tunnel_sessions",
+                pre_ops: Vec::new(),
+                indexes: vec![
+                    index(bson::doc! { "client.id": 1, "ended_at": 1, "created_at": 1 }),
+                    index(bson::doc! { "exit.agent_id": 1, "ended_at": 1, "created_at": 1 }),
+                    index(bson::doc! { "ended_at": 1, "resume_by": 1 }),
+                    index_ttl(bson::doc! { "expires_at": 1 }, 0),
+                ],
+            },
             // FR-40 overlay-key rotation orders — who ordered which device to
             // retire its key, dispatched or refused. Same 90-day TTL as the
             // other audit logs.
@@ -1001,7 +1039,9 @@ impl Module for NetworkState {
                     .await;
             }
             // Tunnel session records (their sessions die with this pod; the
-            // CLI redials and re-opens on the survivor).
+            // CLI redials and re-opens on the survivor). A kept session's
+            // record in `tunnel_sessions` stays: the survivor's sweep ends it
+            // at its `resume_by`, or a claim does.
             let held: Vec<(ObjectId, String)> = state
                 .tunnel_presence_tokens
                 .iter()

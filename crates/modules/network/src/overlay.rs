@@ -58,7 +58,7 @@ use tunnel_core::policy::{
 
 use roomler_core::turn::build_turn_config;
 
-use crate::NetworkState;
+use crate::{NetworkState, tunnel::Pushed};
 
 /// Which underlying host an overlay message arrived from, captured at
 /// the WS handler so the broker can resolve the node + route replies.
@@ -2209,7 +2209,7 @@ enum Delivery {
     /// that pod's own refresh.
     NotHere,
     /// A socket on this pod that did not take the push, its queue full: a
-    /// live node missed this delta.
+    /// live node missed this delta. A tunnel-client node's socket ends for it.
     QueueFull,
 }
 
@@ -2305,32 +2305,45 @@ async fn push_to_node(
             }
         },
         NodeRef::TunnelClient { tunnel_client_id } => {
-            // Clone the Sender out of the DashMap Ref so the shard guard
-            // isn't held across the `.await` (the established pattern in
-            // `remote_control::relay_to_client`).
-            let tx = state
-                .overlay_nodes_by_id
-                .get(tunnel_client_id)
-                .map(|e| e.value().clone());
-            match tx {
-                Some(tx) => match tx.send(msg).await {
-                    Ok(()) => Delivery::Sent,
-                    Err(e) => {
-                        miss_line!(
-                            miss_at_debug(in_fan, Delivery::NotHere),
-                            %tunnel_client_id, %e, "overlay: client node channel closed; skipped"
-                        );
-                        Delivery::NotHere
-                    }
-                },
-                None => {
-                    miss_line!(
-                        miss_at_debug(in_fan, Delivery::NotHere),
-                        %tunnel_client_id, "overlay: client node not connected; skipped"
-                    );
-                    Delivery::NotHere
-                }
-            }
+            push_to_client_node(&state.overlay_nodes_by_id, tunnel_client_id, msg, in_fan).await
+        }
+    }
+}
+
+/// #4662 — [`push_to_node`] for a tunnel-client node: `msg` onto the queue
+/// `nodes` holds for it, which returns at once
+/// ([`crate::tunnel::OriginQueue::send`]). A full queue ends the node's socket
+/// and counts as [`Delivery::QueueFull`].
+async fn push_to_client_node(
+    nodes: &crate::TunnelClientOutbound,
+    tunnel_client_id: &ObjectId,
+    msg: ServerMsg,
+    in_fan: bool,
+) -> Delivery {
+    // Clone the queue out of the DashMap Ref, so the shard guard is held for
+    // the clone alone.
+    let Some(queue) = nodes.get(tunnel_client_id).map(|e| e.value().clone()) else {
+        miss_line!(
+            miss_at_debug(in_fan, Delivery::NotHere),
+            %tunnel_client_id, "overlay: client node not connected; skipped"
+        );
+        return Delivery::NotHere;
+    };
+    match queue.send(msg) {
+        Pushed::Queued => Delivery::Sent,
+        Pushed::Full => {
+            miss_line!(
+                miss_at_debug(in_fan, Delivery::QueueFull),
+                %tunnel_client_id, "overlay: client node queue full; skipped"
+            );
+            Delivery::QueueFull
+        }
+        Pushed::Closed => {
+            miss_line!(
+                miss_at_debug(in_fan, Delivery::NotHere),
+                %tunnel_client_id, "overlay: client node channel closed; skipped"
+            );
+            Delivery::NotHere
         }
     }
 }
@@ -3627,6 +3640,82 @@ mod tests {
         assert_eq!(Delivery::Sent.label(), "sent");
         assert_eq!(Delivery::NotHere.label(), "not_here");
         assert_eq!(Delivery::QueueFull.label(), "queue_full");
+    }
+
+    /// A pass's delta that removes node `n`.
+    fn delta(n: u64) -> ServerMsg {
+        ServerMsg::OverlayNetmapDelta {
+            epoch: n,
+            upserts: Vec::new(),
+            removes: vec![ObjectId::new()],
+        }
+    }
+
+    /// One push to tunnel-client node `id`, as a fan-out pass pushes, which
+    /// returns at once.
+    async fn push_now(
+        nodes: &crate::TunnelClientOutbound,
+        id: ObjectId,
+        msg: ServerMsg,
+    ) -> Delivery {
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            push_to_client_node(nodes, &id, msg, true),
+        )
+        .await
+        .expect("the push returns at once")
+    }
+
+    /// #4662 — an overlay push to a tunnel-client node whose queue is full
+    /// returns at once, ends that node's socket, once, and counts as a full
+    /// queue; a later push finds the socket ended, as one to a node with no
+    /// socket here finds none.
+    #[tokio::test]
+    async fn an_overlay_push_to_a_full_tunnel_client_node_ends_that_socket_once() {
+        let id = ObjectId::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let write_side = tokio::spawn(std::future::pending::<()>());
+        let nodes = crate::TunnelClientOutbound::default();
+        nodes.insert(
+            id,
+            crate::tunnel::OriginQueue::tunnel_client(
+                id,
+                tx,
+                crate::tunnel::QueuedBytes::new(usize::MAX),
+                write_side.abort_handle(),
+            ),
+        );
+
+        let mut fanned = FanCount::default();
+        for n in 0..2 {
+            fanned.note(push_now(&nodes, id, delta(n)).await);
+        }
+
+        assert_eq!(
+            fanned,
+            FanCount {
+                sent: 1,
+                not_here: 0,
+                queue_full: 1
+            }
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(5), write_side)
+            .await
+            .expect("the full queue ends the node's socket");
+        assert!(ended.is_err_and(|e| e.is_cancelled()));
+        assert_eq!(push_now(&nodes, id, delta(2)).await, Delivery::NotHere);
+        assert_eq!(
+            push_now(&nodes, ObjectId::new(), delta(3)).await,
+            Delivery::NotHere
+        );
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(ServerMsg::OverlayNetmapDelta { epoch: 0, .. })
+            ),
+            "the first delta is queued"
+        );
+        assert!(rx.try_recv().is_err(), "nothing more is queued");
     }
 
     /// A node row with just enough shape for `to_netmap_peer`.

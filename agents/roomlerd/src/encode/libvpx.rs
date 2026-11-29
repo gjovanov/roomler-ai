@@ -179,6 +179,10 @@ pub struct Vp9Encoder {
     /// Each encode's flags asked of libvpx, and its packet's flags.
     #[cfg(test)]
     trace: Vec<(vpx::vpx_enc_frame_flags_t, vpx::vpx_codec_frame_flags_t)>,
+    /// FR-148 P4b-6 step 6e — a refusing stand-in: while set, an error
+    /// resilience change is refused as libvpx would refuse it.
+    #[cfg(test)]
+    refuse_config_set: bool,
 }
 
 // `vpx_codec_ctx_t` contains raw `*const`/`*mut` pointers into
@@ -387,6 +391,8 @@ impl Vp9Encoder {
             tl1_next: false,
             #[cfg(test)]
             trace: Vec::new(),
+            #[cfg(test)]
+            refuse_config_set: false,
         };
         enc.apply_screen_content_controls();
         Ok(enc)
@@ -396,8 +402,12 @@ impl Vp9Encoder {
     /// temporal-layer switch. While the switch is on, frames alternate TL0 and
     /// TL1 from a key frame and each TL1 packet is discardable; a change of the
     /// switch lands on a key frame. The VP9 pump hands every encoder it builds
-    /// the same switch, so a rebuild keeps it.
+    /// the same switch, so a rebuild keeps it. FR-148 P4b-6 step 6e — the
+    /// encoder tells the switch it holds it, and whether it runs CBR, from the
+    /// rate-control mode its build read; one that does not turns the switch
+    /// off here, before its first frame.
     pub fn with_layering(mut self, layering: crate::encode::layering::Layering) -> Self {
+        layering.held_by_libvpx(self.cfg.rc_end_usage == vpx::vpx_rc_mode::VPX_CBR);
         self.layering = Some(layering);
         self
     }
@@ -408,17 +418,33 @@ impl Vp9Encoder {
     /// candidates from the frame decoded just before it, which for a TL0 frame
     /// is the TL1 frame a decoder that drops TL1 never saw: TL0 alone then
     /// decodes differently from the frame after the first TL1, and fails soon
-    /// after. Whether libvpx took the change.
+    /// after. Whether libvpx took the change. FR-148 P4b-6 step 6e —
+    /// refused, the cached config keeps the value libvpx holds, so a later
+    /// config set (a rate change) carries no refused value.
     fn set_error_resilient(&mut self, on: bool) -> bool {
+        let was = self.cfg.g_error_resilient;
         self.cfg.g_error_resilient = if on {
             vpx::VPX_ERROR_RESILIENT_DEFAULT
         } else {
             0
         };
+        let took = self.config_set() == vpx::VPX_CODEC_OK;
+        if !took {
+            self.cfg.g_error_resilient = was;
+        }
+        took
+    }
+
+    /// The cached config, set on libvpx. FR-148 P4b-6 step 6e — a test's
+    /// refusing stand-in answers an error instead.
+    fn config_set(&mut self) -> vpx::vpx_codec_err_t {
+        #[cfg(test)]
+        if self.refuse_config_set {
+            return vpx::VPX_CODEC_INVALID_PARAM;
+        }
         // SAFETY: ctx is alive; cfg is the one libvpx accepted with only
         // `g_error_resilient` changed, which is runtime-settable.
-        let err = unsafe { vpx::vpx_codec_enc_config_set(&mut self.ctx, &self.cfg) };
-        err == vpx::VPX_CODEC_OK
+        unsafe { vpx::vpx_codec_enc_config_set(&mut self.ctx, &self.cfg) }
     }
 
     fn apply_screen_content_controls(&mut self) {
@@ -785,8 +811,10 @@ impl Vp9Encoder {
             if self.set_error_resilient(layered) || !layered {
                 self.layered = layered;
                 self.force_keyframe = true;
-            } else {
-                self.layering = None;
+            } else if let Some(layering) = self.layering.take() {
+                // FR-148 P4b-6 step 6e: the switch off from here, and the
+                // verdict reads the cell as unable.
+                layering.refused();
             }
         }
         let force_kf = self.force_keyframe || self.is_fresh();
@@ -870,6 +898,9 @@ impl Vp9Encoder {
             let is_keyframe = (frame_pkt.flags & vpx::VPX_FRAME_IS_KEY) != 0;
             #[cfg(test)]
             self.trace.push((flags, frame_pkt.flags));
+            if let Some(layering) = &self.layering {
+                layering.made(sz as u64, last_qp); // FR-148 P4b-6 step 6e: the line's cost
+            }
             out.push(EncodedPacket {
                 data: slice.to_vec(),
                 is_keyframe,
@@ -2237,7 +2268,7 @@ mod fr112_bench {
 #[cfg(test)]
 mod fr148_p4b6 {
     use super::*;
-    use crate::encode::layering::{Layering, record_bytes};
+    use crate::encode::layering::{Holder, Layering, record_bytes};
     use crate::peer::{video_bytes_is_discardable, video_bytes_is_keyframe};
     use sha2::{Digest, Sha256};
     use std::time::{Duration, Instant};
@@ -2915,6 +2946,75 @@ mod fr148_p4b6 {
                 assert_eq!(got.error, None, "{why}");
                 assert_eq!(got.equal, got.kept, "{why}: TL0 decodes the same alone");
                 assert!(worst > 25.0, "{why}: worst Y PSNR {worst:.1} dB");
+            }
+        }
+    }
+
+    /// FR-148 P4b-6 step 6e, on a refusing stand-in: when libvpx refuses error
+    /// resilience, the encoder's cached config keeps the value libvpx holds,
+    /// so the next config set (a rate change) does not carry the refused value
+    /// to libvpx. The switch is dropped, the holder reads the refusal, the
+    /// change lands nowhere, and the refusal turns the switch off where it is
+    /// stored, before the next encode.
+    #[test]
+    fn the_refused_error_resilience_leaves_cfg_as_libvpx_holds_it() {
+        let scene = Scene::new();
+        for chroma in [Vp9Chroma::Yuv444, Vp9Chroma::Yuv420] {
+            let switch = Layering::new();
+            let mut enc = encoder(chroma).with_layering(switch.clone());
+            for k in 0..3 {
+                one(&mut enc, &scene, Clip::Scroll, k);
+            }
+            enc.refuse_config_set = true;
+            switch.set(true);
+            let p = one(&mut enc, &scene, Clip::Scroll, 3);
+            let why = chroma.as_str();
+            assert!(
+                !p.is_keyframe && !p.discardable,
+                "{why}: the change lands nowhere"
+            );
+            assert!(!header(&p.data).resilient, "{why}");
+            assert_eq!(switch.holder(), Holder::Refused, "{why}");
+            assert!(!switch.is_on(), "{why}: the refusal turns the switch off");
+            assert_eq!(
+                enc.cfg.g_error_resilient, 0,
+                "{why}: cfg as libvpx holds it"
+            );
+            enc.refuse_config_set = false;
+            enc.set_bitrate(enc.target_bitrate / 2);
+            for k in 4..12 {
+                let p = one(&mut enc, &scene, Clip::Scroll, k);
+                let resilient = header(&p.data).resilient;
+                assert!(
+                    !resilient,
+                    "{why} frame {k}: error resilient after a rate change"
+                );
+                assert!(!p.discardable, "{why} frame {k}");
+            }
+        }
+    }
+
+    /// FR-148 P4b-6 step 6e, the build's half: an encoder whose rate control
+    /// is not CBR turns the switch off as it takes it, so its first frame and
+    /// every one after it are unlayered, though the switch was on. (The cell
+    /// sets the cached config as a VBR build reads it; libvpx is untouched.)
+    #[test]
+    fn an_encoder_built_under_vbr_turns_the_switch_off_before_its_first_frame() {
+        let scene = Scene::new();
+        for chroma in [Vp9Chroma::Yuv444, Vp9Chroma::Yuv420] {
+            let switch = Layering::new();
+            switch.set(true);
+            let mut enc = encoder(chroma);
+            enc.cfg.rc_end_usage = vpx::vpx_rc_mode::VPX_VBR;
+            let mut enc = enc.with_layering(switch.clone());
+            let why = chroma.as_str();
+            assert!(!switch.is_on(), "{why}: off at the build");
+            assert_eq!(switch.holder(), Holder::Libvpx { cbr: false }, "{why}");
+            for k in 0..6 {
+                let p = one(&mut enc, &scene, Clip::Scroll, k);
+                assert_eq!(p.is_keyframe, k == 0, "{why} frame {k}");
+                assert!(!p.discardable, "{why} frame {k}: unlayered");
+                assert!(!header(&p.data).resilient, "{why} frame {k}");
             }
         }
     }

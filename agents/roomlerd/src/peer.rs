@@ -771,6 +771,7 @@ impl AgentPeer {
             let invalidate = invalidation_requested.clone();
             let sid = session_id;
             tokio::spawn(async move {
+                use crate::clock::gap_passed;
                 use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
                 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
                 use webrtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
@@ -786,9 +787,9 @@ impl AgentPeer {
                 // sensitive triggers thrashing on edge networks.
                 const NACK_BURST_THRESHOLD: u32 = 8;
                 const NACK_WINDOW: Duration = Duration::from_secs(1);
-                // Boot-safe seeds — see `crate::clock::instant_before`.
-                let mut last_keyframe = crate::clock::instant_before(MIN_KEYFRAME_GAP);
-                let mut last_invalidation = crate::clock::instant_before(MIN_INVALIDATION_GAP);
+                // `None`: never sent, so the first of each is due at once, at any uptime.
+                let mut last_keyframe: Option<std::time::Instant> = None;
+                let mut last_invalidation: Option<std::time::Instant> = None;
                 let mut nack_count_in_window: u32 = 0;
                 let mut nack_window_started = std::time::Instant::now();
                 loop {
@@ -835,8 +836,7 @@ impl AgentPeer {
                                     nack_count_in_window =
                                         nack_count_in_window.saturating_add(lost);
                                     if nack_count_in_window >= NACK_BURST_THRESHOLD
-                                        && now.duration_since(last_invalidation)
-                                            >= MIN_INVALIDATION_GAP
+                                        && gap_passed(last_invalidation, now, MIN_INVALIDATION_GAP)
                                     {
                                         info!(
                                             session = %sid,
@@ -845,7 +845,7 @@ impl AgentPeer {
                                         );
                                         invalidate
                                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                                        last_invalidation = now;
+                                        last_invalidation = Some(now);
                                         // Reset the window so a single
                                         // burst doesn't keep firing.
                                         nack_window_started = now;
@@ -855,10 +855,10 @@ impl AgentPeer {
                             }
                             if asks_keyframe {
                                 let now = std::time::Instant::now();
-                                if now.duration_since(last_keyframe) >= MIN_KEYFRAME_GAP {
+                                if gap_passed(last_keyframe, now, MIN_KEYFRAME_GAP) {
                                     info!(session = %sid, "PLI/FIR → forcing keyframe");
                                     flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                                    last_keyframe = now;
+                                    last_keyframe = Some(now);
                                 }
                                 // else: silently drop — we already sent
                                 // an IDR within the last 500ms.
@@ -4956,7 +4956,8 @@ async fn media_pump_vp9_444_dc(
         // P5 — any viewer of the shared stream can ask (own atomic, a
         // follower's atomic, or the pipeline's join/resync flag).
         let own_kf = keyframe_requested.swap(false, std::sync::atomic::Ordering::Relaxed);
-        let shared_kf = pipeline.take_keyframe_requested();
+        let (shared_kf, followers) = pipeline.take_keyframe_requested_counted();
+        lanes.followed(followers > 0); // FR-148 P4b-6 step 6e: off before this pass's encode
         if own_kf || shared_kf {
             enc.request_keyframe().await;
             force_keyframe_this_iter = true;
@@ -7348,12 +7349,12 @@ async fn media_pump_ffmpeg_dc(
     // time, so heartbeat `target_bps` shows the target while the encoder
     // briefly runs the old maxrate — an accepted, bounded skew.
     let mut deferred_bps: Option<crate::encode::governor::AppliedBitrate> = None;
-    // Seeded "a minute ago" so the first apply lands at once — through the
-    // boot-safe helper: `Instant::now() - 60 s` panics on a host up for less
-    // than a minute, and a session that starts that early is exactly what a
-    // viewer's auto-reconnect produces after a reboot (field 2026-09-02,
-    // CORPLAP-1: three dead sessions in the first minute after boot).
-    let mut last_motion_at = crate::clock::instant_before(Duration::from_secs(60));
+    // `None` until a frame marks motion, so the first apply lands at once at
+    // any uptime. A seed "a minute ago" panicked as `Instant::now() - 60 s` on
+    // a host up for less than a minute, where a viewer's auto-reconnect starts
+    // sessions after a reboot (field 2026-09-02: three dead sessions), and its
+    // boot-safe form held the first apply for up to `DEFER_QUIET` there.
+    let mut last_motion_at: Option<std::time::Instant> = None;
     const DEFER_QUIET: Duration = Duration::from_millis(1200);
     // rc.445 — send-queue epoch: bumped on every encoder rebuild so the
     // send task discards frames from the OLD encoder still sitting in the
@@ -7383,7 +7384,7 @@ async fn media_pump_ffmpeg_dc(
         Option<crate::encode::plan::SwapSpawn>,
     )> = None;
     let mut swap_wanted: Option<u32> = None;
-    let mut last_swap_at = crate::clock::instant_before(Duration::from_secs(60));
+    let mut last_swap_at: Option<std::time::Instant> = None;
     const SWAP_MIN_INTERVAL: Duration = Duration::from_secs(3);
     {
         let mut lane = lanes.lane(&video_bytes_dc, &pc, chunk_framing); // FR-148 P4b-3
@@ -7710,10 +7711,10 @@ async fn media_pump_ffmpeg_dc(
                 // 2026-08-27 relay regression that gated swaps off here. The
                 // open already ran off-thread, so holding costs only memory —
                 // and the current encoder keeps producing meanwhile.
-                && (!constrained || last_motion_at.elapsed() >= DEFER_QUIET)
+                && (!constrained || crate::clock::gap_passed_now(last_motion_at, DEFER_QUIET))
             {
                 let (handle, spawned) = pending_swap.take().unwrap();
-                last_swap_at = std::time::Instant::now();
+                last_swap_at = Some(std::time::Instant::now());
                 match handle.await {
                     Ok(Ok(rebuilt)) => {
                         let maxrate = rebuilt.maxrate_bps();
@@ -7774,7 +7775,7 @@ async fn media_pump_ffmpeg_dc(
                 swap_wanted = None;
             } else if pending_swap.is_none()
                 && let Some(bps) = swap_wanted
-                && last_swap_at.elapsed() >= SWAP_MIN_INTERVAL
+                && crate::clock::gap_passed_now(last_swap_at, SWAP_MIN_INTERVAL)
             {
                 swap_wanted = None;
                 let spec = match encoder.as_mut() {
@@ -9628,7 +9629,7 @@ async fn media_pump_ffmpeg_dc(
                 // rebuilt the encoder at that stale rate seconds later, and the
                 // next tick re-rated it: two opens for nothing.
                 deferred_bps = None;
-            } else if last_motion_at.elapsed() >= DEFER_QUIET {
+            } else if crate::clock::gap_passed_now(last_motion_at, DEFER_QUIET) {
                 // FR-10 follow-up (field 2026-08-28): the spacing below
                 // guarded only the DEFERRED flush, so this arm — "the
                 // scene is quiet, apply now" — rebuilt on EVERY rung the
@@ -9682,7 +9683,7 @@ async fn media_pump_ffmpeg_dc(
                 );
             }
         } else if let Some(held) = deferred_bps
-            && last_motion_at.elapsed() >= DEFER_QUIET
+            && crate::clock::gap_passed_now(last_motion_at, DEFER_QUIET)
         {
             // FR-10 — relay IDR thrift: each flush is a re-open whose first
             // frame is an IDR — a single ~300 KB frame ≈ 1.2-1.5 s of a
@@ -9850,7 +9851,7 @@ async fn media_pump_ffmpeg_dc(
         if is_real_frame
             && packets.iter().map(|p| p.data.len()).sum::<usize>() >= DEFER_MOTION_MIN_BYTES
         {
-            last_motion_at = std::time::Instant::now();
+            last_motion_at = Some(std::time::Instant::now());
         }
         // P8 Phase 5 — fold the encoder's QP reports into the window.
         for pkt in &packets {
@@ -17429,49 +17430,26 @@ pub(crate) mod files_log_tests {
     /// file writes it: no colour, one event a line. A `#[tokio::test]` polls
     /// its body, and the tasks it spawns, on its own thread.
     pub(crate) struct Logged {
-        buf: Arc<std::sync::Mutex<Vec<u8>>>,
-        _default: tracing::subscriber::DefaultGuard,
-        // Two dispatchers, never one: with one, a callsite's interest is
-        // taken once for every thread (`derp`'s `logged`).
-        _second: tracing::Dispatch,
+        log: roomler_log_capture::Captured,
+        _scope: roomler_log_capture::Scope,
     }
 
     impl Logged {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a test's own log capture, never a console (root clippy.toml, #3938)"
-        )]
         pub(crate) fn start(level: tracing::Level) -> Self {
-            #[derive(Clone)]
-            struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
-            impl std::io::Write for Buf {
-                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                    self.0.lock().unwrap().extend_from_slice(b);
-                    Ok(b.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
-            }
-            let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let writer = Buf(buf.clone());
-            let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-            let subscriber = tracing_subscriber::fmt()
-                .with_ansi(false)
+            let log = roomler_log_capture::Captured::default();
+            let subscriber = roomler_log_capture::fmt(log.clone())
                 .without_time()
                 .with_target(false)
                 .with_max_level(level)
-                .with_writer(move || writer.clone())
                 .finish();
             Self {
-                buf,
-                _default: tracing::subscriber::set_default(subscriber),
-                _second: second,
+                log,
+                _scope: roomler_log_capture::set_default(subscriber),
             }
         }
 
         pub(crate) fn text(&self) -> String {
-            String::from_utf8_lossy(&self.buf.lock().unwrap()).into_owned()
+            self.log.text()
         }
     }
 

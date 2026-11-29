@@ -1037,15 +1037,56 @@ mod sshd {
         /// The client's bytes for this channel's process: keystrokes for a
         /// terminal, stdin for a command, the protocol for `sftp-server`.
         /// Dropped at this channel's EOF, which ends that input alone.
+        /// #4620 — registered by the handler that accepts the request, before
+        /// any wait on the person, so what the client sends meanwhile waits
+        /// here and reaches the process once it starts, or goes with the
+        /// queue when nothing starts.
         input: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
-        /// Resize half of this channel's terminal.
-        terminal: Option<crate::pty::PtyHandle>,
+        /// This channel's terminal, once its shell was accepted
+        /// ([`TerminalSlot`]).
+        terminal: Option<Arc<std::sync::Mutex<TerminalSlot>>>,
         /// Set when the channel was opened as a `direct-tcpip` forward, the
         /// one kind besides `session` this server accepts, and alive while
         /// its splice runs. RFC 4254 §6 gives pty-req, shell, exec, subsystem
         /// and env to session channels only, so each of them on a forward is
         /// answered with a failure and starts nothing.
         forward: Option<std::sync::Weak<()>>,
+        /// #4620 — set when a handler accepted a shell, a command or the
+        /// `sftp` subsystem on this channel, and kept for the channel's life.
+        /// RFC 4254 §6.5 gives a channel one of them, so a further `exec`,
+        /// `shell`, `subsystem` or `pty-req` on it is answered with a failure
+        /// and starts nothing. Before it, a second `exec` ran beside the
+        /// first, and its abort replaced the first's in `exec_aborts`, so the
+        /// channel's close no longer ended the first. Those four requests are
+        /// the only readers: data, EOF, window changes and the close keep
+        /// reaching what runs on the channel.
+        taken: bool,
+    }
+
+    /// #4620 — a channel's terminal, shared by the handler and the channel's
+    /// task: the size the client asked for last, and the resize half of the
+    /// terminal once the task has started its shell. Before that, a window
+    /// change only records the size, and the shell starts at the size
+    /// recorded when the task reads it.
+    ///
+    /// ⚠️ The lock is held only to read or write the size and to resize the
+    /// terminal, never across the terminal's spawn, a blocking call or an
+    /// `.await`. `window_change_request` takes it inside russh's read loop,
+    /// so a spawn under it would hold every channel of the connection behind
+    /// the spawn: the stall #4620 removes.
+    struct TerminalSlot {
+        size: crate::pty::WinSize,
+        pty: Option<crate::pty::PtyHandle>,
+    }
+
+    /// The terminal slot's lock (see [`TerminalSlot`] for what may be done
+    /// under it). A thread that panicked under it left a size and a handle,
+    /// both still usable.
+    fn terminal_slot(
+        slot: &std::sync::Mutex<TerminalSlot>,
+    ) -> std::sync::MutexGuard<'_, TerminalSlot> {
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Per-connection state.
@@ -1066,13 +1107,14 @@ mod sshd {
         /// Each channel's pty request, process input and terminal, by the
         /// channel that asked for them ([`ChannelState`]).
         channels: std::collections::HashMap<ChannelId, ChannelState>,
-        /// FR-89 — one abort per exec channel (FR-97 P4b: and per Windows console-user
-        /// sftp channel), fired when the client closes that channel
+        /// FR-89 — one abort per channel that runs a command, a shell (#3303)
+        /// or `sftp` (#4620), fired when the client closes that channel
         /// ([`channel_close`](russh::server::Handler::channel_close)) or when the session
         /// ends (`Drop`). A streamed command has no wall clock, so THIS is what ends
         /// one whose reader has gone; a token cancels synchronously, which is what
-        /// `Drop` needs. Minted before the consent wait, so a channel closed during the
-        /// prompt leaves nothing to run (the engine checks it before spawning).
+        /// `Drop` needs. Minted by the handler that accepts the request, before any
+        /// wait on the person: the channel's task stops waiting on it, and nothing
+        /// starts (#4620; the engine checks it again before spawning).
         exec_aborts: std::collections::HashMap<ChannelId, tokio_util::sync::CancellationToken>,
         /// FR-55 — holds the machine awake for as long as this session lives.
         ///
@@ -1087,14 +1129,15 @@ mod sshd {
         asker: Asker,
         /// #4168 — refused channels whose close russh still holds: one
         /// [`answer_refusal`](Self::answer_refusal) closed behind a reason the
-        /// client's window had no room for, or during a key exchange, and
-        /// (#4229) one [`end_accepted_refusal`](Self::end_accepted_refusal)
-        /// ends through the session's handle, whose close waits in that
-        /// queue. Until that close goes out, russh still delivers what the
-        /// client sends on the channel; here a request on it is answered with
-        /// a failure, and its data, EOF and window changes are dropped. A
-        /// channel whose close went out at once is not kept: russh drops what
-        /// arrives after it.
+        /// client's window had no room for, or during a key exchange. Until
+        /// that close goes out, russh still delivers what the client sends on
+        /// the channel; here a request on it is answered with a failure, and
+        /// its data, EOF and window changes are dropped. A channel whose close
+        /// went out at once is not kept: russh drops what arrives after it.
+        /// A request accepted and then refused from its task (#4229,
+        /// [`end_accepted_refusal`]) is not kept here: its channel is `taken`,
+        /// which turns away its requests, and its input queue went with the
+        /// task, which drops its data.
         refused: std::collections::HashSet<ChannelId>,
     }
 
@@ -1214,6 +1257,35 @@ mod sshd {
                 .is_some_and(|c| c.forward.is_some())
         }
 
+        /// #4620 — the channel has its shell, command or subsystem already
+        /// ([`ChannelState::taken`]).
+        fn is_taken(&self, channel: ChannelId) -> bool {
+            self.channels.get(&channel).is_some_and(|c| c.taken)
+        }
+
+        /// #4620 — this channel's request is accepted, and a task of its own
+        /// serves it: the channel is `taken`, its input queue is registered,
+        /// so what the client sends during a wait on the person waits there,
+        /// and its abort is minted, which the channel's close and the
+        /// session's end fire. The task gets the queue's receiving half and
+        /// the abort.
+        ///
+        /// Bounded: a client streaming into a process that is not reading,
+        /// or not started yet, is held back rather than growing the daemon's
+        /// memory. 64 chunks, as each of the three queues held before.
+        fn accept_request(
+            &mut self,
+            channel: ChannelId,
+        ) -> (crate::exec::StdinFeed, tokio_util::sync::CancellationToken) {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            let state = self.channels.entry(channel).or_default();
+            state.input = Some(tx);
+            state.taken = true;
+            let abort = tokio_util::sync::CancellationToken::new();
+            self.exec_aborts.insert(channel, abort.clone());
+            (rx, abort)
+        }
+
         /// Serve the `sftp` subsystem — which is also how modern `scp` moves
         /// files (OpenSSH 9 replaced the old rcp-over-exec protocol).
         ///
@@ -1229,6 +1301,11 @@ mod sshd {
         ///
         /// The bytes are opaque to us: the channel is spliced to the child's
         /// stdio and roomler never parses a single SFTP packet.
+        ///
+        /// #4620 — this handler accepts the request and returns. The wait on
+        /// the person, `apply_run_as` and the spawn run in the channel's task
+        /// ([`serve_sftp`]), so none of them holds russh's read loop, and with
+        /// it every other channel of the connection.
         async fn start_sftp_session(
             &mut self,
             channel: ChannelId,
@@ -1289,235 +1366,24 @@ mod sshd {
             };
 
             session.channel_success(channel)?;
-            let handle = session.handle();
             let caller = policy.caller.clone();
-            let prompt_name = policy.prompt_name.clone();
-            let consent = policy.consent_sentinel.clone();
-            let asker = self.asker.clone();
-
-            if let Some(sentinel) = consent
-                && let Err(why) = await_consent(
-                    &asker,
-                    &handle,
-                    channel,
-                    &prompt_name,
-                    &sentinel,
-                    "transfer files over SFTP",
-                )
-                .await
-            {
-                self.end_accepted_refusal(&handle, channel, &why);
-                return Ok(());
-            }
-
-            // FR-97 P4b — Windows `console_user`: `sftp-server` as the person
-            // signed in at the console, through `CreateProcessAsUserW`.
-            #[cfg(windows)]
-            if matches!(run_as, crate::exec::RunAs::ConsoleUser) {
-                self.sftp_as_console_user(program, handle, channel, caller);
-                return Ok(());
-            }
-
-            let mut cmd = tokio::process::Command::new(&program);
-            cmd.stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-            // FR-97 P5b — in the person's home, where sshd starts `sftp-server`:
-            // a client resolves every relative path against it.
-            if let Err(why) = crate::exec::apply_run_as_at_home(&mut cmd, &run_as).await {
-                self.end_accepted_refusal(&handle, channel, &why);
-                return Ok(());
-            }
-            // It keeps its three pipes and nothing else, as every program a
-            // session runs does.
-            #[cfg(unix)]
-            tunnel_core::child::inherit_only_stdio_async(&mut cmd);
-
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    let why = format!("could not start sftp-server: {e}");
-                    self.end_accepted_refusal(&handle, channel, &why);
-                    return Ok(());
-                }
-            };
-
-            info!(
-                peer = %self.peer, ?caller, run_as = ?run_as.label(),
-                privileged = run_as.is_privileged(), server = %program.display(),
-                "ssh: sftp session started"
-            );
-
-            // Bounded, for the same reason the pty's queue is: a client
-            // streaming a large upload must not grow the daemon's memory
-            // faster than sftp-server drains it. This channel's own input.
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-            self.channels.entry(channel).or_default().input = Some(tx);
-
-            let mut stdin = child.stdin.take().expect("stdin was piped");
-            tokio::spawn(async move {
-                use tokio::io::AsyncWriteExt;
-                while let Some(chunk) = rx.recv().await {
-                    if stdin.write_all(&chunk).await.is_err() {
-                        break;
-                    }
-                }
-                // EOF to the child, so it finishes and exits rather than
-                // waiting on a client that has already gone.
-                let _ = stdin.shutdown().await;
-            });
-
-            let mut stdout = child.stdout.take().expect("stdout was piped");
-            let stderr = child.stderr.take();
-            tokio::spawn(async move {
-                use tokio::io::AsyncReadExt;
-                let mut buf = vec![0u8; 32 * 1024];
-                loop {
-                    match stdout.read(&mut buf).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if handle.data(channel, buf[..n].to_vec()).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                // Reap before closing so the child cannot outlive the channel
-                // as a zombie holding the user's files open — but WAIT for it
-                // first rather than killing it. It closed stdout because it is
-                // finishing, and a kill here would throw away the exit code the
-                // client is about to be told.
-                //
-                // ⚠️ That status is not a nicety: `scp` reads it as the verdict
-                // on the whole transfer. Without an `exit-status` message
-                // OpenSSH reports `Exit status -1` and exits 1 — so before this
-                // every scp against a roomler device FAILED on the caller's
-                // side while the file arrived complete and byte-correct on the
-                // device (measured 2026-09-09 from mars to a corp laptop: 2 MiB
-                // uploaded, SHA matched on the far end, `scp rc=1`). A script
-                // that branches on that status retries a transfer that already
-                // worked. Every other channel path here — pty, exec, and each
-                // refusal — sends it; the sftp subsystem was the one that did
-                // not.
-                let status =
-                    match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
-                        .await
-                    {
-                        Ok(Ok(st)) => st.code().unwrap_or(0).max(0) as u32,
-                        Ok(Err(_)) => 1,
-                        Err(_) => {
-                            // Only now, and the status is the timeout's, not the
-                            // child's — a hung sftp-server must not hang the
-                            // channel too.
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
-                            1
-                        }
-                    };
-                let _ = handle.exit_status_request(channel, status).await;
-                let _ = handle.eof(channel).await;
-                let _ = handle.close(channel).await;
-            });
-
-            // sftp-server writes diagnostics here. They belong in OUR log, not
-            // on the client's channel: the SFTP stream is a binary protocol
-            // and injecting text into it corrupts the transfer. One escaped
-            // line when it closes its stderr, 4 KiB at most (#3890).
-            if let Some(mut stderr) = stderr {
-                let peer = self.peer;
-                tokio::spawn(async move {
-                    use tokio::io::AsyncReadExt;
-                    let mut said = SftpStderr::default();
-                    let mut buf = vec![0u8; 4096];
-                    loop {
-                        match stderr.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => said.push(&buf[..n]),
-                        }
-                    }
-                    said.log(peer);
-                });
-            }
-
+            // #4620 — the handler returns now. The person is asked here and
+            // the note leaves behind the answer; the wait, `apply_run_as`
+            // and the spawn are the channel's task's ([`serve_sftp`]).
+            let asked = self.ask_now(session, channel, "transfer files over SFTP");
+            let (input, abort) = self.accept_request(channel);
+            tokio::spawn(serve_sftp(SftpStart {
+                handle: session.handle(),
+                channel,
+                peer: self.peer,
+                caller,
+                run_as,
+                program,
+                asked,
+                input,
+                abort,
+            }));
             Ok(())
-        }
-
-        /// FR-97 P4b — the Windows `console_user` half of
-        /// [`start_sftp_session`](Self::start_sftp_session): `sftp-server` as
-        /// the person signed in at the console, through `exec`'s
-        /// `CreateProcessAsUserW` spawn, which `tokio::process` cannot do.
-        ///
-        /// The same splice as the `tokio::process` path, for the same reasons:
-        /// the client's bytes feed its stdin through a bounded queue, and the
-        /// client's EOF (the queue's last sender dropping) ends its input. Its
-        /// stdout reaches the channel raw, never redacted, because SFTP is a
-        /// binary protocol. Its stderr goes to this log, never the channel, as
-        /// one escaped line when it ends ([`SftpStderr`], #3890).
-        /// When it exits, the client gets the exit status (`scp`'s verdict on
-        /// the whole transfer), then EOF, then close. A client that has gone
-        /// kills the process tree: the channel closed or the session ended
-        /// (its abort sits beside the exec channels', FR-89), or a send
-        /// failed. It starts in the person's profile, where OpenSSH starts
-        /// it, so a relative path lands in their home.
-        #[cfg(windows)]
-        fn sftp_as_console_user(
-            &mut self,
-            program: std::path::PathBuf,
-            handle: russh::server::Handle,
-            channel: ChannelId,
-            caller: String,
-        ) {
-            let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-            self.channels.entry(channel).or_default().input = Some(tx);
-            let (raw_tx, mut raw_rx) = tokio::sync::mpsc::channel::<crate::exec::Chunk>(4);
-            let abort = tokio_util::sync::CancellationToken::new();
-            self.exec_aborts.insert(channel, abort.clone());
-            let peer = self.peer;
-            info!(
-                %peer, ?caller, run_as = "console_user", privileged = false,
-                server = %program.display(),
-                "ssh: sftp session started (CreateProcessAsUserW)"
-            );
-
-            let pump_handle = handle.clone();
-            let pump_abort = abort.clone();
-            let pump = tokio::spawn(async move {
-                let mut said = SftpStderr::default();
-                while let Some(chunk) = raw_rx.recv().await {
-                    match chunk.stream {
-                        crate::exec::OutStream::Stdout => {
-                            if pump_handle.data(channel, chunk.bytes).await.is_err() {
-                                pump_abort.cancel();
-                                break;
-                            }
-                        }
-                        crate::exec::OutStream::Stderr => said.push(&chunk.bytes),
-                    }
-                }
-                said.log(peer);
-            });
-
-            let program = program.to_string_lossy().into_owned();
-            tokio::spawn(async move {
-                let outcome =
-                    crate::exec::run_console_user_program(&program, rx, raw_tx, abort).await;
-                // Every byte reaches the client before its verdict does.
-                let _ = pump.await;
-                if let Some(e) = &outcome.error {
-                    warn!(%peer, error = %e, "ssh: sftp-server as the console user");
-                    // The stderr stream, beside the binary one: the client
-                    // prints it, and the transfer was over anyway. Prefixed
-                    // as every refusal's reason is (#4229).
-                    let _ = handle
-                        .extended_data(channel, 1, format!("roomler-ssh: {e}\r\n").into_bytes())
-                        .await;
-                }
-                let status = outcome.exit_code.map(|c| c.max(0) as u32).unwrap_or(1);
-                let _ = handle.exit_status_request(channel, status).await;
-                let _ = handle.eof(channel).await;
-                let _ = handle.close(channel).await;
-            });
         }
 
         /// Start an interactive session on the terminal this channel's
@@ -1527,6 +1393,11 @@ mod sshd {
         /// resolve the identity from the server (never from the client), then
         /// settle operator consent. An interactive shell is strictly more than
         /// a single command, so it cannot be held to a weaker standard.
+        ///
+        /// #4620 — this handler accepts the request and returns. The wait on
+        /// the person and the terminal's spawn run in the channel's task
+        /// ([`serve_pty`]); a window change meanwhile is recorded in the
+        /// channel's [`TerminalSlot`].
         async fn start_pty_session(
             &mut self,
             channel: ChannelId,
@@ -1559,125 +1430,427 @@ mod sshd {
             };
 
             session.channel_success(channel)?;
-            let handle = session.handle();
             let caller = policy.caller.clone();
-            let prompt_name = policy.prompt_name.clone();
-            let consent = policy.consent_sentinel.clone();
-            let asker = self.asker.clone();
-
-            if let Some(sentinel) = consent
-                && let Err(why) = await_consent(
-                    &asker,
-                    &handle,
-                    channel,
-                    &prompt_name,
-                    &sentinel,
-                    "open an interactive shell",
-                )
-                .await
-            {
-                let _ = handle
-                    .extended_data(channel, 1, format!("roomler-ssh: {why}\r\n").into_bytes())
-                    .await;
-                let _ = handle.exit_status_request(channel, 1).await;
-                let _ = handle.close(channel).await;
-                return Ok(());
-            }
-
-            // #3822 — a Unix spawn asks who `console_user` is (logind, on
-            // Linux) from this task, so it is awaited; a Windows spawn takes
-            // the person's token itself.
-            #[cfg(unix)]
-            let spawned =
-                crate::pty::PtyProcess::spawn(command.as_deref(), &term, size, &run_as).await;
-            #[cfg(windows)]
-            let spawned = crate::pty::PtyProcess::spawn(command.as_deref(), &term, size, &run_as);
-            let pty = match spawned {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!(peer = %self.peer, ?e, "ssh: could not start the terminal session");
-                    let _ = handle
-                        .extended_data(channel, 1, format!("roomler-ssh: {e}\r\n").into_bytes())
-                        .await;
-                    let _ = handle.exit_status_request(channel, 1).await;
-                    let _ = handle.close(channel).await;
-                    return Ok(());
-                }
-            };
-
-            info!(
-                peer = %self.peer, ?caller, run_as = ?run_as.label(),
-                privileged = run_as.is_privileged(), ?term,
-                "ssh: interactive session started"
-            );
-
-            // A bounded queue: an operator holding a key down must not be able
-            // to grow the daemon's memory faster than the shell drains it.
-            // This channel's own input and terminal.
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-            let state = self.channels.entry(channel).or_default();
-            state.input = Some(tx);
-            state.terminal = Some(pty.handle());
-
-            let writer = pty.handle();
-            tokio::spawn(async move {
-                while let Some(chunk) = rx.recv().await {
-                    if writer.write_all(&chunk).await.is_err() {
-                        break;
-                    }
-                }
-            });
-
-            // #3303 — `channel_close` and this handler's `Drop` fire this, as they
-            // do for a command. The pump cannot hear a client go by itself: a
-            // shell at a prompt writes nothing that could fail.
-            let abort = tokio_util::sync::CancellationToken::new();
-            self.exec_aborts.insert(channel, abort.clone());
-
-            let caller_for_pump = caller.clone();
-            tokio::spawn(async move {
-                let mut pty = pty;
-                let mut buf = vec![0u8; 16 * 1024];
-                let client_gone = loop {
-                    let read = tokio::select! {
-                        read = pty.read(&mut buf) => read,
-                        _ = abort.cancelled() => break true,
-                    };
-                    match read {
-                        Ok(0) => break false,
-                        Ok(n) => {
-                            // A client that only stopped reading parks this, and
-                            // the abort ends the wait.
-                            let sent = tokio::select! {
-                                sent = handle.data(channel, buf[..n].to_vec()) => sent.is_ok(),
-                                _ = abort.cancelled() => false,
-                            };
-                            if !sent {
-                                break true;
-                            }
-                        }
-                        Err(e) => {
-                            warn!(%e, "ssh: terminal read failed");
-                            break false;
-                        }
-                    }
-                };
-                if client_gone {
-                    // Nobody is left to tell how it ended, and waiting for that
-                    // would keep a shell alive against a channel nobody reads:
-                    // `pty` drops here, which ends the session.
-                    info!(caller = ?caller_for_pump, "ssh: interactive session ended: its client is gone");
-                    return;
-                }
-                let status = pty.wait().await;
-                info!(caller = ?caller_for_pump, status, "ssh: interactive session ended");
-                let _ = handle.exit_status_request(channel, status).await;
-                let _ = handle.close(channel).await;
-                // `pty` drops here, which kills anything still in the group.
-            });
-
+            // #4620 — the handler returns now. The person is asked here and
+            // the note leaves behind the answer; the wait and the terminal's
+            // spawn are the channel's task's ([`serve_pty`]).
+            let asked = self.ask_now(session, channel, "open an interactive shell");
+            let (input, abort) = self.accept_request(channel);
+            let terminal = Arc::new(std::sync::Mutex::new(TerminalSlot { size, pty: None }));
+            self.channels.entry(channel).or_default().terminal = Some(terminal.clone());
+            tokio::spawn(serve_pty(PtyStart {
+                handle: session.handle(),
+                channel,
+                peer: self.peer,
+                caller,
+                command,
+                term,
+                run_as,
+                asked,
+                input,
+                abort,
+                terminal,
+            }));
             Ok(())
         }
+    }
+
+    /// #4620 — what an accepted `sftp` channel's task starts from.
+    struct SftpStart {
+        handle: russh::server::Handle,
+        channel: ChannelId,
+        peer: std::net::SocketAddr,
+        caller: String,
+        run_as: crate::exec::RunAs,
+        program: std::path::PathBuf,
+        /// The question the request waits on; `None` asks nobody.
+        asked: Option<futures::future::Shared<Asked>>,
+        input: crate::exec::StdinFeed,
+        abort: tokio_util::sync::CancellationToken,
+    }
+
+    /// #4620 — an accepted `sftp` channel, served from a task of its own: the
+    /// person's verdict, then `sftp-server` spliced to the channel. A send
+    /// here may wait on the session's handle, which only a task may do.
+    ///
+    /// `sftp-server` starts only after an Allow, and only while the channel
+    /// is open: a refusal, a timeout or a client gone starts nothing, and
+    /// what the client sent meanwhile goes with `input`.
+    async fn serve_sftp(start: SftpStart) {
+        let SftpStart {
+            handle,
+            channel,
+            peer,
+            caller,
+            run_as,
+            program,
+            asked,
+            input: mut rx,
+            abort,
+        } = start;
+        match the_persons_verdict(asked, &abort, peer, &caller, "transfer files over SFTP").await {
+            // The channel or its connection went: nobody is left to tell.
+            None => return,
+            Some(Err(why)) => {
+                drop(rx);
+                return end_accepted_refusal(&handle, channel, &why).await;
+            }
+            Some(Ok(())) => {}
+        }
+        if abort.is_cancelled() {
+            info!(%peer, ?caller, "ssh: the channel closed before sftp-server started — not starting it");
+            return;
+        }
+
+        // FR-97 P4b — Windows `console_user`: `sftp-server` as the person
+        // signed in at the console, through `CreateProcessAsUserW`.
+        #[cfg(windows)]
+        if matches!(run_as, crate::exec::RunAs::ConsoleUser) {
+            sftp_as_console_user(program, handle, channel, caller, peer, rx, abort);
+            return;
+        }
+
+        let mut cmd = tokio::process::Command::new(&program);
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        // FR-97 P5b — in the person's home, where sshd starts `sftp-server`:
+        // a client resolves every relative path against it.
+        if let Err(why) = crate::exec::apply_run_as_at_home(&mut cmd, &run_as).await {
+            drop(rx);
+            return end_accepted_refusal(&handle, channel, &why).await;
+        }
+        // It keeps its three pipes and nothing else, as every program a
+        // session runs does.
+        #[cfg(unix)]
+        tunnel_core::child::inherit_only_stdio_async(&mut cmd);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                drop(rx);
+                let why = format!("could not start sftp-server: {e}");
+                return end_accepted_refusal(&handle, channel, &why).await;
+            }
+        };
+
+        info!(
+            %peer, ?caller, run_as = ?run_as.label(),
+            privileged = run_as.is_privileged(), server = %program.display(),
+            "ssh: sftp session started"
+        );
+
+        // The channel's own input queue (`accept_request`), bounded for the
+        // same reason the pty's is: a client streaming a large upload must
+        // not grow the daemon's memory faster than sftp-server drains it.
+        let mut stdin = child.stdin.take().expect("stdin was piped");
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            while let Some(chunk) = rx.recv().await {
+                if stdin.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            // EOF to the child, so it finishes and exits rather than
+            // waiting on a client that has already gone.
+            let _ = stdin.shutdown().await;
+        });
+
+        let mut stdout = child.stdout.take().expect("stdout was piped");
+        let stderr = child.stderr.take();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                match stdout.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if handle.data(channel, buf[..n].to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            // Reap before closing so the child cannot outlive the channel
+            // as a zombie holding the user's files open — but WAIT for it
+            // first rather than killing it. It closed stdout because it is
+            // finishing, and a kill here would throw away the exit code the
+            // client is about to be told.
+            //
+            // ⚠️ That status is not a nicety: `scp` reads it as the verdict
+            // on the whole transfer. Without an `exit-status` message
+            // OpenSSH reports `Exit status -1` and exits 1 — so before this
+            // every scp against a roomler device FAILED on the caller's
+            // side while the file arrived complete and byte-correct on the
+            // device (measured 2026-09-09 from mars to a corp laptop: 2 MiB
+            // uploaded, SHA matched on the far end, `scp rc=1`). A script
+            // that branches on that status retries a transfer that already
+            // worked. Every other channel path here — pty, exec, and each
+            // refusal — sends it; the sftp subsystem was the one that did
+            // not.
+            let status =
+                match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
+                    Ok(Ok(st)) => st.code().unwrap_or(0).max(0) as u32,
+                    Ok(Err(_)) => 1,
+                    Err(_) => {
+                        // Only now, and the status is the timeout's, not the
+                        // child's — a hung sftp-server must not hang the
+                        // channel too.
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        1
+                    }
+                };
+            let _ = handle.exit_status_request(channel, status).await;
+            let _ = handle.eof(channel).await;
+            let _ = handle.close(channel).await;
+        });
+
+        // sftp-server writes diagnostics here. They belong in OUR log, not
+        // on the client's channel: the SFTP stream is a binary protocol
+        // and injecting text into it corrupts the transfer. One escaped
+        // line when it closes its stderr, 4 KiB at most (#3890).
+        if let Some(mut stderr) = stderr {
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut said = SftpStderr::default();
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    match stderr.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => said.push(&buf[..n]),
+                    }
+                }
+                said.log(peer);
+            });
+        }
+    }
+
+    /// FR-97 P4b — the Windows `console_user` half of [`serve_sftp`]:
+    /// `sftp-server` as the person signed in at the console, through
+    /// `exec`'s `CreateProcessAsUserW` spawn, which `tokio::process` cannot
+    /// do.
+    ///
+    /// The same splice as the `tokio::process` path, for the same reasons:
+    /// the client's bytes feed its stdin through the channel's bounded queue
+    /// (`rx`, registered by the handler before the wait, #4620), and the
+    /// client's EOF (the queue's last sender dropping) ends its input. Its
+    /// stdout reaches the channel raw, never redacted, because SFTP is a
+    /// binary protocol. Its stderr goes to this log, never the channel, as
+    /// one escaped line when it ends ([`SftpStderr`], #3890).
+    /// When it exits, the client gets the exit status (`scp`'s verdict on
+    /// the whole transfer), then EOF, then close. A client that has gone
+    /// kills the process tree: the channel closed or the session ended
+    /// (`abort`, the channel's own, FR-89), or a send failed. It starts in
+    /// the person's profile, where OpenSSH starts it, so a relative path
+    /// lands in their home.
+    #[cfg(windows)]
+    fn sftp_as_console_user(
+        program: std::path::PathBuf,
+        handle: russh::server::Handle,
+        channel: ChannelId,
+        caller: String,
+        peer: std::net::SocketAddr,
+        rx: crate::exec::StdinFeed,
+        abort: tokio_util::sync::CancellationToken,
+    ) {
+        let (raw_tx, mut raw_rx) = tokio::sync::mpsc::channel::<crate::exec::Chunk>(4);
+        info!(
+            %peer, ?caller, run_as = "console_user", privileged = false,
+            server = %program.display(),
+            "ssh: sftp session started (CreateProcessAsUserW)"
+        );
+
+        let pump_handle = handle.clone();
+        let pump_abort = abort.clone();
+        let pump = tokio::spawn(async move {
+            let mut said = SftpStderr::default();
+            while let Some(chunk) = raw_rx.recv().await {
+                match chunk.stream {
+                    crate::exec::OutStream::Stdout => {
+                        if pump_handle.data(channel, chunk.bytes).await.is_err() {
+                            pump_abort.cancel();
+                            break;
+                        }
+                    }
+                    crate::exec::OutStream::Stderr => said.push(&chunk.bytes),
+                }
+            }
+            said.log(peer);
+        });
+
+        let program = program.to_string_lossy().into_owned();
+        tokio::spawn(async move {
+            let outcome = crate::exec::run_console_user_program(&program, rx, raw_tx, abort).await;
+            // Every byte reaches the client before its verdict does.
+            let _ = pump.await;
+            if let Some(e) = &outcome.error {
+                warn!(%peer, error = %e, "ssh: sftp-server as the console user");
+                // The stderr stream, beside the binary one: the client
+                // prints it, and the transfer was over anyway. Prefixed
+                // as every refusal's reason is (#4229).
+                let _ = handle
+                    .extended_data(channel, 1, format!("roomler-ssh: {e}\r\n").into_bytes())
+                    .await;
+            }
+            let status = outcome.exit_code.map(|c| c.max(0) as u32).unwrap_or(1);
+            let _ = handle.exit_status_request(channel, status).await;
+            let _ = handle.eof(channel).await;
+            let _ = handle.close(channel).await;
+        });
+    }
+
+    /// #4620 — what an accepted shell's task starts from.
+    struct PtyStart {
+        handle: russh::server::Handle,
+        channel: ChannelId,
+        peer: std::net::SocketAddr,
+        caller: String,
+        command: Option<String>,
+        term: String,
+        run_as: crate::exec::RunAs,
+        /// The question the request waits on; `None` asks nobody.
+        asked: Option<futures::future::Shared<Asked>>,
+        input: crate::exec::StdinFeed,
+        abort: tokio_util::sync::CancellationToken,
+        terminal: Arc<std::sync::Mutex<TerminalSlot>>,
+    }
+
+    /// #4620 — an accepted shell on a terminal, served from a task of its
+    /// own: the person's verdict, then the terminal and its pumps. The
+    /// terminal is allocated only after an Allow, and only while the channel
+    /// is open, at the size the client asked for last.
+    async fn serve_pty(start: PtyStart) {
+        let PtyStart {
+            handle,
+            channel,
+            peer,
+            caller,
+            command,
+            term,
+            run_as,
+            asked,
+            input: mut rx,
+            abort,
+            terminal,
+        } = start;
+        match the_persons_verdict(asked, &abort, peer, &caller, "open an interactive shell").await {
+            // The channel or its connection went: nobody is left to tell.
+            None => return,
+            Some(Err(why)) => {
+                drop(rx);
+                return end_refused_shell(&handle, channel, &why).await;
+            }
+            Some(Ok(())) => {}
+        }
+        if abort.is_cancelled() {
+            info!(%peer, ?caller, "ssh: the channel closed before its shell started — not starting it");
+            return;
+        }
+
+        // Read under the lock, spawned without it (see `TerminalSlot`).
+        let size = terminal_slot(&terminal).size;
+        // #3822 — a Unix spawn asks who `console_user` is (logind, on
+        // Linux) from this task, so it is awaited; a Windows spawn takes
+        // the person's token itself.
+        #[cfg(unix)]
+        let spawned = crate::pty::PtyProcess::spawn(command.as_deref(), &term, size, &run_as).await;
+        #[cfg(windows)]
+        let spawned = crate::pty::PtyProcess::spawn(command.as_deref(), &term, size, &run_as);
+        let mut pty = match spawned {
+            Ok(p) => p,
+            Err(e) => {
+                warn!(%peer, ?e, "ssh: could not start the terminal session");
+                drop(rx);
+                return end_refused_shell(&handle, channel, &e).await;
+            }
+        };
+
+        info!(
+            %peer, ?caller, run_as = ?run_as.label(),
+            privileged = run_as.is_privileged(), ?term,
+            "ssh: interactive session started"
+        );
+
+        // Into its slot, at the size the client asked for since, so a
+        // window change from now on resizes it.
+        {
+            let mut slot = terminal_slot(&terminal);
+            if slot.size != size
+                && let Err(e) = pty.handle().resize(slot.size)
+            {
+                warn!(%peer, %e, "ssh: could not resize the terminal");
+            }
+            slot.pty = Some(pty.handle());
+        }
+
+        // The channel's own input queue (`accept_request`): an operator
+        // holding a key down must not be able to grow the daemon's memory
+        // faster than the shell drains it.
+        let writer = pty.handle();
+        tokio::spawn(async move {
+            while let Some(chunk) = rx.recv().await {
+                if writer.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // #3303 — `channel_close` and the handler's `Drop` fire `abort`, as
+        // they do for a command. The pump cannot hear a client go by itself:
+        // a shell at a prompt writes nothing that could fail.
+        let mut buf = vec![0u8; 16 * 1024];
+        let client_gone = loop {
+            let read = tokio::select! {
+                read = pty.read(&mut buf) => read,
+                _ = abort.cancelled() => break true,
+            };
+            match read {
+                Ok(0) => break false,
+                Ok(n) => {
+                    // A client that only stopped reading parks this, and
+                    // the abort ends the wait.
+                    let sent = tokio::select! {
+                        sent = handle.data(channel, buf[..n].to_vec()) => sent.is_ok(),
+                        _ = abort.cancelled() => false,
+                    };
+                    if !sent {
+                        break true;
+                    }
+                }
+                Err(e) => {
+                    warn!(%e, "ssh: terminal read failed");
+                    break false;
+                }
+            }
+        };
+        if client_gone {
+            // Nobody is left to tell how it ended, and waiting for that
+            // would keep a shell alive against a channel nobody reads:
+            // `pty` drops here, which ends the session.
+            info!(
+                ?caller,
+                "ssh: interactive session ended: its client is gone"
+            );
+            return;
+        }
+        let status = pty.wait().await;
+        info!(?caller, status, "ssh: interactive session ended");
+        let _ = handle.exit_status_request(channel, status).await;
+        let _ = handle.close(channel).await;
+        // `pty` drops here, which kills anything still in the group.
+    }
+
+    /// A shell accepted and then refused, or whose terminal did not start:
+    /// `why` on stderr, exit status 1 and the close, sent from the channel's
+    /// task (#4620) as they were sent before it.
+    async fn end_refused_shell(handle: &russh::server::Handle, channel: ChannelId, why: &str) {
+        let _ = handle
+            .extended_data(channel, 1, format!("roomler-ssh: {why}\r\n").into_bytes())
+            .await;
+        let _ = handle.exit_status_request(channel, 1).await;
+        let _ = handle.close(channel).await;
     }
 
     /// Close the P8 activity envelope (see [`SshActivityKind::SessionClose`]).
@@ -1935,6 +2108,11 @@ mod sshd {
             if self.is_forward(channel) {
                 return session.channel_failure(channel);
             }
+            // #4620 — nor beside what the channel has already: one shell,
+            // command or subsystem a channel (see `ChannelState::taken`).
+            if self.is_taken(channel) {
+                return session.channel_failure(channel);
+            }
             // The SSH exec payload is bytes, not necessarily UTF-8. Refuse
             // rather than lossily convert: a command with replacement
             // characters in it is not the command the caller asked for.
@@ -1951,6 +2129,8 @@ mod sshd {
             };
             let command = command.to_string();
             session.channel_success(channel)?;
+            // #4620 — accepted: the channel's one command, refused or run.
+            self.channels.entry(channel).or_default().taken = true;
 
             let handle = session.handle();
             // Everything this session may do — identity, consent, bound — was
@@ -1986,9 +2166,6 @@ mod sshd {
                 }
             };
             let caller = policy.caller.clone();
-            let prompt_name = policy.prompt_name.clone();
-            let consent = policy.consent_sentinel.clone();
-            let asker = self.asker.clone();
             // Captured here, where the policy is still borrowed, and reported
             // from inside the task once the exit code exists.
             let activity = self
@@ -1997,29 +2174,26 @@ mod sshd {
                 .activity
                 .clone()
                 .map(|s| (s, policy.grant_id.clone()));
+            // #4620 — asked here, the note behind the answer; the wait is the
+            // task's ([`run_exec`]), as the run is.
+            let asked = self.ask_now(session, channel, "run a command");
             // The client's stdin, to the command. Without this `data()` had
             // nowhere to put it and dropped every byte, so the command read
             // NUL and `ssh node 'cat > f' < file` wrote an empty file with
-            // exit 0. Bounded like the pty's and sftp's queues: a client
-            // streaming into a command that is not reading is held back by
-            // SSH flow control rather than by the daemon's memory. Bytes that
-            // arrive while consent is pending wait here; a refusal drops them.
-            // This channel's own stdin: another channel's bytes never reach it.
-            let (tx, stdin) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-            self.channels.entry(channel).or_default().input = Some(tx);
-            // FR-89 — minted HERE, before the consent wait, so a channel that
-            // closes while the operator is being asked leaves nothing to run.
-            let abort = tokio_util::sync::CancellationToken::new();
-            self.exec_aborts.insert(channel, abort.clone());
+            // exit 0. Bytes that arrive while consent is pending wait in the
+            // queue; a refusal drops them. This channel's own stdin: another
+            // channel's bytes never reach it. FR-89 — the abort is minted
+            // HERE, before the consent wait, so a channel that closes while
+            // the operator is being asked leaves nothing to run.
+            let (stdin, abort) = self.accept_request(channel);
             let job = ExecJob {
                 handle,
                 channel,
+                peer: self.peer,
                 command,
                 caller,
-                prompt_name,
                 run_as,
-                consent,
-                asker,
+                asked,
                 activity,
                 stdin,
                 abort,
@@ -2044,6 +2218,11 @@ mod sshd {
             }
             // Nor on a forward (see `ChannelState::forward`).
             if self.is_forward(channel) {
+                return session.channel_failure(channel);
+            }
+            // #4620 — nor beside what the channel has already (see
+            // `ChannelState::taken`).
+            if self.is_taken(channel) {
                 return session.channel_failure(channel);
             }
             if self
@@ -2084,6 +2263,11 @@ mod sshd {
             }
             // Nor does a forward (see `ChannelState::forward`).
             if self.is_forward(channel) {
+                return session.channel_failure(channel);
+            }
+            // #4620 — nor a channel that has its shell, command or subsystem
+            // already (see `ChannelState::taken`).
+            if self.is_taken(channel) {
                 return session.channel_failure(channel);
             }
             // Recorded, not acted on: the terminal is allocated when the
@@ -2143,7 +2327,7 @@ mod sshd {
             if self.refused.contains(&channel) {
                 return Ok(());
             }
-            if let Some(h) = self
+            if let Some(terminal) = self
                 .channels
                 .get(&channel)
                 .and_then(|c| c.terminal.as_ref())
@@ -2152,7 +2336,14 @@ mod sshd {
                     cols: col_width as u16,
                     rows: row_height as u16,
                 };
-                if let Err(e) = h.resize(size) {
+                // #4620 — the size, and the resize once the shell is up, and
+                // nothing else under the lock (see `TerminalSlot`): before the
+                // task starts the shell, it starts it at this size.
+                let mut slot = terminal_slot(terminal);
+                slot.size = size;
+                if let Some(pty) = &slot.pty
+                    && let Err(e) = pty.resize(size)
+                {
                     warn!(peer = %self.peer, %e, "ssh: could not resize the terminal");
                 }
             }
@@ -2209,6 +2400,11 @@ mod sshd {
             }
             // Nor on a forward (see `ChannelState::forward`).
             if self.is_forward(channel) {
+                return session.channel_failure(channel);
+            }
+            // #4620 — nor beside what the channel has already (see
+            // `ChannelState::taken`).
+            if self.is_taken(channel) {
                 return session.channel_failure(channel);
             }
             if name == "sftp" {
@@ -2433,78 +2629,77 @@ mod sshd {
             Ok(())
         }
 
-        /// #4229 — the end of a request this channel accepted and then could
-        /// not serve, after the success that has gone out already: `why` on
-        /// stderr, [`REFUSED_EXIT_STATUS`], EOF and the close, the end
-        /// [`answer_refusal`](Self::answer_refusal) gives a refusal (#4168).
-        /// Before it, `sftp` refused here got no exit status, so the `ssh`
-        /// under it exited 255.
+        /// #4620 — ask the person at this device about `what`, from the
+        /// handler, and say so on stderr. The note goes on the [`Session`]
+        /// right behind the request's answer, so the two leave together as the
+        /// handler returns, and nothing queued on the session's handle can
+        /// hold the note back. The wait is the channel's task's
+        /// ([`the_persons_verdict`]). `None` when the session's policy asks
+        /// nobody.
         ///
-        /// Sent through the session's `handle`, never the [`Session`]: what
-        /// the request said through the handle already (the consent wait's
-        /// note) is queued there, and what a handler writes on the `Session`
-        /// goes out as the handler returns, ahead of that queue, so the
-        /// reason would overtake the note. Sent from a task of its own, never
-        /// awaited here: russh takes the handle's queue (10 messages) only
-        /// between handlers, so a handler that waits on a full queue waits
-        /// for good, and the connection with it (#4620).
+        /// The note matters: without it a policy of `prompt` looks to the
+        /// caller like a 30-second hang, which is the same "a bare failure
+        /// cannot explain itself" problem that shapes every other refusal
+        /// here.
         ///
-        /// Until the close goes out, russh still delivers what the client
-        /// sends on the channel, and the close can wait in the queue behind
-        /// another channel's data. So `refused` keeps the channel, and the
-        /// handlers turn away what arrives on it.
-        fn end_accepted_refusal(
-            &mut self,
-            handle: &russh::server::Handle,
+        /// Who asks arrives with the handler ([`Asker`]): the broker through
+        /// [`super::SessionServices`], or (FR-105) the worker's relay. Either
+        /// way "nobody can be asked" is not a reachable state — a server that
+        /// exists was handed one at construction.
+        ///
+        /// `what` names the activity being approved ("open an interactive
+        /// shell", "run a command", "transfer files over SFTP"). FR-27 puts it
+        /// in front of the person deciding, not just in the daemon log: "grant
+        /// SSH" and "give this account a root shell on my machine right now"
+        /// are not the same question. The question is about the grant
+        /// (`consent_sentinel`), never asked under its id (#3442, [`question`]).
+        fn ask_now(
+            &self,
+            session: &mut Session,
             channel: ChannelId,
-            why: &str,
-        ) {
-            self.refused.insert(channel);
-            let handle = handle.clone();
-            let reason = format!("roomler-ssh: {why}\r\n").into_bytes();
-            tokio::spawn(async move {
-                let _ = handle.extended_data(channel, 1, reason).await;
-                let _ = handle
-                    .exit_status_request(channel, REFUSED_EXIT_STATUS)
-                    .await;
-                let _ = handle.eof(channel).await;
-                let _ = handle.close(channel).await;
-            });
+            what: &'static str,
+        ) -> Option<futures::future::Shared<Asked>> {
+            let policy = self.policy.as_ref()?;
+            let grant = policy.consent_sentinel.as_ref()?;
+            let timeout = crate::consent::DEFAULT_PROMPT_TIMEOUT;
+            let (asked, joined) = question(&self.asker, &policy.prompt_name, grant, what, timeout);
+            let _ = session.extended_data(channel, 1, waiting_note(joined, timeout).into_bytes());
+            Some(asked)
         }
     }
 
-    /// Ask the operator at this device, and say so on stderr first.
+    /// #4229 — the end of a request this channel accepted and then could not
+    /// serve, after the success that has gone out already: `why` on stderr,
+    /// [`REFUSED_EXIT_STATUS`], EOF and the close, the end
+    /// [`answer_refusal`](Handler::answer_refusal) gives a refusal (#4168).
+    /// Before it, `sftp` refused here got no exit status, so the `ssh` under
+    /// it exited 255.
     ///
-    /// The advisory line matters: without it a policy of `prompt` looks to the
-    /// caller like a 30-second hang, which is the same "a bare failure cannot
-    /// explain itself" problem that shapes every other refusal here.
-    ///
-    /// Who asks arrives with the handler ([`Asker`]): the broker through
-    /// [`super::SessionServices`], or (FR-105) the worker's relay. Either way
-    /// "nobody can be asked" is not a reachable state — a server that exists
-    /// was handed one at construction. (It used to be a process global whose
-    /// absence this function had to treat as a denial.)
-    ///
-    /// `what` names the activity being approved ("open an interactive shell",
-    /// "run a command", "transfer files"). FR-27 puts it in front of the person
-    /// deciding, not just in the daemon log: "grant SSH" and "give this account
-    /// a root shell on my machine right now" are not the same question.
-    ///
-    /// `grant` is what the question is about, never the id it is asked under
-    /// (#3442, [`question`]).
-    async fn await_consent(
-        asker: &Asker,
-        handle: &russh::server::Handle,
-        channel: ChannelId,
-        caller: &str,
-        grant: &str,
-        what: &'static str,
-    ) -> Result<(), String> {
-        let timeout = crate::consent::DEFAULT_PROMPT_TIMEOUT;
-        let (asked, joined) = question(asker, caller, grant, what, timeout);
-        // A channel that joins a standing question waits for what is left of
-        // that question's window, not for a window of its own.
-        let note = if joined {
+    /// Sent through the session's `handle` and awaited in the channel's task
+    /// (#4620), never in a handler: russh takes the handle's queue (10
+    /// messages) only between handlers, so a handler that waited on a full
+    /// queue would wait for good, and the connection with it. The wait's note
+    /// went out on the `Session` with the request's answer, so the reason
+    /// comes after it. Until the close goes out, russh still delivers what the
+    /// client sends on the channel: the channel is `taken`, which turns away
+    /// its requests, and the caller drops the channel's input queue first, so
+    /// its data reaches nothing and never waits on a queue nobody reads.
+    async fn end_accepted_refusal(handle: &russh::server::Handle, channel: ChannelId, why: &str) {
+        let reason = format!("roomler-ssh: {why}\r\n").into_bytes();
+        let _ = handle.extended_data(channel, 1, reason).await;
+        let _ = handle
+            .exit_status_request(channel, REFUSED_EXIT_STATUS)
+            .await;
+        let _ = handle.eof(channel).await;
+        let _ = handle.close(channel).await;
+    }
+
+    /// The note a channel reads on stderr as its wait on the person begins
+    /// ([`Handler::ask_now`]). A channel that joins a standing question waits
+    /// for what is left of that question's window, not for a window of its
+    /// own.
+    fn waiting_note(joined: bool, timeout: Duration) -> String {
+        if joined {
             format!(
                 "roomler-ssh: this is being asked at the device already; waiting up to the rest \
                  of its {}s for that answer…\r\n",
@@ -2515,9 +2710,42 @@ mod sshd {
                 "roomler-ssh: waiting up to {}s for approval at the device…\r\n",
                 timeout.as_secs()
             )
+        }
+    }
+
+    /// #4620 — the person's verdict on a channel's request, waited for in the
+    /// channel's task, never in a handler: russh awaits a handler inside the
+    /// connection's read loop, so a wait there held every channel of the
+    /// connection, the note with them, and the client's leaving too, so an
+    /// Allow given after it still started what was asked.
+    ///
+    /// `None` when the channel closed or the connection ended first (`abort`):
+    /// nothing may start then, and nobody is left to tell. The question runs
+    /// its window without this channel ([`question`]). Without a question
+    /// (`asked` is `None`) it is `Ok` at once.
+    async fn the_persons_verdict(
+        asked: Option<futures::future::Shared<Asked>>,
+        abort: &tokio_util::sync::CancellationToken,
+        peer: std::net::SocketAddr,
+        caller: &str,
+        what: &str,
+    ) -> Option<Result<(), String>> {
+        let Some(asked) = asked else {
+            return Some(Ok(()));
         };
-        let _ = handle.extended_data(channel, 1, note.into_bytes()).await;
-        asked.await
+        tokio::select! {
+            // A channel gone wins over a verdict that came at the same time.
+            biased;
+            () = abort.cancelled() => {
+                info!(
+                    %peer, ?caller, what,
+                    "ssh: the channel closed while it waited on the person at the device — \
+                     nothing starts"
+                );
+                None
+            }
+            verdict = asked => Some(verdict),
+        }
     }
 
     /// A question to the person at the device, as every channel waiting on it
@@ -2541,7 +2769,7 @@ mod sshd {
     ///
     /// ⚠️ One question per grant AND activity (#3442). A grant is single-use,
     /// so every channel under it belongs to one connection, and they can ask
-    /// at once: a command waits in a task of its own. Each used to ask under
+    /// at once: each request waits in a task of its own (#4620). Each used to ask under
     /// the grant's id, and the broker keeps one question per id, the newer one
     /// winning (#3434): the older question was withdrawn, and its channel
     /// refused although nobody had said no. A channel asking about the same
@@ -2555,12 +2783,18 @@ mod sshd {
     /// books, and a surface dismissed by id (a desktop notification) would
     /// come down for both. The grant is logged beside it.
     ///
-    /// The question stands while any channel waits on it: one channel closing
-    /// does not withdraw it from the others. It comes off [`ASKING`] once it
-    /// is answered, before the answer reaches any channel, or when the last
-    /// channel waiting on it goes. A channel that asks in between the answer
-    /// and that moment takes the answer: the same caller asked about the same
-    /// activity, so the person could not have told the two channels apart.
+    /// #4620 — the question runs its window whoever waits on it: a task of its
+    /// own drives it to its answer or its window's end, so one channel closing
+    /// does not withdraw it from the others, and the last one going does not
+    /// either. Its teardown (the panel and the marker taken down) stays in its
+    /// one place. That task holds nothing of a connection: the asker and the
+    /// question's own words. A channel's wait ends with the channel
+    /// ([`the_persons_verdict`]), and an answer given after that starts
+    /// nothing. The question comes off [`ASKING`] once it is answered, before
+    /// the answer reaches any channel. A channel that asks in between the
+    /// answer and that moment takes the answer: the same caller asked about
+    /// the same activity, so the person could not have told the two channels
+    /// apart.
     ///
     /// The second value says whether this channel joined a question that was
     /// standing already.
@@ -2604,12 +2838,17 @@ mod sshd {
         .shared();
         let weak = asked.downgrade().expect("a question not yet polled");
         asking.insert(key, (turn, asked_as, weak));
+        // #4620 — driven to its end whoever waits (see above). Spawned after
+        // the downgrade: a question that answered at its first poll has no
+        // weak half to take.
+        tokio::spawn(asked.clone().map(drop));
         (asked, false)
     }
 
     /// Takes its question off [`ASKING`]: once it is answered, or with the
-    /// question when the last channel waiting on it goes. Only its own entry:
-    /// a newer question about the same thing has a turn of its own.
+    /// question if it is dropped unanswered (its task with the runtime). Only
+    /// its own entry: a newer question about the same thing has a turn of its
+    /// own.
     struct Leave {
         key: Topic,
         turn: u64,
@@ -2833,15 +3072,13 @@ mod sshd {
     struct ExecJob {
         handle: russh::server::Handle,
         channel: ChannelId,
+        peer: std::net::SocketAddr,
         command: String,
         caller: String,
-        /// #2815 — who the prompt names; see `ResolvedSessionPolicy::prompt_name`.
-        prompt_name: String,
         run_as: crate::exec::RunAs,
-        /// The consent sentinel to prompt on; `None` = no prompt.
-        consent: Option<String>,
-        /// Who asks the person (FR-105: this process, or the worker).
-        asker: Asker,
+        /// #4620 — the question asked from `exec_request`, whose note went
+        /// out with the answer; `None` asks nobody.
+        asked: Option<futures::future::Shared<Asked>>,
         /// The P8 sink and the grant to attribute the report to.
         activity: Option<(ActivitySink, Option<String>)>,
         stdin: crate::exec::StdinFeed,
@@ -2890,47 +3127,44 @@ mod sshd {
         let ExecJob {
             handle,
             channel,
+            peer,
             command,
             caller,
-            prompt_name,
             run_as,
-            consent,
-            asker,
+            asked,
             activity,
             stdin,
             abort,
             streaming,
         } = job;
 
-        // Ask BEFORE anything runs, and refuse rather than fall through. The
-        // prompt is deliberately here and not at grant-arrival time: the server
-        // has already told the caller where to dial by then, so a refusal there
-        // would surface as a connection that rejects them for no stated reason.
-        if let Some(sentinel) = consent
-            && let Err(why) = await_consent(
-                &asker,
-                &handle,
-                channel,
-                &prompt_name,
-                &sentinel,
-                "run a command",
-            )
-            .await
-        {
-            let _ = handle
-                .extended_data(channel, 1, format!("roomler-ssh: {why}\r\n").into_bytes())
-                .await;
-            let _ = handle.exit_status_request(channel, 1).await;
-            let _ = handle.close(channel).await;
-            return;
+        // Wait BEFORE anything runs, and refuse rather than fall through. The
+        // prompt is deliberately at the request and not at grant-arrival time:
+        // the server has already told the caller where to dial by then, so a
+        // refusal there would surface as a connection that rejects them for no
+        // stated reason. #4620 — asked in `exec_request`, which wrote the note
+        // behind the answer; waited on here, against the channel's close.
+        match the_persons_verdict(asked, &abort, peer, &caller, "run a command").await {
+            // The channel or its connection went: nobody is left to tell.
+            None => return,
+            Some(Err(why)) => {
+                drop(stdin);
+                let _ = handle
+                    .extended_data(channel, 1, format!("roomler-ssh: {why}\r\n").into_bytes())
+                    .await;
+                let _ = handle.exit_status_request(channel, 1).await;
+                let _ = handle.close(channel).await;
+                return;
+            }
+            Some(Ok(())) => {}
         }
 
-        // FR-89 — the channel closed while the operator was being asked. The
-        // consent prompt ran its course (its own teardown is one place, and
-        // stays so); what must not happen is the command starting now, as
-        // SYSTEM/root, for a reader that left. The engine checks the token
-        // again before it spawns; this check just spares the log a run that
-        // was never going to deliver anything.
+        // FR-89 — the channel closed as the person answered, or before the
+        // command could start. The question runs its course without it (its
+        // own teardown is one place, and stays so); what must not happen is
+        // the command starting now, as SYSTEM/root, for a reader that left.
+        // The engine checks the token again before it spawns; this check just
+        // spares the log a run that was never going to deliver anything.
         if abort.is_cancelled() {
             info!(
                 ?caller,
@@ -7546,35 +7780,14 @@ mod tests {
     // refused. Each case reads the line `Ctx::build` writes, level first.
 
     /// What `f` logs, as the daemon's log file writes it.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test's own log capture, never a console (root clippy.toml, #3938)"
-    )]
     fn logged(f: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        // Two dispatchers, never one: with one, a callsite's interest is
-        // taken once for every thread.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let subscriber = tracing_subscriber::fmt()
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone())
             .with_target(false)
-            .with_ansi(false)
             .without_time()
-            .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned()
+        roomler_log_capture::with_default(subscriber, f);
+        log.text()
     }
 
     /// What the worker's server logs as it is built for `cfg`.
@@ -8151,6 +8364,583 @@ mod tests {
                 "a command on the refused sftp channel"
             );
             assert!(!ran.exists(), "a command on the refused sftp channel ran");
+        }
+    }
+
+    /// #4620 — a request that asks the person at the device (`sftp`, a shell
+    /// on a terminal, a command) never waits inside russh's handler. russh
+    /// 0.62.7 awaits a handler inline in its connection's read loop, and
+    /// `sftp` and a shell waited there: for up to the 30 s window the client
+    /// read nothing, not even the wait's note, no other channel of the
+    /// connection moved, and an Allow given after the client had gone still
+    /// started what it asked for. A command waited in a task of its own,
+    /// which waited on past its connection. And a channel takes one shell,
+    /// command or subsystem (RFC 4254 §6.5): a second command on a channel
+    /// was run beside the first, and the channel's close no longer ended the
+    /// first. At the end of the module, so no line above moves.
+    mod consent_wait_tests {
+        use super::*;
+        use crate::peer::files_log_tests::Logged;
+        use roomler_ai_remote_control::models::ConsentMode;
+        use std::time::Duration;
+
+        /// How long a test waits for what the server says at once.
+        const SOON: Duration = Duration::from_secs(5);
+
+        /// How long a test waits for a shell's answer: long, because a
+        /// loaded runner starts PowerShell slowly.
+        const WITHIN: Duration = Duration::from_secs(60);
+
+        /// The start of the note a channel reads as its wait begins.
+        const NOTE: &str = "roomler-ssh: waiting up to 30s for approval at the device";
+
+        /// The line the server logs when a channel closes while it waits on
+        /// the person: nothing it asked for starts.
+        const STOPPED: &str = "ssh: the channel closed while it waited on the person at the device";
+
+        /// What a channel asks the person for.
+        #[derive(Clone, Copy, Debug)]
+        enum Asks {
+            /// The `sftp` subsystem.
+            Sftp,
+            /// A shell on a terminal.
+            Shell,
+            /// A command.
+            Command,
+        }
+
+        impl Asks {
+            /// The line the server logs once what was asked for is up.
+            fn started(self) -> &'static str {
+                match self {
+                    Asks::Sftp => "ssh: sftp session started",
+                    Asks::Shell => "ssh: interactive session started",
+                    Asks::Command => "exec: streaming command",
+                }
+            }
+
+            /// How many answers the client reads before the note: a shell's
+            /// terminal request is answered too.
+            fn answers(self) -> usize {
+                match self {
+                    Asks::Shell => 2,
+                    Asks::Sftp | Asks::Command => 1,
+                }
+            }
+        }
+
+        /// A command that writes back its stdin once its stdin ends.
+        fn echo_stdin() -> &'static str {
+            if cfg!(windows) {
+                "[Console]::In.ReadToEnd()"
+            } else {
+                "cat"
+            }
+        }
+
+        /// The `sftp-server` the server on this thread starts
+        /// (`STAND_IN_SFTP_SERVER`), for the life of this guard: a program
+        /// that writes back what it reads and exits at its input's end, `cat`
+        /// on Unix and `sort` on Windows.
+        struct EchoSftpServer;
+
+        impl EchoSftpServer {
+            fn here() -> Self {
+                let program = if cfg!(windows) {
+                    let root =
+                        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+                    std::path::PathBuf::from(root)
+                        .join("System32")
+                        .join("sort.exe")
+                } else {
+                    std::path::PathBuf::from("/bin/cat")
+                };
+                super::super::sshd::STAND_IN_SFTP_SERVER.with(|s| *s.borrow_mut() = Some(program));
+                Self
+            }
+        }
+
+        impl Drop for EchoSftpServer {
+            fn drop(&mut self) {
+                super::super::sshd::STAND_IN_SFTP_SERVER.with(|s| s.borrow_mut().take());
+            }
+        }
+
+        /// A connection whose grant asks the person before anything runs, as
+        /// the daemon's account, and the broker the server asks through, so
+        /// the test can play the person.
+        async fn a_connection_that_asks(
+            seed: u8,
+        ) -> (
+            russh::client::Handle<TestClient>,
+            crate::consent::ConsentBroker,
+        ) {
+            let (key, line) = client_key(seed);
+            let (addr, broker) = serve_one_with(&cfg_with(Vec::new())).await;
+            grant_for_with_consent(&line, 30_000, Some(ConsentMode::Prompt)).unwrap();
+            (connect(addr, key).await, broker)
+        }
+
+        /// A channel of `session` with its asking request sent, and none of
+        /// its answers read.
+        async fn ask(
+            session: &russh::client::Handle<TestClient>,
+            asks: Asks,
+        ) -> russh::Channel<russh::client::Msg> {
+            let channel = session.channel_open_session().await.unwrap();
+            match asks {
+                Asks::Sftp => channel.request_subsystem(true, "sftp").await.unwrap(),
+                Asks::Shell => {
+                    channel
+                        .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+                        .await
+                        .unwrap();
+                    channel.request_shell(true).await.unwrap();
+                }
+                Asks::Command => channel.exec(true, echo_stdin()).await.unwrap(),
+            }
+            channel
+        }
+
+        /// A slot of the exec engine for a test whose request is a command.
+        async fn slot_for(asks: Asks) -> Option<tokio::sync::SemaphorePermit<'static>> {
+            match asks {
+                Asks::Command => Some(exec_slot().await),
+                Asks::Sftp | Asks::Shell => None,
+            }
+        }
+
+        /// The id of the question standing at the device, once it is up.
+        async fn the_question(broker: &crate::consent::ConsentBroker) -> String {
+            questions_once_up(broker, 1)
+                .await
+                .into_iter()
+                .next()
+                .expect("the person is asked within 5 s")
+        }
+
+        /// The next `n` messages `channel` reads, each within [`SOON`]; the
+        /// ones it read as the error when one does not come.
+        async fn reads_soon(
+            channel: &mut russh::Channel<russh::client::Msg>,
+            n: usize,
+        ) -> Result<Vec<Read>, Vec<Read>> {
+            let mut reads = Vec::new();
+            for _ in 0..n {
+                match tokio::time::timeout(SOON, next_read(channel)).await {
+                    Ok(Some(read)) => reads.push(read),
+                    _ => return Err(reads),
+                }
+            }
+            Ok(reads)
+        }
+
+        /// Whether `holds` holds within `d`, looked at every 20 ms.
+        async fn within(d: Duration, holds: impl Fn() -> bool) -> bool {
+            let deadline = tokio::time::Instant::now() + d;
+            loop {
+                if holds() {
+                    return true;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        /// What `channel` writes on stdout, read until it holds `text`, the
+        /// channel ends, or [`WITHIN`] passes.
+        async fn stdout_until(
+            channel: &mut russh::Channel<russh::client::Msg>,
+            text: &str,
+        ) -> String {
+            let deadline = tokio::time::Instant::now() + WITHIN;
+            let mut out = Vec::new();
+            while !String::from_utf8_lossy(&out).contains(text) {
+                match tokio::time::timeout_at(deadline, channel.wait()).await {
+                    Ok(Some(russh::ChannelMsg::Data { ref data })) => out.extend_from_slice(data),
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        /// The Enter key, as this OS's shell reads it.
+        fn enter() -> &'static str {
+            if cfg!(windows) { "\r\n" } else { "\n" }
+        }
+
+        /// The client reads the request's answer, then the wait's note, while
+        /// the question stands and before anyone answers it.
+        async fn the_note_comes_while_the_question_stands(asks: Asks, seed: u8) {
+            let _lock = grant_test().await;
+            let _slot = slot_for(asks).await;
+            let _sftp_server = EchoSftpServer::here();
+            let (session, broker) = a_connection_that_asks(seed).await;
+            let mut channel = ask(&session, asks).await;
+            let question = the_question(&broker).await;
+
+            let reads = reads_soon(&mut channel, asks.answers() + 1).await;
+            // Answered either way, so the server's wait ends with the test.
+            assert!(
+                broker.record_decision(&question, false),
+                "{asks:?}: the question was not asking"
+            );
+            let reads = reads.unwrap_or_else(|read| {
+                panic!(
+                    "{asks:?}: with the question standing, the client read {read:?} within \
+                     {SOON:?}, and no note: it comes only once the person has answered"
+                )
+            });
+            let (answers, note) = reads.split_at(asks.answers());
+            assert!(
+                answers.iter().all(|r| *r == Read::Success),
+                "{asks:?}: the request is answered first: {reads:?}"
+            );
+            assert!(
+                matches!(note, [Read::Stderr(said)] if said.starts_with(NOTE)),
+                "{asks:?}: then the note: {reads:?}"
+            );
+        }
+
+        /// While one channel's question stands, another channel of its
+        /// connection opens and is answered.
+        async fn another_channel_moves_during_the_wait(asks: Asks, seed: u8) {
+            let _lock = grant_test().await;
+            let _slot = slot_for(asks).await;
+            let _sftp_server = EchoSftpServer::here();
+            let (session, broker) = a_connection_that_asks(seed).await;
+            let _waiting = ask(&session, asks).await;
+            let question = the_question(&broker).await;
+
+            let other = tokio::time::timeout(SOON, async {
+                let other = session.channel_open_session().await.unwrap();
+                other.request_subsystem(true, "nope").await.unwrap();
+                read_in_order(other).await
+            })
+            .await;
+            assert!(
+                broker.record_decision(&question, false),
+                "{asks:?}: the question was not asking"
+            );
+            let reads = other.unwrap_or_else(|_| {
+                panic!(
+                    "{asks:?}: while one channel waited on the person, another channel of \
+                     its connection was not opened and answered within {SOON:?}"
+                )
+            });
+            assert_refused_in_order(&reads, "only the `sftp` subsystem is implemented");
+        }
+
+        /// A client that leaves while its question stands: the server stops
+        /// waiting for it then, and an Allow given after that starts nothing.
+        async fn an_allow_after_the_client_left_starts_nothing(asks: Asks, seed: u8) {
+            let _lock = grant_test().await;
+            let _slot = slot_for(asks).await;
+            let log = Logged::start(tracing::Level::INFO);
+            let _sftp_server = EchoSftpServer::here();
+            let (session, broker) = a_connection_that_asks(seed).await;
+            let channel = ask(&session, asks).await;
+            let question = the_question(&broker).await;
+
+            // No close and no goodbye: the transport goes, as a killed
+            // client's does.
+            drop(channel);
+            drop(session);
+            let stopped = within(SOON, || log.text().contains(STOPPED)).await;
+            assert!(
+                broker.record_decision(&question, true),
+                "{asks:?}: the question was not asking"
+            );
+            let taken = within(SOON, || {
+                log.text().contains("ssh: operator approved the session")
+            })
+            .await;
+            assert!(taken, "{asks:?}: the Allow was taken:\n{}", log.text());
+            // Long enough for the start an Allow is followed by.
+            let started = within(Duration::from_secs(2), || {
+                log.text().contains(asks.started())
+            })
+            .await;
+            let text = log.text();
+            assert!(
+                !started,
+                "{asks:?}: an Allow given after the client left started what it asked for:\n{text}"
+            );
+            assert!(
+                stopped,
+                "{asks:?}: the server waited on the person for a client that had left:\n{text}"
+            );
+        }
+
+        /// What the client sends while its question stands reaches the
+        /// process once the person allows it.
+        async fn what_is_sent_during_the_wait_reaches_the_process(asks: Asks, seed: u8) {
+            let _lock = grant_test().await;
+            let _slot = slot_for(asks).await;
+            let _sftp_server = EchoSftpServer::here();
+            let (session, broker) = a_connection_that_asks(seed).await;
+            let mut channel = ask(&session, asks).await;
+            let question = the_question(&broker).await;
+
+            // A shell computes its answer, so its terminal's echo of the line
+            // is never taken for it.
+            let (sent, answer) = match asks {
+                Asks::Shell if cfg!(windows) => {
+                    (format!("echo w4620-$(6*7){}", enter()), "w4620-42")
+                }
+                Asks::Shell => (format!("echo w4620-$((6*7)){}", enter()), "w4620-42"),
+                Asks::Sftp | Asks::Command => (format!("w4620-sent{}", enter()), "w4620-sent"),
+            };
+            channel.data(sent.as_bytes()).await.unwrap();
+            if !matches!(asks, Asks::Shell) {
+                channel.eof().await.unwrap();
+            }
+            assert!(
+                broker.record_decision(&question, true),
+                "{asks:?}: the question was not asking"
+            );
+            let out = stdout_until(&mut channel, answer).await;
+            assert!(
+                out.contains(answer),
+                "{asks:?}: what was sent during the wait did not reach the process: {out:?}"
+            );
+            if matches!(asks, Asks::Shell) {
+                let leave = format!("exit{}", enter());
+                channel.data(leave.as_bytes()).await.unwrap();
+                let _ = tokio::time::timeout(WITHIN, read_channel(channel, None)).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn sftp_reads_the_waits_note_while_the_question_stands() {
+            the_note_comes_while_the_question_stands(Asks::Sftp, 210).await;
+        }
+
+        #[tokio::test]
+        async fn a_shell_reads_the_waits_note_while_the_question_stands() {
+            the_note_comes_while_the_question_stands(Asks::Shell, 211).await;
+        }
+
+        #[tokio::test]
+        async fn a_command_reads_the_waits_note_while_the_question_stands() {
+            the_note_comes_while_the_question_stands(Asks::Command, 212).await;
+        }
+
+        #[tokio::test]
+        async fn another_channel_moves_while_sftp_waits() {
+            another_channel_moves_during_the_wait(Asks::Sftp, 213).await;
+        }
+
+        #[tokio::test]
+        async fn another_channel_moves_while_a_shell_waits() {
+            another_channel_moves_during_the_wait(Asks::Shell, 214).await;
+        }
+
+        #[tokio::test]
+        async fn another_channel_moves_while_a_command_waits() {
+            another_channel_moves_during_the_wait(Asks::Command, 215).await;
+        }
+
+        #[tokio::test]
+        async fn an_allow_after_sftps_client_left_starts_nothing() {
+            an_allow_after_the_client_left_starts_nothing(Asks::Sftp, 216).await;
+        }
+
+        #[tokio::test]
+        async fn an_allow_after_a_shells_client_left_starts_nothing() {
+            an_allow_after_the_client_left_starts_nothing(Asks::Shell, 217).await;
+        }
+
+        #[tokio::test]
+        async fn an_allow_after_a_commands_client_left_starts_nothing() {
+            an_allow_after_the_client_left_starts_nothing(Asks::Command, 218).await;
+        }
+
+        #[tokio::test]
+        async fn what_sftp_sends_during_the_wait_reaches_sftp_server() {
+            what_is_sent_during_the_wait_reaches_the_process(Asks::Sftp, 219).await;
+        }
+
+        #[tokio::test]
+        async fn what_is_typed_during_the_wait_reaches_the_shell() {
+            what_is_sent_during_the_wait_reaches_the_process(Asks::Shell, 220).await;
+        }
+
+        #[tokio::test]
+        async fn what_a_command_is_sent_during_the_wait_reaches_it() {
+            what_is_sent_during_the_wait_reaches_the_process(Asks::Command, 221).await;
+        }
+
+        /// A window change sent while a shell's question stands is the
+        /// shell's size once the person allows it.
+        #[tokio::test]
+        async fn a_resize_during_the_wait_is_the_shells_size() {
+            let _lock = grant_test().await;
+            let (session, broker) = a_connection_that_asks(222).await;
+            let mut channel = ask(&session, Asks::Shell).await;
+            let question = the_question(&broker).await;
+
+            channel.window_change(100, 30, 0, 0).await.unwrap();
+            assert!(
+                broker.record_decision(&question, true),
+                "the question was not asking"
+            );
+            let (query, size) = if cfg!(windows) {
+                (
+                    "echo (\"w4620size\" + [Console]::WindowWidth + \"x\" + \
+                     [Console]::WindowHeight + \":END\")",
+                    "w4620size100x30:END",
+                )
+            } else {
+                ("echo w4620size$(stty size):END", "w4620size30 100:END")
+            };
+            channel
+                .data(format!("{query}{}", enter()).as_bytes())
+                .await
+                .unwrap();
+            let out = stdout_until(&mut channel, size).await;
+            assert!(out.contains(size), "the shell's size: {out:?}");
+            let leave = format!("exit{}", enter());
+            channel.data(leave.as_bytes()).await.unwrap();
+            let _ = tokio::time::timeout(WITHIN, read_channel(channel, None)).await;
+        }
+
+        /// A command that sleeps `secs`, then leaves `mark`, so a test can
+        /// tell whether it ran to its end.
+        fn sleep_then_mark(secs: u32, mark: &std::path::Path) -> String {
+            if cfg!(windows) {
+                format!(
+                    "Start-Sleep -Seconds {secs}; Set-Content -LiteralPath '{}' -Value ran",
+                    mark.display()
+                )
+            } else {
+                format!("sleep {secs}; : > '{}'", mark.display())
+            }
+        }
+
+        /// A connection whose grant runs what it is asked, with nobody asked.
+        async fn a_connection_that_runs(seed: u8) -> russh::client::Handle<TestClient> {
+            let (key, line) = client_key(seed);
+            let addr = serve_one(&cfg_with(Vec::new())).await;
+            grant_for(&line, 30_000).unwrap();
+            connect(addr, key).await
+        }
+
+        /// RFC 4254 §6.5 gives a channel one shell, command or subsystem. A
+        /// second command on a channel whose first one runs is answered with a
+        /// failure and runs nothing. It was answered with a success and run
+        /// beside the first.
+        #[tokio::test]
+        async fn a_second_command_on_a_running_channel_is_refused() {
+            let _lock = grant_test().await;
+            // Two slots: without the refusal, both commands run.
+            let _slots = EXEC_TEST_SLOTS.acquire_many(2).await.expect("never closed");
+            let session = a_connection_that_runs(225).await;
+            let marks = tempfile::tempdir().expect("a temp dir");
+            let second = marks.path().join("second");
+            let mut channel = session.channel_open_session().await.unwrap();
+            // It runs until its input ends, which the channel's close ends.
+            channel.exec(true, echo_stdin()).await.unwrap();
+            let answer = next_read_soon(&mut channel, "the first command's answer").await;
+            assert_eq!(answer, Some(Read::Success), "the first command");
+
+            let mark = sleep_then_mark(0, &second);
+            channel.exec(true, mark.as_str()).await.unwrap();
+            let answer = next_read_soon(&mut channel, "the second command's answer").await;
+            let ran = within(Duration::from_secs(3), || second.exists()).await;
+            let _ = channel.close().await;
+            assert_eq!(
+                answer,
+                Some(Read::Failure),
+                "a second command on a channel whose first one runs"
+            );
+            assert!(!ran, "the second command on the channel ran");
+        }
+
+        /// The command a channel runs ends at the channel's close, a second
+        /// command asked on the channel or not. The second one's abort used to
+        /// replace the first's, so the close ended the second, and the first
+        /// ran on past its channel and its connection.
+        #[tokio::test]
+        async fn the_first_command_ends_at_the_channels_close() {
+            let _lock = grant_test().await;
+            // Two slots: without the refusal, both commands run.
+            let _slots = EXEC_TEST_SLOTS.acquire_many(2).await.expect("never closed");
+            let session = a_connection_that_runs(226).await;
+            let marks = tempfile::tempdir().expect("a temp dir");
+            let (first, second) = (marks.path().join("first"), marks.path().join("second"));
+            let mut channel = session.channel_open_session().await.unwrap();
+            let runs = sleep_then_mark(2, &first);
+            channel.exec(true, runs.as_str()).await.unwrap();
+            let answer = next_read_soon(&mut channel, "the first command's answer").await;
+            assert_eq!(answer, Some(Read::Success), "the first command");
+            let longer = sleep_then_mark(30, &second);
+            channel.exec(true, longer.as_str()).await.unwrap();
+            let _ = next_read_soon(&mut channel, "the second command's answer").await;
+
+            channel.close().await.unwrap();
+            // Past its sleep, on a loaded runner too.
+            let ended = !within(Duration::from_secs(10), || first.exists()).await;
+            assert!(
+                ended,
+                "the first command ran on past its channel's close and left its mark"
+            );
+        }
+
+        /// While a channel's question stands, a further command, subsystem,
+        /// terminal or shell asked on the channel is answered with a failure
+        /// and starts nothing: the channel has its one (RFC 4254 §6.5).
+        async fn nothing_more_starts_on_a_waiting_channel(asks: Asks, seed: u8) {
+            let _lock = grant_test().await;
+            let _slot = exec_slot().await;
+            let _sftp_server = EchoSftpServer::here();
+            let (session, broker) = a_connection_that_asks(seed).await;
+            let mut channel = ask(&session, asks).await;
+            let question = the_question(&broker).await;
+            let answered = reads_soon(&mut channel, asks.answers() + 1).await;
+
+            let marks = tempfile::tempdir().expect("a temp dir");
+            let ran = marks.path().join("ran");
+            let touch = sleep_then_mark(0, &ran);
+            channel.exec(true, touch.as_str()).await.unwrap();
+            channel.request_subsystem(true, "sftp").await.unwrap();
+            channel
+                .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+                .await
+                .unwrap();
+            channel.request_shell(true).await.unwrap();
+            let more = reads_soon(&mut channel, 4).await;
+            assert!(
+                broker.record_decision(&question, false),
+                "{asks:?}: the question was not asking"
+            );
+            let answered =
+                answered.unwrap_or_else(|r| panic!("{asks:?}: the answers and the note: {r:?}"));
+            assert!(
+                matches!(answered.last(), Some(Read::Stderr(said)) if said.starts_with(NOTE)),
+                "{asks:?}: the answers, then the note: {answered:?}"
+            );
+            let refused: Vec<Read> = (0..4).map(|_| Read::Failure).collect();
+            assert_eq!(
+                more,
+                Ok(refused),
+                "{asks:?}: a command, `sftp`, a terminal and a shell on the waiting channel"
+            );
+            let started = within(Duration::from_secs(2), || ran.exists()).await;
+            assert!(!started, "{asks:?}: a command on the waiting channel ran");
+        }
+
+        #[tokio::test]
+        async fn nothing_more_starts_on_a_channel_whose_sftp_waits() {
+            nothing_more_starts_on_a_waiting_channel(Asks::Sftp, 223).await;
+        }
+
+        #[tokio::test]
+        async fn nothing_more_starts_on_a_channel_whose_shell_waits() {
+            nothing_more_starts_on_a_waiting_channel(Asks::Shell, 224).await;
         }
     }
 }

@@ -60,7 +60,7 @@ sequenceDiagram
 [`display_match.rs:1336`](../agents/roomlerd/src/display_match.rs#L1336) `may_switch` is the decision, pure and
 unit-tested. [`display_match.rs:1381`](../agents/roomlerd/src/display_match.rs#L1381) `request_for` runs it,
 switches, and logs rc.191's lines ("switched host display mode", "could not switch mode") as before. The
-control-channel arm sends the answer ([`peer.rs:11211`](../agents/roomlerd/src/peer.rs#L11211)).
+control-channel arm sends the answer ([`peer.rs:11212`](../agents/roomlerd/src/peer.rs#L11212)).
 
 ### The answers
 
@@ -103,7 +103,7 @@ roomler config set display_match auto     # auto (default) | always | never
 
 - **Device-owned:** set over the LocalAPI only by the person at the console
   ([`lib.rs:3722`](../crates/localapi/src/lib.rs#L3722), the `CONSOLE_PERSON_KEYS` entry since #2871), and absent from `DesiredConfig`, so a server cannot
-  push it ([`models.rs:10585`](../crates/remote_control/src/models.rs#L10585)). A server that could set it could
+  push it ([`models.rs:10724`](../crates/remote_control/src/models.rs#L10724)). A server that could set it could
   take every screen it reaches.
 - **Read live** at every request ([`display_match.rs:1259`](../agents/roomlerd/src/display_match.rs#L1259)
   `set_device_policy`).

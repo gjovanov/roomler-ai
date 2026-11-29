@@ -297,9 +297,9 @@ A stored pick is held to the device again at connect, because the picker only gr
 what a person is about to choose. A choice also becomes this browser's default for
 every other device, and a per-device override outlives an agent losing a cell. The
 agent answers a `preferred_transport` it does not offer by dropping to the RTP track
-and telling nobody (`agents/roomlerd/src/signaling.rs:4120`), and the viewer ignores
+and telling nobody (`agents/roomlerd/src/signaling.rs:4283`), and the viewer ignores
 that track while it holds a DataChannel transport
-(`ui/src/composables/useRemoteControl.ts:10577`). The session reads connected, with a
+(`ui/src/composables/useRemoteControl.ts:10582`). The session reads connected, with a
 hidden `<video>` playing and a black canvas, and a healthy track keeps the stall
 watchdog quiet. So `transportForSession` (`ui/src/composables/videoCells.ts:446`)
 runs the auto rank for that session and leaves the pick stored (#3167). H.264 keeps
@@ -402,8 +402,8 @@ Two stores hold the choice:
 
 | Store | What it holds | Written | Read |
 |---|---|---|---|
-| per device | `roomler-rc-codec.v1:<agent id>` = the value | at connect, for a pick made on this page (`codecConnectAction`, `useRemoteControl.ts:2460`; `persistCodecChoice`, `:2444`) | at connect, through the persist-free apply path (`readStoredCodecChoice`, `:2432`; `applyCodecChoiceSettings`, `:8387`); a value not in the list reads as no override |
-| per browser, the default of a device with no override of its own | the settings, in four keys: `roomler-rc-video-transport.v2`, `roomler-rc-vp9-chroma`, `roomler-rc-preferred-codec`, `roomler-rc-render-path` | by the picker's setter (`codecChoice`, `useRemoteControl.ts:8369`) | at page load: the dropdowns show `settingsToCodecChoice(transport, chroma)` (`:3987`), which reads an explicit chroma back on every transport that can carry it |
+| per device | `roomler-rc-codec.v1:<agent id>` = the value | at connect, for a pick made on this page (`codecConnectAction`, `useRemoteControl.ts:2460`; `persistCodecChoice`, `:2444`) | at connect, through the persist-free apply path (`readStoredCodecChoice`, `:2432`; `applyCodecChoiceSettings`, `:8392`); a value not in the list reads as no override |
+| per browser, the default of a device with no override of its own | the settings, in four keys: `roomler-rc-video-transport.v2`, `roomler-rc-vp9-chroma`, `roomler-rc-preferred-codec`, `roomler-rc-render-path` | by the picker's setter (`codecChoice`, `useRemoteControl.ts:8374`) | at page load: the dropdowns show `settingsToCodecChoice(transport, chroma)` (`:3987`), which reads an explicit chroma back on every transport that can carry it |
 
 The transport key's reader, `readStoredVideoTransport`
 (`ui/src/composables/useRemoteControl.ts:3092`), checks the stored value against the one
@@ -428,7 +428,7 @@ A page from before #3651 that reads what a newer page stored (a tab in a session
 not reload, and a roll can go back) stays safe. The per-device `hevc-420` / `h264-420`
 read as no override there and stay stored. The per-browser keys hold only values that
 page knows: `hevc-420` shows as HEVC × Auto and still asks for 4:2:0, because connect
-reads the chroma key directly (`resolveChroma`, `useRemoteControl.ts:11841` for HEVC, `:11737` for H.264),
+reads the chroma key directly (`resolveChroma`, `useRemoteControl.ts:11846` for HEVC, `:11742` for H.264),
 and `h264-420` shows as Auto × Standard (4:2:0) and runs the auto rank at 4:2:0. A page
 from before #4101 still reads a stored `data-channel-h264` as `auto`, as it always did.
 
@@ -966,10 +966,10 @@ in.
 
 **How it reaches the server and the viewer.** The hello and the heartbeat announce one snapshot
 (#3992). One function reads every word a connection announces, the answer's generation first
-([`Announcer::now`](../agents/roomlerd/src/signaling.rs#L7554)), and one builds the caps from it
-([`Announcer::caps`](../agents/roomlerd/src/signaling.rs#L7614)). The hello carries the first
+([`Announcer::now`](../agents/roomlerd/src/signaling.rs#L7760)), and one builds the caps from it
+([`Announcer::caps`](../agents/roomlerd/src/signaling.rs#L7820)). The hello carries the first
 snapshot, and that is what the connection has announced until a beat reads one that differs
-([`Announcer::beat`](../agents/roomlerd/src/signaling.rs#L7698)) and re-announces (FR-43 P2c);
+([`Announcer::beat`](../agents/roomlerd/src/signaling.rs#L7904)) and re-announces (FR-43 P2c);
 the server replaces the row's blob. Only the hello makes that first value, so the comparison
 starts from nothing else. The generation is part of that comparison, per connection, with no
 wire change, and since #3439 a watch on it wakes every connection, so every organization's row
@@ -977,7 +977,7 @@ gets it at once rather than within a beat. A supervised Mac's screen worker wake
 that hold its delegation host the same way: its caps, the person's floor or its leaving, once
 stored, move a second watch ([`DelegateHost::news`](../agents/roomlerd/src/delegate.rs#L1751)).
 The hello subscribes to it before it reads its words
-([`Announcer::hello_with`](../agents/roomlerd/src/signaling.rs#L7675)), so a word said in between
+([`Announcer::hello_with`](../agents/roomlerd/src/signaling.rs#L7881)), so a word said in between
 is in the hello or wakes the loop. The beat still decides what is sent, and a word that changes
 nothing the row says costs no caps. A reconnect's hello reads the answer in force. A
 viewer sees the new matrix at its next page load or 5-minute status read. A session
@@ -1624,7 +1624,7 @@ colour-manages by primaries and transfer (FR-130 §2.5).
 | FFmpeg, every backend | the codec context's four fields in `build_encoder` (`agents/roomlerd/src/encode/ffmpeg/encoder.rs:1929`), before the open, for every cell, rebuild, probe, recording and GPU form | NVENC, D3D12 and Vulkan: set S exactly (H.264, HEVC and AV1; NVENC 4:4:4 too). QSV (AV1, H.264) and VideoToolbox (HEVC, H.264): set S, as Chrome's decoder reads it in the field when it is told nothing. `hevc_amf`: S's values, with the matrix under code 5 (BT.470 BG, the same coefficients). `h264_amf`: matrix 2 (unspecified), AMD's runtime's choice. `vp9_qsv`, `vp9_vaapi`: nothing, because FFmpeg 9.0.1 cannot tag VP9 there. VAAPI: not yet read |
 | Media Foundation | `MF_MT_YUV_MATRIX`, `MF_MT_VIDEO_NOMINAL_RANGE`, `MF_MT_VIDEO_PRIMARIES` and `MF_MT_TRANSFER_FUNCTION` on both media types (`agents/roomlerd/src/encode/mf/sync_pipeline.rs:619`), and again on the renegotiated output type | Microsoft's H.264 and HEVC encoders ignore the attributes and write no description. NVIDIA's and AMD's MF encoders did not open on neo16, so they are unread |
 | openh264, live | the SPS VUI (`agents/roomlerd/src/encode/openh264_backend.rs:116`) | set S |
-| libvpx VP9 | `VP9E_SET_COLOR_SPACE` and `VP9E_SET_COLOR_RANGE` (`agents/roomlerd/src/encode/libvpx.rs:508`) | SMPTE 170M at studio range. VP9's header has no primaries or transfer field, and Chrome's WebCodecs ignores its colour space anyway |
+| libvpx VP9 | `VP9E_SET_COLOR_SPACE` and `VP9E_SET_COLOR_RANGE` (`agents/roomlerd/src/encode/libvpx.rs:534`) | SMPTE 170M at studio range. VP9's header has no primaries or transfer field, and Chrome's WebCodecs ignores its colour space anyway |
 | openh264, recording | its own VUI and the MP4 `colr` box, unchanged since FR-85 | SMPTE 170M at limited range |
 
 A vendor runtime that refuses the description opens the encoder without it rather than failing the open.
@@ -1803,7 +1803,7 @@ direct `av1_nvenc` session at 144 fps on the dev box (0.4.186, 2026-10-29) climb
 coarsened to the top rung and `set_bitrate` returned. Until its first rung crossing the
 encoder runs at the maxrate it opened with, and after that at the rung, never at the target.
 
-**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10348-10381`):
+**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10349-10382`):
 
 | Field | Meaning |
 |---|---|
@@ -1880,7 +1880,7 @@ constant bitrate (`libavcodec/qsvenc.c:628-631`). The runtime then pads every fr
 and `global_quality` is never read. [FR-148](fr/FR-148-path-measured-plan-follows.md)
 measured what follows on CORPLAP-1: a still screen spends the cap (about 0.9 Mbit/s of
 keepalive filler in a 1.64 Mbit/s session), and every real frame, a caret blink's too,
-is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:9849`), so
+is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:9850`), so
 a rebuild-bound rate apply that waits for quiet waits for good: 0 rate moves in 16,719 s.
 
 `qsv_rate_mode = qvbr` (`ROOMLERD_QSV_RATE_MODE`) opens HEVC and H.264 QSV off that
@@ -1973,7 +1973,7 @@ read on silicon.
 Under `inflight_budget = on` the in-flight budget holds frames on a relayed session
 ([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
 that gate before they capture: the FFmpeg pump re-polls it every 2 ms
-(`agents/roomlerd/src/peer.rs:8196-8281`) and captures after it (`:8328`), and its
+(`agents/roomlerd/src/peer.rs:8197-8282`) and captures after it (`:8329`), and its
 encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2357-2362`), so
 a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
 VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds
@@ -1985,9 +1985,9 @@ That charge does not reach the FFmpeg pump, so O18 asked what its encoders do wi
 same gap.
 
 **Every NVENC and AMF encoder holds, to the byte.** `o18_spend_after_a_hold`
-(`encoder.rs:4891-5309`) opens each encoder as a relayed session does (`new_preferred`
+(`encoder.rs:4891-5303`) opens each encoder as a relayed session does (`new_preferred`
 with `constrained`, as `FfmpegDcCodec::open` does at
-`agents/roomlerd/src/peer.rs:5553-5556`; `hevc_nvenc`
+`agents/roomlerd/src/peer.rs:5554-5557`; `hevc_nvenc`
 4:4:4 through `new_hevc_adaptive`) and feeds it two arms, a fresh encoder each: three
 seconds at the frame interval, a 500 ms jump in the pts, three more seconds (`hold`);
 and the same frames with no jump (`interval`). The content is the libvpx cell's, a grey
@@ -2462,19 +2462,19 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   `issue3472_repeated_pts_keepalives_hold_the_target`.
 - **FR-148 P4b-6 step 6d — two temporal layers, when a switch asks.** The VP9
   4:4:4 data-channel pump's lanes own a switch, `Layering`
-  (`agents/roomlerd/src/encode/layering.rs:22`, an `Arc<AtomicBool>`, off when
+  (`agents/roomlerd/src/encode/layering.rs:27`, shared by its clones, off when
   made; `media_deadline::Pump::layering`,
-  `agents/roomlerd/src/media_deadline.rs:1234`), and the pump hands it to every
+  `agents/roomlerd/src/media_deadline.rs:1276`), and the pump hands it to every
   encoder it builds (`Vp9Encoder::with_layering`,
-  `agents/roomlerd/src/encode/libvpx.rs:400`, at `peer.rs:4882`), so a rebuilt
+  `agents/roomlerd/src/encode/libvpx.rs:409`, at `peer.rs:4882`), so a rebuilt
   encoder keeps it. While it is on, frames alternate TL0 and TL1 from a key
   frame. A TL1 frame is asked with `VP8_EFLAG_NO_UPD_LAST`, `_GF`, `_ARF` and
-  `_ENTROPY` (`TL1_FLAGS`, `libvpx.rs:901`): it refreshes no reference slot and
+  `_ENTROPY` (`TL1_FLAGS`, `libvpx.rs:932`): it refreshes no reference slot and
   stores no probabilities, and its packet is `EncodedPacket::discardable`
   (`agents/roomlerd/src/encode/mod.rs:1297`). A forced key frame takes the TL0
   slot and restarts the pattern, so no key frame is discardable, and a change of
-  the switch lands on a key frame (D5, `libvpx.rs:783`). Error resilience goes
-  on with the layering and off with it (`set_error_resilient`, `libvpx.rs:412`),
+  the switch lands on a key frame (D5, `libvpx.rs:809`). Error resilience goes
+  on with the layering and off with it (`set_error_resilient`, `libvpx.rs:424`),
   because the slots are not the only link: a VP9 frame that is not error
   resilient takes motion-vector candidates from the frame decoded just before
   it, which for a TL0 frame is the TL1 frame a decoder that drops TL1 never
@@ -2482,17 +2482,28 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   TL0 alone differently from frame 2 on and was refused as corrupt at frame 4,
   though libvpx's own `VPX_FRAME_IS_DROPPABLE` marked every TL1 frame; with it
   every TL0 frame decodes byte for byte the same with TL1 dropped, in both
-  chroma forms (`tl0_decodes_the_same_without_tl1`, `libvpx.rs:2714`). The
+  chroma forms (`tl0_decodes_the_same_without_tl1`, `libvpx.rs:2745`). The
   pump's `video-bytes` record sets bit 1 on a discardable packet
-  (`encode::layering::record_bytes`, `layering.rs:45`, at `peer.rs:5321`), and
+  (`encode::layering::record_bytes`, `layering.rs:263`, at `peer.rs:5322`), and
   its four shed arms ask a key frame only when a frame they shed is referenced
-  (`layering.rs:56`; `peer.rs:5266`, `:5272`, `:5301`, `:5353`). The layers
+  (`layering.rs:274`; `peer.rs:5267`, `:5273`, `:5302`, `:5354`). The layers
   cost bytes: at equal quantizer the layered stream spends 1.72–2.46× the
   unlayered stream's bytes per frame on the clip's scroll, 1.41–1.47× on the
   dragged window alone and up to 4.33× on a full-frame pan; error resilience
   on an unlayered stream costs 1.14–3.43× by itself (`fr148_6d_layer_cost`,
-  `libvpx.rs:2980`). Nothing turns the switch on yet, so every frame is TL0 and
-  nothing is marked.
+  `libvpx.rs:3080`). Since step 6e only the lane's layering verdict turns the
+  switch on, under `video_deadline=on`, where the path loses or queues; the
+  encoder tells the switch whether it runs CBR, whether libvpx refused error
+  resilience (its cached config then keeps the value libvpx holds, so a later
+  rate change carries no refused value), and what each packet cost, for the
+  verdict's facts and its line
+  ([rate-control.md](rate-control.md#the-layering-verdict-fr-148-p4b-6-step-6e--the-vp9-pump-layers-where-the-path-loses-or-queues)).
+  A build that is not CBR turns the switch off as it takes it, and a refusal
+  turns it off at the refusal, before the next frame, as a new follower and a
+  viewer that stops declaring `lanes` do where they are stored
+  ([rate-control.md](rate-control.md#a-blocking-fact-turns-layering-off-where-it-is-stored)).
+  Until the verdict turns the switch on, every frame is TL0 and nothing is
+  marked.
 
 Bindgen (`vp9-444-bindgen` feature) generates bindings against system headers on
 Linux/macOS; Windows links the vendored prebuilt libvpx.
