@@ -4956,7 +4956,8 @@ async fn media_pump_vp9_444_dc(
         // P5 — any viewer of the shared stream can ask (own atomic, a
         // follower's atomic, or the pipeline's join/resync flag).
         let own_kf = keyframe_requested.swap(false, std::sync::atomic::Ordering::Relaxed);
-        let shared_kf = pipeline.take_keyframe_requested();
+        let (shared_kf, followers) = pipeline.take_keyframe_requested_counted();
+        lanes.followed(followers > 0); // FR-148 P4b-6 step 6e: off before this pass's encode
         if own_kf || shared_kf {
             enc.request_keyframe().await;
             force_keyframe_this_iter = true;
