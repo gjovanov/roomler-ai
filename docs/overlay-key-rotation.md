@@ -454,7 +454,7 @@ The server cannot see the device switch, so a switched-off device is still order
 | P2 wire: `key_retired` | `crates/remote_control/src/signaling.rs:488`, `:503`, test `:7564` |
 | P2 join: the check · the refusal · the ledger write · detail · reason · the self-heal | `crates/modules/network/src/overlay.rs:381-423`, `:454-485`, `:835`, `:856`, `:905` |
 | P2 order path: `OrderedBy` · `place_order` · the switch route | `crates/modules/network/src/routes/overlay_key.rs:114`, `:156`, `:353`, `:383`; nest `crates/modules/network/src/lib.rs:590`, `:648` |
-| P2 DERP | `crates/modules/network/src/derp.rs:451`, `:592-628` |
+| P2 DERP | `crates/modules/network/src/derp.rs:462`, `:603-639` |
 | P2 DAO: the check · the CAS write · the switch | `crates/services/src/dao/overlay_node.rs:170`, `:391-420`; `crates/services/src/dao/overlay_network.rs:326` |
 | P2 indexes | `crates/modules/network/src/lib.rs:848-852` |
 | P2 integration tests | `crates/tests/src/retired_key_tests.rs` |
