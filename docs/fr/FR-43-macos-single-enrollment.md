@@ -508,7 +508,7 @@ flowchart TB
 
 | | Off, the default | On |
 |---|---|---|
-| The spawn (`agents/roomlerd/src/macos_supervisor.rs:1449`) | `run --supervised`, on the person's enrollment | `run --supervised --unenrolled` |
+| The spawn (`agents/roomlerd/src/macos_supervisor.rs:1469`) | `run --supervised`, on the person's enrollment | `run --supervised --unenrolled` |
 | A person's enrollment on this Mac | what the worker runs on | ignored and left in the file, so turning the switch off brings it back until the migration strips it |
 | A secondary org's session | served by the root, no pixels | delegated |
 | A Mac with no per-user config | no worker | a worker |
@@ -542,7 +542,7 @@ The WebRTC peers, the SSH server and the relay responder need an offer or an ove
 | No secret on stdin (`agents/roomlerd/src/delegate_worker.rs:214`) | warns and keeps serving its own row | exits: with no channel it can serve nothing, and the supervisor's bound applies |
 | Identity, `[[orgs]]`, `[[tunnel_routes]]`, overlay, SSH, exec, relay | from the file | blank or off in the view: the root holds all of them |
 | Preflight to the server (`app.rs:4433`) | runs | skipped |
-| Crash bookkeeping and rollback (`app.rs:4438-4576`) | runs | skipped. A worker cannot install a package. The supervisor records its crashes on the root's enrollment (`macos_supervisor.rs:1905`) |
+| Crash bookkeeping and rollback (`app.rs:4438-4576`) | runs | skipped. A worker cannot install a package. The supervisor records its crashes on the root's enrollment (`macos_supervisor.rs:1925`) |
 | Updater (`app.rs:4586`, `:5827`) | runs | off: the view sets `auto_update = false`, and the root and its update helper own updates |
 | Crash upload (`app.rs:4793`), log upload (`app.rs:4837`) | on its own token | no token: the supervisor records a crash on the root's enrollment, and the log lines go to the daemon (below) |
 | Self-unenroll on a stop (`app.rs:6005`) | if its row is ephemeral | never: this process is not that row |
@@ -655,10 +655,10 @@ Before it shipped, the macOS path ran under `dash` with stand-ins for `installer
 | Invariant | Under P3 |
 |---|---|
 | One daemon per machine | Still one. The worker stays a process of that install, and now holds less |
-| Who holds the TCC grant | The same bundle at the same path, through the same chain (`macos_supervisor.rs:1449-1508`). The migration touches no bundle, which is what AC5 reads |
+| Who holds the TCC grant | The same bundle at the same path, through the same chain (`macos_supervisor.rs:1469-1528`). The migration touches no bundle, which is what AC5 reads |
 | The hub keys on `agent_id` (`crates/modules/fleet/src/hub.rs:965`) | The worker no longer dials a server, so it can displace nothing |
 | The delegation channel's two gates (`delegate.rs:1293-1315`) | Unchanged |
-| The reap's exact match (`macos_supervisor.rs:600`, `:613`) | Matches both command lines, so a worker of either kind is found |
+| The reap's exact match (`macos_supervisor.rs:620`, `:633`) | Matches both command lines, so a worker of either kind is found |
 
 ### What rides what
 
