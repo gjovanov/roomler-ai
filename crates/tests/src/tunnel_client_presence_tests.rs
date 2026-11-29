@@ -15,7 +15,11 @@
 //! that slept, a NAT that dropped its mapping) must not read online for as
 //! long as that socket stays open: the server pings the socket and ends one
 //! that has delivered nothing for three periods, through its normal teardown.
-//! The last two cells run that keepalive at one second.
+//! The #4571 cells run that keepalive at one second.
+//!
+//! #4649 — each write the server makes to a client's socket has a deadline.
+//! The last cell runs it at half a second, and a client that reads is never
+//! ended by it.
 
 use std::time::Duration;
 
@@ -571,4 +575,115 @@ async fn a_client_that_answers_or_pings_stays_online_past_three_deadlines() {
         read.pings,
         start.elapsed()
     );
+}
+
+// ─── #4649: the server's send deadline ───────────────────────────────────────
+
+/// The send deadline the cell below runs, in place of the server's 30 s
+/// (`rc.tunnel_send_deadline`).
+const SEND_DEADLINE: Duration = Duration::from_millis(500);
+
+/// [`short_keepalive`], with the server's send deadline at [`SEND_DEADLINE`].
+fn short_send_deadline(s: &mut roomler_ai_config::Settings) {
+    short_keepalive(s);
+    s.rc.tunnel_send_deadline = Some(SEND_DEADLINE);
+}
+
+/// What the client below has read: the server's replies to its requests, and
+/// its Pings.
+#[derive(Default)]
+struct Read {
+    replies: u32,
+    pings: u32,
+}
+
+impl Read {
+    /// Read one frame. Anything that ends the socket fails the cell, as does a
+    /// server that writes nothing for [`SETTLE`].
+    async fn one(&mut self, rx: &mut futures::stream::SplitStream<Ws>) {
+        match tokio::time::timeout(SETTLE, rx.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+                if v["t"] == "rc:tunnel.tcp.reject" {
+                    self.replies += 1;
+                }
+            }
+            Ok(Some(Ok(Message::Ping(_)))) => self.pings += 1,
+            Ok(Some(Ok(Message::Close(frame)))) => {
+                panic!("the server closed a client that reads: {frame:?}")
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(e))) => panic!("the socket of a client that reads ended: {e}"),
+            Ok(None) => panic!("the socket of a client that reads ended"),
+            Err(_) => panic!("the server wrote nothing in {SETTLE:?}"),
+        }
+    }
+}
+
+/// A healthy client reads its socket while the server writes to it: a reply
+/// to each request it sends, every 20 ms, and a Ping each period. Past eight
+/// send deadlines it is never ended, every request is answered, and it reads
+/// online.
+#[tokio::test]
+async fn a_client_that_reads_stays_connected_while_the_server_writes_to_it() {
+    let app = TestApp::spawn_with_settings(short_send_deadline).await;
+    let seeded = app.seed_tenant("tcpres7").await;
+    let (client_id, token) = enroll_client(&app, &seeded, "mach-tcpres7").await;
+    let (mut tx, mut rx) = connect_client(&app, &token).await.split();
+    expect_presence(&app, &seeded, &client_id, "online", "the client, reading").await;
+
+    // A forward request on a socket that holds no session draws a reject.
+    let (stop, mut stopped) = oneshot::channel::<()>();
+    let requests = tokio::spawn(async move {
+        let mut sent = 0u32;
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stopped => return (tx, sent),
+                _ = tick.tick() => {
+                    let request = json!({
+                        "t": "rc:tunnel.tcp.request",
+                        "session_id": ObjectId::new().to_hex(),
+                        "flow_id": sent,
+                        "dst_host": "127.0.0.1",
+                        "dst_port": 9,
+                    });
+                    tx.send(Message::Text(request.to_string().into()))
+                        .await
+                        .expect("the client's request is written");
+                    sent += 1;
+                }
+            }
+        }
+    });
+
+    let mut read = Read::default();
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < 8 * SEND_DEADLINE {
+        read.one(&mut rx).await;
+    }
+    let _ = stop.send(());
+    let (_tx, sent) = requests.await.unwrap();
+    // The replies to the last requests are on their way.
+    let until = tokio::time::Instant::now() + SETTLE;
+    while read.replies < sent && tokio::time::Instant::now() < until {
+        read.one(&mut rx).await;
+    }
+    let Read { replies, pings } = read;
+
+    assert_eq!(replies, sent, "every request is answered");
+    assert!(
+        pings >= 3,
+        "the server sent {pings} Pings in {:?}",
+        start.elapsed()
+    );
+    expect_presence(
+        &app,
+        &seeded,
+        &client_id,
+        "online",
+        "the client, reading past eight send deadlines",
+    )
+    .await;
 }

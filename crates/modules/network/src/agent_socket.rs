@@ -223,6 +223,7 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
             dialed_tid: ctx.dialed_tid.clone(),
             conn_established_ms: ctx.conn_established_ms,
             server_ended: ctx.server_ended.clone(),
+            reply_deadline: None,
         };
         self.conns.insert(
             ctx.conn_id.clone(),
