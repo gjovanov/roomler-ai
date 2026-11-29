@@ -1430,7 +1430,7 @@ established beside the first, promoted, the first drained.
 | `Carrier` | **one type for both transports** — they differ only in the plane they pump on, everything else (sink, session id, target, reply registry, the P7 backstop, the dispatcher, the guard) is the same object. `carry(tcp, peer_addr)` spawns exactly the per-connection task the accept loop used to; `active()` counts connections in flight; `dead()` is the accept loop's old exit arms (the dispatcher exited · the P7 backstop tripped · QUIC `conn.closed()`), sending the same `io_error` terminate the loops sent; **dropping it is the old end of the session function** — dispatcher aborted, peer closed, terminate sent | [`driver.rs:445`](../crates/tunnel-core/src/driver.rs) · `carry` `:606` · `dead` `:770` |
 | `FlowListener` | the flow's port: bound **once**, an accept task hands each connection to the current carrier — or **holds** it while there is none — under one lock, so "no carrier ⇒ hold" and "install ⇒ drain the hold" cannot interleave to strand one, and (#1816) the hand-off itself — `carry`, which counts the connection — runs under that lock too, so it cannot interleave with a promotion's swap | [`flow_listener.rs:90`](../crates/tunnel-core/src/flow_listener.rs) · `install` `:150` · `offer` `:197` |
 | `HoldPolicy` | the hold's bounds: at most **64** connections, each for at most **30 s**; past either bound the connection is **closed** (the client sees EOF), never refused | [`flow_listener.rs:67`](../crates/tunnel-core/src/flow_listener.rs) |
-| the daemon's flow | binds once when its supervisor starts (a failed bind retries on the same ladder a failed session did), runs the transport ladder to a carrier, installs it, waits for `dead()`, clears, backs off — the port bound throughout | [`client_mgr.rs:1391`](../agents/roomlerd/src/tunnel/client_mgr.rs) `run_flow_supervisor` · `:1553` `run_flow_cycle` |
+| the daemon's flow | binds once when its supervisor starts (a failed bind retries on the same ladder a failed session did), runs the transport ladder to a carrier, installs it, waits for `dead()`, clears, backs off — the port bound throughout | [`client_mgr.rs:1391`](../agents/roomlerd/src/tunnel/client_mgr.rs) `run_flow_supervisor` · `:1584` `run_flow_cycle` |
 | the standalone CLI | `run_tunnel_session` composes establish + a private accept loop with a per-session bind, so `roomler forward` / `socks5` behave exactly as before | [`driver.rs:893`](../crates/tunnel-core/src/driver.rs) |
 
 **A quic-v1 session ends with the control socket it was opened over** (#4501, FR-158
@@ -1553,7 +1553,7 @@ The schedule (a pure [`ReupgradeBackoff`](../agents/roomlerd/src/tunnel/client_m
 |---|---|---|
 | the probe gate | `auto` flow **and** kill switch on (`reupgrade_active`); a pinned transport never probes | [`client_mgr.rs:1042`](../agents/roomlerd/src/tunnel/client_mgr.rs) · ranking `better_transports` `:1062` |
 | the candidate | a background task that runs the restricted ladder — only transports **better** than the active one, best first — over the shared agent WS, into a throwaway `FlowLive` so a failed/aborted probe never touches the live route's demux | [`spawn_candidate` `:1262`](../agents/roomlerd/src/tunnel/client_mgr.rs) · `establish_candidate` `:1299` · `CandidateGuard` `:1226` |
-| promotion | `listener.install(candidate)` (new connections → candidate, atomically) + `FlowLive.transport`/`session_id` updated + one info line; the old carrier becomes draining | [`run_flow_cycle` `:1553`](../agents/roomlerd/src/tunnel/client_mgr.rs) |
+| promotion | `listener.install(candidate)` (new connections → candidate, atomically) + `FlowLive.transport`/`session_id` updated + one info line; the old carrier becomes draining | [`run_flow_cycle` `:1584`](../agents/roomlerd/src/tunnel/client_mgr.rs) |
 | the drain | the old carrier keeps its established connections until `active()` hits 0 (or it dies), then is dropped → terminate → the exit frees its peer, and its demux entry is reaped — both from a guard, so an aborted reaper ends the same way | [`drain_carrier` `:1189`](../agents/roomlerd/src/tunnel/client_mgr.rs) · `DrainGuard` `:1160` · `spawn_drain` `:1217` · [`Carrier::drained`](../crates/tunnel-core/src/driver.rs) `driver.rs:586` |
 
 ⚠️ **A draining connection is NEVER cut, and there is no maximum drain time.** An RDP
@@ -1939,13 +1939,110 @@ never a lookup failure.
 | the client's HTTP routes, `POST /api/tunnel-client/renew` and `GET /api/tunnel-client/agents` | the request's | 401 with the rule's reason | 500; a row that does not exist is 401 `no such tunnel client` | `accepted_tunnel_client`, `crates/modules/network/src/routes/tunnel.rs:600` |
 
 The rule's reasons are `tunnel client has been deleted`, `tunnel client is
-quarantined`, `tunnel client is unenrolled` and the generation test's own. The open's
-two codes follow the one client that sorts open errors, roomlerd's flow supervisor
-(`permanent_session_error`, `agents/roomlerd/src/tunnel/client_mgr.rs:1764`): an
-error that names `revoked` or `cross_tenant` is permanent and any other is retried,
-so `origin_revoked` reads as permanent and `origin_lookup_failed` as a retry.
-`roomler forward` and `roomler socks5`, which hold a tunnel-client socket, retry every
-error, and their next dial meets the upgrade.
+quarantined`, `tunnel client is unenrolled` and the generation test's own. Every tunnel
+client reads the open's two codes through one classifier, by the code and never by an
+error's text ([below](#a-refusal-that-cannot-heal-ends-the-client-4639)):
+`origin_revoked` is a refusal that cannot heal, and `origin_lookup_failed`, like every
+code the classifier does not name, is retried. `roomler forward` and `roomler socks5`,
+which hold a tunnel-client socket, end on `origin_revoked` and on the upgrade's
+`rc:tunnel.revoked`, so the first dial a removed client makes is its last.
+
+### A refusal that cannot heal ends the client (#4639)
+
+Every tunnel client sorts a refused open with ONE classifier, `refused_for_good`
+(`crates/tunnel-core/src/refusal.rs:89`): `roomler forward` and `roomler socks5` in
+their reconnect loop, and `roomlerd`'s flow supervisor. The driver returns the open's
+two typed answers as an `OpenRefusal` (`crates/tunnel-core/src/driver.rs:1026-1036`,
+`refusal.rs:36`), whose text is the text those errors always had, and the classifier
+finds one in the error's chain and compares its code with `==`. It never reads an
+error's text: a TLS error that says `Revoked`, a message that holds a code, or a code
+that only starts with one (`origin_revoked_x`) is a failure like any other, and is
+retried. So is every code the classifier does not name, so a server that answers with
+a new code never stops a client.
+
+| The open's answer | What it refused | `roomler forward`, `roomler socks5 --agent` | `roomler socks5` (the mesh) | `roomlerd`'s flow |
+|---|---|---|---|---|
+| `rc:tunnel.revoked`, the upgrade's goodbye before close 4003 | the client itself | ends, exit 7 | ends, exit 7 | never meets it: the frame carries no open nonce |
+| `rc:error` `origin_revoked` | the client's own row | ends, exit 7 | ends, exit 7 | stops, and opens once more at the next control socket |
+| `rc:error` `cross_tenant` | the device: it is in another org | ends, exit 7 | that device's proxy ends; the mesh serves on | stops for good |
+| any other code (`origin_unavailable`, `agent_unavailable`, `agent_on_other_pod`, `origin_lookup_failed`, one it does not know), a lost link, a timeout | nothing for good | retried: 1 s, doubling to 30 s, and 1 s again after a session that ran | retried, per device | retried on its ladder: 1 s to 30 s, sooner after a network change |
+
+A client removed while it holds a session hears `rc:tunnel.revoked` from the 60 s
+check ([one rule](#one-rule-admits-a-tunnel-client-4574)). That ends the session, not
+the process: the next dial meets the upgrade's goodbye, and that ends it.
+
+**The exit status.** `REFUSED_EXIT_CODE` is 7
+(`agents/roomler-cli/src/forward.rs:274`), the daemon's own status for a row the
+server removed (`AGENT_DELETED_EXIT_CODE`, `agents/roomlerd/src/watchdog.rs:121`); a
+daemon cell pins the two together
+(`a_refused_tunnel_client_exits_with_the_status_of_a_removed_row`,
+`agents/roomlerd/src/tunnel/client_mgr.rs:3096`). A service unit that runs `roomler
+forward` names it the way the daemon's units do, `RestartPreventExitStatus=7`, and is
+not restarted against a server that already said no. Every other failure exits 1, and
+a forward that runs never ends by itself. The last line, on stderr, names the refusal
+and the way back (`refused_line`, `forward.rs:297`; the loop's refusal arm is `:253`,
+the process ends in `end_on_refusal`, `:279`):
+
+```text
+roomler: refused for good, not dialling again: tunnel revoked by server during open: tunnel-client row was deleted or quarantined; re-enrol to revive. The server no longer admits this tunnel client: re-enrol it (`roomler enroll`), or have an admin lift its quarantine, then run this command again.
+```
+
+The mesh (`roomler socks5` without `--agent`) runs one proxy per device it is asked
+for. A refusal of the client itself ends the process the same way; a refused device,
+a device id of another org named as the SOCKS host, ends that device's proxy only
+(`get_or_spawn_proxy`, `agents/roomler-cli/src/mesh.rs:394`).
+
+**The daemon's re-arm.** A refusal of the daemon's own row comes from a quarantine or
+a removal an admin can undo, so a flow stopped on `origin_revoked` is not stopped for
+good (`Stop`, `agents/roomlerd/src/tunnel/client_mgr.rs:1875`). The supervisor's
+`Err` arm reads the classifier (`:1515`):
+
+```mermaid
+stateDiagram-v2
+    [*] --> Opening
+    Opening --> Serving: opened
+    Serving --> Opening: the carrier died
+    Opening --> Retrying: any other error
+    Retrying --> Opening: the backoff, or a network change
+    Opening --> Waiting: origin_revoked
+    Waiting --> Opening: the next control socket
+    Opening --> Stopped: cross_tenant
+    Stopped --> [*]
+```
+
+| | What it does | Where |
+|---|---|---|
+| the stop | the flow reads refused, with the reason: `failed` in `roomler flows`, `FAILED: <reason>` in `route ls`, and no countdown. Its port closes, and a re-upgrade probe in flight and the carriers draining end, as a stopped flow's do | `client_mgr.rs:1515` |
+| the trigger | the next control socket the daemon is given: `publish_sink`, which the signaling loop calls on every accepted connection. `wait_for_next_socket` waits for a socket published after the one the refused open went out on, so one published while the refusal was being read counts, and a flow opens once on each socket, never twice on one | `client_mgr.rs:315`, `agents/roomlerd/src/signaling.rs:2096`, `client_mgr.rs:1923` |
+| refused again | the flow stops again and waits for the next socket: one open for each socket, never a loop | the same arm |
+| more than one org | each org's control socket publishes to that org's own hub ([multi-org.md](multi-org.md)), so a socket starts its own org's flows only | |
+| a daemon restart | starts every flow, as it always did | |
+
+What never re-arms:
+
+- **A refused target** (`cross_tenant`). For a declared route the reconciler reads it
+  through `flow_fatal` (`client_mgr.rs:545`), stops the flow and marks the route
+  failed (`route_reconciler.rs:453`), and `route enable` clears it.
+- **A flow the operator stopped or removed** (`kill_flow`: `roomler kill`, `route rm`,
+  `route disable`). Its supervisor ends, so no socket starts it.
+- ⚠️ **A flow waiting for the next socket is still its route's flow.** `flow_fatal`
+  names only a stop that does not re-arm, so the reconciler's `MarkFailed` leaves the
+  waiting flow alone, and the route reads `FAILED` through the flow's own report
+  (`route_state_for_flow`, `route_reconciler.rs:1035`) until the flow opens again.
+  Stopped as a refused target's flow is, it would leave the re-arm no flow to start. A
+  `route enable` or an edit still builds the route a fresh flow at once.
+- A device's own open meets `origin_revoked` only from a server whose step 3b answers
+  it. The server's step 3b answers a quarantined or deleted device `origin_unavailable`
+  (`crates/modules/network/src/tunnel.rs:934`), which every client retries, so against
+  it a daemon flow stops on `cross_tenant` only.
+
+The cells: the classifier's in `crates/tunnel-core/src/refusal.rs` (among them
+`a_text_that_holds_revoked_is_not_a_refusal` and
+`a_code_that_only_starts_with_or_holds_a_permanent_code_is_retried`), the driver's
+`the_opens_refusals_leave_the_driver_typed` (`driver.rs:3516`), the reconnect loop's
+two in `forward.rs` (`:860`, `:908`), the re-arm's four beside `publish_sink`'s tests
+in `client_mgr.rs` (`:2971`, `:3011`, `:3036`, `:3066`), and a declared route's two in
+`route_reconciler.rs` (`:1634`, `:1679`).
 
 ## How a tunnel client's presence is read (#4553)
 
@@ -2169,7 +2266,7 @@ cannot be siblings. (Before rc.454 the macOS `.pkg` shipped **no** CLI at all.) 
 | Verb | Purpose |
 |---|---|
 | `enroll --server --token --name` | Enroll this machine as a tunnel client |
-| `forward` / `socks5` | Open flows (above); `--transport auto\|quic\|webrtc`; `--daemon` hands ownership to `roomlerd` |
+| `forward` / `socks5` | Open flows (above); `--transport auto\|quic\|webrtc`; `--daemon` hands ownership to `roomlerd`; refused for good, they exit 7 ([#4639](#a-refusal-that-cannot-heal-ends-the-client-4639)) |
 | `route add/rm/ls/enable/disable/edit` | Declared routes |
 | `status` / `peers` / `flows` / `ping` (`--json`) | Live node state via LocalAPI |
 | `devices` | The devices this node's mesh can see, with display names, from the server (FR-84) |

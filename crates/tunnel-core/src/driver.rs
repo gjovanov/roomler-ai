@@ -1024,7 +1024,7 @@ pub async fn establish_tunnel_session(
                     break anyhow::Ok((session_id, transport, ice_servers, quic_auth_token));
                 }
                 ServerMsg::TunnelRevoked { reason } => {
-                    bail!("tunnel revoked by server during open: {reason}");
+                    return Err(crate::refusal::OpenRefusal::Revoked { reason }.into());
                 }
                 ServerMsg::Error {
                     session_id: _,
@@ -1032,7 +1032,7 @@ pub async fn establish_tunnel_session(
                     message,
                     open_nonce: _,
                 } => {
-                    bail!("server error during tunnel.open: {code}: {message}");
+                    return Err(crate::refusal::OpenRefusal::Error { code, message }.into());
                 }
                 other => debug!(?other, "ignoring pre-opened ServerMsg"),
             }
@@ -3507,5 +3507,73 @@ mod tests {
         // have ended the flow.
         drop(_exit_peer);
         drop(_client_peer);
+    }
+
+    /// #4639 — the open's two refusals leave the driver typed, so a client
+    /// sorts them by their code (`refusal::refused_for_good`) and never by
+    /// their text, and their text is the one the driver's error always had.
+    #[tokio::test]
+    async fn the_opens_refusals_leave_the_driver_typed() {
+        use crate::refusal::{Refused, refused_for_good};
+        let open_error = |code: &str, message: &str| ServerMsg::Error {
+            session_id: None,
+            code: code.into(),
+            message: message.into(),
+            open_nonce: None,
+        };
+        let cells = [
+            (
+                ServerMsg::TunnelRevoked {
+                    reason: "tunnel-client row was deleted or quarantined; re-enrol to revive"
+                        .into(),
+                },
+                Some(Refused::Origin),
+                "tunnel revoked by server during open: tunnel-client row was deleted or \
+                 quarantined; re-enrol to revive",
+            ),
+            (
+                open_error("origin_revoked", "tunnel client has been deleted"),
+                Some(Refused::Origin),
+                "server error during tunnel.open: origin_revoked: tunnel client has been deleted",
+            ),
+            (
+                open_error("cross_tenant", "device belongs to a different tenant"),
+                Some(Refused::Target),
+                "server error during tunnel.open: cross_tenant: device belongs to a different \
+                 tenant",
+            ),
+            (
+                open_error("agent_unavailable", "device is quarantined or deleted"),
+                None,
+                "server error during tunnel.open: agent_unavailable: device is quarantined or \
+                 deleted",
+            ),
+        ];
+        for (answer, want, text) in cells {
+            let (tx, _sent) = mpsc::unbounded_channel::<ClientMsg>();
+            let sink: Arc<dyn TunnelSignalingSink> = Arc::new(MockSink { tx });
+            let (answers, rx) = mpsc::channel::<ServerMsg>(4);
+            answers.send(answer).await.unwrap();
+            let outcome = establish_tunnel_session(
+                sink,
+                Box::new(MockSource { rx }),
+                SessionParams {
+                    agent_id: ObjectId::new(),
+                    target: Target::Socks5,
+                    client_version: "test".into(),
+                    derp: None,
+                    on_listening: None,
+                },
+                vec![TRANSPORT_WEBRTC_DC_V1.to_string()],
+                TRANSPORT_WEBRTC_DC_V1,
+                Arc::new(SessionThroughput::default()),
+            )
+            .await;
+            let Err(err) = outcome else {
+                panic!("the open was refused, the session must not establish: {text}");
+            };
+            assert_eq!(format!("{err:#}"), text);
+            assert_eq!(refused_for_good(&err), want, "{text}");
+        }
     }
 }
