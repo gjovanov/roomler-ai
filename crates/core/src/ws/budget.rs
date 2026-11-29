@@ -314,8 +314,13 @@ impl SocketBudget {
             if let Some(most) = policy.waiting_at_most {
                 // One socket for each one over the number. A socket already
                 // told to end, or marked, is not counted again, so a burst of
-                // admits ends each socket once.
-                while slots.iter().filter(|s| s.counts()).count() > most {
+                // admits ends each socket once. Each turn takes one socket
+                // out of the count, and the turns are bounded by the sockets
+                // held all the same: nothing here can spin under the lock.
+                for _ in 0..slots.len() {
+                    if slots.iter().filter(|s| s.counts()).count() <= most {
+                        break;
+                    }
                     // The oldest that counts, and never the one let in here.
                     let Some(oldest) = slots.iter_mut().find(|s| s.counts() && s.id != id) else {
                         break;
