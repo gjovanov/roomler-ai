@@ -278,10 +278,10 @@ async fn row_status(app: &TestApp, tenant_id: &str, agent_id: &str, admin: &str)
 
 /// A device that enrols again with the same machine opens a new connection,
 /// and the removal's end is the removed connection's alone: the new one is
-/// served past the bound, stays in the hub, and its row still reads online,
+/// served past the bound, is online in the hub, and its row reads online,
 /// since the removed connection's teardown writes no `Offline`.
 #[tokio::test]
-async fn a_re_enrolled_devices_new_connection_stays_up_past_the_removals_bound() {
+async fn a_re_enrolled_devices_new_connection_is_served_past_the_removals_bound() {
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("rmgb6").await;
     let tenant_id = seeded.tenant_id.to_string();
@@ -318,7 +318,7 @@ async fn a_re_enrolled_devices_new_connection_stays_up_past_the_removals_bound()
     );
     assert!(
         app.state.fleet().rc_hub.is_agent_online(aid),
-        "the new connection stays in the hub"
+        "the new connection is online in the hub"
     );
     assert_eq!(
         row_status(&app, &tenant_id, &agent_id, &admin).await,
