@@ -3722,12 +3722,12 @@ pub(crate) fn video_bytes_is_keyframe(wire: &[u8]) -> bool {
     wire.get(4).is_some_and(|flags| flags & 0x01 != 0)
 }
 
-/// FR-148 P4b-6 — the discardable flag of a frame [`frame_video_bytes`]
-/// built: bit 1 of the flags byte, on a frame no other frame predicts from,
-/// read back as [`video_bytes_is_keyframe`] reads bit 0. Bit 0 stays the key
-/// frame's, and a record with both is a key frame. A record too short to hold
-/// the flags byte reads false. Nothing sets the bit yet: the encoder's step
-/// does. `dead_code` as for [`video_bytes_is_keyframe`].
+/// FR-148 P4b-6 — the discardable flag of a `video-bytes` record: bit 1 of the
+/// flags byte, on a frame no other frame predicts from, read back as
+/// [`video_bytes_is_keyframe`] reads bit 0. Bit 0 stays the key frame's, and a
+/// record with both is a key frame. A record too short to hold the flags byte
+/// reads false. `encode::layering::record_bytes` sets the bit on a frame libvpx
+/// made discardable (6d). `dead_code` as for [`video_bytes_is_keyframe`].
 #[allow(dead_code)]
 pub(crate) fn video_bytes_is_discardable(wire: &[u8]) -> bool {
     wire.get(4).is_some_and(|flags| flags & 0x02 != 0)
@@ -4879,7 +4879,7 @@ async fn media_pump_vp9_444_dc(
             match Vp9Encoder::new_with_fps_chroma(w, h, target_fps, chroma) {
                 Ok(e) => {
                     let handle = crate::encode::thread::EncoderHandle::new(
-                        e,
+                        e.with_layering(lanes.layering()),
                         media_thread,
                         &session_id.to_hex()[18..],
                     );
@@ -5262,14 +5262,14 @@ async fn media_pump_vp9_444_dc(
             // — every subsequent delta also fails since the decoder
             // never advanced past the configured-but-unfed state.
             dc_unopen_drops += packets.len() as u64;
-            keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::session_telemetry::counters(session_id).note_keyframe();
+            // FR-148 P4b-6 — a key frame only if a frame shed here is referenced.
+            crate::encode::layering::on_shed(&keyframe_requested, session_id, &packets);
             continue;
         };
         if dc.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open {
             dc_unopen_drops += packets.len() as u64;
-            keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::session_telemetry::counters(session_id).note_keyframe();
+            // FR-148 P4b-6 — a key frame only if a frame shed here is referenced.
+            crate::encode::layering::on_shed(&keyframe_requested, session_id, &packets);
             continue;
         }
 
@@ -5297,8 +5297,8 @@ async fn media_pump_vp9_444_dc(
             // resume so the decoder doesn't choke on a delta-after-gap.
             frames_skipped_backpressure += packets.len() as u64;
             delivery.note_watermark(); // FR-148 D46
-            keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::session_telemetry::counters(session_id).note_keyframe();
+            // FR-148 P4b-6 — a key frame only if a frame shed here is referenced.
+            crate::encode::layering::on_shed(&keyframe_requested, session_id, &packets);
             continue;
         }
 
@@ -5318,7 +5318,7 @@ async fn media_pump_vp9_444_dc(
             // browser maps this onto its own clock via the rc:clock probe.
             // Stamped at framing, so send-queue wait is inside the age.
             let ts_us = agent_epoch_us();
-            let wire = bytes::Bytes::from(frame_video_bytes(&p.data, p.is_keyframe, ts_us));
+            let wire = bytes::Bytes::from(crate::encode::layering::record_bytes(&p, ts_us));
             // P5 — fan out to the shared pipeline's followers first.
             pipeline.fan_out(
                 &wire,
@@ -5349,8 +5349,8 @@ async fn media_pump_vp9_444_dc(
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                     frames_skipped_backpressure += 1;
                     delivery.note_full(); // FR-148 D46
-                    keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-                    crate::session_telemetry::counters(session_id).note_keyframe();
+                    // FR-148 P4b-6 — a key frame only if this frame is referenced.
+                    crate::encode::layering::on_shed(&keyframe_requested, session_id, [&p]);
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                     warn!(%session_id, "VP9-444 DC pump: send task gone — exiting pump");
@@ -16558,8 +16558,8 @@ mod video_bytes_wire_tests {
     /// no later frame predicts from, and bit 0 stays the key frame: each
     /// reader reads its own bit only, over every value of the two, and a
     /// record too short to hold the flags byte reads false for both.
-    /// `frame_video_bytes` never sets bit 1: the encoder's half (P4b-6 6d)
-    /// sets it.
+    /// `frame_video_bytes` never sets bit 1: `encode::layering::record_bytes`
+    /// does, on a frame libvpx made discardable (P4b-6 6d).
     #[test]
     fn the_discardable_bit_and_the_key_frame_bit_read_apart() {
         for (flags, key, discardable) in [

@@ -1122,6 +1122,9 @@ pub struct Pump {
     session: Option<Arc<Session>>,
     class: Arc<AtomicU8>,
     viewer: AtomicU8,
+    /// FR-148 P4b-6 step 6d — the temporal-layer switch ([`Self::layering`]),
+    /// off: nothing turns it on yet.
+    layering: crate::encode::layering::Layering,
 }
 
 impl Pump {
@@ -1160,6 +1163,7 @@ impl Pump {
             session,
             class: Arc::new(AtomicU8::new(CarrierClass::Unknown.code())),
             viewer: AtomicU8::new(ViewerRelay::code(None)),
+            layering: crate::encode::layering::Layering::new(),
         }
     }
 
@@ -1223,6 +1227,12 @@ impl Pump {
             Arc::clone(&self.class),
             framed,
         )
+    }
+
+    /// FR-148 P4b-6 step 6d — the pump's temporal-layer switch, shared: the VP9
+    /// pump hands it to every encoder it builds, so a rebuilt encoder keeps it.
+    pub fn layering(&self) -> crate::encode::layering::Layering {
+        self.layering.clone()
     }
 }
 

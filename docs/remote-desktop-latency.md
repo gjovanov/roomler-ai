@@ -77,7 +77,7 @@ Three independent levers, each hatched (`agents/roomlerd/src/encode/`):
 
 1. **Parallel convert** (`par_convert`, default on). Frames ≥ 2 MPix run the
    BGRA→NV12/I444 conversion in row bands, since FR-119 P2b-11 on a pool that
-   stays up (`encoder.rs:3403` `convert_pool`) — byte-identical output (even-row
+   stays up (`encoder.rs:3404` `convert_pool`) — byte-identical output (even-row
    cuts, chroma pairs never straddle a band boundary). Band count is
    `min(4, cores)`; under 2 MPix the single call wins (`encoder.rs:2317`
    `convert_bands`, `:2325` `band_cuts`; `mod.rs:665` `par_convert_enabled`).
