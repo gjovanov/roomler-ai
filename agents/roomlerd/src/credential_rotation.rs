@@ -948,6 +948,23 @@ impl Rekey {
 
     /// Step 1 ([`before_connect`]), before a connect attempt that dials.
     pub async fn before_connect(&self) {
+        self.before_connect_on(&Http, crate::busy::now, 0).await;
+    }
+
+    /// Step 2 ([`reconnect_due`]), on a poll while connected.
+    pub async fn reconnect_due(&self) -> bool {
+        self.reconnect_due_on(&Http, crate::busy::now, 0).await
+    }
+
+    /// Step 1 asking `server`, with FR-156's counts read by `counts`
+    /// ([`crate::busy::now`] in production). `_table_sessions`: the sessions
+    /// the loop's own table holds.
+    async fn before_connect_on(
+        &self,
+        server: &dyn Server,
+        counts: fn(&crate::rc_sessions::RcSessionRegistry) -> Busy,
+        _table_sessions: usize,
+    ) {
         let Some(active) = &self.0 else { return };
         let Some(bound) = active.bound() else { return };
         let mut look = active.look.lock().await;
@@ -955,8 +972,8 @@ impl Rekey {
         let env = Env {
             records: records.as_mut(),
             tokens: &bound.tokens,
-            server: &Http,
-            busy: crate::busy::now(&bound.rc_sessions),
+            server,
+            busy: counts(&bound.rc_sessions),
             now_unix: chrono::Utc::now().timestamp(),
             horizon: bound.horizon,
             settings: active.settings,
@@ -964,8 +981,13 @@ impl Rekey {
         before_connect(carry, &bound.label, &bound.slot, env).await;
     }
 
-    /// Step 2 ([`reconnect_due`]), on a poll while connected.
-    pub async fn reconnect_due(&self) -> bool {
+    /// Step 2 on the same seams as [`Self::before_connect_on`].
+    async fn reconnect_due_on(
+        &self,
+        server: &dyn Server,
+        counts: fn(&crate::rc_sessions::RcSessionRegistry) -> Busy,
+        _table_sessions: usize,
+    ) -> bool {
         let Some(active) = &self.0 else { return false };
         let Some(bound) = active.bound() else {
             return false;
@@ -975,8 +997,8 @@ impl Rekey {
         let env = Env {
             records: records.as_mut(),
             tokens: &bound.tokens,
-            server: &Http,
-            busy: crate::busy::now(&bound.rc_sessions),
+            server,
+            busy: counts(&bound.rc_sessions),
             now_unix: chrono::Utc::now().timestamp(),
             horizon: bound.horizon,
             settings: active.settings,
@@ -1036,6 +1058,33 @@ pub(crate) mod testing {
             .ok()
             .and_then(|v| v.jti)
             .unwrap_or_else(|| "?".into())
+    }
+
+    /// The live work FR-156 counts, each kind alone: M18's cells, P3-2's and
+    /// P3-3's, read the same five.
+    pub(crate) fn each_kind_of_live_work() -> [Busy; 5] {
+        [
+            Busy {
+                rc_sessions: 1,
+                ..Busy::IDLE
+            },
+            Busy {
+                ssh_connections: 1,
+                ..Busy::IDLE
+            },
+            Busy {
+                tunnel_flows: 1,
+                ..Busy::IDLE
+            },
+            Busy {
+                exec_runs: 1,
+                ..Busy::IDLE
+            },
+            Busy {
+                work: 1,
+                ..Busy::IDLE
+            },
+        ]
     }
 
     /// What the fault does to the effect it falls on, as `one_row`'s fake
@@ -1381,7 +1430,9 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{DAY, Fault, Log, NOW, Step, fresh, name_of, token};
+    use super::testing::{
+        DAY, Fault, Log, NOW, Step, each_kind_of_live_work, fresh, name_of, token,
+    };
     use super::*;
     use crate::one_row::{RECORD_FORMAT, RekeyEntry, RekeyRecord, RekeyState, RotationKey};
 
@@ -1838,32 +1889,6 @@ mod tests {
         assert_eq!(name_of(&slot.get()), "g1");
     }
 
-    /// The live work FR-156 counts, each kind alone.
-    fn each_kind_of_live_work() -> [Busy; 5] {
-        [
-            Busy {
-                rc_sessions: 1,
-                ..Busy::IDLE
-            },
-            Busy {
-                ssh_connections: 1,
-                ..Busy::IDLE
-            },
-            Busy {
-                tunnel_flows: 1,
-                ..Busy::IDLE
-            },
-            Busy {
-                exec_runs: 1,
-                ..Busy::IDLE
-            },
-            Busy {
-                work: 1,
-                ..Busy::IDLE
-            },
-        ]
-    }
-
     /// FR-155 P3-2 (M18, Q1, Decision B) — live work as FR-156 counts it: no
     /// planned reconnect and no request, and the loop connects with its
     /// current token; with none, the re-key runs. A `requested` entry with
@@ -1894,6 +1919,117 @@ mod tests {
             let asked = r.asked();
             assert_eq!(asked.len(), 1, "{busy}: the token refused, asked again");
             assert_eq!(asked[0].1, KEY, "{busy}: with its key");
+        }
+    }
+
+    /// FR-155 P3-2 (M49, R1) — live work counts the sessions the loop's own
+    /// table holds, which root's registry does not hold on a one-row Mac (the
+    /// GUI worker's): with one there, no planned reconnect and no first
+    /// request; with it gone, the re-key runs. Through the handle a loop
+    /// holds, on a config in a temp folder; and the loop hands both steps
+    /// that count.
+    #[tokio::test(start_paused = true)]
+    async fn live_work_counts_the_sessions_the_loops_table_holds() {
+        // FR-156's counts as root's registry gives them, and nothing else the
+        // process serves.
+        fn registry_only(rc_sessions: &crate::rc_sessions::RcSessionRegistry) -> Busy {
+            Busy {
+                rc_sessions: rc_sessions.list().len(),
+                ..Busy::IDLE
+            }
+        }
+
+        // The handle reads the wall clock, so the token's life is set
+        // around it: 355 days left of 365.
+        let now = chrono::Utc::now().timestamp();
+        let g0 = token(Some(0), now - 10 * DAY, now + 355 * DAY, "g0");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.orgs.push(crate::config::OrgEntry {
+            label: LABEL.into(),
+            server_url: SERVER.into(),
+            ws_url: None,
+            agent_token: g0.clone(),
+            agent_id: "user-2".into(),
+            tenant_id: "t2".into(),
+            enabled: true,
+            overlay_mode: crate::config::OrgOverlayMode::Off,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: None,
+        });
+        crate::config::save(&path, &cfg).unwrap();
+        let tokens = crate::remote_config::RemoteConfigServices::new(
+            path,
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            false,
+        );
+        let log = Log::default();
+        let server = testing::Server::new(fresh(Some(1), "g1"), vec![], log.clone());
+        let slot = TokenSlot::new(g0);
+        let rekey = Rekey::new(
+            Settings::default(),
+            Box::new(testing::Records::new(
+                record(RekeyState::Pending, None),
+                log.clone(),
+            )),
+        );
+        rekey.bind(Bound {
+            label: LABEL.into(),
+            slot: slot.clone(),
+            tokens: tokens.clone(),
+            rc_sessions: crate::rc_sessions::RcSessionRegistry::new(),
+            horizon: None,
+        });
+
+        // One session in the loop's table, none in root's registry.
+        assert!(
+            !rekey.reconnect_due_on(&server, registry_only, 1).await,
+            "a session in the loop's table: a reconnect was planned"
+        );
+        rekey.before_connect_on(&server, registry_only, 1).await;
+        assert!(
+            server.asked().is_empty(),
+            "a session in the loop's table: {:?}",
+            log.events()
+        );
+        assert_eq!(log.events(), Vec::<String>::new(), "nothing is written");
+        assert_eq!(name_of(&slot.get()), "g0", "the current token");
+
+        // The session gone: the re-key runs.
+        assert!(
+            rekey.reconnect_due_on(&server, registry_only, 0).await,
+            "the session gone: the reconnect"
+        );
+        rekey.before_connect_on(&server, registry_only, 0).await;
+        let asked = server.asked();
+        assert_eq!(asked.len(), 1, "the session gone: one request");
+        assert_eq!(name_of(&asked[0].0), "g0", "with the current token");
+        assert_eq!(name_of(&slot.get()), "g1");
+        let stored = tokens
+            .stored_agent_token(SERVER, "t2", "user-2")
+            .await
+            .unwrap_or_default();
+        assert_eq!(name_of(&stored), "g1", "in root's file");
+        assert_eq!(rekey.status().get(), Some(Credentials::Current));
+
+        // The loop hands both steps the count of its own table.
+        let signaling: String = include_str!("signaling.rs")
+            .split("\nmod tests {")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        for read in [
+            "ctx.rekey.before_connect(table.len())",
+            "ctx.rekey.reconnect_due(peers.len())",
+        ] {
+            assert_eq!(signaling.matches(read).count(), 1, "{read}");
         }
     }
 
