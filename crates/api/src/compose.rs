@@ -739,7 +739,8 @@ pub type ControllerRegistration = (
 /// the tab's connection queue, serialised, and the connection's writer sends
 /// it. The pump ends with the Hub's sender, or once the connection takes
 /// nothing more; a reply that finds the queue full ends the connection, as
-/// any delivery does. Fleet's `pump_server_messages` is the agent socket's.
+/// any delivery does. Fleet's `pump_server_messages` is the agent socket's
+/// (#4675): the same shape, on a queue that drops a message that does not fit.
 #[cfg(feature = "fleet")]
 async fn pump_controller_replies(
     mut rx: tokio::sync::mpsc::Receiver<roomler_ai_remote_control::ServerMsg>,
@@ -800,7 +801,9 @@ mod tests {
     use axum::extract::ws::Message;
     use futures::StreamExt;
     use roomler_ai_remote_control::ServerMsg;
-    use roomler_core::ws::writer::{Queued, USER_SOCKET_QUEUE_BYTES, WsSender, write_side};
+    use roomler_core::ws::writer::{
+        Queued, SendDeadline, USER_SOCKET_QUEUE_BYTES, WsSender, write_side,
+    };
     use std::time::Duration;
     use tokio::time::timeout;
 
@@ -817,7 +820,12 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         let (sender, queue) = WsSender::new();
         let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
-        let _writer = tokio::spawn(write_side(sink, queue, HOUR, HOUR));
+        let _writer = tokio::spawn(write_side(
+            sink,
+            queue,
+            Some(HOUR),
+            SendDeadline::fixed(HOUR),
+        ));
         let pump = tokio::spawn(pump_controller_replies(rx, sender));
 
         for id in 1..=3 {
