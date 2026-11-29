@@ -8161,8 +8161,10 @@ mod tests {
     /// read nothing, not even the wait's note, no other channel of the
     /// connection moved, and an Allow given after the client had gone still
     /// started what it asked for. A command waited in a task of its own,
-    /// which waited on past its connection. At the end of the module, so no
-    /// line above moves.
+    /// which waited on past its connection. And a channel takes one shell,
+    /// command or subsystem (RFC 4254 §6.5): a second command on a channel
+    /// was run beside the first, and the channel's close no longer ended the
+    /// first. At the end of the module, so no line above moves.
     mod consent_wait_tests {
         use super::*;
         use crate::peer::files_log_tests::Logged;
@@ -8591,6 +8593,88 @@ mod tests {
             let leave = format!("exit{}", enter());
             channel.data(leave.as_bytes()).await.unwrap();
             let _ = tokio::time::timeout(WITHIN, read_channel(channel, None)).await;
+        }
+
+        /// A command that sleeps `secs`, then leaves `mark`, so a test can
+        /// tell whether it ran to its end.
+        fn sleep_then_mark(secs: u32, mark: &std::path::Path) -> String {
+            if cfg!(windows) {
+                format!(
+                    "Start-Sleep -Seconds {secs}; Set-Content -LiteralPath '{}' -Value ran",
+                    mark.display()
+                )
+            } else {
+                format!("sleep {secs}; : > '{}'", mark.display())
+            }
+        }
+
+        /// A connection whose grant runs what it is asked, with nobody asked.
+        async fn a_connection_that_runs(seed: u8) -> russh::client::Handle<TestClient> {
+            let (key, line) = client_key(seed);
+            let addr = serve_one(&cfg_with(Vec::new())).await;
+            grant_for(&line, 30_000).unwrap();
+            connect(addr, key).await
+        }
+
+        /// RFC 4254 §6.5 gives a channel one shell, command or subsystem. A
+        /// second command on a channel whose first one runs is answered with a
+        /// failure and runs nothing. It was answered with a success and run
+        /// beside the first.
+        #[tokio::test]
+        async fn a_second_command_on_a_running_channel_is_refused() {
+            let _lock = grant_test().await;
+            // Two slots: without the refusal, both commands run.
+            let _slots = EXEC_TEST_SLOTS.acquire_many(2).await.expect("never closed");
+            let session = a_connection_that_runs(225).await;
+            let marks = tempfile::tempdir().expect("a temp dir");
+            let second = marks.path().join("second");
+            let mut channel = session.channel_open_session().await.unwrap();
+            // It runs until its input ends, which the channel's close ends.
+            channel.exec(true, echo_stdin()).await.unwrap();
+            let answer = next_read_soon(&mut channel, "the first command's answer").await;
+            assert_eq!(answer, Some(Read::Success), "the first command");
+
+            let mark = sleep_then_mark(0, &second);
+            channel.exec(true, mark.as_str()).await.unwrap();
+            let answer = next_read_soon(&mut channel, "the second command's answer").await;
+            let ran = within(Duration::from_secs(3), || second.exists()).await;
+            let _ = channel.close().await;
+            assert_eq!(
+                answer,
+                Some(Read::Failure),
+                "a second command on a channel whose first one runs"
+            );
+            assert!(!ran, "the second command on the channel ran");
+        }
+
+        /// The command a channel runs ends at the channel's close, a second
+        /// command asked on the channel or not. The second one's abort used to
+        /// replace the first's, so the close ended the second, and the first
+        /// ran on past its channel and its connection.
+        #[tokio::test]
+        async fn the_first_command_ends_at_the_channels_close() {
+            let _lock = grant_test().await;
+            // Two slots: without the refusal, both commands run.
+            let _slots = EXEC_TEST_SLOTS.acquire_many(2).await.expect("never closed");
+            let session = a_connection_that_runs(226).await;
+            let marks = tempfile::tempdir().expect("a temp dir");
+            let (first, second) = (marks.path().join("first"), marks.path().join("second"));
+            let mut channel = session.channel_open_session().await.unwrap();
+            let runs = sleep_then_mark(2, &first);
+            channel.exec(true, runs.as_str()).await.unwrap();
+            let answer = next_read_soon(&mut channel, "the first command's answer").await;
+            assert_eq!(answer, Some(Read::Success), "the first command");
+            let longer = sleep_then_mark(30, &second);
+            channel.exec(true, longer.as_str()).await.unwrap();
+            let _ = next_read_soon(&mut channel, "the second command's answer").await;
+
+            channel.close().await.unwrap();
+            // Past its sleep, on a loaded runner too.
+            let ended = !within(Duration::from_secs(10), || first.exists()).await;
+            assert!(
+                ended,
+                "the first command ran on past its channel's close and left its mark"
+            );
         }
     }
 }
