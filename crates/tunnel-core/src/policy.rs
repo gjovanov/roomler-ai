@@ -149,6 +149,20 @@ pub fn target_matches(targets: &[PolicyTarget], agent_id: ObjectId) -> bool {
     })
 }
 
+/// FR-158 P2b — whether some live policy in `policies` still admits
+/// `subject` toward `agent_id`: it names the subject and the device, and it
+/// allows at least one destination. The claim that resumes a kept tunnel
+/// session asks this; which destinations a flow may reach stays each
+/// forward's to decide ([`evaluate`]). As for [`evaluate`], callers pass the
+/// device's tenant's policies only.
+pub fn admits_any(
+    _policies: &[TunnelPolicy],
+    _subject: &ResolvedSubject,
+    _agent_id: ObjectId,
+) -> bool {
+    false
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // Server-side ACL gate (T2.4)
 // ────────────────────────────────────────────────────────────────────────────
@@ -602,6 +616,68 @@ mod tests {
         );
         let d = eval_tcp(&[p], &subject(uid), aid, "db", 5432);
         assert!(d.is_allow(), "{d:?}");
+    }
+
+    /// FR-158 P2b: a claim is admitted only by a live policy that names the
+    /// subject and the exit and allows at least one destination.
+    #[test]
+    fn admits_any_needs_a_live_policy_naming_the_subject_and_the_exit() {
+        let (uid, exit) = (ObjectId::new(), ObjectId::new());
+        let dst = || vec![rule(HostPattern::Exact("db".into()), 5432, 5432)];
+        let named = policy(
+            vec![PolicySubject::UserId { user_id: uid }],
+            vec![PolicyTarget::AgentId { agent_id: exit }],
+            dst(),
+        );
+        assert!(
+            admits_any(std::slice::from_ref(&named), &subject(uid), exit),
+            "the subject and the exit named, a destination allowed"
+        );
+        assert!(
+            !admits_any(
+                std::slice::from_ref(&named),
+                &subject(ObjectId::new()),
+                exit
+            ),
+            "another subject"
+        );
+        assert!(
+            !admits_any(std::slice::from_ref(&named), &subject(uid), ObjectId::new()),
+            "another device"
+        );
+        let deleted = TunnelPolicy {
+            deleted_at: Some(DateTime::now()),
+            ..named.clone()
+        };
+        assert!(
+            !admits_any(&[deleted], &subject(uid), exit),
+            "a deleted policy"
+        );
+        let empty = TunnelPolicy {
+            allowlist: vec![],
+            ..named.clone()
+        };
+        assert!(
+            !admits_any(&[empty], &subject(uid), exit),
+            "a policy that allows no destination"
+        );
+        assert!(!admits_any(&[], &subject(uid), exit), "no policy at all");
+        let all = policy(
+            vec![PolicySubject::AllUsers],
+            vec![PolicyTarget::AllAgents],
+            dst(),
+        );
+        let missed = policy(
+            vec![PolicySubject::UserId {
+                user_id: ObjectId::new(),
+            }],
+            vec![PolicyTarget::AllAgents],
+            dst(),
+        );
+        assert!(
+            admits_any(&[missed, all], &subject(uid), exit),
+            "one live policy that names both is enough"
+        );
     }
 
     #[test]

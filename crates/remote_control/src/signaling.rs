@@ -2747,6 +2747,16 @@ pub enum ServerMsg {
         session_id: ObjectId,
     },
 
+    /// FR-158 P2b — a tunnel claim was accepted: the session the device's
+    /// hello named in `kept_tunnels` goes on under its own id, in the role the
+    /// claim named. Sent to the claiming device only, so never to an agent
+    /// without `tunnel-resume` (one never claims).
+    #[serde(rename = "rc:tunnel.resumed")]
+    TunnelResumed {
+        #[serde(with = "oid_hex")]
+        session_id: ObjectId,
+    },
+
     /// FR-138 — the device's control socket dropped and the session is kept:
     /// the device holds its peer until `resume_by`. Sent to the session's
     /// viewer while the viewer's own socket is up, and in answer to a rejoin
@@ -9448,6 +9458,20 @@ mod fr138_wire_tests {
             withdraw,
             ServerMsg::AgentTunnelResumeWindow { secs: 0 }
         ));
+    }
+
+    /// FR-158 P2b: the accepted tunnel claim's tag and shape, the session as
+    /// raw hex.
+    #[test]
+    fn the_tunnel_resumed_answer_has_its_wire_shape() {
+        let sid = ObjectId::new();
+        let resumed = serde_json::to_value(ServerMsg::TunnelResumed { session_id: sid }).unwrap();
+        assert_eq!(
+            resumed,
+            serde_json::json!({ "t": "rc:tunnel.resumed", "session_id": sid.to_hex() })
+        );
+        let back: ServerMsg = serde_json::from_value(resumed).unwrap();
+        assert!(matches!(back, ServerMsg::TunnelResumed { session_id } if session_id == sid));
     }
 
     /// `kept_sessions` crosses as raw hex and only when it holds something;

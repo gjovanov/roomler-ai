@@ -167,6 +167,31 @@ pub enum ClaimAnswer {
     /// Refused, and the record ends at `seq` (`end_source: claim`); its other
     /// half on this pod is told.
     RefuseAndEnd { seq: i64 },
+    /// Resumed: the claim commits at the number after `seq`.
+    Resume { seq: i64 },
+    /// The answer needs this fact first.
+    Need(ClaimFact),
+}
+
+/// A fact a claim's answer may need beyond its record, read only once every
+/// check before it has passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimFact {
+    /// This connection is still the device's newest.
+    Newest,
+    /// Neither device has been removed.
+    Devices,
+    /// The exit's org still admits the opener toward the exit.
+    Policy,
+}
+
+/// The facts read so far for one claim; `None` until read. R3: a fact that
+/// cannot be read is read as `false`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClaimFacts {
+    pub newest: Option<bool>,
+    pub devices_live: Option<bool>,
+    pub admitted: Option<bool>,
 }
 
 /// Decide one claim from its record. `read` is `Err` when the read failed or
@@ -179,6 +204,7 @@ pub fn decide_claim(
     device: ObjectId,
     tenant: ObjectId,
     now_ms: i64,
+    _facts: &ClaimFacts,
 ) -> ClaimAnswer {
     let Ok(Some(row)) = read else {
         return ClaimAnswer::Refuse;
@@ -973,6 +999,12 @@ fn gives_up(k: &Kept, half: HalfKey, lost_seq: i64) -> bool {
     h.conn.is_none() && k.seq <= lost_seq
 }
 
+/// The number and `resume_by` an entry holds once it adopts the record's as
+/// a lost write read them: `held` is the entry's, `read` the record's.
+pub fn adopted(held: (i64, Option<i64>), read: (i64, Option<i64>)) -> (i64, Option<i64>) {
+    (read.0, read.1.or(held.1))
+}
+
 /// The entry takes the record's number (and `resume_by`, when given), and
 /// its timer is armed at the number it now holds.
 fn adopt(state: &NetworkState, session_id: ObjectId, seq: i64, resume_by_ms: Option<i64>) {
@@ -980,14 +1012,57 @@ fn adopt(state: &NetworkState, session_id: ObjectId, seq: i64, resume_by_ms: Opt
         let Some(mut k) = state.tunnel_kept.get_mut(&session_id) else {
             return;
         };
-        k.seq = seq;
-        if resume_by_ms.is_some() {
-            k.resume_by_ms = resume_by_ms;
-        }
-        k.resume_by_ms
+        (k.seq, k.resume_by_ms) = adopted((k.seq, k.resume_by_ms), (seq, resume_by_ms));
+        k.resume_by_ms.map(|by| (k.seq, by))
     };
-    if let Some(by) = due {
+    if let Some((seq, by)) = due {
         arm_timer(state, session_id, seq, by);
+    }
+}
+
+/// The most forward requests a kept session holds while its exit is away;
+/// past it a request is answered as an absent device is.
+pub const MAX_HELD: usize = 64;
+
+/// The forward requests a kept session holds while its exit is away, in the
+/// order they came, each with the connection that sent it.
+#[derive(Debug, Clone)]
+pub struct HeldRequests<T> {
+    queue: std::collections::VecDeque<(String, T)>,
+}
+
+impl<T> Default for HeldRequests<T> {
+    fn default() -> Self {
+        Self {
+            queue: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+impl<T> HeldRequests<T> {
+    /// Hold `req`, sent on `conn`. Past [`MAX_HELD`] it comes back, to be
+    /// answered as today.
+    pub fn hold(&mut self, _conn: &str, req: T) -> Result<(), T> {
+        Err(req)
+    }
+
+    /// Every held request, in the order they came (the release, or an end).
+    pub fn take(&mut self) -> Vec<T> {
+        Vec::new()
+    }
+
+    /// Drop what `conn` queued: its socket is gone, and nobody is left to
+    /// answer. How many.
+    pub fn drop_conn(&mut self, _conn: &str) -> usize {
+        0
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
     }
 }
 
@@ -1208,9 +1283,14 @@ async fn claim_one(
         .map_err(|e| {
             warn!(session = %claim.session_id, %e, "tunnel claim: the record could not be read; refused");
         });
-    if let ClaimAnswer::RefuseAndEnd { seq } =
-        decide_claim(read, claim, ctx.agent_id, ctx.tenant_id, now_ms)
-    {
+    if let ClaimAnswer::RefuseAndEnd { seq } = decide_claim(
+        read,
+        claim,
+        ctx.agent_id,
+        ctx.tenant_id,
+        now_ms,
+        &ClaimFacts::default(),
+    ) {
         let reason = word(CloseReason::ServerTerminated);
         match state
             .tunnel_sessions
@@ -1404,6 +1484,7 @@ mod tests {
         Result<Option<RowView>, ()>,
         KeptRole,
         ObjectId,
+        ClaimFacts,
         ClaimAnswer,
     );
 
@@ -1426,56 +1507,66 @@ mod tests {
             ended: false,
             resume_by_ms: None,
         };
+        let inside = RowView {
+            resume_by_ms: Some(now + 60_000),
+            ..row
+        };
+        let past = RowView {
+            resume_by_ms: Some(now - 1),
+            ..row
+        };
         let claim = |role| KeptTunnel {
             session_id: sid,
             role,
         };
         let end = ClaimAnswer::RefuseAndEnd { seq: 3 };
-        let cases: [ClaimCase; 12] = [
-            (
-                "a read that failed",
-                Err(()),
-                KeptRole::Exit,
-                exit,
-                ClaimAnswer::Refuse,
-            ),
-            (
-                "no record",
-                Ok(None),
-                KeptRole::Exit,
-                exit,
-                ClaimAnswer::Refuse,
-            ),
+        let resume = ClaimAnswer::Resume { seq: 3 };
+        // Every fact read and true; and nothing read yet.
+        let all = ClaimFacts {
+            newest: Some(true),
+            devices_live: Some(true),
+            admitted: Some(true),
+        };
+        let unknown = ClaimFacts::default();
+        let refuse = ClaimAnswer::Refuse;
+        let (x, c) = (KeptRole::Exit, KeptRole::Client);
+        let cases: [ClaimCase; 21] = [
+            ("a read that failed", Err(()), x, exit, all, refuse),
+            ("no record", Ok(None), x, exit, all, refuse),
             (
                 "another org's record",
                 Ok(Some(RowView {
                     tenant_id: other,
                     ..row
                 })),
-                KeptRole::Exit,
+                x,
                 exit,
-                ClaimAnswer::Refuse,
+                all,
+                refuse,
             ),
             (
                 "a device that is neither half",
                 Ok(Some(row)),
-                KeptRole::Exit,
+                x,
                 other,
-                ClaimAnswer::Refuse,
+                all,
+                refuse,
             ),
             (
                 "the client claiming as exit",
                 Ok(Some(row)),
-                KeptRole::Exit,
+                x,
                 client,
-                ClaimAnswer::Refuse,
+                all,
+                refuse,
             ),
             (
                 "the exit claiming as client",
                 Ok(Some(row)),
-                KeptRole::Client,
+                c,
                 exit,
-                ClaimAnswer::Refuse,
+                all,
+                refuse,
             ),
             (
                 "a tunnel client's record claimed as client",
@@ -1483,59 +1574,205 @@ mod tests {
                     client_is_agent: false,
                     ..row
                 })),
-                KeptRole::Client,
+                c,
                 client,
-                ClaimAnswer::Refuse,
+                all,
+                refuse,
             ),
             (
                 "an unknown role",
                 Ok(Some(row)),
                 KeptRole::Unknown,
                 exit,
-                ClaimAnswer::Refuse,
+                all,
+                refuse,
             ),
             (
                 "an ended record",
                 Ok(Some(RowView { ended: true, ..row })),
-                KeptRole::Exit,
+                x,
                 exit,
-                ClaimAnswer::Refuse,
+                all,
+                refuse,
             ),
+            ("past resume_by", Ok(Some(past)), x, exit, all, end),
             (
-                "past resume_by",
-                Ok(Some(RowView {
-                    resume_by_ms: Some(now - 1),
-                    ..row
-                })),
-                KeptRole::Exit,
-                exit,
-                end,
-            ),
-            (
-                "inside resume_by (P2a refuses every claim)",
-                Ok(Some(RowView {
-                    resume_by_ms: Some(now + 60_000),
-                    ..row
-                })),
-                KeptRole::Client,
+                "inside resume_by, every check passed",
+                Ok(Some(inside)),
+                c,
                 client,
-                end,
+                all,
+                resume,
             ),
             (
                 "no resume_by (a row a dead pod left whole)",
                 Ok(Some(row)),
-                KeptRole::Exit,
+                x,
                 exit,
+                all,
+                resume,
+            ),
+            (
+                "not the newest connection",
+                Ok(Some(inside)),
+                x,
+                exit,
+                ClaimFacts {
+                    newest: Some(false),
+                    ..all
+                },
+                refuse,
+            ),
+            (
+                "past resume_by on a connection that is not the newest",
+                Ok(Some(past)),
+                x,
+                exit,
+                ClaimFacts {
+                    newest: Some(false),
+                    ..all
+                },
+                refuse,
+            ),
+            (
+                "a removed device",
+                Ok(Some(inside)),
+                x,
+                exit,
+                ClaimFacts {
+                    devices_live: Some(false),
+                    ..all
+                },
                 end,
             ),
+            (
+                "the policy no longer admits the opener toward the exit",
+                Ok(Some(inside)),
+                c,
+                client,
+                ClaimFacts {
+                    admitted: Some(false),
+                    ..all
+                },
+                end,
+            ),
+            (
+                "a row that fails its own checks asks for nothing",
+                Ok(Some(RowView { ended: true, ..row })),
+                x,
+                exit,
+                unknown,
+                refuse,
+            ),
+            (
+                "the newest connection is asked first",
+                Ok(Some(inside)),
+                x,
+                exit,
+                unknown,
+                ClaimAnswer::Need(ClaimFact::Newest),
+            ),
+            (
+                "past resume_by is decided once the gate passed",
+                Ok(Some(past)),
+                x,
+                exit,
+                ClaimFacts {
+                    newest: Some(true),
+                    ..unknown
+                },
+                end,
+            ),
+            (
+                "the devices are asked next",
+                Ok(Some(inside)),
+                x,
+                exit,
+                ClaimFacts {
+                    newest: Some(true),
+                    ..unknown
+                },
+                ClaimAnswer::Need(ClaimFact::Devices),
+            ),
+            (
+                "the policy is asked last",
+                Ok(Some(inside)),
+                x,
+                exit,
+                ClaimFacts {
+                    admitted: None,
+                    ..all
+                },
+                ClaimAnswer::Need(ClaimFact::Policy),
+            ),
         ];
-        for (case, read, role, device, want) in cases {
+        for (case, read, role, device, facts, want) in cases {
             assert_eq!(
-                decide_claim(read, claim(role), device, org, now),
+                decide_claim(read, claim(role), device, org, now, &facts),
                 want,
                 "{case}"
             );
         }
+    }
+
+    /// A lost write's adopt moves the entry's number only upward: a number a
+    /// claim raised on this pod between the record's read and the adopt
+    /// stands, with its `resume_by`.
+    #[test]
+    fn adopt_moves_the_entrys_number_only_upward() {
+        assert_eq!(
+            adopted((2, None), (1, Some(9))),
+            (2, None),
+            "a claim raised the entry past the number read: it stands"
+        );
+        assert_eq!(
+            adopted((0, Some(5)), (1, Some(9))),
+            (1, Some(9)),
+            "a newer number read: adopted, with its resume_by"
+        );
+        assert_eq!(
+            adopted((1, Some(5)), (1, None)),
+            (1, Some(5)),
+            "the same number, no resume_by read: the entry's stays"
+        );
+        assert_eq!(
+            adopted((1, Some(5)), (1, Some(7))),
+            (1, Some(7)),
+            "the same number: the record's resume_by"
+        );
+    }
+
+    /// A kept session holds at most [`MAX_HELD`] forward requests, releases
+    /// them in the order they came, and a connection's detach drops what that
+    /// connection queued.
+    #[test]
+    fn held_requests_are_capped_released_in_order_and_dropped_with_their_connection() {
+        let mut held = HeldRequests::default();
+        let cap = u32::try_from(MAX_HELD).unwrap();
+        for i in 0..cap {
+            assert_eq!(held.hold("conn-1", i), Ok(()), "request {i} is held");
+        }
+        assert_eq!(held.len(), MAX_HELD);
+        assert_eq!(
+            held.hold("conn-1", 999),
+            Err(999),
+            "past the cap it is answered as today"
+        );
+        assert_eq!(
+            held.take(),
+            (0..cap).collect::<Vec<_>>(),
+            "released in the order they came"
+        );
+        assert!(held.is_empty(), "nothing is held once released");
+        for (conn, i) in [("conn-1", 1), ("conn-2", 2), ("conn-1", 3)] {
+            held.hold(conn, i).unwrap();
+        }
+        assert_eq!(
+            held.drop_conn("conn-1"),
+            2,
+            "a connection's detach drops what it queued"
+        );
+        assert_eq!(held.take(), vec![2], "and only that");
     }
 
     fn fields(msg: ServerMsg) -> (ObjectId, CloseReason, bool) {
