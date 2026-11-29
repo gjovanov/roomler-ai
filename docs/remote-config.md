@@ -445,7 +445,7 @@ refused as one naming `rc_media_canary` is: a 403 whose message names this key,
 audited as `device_owned_switch`, by whole name, so a key that only starts like it
 is not it (`DeviceSwitch`, `crates/modules/fleet/src/remote_config.rs:100`;
 `a_push_naming_the_resume_switch_is_refused_by_its_whole_name`,
-`crates/tests/src/rc_resume_tests.rs:516`). Until FR-138's AC6 it was dropped
+`crates/tests/src/rc_resume_tests.rs:519`). Until FR-138's AC6 it was dropped
 unread with the body's other unknown keys (`rest`,
 `crates/modules/fleet/src/remote_config.rs:59`), and the push answered 200 as if it
 had taken. It is on by default since FR-138 P4-1, and changes nothing until the server announces a window.
