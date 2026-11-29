@@ -554,6 +554,11 @@ pub struct OrgRuntime {
     /// (`signaling::OrgCtx::control_lost_at_ms`). `peers()` puts it on the
     /// mark of each peer it lists for this org while `connected` is false.
     pub control_lost_at_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// FR-155 P3-2 — where the enrollment's credentials stand against the
+    /// re-key root's daemon carries, as its loop's last look left it
+    /// (`signaling::OrgCtx::rekey`). Reads "not reported" on every daemon
+    /// that carries none.
+    pub credentials: crate::credential_rotation::StatusCell,
 }
 
 /// Shared registry of [`OrgRuntime`] rows (primary first).
@@ -1060,6 +1065,7 @@ impl LocalApiState for DaemonState {
                                     token_expires_at: crate::token_renewal::expires_at(
                                         &o.token.get(),
                                     ),
+                                    credentials: o.credentials.get(),
                                 })
                                 .collect()
                         })
@@ -4711,6 +4717,7 @@ pub(crate) mod tests {
             overlay_mode: "tun",
             token: crate::token_slot::TokenSlot::new("token"),
             control_lost_at_ms: Arc::new(std::sync::atomic::AtomicU64::new(lost_at_ms)),
+            credentials: Default::default(),
         }
     }
 

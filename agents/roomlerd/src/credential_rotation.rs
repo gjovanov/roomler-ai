@@ -10,7 +10,7 @@
 //!
 //! | When | What |
 //! |---|---|
-//! | before each connect attempt ([`before_connect`]) | an entry `pending` whose look is due, or `requested`: asked for, under the lock |
+//! | before each connect attempt that dials ([`before_connect`]) | an entry `pending` whose look is due, or `requested`: asked for, under the lock |
 //! | while connected, on a poll ([`reconnect_due`]) | the same entry, once its look is due and the lock is free: the loop ends its connection, and the look runs before the next one |
 //!
 //! Neither runs while the device serves live work as FR-156 counts it
@@ -23,14 +23,34 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use tokio::time::Instant;
+use tracing::{debug, info, warn};
 use tunnel_core::localapi::Credentials;
 
 use crate::busy::Busy;
-use crate::one_row::WritePermit;
+use crate::one_row::{
+    RECORD_FORMAT, RekeyEntry, RekeyRecord, RekeyState, RotationKey, WritePermit,
+};
+use crate::token_renewal::Due;
 use crate::token_slot::TokenSlot;
 
 /// The kill switch's name after the `ROOMLERD_` prefix.
 pub const SWITCH: &str = "CREDENTIAL_ROTATION";
+
+/// Step 2's poll while the loop's entry is `pending` or `requested`.
+const POLL_WAITING: Duration = Duration::from_secs(10);
+/// Step 2's poll otherwise: a conversion or a revert can write `rekey.json`
+/// while the daemon runs.
+const POLL_IDLE: Duration = Duration::from_secs(60);
+/// A `pending` entry whose token is due for renewal (R0) is looked at again
+/// this far away.
+const RENEWAL_RECHECK: Duration = Duration::from_secs(60);
+/// The rotate request's limit, connect to body: the renewal's. A look holds
+/// the one-row lock across the request, so this limit is what bounds that
+/// hold, and it stays well inside the 60 s a conversion or a revert waits for
+/// the lock ([`crate::one_row::LOCK_WITHIN`]): a change to it is a change to
+/// that hold.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The re-key's knobs. Production reads them once with [`Settings::from_env`];
 /// a test passes its own.
@@ -49,6 +69,16 @@ impl Default for Settings {
         Self {
             enabled: true,
             retry: crate::token_renewal::Settings::default().retry,
+        }
+    }
+}
+
+impl Settings {
+    /// `ROOMLERD_CREDENTIAL_ROTATION` (default on), read once at start.
+    pub fn from_env() -> Self {
+        Self {
+            enabled: tunnel_core::env::flag(SWITCH, true),
+            ..Self::default()
         }
     }
 }
@@ -175,11 +205,54 @@ impl StatusCell {
 #[derive(Debug)]
 pub struct Carry {
     pub status: StatusCell,
+    /// When step 2 may plan the next look, on tokio's clock; `None` = now.
+    /// A `pending` entry's first request waits for it too.
+    next_look: Option<Instant>,
+    /// Step 2 ended the connection for the look that comes next.
+    planned: bool,
+    /// The one-row lock as step 2 took it, handed to the look that comes
+    /// next.
+    holding: Option<WritePermit>,
+    /// The last warning, said once until a look gets further.
+    said: Option<String>,
 }
 
 impl Carry {
     pub fn new(status: StatusCell) -> Self {
-        Self { status }
+        Self {
+            status,
+            next_look: None,
+            planned: false,
+            holding: None,
+            said: None,
+        }
+    }
+
+    fn look_due(&self) -> bool {
+        self.next_look.is_none_or(|at| at <= Instant::now())
+    }
+
+    fn look_after(&mut self, wait: Duration) {
+        self.next_look = Some(Instant::now() + wait);
+    }
+
+    /// `line` warned once: a look that would say it again says nothing.
+    fn say(&mut self, label: &str, line: String) {
+        if self.said.as_deref() != Some(line.as_str()) {
+            warn!(org = %label, "credential rotation: {line}");
+            self.said = Some(line);
+        }
+    }
+
+    /// The status the entry reads as; a record that does not read, said.
+    fn show(&mut self, label: &str, found: &Found) {
+        self.status.set(status_of(found));
+        if let Found::Unreadable(why) = found {
+            self.say(
+                label,
+                format!("{why}; nothing is asked or written while it reads so"),
+            );
+        }
     }
 }
 
@@ -196,37 +269,727 @@ pub struct Env<'a> {
     pub settings: Settings,
 }
 
-/// Step 1 of the re-key, before a connect attempt of the loop of `label`,
-/// whose live token is `slot`.
-pub async fn before_connect(_carry: &mut Carry, _label: &str, _slot: &TokenSlot, _env: Env<'_>) {}
+/// What one look works with besides the records: [`Env`], with the loop's
+/// label and slot.
+struct Look<'a> {
+    label: &'a str,
+    slot: &'a TokenSlot,
+    tokens: &'a dyn Tokens,
+    server: &'a dyn Server,
+    busy: Busy,
+    now_unix: i64,
+    horizon: Option<Duration>,
+    settings: Settings,
+}
+
+/// Root's records as a look works with them, and the one-row lock once the
+/// look holds it: the permit drops with this on every road out of the look,
+/// a look dropped midway included, and the lock is let go.
+struct Locked<'a> {
+    records: &'a mut dyn Records,
+    permit: Option<WritePermit>,
+}
+
+/// The loop's own entry in `rekey.json`: the first of its label.
+enum Found {
+    /// No `rekey.json`, or no entry of this label in it.
+    Nothing,
+    /// The record, and where the loop's entry is in it.
+    Entry(RekeyRecord, usize),
+    /// `rekey.json` could not be read, or is not this release's format.
+    Unreadable(String),
+}
+
+fn find(records: &dyn Records, label: &str) -> Found {
+    let bytes = match records.read() {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Found::Nothing,
+        Err(e) => return Found::Unreadable(format!("reading rekey.json: {e:#}")),
+    };
+    // serde's own message is not repeated: it can quote what the file holds.
+    match serde_json::from_slice::<RekeyRecord>(&bytes) {
+        Ok(record) if record.v == RECORD_FORMAT => {
+            match record.entries.iter().position(|e| e.label == label) {
+                Some(index) => Found::Entry(record, index),
+                None => Found::Nothing,
+            }
+        }
+        Ok(record) => Found::Unreadable(format!(
+            "rekey.json is of format {}, and this release reads {RECORD_FORMAT}",
+            record.v
+        )),
+        Err(e) => Found::Unreadable(format!(
+            "rekey.json does not parse ({:?} at line {}, column {})",
+            e.classify(),
+            e.line(),
+            e.column()
+        )),
+    }
+}
+
+/// What `Status` reports for the entry: not reported while the record does
+/// not read.
+fn status_of(found: &Found) -> Option<Credentials> {
+    match found {
+        Found::Nothing => Some(Credentials::Current),
+        Found::Entry(record, index) => Some(match record.entries[*index].state {
+            RekeyState::Pending | RekeyState::Requested => Credentials::RekeyPending,
+            RekeyState::Refused => Credentials::RekeyRefused,
+            RekeyState::Done | RekeyState::Moot => Credentials::Current,
+        }),
+        Found::Unreadable(_) => None,
+    }
+}
+
+/// Q1 and the switch: may a look ask for `entry` now? A `pending` entry's
+/// first request needs the switch on, its look due and no live work. A
+/// `requested` entry sends its key again before every connect attempt with
+/// no live work, and with live work once the server refused the token in
+/// use.
+fn may_ask(carry: &Carry, entry: &RekeyEntry, at: &Look<'_>) -> bool {
+    match entry.state {
+        RekeyState::Pending => at.settings.enabled && carry.look_due() && !at.busy.cuttable(),
+        RekeyState::Requested => !at.busy.cuttable() || at.slot.is_refused(),
+        RekeyState::Done | RekeyState::Refused | RekeyState::Moot => false,
+    }
+}
+
+fn named_of(entry: &RekeyEntry) -> Named {
+    Named {
+        label: entry.label.clone(),
+        server_url: entry.server_url.clone(),
+        tenant_id: entry.tenant_id.clone(),
+        agent_id: entry.agent_id.clone(),
+    }
+}
+
+/// A new rotation key: the standard base64 of 32 random bytes.
+fn mint() -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(rand::random::<[u8; 32]>())
+}
+
+/// The loop's entry moved to `state`, with `key` (only `requested` carries
+/// one), stamped with this release and the time: one replace of
+/// `rekey.json` under the one-row lock (`permit`), which leaves every other
+/// entry as it is.
+fn write(
+    records: &mut dyn Records,
+    permit: &WritePermit,
+    record: &RekeyRecord,
+    index: usize,
+    state: RekeyState,
+    key: Option<RotationKey>,
+) -> anyhow::Result<()> {
+    let mut record = record.clone();
+    let (release, at) = crate::one_row::written_by();
+    let entry = &mut record.entries[index];
+    entry.state = state;
+    entry.rotation_key = key;
+    entry.release = release;
+    entry.at = at;
+    let bytes = serde_json::to_vec_pretty(&record)?;
+    records.replace(permit, &bytes)
+}
+
+/// Step 1 of the re-key, before each connect attempt that dials, of the loop
+/// of `label`, whose live token is `slot`. An attempt that starts on a
+/// hand-over's socket (FR-22 P5b) takes no look, so that it starts at once and
+/// on the token its upgrade carried: a look that asks can take up to
+/// `REQUEST_TIMEOUT` (20 s), and an answered one puts a later generation's
+/// token in `slot`.
+pub async fn before_connect(carry: &mut Carry, label: &str, slot: &TokenSlot, env: Env<'_>) {
+    let planned = std::mem::take(&mut carry.planned);
+    let handed = carry.holding.take();
+    let Env {
+        records,
+        tokens,
+        server,
+        busy,
+        now_unix,
+        horizon,
+        settings,
+    } = env;
+    let mut lock = Locked {
+        records,
+        permit: handed,
+    };
+    let at = Look {
+        label,
+        slot,
+        tokens,
+        server,
+        busy,
+        now_unix,
+        horizon,
+        settings,
+    };
+    let asked = look(carry, &mut lock, &at).await;
+    if planned && !asked {
+        // Step 2 ended a connection for a look that asked nothing (live work
+        // began meanwhile, or a write failed): it plans none again before
+        // the retry period.
+        carry.look_after(settings.retry);
+    }
+    carry.show(label, &find(&*lock.records, label));
+}
+
+/// The look itself: `true` once a request was sent.
+async fn look(carry: &mut Carry, lock: &mut Locked<'_>, at: &Look<'_>) -> bool {
+    // The one-row lock: as step 2 handed it over, else taken now, once the
+    // entry may ask.
+    let permit: &WritePermit = match lock.permit {
+        Some(ref permit) => permit,
+        None => {
+            let found = find(&*lock.records, at.label);
+            carry.show(at.label, &found);
+            let Found::Entry(record, index) = &found else {
+                return false;
+            };
+            if !may_ask(carry, &record.entries[*index], at) {
+                return false;
+            }
+            match lock.records.try_lock() {
+                Ok(Some(permit)) => lock.permit.insert(permit),
+                Ok(None) => {
+                    debug!(
+                        org = %at.label,
+                        "credential rotation: the one-row lock is taken; this attempt connects with the current token"
+                    );
+                    return false;
+                }
+                Err(e) => {
+                    carry.say(at.label, format!("the one-row lock: {e:#}"));
+                    return false;
+                }
+            }
+        }
+    };
+    let records = &mut *lock.records;
+    // Under the lock: the entry again, then root's file.
+    let found = find(&*records, at.label);
+    carry.show(at.label, &found);
+    let Found::Entry(record, index) = found else {
+        return false;
+    };
+    let entry = record.entries[index].clone();
+    if !may_ask(carry, &entry, at) {
+        return false;
+    }
+    let named = named_of(&entry);
+    // 1.1 — root's file holds the entry: its label and its identity.
+    let file_token = match at.tokens.held(&named).await {
+        Ok(Some(token)) => token,
+        Ok(None) => {
+            match write(records, permit, &record, index, RekeyState::Moot, None) {
+                Ok(()) => info!(
+                    org = %at.label,
+                    "credential rotation: root's config no longer has this enrollment; its entry is moot"
+                ),
+                Err(e) => carry.say(at.label, format!("writing rekey.json: {e:#}")),
+            }
+            return false;
+        }
+        Err(e) => {
+            carry.say(at.label, format!("reading root's config: {e:#}"));
+            return false;
+        }
+    };
+    crate::exec::register_secret(&file_token);
+    // 1.2 — generations, never bytes.
+    let Some(file_gen) = crate::jwt_introspect::generation(&file_token) else {
+        carry.say(
+            at.label,
+            "the token in root's config carries no generation this release reads; nothing is asked"
+                .into(),
+        );
+        return false;
+    };
+    if file_gen > entry.from_gen {
+        match write(records, permit, &record, index, RekeyState::Done, None) {
+            Ok(()) => info!(
+                org = %at.label,
+                generation = file_gen,
+                "credential rotation: root's config has the new credentials; done"
+            ),
+            Err(e) => carry.say(at.label, format!("writing rekey.json: {e:#}")),
+        }
+        at.slot.set(file_token);
+        return false;
+    }
+    let (key, minted) = match entry.state {
+        RekeyState::Pending => {
+            // R0 — a first request only on a token that is not due for
+            // renewal: the renewal goes first.
+            if !matches!(
+                crate::token_renewal::due(&file_token, at.now_unix, at.horizon),
+                Due::Later { .. }
+            ) {
+                debug!(
+                    org = %at.label,
+                    "credential rotation: the token is due for renewal; the first request waits for it"
+                );
+                carry.look_after(RENEWAL_RECHECK);
+                return false;
+            }
+            // 1.3 — the key is on disk before it is sent.
+            let key = mint();
+            crate::exec::register_secret(&key);
+            let kept = Some(RotationKey::new(key.clone()));
+            if let Err(e) = write(records, permit, &record, index, RekeyState::Requested, kept) {
+                carry.say(
+                    at.label,
+                    format!("writing rekey.json: {e:#}; nothing is asked"),
+                );
+                return false;
+            }
+            (key, true)
+        }
+        RekeyState::Requested => {
+            let Some(key) = entry.rotation_key.as_ref() else {
+                carry.say(
+                    at.label,
+                    "rekey.json's requested entry carries no rotation key; nothing is asked".into(),
+                );
+                return false;
+            };
+            crate::exec::register_secret(key.as_str());
+            (key.as_str().to_string(), false)
+        }
+        RekeyState::Done | RekeyState::Refused | RekeyState::Moot => return false,
+    };
+    // 1.4 — root's file's token, of `from_gen`, with the entry's key.
+    carry.said = None;
+    info!(
+        org = %at.label,
+        first = minted,
+        "credential rotation: asking the server for new credentials"
+    );
+    let answer = at.server.rotate(&entry.server_url, &file_token, &key).await;
+    // Until an answer finishes the re-key, the next planned look is a retry
+    // period away.
+    carry.look_after(at.settings.retry);
+    match answer {
+        Answer::Http {
+            status: 200..=299,
+            token: Some(token),
+        } if crate::jwt_introspect::generation(&token).is_some_and(|g| g > entry.from_gen) => {
+            // 1.5 — saved (generations), then `done`, then the slot.
+            crate::exec::register_secret(&token);
+            match at.tokens.save(permit, &named, &token).await {
+                Ok(Saved::Saved) => finish(
+                    carry,
+                    records,
+                    permit,
+                    at,
+                    (&record, index),
+                    RekeyState::Done,
+                    token,
+                ),
+                Ok(Saved::Kept(stored)) => {
+                    crate::exec::register_secret(&stored);
+                    finish(
+                        carry,
+                        records,
+                        permit,
+                        at,
+                        (&record, index),
+                        RekeyState::Done,
+                        stored,
+                    );
+                }
+                Ok(Saved::NotHeld) => finish(
+                    carry,
+                    records,
+                    permit,
+                    at,
+                    (&record, index),
+                    RekeyState::Moot,
+                    token,
+                ),
+                Err(e) => {
+                    carry.say(
+                        at.label,
+                        format!(
+                            "new credentials, not saved: {e:#}; this enrollment uses them, \
+                             and the next look sends the same key"
+                        ),
+                    );
+                    at.slot.set(token);
+                }
+            }
+        }
+        Answer::Http { status: 401, .. } => {
+            // 1.6 — the route's own refusal. It never answers 403 itself, so
+            // a 403 is no answer (the last arm), and the key stays.
+            match write(records, permit, &record, index, RekeyState::Refused, None) {
+                Ok(()) => {
+                    carry.next_look = None;
+                    warn!(
+                        org = %at.label,
+                        status = 401,
+                        "credential rotation: the server refused it; this enrollment goes on with its current token"
+                    );
+                }
+                Err(e) => carry.say(
+                    at.label,
+                    format!("refused (401); writing rekey.json: {e:#}"),
+                ),
+            }
+        }
+        Answer::Http {
+            status: status @ (400 | 404 | 429),
+            ..
+        } => {
+            // 1.7, Decision A: a key minted in this look goes; a key an
+            // earlier look sent stays.
+            if minted
+                && let Err(e) = write(records, permit, &record, index, RekeyState::Pending, None)
+            {
+                carry.say(at.label, format!("writing rekey.json: {e:#}"));
+            }
+            info!(
+                org = %at.label,
+                status,
+                "credential rotation: the server rotates nothing now; the next look is after the retry period"
+            );
+        }
+        // No answer, a 5xx, a 403, a 2xx that carries no later generation:
+        // the server may have committed, and the key stays (Decision A).
+        answer => {
+            if let Answer::Http {
+                token: Some(token), ..
+            } = &answer
+            {
+                crate::exec::register_secret(token);
+            }
+            warn!(
+                org = %at.label,
+                ?answer,
+                "credential rotation: no answer finishes it; the next look sends the same key"
+            );
+        }
+    }
+    true
+}
+
+/// 1.5 — root's file holds `token`, or no longer has the enrollment: `state`
+/// written with the key dropped, under the one-row lock (`permit`), and then
+/// the slot.
+fn finish(
+    carry: &mut Carry,
+    records: &mut dyn Records,
+    permit: &WritePermit,
+    at: &Look<'_>,
+    (record, index): (&RekeyRecord, usize),
+    state: RekeyState,
+    token: String,
+) {
+    match write(records, permit, record, index, state, None) {
+        Ok(()) => {
+            carry.next_look = None;
+            info!(org = %at.label, ?state, "credential rotation: new credentials in use");
+        }
+        Err(e) => carry.say(
+            at.label,
+            format!("writing rekey.json: {e:#}; the next look reads root's config"),
+        ),
+    }
+    at.slot.set(token);
+}
 
 /// Step 2 of the re-key, while the loop of `label` is connected: `true` once
 /// the loop is to end its connection, so that the look before the next one
-/// asks.
-pub async fn reconnect_due(
-    _carry: &mut Carry,
-    _label: &str,
-    _slot: &TokenSlot,
-    _env: Env<'_>,
-) -> bool {
-    false
+/// asks. It then holds the one-row lock, and hands its permit to that look.
+pub async fn reconnect_due(carry: &mut Carry, label: &str, slot: &TokenSlot, env: Env<'_>) -> bool {
+    if carry.holding.is_some() {
+        return true;
+    }
+    let Env {
+        records,
+        tokens,
+        server,
+        busy,
+        now_unix,
+        horizon,
+        settings,
+    } = env;
+    let at = Look {
+        label,
+        slot,
+        tokens,
+        server,
+        busy,
+        now_unix,
+        horizon,
+        settings,
+    };
+    let found = find(&*records, label);
+    carry.show(label, &found);
+    let Found::Entry(record, index) = found else {
+        return false;
+    };
+    let entry = &record.entries[index];
+    if !carry.look_due() || !may_ask(carry, entry, &at) {
+        return false;
+    }
+    // R0, before a connection ends for it: a first request waits for the
+    // renewal.
+    if entry.state == RekeyState::Pending
+        && let Ok(Some(token)) = tokens.held(&named_of(entry)).await
+        && crate::jwt_introspect::generation(&token).is_some_and(|g| g <= entry.from_gen)
+        && !matches!(
+            crate::token_renewal::due(&token, now_unix, horizon),
+            Due::Later { .. }
+        )
+    {
+        carry.look_after(RENEWAL_RECHECK);
+        return false;
+    }
+    match records.try_lock() {
+        Ok(Some(permit)) => {
+            carry.holding = Some(permit);
+            carry.planned = true;
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            carry.say(label, format!("the one-row lock: {e:#}"));
+            false
+        }
+    }
 }
 
 /// The daemon's config file as root's file: [`Tokens`] for
 /// [`crate::remote_config::RemoteConfigServices`].
 #[async_trait]
 impl Tokens for crate::remote_config::RemoteConfigServices {
-    async fn held(&self, _named: &Named) -> anyhow::Result<Option<String>> {
-        anyhow::bail!("not read")
+    async fn held(&self, named: &Named) -> anyhow::Result<Option<String>> {
+        self.held_agent_token(
+            &named.label,
+            &named.server_url,
+            &named.tenant_id,
+            &named.agent_id,
+        )
+        .await
+        .map_err(anyhow::Error::msg)
     }
 
     async fn save(
         &self,
-        _permit: &WritePermit,
-        _named: &Named,
-        _token: &str,
+        permit: &WritePermit,
+        named: &Named,
+        token: &str,
     ) -> anyhow::Result<Saved> {
-        anyhow::bail!("not saved")
+        self.persist_rotated_token(
+            permit,
+            &named.server_url,
+            &named.tenant_id,
+            &named.agent_id,
+            token.to_string(),
+        )
+        .await
+        .map_err(anyhow::Error::msg)
+    }
+}
+
+/// The server's `POST /api/agent/self/rotate`. A redirect is not followed:
+/// the key and the token go to the enrollment's server only.
+pub struct Http;
+
+#[derive(serde::Deserialize)]
+struct RotateBody {
+    agent_token: String,
+}
+
+#[async_trait]
+impl Server for Http {
+    async fn rotate(&self, server_url: &str, token: &str, rotation_key: &str) -> Answer {
+        let base = server_url.trim().trim_end_matches('/');
+        let url = format!("{base}/api/agent/self/rotate");
+        let client = match reqwest::Client::builder()
+            .user_agent(concat!(
+                "roomlerd-credential-rotation/",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        {
+            Ok(client) => client,
+            Err(e) => {
+                warn!(error = %e, "credential rotation: building the client");
+                return Answer::None;
+            }
+        };
+        let response = match client
+            .post(&url)
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "rotation_key": rotation_key }))
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(e) => {
+                warn!(error = %e, "credential rotation: no answer from the server");
+                return Answer::None;
+            }
+        };
+        let status = response.status();
+        let token = if status.is_success() {
+            response
+                .json::<RotateBody>()
+                .await
+                .ok()
+                .map(|body| body.agent_token)
+                .filter(|token| !token.is_empty())
+        } else {
+            None
+        };
+        Answer::Http {
+            status: status.as_u16(),
+            token,
+        }
+    }
+}
+
+/// One enrollment loop's re-key, as [`crate::signaling::OrgCtx`] carries it:
+/// inert, or active where root's daemon on a Mac carries one (`run_cmd`
+/// decides). Every clone is the same loop's.
+#[derive(Clone, Default)]
+pub struct Rekey(Option<Arc<Active>>);
+
+struct Active {
+    settings: Settings,
+    status: StatusCell,
+    /// The loop's carry, and its own handle on root's records, whose every
+    /// take of the one-row lock is an open of its own, so that two loops
+    /// exclude each other.
+    look: tokio::sync::Mutex<(Carry, Box<dyn Records>)>,
+    bound: std::sync::Mutex<Option<Bound>>,
+}
+
+impl Active {
+    fn bound(&self) -> Option<Bound> {
+        self.bound.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// What a loop lends its re-key when it starts ([`Rekey::bind`]).
+#[derive(Clone)]
+pub struct Bound {
+    /// The loop's label: its entry is the first of that label.
+    pub label: String,
+    /// The loop's live token.
+    pub slot: TokenSlot,
+    /// Root's config, as the loop's renewal reads and writes it.
+    pub tokens: crate::remote_config::RemoteConfigServices,
+    /// The daemon's sessions, for the live work FR-156 counts.
+    pub rc_sessions: crate::rc_sessions::RcSessionRegistry,
+    /// The renewal's horizon ([`crate::token_renewal::Settings::horizon`]).
+    pub horizon: Option<Duration>,
+}
+
+/// Root's records on a Mac: `rekey.json` and the one-row lock.
+#[cfg(target_os = "macos")]
+fn root_records() -> Option<Box<dyn Records>> {
+    Some(Box::new(crate::one_row::DaemonRecords))
+}
+
+/// No other system carries the re-key.
+#[cfg(not(target_os = "macos"))]
+fn root_records() -> Option<Box<dyn Records>> {
+    None
+}
+
+impl Rekey {
+    pub fn inert() -> Self {
+        Self(None)
+    }
+
+    pub fn new(settings: Settings, records: Box<dyn Records>) -> Self {
+        let status = StatusCell::default();
+        Self(Some(Arc::new(Active {
+            settings,
+            status: status.clone(),
+            look: tokio::sync::Mutex::new((Carry::new(status), records)),
+            bound: std::sync::Mutex::new(None),
+        })))
+    }
+
+    /// Root's daemon's re-key on a Mac; inert on every other system.
+    pub fn for_root_daemon(settings: Settings) -> Self {
+        match root_records() {
+            Some(records) => Self::new(settings, records),
+            None => Self::inert(),
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// The loop's `credentials`, which its LocalAPI row reads. An inert
+    /// handle's reads as not reported.
+    pub fn status(&self) -> StatusCell {
+        self.0
+            .as_ref()
+            .map(|active| active.status.clone())
+            .unwrap_or_default()
+    }
+
+    /// The loop lends what its looks read; a loop started again lends it
+    /// again.
+    pub fn bind(&self, bound: Bound) {
+        if let Some(active) = &self.0 {
+            *active.bound.lock().unwrap_or_else(|e| e.into_inner()) = Some(bound);
+        }
+    }
+
+    /// Step 1 ([`before_connect`]), before a connect attempt that dials.
+    pub async fn before_connect(&self) {
+        let Some(active) = &self.0 else { return };
+        let Some(bound) = active.bound() else { return };
+        let mut look = active.look.lock().await;
+        let (carry, records) = &mut *look;
+        let env = Env {
+            records: records.as_mut(),
+            tokens: &bound.tokens,
+            server: &Http,
+            busy: crate::busy::now(&bound.rc_sessions),
+            now_unix: chrono::Utc::now().timestamp(),
+            horizon: bound.horizon,
+            settings: active.settings,
+        };
+        before_connect(carry, &bound.label, &bound.slot, env).await;
+    }
+
+    /// Step 2 ([`reconnect_due`]), on a poll while connected.
+    pub async fn reconnect_due(&self) -> bool {
+        let Some(active) = &self.0 else { return false };
+        let Some(bound) = active.bound() else {
+            return false;
+        };
+        let mut look = active.look.lock().await;
+        let (carry, records) = &mut *look;
+        let env = Env {
+            records: records.as_mut(),
+            tokens: &bound.tokens,
+            server: &Http,
+            busy: crate::busy::now(&bound.rc_sessions),
+            now_unix: chrono::Utc::now().timestamp(),
+            horizon: bound.horizon,
+            settings: active.settings,
+        };
+        reconnect_due(carry, &bound.label, &bound.slot, env).await
+    }
+
+    /// How long until step 2's next poll.
+    pub fn poll_every(&self) -> Duration {
+        match self.status().get() {
+            Some(Credentials::RekeyPending) => POLL_WAITING,
+            _ => POLL_IDLE,
+        }
     }
 }
 

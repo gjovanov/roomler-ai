@@ -329,9 +329,10 @@ pub enum RekeyState {
     Requested,
     /// Root's file holds a token of a generation above `from_gen`.
     Done,
-    /// The server answered 401 or 403.
+    /// The server answered 401.
     Refused,
-    /// Root's file no longer holds the enrollment.
+    /// Root's file no longer holds the enrollment, or a `--revert` began
+    /// while the entry was `pending` (FR-155 P3-2, R1).
     Moot,
 }
 
@@ -2107,6 +2108,11 @@ pub trait Host: Send {
     /// then the folder's `fsync`. Root's config is written over; any other
     /// file never over a name that is there. Its folders are root:wheel 700.
     fn write_root(&mut self, file: RootFile, bytes: &[u8]) -> Result<()>;
+    /// FR-155 P3-2 — one of root's records replaced in one step: a
+    /// temporary file of mode 600, `fsync`, `rename` over the name, then the
+    /// folder's `fsync`. At every point the name holds the record before or
+    /// the record after, each complete.
+    fn replace_root(&mut self, file: RootFile, bytes: &[u8]) -> Result<()>;
     /// One of root's files removed; one that is not there is no error.
     fn remove_root(&mut self, file: RootFile) -> Result<()>;
     /// The uid folders under [`RECORDS`].
@@ -2214,8 +2220,9 @@ fn json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
     serde_json::to_vec_pretty(value).context("writing a record")
 }
 
-/// The release and the time (UTC) a record carries.
-fn written_by() -> (String, String) {
+/// The release and the time (UTC) a record carries. FR-155 P3-2: root's
+/// daemon stamps each `rekey.json` entry it writes with them too.
+pub(crate) fn written_by() -> (String, String) {
     (
         crate::one_row_home::VERSION.to_string(),
         chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
@@ -4124,6 +4131,12 @@ fn step_2_unfinished(what: &str, uid: u32, e: &anyhow::Error) -> anyhow::Error {
 /// with their plist or their keep unfinished (#4122), the records of those
 /// given back, and `root.json` and the kept copy if nobody failed.
 pub async fn revert<H: Host>(host: &mut H, r: &Revert) -> Result<()> {
+    // FR-155 P3-2 (R1) — the revert's first effect: each `pending` entry of
+    // `rekey.json` becomes `moot`, in one write made durable, so root's daemon
+    // makes no request for a conversion this revert begins to undo. The run
+    // holds the one-row lock, so the daemon's look waits for its end. A revert
+    // that cannot write it changes nothing. It reads no switch.
+    rekey_moot(host, r)?;
     // FR-155 P2 — step 2, before anything else changes: each half's kept
     // config with root's current credentials, made durable. P2b: first each
     // `next.json` an earlier run's step 2 left goes in place ([`put_next`]);
@@ -4465,6 +4478,50 @@ async fn revert_said<H: Host>(
     }
     confirm(&r)?;
     revert(host, &r).await
+}
+
+/// FR-155 P3-2 (R1) — `rekey.json` as the plan read it, with each `pending`
+/// entry `moot`, written over the record ([`Host::replace_root`]); nothing
+/// where no entry is `pending`. `Err`: nothing has changed.
+fn rekey_moot<H: Host>(host: &mut H, r: &Revert) -> Result<()> {
+    let Some(record) = &r.rekey else {
+        return Ok(());
+    };
+    if !record
+        .entries
+        .iter()
+        .any(|e| e.state == RekeyState::Pending)
+    {
+        return Ok(());
+    }
+    let (release, at) = written_by();
+    let mut moot = record.clone();
+    let mut labels = Vec::new();
+    for e in moot
+        .entries
+        .iter_mut()
+        .filter(|e| e.state == RekeyState::Pending)
+    {
+        e.state = RekeyState::Moot;
+        e.rotation_key = None;
+        e.release = release.clone();
+        e.at = at.clone();
+        labels.push(e.label.clone());
+    }
+    host.replace_root(RootFile::Rekey, &json(&moot)?)
+        .with_context(|| {
+            format!(
+                "writing {RECORDS}/{REKEY_NAME} with {} moot. Nothing has changed; \
+                 `sudo roomlerd one-row --revert` tries again",
+                labels_words(&labels)
+            )
+        })?;
+    host.say(&format!(
+        "{RECORDS}/{REKEY_NAME}: {} moot, so root's daemon asks no new credentials for {}",
+        labels_words(&labels),
+        if labels.len() == 1 { "it" } else { "them" }
+    ));
+    Ok(())
 }
 
 /// FR-155 P3 — the line that refuses `--revert` before anything changes
@@ -4965,53 +5022,15 @@ mod mac {
         }
 
         fn read_root(&self, file: RootFile) -> Result<Option<Vec<u8>>> {
-            let path = root_path(file);
-            match std::fs::read(&path) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => {
-                    Err(anyhow::Error::from(e).context(format!("reading {}", path.display())))
-                }
-            }
+            read_root_file(file)
         }
 
         fn write_root(&mut self, file: RootFile, bytes: &[u8]) -> Result<()> {
-            let path = root_path(file);
-            match file {
-                RootFile::RootRecord | RootFile::Rekey => private_dir(Path::new(RECORDS))?,
-                RootFile::Person { uid, .. } | RootFile::Next { uid } => {
-                    private_dir(Path::new(RECORDS))?;
-                    private_dir(&person_records(uid))?;
-                }
-                _ => {}
-            }
-            let dir = path.parent().context("a root file has a folder")?;
-            let name = path.file_name().context("a root file has a name")?;
-            let temp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
-            let write = || -> std::io::Result<()> {
-                // One a power loss left before: root's own, never a record.
-                match std::fs::remove_file(&temp) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&temp)?;
-                f.write_all(bytes)?;
-                f.sync_all()?;
-                if file == RootFile::Config {
-                    return std::fs::rename(&temp, &path);
-                }
-                // Never over a name that is there: a link to it fails.
-                let linked = std::fs::hard_link(&temp, &path);
-                std::fs::remove_file(&temp)?;
-                linked
-            };
-            write().with_context(|| format!("writing {}", path.display()))?;
-            sync_dir(dir)
+            put_root(file, bytes, file == RootFile::Config)
+        }
+
+        fn replace_root(&mut self, file: RootFile, bytes: &[u8]) -> Result<()> {
+            put_root(file, bytes, true)
         }
 
         fn remove_root(&mut self, file: RootFile) -> Result<()> {
@@ -5222,44 +5241,133 @@ mod mac {
             if !self.applies || self.lock.is_some() {
                 return Ok(true);
             }
-            let path = Path::new(ONE_ROW_LOCK);
-            // `create_new` follows no link at the name: one that is there,
-            // of whatever kind, is left to `lock_at`'s checks.
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-            {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => {
-                    return Err(anyhow::Error::from(e).context(format!("making {ONE_ROW_LOCK}")));
-                }
-            }
-            match crate::instance_lock::lock_at(path, 0)? {
-                crate::instance_lock::AcquireOutcome::Acquired(lock) => {
-                    // Through the descriptor `lock_at` checked.
-                    lock.keep_mode(0o600)
-                        .with_context(|| format!("making {ONE_ROW_LOCK} mode 600"))?;
-                    self.lock = Some(lock);
-                    Ok(true)
-                }
-                crate::instance_lock::AcquireOutcome::AlreadyRunning => Ok(false),
-            }
+            self.lock = flock_one_row()?;
+            Ok(self.lock.is_some())
         }
 
         fn unlock_one_row(&mut self) {
             self.lock = None;
         }
     }
+
+    /// One of root's files; `None` when it is not there.
+    fn read_root_file(file: RootFile) -> Result<Option<Vec<u8>>> {
+        let path = root_path(file);
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(anyhow::Error::from(e).context(format!("reading {}", path.display()))),
+        }
+    }
+
+    /// One of root's files written: a temporary file of mode 600, `fsync`,
+    /// then with `over` a `rename` over the name, else a link that fails
+    /// where the name is there; then the folder's `fsync`. Its folders are
+    /// root:wheel 700. [`Host::write_root`] passes `over` for root's config
+    /// alone, [`Host::replace_root`] always.
+    fn put_root(file: RootFile, bytes: &[u8], over: bool) -> Result<()> {
+        let path = root_path(file);
+        match file {
+            RootFile::RootRecord | RootFile::Rekey => private_dir(Path::new(RECORDS))?,
+            RootFile::Person { uid, .. } | RootFile::Next { uid } => {
+                private_dir(Path::new(RECORDS))?;
+                private_dir(&person_records(uid))?;
+            }
+            _ => {}
+        }
+        let dir = path.parent().context("a root file has a folder")?;
+        let name = path.file_name().context("a root file has a name")?;
+        let temp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
+        let write = || -> std::io::Result<()> {
+            // One a power loss left before: root's own, never a record.
+            match std::fs::remove_file(&temp) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            if over {
+                return std::fs::rename(&temp, &path);
+            }
+            // Never over a name that is there: a link to it fails.
+            let linked = std::fs::hard_link(&temp, &path);
+            std::fs::remove_file(&temp)?;
+            linked
+        };
+        write().with_context(|| format!("writing {}", path.display()))?;
+        sync_dir(dir)
+    }
+
+    /// `flock(LOCK_EX | LOCK_NB)` on [`ONE_ROW_LOCK`], made mode 600 where
+    /// nothing is there, then taken through `instance_lock`'s hardened open:
+    /// a regular file of root's with one name; anything else is refused and
+    /// left as it is. A file found there with another mode is made 600 once
+    /// it is taken. `None` while another open of it holds it, in this
+    /// process or another.
+    fn flock_one_row() -> Result<Option<crate::instance_lock::InstanceLock>> {
+        let path = Path::new(ONE_ROW_LOCK);
+        // `create_new` follows no link at the name: one that is there, of
+        // whatever kind, is left to `lock_at`'s checks.
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(anyhow::Error::from(e).context(format!("making {ONE_ROW_LOCK}")));
+            }
+        }
+        match crate::instance_lock::lock_at(path, 0)? {
+            crate::instance_lock::AcquireOutcome::Acquired(lock) => {
+                // Through the descriptor `lock_at` checked.
+                lock.keep_mode(0o600)
+                    .with_context(|| format!("making {ONE_ROW_LOCK} mode 600"))?;
+                Ok(Some(lock))
+            }
+            crate::instance_lock::AcquireOutcome::AlreadyRunning => Ok(None),
+        }
+    }
+
+    /// FR-155 P3-2 — root's records as root's daemon's re-key reads and
+    /// writes them ([`crate::credential_rotation::Records`]): `rekey.json`,
+    /// read as `--revert` reads it and replaced in one step
+    /// ([`put_root`]), and the one-row lock, taken without waiting through
+    /// an open of its own at each take, so two loops of the daemon exclude
+    /// each other as they exclude a conversion or a revert. The lock is held
+    /// while the [`WritePermit`] the take gave is alive.
+    pub(crate) struct DaemonRecords;
+
+    impl crate::credential_rotation::Records for DaemonRecords {
+        fn read(&self) -> Result<Option<Vec<u8>>> {
+            read_root_file(RootFile::Rekey)
+        }
+
+        fn try_lock(&mut self) -> Result<Option<WritePermit>> {
+            Ok(flock_one_row()?.map(|lock| WritePermit {
+                _held: Box::new(lock),
+            }))
+        }
+
+        fn replace(&mut self, _permit: &WritePermit, bytes: &[u8]) -> Result<()> {
+            put_root(RootFile::Rekey, bytes, true)
+        }
+    }
 }
 
 /// FR-151 — the update helper starts the console person's `live-work` child
 /// with FR-147's own spawn and account lookup. #4379 — the root daemon starts
-/// its sweep.
+/// its sweep. FR-155 P3-2 — and its loops carry the re-key on root's records.
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{person_account, spawn_person, sweep_at_start};
+pub(crate) use mac::{DaemonRecords, person_account, spawn_person, sweep_at_start};
 
 #[cfg(test)]
 mod tests {
@@ -5654,6 +5762,7 @@ mod tests {
                 updates_ignored: 0,
                 overlay_mode: "off".to_string(),
                 token_expires_at: None,
+                credentials: None,
             })
             .collect();
         s
@@ -6208,6 +6317,9 @@ mod tests {
             self.root.insert(file, bytes.to_vec());
             self.calls.push(format!("write {file:?}"));
             Ok(())
+        }
+        fn replace_root(&mut self, file: RootFile, bytes: &[u8]) -> Result<()> {
+            self.replace_record(file, bytes)
         }
         fn remove_root(&mut self, file: RootFile) -> Result<()> {
             self.effect(|| format!("remove {file:?}"))?;
