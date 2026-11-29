@@ -1702,9 +1702,9 @@ impl OverlayRuntime {
     /// Cheap (a few-element Vec + a `watch` replace); called at each point the
     /// netmap or a carrier changes. The `watch` keeps only the latest value, so
     /// coalescing bursts is automatic.
-    /// C2 — one disco round: absorb any pongs that arrived since the last
-    /// tick, then send one fresh ping per installed DIRECT carrier over the
-    /// exact socket+dst that carrier uses.
+    /// C2 — one disco round: absorb the pongs since the last tick, then send
+    /// one fresh ping per installed DIRECT carrier over the exact socket+dst
+    /// that carrier uses, and (A2) one per candidate of each relay-parked peer.
     ///
     /// Strictly measurement. It never demotes, penalises or re-ranks — the
     /// table it fills is read only by the LocalAPI and the summary log. That
@@ -3468,11 +3468,11 @@ impl OverlayRuntime {
                         },
                     ).await;
                     warn_if_slow("sweep_carrier_health", t0);
-                    // C2 — disco round: one out-of-tunnel echo per direct
-                    // carrier over the path it actually uses, then absorb the
-                    // replies. MEASUREMENT ONLY — nothing below reads the
-                    // table to make a routing decision (that is C3/C6, behind
-                    // their own flags). Default OFF.
+                    // C2 — disco round: absorb the replies, then one echo per
+                    // direct carrier over the path it uses, and (A2) one per
+                    // candidate path of each relay-parked peer. MEASUREMENT ONLY
+                    // — nothing below reads the table to make a routing decision
+                    // (C3/C6, behind their own flags). Default ON: `disco_probe_enabled`.
                     self.disco_round(&mut disco, &mut disco_rx, &wg, &by_node, &current_peers, direct_ctx.as_ref()).await;
                     // rc.208 — make-before-break: promote any upgrade probe whose
                     // handshake latched (cut over to direct, drop the relay) and
