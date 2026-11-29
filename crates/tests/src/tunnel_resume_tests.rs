@@ -602,6 +602,52 @@ async fn a_device_removed_while_offline_ends_its_kept_sessions() {
     assert_eq!(d.get_str("end_source").ok(), Some("removed"), "{d}");
 }
 
+/// The session's close audits (`peer_close`).
+async fn close_audits(app: &TestApp, sid: ObjectId) -> u64 {
+    app.db
+        .collection::<Document>("tunnel_audit")
+        .count_documents(doc! { "tunnel_session_id": sid, "kind": "peer_close" })
+        .await
+        .expect("the audit read")
+}
+
+/// A10c — the exit device is removed while its half is attached to this pod
+/// and its client is away: the exit is asked to close at once, the row ends
+/// (`removed`), and the end is audited once.
+#[tokio::test]
+async fn a_removed_exit_whose_client_is_away_is_asked_to_close_and_its_end_is_audited_once() {
+    let mut l = live(WINDOW, "fr158-a10c", false).await;
+    settle(&l).await;
+    drop_socket(l.client_ws).await;
+    let _ = row_when(&l.app, l.sid, |d| half_away(d, "client")).await;
+    let resp = l
+        .app
+        .auth_delete(
+            &format!("/api/tenant/{}/agent/{}", l.seeded.tenant_id, l.exit.hex),
+            &l.seeded.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "the removal itself");
+    let end = next_of(&mut l.exit_ws, TERMINATE, WITHIN)
+        .await
+        .expect("the exit is told at once");
+    assert_eq!(told(&end, l.sid), ("server_terminated".into(), true));
+    let d = row_when(&l.app, l.sid, ended).await.expect("the row ends");
+    assert_eq!(d.get_str("end_source").ok(), Some("removed"), "{d}");
+    let deadline = Instant::now() + WITHIN;
+    while close_audits(&l.app, l.sid).await == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(
+        close_audits(&l.app, l.sid).await,
+        1,
+        "the end is audited once"
+    );
+}
+
 /// A11 — at window 0 nothing is announced or recorded, the exit's drop ends
 /// the session at once as today, and a claim is refused: as `exit` asked to
 /// close, as `client` not.
