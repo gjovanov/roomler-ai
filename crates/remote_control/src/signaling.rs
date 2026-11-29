@@ -2670,6 +2670,22 @@ pub enum ServerMsg {
     #[serde(rename = "rc:agent.resume_window")]
     AgentResumeWindow { secs: u32 },
 
+    /// FR-22 Part 5 — how far this server accepts a control socket's
+    /// hand-over: a [`crate::handover::Level`] word, `shadow` or `act`. Sent
+    /// after the hello to an agent that advertises `ws-handover`, unless the
+    /// server's level is `off`. The device opens a second control socket at a
+    /// network change only on a connection that carried this, and does the
+    /// lower of this level and its own key's. A device reads a word it does
+    /// not know as `off`.
+    ///
+    /// ⚠️ Never sent to an agent without `ws-handover`, for the reason
+    /// `rc:agent.resume_window` is never sent blind. And a server that sends
+    /// it must read the unused probe's close as the expected end it is
+    /// ([`crate::ws_close::UNUSED_HANDOVER_PROBE`]), or every network change
+    /// on every device writes it a warning.
+    #[serde(rename = "rc:agent.handover")]
+    AgentHandover { level: String },
+
     /// FR-138 — a claim was accepted: the device's (`kept_sessions` in its
     /// hello) or the viewer's (`rc:session.rejoin`). The session goes on as
     /// it was, under its own id. Sent to the agent and to the viewer.

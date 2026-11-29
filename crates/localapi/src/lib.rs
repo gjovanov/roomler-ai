@@ -1343,7 +1343,7 @@ pub enum RouteState {
         #[serde(default, skip_serializing_if = "is_zero_u32")]
         attempts: u32,
     },
-    /// Permanent failure — requires operator re-enable (or remove).
+    /// Permanent failure — operator re-enable (or remove); an own-row refusal re-arms (#4639).
     Failed { reason: String },
     /// A `state` word this reader does not know — a newer daemon (#1685).
     /// Rendered as its word, never an error; a daemon never produces it.

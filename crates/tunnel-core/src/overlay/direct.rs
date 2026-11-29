@@ -1198,12 +1198,12 @@ pub fn session_trace_enabled() -> bool {
 /// counter proves. A prober shipped before that measures nothing but its own
 /// deployment order, which is why it waited.
 ///
-/// It costs one small UDP frame per DIRECT peer per 5 s tick and cannot
-/// disturb a relay-parked pair, because [`disco_round`] only walks carriers
-/// that are already direct. ⚠️ That is also its present LIMIT: it can measure
-/// a direct path in use, but it cannot yet tell you whether a CANDIDATE path
-/// would work for a pair currently parked on relay — which is exactly the
-/// question the neo16↔MacBook investigation needed. Probing candidates is A2.
+/// It costs one small UDP frame per DIRECT peer per 5 s tick, plus (A2) one
+/// per CANDIDATE path (LAN, public, srflx) of each peer parked on a relay,
+/// which tells whether a direct path would work for a pair on relay. Neither
+/// disturbs a pair: a disco ping is a stateless echo the peer answers to the
+/// packet's observed source, so it creates no carrier and leaves the relay
+/// one in use alone (`disco_round` in the overlay runtime).
 pub fn disco_probe_enabled() -> bool {
     crate::env::flag("OVERLAY_DISCO_PROBE", true)
 }

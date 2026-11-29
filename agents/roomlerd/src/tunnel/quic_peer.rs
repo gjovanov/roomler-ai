@@ -48,7 +48,9 @@ use bson::oid::ObjectId;
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 use tracing::{debug, info, warn};
-use tunnel_core::transport::quic::{self, QuicConnection, QuicPeer, RecvStream, SendStream};
+use tunnel_core::transport::quic::{
+    self, QuicConnection, QuicPeer, QuicSocket, RecvStream, SendStream,
+};
 use tunnel_core::transport::relay::{RelayConn, RelayUdpSocket};
 
 use super::reap::{ReapSender, ReapSignal, TunnelReap};
@@ -382,8 +384,8 @@ async fn hand_over(
 impl AgentQuicPeer {
     /// Bind a quinn server endpoint for this session + spawn the accept
     /// loop. `bind` is the local socket to listen on (`0.0.0.0:0` in
-    /// production so all interfaces are reachable; tests use
-    /// `127.0.0.1:0`). The loop accepts ONE client connection,
+    /// production so all interfaces are reachable; tests bind `127.0.0.1:0`
+    /// through [`setup_with`](Self::setup_with)). The loop accepts ONE client connection,
     /// validates `quic_auth_token`, then rendezvouses inbound flow
     /// streams. Ship [`cert_fingerprint`] + [`addrs`] to the client in
     /// `ClientMsg::TunnelQuicReady`. `reap_tx` is the org loop's
@@ -395,8 +397,27 @@ impl AgentQuicPeer {
         bind: SocketAddr,
         reap_tx: ReapSender,
     ) -> Result<Self> {
+        Self::setup_with(
+            session_id,
+            quic_auth_token,
+            bind,
+            reap_tx,
+            QuicSocket::default(),
+        )
+    }
+
+    /// [`setup`](Self::setup) on the socket `socket` names. Production calls
+    /// `setup`, which passes [`QuicSocket::Quinn`]. A test passes
+    /// [`QuicSocket::Loopback`], so nothing it does binds off loopback (#4548).
+    pub fn setup_with(
+        session_id: ObjectId,
+        quic_auth_token: String,
+        bind: SocketAddr,
+        reap_tx: ReapSender,
+        socket: QuicSocket,
+    ) -> Result<Self> {
         let (peer, cert_fingerprint) =
-            QuicPeer::server(bind).context("agent quic: server endpoint")?;
+            QuicPeer::server_with(bind, socket).context("agent quic: server endpoint")?;
         let local_addr = peer.local_addr().context("agent quic: local_addr")?;
         let peer = Arc::new(peer);
         let rendezvous: Arc<Mutex<Rendezvous>> = Arc::new(Mutex::new(Rendezvous::default()));
@@ -702,21 +723,24 @@ mod tests {
     /// `take_flow` rendezvous yields the stream and the bytes arrive.
     /// Covers BOTH rendezvous orderings via the stash + waiter paths.
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn agent_quic_rendezvous_delivers_authed_flow() {
         let session_id = ObjectId::new();
         let token = "session-token-xyz";
         let (reap_tx, _reap_rx) = reap_channel();
-        let agent =
-            AgentQuicPeer::setup(session_id, token.to_string(), loopback(), reap_tx).unwrap();
+        let agent = AgentQuicPeer::setup_with(
+            session_id,
+            token.to_string(),
+            loopback(),
+            reap_tx,
+            QuicSocket::Loopback,
+        )
+        .unwrap();
         let fingerprint = agent.cert_fingerprint().to_string();
         let addr: SocketAddr = agent.addrs()[0].parse().unwrap();
 
         // Client: pin the agent's cert, connect, authenticate.
-        let client = ClientQuicPeer::client(loopback(), &fingerprint).unwrap();
+        let client =
+            ClientQuicPeer::client_with(loopback(), &fingerprint, QuicSocket::Loopback).unwrap();
         let conn = client.connect(addr).await.unwrap();
         quic::client_authenticate(&conn, token).await.unwrap();
 
@@ -747,20 +771,23 @@ mod tests {
     /// and all. Nothing is reported while the client lives, and
     /// `accept_ended` flips with the report.
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_client_that_drops_its_connection_is_reaped() {
         let session_id = ObjectId::new();
         let token = "session-token-gone";
         let (reap_tx, mut reap_rx) = reap_channel();
-        let agent =
-            AgentQuicPeer::setup(session_id, token.to_string(), loopback(), reap_tx).unwrap();
+        let agent = AgentQuicPeer::setup_with(
+            session_id,
+            token.to_string(),
+            loopback(),
+            reap_tx,
+            QuicSocket::Loopback,
+        )
+        .unwrap();
         let fingerprint = agent.cert_fingerprint().to_string();
         let addr: SocketAddr = agent.addrs()[0].parse().unwrap();
 
-        let client = ClientQuicPeer::client(loopback(), &fingerprint).unwrap();
+        let client =
+            ClientQuicPeer::client_with(loopback(), &fingerprint, QuicSocket::Loopback).unwrap();
         let conn = client.connect(addr).await.unwrap();
         quic::client_authenticate(&conn, token).await.unwrap();
         // One flow, so the connection is unmistakably in service.
@@ -898,11 +925,18 @@ mod tests {
         let session_id = ObjectId::new();
         let token = "session-token-stray";
         let (reap_tx, mut reap_rx) = reap_channel();
-        let agent =
-            AgentQuicPeer::setup(session_id, token.to_string(), loopback(), reap_tx).unwrap();
+        let agent = AgentQuicPeer::setup_with(
+            session_id,
+            token.to_string(),
+            loopback(),
+            reap_tx,
+            QuicSocket::Loopback,
+        )
+        .unwrap();
         let fingerprint = agent.cert_fingerprint().to_string();
         let addr: SocketAddr = agent.addrs()[0].parse().unwrap();
-        let client = ClientQuicPeer::client(loopback(), &fingerprint).unwrap();
+        let client =
+            ClientQuicPeer::client_with(loopback(), &fingerprint, QuicSocket::Loopback).unwrap();
         let conn = client.connect(addr).await.unwrap();
         quic::client_authenticate(&conn, token).await.unwrap();
 
@@ -975,10 +1009,6 @@ mod tests {
     /// was cut. The field measured whole sessions ending this way under live
     /// traffic, each a few milliseconds after a flow that moved no byte.
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_stream_reset_before_its_preamble_costs_only_that_stream() {
         let after = a_stray_costs_only_its_stream(Stray::Reset).await;
         after.agent.close();
@@ -988,10 +1018,6 @@ mod tests {
     /// stream alone too. Its preamble read ends early where a reset one's
     /// fails, and the accept loop took either for the connection's end.
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_stream_finished_before_its_preamble_costs_only_that_stream() {
         let after = a_stray_costs_only_its_stream(Stray::Finish).await;
         after.agent.close();
@@ -1001,10 +1027,6 @@ mod tests {
     /// delays no stream opened after it, and the agent drops it once the
     /// preamble wait (10 s) is over, while the session goes on serving.
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_stream_stalled_before_its_preamble_costs_only_that_stream() {
         let mut after = a_stray_costs_only_its_stream(Stray::Stall).await;
 
@@ -1036,22 +1058,21 @@ mod tests {
     /// the accept loop closes the connection after auth fails, so
     /// `take_flow` times out (no stream is ever rendezvoused).
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn agent_quic_rejects_bad_token_so_no_flow() {
         let session_id = ObjectId::new();
         let (reap_tx, _reap_rx) = reap_channel();
-        let agent = AgentQuicPeer::setup(
+        let agent = AgentQuicPeer::setup_with(
             session_id,
             "the-real-token".to_string(),
             loopback(),
             reap_tx,
+            QuicSocket::Loopback,
         )
         .unwrap();
         let addr: SocketAddr = agent.addrs()[0].parse().unwrap();
-        let client = ClientQuicPeer::client(loopback(), agent.cert_fingerprint()).unwrap();
+        let client =
+            ClientQuicPeer::client_with(loopback(), agent.cert_fingerprint(), QuicSocket::Loopback)
+                .unwrap();
         let conn = client.connect(addr).await.unwrap();
         // Wrong token → agent auth fails → connection closed.
         let _ = quic::client_authenticate(&conn, "WRONG-token").await;
@@ -1130,15 +1151,18 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "quinn-udp probes GSO at the first send on a socket it binds to [::]:0, which raises a firewall prompt on Windows (#4500)"
-    )]
     async fn a_session_end_stops_a_forward_waiting_for_its_stream() {
         let session_id = ObjectId::new();
         let (reap_tx, _reap_rx) = reap_channel();
         let agent = Arc::new(
-            AgentQuicPeer::setup(session_id, "tok".to_string(), loopback(), reap_tx).unwrap(),
+            AgentQuicPeer::setup_with(
+                session_id,
+                "tok".to_string(),
+                loopback(),
+                reap_tx,
+                QuicSocket::Loopback,
+            )
+            .unwrap(),
         );
         let waiting = Arc::clone(&agent);
         let forward =

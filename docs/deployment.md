@@ -175,7 +175,7 @@ is kept unless all three are on:
 
 | Switch | Where it lives | Default | Who sets it | Off, fast |
 |---|---|---|---|---|
-| **The window**, `rc.session_resume_secs` (`ROOMLER__RC__SESSION_RESUME_SECS`), in seconds | the server's config, read once at boot (`crates/config/src/settings.rs:1118`) | 0: off, and the scope is not read | whoever deploys the server | 0, for the whole fleet. It lands only with the roll that restarts the pods, so the scope is faster |
+| **The window**, `rc.session_resume_secs` (`ROOMLER__RC__SESSION_RESUME_SECS`), in seconds | the server's config, read once at boot (`crates/config/src/settings.rs:1128`) | 0: off, and the scope is not read | whoever deploys the server | 0, for the whole fleet. It lands only with the roll that restarts the pods, so the scope is faster |
 | **The resume scope**, `GET` / `PUT /api/admin/rc-resume-scope`, entries of kind `all`, `org` or `device` ([api.md](api.md)) | the `rc_resume_scope` collection | empty | a platform admin. Anyone else gets the 404 every `/api/admin/*` route gives | a `PUT` without the entry, or with no entries at all. Every pod tells each device it no longer covers a window of 0 on its live connection, with no roll (`reannounce`, `crates/modules/fleet/src/resume_scope.rs:255`) |
 | **The device's switch**, `rc_sessions_survive_reattach` (`ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH`) | the device's config, read when the daemon starts (`crates/agent-core/src/config_surface.rs:726`) | on, since FR-138 P4-1. Only `0`, `false`, `no` or `off` turns it off: an empty or unknown value is on. On with no window, a device behaves exactly as off (P4-0), so the resume scope decides which devices keep sessions | nobody, to have it on. Whoever administers the device turns it off, on the device. Remote config cannot set it: a push naming it is refused 403 `device_owned_switch`, by name ([remote-config.md](remote-config.md#6-shape)) | for one device: `roomler config set rc_sessions_survive_reattach off`, then `roomler restart`. Not `roomler config clear`: a cleared key is the default, on. `ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH=0` in the service's environment wins over the key. For a class of devices, the scope is faster (the row above) |
 
@@ -349,8 +349,9 @@ nesting), loaded via the `config` crate. The ones that matter first:
 | `ROOMLER__MEDIASOUP__ANNOUNCED_IP_MAP` | `<node_ip>=<public_ip>,…` — per-pod announced IP resolution for multi-node clusters |
 | `ROOMLER__STRIPE__*` / `ROOMLER__CLAUDE__*` / `ROOMLER__S3__*` / SMTP / OAuth | Integrations |
 | `ROOMLER__STATS__GEOIP_MMDB` | The country database for the user analytics. **The image already sets it** to the DB-IP database it carries; set it only to use your own `.mmdb`, or to empty to turn lookups off. See [the country database](#the-country-database-the-image-carries-1896) |
-| `ROOMLER__RC__GUI_WORKER_READ` | Whether the server reads a Mac's screen-worker word ([FR-157](fr/FR-157-screen-worker-on-the-row.md), `capabilities.gui_worker`): the `gui_workers` counts in the org and platform overviews, the device list's `?gui_worker=` filter and the word in the device list's rows ([api.md](api.md)). `false`, the default: the overviews carry no `gui_workers`, the rows leave the word out and the filter is answered 400 with this switch's name, so nothing a response says changes. The word is stored either way ([`settings.rs:1128`](../crates/config/src/settings.rs#L1128)). It stays off until FR-157's field cells read green |
+| `ROOMLER__RC__GUI_WORKER_READ` | Whether the server reads a Mac's screen-worker word ([FR-157](fr/FR-157-screen-worker-on-the-row.md), `capabilities.gui_worker`): the `gui_workers` counts in the org and platform overviews, the device list's `?gui_worker=` filter and the word in the device list's rows ([api.md](api.md)). `false`, the default: the overviews carry no `gui_workers`, the rows leave the word out and the filter is answered 400 with this switch's name, so nothing a response says changes. The word is stored either way ([`settings.rs:1138`](../crates/config/src/settings.rs#L1138)). It stays off until FR-157's field cells read green |
 | `ROOMLER__RC__SESSION_RESUME_SECS` | How long a live remote session may outlive its device's control socket, in seconds: 0 (the default) is off, and at most 120 s is announced. Only devices in the resume scope are told it. See [a roll and a live remote session](#a-roll-and-a-live-remote-session-fr-138) |
+| `ROOMLER__RC__CONTROL_WS_HANDOVER` | How far the server accepts a device's replacement control socket at a network change ([FR-22](fr/FR-22-time-to-first-frame.md) Part 5): `off`, `shadow` (the default) or `act`. A device that says the `ws-handover` verb is told the level after its hello and does the lower of it and its own `control_ws_handover` key. `off` is the fleet-wide switch: nothing is told, and from its next connection no device opens a second socket. A word that names no level is read as `off`, with one warning in the log. See [real-time.md](real-time.md#how-an-agent-socket-ended-3517) |
 
 Rate limiting (per-IP governor + per-account brute-force gate) and JWT TTLs are
 also settings — see `crates/config/src/settings.rs` for the full surface.
@@ -537,6 +538,12 @@ The multi-pod design is settled and documented in
     The regional PoPs leave it unset and serve every network. Set but empty or
     malformed, the relay refuses to start
     ([`scripts/relay-pop/README.md`](../scripts/relay-pop/README.md)).
+  - `DERP_FLOORS_FILE` (FR-155 P1e) is where a relay keeps the generation floors
+    the API pushes it, written on every change and read at the start, so a
+    restart holds them before the API's first push. The PoP compose file sets
+    it to a file on the host's `/opt/relay-pop/state`. Unset, the floors are
+    kept in memory only, which the start logs. Every PoP rolls before the API's
+    pods ([the roll](../scripts/relay-pop/README.md#generation-floors-fr-155-p1e)).
   - Its log lines are coloured only when stdout is a terminal (#3938), so what a
     PoP's container or a unit's journal stores is plain text
     ([installation.md](installation.md#console-lines-colour-only-on-a-terminal-3938)).

@@ -1024,7 +1024,7 @@ pub async fn establish_tunnel_session(
                     break anyhow::Ok((session_id, transport, ice_servers, quic_auth_token));
                 }
                 ServerMsg::TunnelRevoked { reason } => {
-                    bail!("tunnel revoked by server during open: {reason}");
+                    return Err(crate::refusal::OpenRefusal::Revoked { reason }.into());
                 }
                 ServerMsg::Error {
                     session_id: _,
@@ -1032,7 +1032,7 @@ pub async fn establish_tunnel_session(
                     message,
                     open_nonce: _,
                 } => {
-                    bail!("server error during tunnel.open: {code}: {message}");
+                    return Err(crate::refusal::OpenRefusal::Error { code, message }.into());
                 }
                 other => debug!(?other, "ignoring pre-opened ServerMsg"),
             }
@@ -2252,6 +2252,7 @@ async fn handle_local_connection_quic(
 mod tests {
     use super::*;
     use crate::signaling_link::TunnelSignalingSink;
+    use crate::transport::quic::QuicSocket;
     use async_trait::async_trait;
     use tokio::sync::mpsc;
 
@@ -2530,7 +2531,8 @@ mod tests {
 
         // "Agent": quinn server endpoint that authenticates the client,
         // accepts one flow, dials the echo dst, and pumps it.
-        let (agent, fp) = QuicPeer::server("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (agent, fp) =
+            QuicPeer::server_with("127.0.0.1:0".parse().unwrap(), QuicSocket::Loopback).unwrap();
         let agent_addr = agent.local_addr().unwrap();
         let token = "client-glue-token".to_string();
         let token_a = token.clone();
@@ -2557,7 +2559,9 @@ mod tests {
         });
 
         // Client: connect + authenticate (cert pinned to the agent's fp).
-        let client = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp).unwrap();
+        let client =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp, QuicSocket::Loopback)
+                .unwrap();
         let conn = Arc::new(client.connect(agent_addr).await.unwrap());
         quic::client_authenticate(&conn, &token).await.unwrap();
 
@@ -2836,7 +2840,8 @@ mod tests {
         dst_port: u16,
         stop: oneshot::Receiver<()>,
     ) -> (String, std::net::SocketAddr) {
-        let (agent, fp) = QuicPeer::server("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (agent, fp) =
+            QuicPeer::server_with("127.0.0.1:0".parse().unwrap(), QuicSocket::Loopback).unwrap();
         let agent_addr = agent.local_addr().unwrap();
         let token = token.to_string();
         tokio::spawn(async move {
@@ -2960,7 +2965,9 @@ mod tests {
         let dst_port = spawn_echo_dst().await;
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let (fp, agent_addr) = spawn_quic_exit("carrier-token", dst_port, stop_rx);
-        let client = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp).unwrap();
+        let client =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp, QuicSocket::Loopback)
+                .unwrap();
         let conn = client.connect(agent_addr).await.unwrap();
         quic::client_authenticate(&conn, "carrier-token")
             .await
@@ -3069,7 +3076,9 @@ mod tests {
         let dst_port = spawn_echo_dst().await;
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let (fp, agent_addr) = spawn_quic_exit("carrier-token-2", dst_port, stop_rx);
-        let client = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp).unwrap();
+        let client =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp, QuicSocket::Loopback)
+                .unwrap();
         let conn = client.connect(agent_addr).await.unwrap();
         quic::client_authenticate(&conn, "carrier-token-2")
             .await
@@ -3118,7 +3127,9 @@ mod tests {
         let dst_port = spawn_echo_dst().await;
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let (fp, agent_addr) = spawn_quic_exit("drain-token", dst_port, stop_rx);
-        let client = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp).unwrap();
+        let client =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp, QuicSocket::Loopback)
+                .unwrap();
         let conn = client.connect(agent_addr).await.unwrap();
         quic::client_authenticate(&conn, "drain-token")
             .await
@@ -3186,7 +3197,9 @@ mod tests {
         // ── Carrier A + its exit ──────────────────────────────────────
         let (stop_a, stop_a_rx) = oneshot::channel::<()>();
         let (fp_a, addr_a) = spawn_quic_exit("mbb-a", dst_port, stop_a_rx);
-        let client_a = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp_a).unwrap();
+        let client_a =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp_a, QuicSocket::Loopback)
+                .unwrap();
         let conn_a = client_a.connect(addr_a).await.unwrap();
         quic::client_authenticate(&conn_a, "mbb-a").await.unwrap();
         let sid_a = ObjectId::new();
@@ -3238,7 +3251,9 @@ mod tests {
         // ── PROMOTE: build carrier B + its exit, install it ───────────
         let (stop_b, stop_b_rx) = oneshot::channel::<()>();
         let (fp_b, addr_b) = spawn_quic_exit("mbb-b", dst_port, stop_b_rx);
-        let client_b = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp_b).unwrap();
+        let client_b =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp_b, QuicSocket::Loopback)
+                .unwrap();
         let conn_b = client_b.connect(addr_b).await.unwrap();
         quic::client_authenticate(&conn_b, "mbb-b").await.unwrap();
         let sid_b = ObjectId::new();
@@ -3492,5 +3507,73 @@ mod tests {
         // have ended the flow.
         drop(_exit_peer);
         drop(_client_peer);
+    }
+
+    /// #4639 — the open's two refusals leave the driver typed, so a client
+    /// sorts them by their code (`refusal::refused_for_good`) and never by
+    /// their text, and their text is the one the driver's error always had.
+    #[tokio::test]
+    async fn the_opens_refusals_leave_the_driver_typed() {
+        use crate::refusal::{Refused, refused_for_good};
+        let open_error = |code: &str, message: &str| ServerMsg::Error {
+            session_id: None,
+            code: code.into(),
+            message: message.into(),
+            open_nonce: None,
+        };
+        let cells = [
+            (
+                ServerMsg::TunnelRevoked {
+                    reason: "tunnel-client row was deleted or quarantined; re-enrol to revive"
+                        .into(),
+                },
+                Some(Refused::Origin),
+                "tunnel revoked by server during open: tunnel-client row was deleted or \
+                 quarantined; re-enrol to revive",
+            ),
+            (
+                open_error("origin_revoked", "tunnel client has been deleted"),
+                Some(Refused::Origin),
+                "server error during tunnel.open: origin_revoked: tunnel client has been deleted",
+            ),
+            (
+                open_error("cross_tenant", "device belongs to a different tenant"),
+                Some(Refused::Target),
+                "server error during tunnel.open: cross_tenant: device belongs to a different \
+                 tenant",
+            ),
+            (
+                open_error("agent_unavailable", "device is quarantined or deleted"),
+                None,
+                "server error during tunnel.open: agent_unavailable: device is quarantined or \
+                 deleted",
+            ),
+        ];
+        for (answer, want, text) in cells {
+            let (tx, _sent) = mpsc::unbounded_channel::<ClientMsg>();
+            let sink: Arc<dyn TunnelSignalingSink> = Arc::new(MockSink { tx });
+            let (answers, rx) = mpsc::channel::<ServerMsg>(4);
+            answers.send(answer).await.unwrap();
+            let outcome = establish_tunnel_session(
+                sink,
+                Box::new(MockSource { rx }),
+                SessionParams {
+                    agent_id: ObjectId::new(),
+                    target: Target::Socks5,
+                    client_version: "test".into(),
+                    derp: None,
+                    on_listening: None,
+                },
+                vec![TRANSPORT_WEBRTC_DC_V1.to_string()],
+                TRANSPORT_WEBRTC_DC_V1,
+                Arc::new(SessionThroughput::default()),
+            )
+            .await;
+            let Err(err) = outcome else {
+                panic!("the open was refused, the session must not establish: {text}");
+            };
+            assert_eq!(format!("{err:#}"), text);
+            assert_eq!(refused_for_good(&err), want, "{text}");
+        }
     }
 }

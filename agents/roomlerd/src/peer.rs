@@ -3722,6 +3722,17 @@ pub(crate) fn video_bytes_is_keyframe(wire: &[u8]) -> bool {
     wire.get(4).is_some_and(|flags| flags & 0x01 != 0)
 }
 
+/// FR-148 P4b-6 — the discardable flag of a `video-bytes` record: bit 1 of the
+/// flags byte, on a frame no other frame predicts from, read back as
+/// [`video_bytes_is_keyframe`] reads bit 0. Bit 0 stays the key frame's, and a
+/// record with both is a key frame. A record too short to hold the flags byte
+/// reads false. `encode::layering::record_bytes` sets the bit on a frame libvpx
+/// made discardable (6d). `dead_code` as for [`video_bytes_is_keyframe`].
+#[allow(dead_code)]
+pub(crate) fn video_bytes_is_discardable(wire: &[u8]) -> bool {
+    wire.get(4).is_some_and(|flags| flags & 0x02 != 0)
+}
+
 /// P5 — VP9 chroma resolution shared by the session dispatcher (pipeline
 /// key) and the pump's encoder build: session pref → env → 4:4:4 default.
 #[cfg(feature = "vp9-444")]
@@ -4868,7 +4879,7 @@ async fn media_pump_vp9_444_dc(
             match Vp9Encoder::new_with_fps_chroma(w, h, target_fps, chroma) {
                 Ok(e) => {
                     let handle = crate::encode::thread::EncoderHandle::new(
-                        e,
+                        e.with_layering(lanes.layering()),
                         media_thread,
                         &session_id.to_hex()[18..],
                     );
@@ -5251,14 +5262,14 @@ async fn media_pump_vp9_444_dc(
             // — every subsequent delta also fails since the decoder
             // never advanced past the configured-but-unfed state.
             dc_unopen_drops += packets.len() as u64;
-            keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::session_telemetry::counters(session_id).note_keyframe();
+            // FR-148 P4b-6 — a key frame only if a frame shed here is referenced.
+            crate::encode::layering::on_shed(&keyframe_requested, session_id, &packets);
             continue;
         };
         if dc.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open {
             dc_unopen_drops += packets.len() as u64;
-            keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::session_telemetry::counters(session_id).note_keyframe();
+            // FR-148 P4b-6 — a key frame only if a frame shed here is referenced.
+            crate::encode::layering::on_shed(&keyframe_requested, session_id, &packets);
             continue;
         }
 
@@ -5286,8 +5297,8 @@ async fn media_pump_vp9_444_dc(
             // resume so the decoder doesn't choke on a delta-after-gap.
             frames_skipped_backpressure += packets.len() as u64;
             delivery.note_watermark(); // FR-148 D46
-            keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-            crate::session_telemetry::counters(session_id).note_keyframe();
+            // FR-148 P4b-6 — a key frame only if a frame shed here is referenced.
+            crate::encode::layering::on_shed(&keyframe_requested, session_id, &packets);
             continue;
         }
 
@@ -5307,7 +5318,7 @@ async fn media_pump_vp9_444_dc(
             // browser maps this onto its own clock via the rc:clock probe.
             // Stamped at framing, so send-queue wait is inside the age.
             let ts_us = agent_epoch_us();
-            let wire = bytes::Bytes::from(frame_video_bytes(&p.data, p.is_keyframe, ts_us));
+            let wire = bytes::Bytes::from(crate::encode::layering::record_bytes(&p, ts_us));
             // P5 — fan out to the shared pipeline's followers first.
             pipeline.fan_out(
                 &wire,
@@ -5338,8 +5349,8 @@ async fn media_pump_vp9_444_dc(
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                     frames_skipped_backpressure += 1;
                     delivery.note_full(); // FR-148 D46
-                    keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
-                    crate::session_telemetry::counters(session_id).note_keyframe();
+                    // FR-148 P4b-6 — a key frame only if this frame is referenced.
+                    crate::encode::layering::on_shed(&keyframe_requested, session_id, [&p]);
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                     warn!(%session_id, "VP9-444 DC pump: send task gone — exiting pump");
@@ -6680,8 +6691,8 @@ async fn media_pump_ffmpeg_dc(
         );
     }
     // P8b stage 2 — the keyframe-force policy machine (lock edge, backstop
-    // retry, force-ignored rebuild fallback + rc.217 cooldown, rc.106
-    // resync scheduling). See `encode::kf_policy` module docs; this pump
+    // retry, force-ignored rebuild fallback + rc.217 cooldown, the FR-148
+    // P4b-6 6f chain rule after a shed). See `encode::kf_policy` module docs; this pump
     // stays the executor (it holds the encoder and writes the logs).
     let mut kf_gate = crate::encode::kf_policy::KeyframeGate::new(matches!(
         *lock_state_rx.borrow(),
@@ -9970,7 +9981,7 @@ async fn media_pump_ffmpeg_dc(
         // chunk-sending inline. `try_send` NEVER blocks the capture/encode
         // loop: if the task is behind (the link can't drain a big motion/IDR
         // frame fast enough) the bounded channel fills and we shed THIS frame,
-        // scheduling a resync keyframe for when the queue drains. The send
+        // and the chain rule withholds what follows until a key frame. The send
         // task owns the 16 KiB chunking + the flow-controlled `dc.send().await`
         // (still ≤ 16 KiB per message — the webrtc-data 65535-byte read-buffer
         // cap that rc.85 fixed). A single consumer preserves chunk order for
@@ -9996,6 +10007,20 @@ async fn media_pump_ffmpeg_dc(
                 native_dims_packed,
                 encoded_dims_packed,
             );
+            // FR-148 P4b-6 6f — the chain rule (`kf_policy`): after a shed, the
+            // owner's queue gets no frame until a key frame.
+            let chain = kf_gate.chain_rule(pkt.is_keyframe, std::time::Instant::now());
+            if chain.ask {
+                enc.request_keyframe().await;
+                if let Some(w) = media_window.as_mut() {
+                    w.on_force(crate::media_window::IdrCause::Resync);
+                }
+            }
+            if !chain.hand_off {
+                // Withheld: it never reaches the lane, so it consumes no
+                // `frame_seq`, and the viewer sees no gap.
+                continue;
+            }
             let wire_len = wire.len();
             delivery.on_media_write(&pc, session_id, crate::media_delivery::Pump::FfmpegDc); // FR-148 O10
             match send_tx.try_send((
@@ -10022,20 +10047,18 @@ async fn media_pump_ffmpeg_dc(
                             w.on_key_queued(waited);
                         }
                     }
-                    if kf_gate.take_resync() {
-                        // First frame through after a drop burst — make the
-                        // NEXT one a keyframe so the browser resyncs the
-                        // deltas it missed during congestion.
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    frames_dropped_backpressure += 1;
+                    delivery.note_full(); // FR-148 D46
+                    // FR-148 P4b-6 6f — the shed breaks the chain, and the key
+                    // frame is asked here, at the shed.
+                    if kf_gate.on_shed(std::time::Instant::now()) {
                         enc.request_keyframe().await;
                         if let Some(w) = media_window.as_mut() {
                             w.on_force(crate::media_window::IdrCause::Resync);
                         }
                     }
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    frames_dropped_backpressure += 1;
-                    delivery.note_full(); // FR-148 D46
-                    kf_gate.note_resync_needed();
                     // Phase B — a full channel at try_send (a big IDR / motion
                     // frame the link can't drain) is a secondary congestion
                     // signal; note it to the AIMD (rate-limited MD internally).
@@ -10434,6 +10457,9 @@ async fn media_pump_ffmpeg_dc(
                 viewer_freezes = ?viewer.and_then(|v| v.report.freezes),
                 viewer_painted = ?viewer.and_then(|v| v.report.painted),
                 viewer_decoder_hw = ?viewer.and_then(|v| v.report.decoder_hw),
+                // FR-148 P4b-6 6f: the frames the chain rule withheld, cumulative as
+                // `frames_dropped_backpressure` is; `capture_wait` stays last (`capture::pace`).
+                chain_withheld = kf_gate.chain_withheld(),
                 // FR-135 R4a (#3275), appended: whether this session waits in
                 // the capture (`capture_wait`) or sleeps here on an empty. With
                 // it, `frames_captured` + `frames_empty` is the asks a read
@@ -10866,7 +10892,8 @@ fn layout_json(snap: &crate::input::layout::LayoutSnapshot) -> String {
 }
 
 /// FR-132 P1 (§3b) — one `rc:decode-error` from the viewer, read for the
-/// device's log. The stage that failed is `configure`, `decode` or `pipe` and
+/// device's log. The stage that failed is `configure`, `decode` or `pipe` (or,
+/// FR-148 P4b-6, `restart`: a decoder the viewer restarted in place) and
 /// the decode path `webcodecs`, `vp9-444` or `hevc`, each matched by EQUALITY
 /// (a wire spelling is a compatibility surface, never a prefix); anything else
 /// reads `other`. The codec and the decoder's message are cut short and their
@@ -10896,11 +10923,25 @@ pub(crate) fn viewer_decode_error(val: &serde_json::Value) -> ViewerDecodeError 
             .collect()
     };
     ViewerDecodeError {
-        stage: word("stage", &["configure", "decode", "pipe"]),
+        stage: word("stage", &["configure", "decode", "pipe", "restart"]),
         path: word("path", &["webcodecs", "vp9-444", "hevc"]),
         codec: text("codec", 64),
         error: text("error", 160),
     }
+}
+
+/// FR-148 P4b-6 (R-5) — the device log's text for one `rc:decode-error`
+/// (`e`, read from `val`). Its prefix, `control: rc:decode-error`, stays byte
+/// for byte, since the lab's reads key on it. Its tail names the stage that
+/// failed, as [`viewer_decode_error`] read it, or `none` when the message
+/// names no stage (no key, or `null`). Until P4b-6 the tail said the viewer
+/// falls back to `<video>`, which its restart in place makes false.
+pub(crate) fn decode_error_message(val: &serde_json::Value, e: &ViewerDecodeError) -> String {
+    let stage = match val.get("stage") {
+        None | Some(serde_json::Value::Null) => "none",
+        Some(_) => e.stage,
+    };
+    format!("control: rc:decode-error — the viewer's decoder failed; stage={stage}")
 }
 
 /// FR-132 P1 — does this `rc:decodestat` say its viewer counts decode errors
@@ -10941,11 +10982,11 @@ fn attach_control_handler(
     session_id: bson::oid::ObjectId,
     quality_state: Arc<std::sync::atomic::AtomicU8>,
     target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
-    // rc.130 — the session's key frame gate (FR-148 P4b-3: shared with the
-    // send tasks' own asks), over the atomic the media pumps poll.
+    // rc.130 — the session's key frame gate (FR-148 P4b-3: the send tasks'
+    // lanes tell it of each frame), over the atomic the media pumps poll.
     keyframe_gate: Arc<crate::media_deadline::KeyframeGate>,
     // FR-148 P4b-3b (D58) — the session's slot for `rc:decodestat`'s `relay`,
-    // the viewer's own relay's transport, which the pumps' pick reads.
+    // which the pumps' class line reads, and (P4b-6) the viewer's `lanes`.
     viewer_relay: Arc<crate::media_deadline::ViewerRelayReport>,
     // rc.188 — written on every `rc:decodestat` (packed decoded fps + a
     // struggling bit via `viewer_rate::pack_report`); the DC video pumps swap+
@@ -11446,8 +11487,8 @@ fn attach_control_handler(
                     // one (`media_deadline::KeyframeGate`): it passes once
                     // 500 ms have passed since the gate's last grant
                     // (`media_deadline::MIN_KF_GAP`). Under
-                    // `ROOMLERD_VIDEO_DEADLINE=on`, while the session's lane is
-                    // on `video-deadline` or switching to it, FR-148 P4b-4's
+                    // `ROOMLERD_VIDEO_DEADLINE=on`, while the session's lane puts
+                    // discardable frames on `video-deadline` (P4b-6), P4b-4's
                     // cost rule spaces it instead (`media_deadline::kf_gap`),
                     // and an ask the rule refuses is owed: the lane's first
                     // frame after the rule's gap opens forces it, and a key
@@ -11459,7 +11500,7 @@ fn attach_control_handler(
                     // very backlog the resync was meant to clear. 2 IDRs/s is
                     // plenty for resync and halves the burst load. The gap is
                     // the session's gate's, which FR-148 P4b-3's send tasks
-                    // ask through too.
+                    // tell of each frame.
                     // FR-135 R0 (N12) — the gate counts every ask, and whether
                     // the gap dropped it: R1's slow recoveries pointed here
                     // with no counter.
@@ -11468,14 +11509,14 @@ fn attach_control_handler(
                     }
                 }
                 "rc:decode-error" => {
-                    // FR-132 P1 (§3b) — the viewer's decoder failed, and the
-                    // viewer falls back to `<video>` (it sends this BEFORE it
-                    // does). Counted per session for `rc:session.stats`
-                    // (`decode_errors`), the measure a zero-copy canary week
-                    // reads (FR-132 §3d). The first few are logged with their
-                    // stage and sent at once, so a session someone leaves
-                    // right after still reports them; past those a flood is
-                    // counted, never logged or sent early.
+                    // FR-132 P1 (§3b) — the viewer's decoder failed. Counted
+                    // per session for `rc:session.stats` (`decode_errors`),
+                    // the measure a zero-copy canary week reads (FR-132 §3d).
+                    // The first few are logged with their stage and sent at
+                    // once, so a session someone leaves right after still
+                    // reports them; past those a flood is counted, never
+                    // logged or sent early. FR-148 P4b-6 — the line's tail
+                    // names the stage, its prefix unchanged.
                     const LOGGED: u32 = 8;
                     let e = viewer_decode_error(&val);
                     let n = crate::session_telemetry::counters(session_id).note_decode_error();
@@ -11487,7 +11528,8 @@ fn attach_control_handler(
                             path = e.path,
                             codec = %e.codec,
                             error = %e.error,
-                            "control: rc:decode-error — the viewer's decoder failed; it falls back to <video>"
+                            "{}",
+                            decode_error_message(&val, &e)
                         );
                         // Best-effort, as the carrier's is: a full or closed
                         // channel leaves the count to the next 30 s tick.
@@ -15605,6 +15647,113 @@ mod tests {
         );
     }
 
+    /// FR-148 P4b-6 (R-5) — the `rc:decode-error` arm's log line names the
+    /// viewer's stage at its tail, by the parse's equality (`restart` among
+    /// the stages: P4b-6's restart in place reports with it), `other` for a
+    /// value it does not know and `none` when the message names none. Its
+    /// prefix stays `control: rc:decode-error`, byte for byte, which a field
+    /// read keys on, and it no longer says the viewer falls back to
+    /// `<video>`. The arm logs that text, the first few a session.
+    #[test]
+    fn rc_decode_error_s_log_names_the_stage_and_keeps_its_prefix() {
+        use super::{decode_error_message, viewer_decode_error};
+        use serde_json::json;
+        let line = |val: &serde_json::Value| decode_error_message(val, &viewer_decode_error(val));
+        for (stage, word) in [
+            (json!("decode"), "decode"),
+            (json!("configure"), "configure"),
+            (json!("pipe"), "pipe"),
+            (json!("restart"), "restart"),
+            (json!("Decode"), "other"),
+            (json!(""), "other"),
+            (json!(7), "other"),
+            (json!(null), "none"),
+        ] {
+            let val = json!({ "t": "rc:decode-error", "stage": stage, "path": "webcodecs" });
+            assert_eq!(
+                line(&val),
+                format!("control: rc:decode-error — the viewer's decoder failed; stage={word}"),
+                "{stage}"
+            );
+        }
+        let bare = line(&json!({ "t": "rc:decode-error" }));
+        assert!(bare.starts_with("control: rc:decode-error "), "{bare}");
+        assert!(bare.ends_with("; stage=none"), "{bare}");
+        assert!(!bare.contains("<video>"), "{bare}");
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let arm = &src[src.find("\"rc:decode-error\" => {").unwrap()..];
+        let arm = &arm[..arm.find("\"rc:apps.list\"").unwrap()];
+        assert_eq!(
+            arm.matches("decode_error_message(&val, &e)").count(),
+            1,
+            "{arm}"
+        );
+        assert!(!arm.contains("falls back to <video>\""), "{arm}");
+        assert!(
+            arm.contains("\"control: rc:decode-error (past the logged few)\""),
+            "{arm}"
+        );
+    }
+
+    /// FR-148 P4b-6 step 6f — the FFmpeg pump runs the chain rule
+    /// (`encode::kf_policy::KeyframeGate::chain_rule`, whose cells are in
+    /// `kf_policy`). `media_pump_ffmpeg_dc` compiles only with
+    /// `ffmpeg-encoder`, so its wiring is proved on its text, as the
+    /// `rc:decode-error` arm's is above. In its hand-off loop the followers'
+    /// fan-out comes first, then the rule, and only then the send task's
+    /// hand-off (`on_media_write`, `try_send`), with the withheld packet's
+    /// `continue` between the rule and the hand-off. The `Full` arm reports the
+    /// shed and asks there. Each ask is counted as `resync`, the heartbeat
+    /// carries `chain_withheld`, and 6c's one-frame-late resync is gone from the
+    /// pump and from the gate. The pump's head is built with `concat!`, since
+    /// the other pins on it count one in this file.
+    #[test]
+    fn the_ffmpeg_pump_asks_the_chain_rule_after_the_fan_out_and_reports_each_shed() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let head = concat!("async fn ", "media_pump_ffmpeg_dc", "(");
+        assert_eq!(src.matches(head).count(), 1, "one {head:?} in peer.rs");
+        let pump = &src[src.find(head).unwrap()..];
+        let pump = &pump[..pump.find("\n}\n").unwrap()];
+        let at = |hay: &str, needle: &str| {
+            hay.find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is not in the FFmpeg pump's hand-off"))
+        };
+        let lp = &pump[at(pump, "for pkt in packets {")..];
+        let lp = &lp[..at(lp, "send_us += send_start.elapsed()")];
+        let fan_out = at(lp, "pipeline.fan_out(");
+        let rule = at(lp, "kf_gate.chain_rule(pkt.is_keyframe,");
+        let write = at(lp, "delivery.on_media_write(");
+        let send = at(lp, "send_tx.try_send(");
+        assert!(
+            fan_out < rule && rule < write && write < send,
+            "fan_out {fan_out}, the rule {rule}, on_media_write {write}, try_send {send}"
+        );
+        let withheld = &lp[rule..write];
+        assert!(withheld.contains("if chain.ask {"), "{withheld}");
+        assert!(withheld.contains("if !chain.hand_off {"), "{withheld}");
+        assert!(withheld.contains("continue;"), "{withheld}");
+        let full =
+            &lp[at(lp, "TrySendError::Full(_)) => {")..at(lp, "TrySendError::Closed(_)) => {")];
+        assert!(full.contains("kf_gate.on_shed("), "{full}");
+        assert_eq!(
+            lp.matches("enc.request_keyframe().await;").count(),
+            2,
+            "{lp}"
+        );
+        assert_eq!(lp.matches("IdrCause::Resync").count(), 2, "{lp}");
+        assert!(
+            pump.contains("chain_withheld = kf_gate.chain_withheld(),"),
+            "the heartbeat's field"
+        );
+        for old in ["take_resync", "note_resync_needed"] {
+            assert!(!pump.contains(old), "{old} is still in the pump");
+        }
+        let gate = include_str!("encode/kf_policy.rs");
+        for old in ["fn take_resync", "fn note_resync_needed", "resync_pending:"] {
+            assert!(!gate.contains(old), "{old} is still in kf_policy");
+        }
+    }
+
     /// FR-132 P1 — only a viewer that says so counts: `de: 1` (what
     /// `decodeStatWireMessage` sends) or `true`; absent or anything else is an
     /// older viewer, whose session's decode errors read as not counted.
@@ -16369,7 +16518,7 @@ mod tests {
 mod video_bytes_wire_tests {
     use super::{
         CHUNK_HEADER_BYTES, agent_epoch_us, chunk_framed, clock_echo_json, frame_video_bytes,
-        video_bytes_is_keyframe,
+        video_bytes_is_discardable, video_bytes_is_keyframe,
     };
 
     /// Lock the exact byte layout that `rc-vp9-444-worker.ts`'s
@@ -16477,6 +16626,38 @@ mod video_bytes_wire_tests {
         assert!(!video_bytes_is_keyframe(&frame_video_bytes(b"p", false, 7)));
         assert!(video_bytes_is_keyframe(&frame_video_bytes(&[], true, 0)));
         assert!(!video_bytes_is_keyframe(&[0, 0, 0]));
+    }
+
+    /// FR-148 P4b-6 — bit 1 of the flags byte marks a discardable frame, one
+    /// no later frame predicts from, and bit 0 stays the key frame: each
+    /// reader reads its own bit only, over every value of the two, and a
+    /// record too short to hold the flags byte reads false for both.
+    /// `frame_video_bytes` never sets bit 1: `encode::layering::record_bytes`
+    /// does, on a frame libvpx made discardable (P4b-6 6d).
+    #[test]
+    fn the_discardable_bit_and_the_key_frame_bit_read_apart() {
+        for (flags, key, discardable) in [
+            (0x00, false, false),
+            (0x01, true, false),
+            (0x02, false, true),
+            (0x03, true, true),
+        ] {
+            let mut wire = frame_video_bytes(b"frame", false, 9);
+            wire[4] = flags;
+            assert_eq!(video_bytes_is_keyframe(&wire), key, "{flags:#04x}");
+            assert_eq!(
+                video_bytes_is_discardable(&wire),
+                discardable,
+                "{flags:#04x}"
+            );
+        }
+        assert!(video_bytes_is_discardable(&[0, 0, 0, 0, 0x02]));
+        for short in [&[][..], &[0x03][..], &[0x03, 0x03, 0x03, 0x03][..]] {
+            assert!(!video_bytes_is_keyframe(short), "{short:?}");
+            assert!(!video_bytes_is_discardable(short), "{short:?}");
+        }
+        assert_eq!(frame_video_bytes(b"idr", true, 7)[4], 0x01);
+        assert_eq!(frame_video_bytes(b"p", false, 7)[4], 0x00);
     }
 
     #[test]
