@@ -183,7 +183,7 @@ the grid can always show the device's current key.
 |---|---|---|---|
 | the **order** | `agents.key_rotation` (`KeyRotationRequest`, `models.rs:3485`) | the route, or the server itself for a retired key (P2: `trigger: key_retired`, the zero `requested_by`) or after an agent-token rotation (FR-155 P1d: `trigger: credential_rotation`) | what was asked, when, by whom — and `public_key_before`, the key held at that moment |
 | the **decision** | `key_rotation_audit` (`KeyRotationAuditEvent`, `models.rs:5951`; DAO `crates/services/src/dao/key_rotation_audit.rs`) | `place_order`, one call site, both arms, whoever placed the order (`trigger` names the server's) | `pushed` / `queued` / `denied: <reason>`. Records what the **server** decided — never what the device did. 90 d TTL, `(tenant_id, at)`, `(agent_id, at)` (`network/src/lib.rs:863-871`) |
-| the **claim** | `agents.key_rotation_report` (`KeyRotationReport`, `models.rs:3544`) | `rc:agent.key_rotated` ingest (`agent_socket.rs:175` → `agent_arms.rs:81-125`) | the device's account; `reported_at` is server-stamped, `detail` re-clamped on receipt |
+| the **claim** | `agents.key_rotation_report` (`KeyRotationReport`, `models.rs:3544`) | `rc:agent.key_rotated` ingest (`agent_socket.rs:182` → `agent_arms.rs:81-125`) | the device's account; `reported_at` is server-stamped, `detail` re-clamped on receipt |
 | the **proof** | `agents.overlay_identity` (`OverlayIdentity`, `models.rs:3575`) | the overlay join | the public key and epoch the device actually presented, and when |
 
 ⚠️ **Never fold them.** A later **refusal** for the same `request_id` is withheld
@@ -296,7 +296,7 @@ sequenceDiagram
 an **accepted join under a different key**, the verified identity change P1c made the
 proof — in the same write that installs the new key: a compare-and-set on
 `{_id, wg_public_key: <old>, retired_keys.public_key ≠ <old>}` that `$push`es the old key
-and keeps the newest 64 (`crates/services/src/dao/overlay_node.rs:365-391`,
+and keeps the newest 64 (`crates/services/src/dao/overlay_node.rs:387-413`,
 `crates/modules/network/src/overlay.rs:444-475`). Never on a device's report, which is a
 claim. `reason` is `rotate` when the join is the one that satisfies the device's standing
 order and `rejoin` otherwise; it is forensic, and nothing acts on it. Tombstones keep
@@ -305,7 +305,7 @@ included, so it is full before anything enforces it.
 
 **The check** is network-wide: a join presenting a key found in ANY row's ledger of the
 org's network, live or tombstoned, is presenting a retired key
-(`dao/overlay_node.rs:148`, one read on the multikey
+(`dao/overlay_node.rs:170`, one read on the multikey
 `(network_id, retired_keys.public_key)` index). A config copied to another machine of the
 org cannot make a key live again. It is still per org, because a network is: another org's
 node for the same machine holds its own key (`AgentConfig::for_org`). The check runs after
@@ -354,7 +354,7 @@ re-joins on a refusal.
 **DERP** still requires a registration's key to equal the row's. A mismatch that is a
 retired key is logged as `key_retired` rather than "stale row or rotation race"; a row
 whose **own** key is retired — admitted under `off` or `warn`, not re-joined since — is
-refused under `enforce` and logged under `warn` (`crates/modules/network/src/derp.rs:591-627`).
+refused under `enforce` and logged under `warn` (`crates/modules/network/src/derp.rs:592-628`).
 The mode read fails **open** to `off` (`derp.rs:451`): the join enforces on the key the row
 holds, and DERP is the floor that connects a node when nothing else does.
 
@@ -441,7 +441,7 @@ The server cannot see the device switch, so a switched-off device is still order
 | models: request · outcome · report · identity · audit event · `order_is_satisfied` · `should_redeliver` | `models.rs:3485`, `:3519`, `:3544`, `:3575`, `:5951`, `:11337`, `:11352` |
 | route, `decide()`, the 409 bodies, the audit call site | `crates/modules/network/src/routes/overlay_key.rs` |
 | reconcile-on-connect | `crates/modules/fleet/src/socket.rs:369-385`, `:450-471` |
-| report ingest | `crates/modules/network/src/agent_socket.rs:175` → `agent_arms.rs:81-125` |
+| report ingest | `crates/modules/network/src/agent_socket.rs:182` → `agent_arms.rs:81-125` |
 | identity stamp at the join | `crates/modules/network/src/overlay.rs:654-677`; `crates/services/src/dao/agent.rs:1269` |
 | the conditional report write | `crates/services/src/dao/agent.rs:1234-1264` |
 | state resolver + grid view | `crates/modules/fleet/src/agent.rs:1581-1742`, `:2898-2906` |
@@ -454,8 +454,8 @@ The server cannot see the device switch, so a switched-off device is still order
 | P2 wire: `key_retired` | `crates/remote_control/src/signaling.rs:463`, `:478`, test `:7514` |
 | P2 join: the check · the refusal · the ledger write · detail · reason · the self-heal | `crates/modules/network/src/overlay.rs:381-423`, `:444-475`, `:813`, `:834`, `:883` |
 | P2 order path: `OrderedBy` · `place_order` · the switch route | `crates/modules/network/src/routes/overlay_key.rs:114`, `:156`, `:353`, `:383`; nest `crates/modules/network/src/lib.rs:569`, `:627` |
-| P2 DERP | `crates/modules/network/src/derp.rs:451`, `:591-627` |
-| P2 DAO: the check · the CAS write · the switch | `crates/services/src/dao/overlay_node.rs:148`, `:365-391`; `crates/services/src/dao/overlay_network.rs:326` |
+| P2 DERP | `crates/modules/network/src/derp.rs:451`, `:592-628` |
+| P2 DAO: the check · the CAS write · the switch | `crates/services/src/dao/overlay_node.rs:170`, `:387-413`; `crates/services/src/dao/overlay_network.rs:326` |
 | P2 indexes | `crates/modules/network/src/lib.rs:826-830` |
 | P2 integration tests | `crates/tests/src/retired_key_tests.rs` |
 

@@ -2252,6 +2252,7 @@ async fn handle_local_connection_quic(
 mod tests {
     use super::*;
     use crate::signaling_link::TunnelSignalingSink;
+    use crate::transport::quic::QuicSocket;
     use async_trait::async_trait;
     use tokio::sync::mpsc;
 
@@ -2530,7 +2531,8 @@ mod tests {
 
         // "Agent": quinn server endpoint that authenticates the client,
         // accepts one flow, dials the echo dst, and pumps it.
-        let (agent, fp) = QuicPeer::server("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (agent, fp) =
+            QuicPeer::server_with("127.0.0.1:0".parse().unwrap(), QuicSocket::Loopback).unwrap();
         let agent_addr = agent.local_addr().unwrap();
         let token = "client-glue-token".to_string();
         let token_a = token.clone();
@@ -2557,7 +2559,9 @@ mod tests {
         });
 
         // Client: connect + authenticate (cert pinned to the agent's fp).
-        let client = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp).unwrap();
+        let client =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp, QuicSocket::Loopback)
+                .unwrap();
         let conn = Arc::new(client.connect(agent_addr).await.unwrap());
         quic::client_authenticate(&conn, &token).await.unwrap();
 
@@ -2836,7 +2840,8 @@ mod tests {
         dst_port: u16,
         stop: oneshot::Receiver<()>,
     ) -> (String, std::net::SocketAddr) {
-        let (agent, fp) = QuicPeer::server("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (agent, fp) =
+            QuicPeer::server_with("127.0.0.1:0".parse().unwrap(), QuicSocket::Loopback).unwrap();
         let agent_addr = agent.local_addr().unwrap();
         let token = token.to_string();
         tokio::spawn(async move {
@@ -2960,7 +2965,9 @@ mod tests {
         let dst_port = spawn_echo_dst().await;
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let (fp, agent_addr) = spawn_quic_exit("carrier-token", dst_port, stop_rx);
-        let client = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp).unwrap();
+        let client =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp, QuicSocket::Loopback)
+                .unwrap();
         let conn = client.connect(agent_addr).await.unwrap();
         quic::client_authenticate(&conn, "carrier-token")
             .await
@@ -3069,7 +3076,9 @@ mod tests {
         let dst_port = spawn_echo_dst().await;
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let (fp, agent_addr) = spawn_quic_exit("carrier-token-2", dst_port, stop_rx);
-        let client = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp).unwrap();
+        let client =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp, QuicSocket::Loopback)
+                .unwrap();
         let conn = client.connect(agent_addr).await.unwrap();
         quic::client_authenticate(&conn, "carrier-token-2")
             .await
@@ -3118,7 +3127,9 @@ mod tests {
         let dst_port = spawn_echo_dst().await;
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let (fp, agent_addr) = spawn_quic_exit("drain-token", dst_port, stop_rx);
-        let client = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp).unwrap();
+        let client =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp, QuicSocket::Loopback)
+                .unwrap();
         let conn = client.connect(agent_addr).await.unwrap();
         quic::client_authenticate(&conn, "drain-token")
             .await
@@ -3186,7 +3197,9 @@ mod tests {
         // ── Carrier A + its exit ──────────────────────────────────────
         let (stop_a, stop_a_rx) = oneshot::channel::<()>();
         let (fp_a, addr_a) = spawn_quic_exit("mbb-a", dst_port, stop_a_rx);
-        let client_a = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp_a).unwrap();
+        let client_a =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp_a, QuicSocket::Loopback)
+                .unwrap();
         let conn_a = client_a.connect(addr_a).await.unwrap();
         quic::client_authenticate(&conn_a, "mbb-a").await.unwrap();
         let sid_a = ObjectId::new();
@@ -3238,7 +3251,9 @@ mod tests {
         // ── PROMOTE: build carrier B + its exit, install it ───────────
         let (stop_b, stop_b_rx) = oneshot::channel::<()>();
         let (fp_b, addr_b) = spawn_quic_exit("mbb-b", dst_port, stop_b_rx);
-        let client_b = QuicPeer::client("127.0.0.1:0".parse().unwrap(), &fp_b).unwrap();
+        let client_b =
+            QuicPeer::client_with("127.0.0.1:0".parse().unwrap(), &fp_b, QuicSocket::Loopback)
+                .unwrap();
         let conn_b = client_b.connect(addr_b).await.unwrap();
         quic::client_authenticate(&conn_b, "mbb-b").await.unwrap();
         let sid_b = ObjectId::new();
