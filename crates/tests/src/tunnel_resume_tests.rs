@@ -236,11 +236,25 @@ async fn live(window: u64, tag: &str, expect_window: bool) -> Live {
     }
 }
 
-/// Wait (without asserting) for the session's record, so a drop that follows
-/// meets a session that went live. On a server that keeps nothing this waits
-/// out [`WITHIN`] and goes on.
+/// Wait (without asserting) until this pod holds the session's kept entry,
+/// live, and its record, so a drop that follows meets a session that went
+/// live (the entry turns live only once the record's insert has landed). On
+/// a server that keeps nothing this waits out [`WITHIN`] and goes on.
 async fn settle(l: &Live) {
-    let _ = row_when(&l.app, l.sid, |_| true).await;
+    let deadline = Instant::now() + WITHIN;
+    while Instant::now() < deadline {
+        let live = l
+            .app
+            .state
+            .network()
+            .tunnel_kept
+            .get(&l.sid)
+            .is_some_and(|k| k.live);
+        if live && row(&l.app, l.sid).await.is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// A row a pod left that no live pod holds: both halves away (`detached`)
@@ -723,9 +737,11 @@ async fn a_session_outside_the_window_is_not_kept() {
 
 /// R2 — a hello's claims are answered in the hello, before the read loop,
 /// and the time the hello takes is reported: 0, 1 and 8 claims, each of a
-/// session with no record. The read loop's start is read as the pong to a
-/// ping sent right after the hello (the socket is read only once the
-/// hello's lifecycles are done).
+/// session with no record. The read loop's start is read as its answer to a
+/// frame sent right after the hello, an open to a device that does not exist
+/// (`agent_not_found`); the socket is read only once the hello's lifecycles
+/// are done. That answer goes out on the connection's one outbound queue,
+/// behind the claims' answers, so the order holds on any runtime.
 #[tokio::test]
 async fn a_hellos_claims_are_answered_in_the_hello_and_its_added_time_is_reported() {
     let app = pod(WINDOW).await;
@@ -737,19 +753,29 @@ async fn a_hellos_claims_are_answered_in_the_hello_and_its_added_time_is_reporte
         let kept: Vec<(ObjectId, &str)> = sids.iter().map(|s| (*s, "exit")).collect();
         let asked = Instant::now();
         let mut ws = hello_tunnel(&app, &dev.token, &[VERB], &kept).await;
-        ws.send(Message::Ping(Vec::new().into()))
-            .await
-            .expect("a ping");
-        let (mut answered, mut last_answer, mut pong) = (Vec::new(), None, None);
+        send(
+            &mut ws,
+            json!({
+                "t": "rc:tunnel.open", "agent_id": ObjectId::new().to_hex(),
+                "transport": "quic-v1",
+            }),
+        )
+        .await;
+        // The read loop's first answer: when, and how many claims were
+        // answered by then.
+        let (mut answered, mut last_answer, mut read_loop) = (Vec::new(), None, None);
         let deadline = Instant::now() + WITHIN;
-        while Instant::now() < deadline && (answered.len() < n || pong.is_none()) {
+        while Instant::now() < deadline && (answered.len() < n || read_loop.is_none()) {
             match tokio::time::timeout(Duration::from_millis(200), ws.next()).await {
-                Ok(Some(Ok(Message::Pong(_)))) => pong = Some(asked.elapsed()),
                 Ok(Some(Ok(Message::Text(text)))) => {
                     let Ok(f) = serde_json::from_str::<Value>(&text) else {
                         continue;
                     };
-                    if f["t"] == TERMINATE
+                    if f["t"] == "rc:error" && f["code"] == "agent_not_found" {
+                        if read_loop.is_none() {
+                            read_loop = Some((asked.elapsed(), answered.len()));
+                        }
+                    } else if f["t"] == TERMINATE
                         && let Some(sid) = sids.iter().find(|s| f["session_id"] == s.to_hex())
                         && !answered.contains(sid)
                     {
@@ -763,16 +789,14 @@ async fn a_hellos_claims_are_answered_in_the_hello_and_its_added_time_is_reporte
             }
         }
         eprintln!(
-            "R2: a hello with {n} tunnel claims: {} answered, the last at {:?}, the read loop at {:?}",
+            "R2: a hello with {n} tunnel claims: {} answered, the last at {:?}, the read loop's first answer at {:?}",
             answered.len(),
             last_answer,
-            pong
+            read_loop.map(|(at, _)| at)
         );
         assert_eq!(answered.len(), n, "every claim is answered");
-        assert!(pong.is_some(), "the read loop starts");
-        if let (Some(last), Some(pong)) = (last_answer, pong) {
-            assert!(last <= pong, "the claims are answered before the read loop");
-        }
+        let (_, before) = read_loop.expect("the read loop answers");
+        assert_eq!(before, n, "the claims are answered before the read loop");
         drop_socket(ws).await;
     }
 }

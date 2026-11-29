@@ -512,7 +512,9 @@ pub enum Teardown {
 /// sent. A kept session this connection holds without a window, or that the
 /// server ended, ends: its record ends fenced (`drop` or `removed`) and the
 /// caller's today's lines tell the exit. One whose record's retention ran out
-/// while whole (O7 b) takes today's path and writes nothing.
+/// while whole (O7 b) takes today's path and writes nothing. A half another
+/// connection holds is left alone, also one it took while this teardown
+/// decided ([`end_client_entry`]).
 pub fn on_client_teardown(
     state: &NetworkState,
     orig: &Originator,
@@ -538,12 +540,8 @@ pub fn on_client_teardown(
         if window == 0 || ended || expired {
             let seq = k.seq;
             drop(k);
-            if state
-                .tunnel_kept
-                .remove_if(&session_id, |_, k| k.client.conn.as_deref() == Some(conn))
-                .is_some()
-                && !expired
-            {
+            let (teardown, taken) = end_client_entry(&state.tunnel_kept, session_id, conn);
+            if taken && !expired {
                 spawn_end(
                     state,
                     session_id,
@@ -559,7 +557,7 @@ pub fn on_client_teardown(
                     },
                 );
             }
-            return Teardown::Today;
+            return teardown;
         }
         k.client.conn = None;
         let by = now + i64::from(window) * 1000;
@@ -585,6 +583,28 @@ pub fn on_client_teardown(
     );
     arm_timer(state, session_id, seq, resume_by);
     Teardown::Detached
+}
+
+/// The end of an entry whose client half this connection held when its
+/// teardown read it, decided in one step under the entry's lock: the entry is
+/// taken only while the half still names this connection. An entry whose
+/// half another connection took meanwhile is left alone. An entry another end
+/// took first is gone, and the session takes today's path. Whether it was
+/// taken comes back beside the answer.
+fn end_client_entry(
+    kept: &dashmap::DashMap<ObjectId, Kept>,
+    session_id: ObjectId,
+    conn: &str,
+) -> (Teardown, bool) {
+    use dashmap::mapref::entry::Entry;
+    match kept.entry(session_id) {
+        Entry::Occupied(e) if e.get().client.conn.as_deref() == Some(conn) => {
+            e.remove();
+            (Teardown::Today, true)
+        }
+        Entry::Occupied(_) => (Teardown::LeftAlone, false),
+        Entry::Vacant(_) => (Teardown::Today, false),
+    }
 }
 
 /// E7 — the exit's socket teardown (`terminate_sessions_targeting_agent`),
@@ -869,7 +889,7 @@ fn spawn_detach(
             .await
         {
             Ok(true) => {}
-            Ok(false) => lost_detach(&state, session_id, half, &conn, at, by).await,
+            Ok(false) => lost_detach(&state, session_id, half, seq, &conn, at, by).await,
             Err(e) => {
                 warn!(session = %session_id, %e, "tunnel session detach not recorded: the pod's timer still ends it at resume_by");
             }
@@ -880,11 +900,13 @@ fn spawn_detach(
 /// A detach that matched nothing (§1.7's table): the session is over, or
 /// the number moved for the other half's claim (retried once at the number
 /// read), or the half moved elsewhere (given up, silently; the other half,
-/// when this pod holds it, adopts the record's number and `resume_by`).
+/// when this pod holds it, adopts the record's number and `resume_by`). A
+/// give-up takes the entry only by compare-and-set ([`gives_up`]).
 async fn lost_detach(
     state: &NetworkState,
     session_id: ObjectId,
     half: HalfKey,
+    lost_seq: i64,
     conn: &str,
     at: DateTime,
     by: DateTime,
@@ -931,10 +953,24 @@ async fn lost_detach(
             if holds_other {
                 adopt(state, session_id, seq, resume_by_ms);
             } else {
-                state.tunnel_kept.remove(&session_id);
+                state
+                    .tunnel_kept
+                    .remove_if(&session_id, |_, k| gives_up(k, half, lost_seq));
             }
         }
     }
+}
+
+/// A lost detach gives its entry up only while the entry is as the detach
+/// left it: the half is still away, and the entry's number is no newer than
+/// the one the lost write was made at (§1.3). Anything newer on this pod
+/// keeps the entry.
+fn gives_up(k: &Kept, half: HalfKey, lost_seq: i64) -> bool {
+    let h = match half {
+        HalfKey::Client => &k.client,
+        HalfKey::Exit => &k.exit,
+    };
+    h.conn.is_none() && k.seq <= lost_seq
 }
 
 /// The entry takes the record's number (and `resume_by`, when given), and
@@ -1573,6 +1609,69 @@ mod tests {
         assert!(
             !ends_where_asked(TunnelEndSource::Client, &away),
             "the opener's own end: relayed by its own lines"
+        );
+    }
+
+    /// §1.3: a lost detach gives its entry up only while the half is still
+    /// away and the entry's number is no newer than the lost write's.
+    #[test]
+    fn a_lost_detach_gives_up_its_entry_only_while_its_half_is_still_away() {
+        let away = entry(None, Some("exit-conn"), true, 3);
+        assert!(
+            gives_up(&away, HalfKey::Client, 3),
+            "the client half still away, at the lost write's number"
+        );
+        let taken = entry(Some("newer-conn"), Some("exit-conn"), true, 3);
+        assert!(
+            !gives_up(&taken, HalfKey::Client, 3),
+            "a newer connection holds the half: kept"
+        );
+        let moved = entry(None, Some("exit-conn"), true, 4);
+        assert!(
+            !gives_up(&moved, HalfKey::Client, 3),
+            "the entry's number is newer than the lost write's: kept"
+        );
+        let older = entry(None, Some("exit-conn"), true, 2);
+        assert!(
+            gives_up(&older, HalfKey::Client, 3),
+            "an older number: given up"
+        );
+        let exit_away = entry(Some("client-conn"), None, true, 3);
+        assert!(
+            gives_up(&exit_away, HalfKey::Exit, 3),
+            "the exit half still away"
+        );
+        let exit_taken = entry(Some("client-conn"), Some("newer-conn"), true, 3);
+        assert!(
+            !gives_up(&exit_taken, HalfKey::Exit, 3),
+            "a newer connection holds the exit half: kept"
+        );
+    }
+
+    /// An opener's teardown leaves alone a half that another connection took
+    /// while it decided, and takes today's path when another end took the
+    /// entry first.
+    #[test]
+    fn a_client_teardown_leaves_a_half_a_newer_connection_took_alone() {
+        let kept = dashmap::DashMap::new();
+        let sid = ObjectId::new();
+        kept.insert(sid, entry(Some("newer-conn"), Some("exit-conn"), true, 1));
+        assert_eq!(
+            end_client_entry(&kept, sid, "older-conn"),
+            (Teardown::LeftAlone, false),
+            "another connection holds the half: left alone"
+        );
+        assert!(kept.contains_key(&sid), "and its entry stays");
+        assert_eq!(
+            end_client_entry(&kept, sid, "newer-conn"),
+            (Teardown::Today, true),
+            "the half's own connection takes the entry"
+        );
+        assert!(!kept.contains_key(&sid), "and the entry is gone");
+        assert_eq!(
+            end_client_entry(&kept, sid, "newer-conn"),
+            (Teardown::Today, false),
+            "another end took it first: today's path"
         );
     }
 
