@@ -2033,7 +2033,7 @@ What never re-arms:
   `route enable` or an edit still builds the route a fresh flow at once.
 - A device's own open meets `origin_revoked` only from a server whose step 3b answers
   it. The server's step 3b answers a quarantined or deleted device `origin_unavailable`
-  (`crates/modules/network/src/tunnel.rs:825`), which every client retries, so against
+  (`crates/modules/network/src/tunnel.rs:934`), which every client retries, so against
   it a daemon flow stops on `cross_tenant` only.
 
 The cells: the classifier's in `crates/tunnel-core/src/refusal.rs` (among them
