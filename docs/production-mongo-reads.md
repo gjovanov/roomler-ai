@@ -617,7 +617,7 @@ window, and `OUT hold …` names the oldest 10 by device, version, class and org
 **Held to the daemon by a test.** The read finds a record by the start of its message and
 reads it by its fields' names. A rename in the daemon alone would leave it with no race, and a
 verdict over nothing. `the_reader_reads_the_record_the_daemon_writes`
-(`agents/roomlerd/src/handover.rs:2512`) includes this script and fails unless its
+(`agents/roomlerd/src/handover.rs:2509`) includes this script and fails unless its
 phrase starts the daemon's message, its hold phrase starts the hold's, its field names are the
 record's in a line's order, and its three times are the rule's.
 
@@ -767,7 +767,7 @@ its queue, is missing altogether. So every count is a floor.
 **Held to the daemon by three tests.** The census finds a line by the start of its message,
 reads a sweep by its fields' names, and tells a wait by design by the `exit` its line names. A
 change in the daemon alone would leave it counting nothing, or counting on the wrong side.
-Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:11334`):
+Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:11312`):
 
 | Test | It fails unless |
 |---|---|
