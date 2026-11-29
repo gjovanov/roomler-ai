@@ -1537,7 +1537,7 @@ records: **the table refuses no socket and ends none.**
 
 | Role | Its upgrade, and where the permit is taken | The identity | Let in | Carries work |
 |---|---|---|---|---|
-| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1574`, `:1674`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:307`) | once its hello registers (`crates/modules/fleet/src/socket.rs:278`) |
+| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1710`, `:1810`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:307`) | once its hello registers (`crates/modules/fleet/src/socket.rs:282`) |
 | `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:120`, `:190`) | the signed-in user | at work (`admit_working`, `crates/core/src/ws/budget.rs:318`) | from its first frame |
 | `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:2772`, `:2828`) | the tunnel client | at work | from its first frame |
 | `relay` | `admit` (`crates/modules/network/src/derp.rs:327`, `:444`) | the device, as a role of its own | at work | from its first frame |
