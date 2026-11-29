@@ -544,7 +544,7 @@ pub struct Gauges {
 /// in the hour.
 pub const PEAK_BUCKETS: [&str; 6] = ["1", "2", "3-4", "5-8", "9-16", "17+"];
 
-fn bucket(peak: u32) -> Option<usize> {
+pub(super) fn bucket(peak: u32) -> Option<usize> {
     match peak {
         0 => None,
         1 => Some(0),

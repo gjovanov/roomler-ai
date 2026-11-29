@@ -188,7 +188,12 @@ mod tests {
     use bson::oid::ObjectId;
 
     use super::*;
-    use crate::ws::budget::Policy;
+    use crate::ws::budget::{Policy, bucket};
+    use roomler_ai_services::dao::stats::STATS_SOCKETS;
+
+    fn keys(of: &Document) -> Vec<&str> {
+        of.keys().map(String::as_str).collect()
+    }
 
     fn pod() -> PodIdentity {
         PodIdentity {
@@ -289,6 +294,64 @@ mod tests {
 
         assert!(!document.to_string().contains(&device.to_hex()));
         drop(held);
+    }
+
+    /// The fleet read (`scripts/socket-budget-read.cjs`) finds a record by
+    /// its collection and reads it by its fields' names. A rename here alone
+    /// would leave that read with zeros, and a number chosen from nothing.
+    #[test]
+    fn the_reader_reads_the_record_the_pod_writes() {
+        let reader = include_str!("../../../../scripts/socket-budget-read.cjs");
+        let named = |name: &str| {
+            let start = format!("const {name} = ");
+            reader
+                .lines()
+                .find_map(|line| line.strip_prefix(start.as_str()))
+                .and_then(|rest| rest.strip_suffix(';'))
+                .unwrap_or_else(|| panic!("the reader names {name}"))
+        };
+        let list = |name: &str| -> Vec<&str> {
+            named(name)
+                .trim_matches(['[', ']'])
+                .split(", ")
+                .map(|word| word.trim_matches('\''))
+                .collect()
+        };
+        assert_eq!(named("COLLECTION").trim_matches('\''), STATS_SOCKETS);
+        assert_eq!(
+            named("RECORD_VERSION").parse::<i32>().unwrap(),
+            RECORD_VERSION
+        );
+        assert_eq!(named("HOUR").parse::<i64>().unwrap(), HOUR_MS);
+        assert_eq!(list("BUCKETS"), PEAK_BUCKETS);
+        // Its tops are each bucket's last peak, so what it counts as over a
+        // number is exact.
+        let tops = list("BUCKET_TOP");
+        assert_eq!(tops.len(), PEAK_BUCKETS.len());
+        for (at, top) in tops.iter().enumerate() {
+            match top.parse::<u32>() {
+                Ok(top) => {
+                    assert_eq!(bucket(top), Some(at), "{top}");
+                    assert_eq!(bucket(top + 1), Some(at + 1), "{top} + 1");
+                }
+                Err(_) => {
+                    assert_eq!((*top, at), ("Infinity", PEAK_BUCKETS.len() - 1));
+                    assert_eq!(bucket(u32::MAX), Some(at));
+                }
+            }
+        }
+
+        let hour = SocketBudget::starting_at(Level::Shadow, 0).take_hour(HOUR_MS);
+        let (_, document) = hour_document(&pod(), Level::Shadow, &hour);
+        assert_eq!(list("RECORD"), keys(&document));
+        let roles = document.get_document("roles").unwrap();
+        assert_eq!(list("ROLES"), keys(roles));
+        // A role's fields are the reader's three lists together.
+        let mut reads = [list("SUMS"), list("MOSTS"), list("OTHERS")].concat();
+        reads.sort_unstable();
+        let mut writes = keys(roles.get_document("device").unwrap());
+        writes.sort_unstable();
+        assert_eq!(reads, writes);
     }
 
     #[test]

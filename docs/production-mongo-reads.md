@@ -173,6 +173,7 @@ can prevent it:
 | `scripts/resource-watch-read.cjs` | FR-134's hourly handle lines (`docs/resource-watch.md` §3) | the same, with `scripts/resource-watch-read.cjs` |
 | `scripts/handover-shadow-read.cjs` | FR-22 Part 5's hand-over records, the shadow races and the hand-overs that were done, read against the bar (§9) | the same, with `scripts/handover-shadow-read.cjs`. `--env HANDOVER_TENANT=HEX` narrows it to one org's devices |
 | `scripts/peer-close-census.cjs` | what a peer's close did, across the fleet: closes given up by a clock jump, and tunnel sweeps that held the control loop (§10) | the same, with `scripts/peer-close-census.cjs`. Paced and gated: `--env CLOSE_EXPLAIN=1` first, then one day, then the week |
+| `scripts/socket-budget-read.cjs` | FR-162's socket hours: for each socket role, how many identities peaked at how many sockets, and what the budget did or would have done (§11) | the same, with `scripts/socket-budget-read.cjs`. `--env SOCKETS_HOURS=1` adds one line per hour, pod and role |
 | `scripts/fr65-stall-census.sh` + `.cjs` | FR-65's stall census (`docs/stall-watch.md` §7) | `--mars --yes` ships the census and the runner in one `roomler ssh`. `--kubectl` hands the census to the runner (`scripts/fr65-stall-census.sh:93`) |
 | `scripts/rc-shadow-report.sh` + `.cjs` | FR-63's shadow report and its verdict: the flip criterion's agreement, and FR-148's under-drive clause (per class, spent ≤ 1.25 × shadow in ≥ 90 % of the clean windows at the class's gate, 2 Mbit/s direct and 0.5 Mbit/s constrained, over ≥ 20 sessions), whose thresholds were published on 2026-11-02, before the seven-day read (`docs/rate-control.md`) | the same shape (`scripts/rc-shadow-report.sh:142`) |
 | `scripts/fr97-caps-census.sh` | FR-97's capability words by OS | on mars. The aggregation goes to the runner on stdin with `--db` (`scripts/fr97-caps-census.sh:78`). It no longer reads the app's database URL, which holds the password, from `roomler2` |
@@ -814,3 +815,64 @@ are among the numbers above. The class is an inference from the order of two lin
 sweep leaves a close at its 5 s budget, 55 s before the ceiling. So the `ceiling` row keeps
 `jump_alone` apart from `jump`, and the answer `q1` counts both as cut by a jump. It changes
 no query: the week read on production held no ceiling line at all.
+
+## 11. The socket hours: what each identity held
+
+A pod counts the sockets each identity holds
+([FR-162](fr/FR-162-socket-budget-per-identity.md)). As each hour of the clock ends it writes
+one document of `stats_sockets`: for each socket role, how many identities peaked at how many
+sockets, and what the socket budget did or, at `shadow`, would have done (`hour_document`,
+`crates/core/src/ws/budget_record.rs:90`). A record holds counts and no identity.
+`scripts/socket-budget-read.cjs` reads a window of those records and folds it into what a
+role's number is chosen from.
+
+```bash
+scripts/prod-mongo-read.sh --mars --yes scripts/socket-budget-read.cjs | grep -o 'OUT .*'                        # the last 7 days
+scripts/prod-mongo-read.sh --mars --yes --env SOCKETS_HOURS=1 scripts/socket-budget-read.cjs | grep -o 'OUT .*'    # and one line per hour, pod and role
+node scripts/socket-budget-read.cjs --self-test    # the fold, the stops and the window, on invented records (38 checks)
+node scripts/socket-budget-read.cjs --fixtures     # those records as `stats_sockets` documents, stamped into the last hours: a rehearsal's seed
+```
+
+**What bounds it.** The collection is small by construction: one document per pod, process and
+hour, kept 90 days. Two pods write 48 a day, and a restarted pod adds one short record. The
+reader sizes the collection first (`estimatedDocumentCount`), then runs one `find` on the `ts`
+index, sorted by it (`mongoMain`, `scripts/socket-budget-read.cjs:207`).
+
+| Bound | Value | Where |
+|---|---|---|
+| the window | 31 days. Over it the read is refused before any query | `MAX_WINDOW_DAYS`, `scripts/socket-budget-read.cjs:51` |
+| the records of a window | 10 000. Over it the read ends with `OUT STOPPED the window holds over 10000 records` and folds nothing, because a window folded in part would read as a quiet one | `MAX_RECORDS`, `scripts/socket-budget-read.cjs:52` |
+| the query | 30 s (`maxTimeMS`), on the `ts` index by hint | `mongoMain`, `scripts/socket-budget-read.cjs:207` |
+
+**What it prints**, each line behind `OUT ` (`fold`, `scripts/socket-budget-read.cjs:112`):
+
+| Line | What it says |
+|---|---|
+| `window`, `records` | the window, how many records from how many pods and processes, and the level they were written at |
+| `pod-N: … of … hour(s)` | the hours on record between that pod's first record and its last, and how many are missing. A missing hour is a pod that was down, stats that were off, or a write that failed. It is said, and never read as zero. A pod is named by its order in the window, because its id is its host's address |
+| `<role>: … identity-hours; peak …` | identity-hours by the most sockets held at once, in the record's buckets (1, 2, 3 to 4, 5 to 8, 9 to 16, over 16), and the most that one identity held |
+| `<role>: with no work yet, peak …` | the same for sockets that had carried no work yet. A number is measured against these |
+| `<role>: identity-hours over a number of …` | in how many identity-hours a number of 1, 2, 4, 8 or 16 would have been passed. Those numbers are the buckets' tops, so each count is exact |
+| `<role>: the least of those numbers nothing was over` | the smallest of the five that no identity passed in the window |
+| `<role>: number in force …` | the number the role's owner gave the budget, by records, and what the budget counted under it: the sockets it would have ended, how many of those went on to carry work, the sockets it ended, and the youngest socket it ended or marked |
+| `NOTE … at act` | some hours in the window were written at `act`. There the budget ends the socket over the number, so no peak passes the number in force by more than one, and a larger number reads as never passed. A number is read from `shadow` hours |
+| `STOPPED … another shape` | a record of another version is in the window, and nothing is folded |
+| `NO RECORD` | the window holds none: the budget is off, stats are off, or no hour has ended since the pods started |
+
+An identity-hour is one identity on one pod in one record. An identity on both pods in one
+hour is two, because each pod's budget is its own.
+
+| Setting (`--env NAME=VALUE`) | What it does |
+|---|---|
+| `SOCKETS_SINCE`, `SOCKETS_UNTIL` | the window, by the records' hour (ISO 8601). Default: the last 7 days. Over 31 days is refused (`windowOf`, `scripts/socket-budget-read.cjs:191`) |
+| `SOCKETS_HOURS=1` | also one line per hour, pod and role |
+| `SOCKETS_URI`, `SOCKETS_DB` | another server and database: a rehearsal's |
+
+**One test holds the reader to the writer.** `the_reader_reads_the_record_the_pod_writes`
+(`crates/core/src/ws/budget_record.rs:303`) reads this script's collection, version, hour,
+roles, buckets and field lists and compares them with the document a pod writes. A field
+renamed on one side alone fails it, and so does a bucket whose top moved.
+
+**Not read on production yet.** Before the first read it gets one rehearsal on a throwaway
+`mongo:7`, seeded with `--fixtures` and pointed at by `SOCKETS_URI` and `SOCKETS_DB`, as §9's
+reader had.
