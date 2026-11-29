@@ -11,7 +11,13 @@
 //! every [`USER_SOCKET_PING_EVERY`] (#4600), and the read loop
 //! (`crates/api/src/ws/handler.rs`) ends a connection that has delivered no
 //! frame for [`USER_SOCKET_SILENT_PERIODS`] of them.
+//!
+//! #4675 — an agent socket (`crates/modules/fleet/src/socket.rs`) runs the same
+//! writer with no Ping period, a queue that drops a message that does not fit
+//! ([`WsSender::dropping`]) and a send deadline that grows with the frame
+//! ([`SendDeadline::scaled`]).
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -107,6 +113,44 @@ pub fn send_deadline(rc: &roomler_ai_config::RcSettings) -> Duration {
         .unwrap_or(USER_SOCKET_SEND_DEADLINE)
 }
 
+/// #4675 — how long one write may take ([`write_side`]). A fixed deadline
+/// gives every frame its base, as a user socket's does. A scaled one adds the
+/// time the frame's bytes take at its floor rate, so a large frame gets the
+/// time a slow link needs to carry it, and a small one gets the base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendDeadline {
+    base: Duration,
+    floor_bytes_per_sec: Option<NonZeroU32>,
+}
+
+impl SendDeadline {
+    /// `base` for every frame.
+    pub const fn fixed(base: Duration) -> Self {
+        Self {
+            base,
+            floor_bytes_per_sec: None,
+        }
+    }
+
+    /// `base`, plus a frame's bytes at `floor_bytes_per_sec`.
+    pub const fn scaled(base: Duration, floor_bytes_per_sec: NonZeroU32) -> Self {
+        Self {
+            base,
+            floor_bytes_per_sec: Some(floor_bytes_per_sec),
+        }
+    }
+
+    /// The deadline for one write of a frame of `len` bytes.
+    pub fn for_len(&self, len: usize) -> Duration {
+        let Some(floor) = self.floor_bytes_per_sec else {
+            return self.base;
+        };
+        let millis =
+            u64::try_from(len).unwrap_or(u64::MAX).saturating_mul(1000) / u64::from(floor.get());
+        self.base.saturating_add(Duration::from_millis(millis))
+    }
+}
+
 /// The connection is live.
 const LIVE: u8 = 0;
 /// A delivery found the queue full: the connection ends.
@@ -120,6 +164,9 @@ struct Shared {
     bytes: AtomicUsize,
     /// [`USER_SOCKET_QUEUE_BYTES`], or a test's.
     max_bytes: usize,
+    /// A message that does not fit is dropped and the connection stays
+    /// ([`WsSender::dropping`]); otherwise it ends the connection.
+    drops: bool,
     /// [`LIVE`], then [`FULL`] or [`ENDED`]: set once, by the first end.
     state: AtomicU8,
     /// Wakes the writer for that end.
@@ -149,6 +196,10 @@ pub enum Queued {
     /// The queue was full: this message ended the connection, and was not
     /// queued.
     Full,
+    /// #4675 — the queue was full, on a queue that drops
+    /// ([`WsSender::dropping`]): this message was not queued, and the
+    /// connection stays.
+    Dropped,
     /// The connection has ended, or is ending: the message was not queued.
     Ended,
 }
@@ -177,10 +228,23 @@ impl WsSender {
     /// [`WsSender::new`], with a queue of `messages` and `bytes`: the tests'
     /// small ones.
     pub fn with_limits(messages: usize, bytes: usize) -> (Self, Queue) {
+        Self::make(messages, bytes, false)
+    }
+
+    /// #4675 — a connection's handle, and a queue of `messages` and `bytes`
+    /// that drops a message that does not fit ([`Queued::Dropped`]) and keeps
+    /// the connection, as a bounded channel's `try_send` does. An empty queue
+    /// still takes one message of any size. The agent socket's.
+    pub fn dropping(messages: usize, bytes: usize) -> (Self, Queue) {
+        Self::make(messages, bytes, true)
+    }
+
+    fn make(messages: usize, bytes: usize, drops: bool) -> (Self, Queue) {
         let (tx, rx) = mpsc::channel(messages);
         let shared = Arc::new(Shared {
             bytes: AtomicUsize::new(0),
             max_bytes: bytes,
+            drops,
             state: AtomicU8::new(LIVE),
             end: Notify::new(),
         });
@@ -196,7 +260,9 @@ impl WsSender {
     /// Put `msg` on the connection's queue, and return. A queue that holds
     /// [`USER_SOCKET_QUEUE`] messages, or would hold more than its bytes with
     /// this one, ends the connection: the message is not queued, and the
-    /// writer ends at once, with [`WriteEnd::Full`].
+    /// writer ends at once, with [`WriteEnd::Full`]. On a queue that drops
+    /// ([`WsSender::dropping`]) the message is not queued either, and the
+    /// connection stays ([`Queued::Dropped`]).
     pub fn send(&self, msg: Message) -> Queued {
         if self.shared.state.load(Ordering::Acquire) != LIVE {
             return Queued::Ended;
@@ -205,18 +271,28 @@ impl WsSender {
         let held = self.shared.bytes.fetch_add(len, Ordering::AcqRel);
         if held > 0 && held + len > self.shared.max_bytes {
             self.shared.bytes.fetch_sub(len, Ordering::AcqRel);
-            return self.end_with(FULL);
+            return self.full();
         }
         match self.queue.try_send(msg) {
             Ok(()) => Queued::Yes,
             Err(e) => {
                 self.shared.bytes.fetch_sub(len, Ordering::AcqRel);
                 match e {
-                    TrySendError::Full(_) => self.end_with(FULL),
+                    TrySendError::Full(_) => self.full(),
                     // The writer has ended.
                     TrySendError::Closed(_) => Queued::Ended,
                 }
             }
+        }
+    }
+
+    /// A message that found the queue full: dropped on a queue that drops,
+    /// the connection's end on any other.
+    fn full(&self) -> Queued {
+        if self.shared.drops {
+            Queued::Dropped
+        } else {
+            self.end_with(FULL)
         }
     }
 
@@ -281,33 +357,37 @@ fn weight(msg: &Message) -> usize {
     }
 }
 
-/// #4657 — the one writer of a user socket, which owns its sink. It writes the
-/// queue's messages in order, and the server's Ping every `ping_every`
-/// (#4600). Each write completes within `deadline`, or the writer ends with
-/// [`WriteEnd::Lost`]; an end ([`WsSender::send`] on a full queue,
-/// [`WsSender::end`]) ends it at once, a write in progress given up. The read
-/// loop selects on this task, so any end of it ends the connection.
+/// #4657 — the one writer of a socket, which owns its sink. It writes the
+/// queue's messages in order, and with a period, the server's Ping every
+/// `ping_every` (#4600); with none, no Ping (#4675). Each write completes
+/// within `deadline`'s time for its frame ([`SendDeadline::for_len`]), or the
+/// writer ends with [`WriteEnd::Lost`]; an end ([`WsSender::send`] on a full
+/// queue that does not drop, [`WsSender::end`]) ends it at once, a write in
+/// progress given up. The read loop selects on this task, so any end of it
+/// ends the connection.
 pub async fn write_side<S>(
     mut sink: S,
     mut queue: Queue,
-    ping_every: Duration,
-    deadline: Duration,
+    ping_every: Option<Duration>,
+    deadline: SendDeadline,
 ) -> WriteEnd
 where
     S: Sink<Message> + Unpin,
 {
     // The first Ping one period in, then one each period; a period that ends
     // during a write sends its Ping once the write is done.
-    let first = tokio::time::Instant::now() + ping_every;
-    let mut tick = tokio::time::interval_at(first, ping_every);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick = ping_every.map(|every| {
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick
+    });
     loop {
         let frame = tokio::select! {
             // The end first: what is still queued is given up with it. Then
             // the Ping, which goes out each period however much is queued.
             biased;
             () = queue.shared.end.notified() => return queue.end(),
-            _ = tick.tick() => Message::Ping(axum::body::Bytes::new()),
+            () = next_ping(&mut tick) => Message::Ping(axum::body::Bytes::new()),
             msg = queue.queue.recv() => match msg {
                 Some(msg) => {
                     queue.shared.bytes.fetch_sub(weight(&msg), Ordering::AcqRel);
@@ -316,16 +396,27 @@ where
                 None => return WriteEnd::QueueClosed,
             },
         };
+        let within = deadline.for_len(weight(&frame));
         tokio::select! {
             // The end gives up a write in progress.
             biased;
             () = queue.shared.end.notified() => return queue.end(),
-            written = tokio::time::timeout(deadline, sink.send(frame)) => match written {
+            written = tokio::time::timeout(within, sink.send(frame)) => match written {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => return WriteEnd::Lost { timed_out: false },
                 Err(_) => return WriteEnd::Lost { timed_out: true },
             },
         }
+    }
+}
+
+/// The end of `tick`'s next period, or never, with no period.
+async fn next_ping(tick: &mut Option<tokio::time::Interval>) {
+    match tick {
+        Some(tick) => {
+            tick.tick().await;
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -357,6 +448,11 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(5);
     /// A period or a deadline no cell reaches.
     const HOUR: Duration = Duration::from_secs(3600);
+
+    /// The same deadline for every frame.
+    fn fixed(deadline: Duration) -> SendDeadline {
+        SendDeadline::fixed(deadline)
+    }
 
     /// A sink whose writes never complete.
     struct NeverWrites;
@@ -435,7 +531,7 @@ mod tests {
     async fn a_write_that_does_not_complete_within_the_deadline_ends_the_connection() {
         let (sender, queue) = WsSender::new();
         let started = Instant::now();
-        let writer = tokio::spawn(write_side(NeverWrites, queue, HOUR, BOUND));
+        let writer = tokio::spawn(write_side(NeverWrites, queue, Some(HOUR), fixed(BOUND)));
         assert_eq!(sender.send(text(0)), Queued::Yes);
 
         let ended = timeout(BOUND + SLACK, writer)
@@ -457,7 +553,7 @@ mod tests {
         let (sink, written) = futures::channel::mpsc::unbounded::<Message>();
         drop(written);
         let (sender, queue) = WsSender::new();
-        let writer = tokio::spawn(write_side(sink, queue, HOUR, HOUR));
+        let writer = tokio::spawn(write_side(sink, queue, Some(HOUR), fixed(HOUR)));
         assert_eq!(sender.send(text(0)), Queued::Yes);
 
         let ended = timeout(WAIT, writer)
@@ -475,7 +571,7 @@ mod tests {
 
         let ended = timeout(
             2 * BOUND + SLACK,
-            write_side(NeverWrites, queue, BOUND, BOUND),
+            write_side(NeverWrites, queue, Some(BOUND), fixed(BOUND)),
         )
         .await
         .expect("the writer ends within the period and the deadline");
@@ -495,7 +591,7 @@ mod tests {
         let (_sender, queue) = WsSender::new();
         let period = BOUND / 2;
         let started = Instant::now();
-        let writer = tokio::spawn(write_side(sink, queue, period, HOUR));
+        let writer = tokio::spawn(write_side(sink, queue, Some(period), fixed(HOUR)));
 
         for k in 1..=5u32 {
             let frame = timeout(period + SLACK, written.next())
@@ -512,6 +608,150 @@ mod tests {
         writer.abort();
     }
 
+    /// #4675 — with no Ping period the writer sends no Ping: over six of the
+    /// other cells' periods it writes the queue's messages, in order, and
+    /// nothing else.
+    #[tokio::test]
+    async fn the_writer_sends_no_ping_without_a_period() {
+        let (sink, written) = futures::channel::mpsc::unbounded::<Message>();
+        let (sender, queue) = WsSender::new();
+        let writer = tokio::spawn(write_side(sink, queue, None, fixed(HOUR)));
+        let period = BOUND / 2;
+        let mut sent = Vec::new();
+        let started = Instant::now();
+        while started.elapsed() < 6 * period {
+            let msg = text(sent.len());
+            sent.push(msg.clone());
+            assert_eq!(sender.send(msg), Queued::Yes);
+            tokio::time::sleep(period / 5).await;
+        }
+        taken(&sender).await;
+        drop(sender);
+
+        let ended = timeout(WAIT, writer)
+            .await
+            .expect("the writer ends with its last handle")
+            .unwrap();
+        assert_eq!(ended, WriteEnd::QueueClosed);
+        let frames: Vec<Message> = written.collect().await;
+        assert_eq!(frames, sent, "the queue's messages, in order, and no Ping");
+    }
+
+    /// #4675 — a fixed deadline gives every frame its base, whatever its
+    /// size: a write of a large frame that does not complete ends the
+    /// connection at the base.
+    #[tokio::test]
+    async fn a_fixed_deadline_gives_every_frame_its_base() {
+        let deadline = fixed(BOUND);
+        for len in [0, 1, 1 << 20, usize::MAX] {
+            assert_eq!(deadline.for_len(len), BOUND, "{len} bytes");
+        }
+        let (sender, queue) = WsSender::new();
+        let started = Instant::now();
+        let writer = tokio::spawn(write_side(NeverWrites, queue, None, deadline));
+        assert_eq!(sender.send(sized(1 << 20)), Queued::Yes);
+
+        let ended = timeout(BOUND + SLACK, writer)
+            .await
+            .expect("the writer ends at the base")
+            .unwrap();
+
+        assert_eq!(ended, WriteEnd::Lost { timed_out: true });
+        assert!(started.elapsed() >= BOUND, "the write had its deadline");
+    }
+
+    /// #4675 — a scaled deadline gives a frame its base plus the time its
+    /// bytes take at the floor: a small frame gets the base, and a large one
+    /// more.
+    #[tokio::test]
+    async fn a_scaled_deadline_gives_a_large_frame_more_time_and_a_small_frame_the_base() {
+        // 1,000 bytes a second.
+        let deadline = SendDeadline::scaled(BOUND, NonZeroU32::new(1000).unwrap());
+        assert_eq!(deadline.for_len(0), BOUND);
+        assert_eq!(deadline.for_len(1), BOUND + Duration::from_millis(1));
+        assert_eq!(deadline.for_len(3000), BOUND + Duration::from_secs(3));
+        assert!(deadline.for_len(usize::MAX) > BOUND + HOUR);
+
+        // A small frame's write that does not complete ends at the base.
+        let (sender, queue) = WsSender::new();
+        let started = Instant::now();
+        let writer = tokio::spawn(write_side(NeverWrites, queue, None, deadline));
+        assert_eq!(sender.send(sized(1)), Queued::Yes);
+        let ended = timeout(BOUND + SLACK, writer)
+            .await
+            .expect("a small frame's write ends at the base")
+            .unwrap();
+        assert_eq!(ended, WriteEnd::Lost { timed_out: true });
+        assert!(started.elapsed() >= BOUND, "the write had its deadline");
+
+        // A frame of 600 bytes gets 600 ms on top.
+        let longer = BOUND + Duration::from_millis(600);
+        let (sender, queue) = WsSender::new();
+        let started = Instant::now();
+        let writer = tokio::spawn(write_side(NeverWrites, queue, None, deadline));
+        assert_eq!(sender.send(sized(600)), Queued::Yes);
+        let ended = timeout(longer + SLACK, writer)
+            .await
+            .expect("a large frame's write ends at its deadline")
+            .unwrap();
+        assert_eq!(ended, WriteEnd::Lost { timed_out: true });
+        assert!(
+            started.elapsed() >= longer,
+            "the large frame had the base and its bytes' time: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #4675 — a queue that drops, of two, behind a write that never
+    /// completes: the writer takes the first message, and two more fill the
+    /// queue. Every later one is dropped and the connection stays: the writer
+    /// is still in its write, and the server's end still ends it.
+    #[tokio::test]
+    async fn a_full_queue_that_drops_keeps_the_connection() {
+        let (sender, queue) = WsSender::dropping(2, USER_SOCKET_QUEUE_BYTES);
+        let writer = tokio::spawn(write_side(NeverWrites, queue, None, fixed(HOUR)));
+        assert_eq!(sender.send(text(0)), Queued::Yes);
+        taken(&sender).await;
+        assert_eq!(sender.send(text(1)), Queued::Yes);
+        assert_eq!(sender.send(text(2)), Queued::Yes);
+
+        for n in 3..10 {
+            assert_eq!(sender.send(text(n)), Queued::Dropped, "message {n}");
+        }
+        tokio::task::yield_now().await;
+        assert!(!writer.is_finished(), "the connection stays");
+
+        sender.end();
+        let ended = timeout(SLACK, writer)
+            .await
+            .expect("the server's end ends the writer at once")
+            .unwrap();
+        assert_eq!(ended, WriteEnd::Ended);
+    }
+
+    /// #4675 — a queue that drops, of 100 bytes, behind a write that never
+    /// completes: an empty queue takes a message of any size, and a message
+    /// that would take the queue past its bytes is dropped, the connection
+    /// staying.
+    #[tokio::test]
+    async fn a_queue_that_drops_keeps_its_bytes_and_an_empty_one_takes_any_size() {
+        let (sender, queue) = WsSender::dropping(64, 100);
+        let writer = tokio::spawn(write_side(NeverWrites, queue, None, fixed(HOUR)));
+        assert_eq!(
+            sender.send(sized(1000)),
+            Queued::Yes,
+            "any size, when empty"
+        );
+        taken(&sender).await;
+        assert_eq!(sender.send(sized(60)), Queued::Yes);
+        assert_eq!(sender.send(sized(40)), Queued::Yes);
+
+        assert_eq!(sender.send(sized(1)), Queued::Dropped);
+        tokio::task::yield_now().await;
+        assert!(!writer.is_finished(), "the connection stays");
+        writer.abort();
+    }
+
     /// A queue of two, and a writer whose write never completes: it takes the
     /// first message and holds it, and two more fill the queue. The next one
     /// ends the connection at once, its writer's write given up, and every
@@ -519,7 +759,7 @@ mod tests {
     #[tokio::test]
     async fn a_full_queue_ends_the_connection_once() {
         let (sender, queue) = WsSender::with_limits(2, USER_SOCKET_QUEUE_BYTES);
-        let writer = tokio::spawn(write_side(NeverWrites, queue, HOUR, HOUR));
+        let writer = tokio::spawn(write_side(NeverWrites, queue, Some(HOUR), fixed(HOUR)));
         assert_eq!(sender.send(text(0)), Queued::Yes);
         taken(&sender).await;
         assert_eq!(sender.send(text(1)), Queued::Yes);
@@ -545,7 +785,7 @@ mod tests {
     #[tokio::test]
     async fn a_queue_past_its_bytes_ends_the_connection_once() {
         let (sender, queue) = WsSender::with_limits(64, 100);
-        let writer = tokio::spawn(write_side(NeverWrites, queue, HOUR, HOUR));
+        let writer = tokio::spawn(write_side(NeverWrites, queue, Some(HOUR), fixed(HOUR)));
         assert_eq!(sender.send(sized(80)), Queued::Yes);
         taken(&sender).await;
         assert_eq!(sender.send(sized(60)), Queued::Yes);
@@ -570,7 +810,7 @@ mod tests {
     async fn an_empty_queue_takes_a_message_of_any_size() {
         let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
         let (sender, queue) = WsSender::with_limits(64, 100);
-        let writer = tokio::spawn(write_side(sink, queue, HOUR, HOUR));
+        let writer = tokio::spawn(write_side(sink, queue, Some(HOUR), fixed(HOUR)));
         for _ in 0..3 {
             assert_eq!(sender.send(sized(1000)), Queued::Yes);
             let frame = timeout(WAIT, written.next())
@@ -590,7 +830,7 @@ mod tests {
     async fn a_healthy_writer_is_never_ended_early() {
         let (sink, written) = futures::channel::mpsc::unbounded::<Message>();
         let (sender, queue) = WsSender::new();
-        let writer = tokio::spawn(write_side(sink, queue, BOUND / 2, BOUND));
+        let writer = tokio::spawn(write_side(sink, queue, Some(BOUND / 2), fixed(BOUND)));
         let mut sent = Vec::new();
         let started = Instant::now();
         while started.elapsed() < 6 * BOUND {
@@ -623,7 +863,7 @@ mod tests {
     #[tokio::test]
     async fn the_servers_end_ends_the_writer_at_once() {
         let (sender, queue) = WsSender::new();
-        let writer = tokio::spawn(write_side(NeverWrites, queue, HOUR, HOUR));
+        let writer = tokio::spawn(write_side(NeverWrites, queue, Some(HOUR), fixed(HOUR)));
         assert_eq!(sender.send(text(0)), Queued::Yes);
         taken(&sender).await;
 
@@ -642,7 +882,7 @@ mod tests {
     #[tokio::test]
     async fn end_writer_ends_a_writer_and_aborts_one_that_does_not_end() {
         let (sender, queue) = WsSender::new();
-        let writer = tokio::spawn(write_side(NeverWrites, queue, HOUR, HOUR));
+        let writer = tokio::spawn(write_side(NeverWrites, queue, Some(HOUR), fixed(HOUR)));
         assert_eq!(sender.send(text(0)), Queued::Yes);
         taken(&sender).await;
         let ended = timeout(SLACK, end_writer(&sender, writer))
