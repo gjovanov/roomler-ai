@@ -104,8 +104,8 @@ session's TURN allocation and data channel go with the flow.
 
 **How a flow names its route.** Each flow a pass creates carries a `RouteTag` in the
 hub's per-flow record: the descriptor it was built from and the route's generation at
-the time ([`client_mgr.rs:155`](../agents/roomlerd/src/tunnel/client_mgr.rs), set by
-`create_route_flow` `:483`, read back by `flow_routes` `:507`). The tag is not on the
+the time ([`client_mgr.rs:163`](../agents/roomlerd/src/tunnel/client_mgr.rs), set by
+`create_route_flow` `:502`, read back by `flow_routes` `:526`). The tag is not on the
 wire: `roomler flows` and `route ls` read as before.
 
 **What the port-holder line says.** Once a route has been refused its port for two
@@ -645,7 +645,7 @@ only: that loop exits, and nothing above it hears. Every field case had the link
 
 Nor the viewer's two tasks: they were not named, since tokio's task dump runs on Linux only.
 The agent answers in these tests, as it does a browser, and its peer never kept them. As a
-tunnel client the daemon offers too (`crates/tunnel-core/src/driver.rs:1172`), a role these
+tunnel client the daemon offers too (`crates/tunnel-core/src/driver.rs:1190`), a role these
 tests do not give it.
 
 ### ⚠️ A send cut short leaves its stream whole (#3755)
@@ -698,7 +698,7 @@ idle warning (`agents/roomlerd/src/session_idle.rs:465`) and the session's `rc:e
 (`agents/roomlerd/src/session_table.rs:362`) each have a 2 s budget. Other sends race the
 session's end in a `select!` or die with an aborted pump. A tunnel flow's cancel cuts its
 write on a `tunnel-N` channel, and the eight channels are shared by every flow of the tunnel,
-round-robin (`crates/tunnel-core/src/driver.rs:628`), so one cut flow stalled the flows that
+round-robin (`crates/tunnel-core/src/driver.rs:635`), so one cut flow stalled the flows that
 shared its channel. Each of those cuts loses a message only while the queue is full, which is
 what a congested or dying path makes.
 
@@ -1076,7 +1076,7 @@ the next dial is held until the wake either way (`agents/roomlerd/src/signaling.
 and after it the dial does not stand behind the closes that are left.
 
 ⚠️ **A task is what starts a close.** `AgentTunnelPeer::close`
-(`agents/roomlerd/src/tunnel/peer.rs:340`) does nothing until it is polled: it cancels
+(`agents/roomlerd/src/tunnel/peer.rs:346`) does nothing until it is polled: it cancels
 the flows and spawns the peer connection's close at its first poll
 (`agents/roomlerd/src/peer_close.rs:98`). "Not waiting" must never be written as
 "dropping the future". An idle flow ends only when `close` cancels it (#2129), so a peer
@@ -1090,7 +1090,7 @@ there.** The reap channel of #1754 is one per org loop
 gap is not lost. With the closes off the loop, the report of a peer the sweep closed can
 arrive after the next connection started. No map there holds its session, so the reap
 arm reads "already gone" (`agents/roomlerd/src/signaling.rs:3128`). That rests on one
-fact: a tunnel client offers a session id once (`crates/tunnel-core/src/driver.rs:1173`).
+fact: a tunnel client offers a session id once (`crates/tunnel-core/src/driver.rs:1191`).
 
 **What this does not change.** A remote-control session that cannot be kept at a
 connection's end still closes inside the loop, within the same budget. That is FR-138's
@@ -1143,8 +1143,8 @@ Where it fires:
 
 | End | Trigger | Where |
 |---|---|---|
-| exit | `AgentTunnelPeer::close` — the one method every real teardown reaches: the `rc:tunnel.terminate` arm, the #1754 reap, and the WS-disconnect sweep (`close_all_tunnel_peers`) | [`peer.rs:348`](../agents/roomlerd/src/tunnel/peer.rs), the handle passed to the flow at [`acceptor.rs:186`](../agents/roomlerd/src/tunnel/acceptor.rs) |
-| client | the DC carrier being dropped (`kill_flow`, the session dying, a re-upgrade drain reaching zero, the standalone CLI's session end) — a `CancelOnDrop` in `Plane::Dc` fires it from `Drop` | [`driver.rs:486`](../crates/tunnel-core/src/driver.rs) · installed at `driver.rs:1269` |
+| exit | `AgentTunnelPeer::close` — the one method every real teardown reaches: the `rc:tunnel.terminate` arm, the #1754 reap, and the WS-disconnect sweep (`close_all_tunnel_peers`) | [`peer.rs:354`](../agents/roomlerd/src/tunnel/peer.rs), the handle passed to the flow at [`acceptor.rs:186`](../agents/roomlerd/src/tunnel/acceptor.rs) |
+| client | the DC carrier being dropped (`kill_flow`, the session dying, a re-upgrade drain reaching zero, the standalone CLI's session end) — a `CancelOnDrop` in `Plane::Dc` fires it from `Drop` | [`driver.rs:493`](../crates/tunnel-core/src/driver.rs) · installed at `driver.rs:1287` |
 
 ⚠️ **The exclusion is `close`, not the loop exit.** The cancel is tied to
 `AgentTunnelPeer::close`, so a peer that is **kept** — never closed, e.g. one
@@ -1400,12 +1400,12 @@ established beside the first, promoted, the first drained.
 
 | Piece | What it is | Where |
 |---|---|---|
-| `establish_tunnel_session` | everything a session did up to (not including) its bind — hello/open, the transport handshake, the DC pool open or the QUIC connection authenticated, the dispatcher task, the keepalive, the #1754 terminate guard — returning `Establishment::Established(carrier)`, or the same `QuicSetupFailed` soft-fall the ladder always keyed on | [`driver.rs:955`](../crates/tunnel-core/src/driver.rs) |
-| `Carrier` | **one type for both transports** — they differ only in the plane they pump on, everything else (sink, session id, target, reply registry, the P7 backstop, the dispatcher, the guard) is the same object. `carry(tcp, peer_addr)` spawns exactly the per-connection task the accept loop used to; `active()` counts connections in flight; `dead()` is the accept loop's old exit arms (the dispatcher exited · the P7 backstop tripped · QUIC `conn.closed()`), sending the same `io_error` terminate the loops sent; **dropping it is the old end of the session function** — dispatcher aborted, peer closed, terminate sent | [`driver.rs:445`](../crates/tunnel-core/src/driver.rs) · `carry` `:606` · `dead` `:770` |
+| `establish_tunnel_session` | everything a session did up to (not including) its bind — hello/open, the transport handshake, the DC pool open or the QUIC connection authenticated, the dispatcher task, the keepalive, the #1754 terminate guard — returning `Establishment::Established(carrier)`, or the same `QuicSetupFailed` soft-fall the ladder always keyed on | [`driver.rs:962`](../crates/tunnel-core/src/driver.rs) |
+| `Carrier` | **one type for both transports** — they differ only in the plane they pump on, everything else (sink, session id, target, reply registry, the P7 backstop, the dispatcher, the guard) is the same object. `carry(tcp, peer_addr)` spawns exactly the per-connection task the accept loop used to; `active()` counts connections in flight; `dead()` is the accept loop's old exit arms (the dispatcher exited · the P7 backstop tripped · QUIC `conn.closed()`), sending the same `io_error` terminate the loops sent; **dropping it is the old end of the session function** — dispatcher aborted, peer closed, terminate sent | [`driver.rs:452`](../crates/tunnel-core/src/driver.rs) · `carry` `:613` · `dead` `:777` |
 | `FlowListener` | the flow's port: bound **once**, an accept task hands each connection to the current carrier — or **holds** it while there is none — under one lock, so "no carrier ⇒ hold" and "install ⇒ drain the hold" cannot interleave to strand one, and (#1816) the hand-off itself — `carry`, which counts the connection — runs under that lock too, so it cannot interleave with a promotion's swap | [`flow_listener.rs:90`](../crates/tunnel-core/src/flow_listener.rs) · `install` `:150` · `offer` `:197` |
 | `HoldPolicy` | the hold's bounds: at most **64** connections, each for at most **30 s**; past either bound the connection is **closed** (the client sees EOF), never refused | [`flow_listener.rs:67`](../crates/tunnel-core/src/flow_listener.rs) |
-| the daemon's flow | binds once when its supervisor starts (a failed bind retries on the same ladder a failed session did), runs the transport ladder to a carrier, installs it, waits for `dead()`, clears, backs off — the port bound throughout | [`client_mgr.rs:1391`](../agents/roomlerd/src/tunnel/client_mgr.rs) `run_flow_supervisor` · `:1553` `run_flow_cycle` |
-| the standalone CLI | `run_tunnel_session` composes establish + a private accept loop with a per-session bind, so `roomler forward` / `socks5` behave exactly as before | [`driver.rs:893`](../crates/tunnel-core/src/driver.rs) |
+| the daemon's flow | binds once when its supervisor starts (a failed bind retries on the same ladder a failed session did), runs the transport ladder to a carrier, installs it, waits for `dead()`, clears, backs off — the port bound throughout | [`client_mgr.rs:1410`](../agents/roomlerd/src/tunnel/client_mgr.rs) `run_flow_supervisor` · `:1572` `run_flow_cycle` |
+| the standalone CLI | `run_tunnel_session` composes establish + a private accept loop with a per-session bind, so `roomler forward` / `socks5` behave exactly as before | [`driver.rs:900`](../crates/tunnel-core/src/driver.rs) |
 
 **A quic-v1 session ends with the control socket it was opened over** (#4501, FR-158
 P1b). When the daemon's control WS drops, its `SinkGuard` ends every flow's quic-v1
@@ -1436,7 +1436,7 @@ sequenceDiagram
 
 ⚠️ **`Up` still means "it serves", not "it is bound".** The flow's port is bound
 before any session exists, so #1685's rule had to move one step: `FlowLive::mark_listening`
-([`client_mgr.rs:228`](../agents/roomlerd/src/tunnel/client_mgr.rs)) now fires when a
+([`client_mgr.rs:236`](../agents/roomlerd/src/tunnel/client_mgr.rs)) now fires when a
 carrier is **installed** — the same call that hands it the held connections — not from a
 bind hook. A route to an offline node reads `backoff` exactly as before; a held connection
 is not a serving route. (`SessionParams::on_listening` stays for `run_tunnel_session`'s
@@ -1454,7 +1454,7 @@ open's 15 s and the ready's 30 s are caps a healthy exit cuts to 1–5 s) and is
 client timeout worth waiting out. Both are constants in P1, not config.
 
 ⚠️ **Nothing about #1754 moved.** The terminate guard is created at the same point
-([`driver.rs:1056`](../crates/tunnel-core/src/driver.rs), the moment the session id is
+([`driver.rs:1063`](../crates/tunnel-core/src/driver.rs), the moment the session id is
 known) and *moves into the carrier*, so an early `?`, a `QuicSetupFailed` soft-fall, the
 carrier's drop and the `kill_flow` abort all still tell the exit, and `kill_flow`'s
 synchronous fast path is unchanged. A killed flow drops its listener — the accept task is
@@ -1512,7 +1512,7 @@ sequenceDiagram
 ```
 
 The schedule (a pure [`ReupgradeBackoff`](../agents/roomlerd/src/tunnel/client_mgr.rs) ·
-[`client_mgr.rs:962`], mapped to deadlines by [`ProbeTimer`] `:999`), reset on a netwatch
+[`client_mgr.rs:981`], mapped to deadlines by [`ProbeTimer`] `:1018`), reset on a netwatch
 **Major** and after a **promotion**, at most **one candidate per flow** in flight:
 
 | Failed probes | Next probe after |
@@ -1525,15 +1525,15 @@ The schedule (a pure [`ReupgradeBackoff`](../agents/roomlerd/src/tunnel/client_m
 
 | Piece | What it is | Where |
 |---|---|---|
-| the probe gate | `auto` flow **and** kill switch on (`reupgrade_active`); a pinned transport never probes | [`client_mgr.rs:1042`](../agents/roomlerd/src/tunnel/client_mgr.rs) · ranking `better_transports` `:1062` |
-| the candidate | a background task that runs the restricted ladder — only transports **better** than the active one, best first — over the shared agent WS, into a throwaway `FlowLive` so a failed/aborted probe never touches the live route's demux | [`spawn_candidate` `:1262`](../agents/roomlerd/src/tunnel/client_mgr.rs) · `establish_candidate` `:1299` · `CandidateGuard` `:1226` |
-| promotion | `listener.install(candidate)` (new connections → candidate, atomically) + `FlowLive.transport`/`session_id` updated + one info line; the old carrier becomes draining | [`run_flow_cycle` `:1553`](../agents/roomlerd/src/tunnel/client_mgr.rs) |
-| the drain | the old carrier keeps its established connections until `active()` hits 0 (or it dies), then is dropped → terminate → the exit frees its peer, and its demux entry is reaped — both from a guard, so an aborted reaper ends the same way | [`drain_carrier` `:1189`](../agents/roomlerd/src/tunnel/client_mgr.rs) · `DrainGuard` `:1160` · `spawn_drain` `:1217` · [`Carrier::drained`](../crates/tunnel-core/src/driver.rs) `driver.rs:586` |
+| the probe gate | `auto` flow **and** kill switch on (`reupgrade_active`); a pinned transport never probes | [`client_mgr.rs:1061`](../agents/roomlerd/src/tunnel/client_mgr.rs) · ranking `better_transports` `:1081` |
+| the candidate | a background task that runs the restricted ladder — only transports **better** than the active one, best first — over the shared agent WS, into a throwaway `FlowLive` so a failed/aborted probe never touches the live route's demux | [`spawn_candidate` `:1281`](../agents/roomlerd/src/tunnel/client_mgr.rs) · `establish_candidate` `:1318` · `CandidateGuard` `:1245` |
+| promotion | `listener.install(candidate)` (new connections → candidate, atomically) + `FlowLive.transport`/`session_id` updated + one info line; the old carrier becomes draining | [`run_flow_cycle` `:1572`](../agents/roomlerd/src/tunnel/client_mgr.rs) |
+| the drain | the old carrier keeps its established connections until `active()` hits 0 (or it dies), then is dropped → terminate → the exit frees its peer, and its demux entry is reaped — both from a guard, so an aborted reaper ends the same way | [`drain_carrier` `:1208`](../agents/roomlerd/src/tunnel/client_mgr.rs) · `DrainGuard` `:1179` · `spawn_drain` `:1236` · [`Carrier::drained`](../crates/tunnel-core/src/driver.rs) `driver.rs:593` |
 
 ⚠️ **A draining connection is NEVER cut, and there is no maximum drain time.** An RDP
 session that lives for hours keeps its old carrier for hours. The old carrier is dropped
 only when its own `active()` reaches 0 — signalled by a `Notify` the RAII in-flight
-counter fires on the last decrement ([`Carrier::drained`], `driver.rs:586`), not by any
+counter fires on the last decrement ([`Carrier::drained`], `driver.rs:593`), not by any
 timer. Cutting it would defeat the whole point.
 
 ⚠️ **A draining carrier's end runs on every exit of its reaper — abort included**

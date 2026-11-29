@@ -345,7 +345,7 @@ shipped in `0.4.190`: an older agent says no goodbye, and an older CLI has no
 | `devices_tests` (`roomler-cli`), `devicePresence.spec.ts` (UI) | what `roomler devices`, `roomler status` and the dashboard print |
 | [`sleep_announce_tests.rs:104`](../crates/tests/src/sleep_announce_tests.rs#L104) | the server's half through the real socket: the goodbye ends the connection at once, the agent row, the grid and the presence event carry the reason, the next hello erases it |
 | [`sleep_announce_tests.rs:213`](../crates/tests/src/sleep_announce_tests.rs#L213) | only the connection that said hello can mark the device asleep |
-| [`sleep_announce_agent.rs:165`](../crates/tests/tests/sleep_announce_agent.rs#L165) | the agent's half: the real signalling loop says goodbye, does not redial during the sleep, comes back at the wake, and then reads plain offline after a stop. Its own test binary, because the announcement is process-wide |
+| [`sleep_announce_agent.rs:168`](../crates/tests/tests/sleep_announce_agent.rs#L168) | the agent's half: the real signalling loop says goodbye, does not redial during the sleep, comes back at the wake, and then reads plain offline after a stop. Its own test binary, because the announcement is process-wide |
 
 ### 3.8 Seen in the field
 

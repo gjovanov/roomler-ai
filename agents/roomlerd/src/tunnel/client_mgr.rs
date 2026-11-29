@@ -62,6 +62,7 @@ use tunnel_core::flow_listener::{FlowListener, HoldPolicy};
 use tunnel_core::forward::SessionThroughput;
 use tunnel_core::localapi::{FlowInfo, FlowKind, RouteDescriptor};
 use tunnel_core::signaling_link::{TunnelSignalingSink, TunnelSignalingSource};
+use tunnel_core::transport::webrtc_dc::Gather;
 use tunnel_core::transport::{TRANSPORT_QUIC_DERP_V1, TRANSPORT_QUIC_V1, TRANSPORT_WEBRTC_DC_V1};
 
 /// Per-session control-channel buffer. Sized to absorb an ICE-trickle burst at
@@ -123,6 +124,13 @@ struct HubInner {
     /// Monotonic source for flow ids + open nonces (unique, deterministic — no
     /// RNG needed: a flow id is unique, and `nonce = <flow-id>.<attempt>`).
     seq: AtomicU64,
+    /// #4631 — where the peer of every `webrtc-dc-v1` session this hub's flows
+    /// open gathers its host candidates: on every interface, production's
+    /// value, which [`TunnelClientHub::new`] writes out. On loopback only when
+    /// a test builds the hub through [`TunnelClientHub::new_with`] (#4500,
+    /// docs/testing.md, "How tests bind"). Set once, at construction; nothing
+    /// reads it from the environment, the config or the wire.
+    gather: Gather,
 }
 
 /// A registered flow: the supervisor's abort handle + the immutable display
@@ -285,8 +293,18 @@ fn status_word(s: FlowStatus) -> &'static str {
 
 impl TunnelClientHub {
     /// Build an idle hub. The sink starts `None`; the signaling loop publishes
-    /// it on connect via [`TunnelClientHub::publish_sink`].
+    /// it on connect via [`TunnelClientHub::publish_sink`]. Its flows' peers
+    /// gather on every interface: production's hub.
     pub fn new(client_version: String) -> Self {
+        Self::new_with(client_version, Gather::AllInterfaces)
+    }
+
+    /// #4631 — [`Self::new`], with its flows' peers gathering where `gather`
+    /// says. A test in another crate passes [`Gather::LoopbackOnly`] (#4500);
+    /// production never calls it, so a daemon's flows gather on every
+    /// interface. In this crate's own tests they gather on loopback whatever
+    /// was passed (`test_net::gather`).
+    pub fn new_with(client_version: String, gather: Gather) -> Self {
         let (sink_tx, _sink_rx) = watch::channel(None);
         Self {
             inner: Arc::new(HubInner {
@@ -296,6 +314,7 @@ impl TunnelClientHub {
                 flows: Mutex::new(HashMap::new()),
                 client_version,
                 seq: AtomicU64::new(1),
+                gather,
             }),
         }
     }
@@ -2086,6 +2105,9 @@ async fn drive_attempt(
             // bind to be told about: the supervisor flips `Up` itself when it
             // installs the carrier (#1685's ONE event, one step later).
             on_listening: None,
+            // #4631 — the hub's (every interface in production), and loopback
+            // in this crate's tests whatever it is.
+            gather: crate::test_net::gather(hub.inner.gather),
         },
         supported,
         request,
@@ -2266,6 +2288,33 @@ mod tests {
     fn parse_node_rejects_non_object_id() {
         assert!(parse_node("nope").is_err());
         assert!(parse_node("0123456789abcdef01234567").is_ok());
+    }
+
+    /// #4631 — a daemon's tunnel flows build their peers on every interface,
+    /// as before: `new`, the one constructor production calls (`app.rs`'s
+    /// three hubs), writes `Gather::AllInterfaces`, and a clone (each org loop
+    /// holds one) keeps it. A test's `new_with(.., LoopbackOnly)` keeps its
+    /// choice. Outside this crate's tests `test_net::gather` hands the driver
+    /// the hub's value as it is; its own test pins the test build's half. The
+    /// answerer reads its loop's `rc_gather`, which
+    /// `a_daemons_session_peers_gather_on_every_interface` pins. Binds nothing.
+    #[test]
+    fn a_daemons_tunnel_flows_gather_on_every_interface() {
+        assert_eq!(Gather::default(), Gather::AllInterfaces);
+        let hub = TunnelClientHub::new("t".into());
+        assert_eq!(hub.inner.gather, Gather::AllInterfaces, "new");
+        assert_eq!(
+            hub.clone().inner.gather,
+            Gather::AllInterfaces,
+            "new, cloned"
+        );
+        let confined = TunnelClientHub::new_with("t".into(), Gather::LoopbackOnly);
+        assert_eq!(confined.inner.gather, Gather::LoopbackOnly, "new_with");
+        assert_eq!(
+            confined.clone().inner.gather,
+            Gather::LoopbackOnly,
+            "new_with, cloned"
+        );
     }
 
     /// The demux is the crux (Risk 1). Lock each routing decision: pre-session
