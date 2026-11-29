@@ -2492,10 +2492,7 @@ mod tests {
             }
         }
         let names = Names::default();
-        // Two dispatchers, never one: with one, a callsite's interest is taken
-        // once for every thread.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(names.clone()), f);
+        roomler_log_capture::with_default(tracing_subscriber::registry().with(names.clone()), f);
         let names = names.0.lock().unwrap();
         names
             .iter()
