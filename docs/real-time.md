@@ -394,7 +394,7 @@ sequenceDiagram
   for the members-only rooms only, `room_members` by `$in` lists of their orgs, the rooms and
   the people, the three fields `RoomDao::is_member` names
   (`crates/services/src/dao/room.rs:565`), served by the unique `(room_id, user_id)` index
-  (`crates/modules/chat/src/lib.rs:259`) with the org checked on the rows it fetches, or by
+  (`crates/modules/chat/src/lib.rs:276`) with the org checked on the rows it fetches, or by
   `(user_id, tenant_id)` (`:260`); no index is new. Each query has a projection and reads the
   primary whatever the connection string says (`seat_check.rs:951`), so a person added a
   moment ago reads as a member, as the join's own gate read them; all three together within
@@ -958,23 +958,23 @@ sequenceDiagram
     participant S as Server (policy)
     participant A as Agent (exit)
 
-    T->>S: rc:tunnel.hello
-    T->>S: rc:tunnel.open {agent_id, open_nonce}
+    T->>S: rc:tunnel.hello {supported_transports}
+    T->>S: rc:tunnel.open {agent_id, transport}
+    Note over T,A: Drawn for quic-v1 / quic-derp-v1. On webrtc-dc-v1, rc:tunnel.sdp.offer / .answer and rc:tunnel.ice<br/>take the place of the quic.* frames, the tcp.* frames are the same,<br/>and each flow rides the pool DataChannel its tcp.accept names (dc_index)
+    S->>A: rc:tunnel.quic.setup {quic_auth_token}
+    S->>T: rc:tunnel.opened {session_id, transport, quic_auth_token}
+    A->>S: rc:tunnel.quic.ready {cert_fingerprint, addrs}
+    S->>T: rc:tunnel.quic.ready
+    T->>S: rc:tunnel.quic.candidate {relay addr} (QUIC-over-TURN only)
+    S->>A: rc:tunnel.quic.candidate
+    T-->>A: QUIC (direct → TURN-relayed → TURNS/TCP :443, or DERP)
+    T->>S: rc:tunnel.tcp.request {flow_id, dst}
     S->>S: ACL policy evaluate (default-deny)
-    S->>A: rc:tunnel.open
-    A->>S: rc:tunnel.opened
-    S->>T: rc:tunnel.opened {session_id}
-    par data plane
-        T->>S: rc:tunnel.quic.ready + .candidate
-        S->>A: rc:tunnel.quic.setup
-        A-->>T: QUIC (direct → TURN-relayed → TURNS/TCP :443)
-    end
-    T->>S: rc:tunnel.tcp.request {dst}
     S->>A: rc:tunnel.tcp.forward
     A->>A: agent-local ACL + dial dst
     A->>S: rc:tunnel.tcp.accept
     S->>T: rc:tunnel.tcp.accept
-    Note over T,A: flow bytes ride the QUIC/DC data plane
+    T-->>A: QUIC stream for the flow ({flow_id} preamble)
 ```
 
 ### Overlay join

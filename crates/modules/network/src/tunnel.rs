@@ -4,17 +4,17 @@
 //!
 //! T2.5 wires the server-side ACL gate. Lifecycle:
 //!
-//! 1. Verify the TunnelClient JWT at WS upgrade (`ws::handler::
-//!    ws_upgrade_tunnel_client`) and run a connect-time revocation
-//!    check on the row.
+//! 1. Verify the TunnelClient JWT at WS upgrade ([`ws_upgrade_tunnel_client`])
+//!    and ask the admission rule (`tunnel_admission`) about the client's row;
+//!    the client's HTTP routes ask it too (`routes::tunnel`).
 //! 2. Drive the WS read loop: parse each text frame as
 //!    `signaling::ClientMsg`, dispatch on the `rc:tunnel.*` variants:
 //!    - `TunnelHello`: cap-negotiation handshake.
-//!    - `TunnelOpen`: cross-tenant gate (defence-in-depth) + audit
-//!      the session start. T2.6+ will add the actual WebRTC offer/
-//!      answer + DC-pool negotiation; for now we reply with a
-//!      `TunnelOpened` stub so downstream tests can drive the
-//!      dispatch surface.
+//!    - `TunnelOpen`: the admission rule again, on the row read for the open
+//!      (`open_refusal`); then the cross-tenant gate (defence-in-depth) +
+//!      audit the session start. T2.6+ will add the actual WebRTC offer/
+//!      answer + DC-pool negotiation; for now we reply with a `TunnelOpened`
+//!      stub so downstream tests can drive the dispatch surface.
 //!    - `TcpForwardRequest`: invoke
 //!      `tunnel_core::policy::check_forward_request` against the
 //!      live `tunnel_policies` for the agent's tenant. Audit either
@@ -22,8 +22,8 @@
 //!      agent's WS; today we reply with a stub `TcpForwardAccept`
 //!      that downstream tests assert on.
 //!    - Other variants land in T2.6+ (data-plane relays).
-//! 3. Periodic revocation re-check (60 s) — re-reads `tunnel_clients.
-//!    status`, sends `TunnelRevoked` if the row turns bad mid-session.
+//! 3. Periodic revocation re-check (60 s) — re-reads the row, sends
+//!    `TunnelRevoked` when the upgrade's rule (`tunnel_admission`) refuses it.
 //!
 //! Audit context: every `tunnel forward` invocation gets one
 //! `tunnel_session_id` (assigned by the server on `TunnelOpen`).
@@ -52,6 +52,7 @@ use tunnel_core::transport::{TRANSPORT_QUIC_V1, TRANSPORT_WEBRTC_DC_V1};
 
 use crate::NetworkState;
 use crate::agent_arms::pump_server_messages;
+use crate::tunnel_admission::{self, Refusal};
 use axum::{extract::WebSocketUpgrade, response::Response};
 use roomler_ai_mod_fleet::agent::{TunnelClientSeat, TunnelClientSockets};
 use roomler_core::cluster::directory::{
@@ -80,6 +81,10 @@ const END_TOLD_WITHIN: Duration = Duration::from_secs(5);
 /// signalling layer errors, or the revocation re-check kills the
 /// connection. Replaces the T1 stub message loop with real
 /// `rc:tunnel.*` dispatch.
+///
+/// `admitted_gen` is the generation of the token the upgrade admitted the
+/// socket with: the 60 s check and each `rc:tunnel.open` apply the upgrade's
+/// rule with it ([`tunnel_admission::refusal`]).
 pub async fn handle_tunnel_client_socket(
     state: NetworkState,
     socket: WebSocket,
@@ -87,6 +92,7 @@ pub async fn handle_tunnel_client_socket(
     tenant_id: ObjectId,
     owner_user_id: ObjectId,
     dialed_tid: Option<String>,
+    admitted_gen: u32,
 ) {
     info!(%tunnel_client_id, %tenant_id, %owner_user_id, "tunnel-client WS connected");
     let conn_established_ms = bson::DateTime::now().timestamp_millis();
@@ -188,6 +194,7 @@ pub async fn handle_tunnel_client_socket(
         orig.server_ended.clone(),
         tunnel_client_id,
         tenant_id,
+        admitted_gen,
         presence.clone(),
     );
 
@@ -263,18 +270,35 @@ pub async fn handle_tunnel_client_socket(
                 // The dedicated CLI is single-open, so `open_nonce` is
                 // normally None; the server echoes back whatever it sent.
                 // A grant here is refused, as everywhere since FR-137 parked
-                // FR-90 (S-B3).
-                session = handle_tunnel_open(
-                    &state,
-                    &orig,
-                    agent_id,
-                    transport,
-                    open_nonce,
-                    derp_pubkey,
-                    net_grant,
-                    &client_supported_transports,
-                )
-                .await;
+                // FR-90 (S-B3). #4574 — each open asks the admission rule
+                // first (`open_refusal`); an open it refuses is answered with
+                // an `rc:error` and starts nothing.
+                if let Some((code, message)) =
+                    open_refusal(&state, tenant_id, tunnel_client_id, admitted_gen).await
+                {
+                    send_msg(
+                        &outbound_tx,
+                        ServerMsg::Error {
+                            session_id: None,
+                            code: code.into(),
+                            message,
+                            open_nonce,
+                        },
+                    )
+                    .await;
+                } else {
+                    session = handle_tunnel_open(
+                        &state,
+                        &orig,
+                        agent_id,
+                        transport,
+                        open_nonce,
+                        derp_pubkey,
+                        net_grant,
+                        &client_supported_transports,
+                    )
+                    .await;
+                }
             }
 
             ClientMsg::TcpForwardRequest {
@@ -726,7 +750,9 @@ async fn handle_tunnel_open(
     // the ORIGINATING agent's row is soft-deleted / quarantined. Its WS
     // auth already gated it at connect and the Hub closes a deleted
     // agent's socket, but re-checking at the origination entry point stops
-    // a mid-session quarantine from spawning a fresh tunnel.
+    // a mid-session quarantine from spawning a fresh tunnel. A tunnel-client
+    // origin is asked the tunnel-client admission rule by its socket's loop
+    // (`open_refusal`), which hands this function only an open the rule admits.
     if let Principal::Agent(origin_id) = orig.principal {
         let origin_ok = matches!(
             state.fleet.agents.base.find_by_id(origin_id).await,
@@ -1703,6 +1729,50 @@ async fn signal_end(
     matches!(tokio::time::timeout(within, told).await, Ok(Some(())))
 }
 
+/// #4574 — the socket loop's answer to a tunnel client's `rc:tunnel.open`,
+/// ahead of [`handle_tunnel_open`]: `Some((code, message))` for the `rc:error`
+/// that refuses it, `None` to hand it on. Each open asks the admission rule,
+/// [`tunnel_admission::refusal`], on the client's row read for this open,
+/// deleted or not (`find_any_in_tenant`, as the 60 s check reads it: a
+/// tombstone is an answer), with the generation the socket was admitted at.
+/// One rule answers every path that asks whether a tunnel client may act, as
+/// step 3b of [`handle_tunnel_open`] does for an agent origin.
+/// - the rule refuses: `origin_revoked` and the rule's reason. The code names a
+///   revocation, as `rc:tunnel.revoked` does, so a client that sorts open
+///   errors reads it as permanent (`roomlerd`'s `permanent_session_error`
+///   stops on an error that names `revoked`).
+/// - the row cannot be read: `origin_lookup_failed`, which names none, so the
+///   open is retried: a database wobble never ends a healthy client's route.
+async fn open_refusal(
+    state: &NetworkState,
+    tenant_id: ObjectId,
+    tunnel_client_id: ObjectId,
+    admitted_gen: u32,
+) -> Option<(&'static str, String)> {
+    match state
+        .tunnel_clients
+        .find_any_in_tenant(tenant_id, tunnel_client_id)
+        .await
+    {
+        Ok(client) => {
+            let refusal = tunnel_admission::refusal(
+                &client,
+                admitted_gen,
+                state.fleet.settings.rc.token_generation_check,
+            )?;
+            info!(%tunnel_client_id, reason = refusal.reason(), "tunnel open refused by the admission rule");
+            Some(("origin_revoked", refusal.reason().to_string()))
+        }
+        Err(e) => {
+            warn!(%tunnel_client_id, %e, "tunnel open refused: the tunnel client's row could not be read");
+            Some((
+                "origin_lookup_failed",
+                "originating tunnel client could not be read; retry the open".to_string(),
+            ))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_revocation_check(
     state: NetworkState,
@@ -1712,6 +1782,7 @@ fn spawn_revocation_check(
     server_ended: roomler_core::ServerEnded,
     tunnel_client_id: ObjectId,
     tenant_id: ObjectId,
+    admitted_gen: u32,
     presence: PresenceRecord,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -1720,32 +1791,37 @@ fn spawn_revocation_check(
         loop {
             tick.tick().await;
             // ANY, deliberately (#1829): this read's job IS the tombstone.
-            // `deleted_at` decides between the heartbeat arm and the typed
-            // `rc:tunnel.revoked` kick below, while the `Err` arm means "row
-            // unreadable" and keeps the socket OPEN (a Mongo blip must not
-            // revoke a healthy fleet). A LIVE lookup would fold a removal
-            // into that `Err` arm — and a deleted client would never be
-            // kicked, for as long as its session lived.
-            match state
+            // The upgrade's rule, `tunnel_admission::refusal`, decides
+            // between the heartbeat arm and the typed `rc:tunnel.revoked`
+            // kick below, while the `Err` arm means "row unreadable" and
+            // keeps the socket OPEN (a Mongo blip must not revoke a healthy
+            // fleet). A LIVE lookup would fold a removal into that `Err` arm
+            // — and a deleted client would never be kicked, for as long as
+            // its session lived.
+            let admission = state
                 .tunnel_clients
                 .find_any_in_tenant(tenant_id, tunnel_client_id)
                 .await
-            {
-                Ok(c)
-                    if c.deleted_at.is_none()
-                        && matches!(c.status, AgentStatus::Online | AgentStatus::Offline) =>
-                {
+                .map(|c| {
+                    tunnel_admission::refusal(
+                        &c,
+                        admitted_gen,
+                        state.fleet.settings.rc.token_generation_check,
+                    )
+                });
+            match admission {
+                Ok(None) => {
                     let _ = state.tunnel_clients.touch_heartbeat(tunnel_client_id).await;
                     presence.refresh().await;
                 }
-                Ok(_) => {
-                    info!(%tunnel_client_id, "tunnel-client revoked mid-session; closing WS");
+                Ok(Some(refusal)) => {
+                    info!(%tunnel_client_id, reason = refusal.reason(), "tunnel-client revoked mid-session; closing WS");
                     // The connection loop tells the session's exit first.
                     signal_end(&server_ended, &end_tx, END_TOLD_WITHIN).await;
                     send_msg(
                         &outbound_tx,
                         ServerMsg::TunnelRevoked {
-                            reason: "status changed to Quarantined or soft-deleted".into(),
+                            reason: refusal.reason().into(),
                         },
                     )
                     .await;
@@ -2309,8 +2385,11 @@ pub fn ws_upgrade_tunnel_client(
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
-        // Connect-time revocation check. Periodic re-check (every 60 s)
-        // lives in `ws::tunnel::handle_tunnel_client_socket`.
+        // Connect-time revocation check. The periodic re-check (every 60 s)
+        // is `spawn_revocation_check`, which `handle_tunnel_client_socket`
+        // starts, and each `rc:tunnel.open` is asked by `open_refusal`. All
+        // three apply one rule, `tunnel_admission::refusal`, as the client's
+        // HTTP routes do (`routes::tunnel::accepted_tunnel_client`).
         //
         // ANY, deliberately (#1829): the tombstone is what this read is FOR
         // — `deleted_at` below selects the typed `rc:tunnel.revoked` goodbye
@@ -2329,19 +2408,21 @@ pub fn ws_upgrade_tunnel_client(
                 return;
             }
         };
-        if client.deleted_at.is_some()
-            || matches!(
-                client.status,
-                roomler_ai_remote_control::models::AgentStatus::Quarantined
-            )
-        {
+        let refusal = tunnel_admission::refusal(
+            &client,
+            token_gen,
+            state.fleet.settings.rc.token_generation_check,
+        );
+        // Every refusal but the generation's takes the deleted row's
+        // goodbye, so a refusal added to the rule is never admitted here.
+        if let Some(row_refusal) = refusal.filter(|r| !matches!(r, Refusal::Generation(_))) {
             // rc.53: mirror of the agent refusal path. Tunnel-clients
             // have their own taxonomy (`ServerMsg::TunnelRevoked`) and
             // the periodic re-check in `handle_tunnel_client_socket`
             // already emits it on mid-session revocation — extend the
             // same notification to the connect-time refusal so the CLI
             // logs "tunnel revoked" instead of opaque socket close.
-            info!(%tunnel_client_id, "tunnel-client is quarantined or deleted; refusing WS with rc:tunnel.revoked");
+            info!(%tunnel_client_id, reason = row_refusal.reason(), "tunnel-client is quarantined or deleted; refusing WS with rc:tunnel.revoked");
             let revoked = roomler_ai_remote_control::signaling::ServerMsg::TunnelRevoked {
                 reason: "tunnel-client row was deleted or quarantined; re-enrol to revive".into(),
             };
@@ -2351,12 +2432,7 @@ pub fn ws_upgrade_tunnel_client(
         // FR-103 — a token minted before this client was removed and
         // re-enrolled. To the CLI that is a revoked credential: it stops and
         // says to re-enroll, which is exactly the remedy.
-        if let Some(reason) = roomler_ai_mod_fleet::auth_agent::generation_refusal(
-            token_gen,
-            client.token_gen,
-            false, // a tunnel client does not rotate (FR-155)
-            state.fleet.settings.rc.token_generation_check,
-        ) {
+        if let Some(Refusal::Generation(reason)) = refusal {
             info!(%tunnel_client_id, reason, row_gen = client.token_gen, "tunnel-client token predates its removal; refusing WS with rc:tunnel.revoked");
             let revoked = roomler_ai_remote_control::signaling::ServerMsg::TunnelRevoked {
                 reason: reason.into(),
@@ -2371,6 +2447,7 @@ pub fn ws_upgrade_tunnel_client(
             tenant_id,
             owner_user_id,
             tid,
+            token_gen,
         )
         .await;
     })
