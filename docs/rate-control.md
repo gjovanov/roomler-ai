@@ -471,7 +471,7 @@ that seed — see the write-back rows below for what that did to the memory. Sin
 V5b's q3 a hold counts only if a valid window carried at least 70 % of it.
 Kill switches: `relay_ceiling_learn` (tribool, default on; off ⇒ `hi` = 0 ⇒ the
 plan ceiling verbatim and no memory) and `relay_max_hi_kbps`
-(`crates/agent-core/src/config_surface.rs:1145`, `:1257`; `mod.rs:969`). Direct
+(`crates/agent-core/src/config_surface.rs:1154`, `:1266`; `mod.rs:969`). Direct
 sessions never touch the learner (`governor.rs:786` gates on `constrained`).
 
 ⚠️ **Only the FFmpeg DC pump runs the learner.** `relay_max_hi_bps()` has one
@@ -1945,7 +1945,7 @@ association reads them back.
 
 **The twin test** shows that a reader changes nothing the association sends.
 `test_gauges_a_reader_changes_nothing_the_association_sends`
-(`crates/vendored/webrtc-sctp/src/association/association_internal/association_internal_test.rs:1072`)
+(`crates/vendored/webrtc-sctp/src/association/association_internal/association_internal_test.rs:1080`)
 runs one scripted exchange twice, with a loss, a fast retransmission and a T3-rtx expiry
 in it, the second time with a thread reading both sides' gauges as fast as it can. It
 then compares every byte both sides sent, packet by packet. Before the comparison it
@@ -1955,8 +1955,8 @@ initial TSN, and the state cookie and the checksum become zeros. Each run sent 1
 packets and 76,168 bytes, and the two runs were the same. The same script losing the
 fourth packet instead of the third sends differently, so the comparison does see a
 change of one packet. Two more fork tests pin the acknowledgement delay: the newest
-chunk sent once is the one that counts (`:1131`), and a clock that went backwards
-stores nothing (`:1203`).
+chunk sent once is the one that counts (`:1139`), and a clock that went backwards
+stores nothing (`:1211`).
 
 **A step**, in the order the machine takes it:
 
@@ -2213,7 +2213,7 @@ and only its first call reads anything (`DeliverySampler::on_first_write`,
 which never waits for the transport's slot, with `GaugeReader::peek`
 (`crates/vendored/webrtc-sctp/src/association/gauges.rs:202`), which resets nothing, so
 the least acknowledgement delay stays for the reader that takes it (the fork's test,
-`crates/vendored/webrtc-sctp/src/association/association_internal/association_internal_test.rs:1167`).
+`crates/vendored/webrtc-sctp/src/association/association_internal/association_internal_test.rs:1175`).
 The answer is a pure function of the gauges (`OpenedBy::of`,
 `agents/roomlerd/src/media_delivery.rs:1627`):
 
@@ -3570,7 +3570,7 @@ pump's 4 s wait), `carrier_unknown`, `no_user`, or `learner_off` (`relay_max_hi_
 
 **Where the viewer's facts come from.** `PairFacts` (`media_pair_memory.rs:61`) is
 registered by session id in `AgentPeer::new`, before the pump starts. The user comes from
-the `rc:request`'s record (`agents/roomlerd/src/signaling.rs:4874`). The srflx addresses
+the `rc:request`'s record (`agents/roomlerd/src/signaling.rs:4918`). The srflx addresses
 are taken from the candidates the viewer trickles (`AgentPeer::add_remote_candidate`), at
 most 16. They are not read through `get_stats`: the vendored ICE agent's accessor is
 crate-private, and a stats read takes the ICE and SCTP locks. **Limit**: a candidate
@@ -4246,8 +4246,8 @@ beside `ROOMLERD_PATH_MODEL` (`media_inflight::mode`,
 With `ROOMLERD_PATH_MODEL=off` the budget stays off whatever its switch says, with one
 INFO line: its fields ride on the `path delivery` line, which `off` does not write. The
 config key is built as `path_model`'s: the field, its env fallback, the key's metadata,
-its echo and its check (`crates/agent-core/src/config.rs:1233`,
-`crates/agent-core/src/config_surface.rs:1451`). A set variable wins over the key, any
+its echo and its check (`crates/agent-core/src/config.rs:1242`,
+`crates/agent-core/src/config_surface.rs:1460`). A set variable wins over the key, any
 value but `off`, `shadow` or `on` is refused at `config set`, and remote config cannot
 set it ([remote-config.md](remote-config.md)). The read is in `media_inflight`, inside
 the FR-135 ratchet's media path, so the ratchet counts it (ledger `p2:BUDGET-1`).
@@ -6034,7 +6034,7 @@ encoder is never handed.
 | the sampler and the line | `agents/roomlerd/src/media_delivery.rs:660` (the field), `:1043` (`on_frame`), `:1121` (`on_pair_check`), `:1131` (`note_gate`), `:1283` (`on_handed`), `:1292` (`pump_count`), `:966` (`report`), `:1409` (`emit`) |
 | the VP9-444 pump | `agents/roomlerd/src/peer.rs:4334` (the send task's count), `:4348` and `:4376` (each frame taken, each chunk released), `:4431` (the pair), `:4550` (the gate's count), `:4569` (the step), `:5288` (the watermark), `:5323` (`on_handed`), `:5340` (a full channel) |
 | the FFmpeg pump | `agents/roomlerd/src/peer.rs:7392` (the send task's count), `:7413` and `:7468` (each frame taken, each chunk released), `:7797` (the pair), `:8200` (the gate's count, the ledger beside the channel), `:8275` (the step), `:10011` (`on_handed`), `:10037` (a full channel) |
-| the config key | `crates/agent-core/src/config.rs:1233` (the field), `:3627` (the env fallback); `crates/agent-core/src/config_surface.rs:1451` (the key), `:2165` (its echo), `:2754` (its check) |
+| the config key | `crates/agent-core/src/config.rs:1242` (the field), `:3637` (the env fallback); `crates/agent-core/src/config_surface.rs:1460` (the key), `:2175` (its echo), `:2767` (its check) |
 | the harness's outages and reads | `agents/roomlerd/src/media_delivery.rs:4916` (`Outages`), `:5135` (`out_direction`), `:7730` (`outaged`), `:8880` (`print_releases`), `:8940` (`recoveries`), `:9096` (`stalls_against_today`), `:9325` (`outages_against_today`) |
 | B2's view of the budget | `agents/roomlerd/src/media_inflight.rs:625` (`Over`), `:868` (`over`), `:925` (`held_each`), `:820` (`still_after`), `:833` (`take_mark`), `:738` (the mark in `step`), `:1873` (`Shadow::take_mark`); the opening: `:644` (`Over::opening`), `:897` (its reading in `over`), `:734` (the first measured rate, in `step`), `:1175` (the rate's provenance, in `rate_at`), `:986` (a new association's opening, in `on_new_association`) |
 | B2's push-backs | `agents/roomlerd/src/media_delivery.rs:255` (`SamplePushBack`), `:277` (`Burst`), `:321` (`BURST`), `:331` (`settle`), `:412` (`push_back_of`), `:454` (P3, with the opening's), `:903` (`Budget::over` at a sample's close), `:756` (`heartbeat`, the hand-off), `:789` (`due_read`), `:799` (`on_mark`), `:1043` (`on_frame`, the mark) |
@@ -6223,11 +6223,12 @@ under on, on video-deadline, once, before the frame's first chunk is written:
 | it is read once, at the frame's turn | the road is decided before the first write, so a frame begun is finished: cutting one after its first chunk would cost the viewer the whole frame and the link the chunks already sent |
 | from the hand-off | the instant each frame already carries through the send channel for the send wait ([§ Where it runs](#where-it-runs)): the VP9-444 send task's (`agents/roomlerd/src/peer.rs:4347`) and the FFmpeg one's (`:7411`) |
 | on `video-deadline` only | `video-bytes` stays reliable and ordered: D drops nothing there, under any value of the switch |
-| a drop consumes its `frame_seq` | the viewer reads it as a gap, as it reads a loss on that channel (P4b-2): on `video-deadline` a gap does not re-arm its decode gate |
+| a drop consumes its `frame_seq` | no chunk of the frame is sent, so no assembler of the viewer's abandons one. Since FR-148 P4b-6 the viewer's frame order sees the hole at the next frame: a referenced delta off `video-deadline` that does not follow the last frame handed to the decoder is a gap, which closes the decode gate until a key frame ([remote-control.md §11.20.1](remote-control.md#11201-the-viewers-half-an-assembler-per-channel-and-the-frame-order-fr-148-p4b-6-step-6a)). Before P4b-6, and with the viewer's `roomler-rc-decode-recover=0`, nothing reads it as a gap |
 | the recovery key frame | asked through the session's gate, the one the viewer's `rc:keyframe` passes through (`KeyframeGate`, `media_deadline.rs:614`). P4b-3 let one forced key frame through per 500 ms at most, whoever asked (`MIN_KF_GAP`, `:416`). Under `on`, on `video-deadline`, P4b-4's key frame rule spaces them by their cost on the path instead ([§ The key frame rule](#the-key-frame-rule-fr-148-p4b-4--recovery-costs-at-most-a-quarter-of-the-path)) |
 
-The frames that follow a dropped one are written while they are young enough, and the viewer decodes
-them as it decodes the frames after a loss on that channel, until the key frame lands. Under `shadow`
+The frames that follow a dropped one are written while they are young enough. The viewer's frame order
+refuses the referenced ones, as the gate drops a delta, until the key frame lands; before P4b-6 the
+viewer decoded them against the frame that never came. Under `shadow`
 the lane computes the same age on the channel `on` would be on, counts the frames D would drop, and
 drops none.
 
@@ -6284,8 +6285,8 @@ waits a whole gap after it.
 Unlike the in-flight budget's, this switch acts with `ROOMLERD_PATH_MODEL=off`: only its counts ride
 that line, and its own lines are written either way. The config key is built as `inflight_budget`'s: the
 field, its env fallback, the key's metadata, its echo and its check
-(`crates/agent-core/src/config.rs:1241`, `:3630`; `crates/agent-core/src/config_surface.rs:1459`,
-`:2166`, `:2756`). A set variable wins over the key, any value but `off`, `shadow` or `on` is refused
+(`crates/agent-core/src/config.rs:1250`, `:3640`; `crates/agent-core/src/config_surface.rs:1468`,
+`:2176`, `:2769`). A set variable wins over the key, any value but `off`, `shadow` or `on` is refused
 at `config set`, and remote config cannot set it ([remote-config.md](remote-config.md)). The read is
 inside the FR-135 ratchet's media path, so the ratchet counts it (ledger `p4:DEADLINE-1`, which
 retires with FR-148 P5).
@@ -6344,19 +6345,23 @@ flowchart LR
 ```
 
 **The viewer's count.** The assembler names a frame a key frame when a message completes it, from its
-record's flags byte, as the agent reads it (`finish`, `ui/src/workers/rc-chunk-framing.ts:337`). The
+record's flags byte, as the agent reads it (`finish`, `ui/src/workers/rc-chunk-framing.ts:375`). The
 worker counts it on the channel the completing message came on, by the page's flag on it
-(`ui/src/workers/rc-dc-worker.ts:647`). A frame evicted, abandoned or overtaken while partial never
+(`ui/src/workers/rc-dc-worker.ts:689`). A frame evicted, abandoned or overtaken while partial never
 completes, and a straggler's chunks are discarded, so a key frame `video-deadline` lost part of is never
-counted. The worker's stats carry the pair on a framed session alone (`:464`), and `rc:decodestat`
+counted. Since FR-148 P4b-6 each channel has an assembler of its own, so a key frame is overtaken only
+by a newer frame on its own channel, and one that completes behind the frames the frame order handed on
+still counts: it came whole off the wire, though the order drops it
+([remote-control.md §11.20.1](remote-control.md#11201-the-viewers-half-an-assembler-per-channel-and-the-frame-order-fr-148-p4b-6-step-6a)).
+The worker's stats carry the pair on a framed session alone (`rc-dc-worker.ts:483`), and `rc:decodestat`
 carries it as `kf` when it is two non-negative integers (`decodeStatWireMessage`,
-`ui/src/composables/useRemoteControl.ts:2622`). The agent keeps the newest under `shadow` and `on`, and
+`ui/src/composables/useRemoteControl.ts:2624`). The agent keeps the newest under `shadow` and `on`, and
 a report without it leaves the last in place.
 
 **How P4b-5 reads O20.** At a session's last line, `kf_written.1 − viewer_kf.1`, less the key frames
 written within one report period before the line, is the key frames written on `video-deadline` that
 the viewer never completed: the wire's losses. The worker posts its stats at most once a second, at a
-chunk or at a decoded frame (`STATS_EMIT_INTERVAL_MS`, `rc-dc-worker.ts:352`), so the newest
+chunk or at a decoded frame (`STATS_EMIT_INTERVAL_MS`, `rc-dc-worker.ts:369`), so the newest
 `viewer_kf` can lag the agent's count by that second and the report's trip. On the data-channel pumps a
 still screen still sends its keepalive every 60 ms ([below](#the-wake-lines-fr-148-p4b-5a-d60)), so that
 bound holds through a session, except while a pump holds its frames: then no stats come, and nothing is

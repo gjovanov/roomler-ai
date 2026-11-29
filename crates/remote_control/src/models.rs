@@ -1242,6 +1242,16 @@ pub enum RpcCap {
     /// ⚠️ Equality-matched like every verb here. `rc-overlay-auto` shares its
     /// `rc-` start, and neither is a prefix of the other.
     RcResume,
+    /// FR-22 Part 5 — at a network change this device can open a second
+    /// control socket beside the one it has, and it reads the server's say on
+    /// that (`rc:agent.handover`). Advertised unless the device's own
+    /// `control_ws_handover` key is `off`. The server announces its level only
+    /// to a connection advertising this, and a device opens no second socket
+    /// on a connection whose server announced none.
+    ///
+    /// ⚠️ Equality-matched like every verb here. No other verb starts with
+    /// `ws-`, and it is a prefix of none.
+    WsHandover,
 }
 
 impl RpcCap {
@@ -1277,11 +1287,12 @@ impl RpcCap {
             Self::RcOverlayAuto => "rc-overlay-auto",
             Self::MediaPlan => "media-plan",
             Self::RcResume => "rc-resume",
+            Self::WsHandover => "ws-handover",
         }
     }
 
     /// Every verb THIS build knows about.
-    pub const ALL: [RpcCap; 24] = [
+    pub const ALL: [RpcCap; 25] = [
         Self::Exec,
         Self::Originate,
         Self::Ssh,
@@ -1306,6 +1317,7 @@ impl RpcCap {
         Self::RcOverlayAuto,
         Self::MediaPlan,
         Self::RcResume,
+        Self::WsHandover,
     ];
 
     /// Parse a wire verb. `None` for anything unrecognised — see

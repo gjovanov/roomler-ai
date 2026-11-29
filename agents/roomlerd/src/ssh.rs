@@ -208,9 +208,9 @@ fn redact_and_cap(detail: &str) -> String {
 /// daemon instead of reaching the OS. Returns `inner` unchanged when the node
 /// has not opted in, so the default path is byte-for-byte the old one.
 ///
-/// The decoration happens per device build (i.e. per WS session), which is what
-/// we want: a reconnect re-creates the netstack alongside the device it is
-/// spliced into, and the previous one is torn down with it.
+/// It runs once per overlay runtime (`overlay::maybe_start`), not per WS session: a control-WS
+/// reconnect keeps the runtime's device (rc.307 (B)) and every SSH connection on it, which counts
+/// as live work only while its client is heard (FR-156 P1, `live_connections`).
 #[cfg(feature = "overlay-netstack")]
 pub fn maybe_intercept(
     inner: tunnel_core::overlay::runtime::TunFactory,
