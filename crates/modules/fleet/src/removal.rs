@@ -35,13 +35,15 @@ use crate::FleetState;
 ///
 /// The kick takes the device out of the hub and, since #2267, tells a
 /// connected one with `rc:goodbye AgentDeleted` ([`Hub::kick_removed_agent`]):
-/// its daemon stops as it would at its next connection, instead of keeping
-/// its socket until something else drops it. The socket's own teardown is
-/// then not the hub removal's owner, so it writes no Offline, releases no
-/// presence and runs no overlay leave. The row and the lease are already
-/// gone.
+/// its daemon stops as it would at its next connection. Told or not, the
+/// server ends the device's control socket within [`REMOVED_CLOSE_WITHIN`]
+/// of the kick, on the pod that holds it (#4670). The socket's own teardown
+/// then ends the device's tunnel sessions. It is not the hub removal's owner,
+/// so it writes no Offline, releases no presence and runs no overlay leave.
+/// The row and the lease are already gone.
 ///
 /// [`Hub::kick_removed_agent`]: crate::Hub::kick_removed_agent
+/// [`REMOVED_CLOSE_WITHIN`]: crate::hub::REMOVED_CLOSE_WITHIN
 ///
 /// The row delete is chosen by the ROW's own nature, not by the caller: an
 /// ephemeral row is hard-deleted (its tombstone would reserve a random

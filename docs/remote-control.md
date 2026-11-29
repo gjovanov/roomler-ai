@@ -242,7 +242,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 | How the overlay gets in | Filter (off) | Where |
 |---|---|---|
 | A **host** candidate on the overlay interface. On macOS that is a kernel-named `utunN`, which the name rule cannot see | `SettingEngine` IP filter: `RcOverlay::keeps_local` | `agents/roomlerd/src/peer.rs:496` |
-| An **ICE server** on a mesh address: the loopback-TURN relay the Hub appends for a corp controller | Dropped from the session's servers (`RcOverlay::ice_servers`); the Hub also withholds it | `peer.rs:538`, `crates/modules/fleet/src/hub.rs:2459` |
+| An **ICE server** on a mesh address: the loopback-TURN relay the Hub appends for a corp controller | Dropped from the session's servers (`RcOverlay::ice_servers`); the Hub also withholds it | `peer.rs:538`, `crates/modules/fleet/src/hub.rs:2501` |
 | A **remote** candidate on a mesh address. The agent's srflx and relay sockets are bound to `0.0.0.0`, so a check to it routes into the TUN even though the agent offered no overlay candidate | Dropped when trickled, again after an mDNS name resolves, and from the offer SDP | `peer.rs:1901`, `peer.rs:1940`, `peer.rs:1866` |
 
 "Overlay address" is **exact**: every v4 block in the process's footprint registry (`crates/tunnel-core/src/overlay_footprint.rs`), plus the derived-v6 ULA `fd72:6f6f:6d6c::/96`. A daemon's own overlay records each org's `cidrs` there; a process that runs no overlay holds what one that does hands it: a supervised Mac's GUI worker its daemon's push, a two-row Mac's per-user half its root half's status (both below).
@@ -257,7 +257,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 
 > ⚠️ **A supervised Mac's GUI worker runs no overlay** (FR-43: a GUI-session process cannot create a `utun`), yet it builds the peer for two kinds of session, and each needs the overlay's blocks by a different route:
 >
-> - **A session delegated from the daemon:** the daemon resolves the decision *with* its blocks (`agents/roomlerd/src/signaling.rs:4041`) and sends both in `SessionParams.rc_overlay` (`delegate.rs:753`).
+> - **A session delegated from the daemon:** the daemon resolves the decision *with* its blocks (`agents/roomlerd/src/signaling.rs:4204`) and sends both in `SessionParams.rc_overlay` (`delegate.rs:753`).
 > - **The worker's OWN enrollment's sessions** (the per-user row) never cross the daemon, so the worker resolves them against its own footprint registry. The daemon fills it with `DelegateFrame::OverlayFootprint`: right after `Attached`, then the moment the daemon's footprint grows, ahead of any frame queued for the worker after it grew, and behind a `Pong` should the set have grown unannounced (`delegate.rs:2520`, `delegate.rs:2550`, `delegate.rs:2563`, `delegate.rs:2587`; the worker side is `delegate_worker.rs:524`, wired at `app.rs:5056`). Measured on 0.4.122, before this frame existed: the user row's session logged `overlay_blocks=0` and still offered the `utunN` v4 address, while a daemon-row session logged `overlay_blocks=1` and offered no overlay candidate at all.
 >
 > **Both kinds filter by the worker's footprint as it stands (#3359)**, unioned with what the session carried, so a delegated session handed an empty copy keeps the overlay out from the moment the daemon's push lands. The worker does not wait for a first push before it gathers: the daemon records the blocks before it creates the adapter and pushes them at once, and it writes the push ahead of any frame it queues for the worker afterwards, so an offer never reaches the worker ahead of a block the daemon already had. What is left is the push's own transit: a host candidate the worker gathers after the daemon's adapter has its address but before the push lands. That needs the push (a local socket, read by a worker loop that may be busy with another frame) to take longer than the adapter's creation and its address. The remote-side window above applies to the worker too.
@@ -277,7 +277,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 
 | Server | Agent | Result |
 |---|---|---|
-| Older (no field) | New | Absent reads **off** (`crates/remote_control/src/signaling.rs:2530`, `serde(default)`) |
+| Older (no field) | New | Absent reads **off** (`crates/remote_control/src/signaling.rs:2563`, `serde(default)`) |
 | New | Older | The old agent ignores the field and keeps its old behaviour, except the loopback-TURN relay, which the Hub now withholds |
 | New, policy `auto` (FR-128) | Older than `rc-overlay-auto` | The Hub reads `auto` as `off` for it: no `rc_overlay_auto`, and no relay handed out |
 | Cross-pod | | The relay envelope carries `rc_overlay`; absent reads **off** |
@@ -310,19 +310,19 @@ flowchart TD
 | Input | Where it comes from |
 |---|---|
 | that the agent decides at all | the `rc-overlay-auto` verb in `AgentCaps.rpc` (`crates/remote_control/src/models.rs:1226`), advertised while the kill switch is on (`agents/roomlerd/src/encode/caps.rs:4925`). The Hub sends `auto` to no other agent |
-| that the policy is `auto` | `rc:request`'s `rc_overlay_auto`, sent with `rc_overlay: false`, so an agent older than the field reads off (`crates/remote_control/src/signaling.rs:2538`) |
-| the viewer's devices | `RcOverlayAutoWire.viewers` (`crates/remote_control/src/signaling.rs:3796`): the `overlay_ip` of every loopback relay the Hub hands the browser, at most `LOCAL_RELAYS_MAX`, since FR-121 P3b hands over one relay per agent on the viewer's computer. The Hub fills it from the relays in the overlay range (`rc_overlay_auto_wire`, `crates/modules/fleet/src/hub.rs:145`) |
+| that the policy is `auto` | `rc:request`'s `rc_overlay_auto`, sent with `rc_overlay: false`, so an agent older than the field reads off (`crates/remote_control/src/signaling.rs:2571`) |
+| the viewer's devices | `RcOverlayAutoWire.viewers` (`crates/remote_control/src/signaling.rs:3840`): the `overlay_ip` of every loopback relay the Hub hands the browser, at most `LOCAL_RELAYS_MAX`, since FR-121 P3b hands over one relay per agent on the viewer's computer. The Hub fills it from the relays in the overlay range (`rc_overlay_auto_wire`, `crates/modules/fleet/src/hub.rs:145`) |
 | the far TURN | `RcOverlayAutoWire.far_turn`: the last netcheck (`stun_udp`, since P2b alone) of the target and of the browser's best device, read by the server (below). The target folds its own netcheck in at the offer (D8, `own_far_turn`, `agents/roomlerd/src/rc_overlay.rs:768`). `None` = not measured, read as usable |
 | the carriers | `mesh_carriers_of` (`agents/roomlerd/src/rc_overlay.rs:556`), one LocalAPI `peers` call for every viewer device: `Direct` direct, `Relay`/`Tunnel` relayed, anything else unknown. The best of them decides |
 | the rule | `auto_allows` (`rc_overlay.rs:538`) |
 
 Notes on the implementation:
-- **It runs where the peer is built.** `RcOverlay::decide` (`rc_overlay.rs:224`) is called by the offer handler (`agents/roomlerd/src/signaling.rs:4806`), which a delegated macOS GUI worker runs too. The inputs cross to the worker inside `RcOverlay`.
+- **It runs where the peer is built.** `RcOverlay::decide` (`rc_overlay.rs:224`) is called by the offer handler (`agents/roomlerd/src/signaling.rs:4969`), which a delegated macOS GUI worker runs too. The inputs cross to the worker inside `RcOverlay`.
 - **A viewer device on a worse link stays off** (`exclude`, `rc_overlay.rs:70`). One computer can run several agents, each with its own relay: Windows and WSL, where the Windows agent is direct to its peers and the WSL one rides DERP (FR-121 P3b). A session that rides the mesh through the best one keeps every other one out of its ICE servers, its remote candidates and the offer's SDP. Otherwise ICE, which ranks relays by the order of their TURN servers, could pick the relay behind DERP.
 - **It logs one line:** `rc ICE: overlay auto (FR-128) — the session may ride the mesh` (or `stays off`), with `viewers`, `carriers`, `far_turn` (the server's hint), `own_far_turn` (D8), `allow` and `exclude`.
 - **Kill switch:** `ROOMLERD_RC_OVERLAY_AUTO=0` (`rc_overlay.rs:93`) makes `auto` behave as `off`. The device then stops advertising `rc-overlay-auto`, so the Hub reads its policy as `off` too.
 
-**How the server feeds it.** The device row stores `auto` in a field of its own, `AccessPolicy.rc_overlay_auto` (`crates/remote_control/src/models.rs:1604`), beside `rc_overlay`. A pod or a page older than the field therefore reads `off`, never a row it cannot parse. On the **Devices** page it is the middle choice of **Mesh: off / auto / on** (`ui/src/components/admin/devicePolicy.ts:82`).
+**How the server feeds it.** The device row stores `auto` in a field of its own, `AccessPolicy.rc_overlay_auto` (`crates/remote_control/src/models.rs:1615`), beside `rc_overlay`. A pod or a page older than the field therefore reads `off`, never a row it cannot parse. On the **Devices** page it is the middle choice of **Mesh: off / auto / on** (`ui/src/components/admin/devicePolicy.ts:82`).
 
 ```mermaid
 flowchart LR
@@ -336,15 +336,15 @@ flowchart LR
     H -->|"agent does not"| O["read as off: no rc_overlay_auto,<br/>relay refused rc_overlay_off"]
 ```
 
-- **The mode** is `RcOverlayMode` (`models.rs:1634`). `rc_overlay_mode()` (`:1682`) reads `on` first, then `auto`, else `off`, the same order the page uses.
-- **The far-TURN hint** comes from the authz gate (`far_turn_hint`, `crates/modules/remote/src/controller.rs:731`). It asks the hook registry (`far_turn_udp`, `crates/core/src/hooks.rs:189`) about the target and every device the browser runs on. `network` answers from each one's live overlay node, behind the same 60-minute freshness gate every consumer uses (`far_turn_reach`, `crates/modules/network/src/hooks.rs:247`).
-  - **The browser's end is its best device** (`browser_reach`, `crates/modules/network/src/hooks.rs:274`). One that measured the far TURN alive decides, because a WSL agent with no UDP out says nothing about the Windows browser beside it. Otherwise one that measured it dead decides, so a device that was not measured cannot hide a dead one.
-  - **The rule** is `far_turn_verdict` (`crates/modules/network/src/hooks.rs:288`): either end measured dead is `false`; both measured alive is `true`; anything else is not measured.
+- **The mode** is `RcOverlayMode` (`models.rs:1645`). `rc_overlay_mode()` (`:1693`) reads `on` first, then `auto`, else `off`, the same order the page uses.
+- **The far-TURN hint** comes from the authz gate (`far_turn_hint`, `crates/modules/remote/src/controller.rs:731`). It asks the hook registry (`far_turn_udp`, `crates/core/src/hooks.rs:189`) about the target and every device the browser runs on. `network` answers from each one's live overlay node, behind the same 60-minute freshness gate every consumer uses (`far_turn_reach`, `crates/modules/network/src/hooks.rs:265`).
+  - **The browser's end is its best device** (`browser_reach`, `crates/modules/network/src/hooks.rs:292`). One that measured the far TURN alive decides, because a WSL agent with no UDP out says nothing about the Windows browser beside it. Otherwise one that measured it dead decides, so a device that was not measured cannot hide a dead one.
+  - **The rule** is `far_turn_verdict` (`crates/modules/network/src/hooks.rs:306`): either end measured dead is `false`; both measured alive is `true`; anything else is not measured.
   - The gate waits at most 500 ms, then sends no hint. A slow read costs the hint, never the session.
 - **Which devices are the browser's** follows the Hub's own precedence (`viewer_devices_of`, `controller.rs:696`). Probed descriptors win over named devices, and every one the Hub hands out counts, through the Hub's own `bounded_relays` and `named_devices` (`crates/modules/fleet/src/hub.rs:105`, `:126`). The browser sends them all: the first as `local_relay`, the rest as `local_relay_also` (`ui/src/composables/useRemoteControl.ts:4401`).
 - **The target folds in its own netcheck** at the offer (D8): one LocalAPI `status` call beside the `peers` call (`own_far_turn`, `agents/roomlerd/src/rc_overlay.rs:768`). If that netcheck found no UDP out, the far TURN is dead whatever the server saw (`with_own_reach`, `:787`). This is what measures a Mac: its RC target is the GUI worker's row, and that row has no overlay node for the hook to find (`find_live_by_agent`, `crates/services/src/dao/overlay_node.rs:537`). The per-user half answers `status` itself, so it lends the root daemon's netcheck along with the rest of the machine's network fields (`with_machine_network`, `agents/roomlerd/src/person_socket.rs:305`).
-- **The Hub** reads `auto` as `off` for an agent that does not advertise `rc-overlay-auto` (`effective_rc_overlay`, `crates/modules/fleet/src/hub.rs:3016`). It decides this once per request, for the relay and the session alike.
-- **Under `auto` the Hub hands out the browser's relays** to both ends, as under `on` (`resolve_local_relay`, `hub.rs:3174`; `forward_offer`, `:2459`). The agent may yet take them, and it filters out itself whichever it leaves off the mesh.
+- **The Hub** reads `auto` as `off` for an agent that does not advertise `rc-overlay-auto` (`effective_rc_overlay`, `crates/modules/fleet/src/hub.rs:3058`). It decides this once per request, for the relay and the session alike.
+- **Under `auto` the Hub hands out the browser's relays** to both ends, as under `on` (`resolve_local_relay`, `hub.rs:3216`; `forward_offer`, `:2501`). The agent may yet take them, and it filters out itself whichever it leaves off the mesh.
 - **Across pods** the relay envelope carries `rc_overlay_auto` and `rc_overlay_far_turn` beside the bool (`rc_overlay_to_relay`, `crates/modules/remote/src/relay.rs:591`; `rc_overlay_from_relay`, `:604`). An older pod reads only the bool, so `auto` reaches it as `off`.
 - **Status:** live since 2026-10-29, on agents from 0.4.185 and server images from `hosted-20261029-2ae4ffd`. P2b (the hint reads `stun_udp` alone) and P2c's server half (D8: the browser's best device) are live since `hosted-20261030-ff00741`; P2c's agent half (the target's own netcheck) since agent 0.4.189. The field record is FR-128 §8.
 
@@ -639,8 +639,8 @@ Chrome gates only the second. A public page's WebRTC reaches a TURN server on 12
 same organization whose `rc_overlay` is on, or `auto` on an agent that decides it (FR-128), and otherwise answers
 `local_relay_refused`: `not_your_device`,
 `other_network`, `device_offline`, `rc_overlay_off` or `same_device` (`resolve_local_relay`,
-`crates/modules/fleet/src/hub.rs:3174`). The report lives in the Hub's memory with the agent's connection
-(`set_agent_local_relay`, `crates/modules/fleet/src/hub.rs:3154`) and is never stored. ⚠️ It carries a live
+`crates/modules/fleet/src/hub.rs:3216`). The report lives in the Hub's memory with the agent's connection
+(`set_agent_local_relay`, `crates/modules/fleet/src/hub.rs:3196`) and is never stored. ⚠️ It carries a live
 credential, minted by the device and re-minted every 30 minutes, so nothing logs it.
 
 > ⚠️ **On Chrome 156, a TURN server on 127.0.0.1 is no path from roomler.ai** (measured on neo16, 2026-10-29). There
@@ -654,8 +654,8 @@ loopback, each agent with its own relay on its own probe port, and their overlay
 completely: on neo16 the Windows agent is direct to every peer while the WSL one rides DERP, and a relay reached over
 DERP carries no media. So the viewer takes every answer, not the first: it names every own device, the Hub resolves
 each on its own (`named_devices`, `crates/modules/fleet/src/hub.rs:126`) and hands the target every `turn:` with the
-offer (`crates/modules/fleet/src/hub.rs:2458`), at most `LOCAL_RELAYS_MAX` (4), and ICE checks a pair through each. A
-target whose `rc_overlay` is off is refused that first (`crates/modules/fleet/src/hub.rs:3580`). Otherwise a refusal
+offer (`crates/modules/fleet/src/hub.rs:2500`), at most `LOCAL_RELAYS_MAX` (4), and ICE checks a pair through each. A
+target whose `rc_overlay` is off is refused that first (`crates/modules/fleet/src/hub.rs:3622`). Otherwise a refusal
 is told only when no named device got a relay, and then it is the first one's.
 
 > ⚠️ Chrome ranks its relay candidates by the order of its TURN servers, so among relays that all work, the first in
@@ -851,7 +851,7 @@ channel. Only where the device's plan is the virtual desktop
 nobody is told. **The viewer keeps that notice until the person connects
 again, even if frames reach the session later** (a follower promoted, a
 transport flip that reopens its capture): `mediaUnavailable` is cleared only
-by a new connect (`ui/src/composables/useRemoteControl.ts:10254`), never by a
+by a new connect (`ui/src/composables/useRemoteControl.ts:10259`), never by a
 frame, so the overlay (`ui/src/views/remote/RemoteControl.vue:1394`) stays.
 That is the point: such a session has no input of the new desktop until it
 reconnects (§6.1c).
@@ -973,9 +973,9 @@ sequenceDiagram
 | **Held** only by a one-row Mac's root daemon, and only when no worker is attached at the request: the params, the org that asked, and the account the session was asked under (the one the supervisor had started a worker for, else the first it starts after the request). `keepable` is forced false. A session already handed over, or held for another org, is not held. At most 64 are held, oldest out: a session pushed out is the root's, as before. Off one row nothing is held | `hold`, `agents/roomlerd/src/delegate.rs:2064`, from `send_params` (`:1994`); `HELD_PARAMS_KEPT`, `:819` |
 | **Crosses at the offer**, with a worker attached: the held params first and the offer right behind them, on two places of the worker's queue reserved together, so both cross or neither does. The session is then noted for its org, with its `RECORD` grant, as one whose params crossed at the request is, and what follows the offer crosses as for any session handed over | the arm in `send_to_worker`, `agents/roomlerd/src/delegate.rs:1823`; `cross_held`, `:2164` |
 | **Only for the org that asked** (FR-43 P3b), and only to a worker of the account the session was asked under. A worker started for another account lets the session go. That covers a worker that ended by itself followed by the next person's, with no revoke between. A revoke (a console-user change, a GUI session's end, a hand-back to launchd, the daemon's stop) lets every held session go | `take_held`, `agents/roomlerd/src/delegate.rs:2134`; `started_for`, `:1325`; `revoke`, `:2381` |
-| **The root keeps what it serves.** An offer the root serves itself (no worker attached at it, a worker of another account, no room for both on the queue) lets the session go, and so does the session's end. A session whose offer the root took never crosses later | `served_here`, `agents/roomlerd/src/delegate.rs:2209`, called where the gate falls through (`agents/roomlerd/src/signaling.rs:3986`) |
+| **The root keeps what it serves.** An offer the root serves itself (no worker attached at it, a worker of another account, no room for both on the queue) lets the session go, and so does the session's end. A session whose offer the root took never crosses later | `served_here`, `agents/roomlerd/src/delegate.rs:2209`, called where the gate falls through (`agents/roomlerd/src/signaling.rs:4149`) |
 | **A worker that attached and ended before the offer** leaves the session held. If the same account's next worker is attached at the offer it serves the session, and if none is, the root does | `started_for`, `agents/roomlerd/src/delegate.rs:1325` |
-| **Never kept for the daemon's claim** (FR-138 P2b): the attach generation is read before the offer crosses, as before (`agents/roomlerd/src/signaling.rs:3959`), `served_by_daemon` is unchanged, and `cross_offer` makes no record of a session that is not keepable | `cross_offer`, `agents/roomlerd/src/session_table.rs:737` |
+| **Never kept for the daemon's claim** (FR-138 P2b): the attach generation is read before the offer crosses, as before (`agents/roomlerd/src/signaling.rs:4122`), `served_by_daemon` is unchanged, and `cross_offer` makes no record of a session that is not keepable | `cross_offer`, `agents/roomlerd/src/session_table.rs:743` |
 
 A one-row Mac's root daemon that serves a session itself, so with no screen
 worker in it, names no row in its `no_display` sentence
@@ -1072,7 +1072,7 @@ is tested on every OS.
 
 | Feature | When | What the hello says | What the viewer does |
 |---|---|---|---|
-| `audio` | the `audio` feature is built and the OS has no capture backend (macOS, until FR-97 P2a) | `audio` empty, so the daemon's session gate never adds a track ([`signaling.rs:4099`](../agents/roomlerd/src/signaling.rs#L4099)); `no-backend` | the receive-audio toggle is off, with the device's reason |
+| `audio` | the `audio` feature is built and the OS has no capture backend (macOS, until FR-97 P2a) | `audio` empty, so the daemon's session gate never adds a track ([`signaling.rs:4262`](../agents/roomlerd/src/signaling.rs#L4262)); `no-backend` | the receive-audio toggle is off, with the device's reason |
 | `audio` | Linux with no way to the computer's sound (FR-97 P3c, §5.1c) | `audio` empty; `no-sound-server` (no Pulse client library), `no-session` (a root build without the session helper), or `no-monitor` (`ROOMLERD_AUDIO_SESSION=0` with nothing named) | the same |
 | `clipboard` | a root Linux daemon with neither `DISPLAY` nor `WAYLAND_DISPLAY` ([`caps.rs:2963`](../agents/roomlerd/src/encode/caps.rs#L2963)) | `supports_clipboard: false`, no clipboard words; `no-session` | send, get and auto-sync are greyed, with the reason |
 | `clipboard-image-events` | everywhere but Windows and (FR-97 P3e-3a) a Linux X11 session, whose watchers report copied images | the words stay: text syncs, and an image moves on request; `not-watched` | the auto-sync tooltip stops promising host images |
@@ -1136,10 +1136,10 @@ caps key `gui_worker` of `rc:agent.hello` and `rc:agent.heartbeat`:
 
 `one_row` is the daemon's `macos_one_row`, left out when false. The
 spellings are `GuiWorkerBrief::STATES` and `::REASONS`
-([`models.rs:2101-2109`](../crates/remote_control/src/models.rs#L2101-L2109)),
+([`models.rs:2112-2120`](../crates/remote_control/src/models.rs#L2112-L2120)),
 locked by `gui_worker_spellings_are_locked` and only ever added to. The daemon
 names each one through the constants beside them
-([`models.rs:2120-2135`](../crates/remote_control/src/models.rs#L2120-L2135)),
+([`models.rs:2131-2146`](../crates/remote_control/src/models.rs#L2131-L2146)),
 never through a literal of its own.
 
 **One function builds it.** `gui_worker_word`
@@ -1164,7 +1164,7 @@ never disagree.
 | any other OS | any | none |
 
 Each connection decides this once, in `connect_once`
-([`signaling.rs:2018-2024`](../agents/roomlerd/src/signaling.rs#L2018-L2024),
+([`signaling.rs:2124-2130`](../agents/roomlerd/src/signaling.rs#L2124-L2130),
 `says_word` and `word_without_host` at
 [`macos_supervisor.rs:241-260`](../agents/roomlerd/src/macos_supervisor.rs#L241-L260)).
 
@@ -1187,11 +1187,11 @@ sequenceDiagram
 ```
 
 **When it moves.** `Announcer::now` reads the word with the other words
-([`signaling.rs:7597-7602`](../agents/roomlerd/src/signaling.rs#L7597-L7602)),
+([`signaling.rs:7803-7808`](../agents/roomlerd/src/signaling.rs#L7803-L7808)),
 and `Announced` compares it with them
-([`:7506-7511`](../agents/roomlerd/src/signaling.rs#L7506-L7511)). So the hello
+([`:7712-7717`](../agents/roomlerd/src/signaling.rs#L7712-L7717)). So the hello
 carries it, and so does every beat on which it changed
-([`stub_caps`, `:7797`](../agents/roomlerd/src/signaling.rs#L7797)). A beat on
+([`stub_caps`, `:8003`](../agents/roomlerd/src/signaling.rs#L8003)). A beat on
 which it did not change sends no caps for it. Three things wake the loops that
 hold the host, so the heartbeat announces the word at once:
 
@@ -1211,7 +1211,7 @@ hold the host, so the heartbeat announces the word at once:
   Before P1 the end woke the loops only when the worker had sent its caps.
 
 The heartbeat's caps line logs the word as `gui_worker`
-([`signaling.rs:2802-2814`](../agents/roomlerd/src/signaling.rs#L2802-L2814)).
+([`signaling.rs:2965-2977`](../agents/roomlerd/src/signaling.rs#L2965-L2977)).
 
 ⚠️ **The word is a claim by the host, like `desktop`.** No session decision,
 consent check, permission or ACL reads it. The server reads it only while
@@ -1443,7 +1443,7 @@ sequenceDiagram
 - **The decision is one pure function**
   ([`sas.rs:120`](../agents/roomlerd/src/input/sas.rs#L120)), compiled on every
   OS so the lanes that never run Windows tests check it. It is made at every
-  announcement ([`signaling.rs:7579`](../agents/roomlerd/src/signaling.rs#L7579)),
+  announcement ([`signaling.rs:7785`](../agents/roomlerd/src/signaling.rs#L7785)),
   and the heartbeat re-announces the moment its answer changes, so a policy a
   GPO refresh changes reaches the server within a beat. Where it says no, the
   `keys-only` entry stays and its reason names the half that is missing.
@@ -2540,7 +2540,7 @@ The agent does **not** render the cursor into the captured frame (it tells the O
 ### 6.3 One owner per key — the soft keyboard beside a hardware keyboard (#2888)
 
 The viewer has two places a key can enter the host from. The window-level
-CAPTURE listener (`attachInput`, `useRemoteControl.ts:13274`) sees every key
+CAPTURE listener (`attachInput`, `useRemoteControl.ts:13279`) sees every key
 first and forwards it — `key_text` for a printable character, a HID `key` frame
 otherwise. The soft keyboard (`MobileKeyboard.vue`) is an off-screen textarea
 whose focus brings up the OS keyboard; its typing arrives as `input` events
@@ -2583,9 +2583,9 @@ pre-fix run.
 | Ctrl+Alt+End | End forwarded, no SAS | SAS (derived) | SAS once, no End |
 | sticky toolbar Ctrl, then `c` | `L text:"c"` + `S` Ctrl+C — **twice, and the host's text first** | same | `S` Ctrl+C — once, the modifier cleared |
 
-The rule now, decided by `routeKeyEvent` (`useRemoteControl.ts:15498`, pure)
-and carried out by `applyKeyRoute` (`:15588`): a key whose target is the soft
-keyboard's textarea (`isSoftKeyboardTarget`, `:15329` — the same
+The rule now, decided by `routeKeyEvent` (`useRemoteControl.ts:15503`, pure)
+and carried out by `applyKeyRoute` (`:15593`): a key whose target is the soft
+keyboard's textarea (`isSoftKeyboardTarget`, `:15334` — the same
 `data-rc-capture` attribute `isViewerOwnInput` exempts) is **driving**, like a
 key over the stage or under keyboard lock, and has one owner — which one
 depends on the key.
@@ -2595,7 +2595,7 @@ depends on the key.
 | **forwards a HID frame** (a named key, a chord, a modifier): default prevented, propagation stopped | nothing — no `input` event, and `onKeyDown` never runs |
 | **leaves a printable character** (no chord) **or a dead key** untouched — `untouched / soft-keyboard` | the character, through `input` — with the toolbar's sticky Ctrl / Alt / Win applied (`consumeModBits`); a dead key composes with the next, and `compositionend` carries the composed character |
 | **drops** (IME, `keyCode` 229, a `code` it cannot map): untouched | the typed text, the composition, the code-less Enter / Tab / Backspace / Delete (#2909) |
-| **defers Ctrl+V**: default NOT prevented (the paste event must fire), propagation stopped | nothing — `routeDeferredPaste` consumes the paste event for `onPaste` (`useRemoteControl.ts:12988`) |
+| **defers Ctrl+V**: default NOT prevented (the paste event must fire), propagation stopped | nothing — `routeDeferredPaste` consumes the paste event for `onPaste` (`useRemoteControl.ts:12993`) |
 
 ```mermaid
 flowchart TD
@@ -2652,16 +2652,16 @@ composition.
 ⚠️ **A paste has one owner too** (#2910). Two `paste` listeners sit on
 `window`: the files drawer's `onWindowPasteForDrawer`
 (`RemoteControl.vue:3478`), registered at mount (`:5756`), and the deferred
-Ctrl+V's `onPaste` (`useRemoteControl.ts:13020`), registered later by
-`attachInput` (`:13255`). Same node, same phase, so the drawer's runs
+Ctrl+V's `onPaste` (`useRemoteControl.ts:13025`), registered later by
+`attachInput` (`:13260`). Same node, same phase, so the drawer's runs
 **first** — and `preventDefault` stops no other listener on the same node.
 With the drawer open, a Ctrl+V over the stage with files on the clipboard
 uploaded every file twice: into the drawer's directory, then again into the
 default folder. Now each half steps aside for the other: `drawerPasteFiles`
-(`useRemoteControl.ts:15707`) returns nothing for a paste already consumed,
-and `routeDeferredPaste` (`:15651`) answers `taken` for one the drawer
+(`useRemoteControl.ts:15712`) returns nothing for a paste already consumed,
+and `routeDeferredPaste` (`:15656`) answers `taken` for one the drawer
 consumed — the deferred chord is dropped, with no keystroke and no second
-upload (`:13032`). Whichever listener runs first owns the paste, so a future
+upload (`:13037`). Whichever listener runs first owns the paste, so a future
 change to the registration order cannot bring the double back. With the
 drawer open, a files paste that does reach `onPaste` — one aimed at the soft
 keyboard's textarea, which the drawer leaves to it as a form field — uploads
@@ -3066,9 +3066,9 @@ live viewer to the consent page, and the device hung its session up.
 - absent for `auto`.
 
 The mapping is `ConsentMode::asks`
-([`models.rs:1527`](../crates/remote_control/src/models.rs#L1527)), sent at
-[`hub.rs:2087`](../crates/modules/fleet/src/hub.rs#L2087). A duplicate request
-coalesced onto a live session gets the same value (`:1807`).
+([`models.rs:1538`](../crates/remote_control/src/models.rs#L1538)), sent at
+[`hub.rs:2129`](../crates/modules/fleet/src/hub.rs#L2129). A duplicate request
+coalesced onto a live session gets the same value (`:1849`).
 
 The viewer words two things for the person actually asked:
 - its wait (`awaitingConsentLabel`,
@@ -3374,12 +3374,12 @@ panel connects to its display once, when the daemon starts, and keeps that conne
    causes, `NoSurface`, [`:1079`](../agents/roomlerd/src/consent.rs#L1079)), and tests pin every
    sentence, SSH's and exec's. An exec command waits on the broker alone: its companion and
    notification go up on a task of their own (`exec_surfaces_up`,
-   [`signaling.rs:8437`](../agents/roomlerd/src/signaling.rs#L8437), handed off at
-   [`:6115`](../agents/roomlerd/src/signaling.rs#L6115)), and its answer reads what they came to when
+   [`signaling.rs:8643`](../agents/roomlerd/src/signaling.rs#L8643), handed off at
+   [`:6278`](../agents/roomlerd/src/signaling.rs#L6278)), and its answer reads what they came to when
    the window ends, never waiting for it (`shown_by_now`,
-   [`:8483`](../agents/roomlerd/src/signaling.rs#L8483), read at
-   [`:6152`](../agents/roomlerd/src/signaling.rs#L6152); `exec_refusal`,
-   [`:8523`](../agents/roomlerd/src/signaling.rs#L8523)). A verdict not known by then keeps the
+   [`:8689`](../agents/roomlerd/src/signaling.rs#L8689), read at
+   [`:6315`](../agents/roomlerd/src/signaling.rs#L6315); `exec_refusal`,
+   [`:8729`](../agents/roomlerd/src/signaling.rs#L8729)). A verdict not known by then keeps the
    right-hand words. Until #3982 every unanswered exec question read "did not approve the command
    (Timeout)", whether anything showed it or not.
 
@@ -3390,7 +3390,7 @@ panel connects to its display once, when the daemon starts, and keeps that conne
    nothing or did not answer (#3967; `docs/desktop-companion.md` §10.8). An exec question reads it
    from `ensure_running_verdict` ([`:1181`](../agents/roomlerd/src/companion.rs#L1181)), an SSH
    question from `Companion::verdict` ([`:1462`](../agents/roomlerd/src/companion.rs#L1462)), in
-   `ask_here` ([`ssh.rs:2761`](../agents/roomlerd/src/ssh.rs#L2761)). `TrayVerdict::why_not_shown`
+   `ask_here` ([`ssh.rs:3000`](../agents/roomlerd/src/ssh.rs#L3000)). `TrayVerdict::why_not_shown`
    ([`companion.rs:1227`](../agents/roomlerd/src/companion.rs#L1227)) picks the closed road's
    sentence only where the tray was up with the question's marker to read, and FR-27's sentence
    otherwise. Until #4140 both causes were one `false` (`tray_up() && reaches_the_tray()`), so on a
@@ -3423,8 +3423,8 @@ panel connects to its display once, when the daemon starts, and keeps that conne
 
    Busy wins over the app's cause (`Prompted::why_not_shown`,
    [`:470`](../agents/roomlerd/src/indicator/session_panel.rs#L470), read by exec at
-   [`signaling.rs:8460`](../agents/roomlerd/src/signaling.rs#L8460) and by SSH at
-   [`ssh.rs:2781`](../agents/roomlerd/src/ssh.rs#L2781)): the panel took no question because it
+   [`signaling.rs:8666`](../agents/roomlerd/src/signaling.rs#L8666) and by SSH at
+   [`ssh.rs:3020`](../agents/roomlerd/src/ssh.rs#L3020)): the panel took no question because it
    showed another, and that is what kept this one from the person. Its sentence
    (`NoSurface::PanelBusy`, [`consent.rs:1093`](../agents/roomlerd/src/consent.rs#L1093)) says that
    the device's consent panel was showing another question. It never says that nobody is at the
@@ -3435,16 +3435,16 @@ panel connects to its display once, when the daemon starts, and keeps that conne
 
 **The window runs from the request (#4000).** A remote-control question's window now runs from the
 request, as an exec question's does. Its surfaces go up beside it on a task of their own
-(`rc_consent_task`, [`signaling.rs:8357`](../agents/roomlerd/src/signaling.rs#L8357), spawned at
-[`:4674`](../agents/roomlerd/src/signaling.rs#L4674); `rc_surfaces_verdict`,
-[`:8320`](../agents/roomlerd/src/signaling.rs#L8320)). When the question ends, the task reads what
-they came to without waiting (`rc_shown_by_now`, [`:8495`](../agents/roomlerd/src/signaling.rs#L8495)).
+(`rc_consent_task`, [`signaling.rs:8563`](../agents/roomlerd/src/signaling.rs#L8563), spawned at
+[`:4837`](../agents/roomlerd/src/signaling.rs#L4837); `rc_surfaces_verdict`,
+[`:8526`](../agents/roomlerd/src/signaling.rs#L8526)). When the question ends, the task reads what
+they came to without waiting (`rc_shown_by_now`, [`:8701`](../agents/roomlerd/src/signaling.rs#L8701)).
 Not known yet counts as shown (`timeout`), as for exec, and one INFO line says the surfaces were
 still going up. Since #4016 only a question that asked a surface logs it: an auto-grant asks none
-(`surfaces_asked`, read at the call, [`:4666`](../agents/roomlerd/src/signaling.rs#L4666)), and its
+(`surfaces_asked`, read at the call, [`:4829`](../agents/roomlerd/src/signaling.rs#L4829)), and its
 answer is ready before the surfaces' task has run. A verdict that comes after its question ended
 logs `consent prompt surface, after its question had ended`, never the line of a live question
-(`rc_surfaces_up`, [`:8209`](../agents/roomlerd/src/signaling.rs#L8209)). Until #4000 the task
+(`rc_surfaces_up`, [`:8415`](../agents/roomlerd/src/signaling.rs#L8415)). Until #4000 the task
 waited for the surfaces before its first look at the prompt started the window (#3888). That wait,
 worst case:
 
@@ -3468,12 +3468,12 @@ it: there is no hub timer for SSH, and the Windows worker relay waits the window
 
 | Test | Shows |
 |---|---|
-| `an_rc_verdict_leaves_at_the_windows_end_whatever_the_surfaces_take` ([`signaling.rs:9941`](../agents/roomlerd/src/signaling.rs#L9941)) | with the surfaces held to each OS's worst case above, the `rc:consent` reaches the stood-in hub at the window's end, before `window + CONSENT_VERDICT_GRACE`, saying `no_prompt_surface` |
-| `surfaces_still_going_up_at_the_windows_end_count_as_shown` ([`:10012`](../agents/roomlerd/src/signaling.rs#L10012)) | surfaces slower than the window do not hold the verdict; it says `timeout` |
-| `an_answer_given_while_the_surfaces_go_up_decides_at_once` ([`:10054`](../agents/roomlerd/src/signaling.rs#L10054)) | an Approve or a Deny at 1 s, with the surfaces held 11 s, decides at once |
-| `an_auto_grant_logs_no_surfaces_going_up_and_is_granted_as_before` ([`:10102`](../agents/roomlerd/src/signaling.rs#L10102)) | #4016: a question that asked no surface logs no "still going up" line, and is granted as before |
-| `only_a_question_decided_while_its_surfaces_go_up_logs_that_they_were` ([`:10152`](../agents/roomlerd/src/signaling.rs#L10152)) | #4016: the line, once, for a question decided while its surfaces go up; none, and the verdict kept, when the verdict came first |
-| `a_question_that_ended_before_its_surfaces_says_so_in_their_line` ([`:10226`](../agents/roomlerd/src/signaling.rs#L10226)) | #4016: a verdict that comes after its question was answered says the question had ended; one that comes while it stands logs the plain line |
+| `an_rc_verdict_leaves_at_the_windows_end_whatever_the_surfaces_take` ([`signaling.rs:10147`](../agents/roomlerd/src/signaling.rs#L10147)) | with the surfaces held to each OS's worst case above, the `rc:consent` reaches the stood-in hub at the window's end, before `window + CONSENT_VERDICT_GRACE`, saying `no_prompt_surface` |
+| `surfaces_still_going_up_at_the_windows_end_count_as_shown` ([`:10218`](../agents/roomlerd/src/signaling.rs#L10218)) | surfaces slower than the window do not hold the verdict; it says `timeout` |
+| `an_answer_given_while_the_surfaces_go_up_decides_at_once` ([`:10260`](../agents/roomlerd/src/signaling.rs#L10260)) | an Approve or a Deny at 1 s, with the surfaces held 11 s, decides at once |
+| `an_auto_grant_logs_no_surfaces_going_up_and_is_granted_as_before` ([`:10308`](../agents/roomlerd/src/signaling.rs#L10308)) | #4016: a question that asked no surface logs no "still going up" line, and is granted as before |
+| `only_a_question_decided_while_its_surfaces_go_up_logs_that_they_were` ([`:10358`](../agents/roomlerd/src/signaling.rs#L10358)) | #4016: the line, once, for a question decided while its surfaces go up; none, and the verdict kept, when the verdict came first |
+| `a_question_that_ended_before_its_surfaces_says_so_in_their_line` ([`:10432`](../agents/roomlerd/src/signaling.rs#L10432)) | #4016: a verdict that comes after its question was answered says the question had ended; one that comes while it stands logs the plain line |
 | `a_marker_is_rewritten_only_while_its_question_stands` ([`consent.rs:1253`](../agents/roomlerd/src/consent.rs#L1253)) | the notification's marker rewrite writes nothing for a question that ended |
 
 ⚠️ **A click on a notification's body is not an answer** (FR-93 P6f). GNOME 50
@@ -3764,12 +3764,12 @@ session goes without it, with a reason:
 
 - ⚠️ **The device enforces the floor itself.** The hub's strip is so the viewer can say why before
   the person clicks. The agent masks the grant ([`mask`, `session_policy.rs:147`](../agents/roomlerd/src/session_policy.rs#L147),
-  applied at [`signaling.rs:4305`](../agents/roomlerd/src/signaling.rs#L4305)) the moment the consent
+  applied at [`signaling.rs:4468`](../agents/roomlerd/src/signaling.rs#L4468)) the moment the consent
   mode resolves, before anything reads it. A request carrying `FILES` with no policy at all, as from a
   bypassed hub, is masked to no `FILES` when the floor says `off`
   (`the_device_floor_holds_when_the_server_sends_no_policy`). Field-verified on 0.4.136, with the red
   on 0.4.132 (FR-101 AC4).
-- The hub decides in [`feature_grant`, `hub.rs:640`](../crates/modules/fleet/src/hub.rs#L640). The
+- The hub decides in [`feature_grant`, `hub.rs:661`](../crates/modules/fleet/src/hub.rs#L661). The
   viewer reads `features_refused` into words naming whose decision it was
   ([`useSessionFeatures.ts:53`](../ui/src/composables/useSessionFeatures.ts#L53)). A reason it does
   not know still greys the control, so a newer server's refusal is never ignored.
@@ -3828,7 +3828,7 @@ sequenceDiagram
   `crypto.subtle`, and a page that cannot verify does not ask
   ([`peerAuthCanVerify`, `peerAuth.ts:138`](../ui/src/utils/peerAuth.ts#L138)), or every answer would read
   as a bad signature.
-- **What the device signs** ([`peer_auth_transcript`, `signaling.rs:240`](../crates/remote_control/src/signaling.rs#L240);
+- **What the device signs** ([`peer_auth_transcript`, `signaling.rs:265`](../crates/remote_control/src/signaling.rs#L265);
   [`sign_answer`, `peer_auth.rs:276`](../agents/roomlerd/src/peer_auth.rs#L276)): the transcript above,
   ECDSA P-256 over SHA-256 as WebCrypto verifies it. The daemon signs at both places an answer leaves it, so a
   GUI worker that built the answer never holds the key.
@@ -3875,7 +3875,7 @@ machine is a new identity until a person says otherwise.
 **The other direction: the device judges the browser (P1c).** The daemon judges the browser behind every in-org
 offer as it notes it ([`judge_offer`, `peer_auth.rs:231`](../agents/roomlerd/src/peer_auth.rs#L231)),
 and the hub records the verdict on the session's `session_started` audit row
-([`forward_answer`, `hub.rs:2507`](../crates/modules/fleet/src/hub.rs#L2507)). Nothing is refused
+([`forward_answer`, `hub.rs:2549`](../crates/modules/fleet/src/hub.rs#L2549)). Nothing is refused
 before FR-100 P3; the record is what the fleet's audit week is counted over.
 
 | Verdict | Means | The device |
@@ -3978,8 +3978,8 @@ is the daemon's own and never crosses the pipe.
 Each order on that channel names what asked (`rc_sessions::Via`,
 [`rc_sessions.rs:347`](../agents/roomlerd/src/rc_sessions.rs#L347), #4001), and the arm logs
 `the person at the device ended the session` with it as `via`
-([`signaling.rs:3060`](../agents/roomlerd/src/signaling.rs#L3060) → `log_device_end`,
-[`:8076`](../agents/roomlerd/src/signaling.rs#L8076) →
+([`signaling.rs:3223`](../agents/roomlerd/src/signaling.rs#L3223) → `log_device_end`,
+[`:8282`](../agents/roomlerd/src/signaling.rs#L8282) →
 [`rc_sessions.rs:382`](../agents/roomlerd/src/rc_sessions.rs#L382)):
 
 | `via` | what asked |
@@ -3998,9 +3998,9 @@ quote that old line as it read then. A pump with no encoder (#3245) asks on the 
 
 Every road that ends a session at the device logs that line, or the idle limit's, once and before
 it ends anything, through `log_device_end` (#4010): this arm, a session of a GUI worker's delegated
-table (`end_delegated_by_device`, [`signaling.rs:8092`](../agents/roomlerd/src/signaling.rs#L8092),
+table (`end_delegated_by_device`, [`signaling.rs:8298`](../agents/roomlerd/src/signaling.rs#L8298),
 §11.16.1), and an end while no connection is up (`end_in_gap`,
-[`:8126`](../agents/roomlerd/src/signaling.rs#L8126), §11.16). Until #4010 the person's end of a
+[`:8332`](../agents/roomlerd/src/signaling.rs#L8332), §11.16). Until #4010 the person's end of a
 delegated or kept session logged none. `a_device_end_is_logged_once_through_one_function`,
 `a_delegated_session_the_device_ends_logs_its_end_once` and `an_end_at_the_device_in_a_gap_logs_once`
 pin it.
@@ -4204,11 +4204,11 @@ sequenceDiagram
 | | |
 |---|---|
 | Decided by | the **agent**, the one party holding both halves: the codec its RTP track sends and the offer (`rtp_track_unanswerable`, `agents/roomlerd/src/peer.rs:14815`). A DataChannel transport is never refused: its track is a placeholder and takes VP8 instead (#2231, `rtp_track_codec`, `:14793`). An offer with no `m=video` is answered without the track |
-| Refused at | `rc:sdp.offer`, before the peer is built (`agents/roomlerd/src/signaling.rs:4820`). The warning names what the browser offered (`offered_video_codecs`, `peer.rs:14824`) |
-| Wire | the existing `error` plus `limit: "no_common_codec"` (`LIMIT_NO_COMMON_CODEC`, `crates/remote_control/src/signaling.rs:110`). No new `EndReason`: an older server drops a frame that carries one it does not know (the FR-27 P10 lesson) |
-| Hub | names it only from the agent and only with `error` (`device_end_limit`, `crates/modules/fleet/src/hub.rs:710`), on both ends' `rc:terminate` and in the `session_ended` audit row |
+| Refused at | `rc:sdp.offer`, before the peer is built (`agents/roomlerd/src/signaling.rs:4983`). The warning names what the browser offered (`offered_video_codecs`, `peer.rs:14824`) |
+| Wire | the existing `error` plus `limit: "no_common_codec"` (`LIMIT_NO_COMMON_CODEC`, `crates/remote_control/src/signaling.rs:135`). No new `EndReason`: an older server drops a frame that carries one it does not know (the FR-27 P10 lesson) |
+| Hub | names it only from the agent and only with `error` (`device_end_limit`, `crates/modules/fleet/src/hub.rs:731`), on both ends' `rc:terminate` and in the `session_ended` audit row |
 | Viewer | never retries it (`isRetryableTerminateReason`, `ui/src/composables/useRemoteControl.ts:353`) and says: *"This browser can't decode the video this device sends. Try Chrome, Edge or Safari, or turn on the OpenH264 plugin in Firefox's add-ons."* (`friendlyEndReason`, `:944`). An `rc:error` that arrives later for the same, already-ended session, from candidates still in flight, is ignored, so it cannot replace that sentence (`isFalloutOfEndedSession`, `:483`, #2326) |
-| Tests | the predicate on recorded offers (`codec_cap_tests` in `peer.rs`); the field's own offer, which `create_answer` fails on, is the one it refuses (`agents/roomlerd/tests/dc_track_codec.rs`); who may name the code (`only_the_device_names_no_common_codec`, `hub.rs:4598`); the real agent through a real server, with an H.264 offer as the control (`crates/tests/src/rc_no_common_codec_tests.rs:147`) |
+| Tests | the predicate on recorded offers (`codec_cap_tests` in `peer.rs`); the field's own offer, which `create_answer` fails on, is the one it refuses (`agents/roomlerd/tests/dc_track_codec.rs`); who may name the code (`only_the_device_names_no_common_codec`, `hub.rs:4640`); the real agent through a real server, with an H.264 offer as the control (`crates/tests/src/rc_no_common_codec_tests.rs:147`) |
 
 ⚠️ **The consent prompt has already been answered** by the time the offer
 arrives, so the person at the device approved a session that then cannot start.
@@ -4352,8 +4352,8 @@ own `rc:terminate`), not on the controller-ended one, where `ended_at` is alread
 hears the terminate and `merge_live_stats` matches nothing. So a session with no tick after the
 observation — overwhelmingly a short one — recorded none, which the freeze reads as `unknown`. Since
 P9d the observation signals the signalling loop the moment it lands (`agents/roomlerd/src/peer.rs:955`)
-and the loop sends one `rc:session.stats` at once (`agents/roomlerd/src/signaling.rs:2945`), by the
-same road the tick uses: the shared `send_one_session_stats` (`agents/roomlerd/src/signaling.rs:7272`) queues the sample on
+and the loop sends one `rc:session.stats` at once (`agents/roomlerd/src/signaling.rs:3108`), by the
+same road the tick uses: the shared `send_one_session_stats` (`agents/roomlerd/src/signaling.rs:7478`) queues the sample on
 **the peer's own sender**, the FR-43 seam the peer was built with (`peer.rs:295`) — the loop's outbound
 queue for its own session, flushed to the WS one hop later, or the delegation channel for a delegated
 session, so a supervised Mac's sample reaches the server under the daemon's identity, the one the
@@ -4399,12 +4399,12 @@ sequenceDiagram
 
 | Piece | What it does | Where |
 |---|---|---|
-| the message | `{t: 'rc:decode-error', stage, path, codec, error}`: `stage` is `configure` (the decoder's `configure()`), `decode` (its error callback, or `decode()` throwing), `pipe` (the RTP transform's reader or pipe) or, since FR-148 P4b-6 step 6b, `restart` (the data-channel worker restarted its decode path in place, §11.20.2; an agent that knows only the first three reads it as `other`); `path` is `webcodecs`, `vp9-444` or `hevc`; the codec and the message are cut to 64 and 160 characters | `decodeErrorWireMessage`, `ui/src/composables/useRemoteControl.ts:2659`; sent by `reportDecodeError` (`:7956`) from all three worker handlers |
+| the message | `{t: 'rc:decode-error', stage, path, codec, error}`: `stage` is `configure` (the decoder's `configure()`), `decode` (its error callback, or `decode()` throwing), `pipe` (the RTP transform's reader or pipe) or, since FR-148 P4b-6 step 6b, `restart` (the data-channel worker restarted its decode path in place, §11.20.2; an agent that knows only the first three reads it as `other`); `path` is `webcodecs`, `vp9-444` or `hevc`; the codec and the message are cut to 64 and 160 characters | `decodeErrorWireMessage`, `ui/src/composables/useRemoteControl.ts:2659`; sent by `reportDecodeError` (`:7961`) from all three worker handlers |
 | the counted marker | every `rc:decodestat` carries `de: 1`, so the agent knows this viewer counts and a zero is a measured one | `useRemoteControl.ts:2630`; read by `viewer_counts_decode_errors`, `agents/roomlerd/src/peer.rs:10951` |
 | the agent's arm | counts the error, logs the first eight with their stage, path, codec and message (bounded, control characters dropped; the spellings matched by equality, `restart` among the stages since FR-148 P4b-6), and asks for one sample at once; past eight a flood is counted, never logged or sent early. The line reads `control: rc:decode-error — the viewer's decoder failed; stage=<stage>`, with `none` when the message names no stage (its `stage` field reads `other` there): the prefix is as it was, and until FR-148 P4b-6 the tail said the viewer falls back to `<video>`, which its restart in place (§11.11) made false | `"rc:decode-error"`, `peer.rs:11512`; `viewer_decode_error`, `peer.rs:10912`; `decode_error_message`, `:10940` |
 | the count | per session, saturating; `None` until the viewer counts, so absent means **not counted**; carried to a new peer when a re-offer replaces one, as the clipboard tallies are | `SessionCounters::note_decode_error` / `decode_errors` / `carry_decode_errors`, `agents/roomlerd/src/session_telemetry.rs:488` |
 | the early samples | the first `de` and each of the first eight errors send one `rc:session.stats` at once, by the carrier's road (§11.9): a session someone leaves right after a black screen still records its count, and a short clean one its zero | the FR-102 P9d channel, `peer.rs` `attach_control_handler` |
-| the wire | `decode_errors: Option<u32>` on `rc:session.stats`, absent unless counted; an older server ignores it | `crates/remote_control/src/signaling.rs:764` |
+| the wire | `decode_errors: Option<u32>` on `rc:session.stats`, absent unless counted; an older server ignores it | `crates/remote_control/src/signaling.rs:797` |
 | the row | `remote_sessions.stats.decode_errors`, `$set` only from a sample that counted: a sample without it never writes a zero over a stored count | `merge_live_stats`, `crates/services/src/dao/remote_session.rs:187` |
 
 ⚠️ **Absent is not counted, never zero.** An older viewer sends no `de` and no `rc:decode-error`;
@@ -4438,7 +4438,7 @@ stateDiagram-v2
 | the decision | Whether this failure recovers. Before the first frame it does not: the page bans the transport and renegotiates, because the browser's probe was wrong. Past 3 rebuilds in 10 s it does not: a stream this decoder cannot take fails again on every key frame. The worker then reports the error once, and since FR-148 P4b-6 step 6b the page restarts the decode path in place (§11.20.2), with none of this budget | `createDecodeRecovery`, `ui/src/workers/rc-decode-recovery.ts:79` |
 | the rebuild | A new decoder, configured as the old one was, and one `request-keyframe` at once. `reset()` is not an option, because the error already closed the codec and `reset()` then throws. The leading-delta gate drops deltas and keeps asking until the key frame lands. The restart in place (§11.20.2) is this function with `restart` set | `rebuildDecoder`, `ui/src/workers/rc-dc-worker.ts:795` |
 | both failure routes | The decoder's error callback and `decode()` throwing go through one function. Without recovery each still posts its old message | `onDecoderFailure`, `rc-dc-worker.ts:828` |
-| the page | `decode-recovering` sends the same `rc:decode-error` as §11.10 and leaves the path up, so the agent's count still counts every error. `decode-recovered` logs the outage's length: `[rc] vp9-444 decode recovered in N ms, attempts K` (`hevc` on an HEVC session) | `useRemoteControl.ts:9077` |
+| the page | `decode-recovering` sends the same `rc:decode-error` as §11.10 and leaves the path up, so the agent's count still counts every error. `decode-recovered` logs the outage's length: `[rc] vp9-444 decode recovered in N ms, attempts K` (`hevc` on an HEVC session) | `useRemoteControl.ts:9082` |
 | a lost frame | The deltas behind a lost frame reference it, so the loss also re-arms the gate, on the same decoder. Before R1 they were decoded, painting garbage until the IDR landed, or failing the decoder. Since FR-148 P4b-6 the viewer's frame order says what a loss is, on either channel (§11.20.1): a referenced frame lost re-arms the gate, a chunk gap on `video-bytes` or a hole in `frame_seq` on `video-deadline`, and a discardable frame lost does not. ⚠️ Until P4b-6 a gap on `video-deadline`, the unordered channel a framed session opens beside `video-bytes`, never re-armed the gate: a lost packet there kills its chunk, and at 1 % loss a key frame rarely survives whole, so a gate waiting for one freezes a picture that would otherwise keep moving. That exception is gone. Only an agent under `video_deadline = on`, a lab lever, sends referenced frames there, and it showed what the exception cost: the deltas behind a lost frame were decoded, the decoder failed past this budget, and the session was re-created every 31 to 38 s. A loss there now holds the picture at the gate until a key frame comes whole. The switch below leaves the gate open on every loss, as before R1 | `rc-dc-worker.ts:690`; `orderFrame`, `:1182` |
 | the watchdog | Once a data-channel path has decoded a frame, only its frames count as progress: RTP bytes on the silent m-section must not hold off the watchdog's restart or re-create (§11.20.2) while the canvas is frozen. Before that frame RTP still counts, because the viewer opens its channel speculatively and an agent that ignores it sends RTP | `mediaAdvanced`, `useRemoteControl.ts:726` |
 
@@ -4476,8 +4476,8 @@ with no grep of `agent_logs`.
 | the reading | taken at the pump's 2 s heartbeat: the encoder's name, the capturer's `backend()` (`wgc`, `scrap`, `system-context`, `portal`, `mutter`, `drm`), and the input form's path and reason. Only the FFmpeg DC pump has an input form to name | `media_pump_ffmpeg_dc`, `agents/roomlerd/src/peer.rs:10237` |
 | a failed read | a heartbeat whose `rate_stats` failed reads `InputForm`'s default, CPU with no reason. A real CPU form always names its reason, so this one is dropped and the reading before it stands | `SessionCounters::note_video`, `agents/roomlerd/src/session_telemetry.rs:237` |
 | the early sample | a new reading sends one `rc:session.stats` at once, by the carrier's road (§11.9), so the row has it within a heartbeat and follows a form that moves in the session's first seconds | same |
-| the wire | `video: Option<SessionVideo>` on `rc:session.stats`, absent until the pump's first heartbeat; an older server ignores it | `crates/remote_control/src/signaling.rs:771` |
-| the check | the device is the only writer, so a reading with any field that is not a short lowercase name is dropped whole, and the row keeps its last | `SessionVideo::checked`, `crates/remote_control/src/models.rs:6474` |
+| the wire | `video: Option<SessionVideo>` on `rc:session.stats`, absent until the pump's first heartbeat; an older server ignores it | `crates/remote_control/src/signaling.rs:804` |
+| the check | the device is the only writer, so a reading with any field that is not a short lowercase name is dropped whole, and the row keeps its last | `SessionVideo::checked`, `crates/remote_control/src/models.rs:6613` |
 | the row | `remote_sessions.video`, beside `stats`, so `mark_ended`'s whole-`stats` write cannot reset it | `merge_live_stats`, `crates/services/src/dao/remote_session.rs:182` |
 
 ⚠️ **The reading cannot wait for the session's last sample.** When the viewer hangs up, the server
@@ -4526,7 +4526,7 @@ The VP9 pump now sends P1d's reading too (`vp9_libvpx`, CPU, `no_gpu_cell`,
 `agents/roomlerd/src/peer.rs:4414-4425`), so a VP9 session names its cell as an FFmpeg one does.
 The server checks every count against a bound (30 days, 240 fps, 64 followers, an hour) and drops
 a reading with one out of range whole, as it drops a bad name (`SessionVideo::checked`,
-`crates/remote_control/src/models.rs:6474`). The agent saturates every count at those bounds
+`crates/remote_control/src/models.rs:6613`). The agent saturates every count at those bounds
 (`SessionCounters::video`), so a session past one, an hour's wait for its first frame, keeps its
 cell and loses only that count's precision. The struct defaults field by field, so a later agent
 that drops a field costs that reading and never the rest of the sample.
@@ -4606,7 +4606,7 @@ cumulative for the worker's session.
 | the parse | the viewer is the untrusted side: a histogram must be exactly twelve counts that fit a `u32`, and a count must sit inside the row's bounds, so no viewer can make the agent send a reading the server drops whole | `ViewerReport::parse`, `agents/roomlerd/src/media_window.rs:389` |
 | the gate | kept only with `stats` on the session's new path | `note_viewer_decodestat`, `agents/roomlerd/src/peer.rs:10961` |
 | the tally | windows summed between two heartbeats, and the counts as last reported | `SessionCounters::note_viewer_report` / `take_viewer_window`, `agents/roomlerd/src/session_telemetry.rs:281` |
-| the reading | `frames_painted` beside `frames_encoded`, and `freezes`, bounded by `checked` (30 days at 240 fps; five freezes a second) | `SessionVideo`, `crates/remote_control/src/models.rs:6446` |
+| the reading | `frames_painted` beside `frames_encoded`, and `freezes`, bounded by `checked` (30 days at 240 fps; five freezes a second) | `SessionVideo`, `crates/remote_control/src/models.rs:6585` |
 
 ⚠️ **`frames_painted` and `freezes` are the viewer's word.** They are bounded on intake, never
 checked against what the agent sent. A read that takes painted frames as a cell's proof checks
@@ -4625,7 +4625,7 @@ one-second windows the histograms sum, `Some(0)` when none came since the last l
 `codec` and `chroma` (`rc:video-info`'s), `carrier` (`direct` or `relay`: `rc:video-info`'s
 `transport`, coarser than the row's carrier), and while a decode worker paints, `render` (`2d`,
 `fsr`, `rcas`) and `decoder_hw`. Each is absent when the page did not know it, and a value that is
-not a short lowercase name or a size is left out (`buildL4Upload`, `ui/src/composables/rcBench.ts:476`;
+not a short lowercase name or a size is left out (`buildL4Upload`, `ui/src/composables/rcBench.ts:485`;
 `benchJoin`, `useRemoteControl.ts:7645`). The record stays at `v: 1`, because the fields only add.
 Only an FFmpeg data-channel session has a `target_fps` to give. Its plan's `fps.granted` is the
 rate the encoder opened at without `fps-high`, and the grant's answer with it (the
@@ -4674,11 +4674,11 @@ flowchart LR
 | Piece | What it does | Where |
 |---|---|---|
 | the worker | one wire format and one decoder life: an assembler per video channel and the frame order between them (FR-148 P4b-6, §11.20.1), the key-frame gate, the backlog drop, R1's recovery, FR-130's colour space, the bench probe, the render modes, R0c's window and the capture hold. One paint and one 1 s `stats` message, with the keys both workers sent | `ui/src/workers/rc-dc-worker.ts` |
-| the codec | named by the page in `init-canvas` for every session; with none named it is VP9 profile 1, the VP9 worker's old default. HEVC Main is `HEVC_MAIN_CODEC_STRING`, the string the HEVC probe asks about too, so the two cannot drift | `startDcPath`, `ui/src/composables/useRemoteControl.ts:8792`; `:3214`; `DEFAULT_CODEC`, `rc-dc-worker.ts:208` |
+| the codec | named by the page in `init-canvas` for every session; with none named it is VP9 profile 1, the VP9 worker's old default. HEVC Main is `HEVC_MAIN_CODEC_STRING`, the string the HEVC probe asks about too, so the two cannot drift | `startDcPath`, `ui/src/composables/useRemoteControl.ts:8797`; `:3214`; `DEFAULT_CODEC`, `rc-dc-worker.ts:208` |
 | the crop | `classifyCrop` classifies every codec's frames and the first frame says how, but only HEVC acts on the class: an alignment crop paints and reports the visible picture, and a spurious one is re-wrapped to the coded picture (rc.100, rc.102). Any other codec paints its decoder's visible picture at its natural size, as the VP9 worker did (below) | `classifyCrop`, `rc-dc-worker.ts:1482`, applied at `:907` |
 | the name | `vp9-444` on VP9, AV1 and H.264 sessions, `hevc` on HEVC ones. It is the `path` of `rc:decode-error` and of the bench record, which the agent and the L4 reads keep, so it stays as it was. Only `msg.codec` says which codec ran | `DcPathLabel`, `useRemoteControl.ts:5095` |
-| the ban | a decoder that fails before its first frame bans the transport the path was started for, and its cell, as both workers did. So does the restart ladder's codec verdict (§11.20.2), through the same function | `onDcWorkerMessage`, `useRemoteControl.ts:8945`, `:9047`; `banDcTransport`, `:9171` |
-| a stale message | a message from a worker that is no longer the page's belongs to a stopped path and is dropped, so a stopped path cannot stop a newer one, now that one handle serves every codec | `useRemoteControl.ts:8946` |
+| the ban | a decoder that fails before its first frame bans the transport the path was started for, and its cell, as both workers did. So does the restart ladder's codec verdict (§11.20.2), through the same function | `onDcWorkerMessage`, `useRemoteControl.ts:8950`, `:9052`; `banDcTransport`, `:9176` |
+| a stale message | a message from a worker that is no longer the page's belongs to a stopped path and is dropped, so a stopped path cannot stop a newer one, now that one handle serves every codec | `useRemoteControl.ts:8951` |
 | the view | one `<canvas class="remote-video dc-canvas">`, mounted while `dcActive` | `ui/src/views/remote/RemoteControl.vue:1379` |
 | the watchdog | one counter, `dcFrames`, where VP9 and HEVC each had one | `mediaAdvanced`, `useRemoteControl.ts:726` |
 
@@ -4701,7 +4701,7 @@ strings. Four things changed inside the page:
   Under `roomler-rc-per-frame-msg` it also posts `frame-decoded` for a frame that changed size.
 - The backlog-drop line prints the backlog in ms, which is what the rule reads (ledger G05).
 - `dcStats`, the numbers the stats pill and the picture-size fallbacks read, start from zero with each path
-  (`stopDcPath`, `useRemoteControl.ts:9179`). One set serves every codec now, so a path must not show the last
+  (`stopDcPath`, `useRemoteControl.ts:9184`). One set serves every codec now, so a path must not show the last
   path's numbers, of another codec, until its own first `stats`. The two sets before R3 kept a stopped path's
   numbers, each for its own codec.
 
@@ -4729,12 +4729,12 @@ flowchart LR
 | Piece | What it does | Where |
 |---|---|---|
 | the switch | `localStorage.setItem('roomler-rc-dc-worker', '1')` turns it on and `'0'` off, then reconnect. Anything else is the default, read once per connect. The default is **off** until S11 (§ below), and it is one constant | `storedDcWorker`, `ui/src/composables/useRemoteControl.ts:4501`; `DC_WORKER_DEFAULT`, `:4499` |
-| the move | `startDcPath` posts the channel in the transfer list in the task that created it, the only task in which a channel can move: the spec ends its transferability at the end of that task, and at its first `send()`, which the viewer never calls on this channel. A browser that cannot transfer one throws `DataCloneError` from `postMessage` before anything is detached, so the channel is still the page's, whole, and the relay carries it. The console says which arm the session got, and why | `moveVideoChannelToWorker`, `ui/src/workers/rc-video-channel.ts:126`; `useRemoteControl.ts:8875` |
+| the move | `startDcPath` posts the channel in the transfer list in the task that created it, the only task in which a channel can move: the spec ends its transferability at the end of that task, and at its first `send()`, which the viewer never calls on this channel. A browser that cannot transfer one throws `DataCloneError` from `postMessage` before anything is detached, so the channel is still the page's, whole, and the relay carries it. The console says which arm the session got, and why | `moveVideoChannelToWorker`, `ui/src/workers/rc-video-channel.ts:126`; `useRemoteControl.ts:8880` |
 | the worker's side | sets the channel's binary type, which does not travel with it, and feeds every message to the same `onChunk` the relay's `chunk` message feeds, with no `sentAt` | `attachVideoChannel`, `ui/src/workers/rc-dc-worker.ts:729`, and `readVideoChannel`, `:747`; `onChunk`, `:666` |
-| the word back | the page keeps no copy of a channel it moved, so a move `postMessage` took can still fail in the worker. The worker says `video-channel-attached` as it takes the channel, and `message-error` when a message could not be received in its realm. The page waits 2 s from the worker's first answer to `init-canvas` (`decoder-configured` or `decoder-configure-error`), which the worker sends just before it reads the channel, so a slow module load is not inside the wait. No word by then, or a `message-error`, and the page stops the path, relays the channel on every later session of this viewer, and reconnects at once rather than at the watchdog. The flag lives in the composable (`dcWorkerMoveFailed`, `useRemoteControl.ts:6268`), so leaving the remote page and coming back clears it | `createChannelMoveWatch`, `ui/src/workers/rc-video-channel.ts:54`; `DC_WORKER_ATTACH_GRACE_MS`, `useRemoteControl.ts:4516`; `onVideoChannelMoveFailed`, `:9211`, read at connect, `:11928`; the worker, `rc-dc-worker.ts:642`, `:651` |
-| open and close | the worker posts `video-channel-open` and `video-channel-closed`, once each. The page marks `dc_open` and logs `[rc] <path> DC opened` and `DC closed`, as the relay's own handlers do | `onDcWorkerMessage`, `useRemoteControl.ts:8981` |
-| the delivery gap | the 1.5 s network-silence warning (the 2026-07-24 freeze triangulation) moves with the channel. One clock, `createDeliveryGapClock`, runs on whichever side reads the channel, and the page prints the same line | `rc-video-channel.ts:25`; `useRemoteControl.ts:8631`, `:8636` |
-| the page's object | a moved channel leaves a closed husk behind. It stays out of `channels`, so `teardown()` has nothing to close there | `useRemoteControl.ts:8875` |
+| the word back | the page keeps no copy of a channel it moved, so a move `postMessage` took can still fail in the worker. The worker says `video-channel-attached` as it takes the channel, and `message-error` when a message could not be received in its realm. The page waits 2 s from the worker's first answer to `init-canvas` (`decoder-configured` or `decoder-configure-error`), which the worker sends just before it reads the channel, so a slow module load is not inside the wait. No word by then, or a `message-error`, and the page stops the path, relays the channel on every later session of this viewer, and reconnects at once rather than at the watchdog. The flag lives in the composable (`dcWorkerMoveFailed`, `useRemoteControl.ts:6268`), so leaving the remote page and coming back clears it | `createChannelMoveWatch`, `ui/src/workers/rc-video-channel.ts:54`; `DC_WORKER_ATTACH_GRACE_MS`, `useRemoteControl.ts:4516`; `onVideoChannelMoveFailed`, `:9216`, read at connect, `:11933`; the worker, `rc-dc-worker.ts:642`, `:651` |
+| open and close | the worker posts `video-channel-open` and `video-channel-closed`, once each. The page marks `dc_open` and logs `[rc] <path> DC opened` and `DC closed`, as the relay's own handlers do | `onDcWorkerMessage`, `useRemoteControl.ts:8986` |
+| the delivery gap | the 1.5 s network-silence warning (the 2026-07-24 freeze triangulation) moves with the channel. One clock, `createDeliveryGapClock`, runs on whichever side reads the channel, and the page prints the same line | `rc-video-channel.ts:25`; `useRemoteControl.ts:8636`, `:8641` |
+| the page's object | a moved channel leaves a closed husk behind. It stays out of `channels`, so `teardown()` has nothing to close there | `useRemoteControl.ts:8880` |
 
 **Every edge, on both arms.** The switch changes who reads the channel. Past that, the edges that differ are the
 moved channel's own: a path that stops while its session goes on, and a move the worker does not confirm, or
@@ -4830,9 +4830,9 @@ minute.
 
 | Reading | The page stamps | The worker stamps | Read through |
 |---|---|---|---|
-| `fwd_ms` (N9, §11.13.1) | each relayed chunk's `sentAt` (`ui/src/composables/useRemoteControl.ts:8899`) | the chunk's arrival (`ui/src/workers/rc-dc-worker.ts:671`) | `fwdHopMs`, `ui/src/workers/rc-clock-cal.ts:151`, then the band below (`fwdSampleMs`, `:174`) |
+| `fwd_ms` (N9, §11.13.1) | each relayed chunk's `sentAt` (`ui/src/composables/useRemoteControl.ts:8904`) | the chunk's arrival (`ui/src/workers/rc-dc-worker.ts:671`) | `fwdHopMs`, `ui/src/workers/rc-clock-cal.ts:151`, then the band below (`fwdSampleMs`, `:174`) |
 | the age and the age at arrival (FR-1 P7, FR-70 M0), which FR-15's loop, the age split and FR-71's verdicts read | the agent's clock against its own, from `rc:clock` (`handleClockEcho`, `useRemoteControl.ts:7363`) | the paint and the arrival (`rc-dc-worker.ts:980`) | `workerAgentOffsetUs`, `rc-clock-cal.ts:184` |
-| L4 (FR-16) | a bench probe's send (`createBenchProber`, `ui/src/composables/rcBench.ts:188`) | the paint that carried it (`rc-dc-worker.ts:969`, `ui/src/workers/rc-webcodecs-worker.ts:199`) | `toPageEpochMs`, `rc-clock-cal.ts:191`: the worker hands its stamp back on the page's clock |
+| L4 (FR-16) | a bench probe's send (`createBenchProber`, `ui/src/composables/rcBench.ts:197`) | the paint that carried it (`rc-dc-worker.ts:969`, `ui/src/workers/rc-webcodecs-worker.ts:199`) | `toPageEpochMs`, `rc-clock-cal.ts:191`: the worker hands its stamp back on the page's clock |
 
 Every other reading is one context's own: `queue_ms` and `queue_arr_ms` are differences of intervals on the worker's
 clock and on the agent's, where a constant offset cancels (§11.14.2), and so are the freezes since #3875 (a gap between
@@ -4858,12 +4858,12 @@ sequenceDiagram
 | Piece | What it does | Where |
 |---|---|---|
 | the page's half | pings one round trip at a time, 20 ms apart, ten to a round; keeps every sample, and posts the skew of the lowest RTT once a round has one of 1 ms or less. A ping with no answer in 1 s ends its round. A round with no trusted answer runs again 2 s later, three rounds in all, and then the page gives up. Nothing waits for it | `createClockCalibration`, `ui/src/workers/rc-clock-cal.ts:225`; `calSample` `:120`, `pickCalSample` `:130` |
-| the start | the data-channel worker's as `startDcPath` makes it, the RTP transform's as `installWebCodecsTransform` installs it. The data-channel worker starts before the session request goes out, so its pings normally finish before media flows | `startWorkerClockCal`, `useRemoteControl.ts:7387`, called at `:8937` and `:8544` |
+| the start | the data-channel worker's as `startDcPath` makes it, the RTP transform's as `installWebCodecsTransform` installs it. The data-channel worker starts before the session request goes out, so its pings normally finish before media flows | `startWorkerClockCal`, `useRemoteControl.ts:7387`, called at `:8942` and `:8549` |
 | the answer | the worker's first branch: stamped as the ping arrives, before anything else runs | `rc-dc-worker.ts:572`; `rc-webcodecs-worker.ts:141` |
-| the stamp of the answer | the page hands a pong to the calibration before any other handler. A pong from a worker that is no longer the page's never reaches a newer worker's calibration, and an answer to a ping the page gave up on is dropped by its number | `useRemoteControl.ts:8950`, `:8463` |
+| the stamp of the answer | the page hands a pong to the calibration before any other handler. A pong from a worker that is no longer the page's never reaches a newer worker's calibration, and an answer to a ping the page gave up on is dropped by its number | `useRemoteControl.ts:8955`, `:8468` |
 | the skew | one number per worker, `pageSkewMs`, 0 until it arrives. Every reading through 0 is the arithmetic of before, bit for bit | `rc-dc-worker.ts:402`, set at `:615`; `rc-webcodecs-worker.ts:94`, `:150` |
 | the band (#3596) | the data-channel worker's second number, `pageSkewBandMs`: how far below zero a `fwd` reading can fall on a real hop, from the round trip the page posts beside the skew. 0 until the skew arrives with its round trip, and again when the session closes. The RTP transform has no relayed hop, and reads only the skew | `rc-dc-worker.ts:407`, set at `:619`, applied at `:671`, cleared at `:1404`; `calBandMs`, `rc-clock-cal.ts:165`; posted at `:256` |
-| the stop | a path that stops stops its calibration: no more pings, and no verdict | `stopDcPath`, `useRemoteControl.ts:9199`; `stopWebCodecsPath`, `:8611` |
+| the stop | a path that stops stops its calibration: no more pings, and no verdict | `stopDcPath`, `useRemoteControl.ts:9204`; `stopWebCodecsPath`, `:8616` |
 | the console | one line per worker: `[rc] vp9-444 decode worker clock: 7.25 ms behind the page's (the fastest of 10 round trips, 0.12 ms) - the worker reads the page's timestamps through it (#3566)`, or that it measured nothing, with the fastest round trip it saw. The line is the field read of the skew | `useRemoteControl.ts:7387` |
 
 **The error, and the band (#3596).** A round trip's skew is wrong by at most half its RTT, whichever leg was slow, so
@@ -4885,7 +4885,7 @@ only to its grain, as it times every hop only to its grain.
 **The switch.** `localStorage.setItem('roomler-rc-clock-cal', '0')`, then reconnect, and the page measures no
 worker's clock: each worker reads the page's timestamps on its own clock, as before #3566, and the console says so
 once per connect. Anything else, no value, or storage that cannot be read leaves it on (`storedClockCal`,
-`rc-clock-cal.ts:59`, read at `useRemoteControl.ts:11934`). It is on by default, because it is a fix, and the switch
+`rc-clock-cal.ts:59`, read at `useRemoteControl.ts:11939`). It is on by default, because it is a fix, and the switch
 is there because FR-15's live law reads the age it corrects. It is ledger row `r0:CLOCK-1`, which retires after a
 week of field reads with it on.
 
@@ -4946,10 +4946,10 @@ sequenceDiagram
 | Rule | Where |
 |---|---|
 | Only `redialing` is taken over: the ladder's timer waiting, the args known, not external. A request or a consent prompt in flight reads `live`, and a live session gets the banner, never a reload in the middle of it | `rcReloadState`, `ui/src/composables/useRemoteControl.ts:446` |
-| The redial is stopped, not failed: no request leaves a page that is unloading. If the page is still there 20 s later, `releaseRedial` re-arms the ladder with its backoff, and the recorded resume is deleted, or an F5 inside the minute would open a second session beside the redial and, on a device that asks, a second prompt | `reloadSurface`, `useRemoteControl.ts:10077`; `startReload`, `ui/src/utils/staleBuildWatch.ts:284` |
+| The redial is stopped, not failed: no request leaves a page that is unloading. If the page is still there 20 s later, `releaseRedial` re-arms the ladder with its backoff, and the recorded resume is deleted, or an F5 inside the minute would open a second session beside the redial and, on a device that asks, a second prompt | `reloadSurface`, `useRemoteControl.ts:10082`; `startReload`, `ui/src/utils/staleBuildWatch.ts:284` |
 | An external session (FR-52) is never taken over: its login opened one session, and another costs the device's password | `rcReloadState`; the banner says Reload ends it |
-| Work only this page holds keeps the redial: a transfer the redial would resume (rc.19), a recording's download | `reloadSurface.state`, `useRemoteControl.ts:10077` |
-| The next load resumes once, for the same signed-in person, through the redial's own ladder: the connect args set, the attempt count at least 1, the phase `reconnecting`, then the attempt. A first connect would start the ladder at 0, where `rc:error` gives up on `agent_offline`: a tab reloaded while its device restarted for an update would stop there. Its record is `after_drop`. A load with no resume recorded never connects by itself | `resumeAfterNewBuild`, `ui/src/views/remote/RemoteControl.vue:5519`; `resumeAfterReload`, `useRemoteControl.ts:10120`; `resumeArgsFor`, `ui/src/utils/staleBuildPolicy.ts:318` |
+| Work only this page holds keeps the redial: a transfer the redial would resume (rc.19), a recording's download | `reloadSurface.state`, `useRemoteControl.ts:10082` |
+| The next load resumes once, for the same signed-in person, through the redial's own ladder: the connect args set, the attempt count at least 1, the phase `reconnecting`, then the attempt. A first connect would start the ladder at 0, where `rc:error` gives up on `agent_offline`: a tab reloaded while its device restarted for an update would stop there. Its record is `after_drop`. A load with no resume recorded never connects by itself | `resumeAfterNewBuild`, `ui/src/views/remote/RemoteControl.vue:5519`; `resumeAfterReload`, `useRemoteControl.ts:10125`; `resumeArgsFor`, `ui/src/utils/staleBuildPolicy.ts:318` |
 | A session that ended within 5 minutes, or whose rating prompt is up, holds the page: its notice and its error are what the person is reading | `RC_ENDED_HOLD_MS`, `useRemoteControl.ts:471` |
 
 The device decides consent for the resumed session the way it would have for the redial, per device and user,
@@ -4963,7 +4963,7 @@ banner, and the reload waits for its next cut, its end, or a click on Reload.
 A server roll used to end every live session. The device closed every peer the moment its control socket
 dropped, although the pixels never crossed the server ([FR-138](fr/FR-138-the-session-outlives-its-control-socket.md)
 §2). The org loop now owns the sessions and lends them to each connection (`SessionTable`,
-`agents/roomlerd/src/session_table.rs:639`). When a connection loses only its path, a live session is **kept**:
+`agents/roomlerd/src/session_table.rs:645`). When a connection loses only its path, a live session is **kept**:
 its peer, pumps, input, banner, idle clock and recording run on, and the next connection's hello claims it back in
 `kept_sessions`. The server answers `rc:session.resumed`, and the session goes on under its own id, or
 `rc:terminate`, and it closes.
@@ -4973,28 +4973,28 @@ its peer, pumps, input, banner, idle clock and recording run on, and the next co
 | `rc_sessions_survive_reattach` in the config, or `ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH`. Device-side: `DesiredConfig` has no such field, so no push sets it | on, since P4-1: only `0`, `false`, `no` or `off` turns it off, and an empty or unknown value is on. Off on one device: `roomler config set rc_sessions_survive_reattach off`, then a restart | once per connection (`survive_enabled`, `agents/roomlerd/src/session_table.rs:100`). On, the hello says `rc-resume` (`apply_resume_word`, `:129`), and so does every heartbeat that re-announces the caps. A loop that holds the delegation host, a supervised Mac's daemon, reads it as every loop does since P2b: its delegated sessions are kept by the GUI worker on its orders, and one it cannot keep it does not claim (`connection_keeps`, `:115`; §11.16.1) |
 
 On, the device still keeps nothing until the server it speaks to announces a window, `rc:agent.resume_window {secs}`
-(`set_window`, `agents/roomlerd/src/session_table.rs:1391`). The device caps it at 120 s (`WINDOW_CAP`, `:70`), a
+(`set_window`, `agents/roomlerd/src/session_table.rs:1397`). The device caps it at 120 s (`WINDOW_CAP`, `:70`), a
 window of 0 withdraws it, and each connection starts with none. Off, or with no window ever announced, every exit
 closes every peer as `close_all_peers` did, in the same order, under the same `ws_disconnect` label and with the same
-`torn down peers` line (`close_all`, `:1732`).
+`torn down peers` line (`close_all`, `:1738`).
 
 **The switch alone changes nothing** (P4-0). Everything it gates waits for a window this connection's server
 announced and has not withdrawn, read at the moment of each decision (`window_open`,
-`agents/roomlerd/src/session_table.rs:1375`): the server's end said peer to peer (C1, below), and on a supervised
+`agents/roomlerd/src/session_table.rs:1381`): the server's end said peer to peer (C1, below), and on a supervised
 Mac a delegated session offered `keepable`, its record, and the daemon serving a session it holds (§11.16.1, A1 to
 A3). A device the resume scope does not cover is announced no window, so with its switch on it behaves exactly as
 with it off, and the scope alone stages the fleet, the switch's default being on since P4-1. The tests compare the
 two on what can be seen of a session (its peer's closes, what it said on its control channel, the end hook, the
 lines, what is kept, what the server hears after the next hello, what the GUI worker is told), for a window never
-announced, one announced as 0, and one withdrawn: at each of the seventeen arms
-(`p4_0_with_no_window_every_arm_ends_as_with_the_switch_off`, `:4603`), at the server's end of a session
-(`p4_0_with_no_window_the_servers_end_closes_at_once_as_off`, `:4675`), and on the delegation host
-(`p4_0_with_no_window_the_delegation_host_is_the_switch_off`, `:4831`).
+announced, one announced as 0, and one withdrawn: at each of the eighteen arms
+(`p4_0_with_no_window_every_arm_ends_as_with_the_switch_off`, `:4611`), at the server's end of a session
+(`p4_0_with_no_window_the_servers_end_closes_at_once_as_off`, `:4683`), and on the delegation host
+(`p4_0_with_no_window_the_delegation_host_is_the_switch_off`, `:4839`).
 
 ```mermaid
 stateDiagram-v2
     [*] --> Attached: the answer is sent
-    Attached --> Kept: one of the twelve transient exits
+    Attached --> Kept: one of the thirteen transient exits
     Kept --> Attached: the server says resumed
     Attached --> Closed: a terminate, a re-offer, an end at the device, a terminal exit
     Attached --> Closed: a transient exit that finds its peer dead
@@ -5005,14 +5005,14 @@ stateDiagram-v2
     Closed --> [*]
 ```
 
-Which way the connection ends decides (`ConnExit::kind`, `agents/roomlerd/src/session_table.rs:216`):
+Which way the connection ends decides (`ConnExit::kind`, `agents/roomlerd/src/session_table.rs:220`):
 
 | The connection ends because | Its sessions | `ConnExit` |
 |---|---|---|
 | a stop, an update, a restart | close | `Shutdown` |
 | the computer is going to sleep, or a hold for it starts during a gap | close | `Sleep` |
 | a resume from suspend, at least 120 s napped: read by the wall-clock check, or measured at the RX deadline where the monotonic clock counts the sleep, as Windows' does (P2a-2, M2) | close | `ResumeFromSuspend` |
-| no inbound frame within the RX deadline, after a pause under 120 s or none. `ConnExit::after_rx_deadline` (`agents/roomlerd/src/session_table.rs:289`) picks this row or the one above from the pause the late keepalive measured (§ "The lines a resume writes") | kept | `RxDeadline` |
+| no inbound frame within the RX deadline, after a pause under 120 s or none. `ConnExit::after_rx_deadline` (`agents/roomlerd/src/session_table.rs:295`) picks this row or the one above from the pause the late keepalive measured (§ "The lines a resume writes") | kept | `RxDeadline` |
 | the net-change probe, two strikes | kept, and closed once it leaves `Connected` | `NetChangeProbe` |
 | the net-change re-probe ping failed | kept, and closed once it leaves `Connected` | `NetChangeReprobe` |
 | the keepalive ping unanswered, two strikes | kept | `KeepaliveUnanswered` |
@@ -5026,7 +5026,8 @@ Which way the connection ends decides (`ConnExit::kind`, `agents/roomlerd/src/se
 | the pong RTT degraded, two strikes | kept | `PongRttDegraded` |
 | `rc:goodbye`: deleted, refused, displaced | close | `Goodbye` |
 | FR-40's key rotation | close | `KeyRotated` |
-| the token is refused at the next dial (`AuthRejected`) | close, kept ones included | `agents/roomlerd/src/signaling.rs:1375` |
+| a hand-over: the old socket stayed silent after a network change, and the next connection starts on the replacement dialled beside it (FR-22 P5b, §12.1.8) | kept, and closed once it leaves `Connected` | `Handover` |
+| the token is refused at the next dial (`AuthRejected`) | close, kept ones included | `agents/roomlerd/src/signaling.rs:1450` |
 
 A session is never kept when it was built with no link: an external one (FR-52, D3), one built while the switch was
 off, or a delegated session a GUI worker serves on its own table (an older worker's, §11.16.1). Those close at every
@@ -5036,24 +5037,24 @@ and the worker keeps the peer (§11.16.1).
 
 | Rule | Where |
 |---|---|
-| ⚠️ Nothing leaves the table except through `close_within_budget`. `AgentPeer`'s `Drop` does not close its `RTCPeerConnection`, so a kept peer that is dropped is the ephemeral-port leak. A table dropped while it holds peers still closes them, with a WARN | `Drop for SessionTable`, `agents/roomlerd/src/session_table.rs:2063` |
-| The deadline is set once, at the detach, to the window. A reconnect does not move it, and a claim answered after it is a claim refused: the device closes the session and answers `rc:terminate agent_disconnect` | `end_connection`, `agents/roomlerd/src/session_table.rs:1635`; `resume`, `:1572` |
-| The deadlines are served wherever the loop waits: the backoff, the dial, the hello's send and the overlay's start (up to 15 s, and unbounded, between a connection's start and its loop: P2a-2, L8), and the connection's own loop until the claim is answered | `serving_kept`, `agents/roomlerd/src/signaling.rs:7900`; the hello, `:2066`; the overlay, `:2170` |
-| Every sender a session holds is one link: the peer's ICE-candidate handler, the state handler that sends `Terminate` on `Failed`, the watchdog, the `record` context and the `privacy` reporter. The table points it at each new connection. While the session is kept the link never waits and drops what it is given, except what the server must hear anyway: the session's own `Terminate`, which closes the peer and queues the end, and its recording's and curtain's activity, which waits for a connection as an end does, for the audit (P2a-2, L9) | `SessionLink`, `agents/roomlerd/src/session_table.rs:414`; `forward`, `:478`; `heard_while_kept`, `:466` |
+| ⚠️ Nothing leaves the table except through `close_within_budget`. `AgentPeer`'s `Drop` does not close its `RTCPeerConnection`, so a kept peer that is dropped is the ephemeral-port leak. A table dropped while it holds peers still closes them, with a WARN | `Drop for SessionTable`, `agents/roomlerd/src/session_table.rs:2069` |
+| The deadline is set once, at the detach, to the window. A reconnect does not move it, and a claim answered after it is a claim refused: the device closes the session and answers `rc:terminate agent_disconnect` | `end_connection`, `agents/roomlerd/src/session_table.rs:1641`; `resume`, `:1578` |
+| The deadlines are served wherever the loop waits: the backoff, the dial, the hello's send and the overlay's start (up to 15 s, and unbounded, between a connection's start and its loop: P2a-2, L8), and the connection's own loop until the claim is answered | `serving_kept`, `agents/roomlerd/src/signaling.rs:8106`; the hello, `:2175`; the overlay, `:2279` |
+| Every sender a session holds is one link: the peer's ICE-candidate handler, the state handler that sends `Terminate` on `Failed`, the watchdog, the `record` context and the `privacy` reporter. The table points it at each new connection. While the session is kept the link never waits and drops what it is given, except what the server must hear anyway: the session's own `Terminate`, which closes the peer and queues the end, and its recording's and curtain's activity, which waits for a connection as an end does, for the audit (P2a-2, L9) | `SessionLink`, `agents/roomlerd/src/session_table.rs:420`; `forward`, `:484`; `heard_while_kept`, `:472` |
 | ⚠️ The consent prompt keeps the connection's own sender: `await_prompt_or_socket_end` reads its close to withdraw a prompt (#2416) | `agents/roomlerd/src/signaling.rs:413` |
-| The person at the device ends a kept session at once: it stops serving, says `rc:ended {reason}` on its control channel, closes after the grace, and its `rc:terminate` goes out on the current connection, or on the next one, after its hello. A pump with no encoder asks through the same channel, and a kept one's end is `no_video` too, never the person's `host_disconnect` (P2a-2, L10). The end is logged once, before it, as on every road (#4010) | `end_kept_by_device`, `agents/roomlerd/src/session_table.rs:1811`; `end_in_gap`, `agents/roomlerd/src/signaling.rs:8126`; `log_device_end`, `:8076`; `no_video`, `agents/roomlerd/src/session_table.rs:1449` |
-| The server's end of a session the table holds, attached or kept (a kick, the maximum length, a refused claim): control stops at once, `rc:ended {reason, limit}` goes on its control channel, and the peer closes after the grace, on a task of its own. Its viewer may not have rejoined since a resume, and to a viewer a bare close reads as a drop, which it redials: on an owner's or an auto-consent device that undid the kick. The viewer reads `rc:ended` as it reads `rc:terminate`, and the first of the two wins (§11.17). Off, or with no window open on this connection, the switch on included, the end closes the peer at once and says nothing, as before (P2a-2, C1; P4-0). A session kept under an earlier connection's window is no exception: with no window its claim is refused `agent_disconnect` at the hello, which its viewer redials after anyway. A GUI worker's delegated table always says it, since it holds only what the daemon offered `keepable` under its window | `close_terminated`, `agents/roomlerd/src/session_table.rs:1475`; its call in the `Terminate` arm, `agents/roomlerd/src/signaling.rs:5181`; `p4_0_a_kept_sessions_end_on_a_connection_with_no_window_closes_at_once`, `agents/roomlerd/src/session_table.rs:4712` |
-| A dead peer, `Failed` or `Closed`, is never kept and never resumed. Its state handler says `Terminate` once, on `Failed`, and the watchdog stops watching there, so one that died while its socket was dying told only that socket. A transient exit closes it and says its end, `error`, on the next connection; a claim answered after it died is refused the same way (P2a-2, M1) | `end_connection`, `agents/roomlerd/src/session_table.rs:1635`; `resume`, `:1572`; `AgentPeer::is_dead`, `agents/roomlerd/src/peer.rs:14353` |
-| A connection that ends before its server announced a window (the window comes after the hello) closes what it built, as before. What the last connection kept keeps its own deadline, and the next hello claims it (P2a-2, M3) | `end_connection`, `agents/roomlerd/src/session_table.rs:1635` |
-| What the server must hear is never lost to a full queue: an end at the device, a kept session's own end and reports, the answer to a claim the device can no longer honour, a request refused as busy. It waits, in order, for room on this connection's queue, and the loop's table arm sends it the moment there is room; with no connection, the next one's hello is followed by it. Nothing waits on it (P2a-2, L7) | `queue_end`, `agents/roomlerd/src/session_table.rs:1849`; `next_event`, `:1893` |
-| Kept sessions count against `rc_max_sessions`: a request that would put one beside a kept peer past it is refused as busy (`rc:terminate agent_hangup`), and the table never keeps more than the capacity | `full_beside_kept`, `agents/roomlerd/src/session_table.rs:1545` |
+| The person at the device ends a kept session at once: it stops serving, says `rc:ended {reason}` on its control channel, closes after the grace, and its `rc:terminate` goes out on the current connection, or on the next one, after its hello. A pump with no encoder asks through the same channel, and a kept one's end is `no_video` too, never the person's `host_disconnect` (P2a-2, L10). The end is logged once, before it, as on every road (#4010) | `end_kept_by_device`, `agents/roomlerd/src/session_table.rs:1817`; `end_in_gap`, `agents/roomlerd/src/signaling.rs:8332`; `log_device_end`, `:8282`; `no_video`, `agents/roomlerd/src/session_table.rs:1455` |
+| The server's end of a session the table holds, attached or kept (a kick, the maximum length, a refused claim): control stops at once, `rc:ended {reason, limit}` goes on its control channel, and the peer closes after the grace, on a task of its own. Its viewer may not have rejoined since a resume, and to a viewer a bare close reads as a drop, which it redials: on an owner's or an auto-consent device that undid the kick. The viewer reads `rc:ended` as it reads `rc:terminate`, and the first of the two wins (§11.17). Off, or with no window open on this connection, the switch on included, the end closes the peer at once and says nothing, as before (P2a-2, C1; P4-0). A session kept under an earlier connection's window is no exception: with no window its claim is refused `agent_disconnect` at the hello, which its viewer redials after anyway. A GUI worker's delegated table always says it, since it holds only what the daemon offered `keepable` under its window | `close_terminated`, `agents/roomlerd/src/session_table.rs:1481`; its call in the `Terminate` arm, `agents/roomlerd/src/signaling.rs:5344`; `p4_0_a_kept_sessions_end_on_a_connection_with_no_window_closes_at_once`, `agents/roomlerd/src/session_table.rs:4720` |
+| A dead peer, `Failed` or `Closed`, is never kept and never resumed. Its state handler says `Terminate` once, on `Failed`, and the watchdog stops watching there, so one that died while its socket was dying told only that socket. A transient exit closes it and says its end, `error`, on the next connection; a claim answered after it died is refused the same way (P2a-2, M1) | `end_connection`, `agents/roomlerd/src/session_table.rs:1641`; `resume`, `:1578`; `AgentPeer::is_dead`, `agents/roomlerd/src/peer.rs:14353` |
+| A connection that ends before its server announced a window (the window comes after the hello) closes what it built, as before. What the last connection kept keeps its own deadline, and the next hello claims it (P2a-2, M3) | `end_connection`, `agents/roomlerd/src/session_table.rs:1641` |
+| What the server must hear is never lost to a full queue: an end at the device, a kept session's own end and reports, the answer to a claim the device can no longer honour, a request refused as busy. It waits, in order, for room on this connection's queue, and the loop's table arm sends it the moment there is room; with no connection, the next one's hello is followed by it. Nothing waits on it (P2a-2, L7) | `queue_end`, `agents/roomlerd/src/session_table.rs:1855`; `next_event`, `:1899` |
+| Kept sessions count against `rc_max_sessions`: a request that would put one beside a kept peer past it is refused as busy (`rc:terminate agent_hangup`), and the table never keeps more than the capacity | `full_beside_kept`, `agents/roomlerd/src/session_table.rs:1551` |
 | Each detach, resume and close logs one line that names its session id: a two-org daemon uploads every org's lines under one enrollment, so a line without its session cannot be paired (P0) | `rc session detached`, `rc session resumed`, `rc session closed` |
 
 Each path into Closed has a unit test on a peer that counts its closes, in `session_table::tests`, and so does each
 P2a-2 fix, written first. The field test is FR-138's P3.
 
 What P2a-2 leaves to others: a computer that goes to sleep while no connection is up closes the kept sessions only at
-its next dial, when FR-55's hold is read (`agents/roomlerd/src/signaling.rs:1282`), or at their deadline. FR-140
+its next dial, when FR-55's hold is read (`agents/roomlerd/src/signaling.rs:1351`), or at their deadline. FR-140
 (#3619) makes the gap hear the sleep, and swaps the signal that measures a pause at the RX deadline, under the same
 120 s line.
 
@@ -5065,9 +5066,9 @@ daemon will claim is split between them, and each half keeps what it owns:
 
 | | Owned by | Where |
 |---|---|---|
-| The peer, its sockets and its close | the GUI worker, on a second session table beside its own, driven by the daemon's orders | `SessionTable::for_worker`, `agents/roomlerd/src/session_table.rs:704`; `DelegatedSide`, `agents/roomlerd/src/signaling.rs:7932` |
-| The claim, the window, the verb, what the server must hear | the daemon, in a record with no peer | `Record`, `agents/roomlerd/src/session_table.rs:602` |
-| The deadline | both, from one number: the daemon sets it at the detach and sends it as `keep_ms`, and the worker closes its peer on its own copy, capped at 120 s. The daemon's is never later, so "the daemon refused" always means "the worker closes". The worker's own close says `agent_disconnect` up the channel, so a record whose `Resumed` was lost to a full queue does not stay live with no peer behind it | `detach_records`, `agents/roomlerd/src/session_table.rs:1213`; `detach_named`, `:834`; `close_due`, `:1998` |
+| The peer, its sockets and its close | the GUI worker, on a second session table beside its own, driven by the daemon's orders | `SessionTable::for_worker`, `agents/roomlerd/src/session_table.rs:710`; `DelegatedSide`, `agents/roomlerd/src/signaling.rs:8138` |
+| The claim, the window, the verb, what the server must hear | the daemon, in a record with no peer | `Record`, `agents/roomlerd/src/session_table.rs:608` |
+| The deadline | both, from one number: the daemon sets it at the detach and sends it as `keep_ms`, and the worker closes its peer on its own copy, capped at 120 s. The daemon's is never later, so "the daemon refused" always means "the worker closes". The worker's own close says `agent_disconnect` up the channel, so a record whose `Resumed` was lost to a full queue does not stay live with no peer behind it | `detach_records`, `agents/roomlerd/src/session_table.rs:1219`; `detach_named`, `:840`; `close_due`, `:2004` |
 
 A roll, end to end. A two-row Mac differs only in the worker's own socket, which a roll also drops and which no
 longer matters: the orders, the server's end of a session among them (`Ended`), and the deadlines are served while
@@ -5106,23 +5107,23 @@ sequenceDiagram
 
 | Rule | Where |
 |---|---|
-| A1 — while the daemon's table keeps, a message about a session the daemon's own table holds is served by the daemon and never crosses to a worker that attached since. It keeps while a window is open on this connection, or while a session is still kept from an earlier one, whose peer is the daemon's to close. Otherwise, the switch on alone included, the gate is today's (P4-0) | `served_by_daemon`, `agents/roomlerd/src/delegate.rs:424`; `keeping`, `agents/roomlerd/src/session_table.rs:1385`; the gate, `agents/roomlerd/src/signaling.rs:3966` |
-| A2 — `SessionParams.keepable` says the daemon will claim the session: the switch on and a window open on this connection (P4-0: the switch alone is not enough), an attached worker that said `keep-delegated` (matched by equality), never an external session, and never a session a one-row Mac's daemon held for its offer, asked while no worker was attached (#4543, §5.1a). Of a worker's feature words the daemon keeps only those it knows, each once, as it keeps only the capability words it knows (`worker_words`) | `session_keepable`, `agents/roomlerd/src/delegate.rs:432`; `worker_feature_words`, `:293`; `worker_words`, `:630`; `worker_keeps`, `:2740`; the params, `agents/roomlerd/src/signaling.rs:4402`; the held session's, `hold`, `agents/roomlerd/src/delegate.rs:2064` |
-| A3 — a keepable session's crossed offer gets a record while the window is still open (P4-0), under the attach generation the gate read before the offer crossed, so a channel that ends in between leaves a record of a gone worker. A window withdrawn between the params and the offer leaves the worker a session the daemon orders nothing about, which still closes on its own end (B6), its `Terminate` or the channel's end. The worker's replies about it go into the record's link: to the connection while attached, and while kept what the server must hear goes to the table and the rest is dropped. Nothing waits | `cross_offer`, `agents/roomlerd/src/session_table.rs:737`; the read, `agents/roomlerd/src/signaling.rs:3959`; `relay_upstream`, `agents/roomlerd/src/delegate.rs:2886` |
-| A4 — a transient exit with a window keeps the record and sends one `Detached` per exit; a terminal exit, no window (M3: one the scope's reconcile withdrew since the record was made), a record past the capacity, the switch off at the next connection or the daemon's deadline closes it and sends `Close` | `detach_records`, `agents/roomlerd/src/session_table.rs:1213`; `close_record`, `:1170` |
-| A5, A6 — the hello claims the kept records. `rc:session.resumed` before the daemon's deadline, with the same worker attached, re-attaches one and sends `Resumed`; otherwise the record goes, the worker is told to close, and the server hears `agent_disconnect` | `kept_ids`, `agents/roomlerd/src/session_table.rs:1531`; `resume_record`, `:1283` |
-| A7 — the server's end (a kick, the maximum length, a refused claim, the viewer's hang-up) drops the record and is ordered to its worker as `Ended {session_id, reason, limit}`, on the lane the worker serves wherever its loop waits, its own socket's dial, hello and backoffs included; the `Terminate` still crosses as before, on the inbound lane, which waits for that socket. The worker ends the session as the `Terminate` would: the recording's end and the banner, the final stats up the channel through the queue that never waits, `rc:ended` on its control channel, the close after the grace (C1). The first of the two it reads ends it, and the other finds nothing. Only the worker whose record it is gets the order, so an older worker never does. A bare `Close` it is not: one could overtake the end and close the peer before the end is said | `drop_record`, `agents/roomlerd/src/session_table.rs:790`; its call, `agents/roomlerd/src/signaling.rs:3953`; the worker's end, `end_ordered`, `agents/roomlerd/src/session_table.rs:1013` |
-| A9, D6 — the host bumps an attach generation each time a channel ends, however it ends, an I/O error included (a worker gone mid-write is EPIPE), before the next worker can attach: a record of an older one is never claimed, counted or resumed. Each bound record hears its session end as `error`, which the server hears on this connection, or after the next hello, and the worker's `keep-delegated` goes with the channel. The queue, the caps and keep busy's questions are cleared by `run` however the channel ends, outside the switch, a line over the read limit included | `records_channel_ended`, `agents/roomlerd/src/delegate.rs:2694`; `channel_ended`, `:2659`; `prune_records`, `agents/roomlerd/src/session_table.rs:1194` |
-| A10 — kept records count against `rc_max_sessions` | `len`, `agents/roomlerd/src/session_table.rs:1512` |
+| A1 — while the daemon's table keeps, a message about a session the daemon's own table holds is served by the daemon and never crosses to a worker that attached since. It keeps while a window is open on this connection, or while a session is still kept from an earlier one, whose peer is the daemon's to close. Otherwise, the switch on alone included, the gate is today's (P4-0) | `served_by_daemon`, `agents/roomlerd/src/delegate.rs:424`; `keeping`, `agents/roomlerd/src/session_table.rs:1391`; the gate, `agents/roomlerd/src/signaling.rs:4129` |
+| A2 — `SessionParams.keepable` says the daemon will claim the session: the switch on and a window open on this connection (P4-0: the switch alone is not enough), an attached worker that said `keep-delegated` (matched by equality), never an external session, and never a session a one-row Mac's daemon held for its offer, asked while no worker was attached (#4543, §5.1a). Of a worker's feature words the daemon keeps only those it knows, each once, as it keeps only the capability words it knows (`worker_words`) | `session_keepable`, `agents/roomlerd/src/delegate.rs:432`; `worker_feature_words`, `:293`; `worker_words`, `:630`; `worker_keeps`, `:2740`; the params, `agents/roomlerd/src/signaling.rs:4565`; the held session's, `hold`, `agents/roomlerd/src/delegate.rs:2064` |
+| A3 — a keepable session's crossed offer gets a record while the window is still open (P4-0), under the attach generation the gate read before the offer crossed, so a channel that ends in between leaves a record of a gone worker. A window withdrawn between the params and the offer leaves the worker a session the daemon orders nothing about, which still closes on its own end (B6), its `Terminate` or the channel's end. The worker's replies about it go into the record's link: to the connection while attached, and while kept what the server must hear goes to the table and the rest is dropped. Nothing waits | `cross_offer`, `agents/roomlerd/src/session_table.rs:743`; the read, `agents/roomlerd/src/signaling.rs:4122`; `relay_upstream`, `agents/roomlerd/src/delegate.rs:2886` |
+| A4 — a transient exit with a window keeps the record and sends one `Detached` per exit; a terminal exit, no window (M3: one the scope's reconcile withdrew since the record was made), a record past the capacity, the switch off at the next connection or the daemon's deadline closes it and sends `Close` | `detach_records`, `agents/roomlerd/src/session_table.rs:1219`; `close_record`, `:1176` |
+| A5, A6 — the hello claims the kept records. `rc:session.resumed` before the daemon's deadline, with the same worker attached, re-attaches one and sends `Resumed`; otherwise the record goes, the worker is told to close, and the server hears `agent_disconnect` | `kept_ids`, `agents/roomlerd/src/session_table.rs:1537`; `resume_record`, `:1289` |
+| A7 — the server's end (a kick, the maximum length, a refused claim, the viewer's hang-up) drops the record and is ordered to its worker as `Ended {session_id, reason, limit}`, on the lane the worker serves wherever its loop waits, its own socket's dial, hello and backoffs included; the `Terminate` still crosses as before, on the inbound lane, which waits for that socket. The worker ends the session as the `Terminate` would: the recording's end and the banner, the final stats up the channel through the queue that never waits, `rc:ended` on its control channel, the close after the grace (C1). The first of the two it reads ends it, and the other finds nothing. Only the worker whose record it is gets the order, so an older worker never does. A bare `Close` it is not: one could overtake the end and close the peer before the end is said | `drop_record`, `agents/roomlerd/src/session_table.rs:796`; its call, `agents/roomlerd/src/signaling.rs:4116`; the worker's end, `end_ordered`, `agents/roomlerd/src/session_table.rs:1019` |
+| A9, D6 — the host bumps an attach generation each time a channel ends, however it ends, an I/O error included (a worker gone mid-write is EPIPE), before the next worker can attach: a record of an older one is never claimed, counted or resumed. Each bound record hears its session end as `error`, which the server hears on this connection, or after the next hello, and the worker's `keep-delegated` goes with the channel. The queue, the caps and keep busy's questions are cleared by `run` however the channel ends, outside the switch, a line over the read limit included | `records_channel_ended`, `agents/roomlerd/src/delegate.rs:2694`; `channel_ended`, `:2659`; `prune_records`, `agents/roomlerd/src/session_table.rs:1200` |
+| A10 — kept records count against `rc_max_sessions` | `len`, `agents/roomlerd/src/session_table.rs:1518` |
 | A11 — a loop that holds the host says `rc-resume` with the switch on, as every loop does. The verb asks for a window, and nothing else changes before one (P4-0) | `connection_keeps`, `agents/roomlerd/src/session_table.rs:115` |
 | P4-0 — one device, one switch: the root's `rc_sessions_survive_reattach`, set in its environment or its config, binds the GUI worker, whose own table and hello would otherwise follow the person's config | `WORKER_ENV_FORWARD`, `agents/roomlerd/src/macos_supervisor.rs:453`; `the_roots_resume_switch_binds_the_worker`, `:2627` |
-| B2 — the worker serves a message about a session whose params said `keepable`, or that its delegated table holds, on that table; anything else as before | `agents/roomlerd/src/signaling.rs:3339` |
-| B3, B6 — such a session's peer is built on a link to the delegation channel, and its own end closes it at once, attached or kept, with its real end: after a roll no server echoes it | `agents/roomlerd/src/signaling.rs:4860`; `forward`, `agents/roomlerd/src/session_table.rs:478`; `serve`, `:1927` |
-| B4 — the orders (`Detached`, `Resumed`, `Close`, `Ended`, and the channel's own `Paused` and `Attached`) travel a lane of their own, served by the delegated table wherever the worker's loop waits, its own connection down included | `worker_lane`, `agents/roomlerd/src/delegate.rs:382`; `obey`, `agents/roomlerd/src/session_table.rs:1063`; `next_side`, `agents/roomlerd/src/signaling.rs:8004`; `serving_delegated`, `:8039` |
-| B5 — `Detached` keeps only the sessions it names (one worker serves every org's on a one-row Mac). A dead one closes and says `error` up the channel (M1), and one it cannot keep says its end too, so the daemon does not claim it | `detach_named`, `agents/roomlerd/src/session_table.rs:834`; `close_session`, `:923` |
-| B7 — the person's Disconnect and the idle limit end such a session through that table, whose queue never waits. A kept one says `rc:ended`; an attached one stops at once and says nothing on its control channel, since the server tells its viewer. Both roads that end one, the device-end arm and the gap's, go through one function that logs the end first, once, as a direct session's is (#4010) | `end_by_device`, `agents/roomlerd/src/session_table.rs:1115`; the device-end arm, `agents/roomlerd/src/signaling.rs:3013`; `end_delegated_by_device`, `:8092` |
-| B8 — the worker's own connection ends none of them, but for the machine's own exits: a stop, a sleep, a resume from suspend | `close_side`, `agents/roomlerd/src/signaling.rs:8056` |
-| B9, D5 — the channel's end with both processes alive (`Paused`, said once per greeted attach however it ends, with its cause) closes every one of them, attached and kept, through the budget and with its real end: the daemon ended each as `error` at that end (D6), and the peer of an ended session must close. Their links stop waiting first. Each then says it is gone up the channel, `agent_disconnect`, through the queue that never waits: a `Paused` served late, after the next attach built a session, closes that one too, and the daemon drops the record it made for it; for a session of the attach that ended it repeats the daemon's `error`, harmlessly. A line names each session and the cause, and one counts them, so a read can count the blips that ended sessions. Surviving a blip, re-bound at the next attach, would be a design change | `close_at_channel_end`, `agents/roomlerd/src/session_table.rs:967`; `pause`, `:944`; `OrdersLane`, `agents/roomlerd/src/delegate_worker.rs:289` |
+| B2 — the worker serves a message about a session whose params said `keepable`, or that its delegated table holds, on that table; anything else as before | `agents/roomlerd/src/signaling.rs:3502` |
+| B3, B6 — such a session's peer is built on a link to the delegation channel, and its own end closes it at once, attached or kept, with its real end: after a roll no server echoes it | `agents/roomlerd/src/signaling.rs:5023`; `forward`, `agents/roomlerd/src/session_table.rs:484`; `serve`, `:1933` |
+| B4 — the orders (`Detached`, `Resumed`, `Close`, `Ended`, and the channel's own `Paused` and `Attached`) travel a lane of their own, served by the delegated table wherever the worker's loop waits, its own connection down included | `worker_lane`, `agents/roomlerd/src/delegate.rs:382`; `obey`, `agents/roomlerd/src/session_table.rs:1069`; `next_side`, `agents/roomlerd/src/signaling.rs:8210`; `serving_delegated`, `:8245` |
+| B5 — `Detached` keeps only the sessions it names (one worker serves every org's on a one-row Mac). A dead one closes and says `error` up the channel (M1), and one it cannot keep says its end too, so the daemon does not claim it | `detach_named`, `agents/roomlerd/src/session_table.rs:840`; `close_session`, `:929` |
+| B7 — the person's Disconnect and the idle limit end such a session through that table, whose queue never waits. A kept one says `rc:ended`; an attached one stops at once and says nothing on its control channel, since the server tells its viewer. Both roads that end one, the device-end arm and the gap's, go through one function that logs the end first, once, as a direct session's is (#4010) | `end_by_device`, `agents/roomlerd/src/session_table.rs:1121`; the device-end arm, `agents/roomlerd/src/signaling.rs:3176`; `end_delegated_by_device`, `:8298` |
+| B8 — the worker's own connection ends none of them, but for the machine's own exits: a stop, a sleep, a resume from suspend | `close_side`, `agents/roomlerd/src/signaling.rs:8262` |
+| B9, D5 — the channel's end with both processes alive (`Paused`, said once per greeted attach however it ends, with its cause) closes every one of them, attached and kept, through the budget and with its real end: the daemon ended each as `error` at that end (D6), and the peer of an ended session must close. Their links stop waiting first. Each then says it is gone up the channel, `agent_disconnect`, through the queue that never waits: a `Paused` served late, after the next attach built a session, closes that one too, and the daemon drops the record it made for it; for a session of the attach that ended it repeats the daemon's `error`, harmlessly. A line names each session and the cause, and one counts them, so a read can count the blips that ended sessions. Surviving a blip, re-bound at the next attach, would be a design change | `close_at_channel_end`, `agents/roomlerd/src/session_table.rs:973`; `pause`, `:950`; `OrdersLane`, `agents/roomlerd/src/delegate_worker.rs:289` |
 
 Both ends must speak P2b for a delegated session to be kept. The worker says a word in its caps, and the daemon says
 it per session, so either side of a version skew falls back to today's path:
@@ -5133,7 +5134,7 @@ it per session, so either side of a version skew falls back to today's path:
 | P2b | older than P2b | no `keep-delegated`, so no `keepable`: the worker serves the session on its own table, as before. The daemon says `rc-resume`, so at a loss the server detaches the session and ends it at the hello, which does not claim it |
 | P2b | P2b | kept, claimed, resumed |
 | P2b, its switch off | any | no `keepable`: as before |
-| P2b, its switch on and no window announced: outside the resume scope, or taken out of it (P4-0) | any | no `keepable`, no record, no order: as before (`p4_0_with_no_window_the_delegation_host_is_the_switch_off`, `agents/roomlerd/src/session_table.rs:4831`) |
+| P2b, its switch on and no window announced: outside the resume scope, or taken out of it (P4-0) | any | no `keepable`, no record, no order: as before (`p4_0_with_no_window_the_delegation_host_is_the_switch_off`, `agents/roomlerd/src/session_table.rs:4839`) |
 
 | On the delegation channel | Direction | An older peer |
 |---|---|---|
@@ -5195,16 +5196,16 @@ socket handed in, so every row below is a unit test. The composable wires it (`u
 
 | Event | What the page does | Where |
 |---|---|---|
-| `rc:session.created` carries `resume_secs` | The session may be held, for that many seconds at most, capped at the agent's own 120 s. An external session (FR-52, D3) never is | `holdWindowFor`, `ui/src/composables/rcSessionHold.ts:62`; `useRemoteControl.ts:9387` |
-| This page's socket drops while the session is live, or the session goes live while it is down | The hold starts. Its deadline is the drop plus `resume_secs` plus 5 s, because a dying pod may never send `rc:session.detached` | the status watch, `useRemoteControl.ts:10184`; `:10659` |
-| `rc:session.detached {resume_by}` | The hold starts if it has not, and the chip reads `connected · server link down` with this page's socket up. The deadline becomes `resume_by` plus 5 s, and a rejoin goes out a second later. The page also notes that the server called the session detached, until an `rc:session.resumed` or the hold's next arm or disarm, and the hold's own end leaves the note: until then no automatic redial of the session hangs up first (D5 = A, below) | `useRemoteControl.ts:9687`; `classifyDegraded`, `:983`; `deviceDetached`, `ui/src/composables/rcSessionHold.ts:309` |
+| `rc:session.created` carries `resume_secs` | The session may be held, for that many seconds at most, capped at the agent's own 120 s. An external session (FR-52, D3) never is | `holdWindowFor`, `ui/src/composables/rcSessionHold.ts:62`; `useRemoteControl.ts:9392` |
+| This page's socket drops while the session is live, or the session goes live while it is down | The hold starts. Its deadline is the drop plus `resume_secs` plus 5 s, because a dying pod may never send `rc:session.detached` | the status watch, `useRemoteControl.ts:10189`; `:10664` |
+| `rc:session.detached {resume_by}` | The hold starts if it has not, and the chip reads `connected · server link down` with this page's socket up. The deadline becomes `resume_by` plus 5 s, and a rejoin goes out a second later. The page also notes that the server called the session detached, until an `rc:session.resumed` or the hold's next arm or disarm, and the hold's own end leaves the note: until then no automatic redial of the session hangs up first (D5 = A, below) | `useRemoteControl.ts:9692`; `classifyDegraded`, `:983`; `deviceDetached`, `ui/src/composables/rcSessionHold.ts:309` |
 | The socket is back | `rc:session.rejoin {session_id}` at once, on the socket that just opened | `socketUp`, `ui/src/composables/rcSessionHold.ts:267` |
 | `rc:session.detached` again, the answer to a rejoin | Asks again a second later, until the deadline. Never without an answer, so a server that drops rejoins gets one rejoin a socket | `detached`, `ui/src/composables/rcSessionHold.ts:276` |
-| `rc:session.resumed` | The hold ends `resumed` and the chip clears. No `rc.connect` record, because no attempt starts | `useRemoteControl.ts:9693` |
-| `rc:terminate` | The hold ends `ended` with its reason, and the rest is today's: a retryable reason starts the ladder, a final one closes and says why. An admin's end now has a sentence (§2.5 of the spec) | `useRemoteControl.ts:9704`; `friendlyEndReason`, `:949` |
+| `rc:session.resumed` | The hold ends `resumed` and the chip clears. No `rc.connect` record, because no attempt starts | `useRemoteControl.ts:9698` |
+| `rc:terminate` | The hold ends `ended` with its reason, and the rest is today's: a retryable reason starts the ladder, a final one closes and says why. An admin's end now has a sentence (§2.5 of the spec) | `useRemoteControl.ts:9709`; `friendlyEndReason`, `:949` |
 | `rc:ended {reason, limit}` on the control channel | Read as an `rc:terminate` for the session: a retryable reason starts the ladder, a final one closes with no ladder and drops the replay arguments, so a reload resumes nothing either. The first of `rc:terminate` and `rc:ended` for a session wins, and the second does nothing. One from a peer the page has since replaced ends nothing | `onDeviceEnded`, `useRemoteControl.ts:5736`; `claimEnd`, `:5721` |
-| An `rc:error` | The server refused the rejoin: the hold ends `ended` with the code, and the page redials. A held session sends nothing but its rejoins, ICE included, so the error is never about a stray candidate | `useRemoteControl.ts:9794`; `:10638` |
-| A transport signal: the peer `failed`, `disconnected` past 4 s, the control channel closing, the media watchdog | Today's meaning: the peer failed, so the page redials. For a session the server called detached it sends no `rc:terminate controller_hangup` first (D5 = A): its device is away, so the session ended on the device's side, and the request's `replaces` ends the row as that (§11.18). A `derp` session lands here at a roll when its DERP path is not back before ICE gives up on the pair (§4.5 of the spec) | `scheduleReconnect`, `useRemoteControl.ts:9966`; the skipped hangup, `:9954` |
+| An `rc:error` | The server refused the rejoin: the hold ends `ended` with the code, and the page redials. A held session sends nothing but its rejoins, ICE included, so the error is never about a stray candidate | `useRemoteControl.ts:9799`; `:10643` |
+| A transport signal: the peer `failed`, `disconnected` past 4 s, the control channel closing, the media watchdog | Today's meaning: the peer failed, so the page redials. For a session the server called detached it sends no `rc:terminate controller_hangup` first (D5 = A): its device is away, so the session ended on the device's side, and the request's `replaces` ends the row as that (§11.18). A `derp` session lands here at a roll when its DERP path is not back before ICE gives up on the pair (§4.5 of the spec) | `scheduleReconnect`, `useRemoteControl.ts:9971`; the skipped hangup, `:9959` |
 | The deadline passes with no answer | The hold ends `expired`, the peer is closed and today's ladder starts, with no hangup first for a session the server called detached, as above | `onExpired`, `useRemoteControl.ts:5634` |
 
 ⚠️ **`resume_by` is on the server's clock, never this browser's** (#3511). It is read once, at receipt, against
@@ -5223,9 +5224,9 @@ the org's slot back before the request's gate (§11.18).
 
 | Rule | Where |
 |---|---|
-| A redial of a session the server called resumable, for any reason, keeps its id and sends it as `replaces` on every `rc:session.request` until an `rc:session.created` answers one. The hangup stays, except before a redial of a session the server called detached; a person's Disconnect always sends it | `scheduleReconnect`, `useRemoteControl.ts:9966`; the skipped hangup, `:9954`; the request, `:12031`; answered, `:9388`; `disconnect`, `:12132` |
-| A user's own Connect, a hangup, a failure or a final end replaces nothing, so every other request is the one a page before FR-138 sent | `useRemoteControl.ts:10320`, `:9859`, `:12145` |
-| A reload that takes a redial over (§11.15) carries the id to the next load, by shape only, and that load's first request names it. A reload of a live resumable session names that session | `withReloadReplaces`, `useRemoteControl.ts:10068`; `RcResumeArgs.replaces`, `ui/src/utils/staleBuildPolicy.ts:206`; `resumeAfterReload`, `useRemoteControl.ts:10125` |
+| A redial of a session the server called resumable, for any reason, keeps its id and sends it as `replaces` on every `rc:session.request` until an `rc:session.created` answers one. The hangup stays, except before a redial of a session the server called detached; a person's Disconnect always sends it | `scheduleReconnect`, `useRemoteControl.ts:9971`; the skipped hangup, `:9959`; the request, `:12036`; answered, `:9393`; `disconnect`, `:12137` |
+| A user's own Connect, a hangup, a failure or a final end replaces nothing, so every other request is the one a page before FR-138 sent | `useRemoteControl.ts:10325`, `:9864`, `:12150` |
+| A reload that takes a redial over (§11.15) carries the id to the next load, by shape only, and that load's first request names it. A reload of a live resumable session names that session | `withReloadReplaces`, `useRemoteControl.ts:10073`; `RcResumeArgs.replaces`, `ui/src/utils/staleBuildPolicy.ts:206`; `resumeAfterReload`, `useRemoteControl.ts:10130` |
 
 **`rc.resume`, a record of its own.** One record per hold, on the road `rc.connect` takes (`POST /api/log/browser`,
 §12.1.5), best effort and capped at 12 a minute (`buildResumeRecordUpload`, `ui/src/composables/rcResumeRecord.ts:104`).
@@ -5283,12 +5284,12 @@ default.
 
 | Switch | Default | Where it is read |
 |---|---|---|
-| `rc.session_resume_secs` (`ROOMLER__RC__SESSION_RESUME_SECS`), the window. The server caps it at 120 s, as the device caps what it is told, so a `resume_by` never outlives the device's own deadline | 0, off | `capped_window`, `crates/modules/fleet/src/resume_scope.rs:380` |
-| The resume scope, `GET`/`PUT /api/admin/rc-resume-scope` (platform admins only): `all`, an org, or a device | empty | `resume_hello`, `crates/modules/fleet/src/resume_scope.rs:346` |
+| `rc.session_resume_secs` (`ROOMLER__RC__SESSION_RESUME_SECS`), the window. The server caps it at 120 s, as the device caps what it is told, so a `resume_by` never outlives the device's own deadline | 0, off | `capped_window`, `crates/modules/fleet/src/resume_scope.rs:492` |
+| The resume scope, `GET`/`PUT /api/admin/rc-resume-scope` (platform admins only): `all`, an org, or a device | empty | `resume_hello`, `crates/modules/fleet/src/resume_scope.rs:380` |
 
 A device that advertises `rc-resume` and is in the scope is told `rc:agent.resume_window {secs}` right after its hello,
 and the viewer of every session created on it is told `resume_secs` on `rc:session.created` (`create_session_full`,
-`crates/modules/fleet/src/hub.rs:2038`). An external session (FR-52) is never told it: D3.
+`crates/modules/fleet/src/hub.rs:2080`). An external session (FR-52) is never told it: D3.
 
 ```mermaid
 sequenceDiagram
@@ -5331,7 +5332,7 @@ starts (`claim`, `crates/modules/remote/src/resume.rs:137`):
 | the gate a request runs, run again (`resume_gate`, `crates/modules/remote/src/controller.rs:1095`) | `admin_terminated`; a read that failed decides nothing: `agent_disconnect` | a fenced end. When no read answered, the session is still over, since the device is told to close it: an inferred end, `end_source: registration`, written only by the device's newest connection (review 2, N4) |
 | the org's maximum length, from `started_at` | `idle_timeout`, `limit: max_duration` | a fenced end |
 | the commit at the number read (`commit_resume`, `crates/services/src/dao/remote_session.rs:283`) | decided from the row read again (`commit`, `crates/modules/remote/src/resume.rs:491`), in the table below | |
-| the FR-115 slot, under the session's own id, taken once the commit has won and before the hub rebuilds anything, so its lease enters the hub with the session (`reclaim_slot`, `crates/modules/remote/src/resume.rs:621`; PR D's review, MEDIUM 2) | `agent_disconnect`, before any copy is rebuilt (`Hub::refuse_resumed`, `crates/modules/fleet/src/hub/resume.rs:515`). A copy the pod still held for the device's earlier connection, below the number committed, moves up to it and ends there; one at that number or later is another claim's and is left alone (LOW 3). When the claim's connection is already gone, nobody hears the refusal: the detach is written back instead, as below | a fenced end, at the number committed; or the detach written back |
+| the FR-115 slot, under the session's own id, taken once the commit has won and before the hub rebuilds anything, so its lease enters the hub with the session (`reclaim_slot`, `crates/modules/remote/src/resume.rs:621`; PR D's review, MEDIUM 2) | `agent_disconnect`, before any copy is rebuilt (`Hub::refuse_resumed`, `crates/modules/fleet/src/hub/resume.rs:575`). A copy the pod still held for the device's earlier connection, below the number committed, moves up to it and ends there; one at that number or later is another claim's and is left alone (LOW 3). When the claim's connection is already gone, nobody hears the refusal: the detach is written back instead, as below | a fenced end, at the number committed; or the detach written back |
 
 A commit that matched nothing was always refused with no write, and its FR-115 lease given back by the session's id
 (P1b-1's review, M4 and L1). It is now decided from the row read again. The claim holds no lease of its own through
@@ -5350,7 +5351,7 @@ The second try is the race M4 found: an older connection's claim of the same dev
 first and then found its connection gone, so the row waits at its number for whichever connection claims it next.
 Refused, the live connection closed a session nobody had ended. **Only the device's newest connection** tries a lost
 commit again or ends a row it refuses: its claim is still pending in this pod's hub (`Hub::claim_pending`,
-`crates/modules/fleet/src/hub/resume.rs:427`) and the device's Redis presence names no other pod (`newest_connection`,
+`crates/modules/fleet/src/hub/resume.rs:487`) and the device's Redis presence names no other pod (`newest_connection`,
 `crates/modules/remote/src/resume.rs:595`). The socket sets the presence before the hello's claims run, and a
 connection's teardown removes it only while it still owns it, so a later connection to another pod always wins this
 check. A presence that cannot be read counts as another pod's, and the claim is then refused writing nothing, as
@@ -5360,11 +5361,11 @@ session it is resuming.
 A session the claim rebuilds has no controller until its viewer rejoins, and waits for it for the window. So does one
 the claim re-attaches on the pod that still held it for the device's earlier connection, when its viewer had gone:
 the wait armed when the viewer left is void once the number moves, so the claim arms it again (`resume_claimed`,
-`crates/modules/fleet/src/hub/resume.rs:578`; review 2, N8). The claim reads the copy that pod held only after it has
+`crates/modules/fleet/src/hub/resume.rs:638`; review 2, N8). The claim reads the copy that pod held only after it has
 taken the claim. The org's slot, which the claim took once its commit had won, comes in with the session
 (`ResumedSession::slot`; PR D's review, MEDIUM 2): a rebuilt session's lease enters the hub's `slotted` before the
 session enters its map, and a re-attached copy holds it from there only while the copy is still in the map
-(`hold_slot`, `crates/modules/fleet/src/hub/resume.rs:443`; P1b-1's review, L13). So whatever takes the session out
+(`hold_slot`, `crates/modules/fleet/src/hub/resume.rs:503`; P1b-1's review, L13). So whatever takes the session out
 of the hub next, a detach of the device's dropped connection during the claim's second read included, finds its
 lease there and keeps or gives it back with it. A lease `hold_slot` finds no copy for is taken back out and NOT given
 back: the end or detach that removed the copy left the session's lease as it should be (an end gave it back, a detach
@@ -5372,16 +5373,16 @@ kept it), and a release here could give away the slot of a session a concurrent 
 then outlives a real end is still dropped by the stale check, whose row reads ended, as soon as a full set needs the
 room. A refused claim takes the claim first too, and then removes from the hub exactly the copy it read, so a copy an
 end removed meanwhile is that end's: neither counted on the new connection nor ended twice (`refuse_claim`,
-`crates/modules/fleet/src/hub/resume.rs:712`; L13's twin).
+`crates/modules/fleet/src/hub/resume.rs:772`; L13's twin).
 
 **A claim whose connection is gone once its commit has won** (displaced by the device's newer connection, or closed)
 writes the detach back: the commit cleared the row's deadline, and no pod holds the session, so the row would stay
 live with no deadline until the sweep's second kind found it. The claim records a `SessionDetached` fenced at the
 number committed, with a fresh window from that moment, and keeps the lease to match (`write_back`,
-`crates/modules/remote/src/resume.rs:442`; `Hub::record_detach`, `crates/modules/fleet/src/hub/resume.rs:478`; review
+`crates/modules/remote/src/resume.rs:442`; `Hub::record_detach`, `crates/modules/fleet/src/hub/resume.rs:538`; review
 1, L2). So does a claim refused after its commit whose connection is already gone: nobody hears the refusal, so the
 server decides again at the device's next claim. The device never heard the resume, so it still holds the session as
-kept, to the deadline it set at its first drop (`end_connection`, `agents/roomlerd/src/session_table.rs:1635`): that
+kept, to the deadline it set at its first drop (`end_connection`, `agents/roomlerd/src/session_table.rs:1641`): that
 deadline bounds when it claims again, and a fresh window on the row, which may run later, only tells the viewer
 `detached` and keeps the slot that much longer. Whichever connection of the device claims the session next resumes it
 at that number, and the sweep ends it if none does.
@@ -5441,7 +5442,7 @@ slot first (claimed before the hub's own dispatch), the pod that holds the devic
 claims one (`before_request`, `crates/modules/remote/src/row_end.rs:203`; `Hub::end_replaced`,
 `crates/modules/fleet/src/hub/hold.rs:284`; `Hub::reap_held_for`, `:323`). The hub's own orphan reap spares a held
 session against another person's request and never takes a session with no controller for an orphan
-(`crates/modules/fleet/src/hub.rs:1694`). When no pod holds the session the redial names, because its device's
+(`crates/modules/fleet/src/hub.rs:1736`). When no pod holds the session the redial names, because its device's
 socket went (the row is detached), it ends at its row instead, as `agent_disconnect`, inferred, and its slot is given
 back there, still before the gate (D5 = A; the end table below). A redial sends `replaces` again on every attempt until it is
 answered, so it may name a session that has already ended: that ends nothing and refuses nothing, and the request
@@ -5453,7 +5454,7 @@ that took it during the gap would leave the resumed session over its org's cap.
 
 | When | The session's lease | Where |
 |---|---|---|
-| the detach | kept once, in Redis, until `resume_by` plus 10 s (`SLOT_KEEP_PAST_RESUME_MS`). It is written at the detach, so it outlives the detaching pod, whose death is the roll this FR exists for. It only lengthens, and only a lease that is still live: one released meanwhile stays released (L5), and one that has lapsed stays lapsed even before a claim purges it, since its holder record may have gone with it (LOW 7) | `keep_slot`, `crates/modules/fleet/src/hub/resume.rs:454`; `SessionSlots::keep`, `crates/core/src/cluster/session_slots.rs:346` |
+| the detach | kept once, in Redis, until `resume_by` plus 10 s (`SLOT_KEEP_PAST_RESUME_MS`). It is written at the detach, so it outlives the detaching pod, whose death is the roll this FR exists for. It only lengthens, and only a lease that is still live: one released meanwhile stays released (L5), and one that has lapsed stays lapsed even before a claim purges it, since its holder record may have gone with it (LOW 7) | `keep_slot`, `crates/modules/fleet/src/hub/resume.rs:514`; `SessionSlots::keep`, `crates/core/src/cluster/session_slots.rs:346` |
 | a renewal round in flight at the detach | renewal only lengthens (`ZADD … XX GT`, `PEXPIRE … GT`), so the round never cuts the kept lease back. The lease answers as missing, and the hub no longer holds the session, so the round does not put it back | `renew`, `crates/core/src/cluster/session_slots.rs:263` |
 | another session of the org is claimed or restored during the gap | each key's expiry only lengthens there too (LOW 5): the claim reads a key's `PTTL` and writes 90 s only over a shorter one, and a restore writes the score `GT`, then each expiry `NX` (a key with none) and `GT` (a shorter one). So neither takes the kept lease away with its set before its deadline | `CLAIM`, `crates/core/src/cluster/session_slots.rs:110`; `restore`, `:309`; `lengthen`, `:162` |
 | a request finds the org full, on the pod that claimed the lease | above window 0 the holder's row is read first, once per such holder and only when the set is full. The lease is kept only while the session can still be resumed: live with a `resume_by` no more than 10 s past, since a claim that began before the deadline may commit just after it (LOW 4), or live with no `resume_by` on a device in the resume scope, whose detach may not have reached the row yet (MEDIUM 1). Anything else is dropped as stale, as before: ended, not live, past the grace, not in the org, or live with no deadline on a device outside the scope. A row or a scope that cannot be read keeps it (M5) | `stale_holders`, `crates/modules/remote/src/slots.rs:85`; `over`, `:118` |
@@ -5494,7 +5495,7 @@ design accepts:
 
 **The `external` marker** (review 1, L6). An external session (FR-52) requested while its device's connection holds a
 window is marked `external: true` on its row: the hub writes the marker into the `session_requested` audit event
-(`crates/modules/fleet/src/hub.rs:2124`), which projects it onto the row (`crates/remote_control/src/audit.rs:188`),
+(`crates/modules/fleet/src/hub.rs:2166`), which projects it onto the row (`crates/remote_control/src/audit.rs:188`),
 and a claim of a marked row is refused `agent_disconnect` and ended at the number read, whatever the gate says
 (`crates/modules/remote/src/resume.rs:241`; D3). It is written only under a window, so with none the event and the
 row are what they always were. One gap remains: an external session requested before its device was announced a
@@ -5546,14 +5547,14 @@ gone for good, never as "unreadable, try later" (`abandoned`, `crates/modules/re
 
 **A scope change is re-announced** at once: every connected device that advertises `rc-resume` is told its window
 again, on this pod and, over the rc ctrl lane (`resume_scope`), on every other, the window when the scope covers it
-and 0 when it no longer does, which withdraws it (`reannounce`, `crates/modules/fleet/src/resume_scope.rs:255`). Only
+and 0 when it no longer does, which withdraws it (`reannounce`, `crates/modules/fleet/src/resume_scope.rs:283`). Only
 a connection whose window changes is told.
 
 | Piece | What it does | Where |
 |---|---|---|
-| the event | A nudge, carrying no list and no window. A pod that hears it reads the store itself, so an event that arrives late or twice applies the newest list | `nudge`, `crates/modules/fleet/src/resume_scope.rs:199`; `apply_rc_ctrl_on`, `crates/modules/fleet/src/ctrl.rs:321` |
-| a reading | The store as it reads now, under this pod's OWN window, never the window of the pod that saved the scope: a device is told what its pod announces at a registration. Readings on one pod take turns, so the last applies the newest list. A store that cannot be read changes nothing until the next reading | `reconcile`, `crates/modules/fleet/src/resume_scope.rs:178` |
-| the cadence | While the window is on, every pod reads the store again every `rc.presence_sweep_secs`, so a change whose event was lost still reaches the device | `spawn_reconciler`, `crates/modules/fleet/src/resume_scope.rs:220` |
+| the event | A nudge, carrying no list and no window. A pod that hears it reads the store itself, so an event that arrives late or twice applies the newest list | `nudge`, `crates/modules/fleet/src/resume_scope.rs:226`; `apply_rc_ctrl_on`, `crates/modules/fleet/src/ctrl.rs:321` |
+| a reading | The store as it reads now, under this pod's OWN window, never the window of the pod that saved the scope: a device is told what its pod announces at a registration. Readings on one pod take turns, so the last applies the newest list. A store that cannot be read changes nothing until the next reading | `reconcile`, `crates/modules/fleet/src/resume_scope.rs:197` |
+| the cadence | While the window is on, every pod reads the store again every `rc.presence_sweep_secs`, so a change whose event was lost still reaches the device | `spawn_reconciler`, `crates/modules/fleet/src/resume_scope.rs:248` |
 | window 0 | Nothing is read, published or announced: the reader is never spawned, and a nudge does nothing. A pod at 0 never announces a window, whatever another pod holds while a roll changes the setting | the same |
 
 **The rows a pod that died before FR-138 left open** close once, by hand: `POST /api/admin/rc-sessions/close-dead`,
@@ -5607,7 +5608,7 @@ detached session's redial's or the one-time close's) was written because the ses
 already ended (a half-open socket kept it), whose reason and `now` would rewrite the row's end and leave the mark on
 it. An asked end still replaces an earlier SEEN end, as every end did before FR-138, and at window 0 that is
 load-bearing: FR-27 audits a device with no prompt surface as `consent_timeout` and then ends it `no_prompt_surface`
-on the same row (`crates/modules/fleet/src/hub.rs:2310`), and the growth digest's `by_end_reason` reads the second
+on the same row (`crates/modules/fleet/src/hub.rs:2352`), and the growth digest's `by_end_reason` reads the second
 (`crates/api/src/growth/digest.rs:2362`). A filter of `ended_at: null` (first end wins) would turn every such row into
 `consent_timeout`.
 
@@ -5727,13 +5728,13 @@ with an agent release. Every pairing behaves as before FR-138, or ends the sessi
 
 | Older or off | What a socket loss or a roll does | Proven by |
 |---|---|---|
-| The device says no `rc-resume`: a release before P2a, a release before P4-1 whose switch was never set (off was its default), or its switch turned off | The server announces no window and ends the session at the loss as `agent_disconnect`, as before. With its switch off the device also ignores a window it is told, and every exit closes every peer as `close_all_peers` did | `a_device_without_the_verb_ends_its_session_at_the_socket_loss_as_today` (`crates/tests/src/rc_resume_claim_tests.rs:626`); `with_the_switch_off_every_arm_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2488`); `the_switch_off_at_the_next_connection_closes_what_was_kept` (`:2970`); `the_resume_word_follows_the_switch_by_equality` (`:3037`) |
-| The server's window is 0, its default, or the server predates FR-138 | No window and no `resume_secs`: the device keeps nothing, the page never holds, and a socket loss of either end ends the session as before. At window 0 a claim is refused, a rejoin is dropped, and nothing reads or writes a row no hub holds | `with_the_window_at_zero_a_socket_loss_ends_as_today_and_a_dead_pods_row_stays` (`crates/tests/src/rc_resume_claim_tests.rs:880`); `with_the_window_at_zero_the_viewers_side_is_as_today` (`crates/tests/src/rc_resume_rejoin_tests.rs:841`); `at_window_zero_the_new_wire_changes_nothing` (`crates/tests/src/rc_resume_tests.rs:382`); `with_no_window_every_arm_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2504`); "without resume_secs, the page is today's" (`ui/src/__tests__/composables/useRemoteControl.hold.spec.ts:725`) |
-| The device is outside the scope, or taken out of it | As window 0, for that device. Taking it out tells its live connection 0, so its next loss ends its sessions, and a session it had already kept is refused at its claim, or closes at its own deadline. With its switch on it then behaves as with its switch off (P4-0): every exit closes as before, the server's end closes the peer at once, and a supervised Mac makes no record of a delegated session. A scope the server cannot read at the hello announces no window either | `a_device_outside_the_scope_ends_its_session_as_today_and_its_claim_is_refused` (`crates/tests/src/rc_resume_claim_tests.rs:664`); `a_window_withdrawn_keeps_nothing_at_the_next_exit` (`agents/roomlerd/src/session_table.rs:2520`); `a_scope_change_reaches_a_device_on_the_other_pod` (`crates/tests/src/rc_resume_sweep_tests.rs:303`); `p4_0_with_no_window_every_arm_ends_as_with_the_switch_off` (`agents/roomlerd/src/session_table.rs:4603`); `p4_0_with_no_window_the_servers_end_closes_at_once_as_off` (`:4675`); `p4_0_with_no_window_the_delegation_host_is_the_switch_off` (`:4831`); `a_scope_that_cannot_be_read_at_the_hello_announces_no_window` (`crates/tests/src/rc_resume_claim_tests.rs:1373`) |
-| The page predates P1c | It ignores `resume_secs` and `rc:session.detached` and never rejoins. The device's claim resumes the session, which waits the window for a viewer and then ends `controller_hangup`, marked `limit: hold_expired`. The page's own socket loss holds the session the same way, and its next request, which names nothing in `replaces`, reaps the held one as the same person's | `a_resume_its_viewer_never_rejoins_ends_marked_hold_expired` (`crates/tests/src/rc_resume_ends_tests.rs:618`); `a_held_session_never_costs_its_own_viewer_the_slot` (`crates/tests/src/rc_resume_rejoin_tests.rs:407`), its second half |
+| The device says no `rc-resume`: a release before P2a, a release before P4-1 whose switch was never set (off was its default), or its switch turned off | The server announces no window and ends the session at the loss as `agent_disconnect`, as before. With its switch off the device also ignores a window it is told, and every exit closes every peer as `close_all_peers` did | `a_device_without_the_verb_ends_its_session_at_the_socket_loss_as_today` (`crates/tests/src/rc_resume_claim_tests.rs:626`); `with_the_switch_off_every_arm_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2496`); `the_switch_off_at_the_next_connection_closes_what_was_kept` (`:2978`); `the_resume_word_follows_the_switch_by_equality` (`:3045`) |
+| The server's window is 0, its default, or the server predates FR-138 | No window and no `resume_secs`: the device keeps nothing, the page never holds, and a socket loss of either end ends the session as before. At window 0 a claim is refused, a rejoin is dropped, and nothing reads or writes a row no hub holds | `with_the_window_at_zero_a_socket_loss_ends_as_today_and_a_dead_pods_row_stays` (`crates/tests/src/rc_resume_claim_tests.rs:880`); `with_the_window_at_zero_the_viewers_side_is_as_today` (`crates/tests/src/rc_resume_rejoin_tests.rs:841`); `at_window_zero_the_new_wire_changes_nothing` (`crates/tests/src/rc_resume_tests.rs:385`); `with_no_window_every_arm_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2512`); "without resume_secs, the page is today's" (`ui/src/__tests__/composables/useRemoteControl.hold.spec.ts:725`) |
+| The device is outside the scope, or taken out of it | As window 0, for that device. Taking it out tells its live connection 0, so its next loss ends its sessions, and a session it had already kept is refused at its claim, or closes at its own deadline. With its switch on it then behaves as with its switch off (P4-0): every exit closes as before, the server's end closes the peer at once, and a supervised Mac makes no record of a delegated session. A scope the server cannot read at the hello announces no window either | `a_device_outside_the_scope_ends_its_session_as_today_and_its_claim_is_refused` (`crates/tests/src/rc_resume_claim_tests.rs:664`); `a_window_withdrawn_keeps_nothing_at_the_next_exit` (`agents/roomlerd/src/session_table.rs:2528`); `a_scope_change_reaches_a_device_on_the_other_pod` (`crates/tests/src/rc_resume_sweep_tests.rs:303`); `p4_0_with_no_window_every_arm_ends_as_with_the_switch_off` (`agents/roomlerd/src/session_table.rs:4611`); `p4_0_with_no_window_the_servers_end_closes_at_once_as_off` (`:4683`); `p4_0_with_no_window_the_delegation_host_is_the_switch_off` (`:4839`); `a_scope_that_cannot_be_read_at_the_hello_announces_no_window` (`crates/tests/src/rc_resume_claim_tests.rs:1373`) |
+| The page predates P1c | It ignores `resume_secs` and `rc:session.detached` and never rejoins. The device's claim resumes the session, which waits the window for a viewer and then ends `controller_hangup`, marked `limit: hold_expired`. The page's own socket loss holds the session the same way, and its next request, which names nothing in `replaces`, reaps the held one as the same person's | `a_resume_its_viewer_never_rejoins_ends_marked_hold_expired` (`crates/tests/src/rc_resume_ends_tests.rs:619`); `a_held_session_never_costs_its_own_viewer_the_slot` (`crates/tests/src/rc_resume_rejoin_tests.rs:407`), its second half |
 | The page predates D5 = A | It hangs up before it redials a session the server called detached, so the row reads `controller_hangup` (§11.18) | `a_controllers_end_during_the_gap_is_enforced_at_the_claim` (`crates/tests/src/rc_resume_rejoin_tests.rs:572`) |
 | A supervised Mac's GUI worker or daemon predates P2b | The delegated session takes the path it took before (§11.16.1's version table). A P2b daemon with an older worker claims nothing for it, and the server ends it at the hello | `p2b_only_a_worker_that_says_keep_delegated_gets_keepable_sessions` (`agents/roomlerd/src/delegate.rs:4230`); `p2b_the_orders_and_both_fields_keep_a_stable_wire_and_older_frames_parse` (`:6052`) |
-| The server is rolled back during a gap, to an image at or above the floor below | The session's audit listing still reads, a kind the image does not know as `unknown`. Whether a kept session resumes is that image's claim to decide; an image that never answers the claim leaves the device to close the peer at its own deadline, so the session ends at the window | `an_audit_listing_holding_the_new_kinds_and_an_unknown_one_still_reads` (`crates/tests/src/rc_resume_tests.rs:257`); `an_audit_page_holding_an_unknown_kind_still_reads` (`crates/remote_control/src/models.rs:12092`); `a_reconnect_does_not_move_the_deadline` (`agents/roomlerd/src/session_table.rs:2611`) |
+| The server is rolled back during a gap, to an image at or above the floor below | The session's audit listing still reads, a kind the image does not know as `unknown`. Whether a kept session resumes is that image's claim to decide; an image that never answers the claim leaves the device to close the peer at its own deadline, so the session ends at the window | `an_audit_listing_holding_the_new_kinds_and_an_unknown_one_still_reads` (`crates/tests/src/rc_resume_tests.rs:260`); `an_audit_page_holding_an_unknown_kind_still_reads` (`crates/remote_control/src/models.rs:12269`); `a_reconnect_does_not_move_the_deadline` (`agents/roomlerd/src/session_table.rs:2619`) |
 
 The integration tests run on every master push that touches the server or the agent (`integration-tests.yml`), the
 agent's unit tests on Linux and on Windows in `ci.yml`, and the page's in the frontend checks.
@@ -5744,24 +5745,24 @@ session not yet live, and an external one, end as before FR-138.
 
 | What ends it | What the device does | Proven by |
 |---|---|---|
-| a stop or a restart | the `Shutdown` arm closes every peer | `arm_shutdown_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2398`); `a_terminal_exit_closes_kept_sessions_too` (`:2951`) |
+| a stop or a restart | the `Shutdown` arm closes every peer | `arm_shutdown_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2404`); `a_terminal_exit_closes_kept_sessions_too` (`:2959`) |
 | an update | once the installer is running, the updater sends `true` on the daemon's shutdown watch, which the `Shutdown` arm reads | `an_update_reaches_the_shutdown_that_closes_every_peer` (`agents/roomlerd/src/updater.rs:9086`) |
-| sleep, a resume from suspend | the `Sleep` and `ResumeFromSuspend` arms close every peer. A pause of at least 120 s, measured at the RX deadline, is read as a resume (M2) | `arm_sleep_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2399`); `arm_resume_from_suspend_closes_every_peer` (`:2400`); `the_rx_deadline_reads_a_long_pause_as_a_resume_from_suspend` (`:3198`) |
-| `rc:goodbye`, a key rotation | the `Goodbye` and `KeyRotated` arms close every peer | `arm_goodbye_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2413`); `arm_key_rotated_closes_every_peer` (`:2414`) |
-| a token refused at the next dial | every peer closes, kept ones included | `a_refused_token_closes_every_peer_kept_ones_included` (`agents/roomlerd/src/session_table.rs:2939`); `a_device_removed_during_the_gap_is_refused_at_its_redial_and_its_session_ends` (`crates/tests/src/rc_resume_claim_tests.rs:1180`) |
-| each row above | each arm is the loop's one call into the table, and nothing else closes the connection's peers | `every_arm_of_the_connection_ends_through_the_table` (`agents/roomlerd/src/session_table.rs:2455`) |
-| a session not yet live: a consent prompt or an offer in flight | ends at the socket loss, as before (#2416): the server ends it, and the device withdraws its prompt | `an_announced_drop_detaches_the_live_session_and_ends_the_rest` (`crates/modules/fleet/src/hub/resume.rs:976`); `a_prompt_whose_socket_closes_is_withdrawn` (`agents/roomlerd/src/signaling.rs:9857`) |
-| an external session (FR-52, D3) | built with no link, so it closes at every exit. The server ends it at the drop and refuses a claim of it | `an_external_session_is_built_without_a_link` (`agents/roomlerd/src/session_table.rs:3390`); `a_delegated_or_external_session_closes_at_a_transient_exit` (`:2552`); `an_announced_drop_detaches_the_live_session_and_ends_the_rest` (`crates/modules/fleet/src/hub/resume.rs:976`); `a_claim_of_an_external_session_is_refused` (`crates/tests/src/rc_resume_pd_tests.rs:379`) |
+| sleep, a resume from suspend | the `Sleep` and `ResumeFromSuspend` arms close every peer. A pause of at least 120 s, measured at the RX deadline, is read as a resume (M2) | `arm_sleep_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2405`); `arm_resume_from_suspend_closes_every_peer` (`:2406`); `the_rx_deadline_reads_a_long_pause_as_a_resume_from_suspend` (`:3206`) |
+| `rc:goodbye`, a key rotation | the `Goodbye` and `KeyRotated` arms close every peer | `arm_goodbye_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2419`); `arm_key_rotated_closes_every_peer` (`:2420`) |
+| a token refused at the next dial | every peer closes, kept ones included | `a_refused_token_closes_every_peer_kept_ones_included` (`agents/roomlerd/src/session_table.rs:2947`); `a_device_removed_during_the_gap_is_refused_at_its_redial_and_its_session_ends` (`crates/tests/src/rc_resume_claim_tests.rs:1180`) |
+| each row above | each arm is the loop's one call into the table, and nothing else closes the connection's peers | `every_arm_of_the_connection_ends_through_the_table` (`agents/roomlerd/src/session_table.rs:2463`) |
+| a session not yet live: a consent prompt or an offer in flight | ends at the socket loss, as before (#2416): the server ends it, and the device withdraws its prompt | `an_announced_drop_detaches_the_live_session_and_ends_the_rest` (`crates/modules/fleet/src/hub/resume.rs:1036`); `a_prompt_whose_socket_closes_is_withdrawn` (`agents/roomlerd/src/signaling.rs:10063`) |
+| an external session (FR-52, D3) | built with no link, so it closes at every exit. The server ends it at the drop and refuses a claim of it | `an_external_session_is_built_without_a_link` (`agents/roomlerd/src/session_table.rs:3398`); `a_delegated_or_external_session_closes_at_a_transient_exit` (`:2560`); `an_announced_drop_detaches_the_live_session_and_ends_the_rest` (`crates/modules/fleet/src/hub/resume.rs:1036`); `a_claim_of_an_external_session_is_refused` (`crates/tests/src/rc_resume_pd_tests.rs:379`) |
 
 ⚠️ **The rollback floor.** Production has written `session_detached` and `session_resumed` since P3 turned the window
 on, on 2026-11-10, so no server rollback goes to an image built before `79cf1019b` (P1a, #3607). `AuditKind` gained its
-tolerant `Unknown` there (`crates/remote_control/src/models.rs:7278-7279`), and the session's audit listing reads a
+tolerant `Unknown` there (`crates/remote_control/src/models.rs:7417-7418`), and the session's audit listing reads a
 page as one `Vec` (`AuditListResponse`, `crates/modules/remote/src/routes.rs:163-164`; `session_audit`, `:339`): on an older
 image one unknown kind fails the whole page, FR-137 S-B5's class. The row sets no floor. `RemoteSession` denies no
-unknown field (`crates/remote_control/src/models.rs:6502-6503`), so an older image ignores `attach_seq`, `detached_at`,
+unknown field (`crates/remote_control/src/models.rs:6641-6642`), so an older image ignores `attach_seq`, `detached_at`,
 `resume_by`, `stats_at` and `end_source`, and FR-138 added no `EndReason` and no phase. An `end_source` value from a
-later image, such as D5's `redial`, reads as `Unknown` from P1a on (`EndSource`, `:6588`, its `#[serde(other)]` at
-`:6605`).
+later image, such as D5's `redial`, reads as `Unknown` from P1a on (`EndSource`, `:6727`, its `#[serde(other)]` at
+`:6744`).
 
 What a rollback above the floor still costs:
 
@@ -5832,8 +5833,8 @@ viewer says what carries its own relay, on each `rc:decodestat`, and `tcp_end` r
 
 | Piece | Rule | Where |
 |---|---|---|
-| the read | a pure function over the report of the viewer's 500 ms stats poll, with no `getStats()` of its own. The pair is the one the `transport` report's `selectedCandidatePairId` names, else the `candidate-pair` whose `selected` is `true` (Firefox's shape), else none | `selectedRelayProtocol`, `ui/src/composables/useRemoteControl.ts:14820`; read by the poll, `:9262` |
-| onto `rc:decodestat` | the poll's newest value, on each message, whatever the agent's mode. The poll's stop clears it | `decodeStatWireMessage`, `useRemoteControl.ts:2613`; `sendDecodeStat`, `:8003`; `stopStatsPoll`, `:9323` |
+| the read | a pure function over the report of the viewer's 500 ms stats poll, with no `getStats()` of its own. The pair is the one the `transport` report's `selectedCandidatePairId` names, else the `candidate-pair` whose `selected` is `true` (Firefox's shape), else none | `selectedRelayProtocol`, `ui/src/composables/useRemoteControl.ts:14825`; read by the poll, `:9267` |
+| onto `rc:decodestat` | the poll's newest value, on each message, whatever the agent's mode. The poll's stop clears it | `decodeStatWireMessage`, `useRemoteControl.ts:2613`; `sendDecodeStat`, `:8008`; `stopStatsPoll`, `:9328` |
 | the parse | exact equality with `udp`, `tcp` or `tls`; anything else, a non-string included, is no report | `ViewerRelay::of_decodestat`, `agents/roomlerd/src/media_deadline.rs:275` |
 | where it is kept | in the session's `Session`: the newest report, with its arrival time. Each `rc:decodestat` overwrites it, so one without the key clears an earlier report, and it has no age bound. Under `off` nothing is kept: the slot keeps reports once a pump starts under `shadow` or `on` | `ViewerRelayReport`, `media_deadline.rs:827`; noted by the control channel's `rc:decodestat` arm, `agents/roomlerd/src/peer.rs:11401` |
 | where it is read | with the class, at the pump's start and at each re-check, so a pump's lines read one report | `Pump::note`, `media_deadline.rs:1227` |
@@ -6125,7 +6126,7 @@ for a key frame it may not have needed.
 
 **The counts**, from the session's start: on the worker's 1 s `stats` as `order` on a framed session with
 the switch on (`rc-dc-worker.ts:486`), and on `rc:decodestat` as `order` while any of them is non-zero,
-each a non-negative integer, as `kf` rides (`decodeStatOrder`, `ui/src/composables/useRemoteControl.ts:14850`).
+each a non-negative integer, as `kf` rides (`decodeStatOrder`, `ui/src/composables/useRemoteControl.ts:14855`).
 
 | Key | Counts |
 |---|---|
@@ -6135,8 +6136,8 @@ each a non-negative integer, as `kf` rides (`decodeStatOrder`, `ui/src/composabl
 | `lost_discardable` | partial frames abandoned and read as discardable |
 
 **The declaration.** Every `rc:decodestat` of a session whose switch is on carries `lanes: 2`: this viewer
-orders frames across its two video channels (`sendDecodeStat`, `useRemoteControl.ts:8003`, the key at
-`:8025`). P4b-6's agent half is to write a discardable frame on `video-deadline` only for a viewer that
+orders frames across its two video channels (`sendDecodeStat`, `useRemoteControl.ts:8008`, the key at
+`:8030`). P4b-6's agent half is to write a discardable frame on `video-deadline` only for a viewer that
 declared. The switch is R1's, so there is no new storage key.
 
 **The switch.** With `roomler-rc-decode-recover=0`, rules 3 to 5 are off: a delta is admitted as it
@@ -6222,12 +6223,12 @@ flowchart TD
 | Piece | What it does | Where |
 |---|---|---|
 | the classifier | `decode`: no frame out, bytes moving, the peer `connected`, `control` open. Any other stall is `transport`. A frame out, or the agent having said why there are none (`rc:media-unavailable`, a consent wait), is no stall, as `nextStallTicks` reads it | `classifyStall`, `ui/src/composables/rcDecodeRestart.ts:52`; read by the watchdog, `ui/src/composables/useRemoteControl.ts:5862` |
-| bytes moving | the worker's byte count grew within the last 3 s. The worker reports the count on a chunk, a second apart at most, so a compare from tick to tick would read a late report as a stop | `bytesMoving`, `rcDecodeRestart.ts:62`; `STALL_BYTES_FRESH_MS`, `:60`; the time it grew, set on `stats`, `useRemoteControl.ts:9153` |
+| bytes moving | the worker's byte count grew within the last 3 s. The worker reports the count on a chunk, a second apart at most, so a compare from tick to tick would read a late report as a stop | `bytesMoving`, `rcDecodeRestart.ts:62`; `STALL_BYTES_FRESH_MS`, `:60`; the time it grew, set on `stats`, `useRemoteControl.ts:9158` |
 | the ladder | tick 6 probes with `rc:keyframe`, as before. Tick 10 of a decode stall is restart 1, restart 2 comes 2 s on, restart 3 4 s after that, and 8 s after restart 3 the stall ends. Restarts never come closer than 2 s, a reset between them or not, so a stream that fails every new decoder at once asks one key frame a step | `createDecodeRestartLadder`, `rcDecodeRestart.ts:108`; `DECODE_RESTART_WAITS_MS`, `:75`; `tick`, `:154`; acted on by `onDecodeRestartStep`, `useRemoteControl.ts:5888` |
 | a restart | one `restart-decode` to the worker, which runs its one rebuild, R1's, with `restart` set: the decoder closed and never flushed, both channels' partial frames dropped, the frame order's held frames dropped and its chain broken, and R1's open outage closed with its budget untouched; then, as R1's rebuild does, the gate closed, the backlog cleared, a decoder built with the session's configuration and one key frame asked past the debounce. The worker answers `decode-restarted` with `attempt` (restarts since its last decoded frame), `framesDecoded` and `kfWhole` | `rebuildDecoder`, `ui/src/workers/rc-dc-worker.ts:795`, the restart's part at `:803`; `restartDecode`, `:849`; `dropPartials`, `ui/src/workers/rc-chunk-framing.ts:439`; `restart`, `ui/src/workers/rc-frame-order.ts:282`; `onRestart`, `ui/src/workers/rc-decode-recovery.ts:105` |
 | fed | a restart was fed when the worker's whole key frame count, its two channels summed, rose after the restart's answer: on a later `stats` window, or on the next restart's answer. An unframed session counts no key frames, so none of its restarts is ever fed | `restarted`, `rcDecodeRestart.ts:177`; `noteKf`, `:191`; `kfWholeSum`, `:68`; `kfWhole`, `rc-dc-worker.ts:856` |
-| the error branch | a decoder error after the first frame keeps the path. It is reported to the agent as before and joins the ladder: at once when no restart came in the last 2 s, else at the ladder's next step, which it names (`why error`). A rebuilt decoder's `decoder-configure-error` joins it too. The worker's failed decoder reports once and takes nothing more until the page restarts it | `useRemoteControl.ts:9032`; `error`, `rcDecodeRestart.ts:169`; `onDecoderFailure`, `rc-dc-worker.ts:828`, its `configured = false` at `:838` |
-| the codec verdict | bans the transport for this page and remembers the cell for this device, as a failure before the first frame does (FR-77), then renegotiates | `useRemoteControl.ts:5915`; `banDcTransport`, `:9171` |
+| the error branch | a decoder error after the first frame keeps the path. It is reported to the agent as before and joins the ladder: at once when no restart came in the last 2 s, else at the ladder's next step, which it names (`why error`). A rebuilt decoder's `decoder-configure-error` joins it too. The worker's failed decoder reports once and takes nothing more until the page restarts it | `useRemoteControl.ts:9037`; `error`, `rcDecodeRestart.ts:169`; `onDecoderFailure`, `rc-dc-worker.ts:828`, its `configured = false` at `:838` |
+| the codec verdict | bans the transport for this page and remembers the cell for this device, as a failure before the first frame does (FR-77), then renegotiates | `useRemoteControl.ts:5915`; `banDcTransport`, `:9176` |
 | what R1 keeps | R1's in-place rebuild and its budget, 3 rebuilds in 10 s (§11.11), come first and are unchanged. A restart uses none of the budget and posts no `decode-recovered`, which still counts R1's recoveries in budget alone | `createDecodeRecovery`, `rc-decode-recovery.ts:79` |
 
 **How every stall ends:**
@@ -6243,7 +6244,7 @@ flowchart TD
 
 A ladder an error started ends 14 s after its first restart (2 + 4 + 8 s). A ladder that has ended does
 nothing more until a frame comes out or a new path starts (`clear`, `rcDecodeRestart.ts:194`, from
-`stopDcPath`, `useRemoteControl.ts:9183`).
+`stopDcPath`, `useRemoteControl.ts:9188`).
 
 **The lines**, which the kit reads:
 
@@ -6298,13 +6299,13 @@ before tick 10.
 
 | What | What the page does | Where |
 |---|---|---|
-| a decoder error after the first frame, the switch on | never: the path stays and restarts in place | `useRemoteControl.ts:9032` |
-| a decoder error before the first frame | stops the path, bans the transport and renegotiates at once, as before: the `<video>` shows only until the new session | `useRemoteControl.ts:9058` |
-| an error after the first frame with `roomler-rc-decode-recover=0` | stops the path for a `<video>` nothing feeds, until the watchdog's re-create at tick 10, as before | `useRemoteControl.ts:9043` |
-| a media plan that says the device sends over WebRTC | stops the path and shows the `<video>` that device feeds | `onMediaPlan`, `useRemoteControl.ts:8249` |
-| the worker did not take a moved channel | stops the path, relays on the page from then on, and reconnects at once | `onVideoChannelMoveFailed`, `useRemoteControl.ts:9211` |
+| a decoder error after the first frame, the switch on | never: the path stays and restarts in place | `useRemoteControl.ts:9037` |
+| a decoder error before the first frame | stops the path, bans the transport and renegotiates at once, as before: the `<video>` shows only until the new session | `useRemoteControl.ts:9063` |
+| an error after the first frame with `roomler-rc-decode-recover=0` | stops the path for a `<video>` nothing feeds, until the watchdog's re-create at tick 10, as before | `useRemoteControl.ts:9048` |
+| a media plan that says the device sends over WebRTC | stops the path and shows the `<video>` that device feeds | `onMediaPlan`, `useRemoteControl.ts:8254` |
+| the worker did not take a moved channel | stops the path, relays on the page from then on, and reconnects at once | `onVideoChannelMoveFailed`, `useRemoteControl.ts:9216` |
 
-The RTP transform path's two `auto-fallback to <video>` sites (`useRemoteControl.ts:8507`, `:8523`) are
+The RTP transform path's two `auto-fallback to <video>` sites (`useRemoteControl.ts:8512`, `:8528`) are
 no data-channel path: an RTP session's `<video>` has samples, and they stay as they were.
 
 **Mixed versions.**
@@ -6468,7 +6469,7 @@ flowchart LR
 | `session_created` | **one server hop**: the request reached a live hub | `rc:session.created` | `remote_audit` `consent_prompted` | ✅ |
 | `ready` | a human, on a Prompt-mode device | `rc:ready` | `remote_audit` `consent_granted` | ✅ |
 | `offer_sent` | the browser building its offer | after `setLocalDescription` | — | ✅ |
-| `answer` | the agent receiving the offer and answering | `rc:sdp.answer` | `remote_audit` `session_started` (`crates/modules/fleet/src/hub.rs:2564`, `crates/remote_control/src/audit.rs:204`) | ✅ |
+| `answer` | the agent receiving the offer and answering | `rc:sdp.answer` | `remote_audit` `session_started` (`crates/modules/fleet/src/hub.rs:2606`, `crates/remote_control/src/audit.rs:204`) | ✅ |
 | `pc_connected` | ICE + DTLS | `RTCPeerConnection` `connected` | — | ✅ |
 | `dc_open` | SCTP — the `video-bytes` DataChannel | DC `open` | — | ✅ |
 | `first_frame` | the decode worker's first output frame | worker `first-frame` | — | ✅ |
@@ -6483,7 +6484,7 @@ that dominate a relayed connect (a DERP-relayed LAN pair measured on 2026-08-29:
 ⚠️ **Marks are per ATTEMPT, never per connect.** A recorder shared across the
 ladder would let the fast retry overwrite the lost attempt's marks and report an
 18 s connect as a 3 s one — hiding the exact defect being hunted. Each retry
-calls `beginAttempt()` (`useRemoteControl.ts:10341`) and gets a fresh recorder.
+calls `beginAttempt()` (`useRemoteControl.ts:10346`) and gets a fresh recorder.
 
 ⚠️ **An unreached mark is the finding.** The console line prints it as
 `<name>:—` and the record omits the key; the first missing mark
@@ -6524,7 +6525,7 @@ sequenceDiagram
     participant R as Redis presence
     participant O as Owner pod
     V->>P: rc:session.request
-    P->>P: Hub::create_session (hub.rs:1546)
+    P->>P: Hub::create_session (hub.rs:1588)
     alt the agent is registered on this pod
         P-->>V: rc:session.created
     else AgentOffline here
@@ -6582,7 +6583,7 @@ the pod-log (~1 day) and `agent_logs` (7 d) windows, a stall in `requesting`
 leaves **no server row at all** (the request never reached a hub), and
 `agent_logs` held **zero** browser-source rows — `POST /api/log/browser`
 (`crates/modules/fleet/src/agent_log.rs:207`, mounted at
-`crates/modules/fleet/src/lib.rs:582`) had existed since rc.58 without a caller.
+`crates/modules/fleet/src/lib.rs:583`) had existed since rc.58 without a caller.
 
 Part 4 is that caller (`ui/src/composables/rcConnectTimingUpload.ts`). When an
 attempt ends — first paint, a phase bound firing, the operator cancelling, or
@@ -6622,7 +6623,7 @@ posts **one record**: the console line, persisted.
 | `first_frame` | the attempt painted; `ttff_ms` is set | per the rules above |
 | `abandoned` | a phase bound fired (`armSignalingTimeout`, `useRemoteControl.ts:5767`) | stall warning |
 | `closed` | the operator hung up, the view unmounted, or a terminal `rc:error` failed it (`error_code` says which) | none |
-| `retried` | the ladder advanced past a live attempt for another reason — a transient `rc:error` it rides, an ICE failure, dead air before the first frame (`scheduleReconnect`, `useRemoteControl.ts:9906`) | none |
+| `retried` | the ladder advanced past a live attempt for another reason — a transient `rc:error` it rides, an ICE failure, dead air before the first frame (`scheduleReconnect`, `useRemoteControl.ts:9911`) | none |
 
 ⚠️ **`retried` closed a hole the console never had a line for.** Before part 4
 such an attempt's recorder was replaced by the next `beginAttempt()` with no
@@ -6656,7 +6657,7 @@ route by `browser_connect_timing_record_parses` (`agent_log.rs:494`), because a
 
 **Mining it** (`roomler2`, through `scripts/prod-mongo-read.sh`, whose client runs outside
 `mongodb-0` and never prints a credential: [production-mongo-reads.md](production-mongo-reads.md)). Retention is the collection's **7 d
-TTL** (`crates/modules/fleet/src/lib.rs:929`, `crates/db/src/models/agent_log.rs:115`) — the same window
+TTL** (`crates/modules/fleet/src/lib.rs:930`, `crates/db/src/models/agent_log.rs:115`) — the same window
 as the agent's own logs, and the pod log is shorter still — so a stall must be
 mined within the week; `remote_audit` keeps its three marks for 90 d.
 
@@ -6770,6 +6771,255 @@ change, probe the control WS with a short deadline and redial on silence,
 instead of waiting for the far end to reset it; and redial before a slow peer
 close. Its kill switch, risks and fail-first are in
 `docs/fr/FR-22-time-to-first-frame.md`.
+
+On 2026-11-28 the spec's § Part 5 replaced that proposal: the probe with a
+deadline existed by then, and a shorter deadline had already cycled working
+sockets on an in-VPN host. What was built instead: the redial no longer waits
+for the tunnel peers' closes (P5-0,
+[tunnels.md](tunnels.md#a-control-connections-end-closes-its-tunnel-peers-off-the-loop-and-waits-only-where-the-process-may-end-fr-22-p5-0)),
+and at `act` a control socket that stays silent after a network change is
+replaced instead of waited for (§12.1.8).
+
+#### 12.1.8 The control socket's hand-over after a network change (FR-22 Part 5)
+
+The stall of §12.1.7 is a control socket that a network change left half-open:
+its way up is gone, what the server sends may still arrive, and nothing ends it
+until a timer or the far end's reset does. Since FR-22 Part 5 the device dials a
+second control socket beside it at the change. Where both sides say `act` and
+the old socket stays silent, the next connection starts on the second one, and
+the half-open socket is not waited for. The design, its phases and its bar are
+in the spec ([FR-22 § Part 5](fr/FR-22-time-to-first-frame.md)). The record each
+race writes, field by field, is in
+[real-time.md](real-time.md#the-control-socket-at-a-network-change-fr-22-part-5).
+
+**What starts a race.** A MAJOR network change, as the network monitor reports
+it (`next_major_netchange`, `agents/roomlerd/src/signaling.rs:575`; the arm,
+`:2751`). The loop pings the old socket at once and judges it in two windows of
+10 s (`WS_NETCHANGE_PROBE_DEADLINE`, `:526`; `WS_NETCHANGE_PROBE_STRIKES`,
+`:529`), at every level, as before Part 5. Where both sides say `shadow` or
+more, a race starts beside that probe (`Handover::probe`,
+`agents/roomlerd/src/handover.rs:1078`). A task of its own dials a replacement
+through the loop's own dial path, up to the upgrade's answer, and says no hello
+on it, so the server registers nothing (`dial_replacement`, `:595`). `T` is the
+dial's time. The loop never waits on the race. One race runs at a time for a
+loop, none starts within 60 s of the last one's start (`probe_under`, `:1091`),
+and a probe already in flight covers a second change
+(`agents/roomlerd/src/signaling.rs:2763`).
+
+**How far it goes.** Each side says a level, and the device does the lower of
+the two (`Level::both`, `crates/remote_control/src/handover.rs:61`). Both
+default to `shadow`.
+
+| Level | What a race does |
+|---|---|
+| `off` | none starts, and the change is judged as before Part 5 |
+| `shadow` (P5a) | the replacement is closed unused the moment its upgrade answers, with the reason `handover-probe-unused` (`UNUSED_HANDOVER_PROBE`, `crates/remote_control/src/ws_close.rs:18`), and one record says what the rule would have done |
+| `act` (P5b) | the replacement is kept, and offered to the loop at the rule's moment |
+
+| Side | Its switch | Default | Takes effect |
+|---|---|---|---|
+| the device | its own `control_ws_handover` key (`crates/agent-core/src/config_surface.rs:734`). A word that names no level is `off`, and `act` is the most this build does (`device_level`, `agents/roomlerd/src/handover.rs:85`; `DEVICE_CEILING`, `:80`). The server can never write it, and remote configuration has no field for it (`agents/roomlerd/src/remote_config.rs:212`) | `shadow`, when unset | live, with no restart: `act` after `shadow`, and `off`, at the next network change. Anything after `off` at the next connection, since a hello said with the key at `off` does not ask the server (`Handover::began`, `agents/roomlerd/src/handover.rs:907`) |
+| the server | `rc.control_ws_handover`, env `ROOMLER__RC__CONTROL_WS_HANDOVER` (`crates/config/src/settings.rs:1170`). It is told after the hello as `rc:agent.handover {level}`, only to a hello that says the `ws-handover` verb, and not at all at `off` (`announcement`, `crates/modules/fleet/src/handover.rs:48`). The device reads silence, and a word it does not know, as `off` (`Level::heard`, `crates/remote_control/src/handover.rs:56`) | `shadow` (`crates/config/src/settings.rs:1200`) | at each device's next connection |
+
+A race at `act` that hands over, on a path whose way up is gone:
+
+```mermaid
+sequenceDiagram
+    participant L as control loop
+    participant R as race, a task of its own
+    participant O as old socket
+    participant N as replacement
+    participant S as server
+    Note over L: a MAJOR network change
+    L->>O: the probe's ping
+    Note over O,S: the way up is gone: the ping never reaches the server,<br/>and what the server sends may still arrive
+    L->>R: probe, where both sides say act and the window is open
+    R->>N: dial
+    N->>S: the upgrade, and no hello
+    S-->>N: its answer, T after the probe
+    Note over R: the rule's moment: max(2 s, 2T) after the probe,<br/>inside the first window of 10 s
+    R->>L: the offer: the old socket has said nothing since the probe
+    L->>O: the last look: one poll, nothing ready
+    Note over L: the take: no close on the old socket,<br/>the connection ends by the exit handover
+    L->>R: taken: from here the old socket is only read
+    L->>N: the next connection starts on it, with no dial
+    N->>S: rc:agent.hello, with the kept sessions
+    S->>S: the registration replaces the old connection<br/>and spares the sessions the hello claims
+    S-->>O: rc:goodbye ReplacedByNewerConnection, then the close
+    O-->>R: the look after: bye_ms, and no answer
+    opt a pong or any other frame inside 15 s of the rule's moment
+        O-->>R: the old socket worked after all: wrong=true
+    end
+    Note over R: one record, acted=true,<br/>15 s past the rule's moment or at a pong
+```
+
+| Step | Where |
+|---|---|
+| The probe's ping carries a stamp, so the race tells its pong from that of a keepalive sent before the change | `agents/roomlerd/src/signaling.rs:2767` |
+| The race starts. Its dial keeps the socket only where the race may hand over: both sides at `act`, this connection's window open, and no hold | `agents/roomlerd/src/signaling.rs:2790`; `probe_under`, `agents/roomlerd/src/handover.rs:1152` |
+| The upgrade answers, the rule's moment is inside the window and the old socket has said nothing: the replacement waits for that moment, and is offered then | `race`, `agents/roomlerd/src/handover.rs:501`, `:508` |
+| The loop waits for an offer only while a race may make one | `Handover::may_offer`, `agents/roomlerd/src/handover.rs:1005`; the arm, `agents/roomlerd/src/signaling.rs:2807` |
+| The last look: one poll of the old socket. A frame it finds is its answer, and is kept for the arm that reads the socket. A socket that is closing, has ended or has failed is no answer, and the replacement is taken. The poll runs outside the task's cooperative budget, so a spent budget does not read as silence | `last_look`, `agents/roomlerd/src/signaling.rs:7326`, called at `:2813`; `answers`, `:7333` |
+| The take: the look after starts, the connection ends by `Handover`, the tunnel peers are swept, and `connect_once` returns the replacement | `Handover::took`, `agents/roomlerd/src/handover.rs:1032`; `agents/roomlerd/src/signaling.rs:2845-2849` |
+| No outage stamp, no ladder, no wait and no dial: the backoff is 1 s, and the replacement is kept for the next connection | the `HandedOver` arm, `agents/roomlerd/src/signaling.rs:1666` |
+| The next connection starts on the replacement and says the ordinary hello, with the kept sessions | `connect_once`, `agents/roomlerd/src/signaling.rs:1996`; the hello, `:2175` |
+| The server replaces the old connection: `rc:goodbye ReplacedByNewerConnection` to it and its handler cancelled as `replaced`, the sessions the hello claims spared, and a request still waiting for consent pushed again | `crates/modules/fleet/src/hub.rs:1127`, `:1142`, `:1176`, `:1196-1218`, `:1219` |
+| The look after reads the old socket until 15 s past the rule's moment, and acts on nothing it reads | `look_after`, `agents/roomlerd/src/handover.rs:697` |
+| The record, and a wrong hand-over counted toward the hold | `Handover::finished`, `agents/roomlerd/src/handover.rs:1244` |
+
+The server needed no change for P5b. A hello on a second socket while the first
+is still registered is what every reconnect after a half-open socket already is.
+
+**The rule.** It looks once, at the later of 2 s and twice `T` after the probe
+(`Rule::decides_at`, `agents/roomlerd/src/handover.rs:161`), and only a moment
+inside the first window can hand over. Its numbers are `Rule::FIRST` (`:146`),
+and each is described on its field of `Rule` (`:109`):
+
+| Number | Value | What it bounds |
+|---|---|---|
+| `floor` | 2 s | the old socket's silence is never read before this |
+| `dial_factor` | 2 | nor before twice `T`. The dial took about three round trips of the path and a pong takes one, so twice the dial gives the old socket about six |
+| `window` | 10 s, `WS_NETCHANGE_PROBE_DEADLINE` | a moment past it is today's rule's to decide, and nothing is handed over |
+| `dial_budget` | 10 s | the replacement's dial is cut there: past the window it could decide nothing |
+| `wrong_within` | 15 s | after a hand-over, a frame from the old socket up to this long past the rule's moment makes it wrong |
+| `watch` | 30 s | how long a race watches an old socket that neither speaks nor ends: longer than today's two windows, so their end is in the record |
+| `pong_grace` | 5 s | after a first frame that is no pong, how long the pong is waited for |
+| `min_gap` | 60 s | the least time between the starts of two races of one loop |
+| `wrong_limit` · `wrong_span` · `hold` | 3 · 600 s · 3600 s | three wrong hand-overs inside ten minutes hold the loop's hand-overs for an hour |
+
+They are first values. A record keeps the raw times beside the verdict, so that
+the numbers can be set from the fleet's records (`Rule`,
+`agents/roomlerd/src/handover.rs:105`).
+
+**When nothing is handed over.** A race the rule does not decide for leaves the
+old socket to today's rule, at every level. At `act`, a race whose rule decided
+for a hand-over and that did none says why in its record's `why` (`Record::why`,
+`agents/roomlerd/src/handover.rs:362`; `why_not`, `:852`):
+
+| Case | The record | Where |
+|---|---|---|
+| either side at `off`: the device's key, a server that said nothing, a level word the device does not know, or a hello said with the key at `off` | none: no race starts | `probe_under`, `agents/roomlerd/src/handover.rs:1109` |
+| a race of this loop still running, the last one started under 60 s ago, or a probe already in flight | none: no race starts | `agents/roomlerd/src/handover.rs:1112`, `:1119`; `agents/roomlerd/src/signaling.rs:2763` |
+| a loop that speaks to no fleet server: a GUI worker's, on the stand-in control plane | none: no verb and no race | `Handover::never`, `agents/roomlerd/src/handover.rs:874` |
+| the dial failed, or ran out of its 10 s | `dial=failed` or `dial=timeout`, `handover=false` | `Facts::record`, `agents/roomlerd/src/handover.rs:275` |
+| the rule's moment past the first window: `T` over 5 s | `handover=false`, with `at_ms` past 10 000 | `Facts::record`, `agents/roomlerd/src/handover.rs:282` |
+| the old socket spoke, or its connection ended, before the rule's moment | `handover=false`, and the replacement goes unused at once | `Facts::record`, `agents/roomlerd/src/handover.rs:287`; `race`, `:487-492` |
+| this loop's hand-overs are held | `why=held`: the race ran as at `shadow` | `probe_under`, `agents/roomlerd/src/handover.rs:1131` |
+| the connection keeps no session through its loss: its window is not open, at the probe or at the offer | `why=no_window` | `probe_under`, `agents/roomlerd/src/handover.rs:1133`; `agents/roomlerd/src/signaling.rs:2819` |
+| the old socket spoke after the rule's look and before the take: a frame ready at the last look, the probe answered by then, or a frame that took the offer back | `why=answered` | `agents/roomlerd/src/signaling.rs:2814`; `Handover::frame`, `agents/roomlerd/src/handover.rs:952`; `Handover::offer`, `:1201` |
+| the device's token changed after the dial | `why=token` | `agents/roomlerd/src/signaling.rs:2821` |
+| the connection ended first | `why=ended` | `Handover::ended`, `agents/roomlerd/src/handover.rs:985`; `Handover::offer`, `:1202` |
+| the loop never came for the replacement | `why=untaken` | `Handover::withdraw`, `agents/roomlerd/src/handover.rs:1231`; `why_not`, `:863` |
+
+**The record.** Every race writes one INFO line, a race that handed over
+included, under the message P5a gave it (`RECORD_MSG`,
+`agents/roomlerd/src/handover.rs:70`), so one query reads a fleet of mixed
+versions. Its fields are in
+[real-time.md](real-time.md#the-control-socket-at-a-network-change-fr-22-part-5).
+P5b added three (`Record`, `:329`): `acted`, true where the replacement took
+over, and then `old`, `answer_ms` and `pong_ms` say what the old socket said
+after it and `exit` is `handover`; `why`, one word of the table above; and
+`bye_ms`, when the server's goodbye to the replaced connection reached the old
+socket. A right hand-over reads `does=act keeps=true dial=ready handover=true
+acted=true wrong=false exit=handover`, with `old=ended`, `bye_ms` and no `why`.
+
+**A wrong hand-over.** After the take the old socket is read until 15 s past the
+rule's moment, and nothing read there is acted on (`look_after`,
+`agents/roomlerd/src/handover.rs:697`). A pong that answers the probe's ping, or
+a later one, ends the look early. That pong, or any other frame, means the old
+socket worked after all: the hand-over was wrong (`After`, `:647`). It is the
+look a record at `shadow` takes too, so `wrong` has one definition at both
+levels: a frame inside 15 s of the rule's moment (`Facts::record`, `:289`).
+
+The server's goodbye to the replaced connection, `rc:goodbye` with
+`ReplacedByNewerConnection` (`crates/modules/fleet/src/hub.rs:1142`), and the
+close after it are told apart (`After::Bye`,
+`agents/roomlerd/src/handover.rs:657`; `is_replaced_goodbye`, `:678`). They are
+recorded as `bye_ms` and not counted. They are the hand-over's own echo: they
+prove only that the path still delivers to the device, nothing about the way up,
+and after a route change a socket is often dead one way only. Counted, they
+would mark every right hand-over wrong on exactly the hosts Part 5 is for, and
+no shadow record could have predicted it, since a race at `shadow` never sees
+that goodbye.
+
+**The hold.** Three wrong hand-overs of one loop inside 600 s hold that loop's
+hand-overs for 3600 s (`State::wrong_at`, `agents/roomlerd/src/handover.rs:815`,
+counted in `Handover::finished`, `:1244`). The hold starts with one WARN line,
+target `roomlerd::handover`, with `org`, `limit`, `within_s` and `hold_s`, and
+the message `control socket hand-over, held: old sockets answered after this
+loop's hand-overs, so it hands over no more for a while and today's rule decides
+(FR-22 P5b)` (`HOLD_MSG`, `:75`). A held loop races as at `shadow`: its dial
+keeps no socket, and a record whose rule decided for a hand-over says `why=held`.
+The hold is in memory only (`held_until`, `:808`): a daemon that restarts starts
+with no hold and no count. It is one loop's, as the record is, so on a device in
+several orgs each org's loop is held on its own. It works as
+`slowness_treadmill_holds` (`agents/roomlerd/src/signaling.rs:508`) does for a
+slow socket that cycling did not help: today's rule decides meanwhile.
+
+**What a hand-over costs.** The device is unreachable for the rule's moment and
+one round trip, where today's rule takes 19 to 20 s and then the ladder's wait
+and a dial. Beyond that:
+
+- The device's tunnel peers over WebRTC data channels close, as at every end of
+  a control connection: together, off the loop (`TunnelSweep::Together`,
+  `agents/roomlerd/src/signaling.rs:6945`; [tunnels.md](tunnels.md#a-control-connections-end-closes-its-tunnel-peers-off-the-loop-and-waits-only-where-the-process-may-end-fr-22-p5-0)).
+  Its QUIC tunnel peers are parked for the next connection where R3's switch is
+  on, and closed where it is off, its default (`park_survived_quic_peers`,
+  `:7278`).
+- What the server sent on the old socket after the take is read by the look
+  after only, and dropped. A request still waiting for consent is pushed again
+  at the new registration (`crates/modules/fleet/src/hub.rs:1219`).
+- A hello on the replacement that fails falls into the ordinary redial ladder,
+  from 1 s: the `HandedOver` arm left the backoff there
+  (`agents/roomlerd/src/signaling.rs:1673`).
+- A computer that is going to sleep sends a socket a hand-over left away unused,
+  before any hello: a hello would erase the sleep notice, as a dial would
+  (`agents/roomlerd/src/signaling.rs:1357-1361`). A daemon that is stopping sends
+  it away the same way (`:1340-1343`).
+
+**What a hand-over needs.** Both sides at `act`, a race the rule decides for,
+and a connection that keeps its sessions through its loss: FR-138's resume
+window open on this connection (§11.16), read at the probe
+(`agents/roomlerd/src/signaling.rs:2792`) and again at the offer (`:2819`). The
+exit `handover` then keeps the sessions as every network-change exit does: kept,
+and closed once their own connection leaves `Connected`
+(`ConnExit::Handover`, `agents/roomlerd/src/session_table.rs:178`; its kind,
+`:230`). The next connection's hello claims them back.
+
+**Turning it on for one device.** The server's setting at `act` turns nothing on
+by itself, since a device's key reads `shadow` unless it was set. With the
+server at `act`, run on the device `roomler config set control_ws_handover act`.
+The key is live (`crates/agent-core/src/config_surface.rs:738`), so it takes
+effect at the next network change, with no restart, and `shadow` or `off` turns
+it back the same way. The rule's numbers were set before any P5a record
+existed: P5a's records are to be read against them
+(`scripts/handover-shadow-read.cjs`, `docs/production-mongo-reads.md` §9)
+before any device's key says `act`. Going beyond lab and canary devices is the
+operator's decision ([FR-22 § Open decisions](fr/FR-22-time-to-first-frame.md#open-decisions)).
+
+**Tests.** The rule, the take, the look after it, the hold and every refusal are
+unit tests in `agents/roomlerd/src/handover.rs`, most of them on a paused clock:
+among them
+`a_silent_socket_hands_over_to_its_replacement`,
+`the_servers_goodbye_after_a_hand_over_is_recorded_and_not_counted`,
+`three_wrong_hand_overs_inside_ten_minutes_start_a_hold` and
+`a_loop_whose_hand_overs_were_wrong_is_held_and_then_let_go`. The last look has
+two of its own in `agents/roomlerd/src/signaling.rs`, on a real socket:
+`a_frame_is_an_answer_and_a_closing_socket_is_none` and
+`a_last_look_reads_a_ready_frame_on_a_spent_budget`. The integration
+suite runs the real daemon against the real server through a relay that cuts
+the way up of the sockets open at the change while the server's frames still
+arrive (`crates/tests/src/agent_handover_tests.rs`):
+`a_control_socket_whose_way_up_is_gone_hands_over` at `act`, and
+`at_shadow_the_same_path_hands_nothing_over`. The change itself is told through
+`signaling::simulate::major_netchange(tenant, summary)`
+(`agents/roomlerd/src/signaling.rs:621`). Only a build with no network monitor,
+one without the overlay features as the integration suite builds the daemon,
+listens there (`:2457`). A shipped daemon has the monitor and never does, and
+the call answers how many connections listened, so a test on such a build fails
+instead of passing on nothing. No host has run the hand-over yet: the read on
+a corporate laptop whose default route moves, RED at `shadow` and GREEN at
+`act`, is owed (FR-22's acceptance criteria).
 
 ### 12.2 Memory after a session ends (#2024)
 
@@ -7382,16 +7632,16 @@ to-activate, so the browser never sees a bait-and-switch.
   together therefore both failed. The field saw it 9 ms apart, and a drop
   while a long upload runs does the same. Every upload source ends in
   `uploadOne`, so it takes a place in the session's queue there
-  ([`useRemoteControl.ts:13685`](../ui/src/composables/useRemoteControl.ts#L13685),
-  `createUploadQueue` at `useRemoteControl.ts:15739`). The transfer shows
+  ([`useRemoteControl.ts:13690`](../ui/src/composables/useRemoteControl.ts#L13690),
+  `createUploadQueue` at `useRemoteControl.ts:15744`). The transfer shows
   as `queued` at once, and its `files:begin` waits until every earlier
-  upload has settled (`useRemoteControl.ts:13933`). ⚠️ The next place
+  upload has settled (`useRemoteControl.ts:13938`). ⚠️ The next place
   waits for this one's turn AND its settle.
   So an upload cancelled while queued cannot let the one behind it start
   while an earlier one is still on the wire.
   **A refused begin is the upload's only answer** (#3785). The viewer sends
   an upload's `files:begin` and goes straight on to its chunks and its
-  `files:end` (`runOnce`, `useRemoteControl.ts:13824-13847`), without
+  `files:end` (`runOnce`, `useRemoteControl.ts:13829-13852`), without
   waiting for `files:accepted`. So a small file is wholly on the wire
   before a refusal comes back: nobody signed in to a Windows service's
   session (#3048), a seat0 lookup out of its time on a Linux system install
@@ -7399,7 +7649,7 @@ to-activate, so the browser never sees a bait-and-switch.
   its reason, and then the chunk and the end with one more `files:error`
   each, "no active transfer" and "no active transfer to end". The viewer
   settles a transfer on its first error and ignores the rest
-  (`useRemoteControl.ts:10847-10848`), so the row kept the right reason, and
+  (`useRemoteControl.ts:10852-10853`), so the row kept the right reason, and
   the extra errors were noise. Each files channel now keeps a record of
   what it refused (`RefusedBegins`, `agents/roomlerd/src/files.rs:2387`).
   The chunks behind a refused begin, up to the next begin or resume, land
@@ -7423,23 +7673,23 @@ to-activate, so the browser never sees a bait-and-switch.
   outside the active user's profile (FR-84 D4), a path that is not a
   directory, or the agent's own state. It says why only in its own log. The
   viewer learns of the fallback from the completed `path`
-  (`uploadLandedIn`, `useRemoteControl.ts:15884`, which compares whole segments:
+  (`uploadLandedIn`, `useRemoteControl.ts:15889`, which compares whole segments:
   `/tmp/x` does not hold `/tmp/xy`). A file that landed outside the folder
   the person chose is a warning that names where it went
-  (`uploadOutcomeMessage`, `useRemoteControl.ts:15912`), not "Uploaded".
+  (`uploadOutcomeMessage`, `useRemoteControl.ts:15917`), not "Uploaded".
   **A success says where, too** (#3048): "Uploaded report.pdf to
   `C:\Users\ana\Downloads`", and "Uploaded 3 files to `\\server\share\…\Downloads`"
-  for several in one folder (`useRemoteControl.ts:15955-15964`). On a
+  for several in one folder (`useRemoteControl.ts:15960-15969`). On a
   machine-wide Windows install that folder is the signed-in person's own
   Downloads, which Folder Redirection may have moved to a share, and the
   viewer is where the controller learns that path. The folder is `path`
   without the uploaded name's tree (`uploadLandingFolder`,
-  `useRemoteControl.ts:15895`), read without a verbatim prefix:
+  `useRemoteControl.ts:15900`), read without a verbatim prefix:
   `\\?\UNC\server\share` reads `\\server\share`. Files that landed in more
   than one folder say "to 2 folders (first: …)".
   **A dropped folder names itself once** (#3725). A drop on the stage and a
   drop on the files drawer both walk the folder with `walkFolderEntry`
-  (`useRemoteControl.ts:14351`), and each entry carries its own path: the
+  (`useRemoteControl.ts:14356`), and each entry carries its own path: the
   folder's name once, then the path below it, so `l2fold/l2-one.bin` and
   `l2fold/sub/l2-two.bin`. Until #3725 the walk added the folder's name a
   second time and every file landed in `<folder>/<folder>/…`, because the
@@ -7448,7 +7698,7 @@ to-activate, so the browser never sees a bait-and-switch.
   skipped. A folder reaches the device only by a drop: the viewer has no
   folder picker, and a paste carries flat files.
   **A Transfers row moves in one place** (#3726). Every change to a row is a
-  move that `moveTransfer` (`useRemoteControl.ts:15815`) applies, through
+  move that `moveTransfer` (`useRemoteControl.ts:15820`) applies, through
   `patchTransfer` (`useRemoteControl.ts:7287`):
 
   | Move | Made by | What it does |
@@ -7466,23 +7716,23 @@ to-activate, so the browser never sees a bait-and-switch.
   again, Cancel button and all, 0.4 s after it read Cancelled.
   ⚠️ **One byte count per direction.** An upload's bar is what the device
   has written (`files:progress`, every 256 KiB, the count a resume asks to
-  start from, `useRemoteControl.ts:10861`), never the pump's offset, which
-  runs up to 4 MiB ahead in the channel's buffer (`useRemoteControl.ts:13560`).
+  start from, `useRemoteControl.ts:10866`), never the pump's offset, which
+  runs up to 4 MiB ahead in the channel's buffer (`useRemoteControl.ts:13565`).
   With both writing, the bar read 13 → 1 → 22 → 4 → 25 % in a row's first
   seconds. A download's bar is what the browser received, never the device's
   send count. The one step back is a resume: after the row has read
   Reconnecting, it reads the device's accepted offset
-  (`useRemoteControl.ts:13845`), which is below what it showed when the
+  (`useRemoteControl.ts:13850`), which is below what it showed when the
   device kept less than it had acknowledged.
   A Cancel the person chose says so: the row reads Cancelled, and the
   snackbar "Upload cancelled: big.bin" or "Download cancelled: …"
-  (`isTransferCancelled`, `useRemoteControl.ts:15857`), never "Upload
+  (`isTransferCancelled`, `useRemoteControl.ts:15862`), never "Upload
   failed: cancelled by operator"; a failure keeps its wording. A download's
-  Cancel (`useRemoteControl.ts:14230`) settles its row in the viewer: the
+  Cancel (`useRemoteControl.ts:14235`) settles its row in the viewer: the
   device stops its pump on `files:cancel` and, since #1730, answers nothing,
   so the row used to stay running with its save target open. The viewer now
   aborts the save target and drops the chunks that arrive late. An upload's
-  Cancel (`useRemoteControl.ts:14260`) does not tell the device: the pump
+  Cancel (`useRemoteControl.ts:14265`) does not tell the device: the pump
   stops, and the partial stays in the device's `.roomler-partial` staging
   folder until a start of the agent sweeps partials older than 24 h
   (`sweep_orphans`). Tests: `useRemoteControl.transfers.spec.ts` drives the
@@ -7832,7 +8082,7 @@ from (`ui/src/workers/rc-decoder-config.ts:38`). The override wins over whatever
 | | |
 |---|---|
 | **Paths** | both decode workers: `rc-dc-worker` (every codec over the data channel; until FR-135 R3 this was `rc-vp9-444-worker` for VP9, AV1 and H.264 and `rc-hevc-worker`, §11.14) and `rc-webcodecs-worker` (the RTP transform; its flag rides the transform's options, because the transform can start before the canvas arrives). The `<video>` element has no such control and decodes true once the agent describes its stream (FR-130 P1) |
-| **Sessions** | every one, from every agent (`ui/src/composables/useRemoteControl.ts:11917`). Every agent so far converts with BT.601 limited, the oldest included. For VP9 this is the only fix: Chrome's WebCodecs ignores VP9's own colour space ([FR-130 §2.5](fr/FR-130-colours-decode-true.md#25-p0-what-chrome-does-with-each-description-2026-10-30)) |
+| **Sessions** | every one, from every agent (`ui/src/composables/useRemoteControl.ts:11922`). Every agent so far converts with BT.601 limited, the oldest included. For VP9 this is the only fix: Chrome's WebCodecs ignores VP9's own colour space ([FR-130 §2.5](fr/FR-130-colours-decode-true.md#25-p0-what-chrome-does-with-each-description-2026-10-30)) |
 | **Kill switch** | `localStorage.setItem('roomler-rc-colorspace', 'off')`, then reconnect (`ui/src/composables/useRemoteControl.ts:4458`). The decoders are no longer told, and the console says so at connect |
 | **A browser that refuses it** | keeps its picture (`ui/src/workers/rc-decoder-config.ts:93`). A `configure()` that throws on the colour space goes again without it. A decoder that fails before its first frame with it set is rebuilt once without it, and it waits for a key frame, which it asks the agent for. One console line names the case: `decoder colour space dropped (FR-130 P2)` |
 | **Reading it** | each worker's `decoder configured` line in the console names the colour space `configure()` was told, and its `first frame` line the one the decoder says it produced. With the override, that is `matrix=smpte170m primaries=bt709 transfer=iec61966-2-1 range=limited` |
@@ -7966,14 +8216,14 @@ is silent while it waits.
   `carrier_ready`, `consent`, `device_end`, `tunnel_reap`,
   `quic_setup`, `delegated`, and `ws.text` / `ws.ping` / `ws.pong` /
   `ws.close` / `ws.error` / `ws.other`
-  (`agents/roomlerd/src/signaling.rs:2371` onwards).
+  (`agents/roomlerd/src/signaling.rs:2484` onwards).
 - The connection's setup awaits too, with the pump already counting.
   It reads `setup`, and `setup.overlay` while the overlay runtime
-  starts or re-attaches (`agents/roomlerd/src/signaling.rs:1961`).
+  starts or re-attaches (`agents/roomlerd/src/signaling.rs:2067`).
   Only the loop waiting for its next event reads `select`.
 - A `ws.text` arm is refined to the message it is handling, read
   from the JSON's `t` (`ws.text:rc:ssh.response`; `server_msg_tag`,
-  `agents/roomlerd/src/signaling.rs:6696`). The dispatch awaits per
+  `agents/roomlerd/src/signaling.rs:6859`). The dispatch awaits per
   message, so that is where a stall inside it shows.
 - The `StageGuard` (`watchdog.rs:524`) puts the pump back to
   `select` when the arm's scope ends, however it ends. An arm that
@@ -8020,7 +8270,7 @@ table), on a host whose adapters and routes churn.
   `max - min` per bucket, so a zero would read as a since-boot spike.
 - The arm is staged step by step: `heartbeat.flows`, `heartbeat.sys`,
   `heartbeat.caps`, `heartbeat.send`, `heartbeat.stats`
-  (`agents/roomlerd/src/signaling.rs:2753` onwards).
+  (`agents/roomlerd/src/signaling.rs:2916` onwards).
 - The encoder capability probe never runs in the heartbeat.
   `caps::detect()` is memoized per process, so only its first call
   probes.
@@ -8032,7 +8282,7 @@ table), on a host whose adapters and routes churn.
     with the device offline.
   - It is now warmed at the top of `run`, while the pump is gated off, and
     since #3439 the connect waits for its first answer `FIRST_ANSWER_WAIT`
-    at most (`agents/roomlerd/src/signaling.rs:1077`).
+    at most (`agents/roomlerd/src/signaling.rs:1140`).
 
 **What a stall leaves behind** (#3018). Until #3018 the
 watchdog-of-watchdog wrote one stderr line and exited. On 2026-10-26
@@ -8100,7 +8350,7 @@ reads as a stall, and what makes the gap depends on the OS:
 
 So a freeze looks the same on every OS, and a host sleep looks like a
 freeze on Windows only. The wall-vs-monotonic checks (the control WS's
-`RESUME_SKEW_MIN`, `agents/roomlerd/src/signaling.rs:604`, the `/derp`
+`RESUME_SKEW_MIN`, `agents/roomlerd/src/signaling.rs:667`, the `/derp`
 WS's, the overlay's `resumed_from_suspend`,
 `crates/tunnel-core/src/overlay/runtime.rs:572`) catch a Linux or macOS
 sleep. They never catch a freeze or a Windows sleep, because there both
@@ -8196,9 +8446,9 @@ otherwise keep (§11.16). The reconnect is the same either way.
 
 | line | the lateness it reads | slack | after a freeze it reads |
 |---|---|---|---|
-| control WS RX deadline (`agents/roomlerd/src/signaling.rs:2471`) | the keepalive's own due instant, which `tick()` returns (`:2414`) | 2 × 25 s | `… but this agent did not run for ~N s of it (frozen or suspended): the silence is its own, not the network's; reconnecting` |
-| control WS, a failed heartbeat send (`agents/roomlerd/src/signaling.rs:2837`) or read (`:3537`) | the larger of two: the keepalive's overdue time, which is the time since its last tick (`skew_mono`) less its 25 s period, and the remembered pause, the lateness of a tick that already ran at the thaw, kept for about 25 s, until a tick comes on time (`RememberedPause`, `:160`, set at `:2415`). Both are read before the send, or on a read error before the closes (`session_ended`, `:122`) | 2 × 25 s, and never under 30 s (`WS_PAUSE_MIN`, `:100`) | the reconnect's `why=heartbeat send: …: this agent did not run for ~N s before it (frozen or suspended)`, or `why=ws read: …` |
-| the reconnect after any of them (`signaling.rs:1609`) | the session's reason, `AgentDidNotRun` (`:84`), which a suspend's A5 cycle carries too | | `signaling: the session ended while this agent did not run; reconnecting`, not `signaling connect failed` |
+| control WS RX deadline (`agents/roomlerd/src/signaling.rs:2584`) | the keepalive's own due instant, which `tick()` returns (`:2527`) | 2 × 25 s | `… but this agent did not run for ~N s of it (frozen or suspended): the silence is its own, not the network's; reconnecting` |
+| control WS, a failed heartbeat send (`agents/roomlerd/src/signaling.rs:3000`) or read (`:3700`) | the larger of two: the keepalive's overdue time, which is the time since its last tick (`skew_mono`) less its 25 s period, and the remembered pause, the lateness of a tick that already ran at the thaw, kept for about 25 s, until a tick comes on time (`RememberedPause`, `:160`, set at `:2528`). Both are read before the send, or on a read error before the closes (`session_ended`, `:122`) | 2 × 25 s, and never under 30 s (`WS_PAUSE_MIN`, `:100`) | the reconnect's `why=heartbeat send: …: this agent did not run for ~N s before it (frozen or suspended)`, or `why=ws read: …` |
+| the reconnect after any of them (`signaling.rs:1694`) | the session's reason, `AgentDidNotRun` (`:84`), which a suspend's A5 cycle carries too | | `signaling: the session ended while this agent did not run; reconnecting`, not `signaling connect failed` |
 | `/derp` RX deadline (`agents/roomlerd/src/derp.rs:488`) | the keepalive's due instant (`:475`) | 2 × 25 s | `… but this agent did not run for ~N s of it (frozen or suspended): the silence is its own, not the relay's; reconnecting` |
 | direct carrier rx-stale, at 60 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:679`) | the sweep tick's lateness, stored next to `mono_elapsed` (`runtime.rs:3325`, `tick_late_ms`) and read once a sweep (`establish.rs:608`) | 25 s + 2 ticks (`CARRIER_QUIET_WHILE_RUNNING`, `:28`) | `established direct carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the path's …` |
 | relay carrier rx-stale, at 90 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:779`) | the same | the same | `relay carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the relay's …` |
@@ -8654,8 +8904,8 @@ choice, and none of them takes the graceful path that marks a run clean:
 
 | The end | Exit | Where | In `run_end` |
 |---|---|---|---|
-| The server removed or refused the device (`rc:goodbye` with `AgentDeleted` or `PolicyRejected`) | 7 | [`signaling.rs:1486`](../agents/roomlerd/src/signaling.rs#L1486) | `exit_removed` |
-| A third displacement by another process using this `agent_id`, with `ws_replaced_exit = true` | 7 | [`signaling.rs:1556`](../agents/roomlerd/src/signaling.rs#L1556) | `exit_duel_lost` |
+| The server removed or refused the device (`rc:goodbye` with `AgentDeleted` or `PolicyRejected`) | 7 | [`signaling.rs:1561`](../agents/roomlerd/src/signaling.rs#L1561) | `exit_removed` |
+| A third displacement by another process using this `agent_id`, with `ws_replaced_exit = true` | 7 | [`signaling.rs:1631`](../agents/roomlerd/src/signaling.rs#L1631) | `exit_duel_lost` |
 | macOS asked the app to quit and the delegate let AppKit exit: a log-out's quit from `loginwindow`, or a quit with no supervisor | 0 | [`indicator/mac.rs:558`](../agents/roomlerd/src/indicator/mac.rs#L558) | `mark_quit_by_macos` |
 
 Only the primary org's loop reaches them: a secondary org's goodbye or duel

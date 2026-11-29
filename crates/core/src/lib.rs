@@ -80,7 +80,7 @@ pub mod ws;
 
 pub use agent_socket::{
     AgentCtx, AgentMsgHandler, AgentResume, AgentSocketHooks, AgentSocketLifecycle,
-    AgentSocketRegistry, ServerEnded,
+    AgentSocketRegistry, ServerEnded, TunnelResume, TunnelWindow,
 };
 pub use capabilities::{Capabilities, TenantCtx};
 pub use error::ApiError;

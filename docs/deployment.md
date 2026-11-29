@@ -176,7 +176,7 @@ is kept unless all three are on:
 | Switch | Where it lives | Default | Who sets it | Off, fast |
 |---|---|---|---|---|
 | **The window**, `rc.session_resume_secs` (`ROOMLER__RC__SESSION_RESUME_SECS`), in seconds | the server's config, read once at boot (`crates/config/src/settings.rs:1128`) | 0: off, and the scope is not read | whoever deploys the server | 0, for the whole fleet. It lands only with the roll that restarts the pods, so the scope is faster |
-| **The resume scope**, `GET` / `PUT /api/admin/rc-resume-scope`, entries of kind `all`, `org` or `device` ([api.md](api.md)) | the `rc_resume_scope` collection | empty | a platform admin. Anyone else gets the 404 every `/api/admin/*` route gives | a `PUT` without the entry, or with no entries at all. Every pod tells each device it no longer covers a window of 0 on its live connection, with no roll (`reannounce`, `crates/modules/fleet/src/resume_scope.rs:255`) |
+| **The resume scope**, `GET` / `PUT /api/admin/rc-resume-scope`, entries of kind `all`, `org` or `device` ([api.md](api.md)) | the `rc_resume_scope` collection | empty | a platform admin. Anyone else gets the 404 every `/api/admin/*` route gives | a `PUT` without the entry, or with no entries at all. Every pod tells each device it no longer covers a window of 0 on its live connection, with no roll (`reannounce`, `crates/modules/fleet/src/resume_scope.rs:283`) |
 | **The device's switch**, `rc_sessions_survive_reattach` (`ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH`) | the device's config, read when the daemon starts (`crates/agent-core/src/config_surface.rs:726`) | on, since FR-138 P4-1. Only `0`, `false`, `no` or `off` turns it off: an empty or unknown value is on. On with no window, a device behaves exactly as off (P4-0), so the resume scope decides which devices keep sessions | nobody, to have it on. Whoever administers the device turns it off, on the device. Remote config cannot set it: a push naming it is refused 403 `device_owned_switch`, by name ([remote-config.md](remote-config.md#6-shape)) | for one device: `roomler config set rc_sessions_survive_reattach off`, then `roomler restart`. Not `roomler config clear`: a cleared key is the default, on. `ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH=0` in the service's environment wins over the key. For a class of devices, the scope is faster (the row above) |
 
 Production runs the window at 60 s, and its scope has read `all` since 2026-11-13, after FR-138's P4
@@ -184,7 +184,7 @@ widened it class by class (D4). The staged entries stay beside `all`, so a `PUT`
 alone returns the scope to its last stage. From the agent release that carries FR-138 P4-1 every
 device's switch is on unless someone turned it off, so every device on such a release is told the window.
 Whatever the setting says, the server announces at most 120 s (`MAX_WINDOW_SECS`,
-`crates/modules/fleet/src/resume_scope.rs:377`), and the device keeps a peer no longer than that
+`crates/modules/fleet/src/resume_scope.rs:489`), and the device keeps a peer no longer than that
 either (`WINDOW_CAP`, `agents/roomlerd/src/session_table.rs:70`).
 
 ⚠️ **The `PUT` replaces the whole list.** Read the list first and send it back with your change: a
@@ -242,6 +242,25 @@ session has really ended.
 #3607). Production has written the new audit kinds since 2026-11-10, and an older image cannot list
 the audit of a session that holds them. What a rollback above the floor still costs is in
 [remote-control.md §11.19](remote-control.md#1119-a-session-outlives-its-control-socket-the-roll-old-meets-new-and-the-floor-fr-138).
+
+### A roll and a live tunnel session (FR-158)
+
+A live quic-v1 tunnel session gets a window of its own: the server keeps it across either device's
+control-socket drop and ends what nobody claims by `resume_by`
+([tunnels.md](tunnels.md#a-tunnel-session-outlives-its-control-sockets-for-a-window-fr-158-p2),
+[FR-158](fr/FR-158-tunnel-session-outlives-control-sockets.md)). Three switches decide, as for a
+remote session, and nothing is kept unless all three are on:
+
+| Switch | Where it lives | Default | Off, fast |
+|---|---|---|---|
+| **The tunnel window**, `rc.tunnel_resume_secs` (`ROOMLER__RC__TUNNEL_RESUME_SECS`), in seconds | the server's config, read once at boot (`crates/config/src/settings.rs:1138`); at most 120 s is announced, as for FR-138's | 0: off. Nothing is announced or recorded, the sweep does not run, a socket loss ends a session as before, and a device's removal reads nothing | 0, with the roll that restarts the pods |
+| **The resume scope**, FR-138's list (`/api/admin/rc-resume-scope`) | the `rc_resume_scope` collection | empty | a `PUT` without the entry: each device it covered is told a tunnel window of 0 on its live connection, with no roll |
+| **The verb** `tunnel-resume`, said by the device in its hello | the agent release | not said by any release before FR-158 P3 | — |
+
+So until an agent release says the verb, no tunnel session is kept, whatever the window. The window
+stays 0 in production until FR-158's field flip (P4). P2a, the server's half, never resumes a kept
+session: each claim is refused, so a session kept with P2a alone ends at `resume_by`, or at its
+device's next hello, with its exit asked to close the session's connection.
 
 ## The country database the image carries (#1896)
 
@@ -349,9 +368,10 @@ nesting), loaded via the `config` crate. The ones that matter first:
 | `ROOMLER__MEDIASOUP__ANNOUNCED_IP_MAP` | `<node_ip>=<public_ip>,…` — per-pod announced IP resolution for multi-node clusters |
 | `ROOMLER__STRIPE__*` / `ROOMLER__CLAUDE__*` / `ROOMLER__S3__*` / SMTP / OAuth | Integrations |
 | `ROOMLER__STATS__GEOIP_MMDB` | The country database for the user analytics. **The image already sets it** to the DB-IP database it carries; set it only to use your own `.mmdb`, or to empty to turn lookups off. See [the country database](#the-country-database-the-image-carries-1896) |
-| `ROOMLER__RC__GUI_WORKER_READ` | Whether the server reads a Mac's screen-worker word ([FR-157](fr/FR-157-screen-worker-on-the-row.md), `capabilities.gui_worker`): the `gui_workers` counts in the org and platform overviews, the device list's `?gui_worker=` filter and the word in the device list's rows ([api.md](api.md)). `false`, the default: the overviews carry no `gui_workers`, the rows leave the word out and the filter is answered 400 with this switch's name, so nothing a response says changes. The word is stored either way ([`settings.rs:1138`](../crates/config/src/settings.rs#L1138)). It stays off until FR-157's field cells read green |
+| `ROOMLER__RC__GUI_WORKER_READ` | Whether the server reads a Mac's screen-worker word ([FR-157](fr/FR-157-screen-worker-on-the-row.md), `capabilities.gui_worker`): the `gui_workers` counts in the org and platform overviews, the device list's `?gui_worker=` filter and the word in the device list's rows ([api.md](api.md)). `false`, the default: the overviews carry no `gui_workers`, the rows leave the word out and the filter is answered 400 with this switch's name, so nothing a response says changes. The word is stored either way ([`settings.rs:1148`](../crates/config/src/settings.rs#L1148)). It stays off until FR-157's field cells read green |
 | `ROOMLER__RC__SESSION_RESUME_SECS` | How long a live remote session may outlive its device's control socket, in seconds: 0 (the default) is off, and at most 120 s is announced. Only devices in the resume scope are told it. See [a roll and a live remote session](#a-roll-and-a-live-remote-session-fr-138) |
-| `ROOMLER__RC__CONTROL_WS_HANDOVER` | How far the server accepts a device's replacement control socket at a network change ([FR-22](fr/FR-22-time-to-first-frame.md) Part 5): `off`, `shadow` (the default) or `act`. A device that says the `ws-handover` verb is told the level after its hello and does the lower of it and its own `control_ws_handover` key. `off` is the fleet-wide switch: nothing is told, and from its next connection no device opens a second socket. A word that names no level is read as `off`, with one warning in the log. See [real-time.md](real-time.md#how-an-agent-socket-ended-3517) |
+| `ROOMLER__RC__TUNNEL_RESUME_SECS` | How long a live quic-v1 tunnel session may outlive either device's control socket, in seconds ([FR-158](fr/FR-158-tunnel-session-outlives-control-sockets.md) P2): 0 (the default) is off, and at most 120 s is announced. Only devices in the resume scope that say `tunnel-resume` are told it. See [a roll and a live tunnel session](#a-roll-and-a-live-tunnel-session-fr-158) |
+| `ROOMLER__RC__CONTROL_WS_HANDOVER` | How far the server accepts a device's replacement control socket at a network change ([FR-22](fr/FR-22-time-to-first-frame.md) Part 5): `off`, `shadow` (the default) or `act`. A device that says the `ws-handover` verb is told the level after its hello and does the lower of it and its own `control_ws_handover` key. Where both say `act`, a control socket that stays silent after a network change is replaced by the second one the device opened beside it ([remote-control.md §12.1.8](remote-control.md#1218-the-control-sockets-hand-over-after-a-network-change-fr-22-part-5)). `off` is the fleet-wide switch: nothing is told, and from its next connection no device opens a second socket. A word that names no level is read as `off`, with one warning in the log. See [real-time.md](real-time.md#how-an-agent-socket-ended-3517) |
 
 Rate limiting (per-IP governor + per-account brute-force gate) and JWT TTLs are
 also settings — see `crates/config/src/settings.rs` for the full surface.

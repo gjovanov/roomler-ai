@@ -1095,8 +1095,8 @@ pub struct RcSettings {
     /// #2267 — a removal tells a CONNECTED device at once: the kick queues
     /// `rc:goodbye AgentDeleted` on its socket, and its daemon stops as it
     /// would at its next connection. Default **true**. `false` is the kill
-    /// switch: the kick only takes the device out of the hub, and the device
-    /// keeps its socket until something else drops it, as before #2267.
+    /// switch: the device is not told. Either way the server ends the
+    /// device's control socket within 5 s of the kick (#4670).
     /// Env: `ROOMLER__RC__REMOVAL_GOODBYE`.
     #[serde(default = "default_true")]
     pub removal_goodbye: bool,
@@ -1126,6 +1126,16 @@ pub struct RcSettings {
     /// it at 120 s. Env: `ROOMLER__RC__SESSION_RESUME_SECS`.
     #[serde(default)]
     pub session_resume_secs: u64,
+    /// FR-158 P2: how long a live quic-v1 tunnel session may outlive the
+    /// control socket of either of its two devices, in seconds: the window
+    /// the hub announces to a device that advertises `tunnel-resume` and is
+    /// in the resume scope (the platform admin's list,
+    /// `/api/admin/rc-resume-scope`). Default 0: off. No window is announced,
+    /// a socket loss ends the session as it always has, and a claim is
+    /// answered `rc:tunnel.terminate`. The device caps it at 120 s. Env:
+    /// `ROOMLER__RC__TUNNEL_RESUME_SECS`.
+    #[serde(default)]
+    pub tunnel_resume_secs: u64,
     /// FR-157 P2 — read a Mac's screen-worker word (`capabilities.gui_worker`):
     /// the `gui_workers` counts in the org and platform overviews, the device
     /// list's `?gui_worker=` filter, and the word in the device list's rows.
@@ -1218,6 +1228,7 @@ impl Default for RcSettings {
             org_session_cap: true,
             session_slots: false,
             session_resume_secs: 0,
+            tunnel_resume_secs: 0,
             gui_worker_read: false,
             tunnel_instance_id: true,
             control_ws_handover: default_control_ws_handover(),
@@ -1732,6 +1743,7 @@ impl Settings {
             .set_default("rc.org_session_cap", true)?
             .set_default("rc.session_slots", false)?
             .set_default("rc.session_resume_secs", 0)?
+            .set_default("rc.tunnel_resume_secs", 0)?
             .set_default("rc.gui_worker_read", false)?
             .set_default("rc.tunnel_instance_id", true)?
             .set_default("rc.control_ws_handover", "shadow")?
@@ -2243,5 +2255,21 @@ mod redis_bound_tests {
                 "the probe leaves #3840's bounds alone"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tunnel_resume_tests {
+    use super::RcSettings;
+
+    /// FR-158 P2: the tunnel window is off unless a deployment names one.
+    /// A guard: it holds before P2a's code and after it.
+    #[test]
+    fn the_tunnel_window_defaults_to_off() {
+        assert_eq!(RcSettings::default().tunnel_resume_secs, 0);
+        assert!(
+            include_str!("settings.rs").contains(".set_default(\"rc.tunnel_resume_secs\", 0)"),
+            "the loader names the default too"
+        );
     }
 }

@@ -179,8 +179,9 @@ pub struct FleetState {
     pub keep_busy_events: Arc<KeepBusyEventDao>,
     /// FR-138 — the orgs and devices a remote session may outlive its
     /// device's control socket on: the platform admin's list, read by the hub
-    /// at a device's registration (from P1b). Nothing reads it while
-    /// `rc.session_resume_secs` is 0.
+    /// at a device's registration (from P1b). FR-158 P2: it scopes the tunnel
+    /// window too. Nothing reads it while both `rc.session_resume_secs` and
+    /// `rc.tunnel_resume_secs` are 0.
     pub rc_resume_scope: Arc<RcResumeScopeDao>,
     /// FR-138 P1b-2 (review 2, N2) — the turn a reading of the scope takes on
     /// this pod (`resume_scope::reconcile`): one at a time, so the last one

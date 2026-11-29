@@ -32,10 +32,18 @@ impl FleetLifecycle for NetworkHooks {
     /// Release the overlay lease BEFORE the row delete and BEFORE the kick:
     /// the machine's live node that belongs to this agent goes through the
     /// one release (tombstone, then the pool, then the peers' `removes`), and
-    /// its address is the removal's answer. [`Self::agent_row_removed`]
-    /// releases again after the row. The kick takes the hub entry out, so the
-    /// socket's teardown after it runs no `handle_overlay_leave`
-    /// (`closed`, `removal_was_ours = false`, in `crate::agent_socket`).
+    /// its address is the removal's answer.
+    ///
+    /// FR-158 P2 (O7 a) — then end the device's kept tunnel sessions at once,
+    /// connected or not, rather than at their `resume_by`; bounded, so a slow
+    /// read never holds the removal: what it misses ends at the kick or at its
+    /// `resume_by`. At window 0 this step is skipped: it reads nothing and
+    /// waits on nothing.
+    ///
+    /// [`Self::agent_row_removed`] releases again after the row. The kick
+    /// takes the hub entry out, so the socket's teardown after it runs no
+    /// `handle_overlay_leave` (`closed`, `removal_was_ours = false`, in
+    /// `crate::agent_socket`).
     async fn agent_removed(
         &self,
         tenant_id: ObjectId,
@@ -51,6 +59,16 @@ impl FleetLifecycle for NetworkHooks {
             reason,
         )
         .await;
+        if crate::tunnel_resume::removal_reads(self.state.settings.rc.tunnel_resume_secs)
+            && tokio::time::timeout(
+                crate::tunnel_resume::REMOVAL_BUDGET,
+                crate::tunnel_resume::end_removed(&self.state, tenant_id, agent_id),
+            )
+            .await
+            .is_err()
+        {
+            tracing::warn!(agent = %agent_id, "a removed device's kept tunnel sessions: ending them took too long; the rest end at the kick or at resume_by");
+        }
         Ok(released.map(|r| ReleasedLease {
             overlay_ip: r.overlay_ip,
         }))
