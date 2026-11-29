@@ -1678,7 +1678,7 @@ originator is matched as the person it acts for, its `owner_user_id`:
 | A device opening forwards over its own device socket: `forward --daemon`, a declared route, a supervised SOCKS5 listener ([tunnel-install.md](tunnel-install.md#declared-routes-daemon-supervised--p6)) | the device's owner, as read when the device's socket connected | a role the device's owner holds in the org | `AgentId` = this device; a `TunnelClientId` never matches it | yes |
 
 The roles come from `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1241`),
-through `TenantDao::member_live_role_ids` (`crates/services/src/dao/tenant.rs:757`),
+through `TenantDao::member_live_role_ids` (`crates/services/src/dao/tenant.rs:769`),
 the same read every gate that matches a role makes
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)):
 
@@ -1825,7 +1825,7 @@ flowchart TD
   itself takes no slot.
 
 **The claim** (`TunnelClientDao::claim`,
-`crates/services/src/dao/tunnel_client.rs:168`) is today's revival with one more
+`crates/services/src/dao/tunnel_client.rs:172`) is today's revival with one more
 field: one update that clears `deleted_at`, refreshes the OS and the version, and writes
 the `instance_id`, and that matches only while the row holds none. It never writes
 `machine_id`, so the overlay node keyed by it stays the row's, and it mints no new
@@ -1994,7 +1994,7 @@ which reads the deletion before the status.
   only `route enable`, a new flow or a restart brings it back.
 - **A refused row reaches step 3b between the row's write and the daemon's stop on the
   goodbye.** A removal writes the row before it tells the device `rc:goodbye`
-  (`remove_agent_device`, `crates/modules/fleet/src/removal.rs:43`), as an org's
+  (`remove_agent_device`, `crates/modules/fleet/src/removal.rs:50`), as an org's
   archive does for each of its devices, and the daemon stops on the goodbye: it exits 7
   for its primary org, and a secondary org's loop ends. A deleted or quarantined device
   that connects hears `rc:goodbye` at its connect

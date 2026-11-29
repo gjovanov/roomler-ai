@@ -113,6 +113,12 @@ numbers. On `rc:overlay.join` the server looks the machine up by
   `crates/tunnel-core/src/overlay/runtime.rs:4684`), and an exit's re-offer
   reaches the admin row and every peer at once
   ([`overlay-exit-nodes.md`](./overlay-exit-nodes.md#the-offer-follows-the-setup-3562)).
+  The rehydrate updates a node only while that node is live: both of its
+  writes take `deleted_at: null` in their filter, the predicate of the lookup
+  and of the release's compare-and-swap, so a node released since the lookup
+  is answered `None`, nothing is written, and the join takes a fresh lease as
+  below (`OverlayNodeDao::rehydrate`,
+  `crates/services/src/dao/overlay_node.rs:289`, #4674).
 - **no live node** → `allocate_host` pops the head of `free_hosts` (FIFO, so an
   address gets the longest possible cool-down before reuse) and falls back to
   bumping `next_host` when the pool is empty. Both branches are single atomic
@@ -162,6 +168,34 @@ as the record of who held them — which matters precisely because addresses now
 recycle. The three unique indexes on `overlay_nodes` are scoped to live rows, so
 a tombstone holds neither its address nor its MagicDNS name.
 
+**A removal and a join agree in any order (#4674).** Three properties hold
+together:
+
+- **A join checks its owner again after its write.** Once it has written its
+  node, and before it builds the netmap or fans the node, a join reads its
+  owner's row (the agent's or the tunnel client's) and its org again, on the
+  primary, and applies its start's two gates once more
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3648`,
+  called at `:629`). A removed or missing owner row, one that cannot be read,
+  or an archived org releases the node through the one writer above, and the
+  join sends nothing else. An org that cannot be read admits, as at the start.
+- **A device's removal releases the machine's node again after its row.**
+  `remove_agent_device` runs the holders (`agent_removed`, network's release),
+  deletes the row, tells the holders once more (`agent_row_removed`,
+  `crates/modules/fleet/src/removal.rs:94`) and then kicks the socket. Network
+  then releases the device's live node on that machine again, through the same
+  writer (`crates/modules/network/src/hooks.rs:67`). It reads the node on the
+  primary (`release_overlay_node_for`,
+  `crates/modules/network/src/overlay.rs:1954`) and normally finds none. A
+  failure there is logged at `warn` and the removal goes on; its answer stays
+  the first release's lease. A tunnel client's removal tombstones its row
+  before it releases (`end_tunnel_client`), and an archive sets the org's flag
+  before it releases the org's nodes (`tenant_archived`,
+  `crates/modules/network/src/hooks.rs:341`). Both read the nodes they release
+  on the primary, so for those two the join's check and their one release are
+  enough.
+- **The rehydrate updates a node only while that node is live** (above).
+
 Two consequences worth knowing:
 
 - **Removal is final.** A removed machine that re-enrolls comes back as a *new*
@@ -172,10 +206,11 @@ Two consequences worth knowing:
   [`device-credentials.md`](device-credentials.md#a-revived-device-starts-from-a-new-devices-settings-3627)):
   before that row is live, the revive releases a lease the removal left behind
   (normally none), through this same writer and in this order.
-  Until it does, it takes no lease at all: a join is refused while the row behind
-  the socket is a tombstone (#1829), or its org is archived (#3042), and it is the
-  kick or the revocation poll that tells it why. A relay request naming a released
-  peer gets no grant.
+  Until it does, it holds no lease: a join is refused while the row behind the
+  socket is a tombstone (#1829), or its org is archived (#3042), at the join's
+  start and again at its check after its write (#4674), and it is the kick or
+  the revocation poll that tells it why. A relay request naming a released peer
+  gets no grant.
 - **Evict is "force a new lease", not "ban".** It doesn't touch the backing
   agent / tunnel client, so a still-enrolled device rejoins on its next connect
   with a *different* address. To remove a device for good, delete it. There is
@@ -1147,7 +1182,7 @@ them when the rule is compiled
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)).
 Each compile (a node's netmap, a delta fan, the DERP allow table, an org-relay
 decision) reads the org's role ids once and reuses them for every node it resolves
-(`CompileRoles`, `crates/modules/network/src/overlay.rs:2706`), so a role the org
+(`CompileRoles`, `crates/modules/network/src/overlay.rs:2743`), so a role the org
 has deleted, or one of another org, never matches.
 
 When someone is given a role or loses one, or a role is deleted, the org's nodes are

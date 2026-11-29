@@ -24,11 +24,11 @@
 //!
 //! # First use of the hooks
 //!
-//! Removing an agent releases its overlay lease first — `network`'s, which
-//! fleet cannot call. [`removal::remove_agent_device`] runs the holders
-//! through [`roomler_core::hooks::HookRegistry`] in `HOOK_ORDER` and then
-//! deletes the row and kicks the socket; renaming an agent propagates the
-//! MagicDNS label the same way. The host registers its transitional
+//! Removing an agent releases its overlay lease first — `network`'s, which fleet cannot
+//! call. [`removal::remove_agent_device`] runs the holders through
+//! [`roomler_core::hooks::HookRegistry`] in `HOOK_ORDER`, deletes the row, tells the holders
+//! once more (`agent_row_removed`, #4674) and kicks the socket; renaming an agent
+//! propagates the MagicDNS label the same way. The host registers its transitional
 //! implementation of those hooks under the `network` id.
 
 use std::sync::Arc;

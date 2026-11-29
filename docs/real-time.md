@@ -269,7 +269,7 @@ seat they hold in a call of that org or room goes at once, on whichever pod serv
 When no word of it reaches that pod, the pod finds it by its own seat check, within 40 s
 ([below](#the-pod-serving-a-call-checks-its-own-seats)).
 The membership's owner tells `conference` through core's `MembershipLifecycle` hook
-(`crates/core/src/hooks.rs:230`), after the membership row is gone, so nothing can be
+(`crates/core/src/hooks.rs:251`), after the membership row is gone, so nothing can be
 admitted on it again while the seats are withdrawn. A room deleted mid-call ends every
 membership of it at once, and so its whole call
 ([below](#a-room-deleted-mid-call-ends-its-call)).
@@ -425,7 +425,7 @@ sequenceDiagram
 
   A value is the id itself or an array's elements, and a field that holds no id could name
   any. ⚠️ A membership row that does not decode is never "absent": `TenantDao::is_member`
-  counts rows without decoding them (`crates/services/src/dao/tenant.rs:593`), so the guard
+  counts rows without decoding them (`crates/services/src/dao/tenant.rs:605`), so the guard
   admits a person through an org row whose `tenant_id` is an array holding the org, and
   skipping such a row would end a seat the guard admits. A `room_members` row of no org or
   of another org is no doubt: the filter never matches it, as the guard's own filter never
@@ -587,7 +587,7 @@ every membership of it at once: `cascade_delete` (`dao/room.rs:348`) removes the
 document and its `room_members` rows, and the call sessions those rows held go with them.
 The call running in the room ends with them, for everyone in it, on whichever pod serves
 it. `chat` tells `conference` through `MembershipLifecycle::room_removed`
-(`crates/core/src/hooks.rs:265`) once the room is gone
+(`crates/core/src/hooks.rs:286`) once the room is gone
 (`crates/modules/chat/src/room.rs:393`).
 
 ```mermaid
@@ -657,7 +657,7 @@ sequenceDiagram
   answered late, and nothing failed (`RoomClose::Owner` with no seats); a claim that still
   names it, as a crashed pod's does until its record runs out, is pruned and stays a
   failure. Every holder of `room_removed` runs even when one before it fails
-  (`crates/core/src/hooks.rs:430`), and the error names each failure. A stats record that
+  (`crates/core/src/hooks.rs:451`), and the error names each failure. A stats record that
   does not close behind the reconcile or a guard of a join or a start is closed by the stats
   rollup's orphan sweep as `stale_reset` within 15 minutes (`maintenance.rs:63`
   `close_orphaned_call_state`, each cycle at `crates/api/src/stats_rollup.rs:633`).
@@ -1417,7 +1417,7 @@ those lines were one DEBUG line per item: two for each request, one for each pee
 overlay fan-out, one for each inserted row and one for each WS message sent or received.
 Since #4402 they write at TRACE, except a request's finished line for a 4xx, a 5xx or an
 answer of 1 s or more (`crates/api/src/request_log.rs:32`), and a fan-out pass writes one
-`overlay: delta fanned out` line with its counts (`crates/modules/network/src/overlay.rs:2250`).
+`overlay: delta fanned out` line with its counts (`crates/modules/network/src/overlay.rs:2287`).
 The other part of the size was colour codes. The server coloured every line whatever its output
 was, and in the first hour after that change the codes were 41 % of the busier pod's bytes. It
 now colours only when stdout is a terminal and `NO_COLOR` is unset or empty

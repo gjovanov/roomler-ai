@@ -29,9 +29,13 @@ pub struct NetworkHooks {
 
 #[async_trait]
 impl FleetLifecycle for NetworkHooks {
-    /// Release the overlay lease BEFORE the row delete and BEFORE the kick
-    /// (the kick's WS teardown runs `handle_overlay_leave`, which must find an
-    /// already-tombstoned node rather than race the release CAS).
+    /// Release the overlay lease BEFORE the row delete and BEFORE the kick:
+    /// the machine's live node that belongs to this agent goes through the
+    /// one release (tombstone, then the pool, then the peers' `removes`), and
+    /// its address is the removal's answer. [`Self::agent_row_removed`]
+    /// releases again after the row. The kick takes the hub entry out, so the
+    /// socket's teardown after it runs no `handle_overlay_leave`
+    /// (`closed`, `removal_was_ours = false`, in `crate::agent_socket`).
     async fn agent_removed(
         &self,
         tenant_id: ObjectId,
@@ -50,6 +54,32 @@ impl FleetLifecycle for NetworkHooks {
         Ok(released.map(|r| ReleasedLease {
             overlay_ip: r.overlay_ip,
         }))
+    }
+
+    /// #4674 — the removal's release after the row, and before the kick: the
+    /// same release as [`Self::agent_removed`], of the machine's live node
+    /// that belongs to this agent. Normally the first release took it and this
+    /// finds none, which says nothing above `debug`. With the join's check of
+    /// its owner after its write (`crate::overlay::settle_join_against_owner`),
+    /// a removal and an overlay join agree in any order. A failed read or
+    /// tombstone is logged at `warn` by the release itself, and the removal
+    /// goes on: its row is already gone.
+    async fn agent_row_removed(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        machine_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        crate::overlay::release_overlay_node_for(
+            &self.state,
+            tenant_id,
+            machine_id,
+            &NodeRef::Agent { agent_id },
+            reason,
+        )
+        .await;
+        Ok(())
     }
 
     /// A removed device's machine is enrolling again, and its row is about to
@@ -308,9 +338,10 @@ impl TenantLifecycle for NetworkTenantHooks {
             }
         }
 
+        // #4674 — both reads go to the primary, as a join's check of its org does.
         let network = state
             .overlay_networks
-            .find_for_tenant(tenant_id)
+            .find_for_tenant_on_the_primary(tenant_id)
             .await
             .ok()
             .flatten();
@@ -320,7 +351,7 @@ impl TenantLifecycle for NetworkTenantHooks {
         {
             let nodes = state
                 .overlay_nodes
-                .list_active_in_network(tenant_id, net_id)
+                .list_active_in_network_on_the_primary(tenant_id, net_id)
                 .await
                 .unwrap_or_default();
             for n in &nodes {
