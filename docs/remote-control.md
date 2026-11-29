@@ -6167,7 +6167,7 @@ a stall before it acts on it. A **decode stall**, bytes moving over a connected 
 and still no frame out, restarts the viewer's decode path in place: the peer, the consent, the `input` and
 `control` channels and both video channels stay. A **dead transport** is re-created, as before. Both run
 on a data-channel path with `roomler-rc-decode-recover` on, the channel moved into the worker or relayed by
-the page alike (R-13).
+the page alike.
 
 ```mermaid
 flowchart TD
@@ -6191,17 +6191,17 @@ flowchart TD
 | the classifier | `decode`: no frame out, bytes moving, the peer `connected`, `control` open. Any other stall is `transport`. A frame out, or the agent having said why there are none (`rc:media-unavailable`, a consent wait), is no stall, as `nextStallTicks` reads it | `classifyStall`, `ui/src/composables/rcDecodeRestart.ts:52`; read by the watchdog, `ui/src/composables/useRemoteControl.ts:5862` |
 | bytes moving | the worker's byte count grew within the last 3 s. The worker reports the count on a chunk, a second apart at most, so a compare from tick to tick would read a late report as a stop | `bytesMoving`, `rcDecodeRestart.ts:62`; `STALL_BYTES_FRESH_MS`, `:60`; the time it grew, set on `stats`, `useRemoteControl.ts:9153` |
 | the ladder | tick 6 probes with `rc:keyframe`, as before. Tick 10 of a decode stall is restart 1, restart 2 comes 2 s on, restart 3 4 s after that, and 8 s after restart 3 the stall ends. Restarts never come closer than 2 s, a reset between them or not, so a stream that fails every new decoder at once asks one key frame a step | `createDecodeRestartLadder`, `rcDecodeRestart.ts:108`; `DECODE_RESTART_WAITS_MS`, `:75`; `tick`, `:154`; acted on by `onDecodeRestartStep`, `useRemoteControl.ts:5888` |
-| a restart | one `restart-decode` to the worker, which runs its one rebuild, R1's, with `restart` set (R-24e): the decoder closed and never flushed (R-10), both channels' partial frames dropped, the frame order's held frames dropped and its chain broken (R-26), and R1's open outage closed with its budget untouched; then, as R1's rebuild does, the gate closed, the backlog cleared, a decoder built with the session's configuration and one key frame asked past the debounce. The worker answers `decode-restarted` with `attempt` (restarts since its last decoded frame), `framesDecoded` and `kfWhole` | `rebuildDecoder`, `ui/src/workers/rc-dc-worker.ts:795`, the restart's part at `:803`; `restartDecode`, `:849`; `dropPartials`, `ui/src/workers/rc-chunk-framing.ts:439`; `restart`, `ui/src/workers/rc-frame-order.ts:282`; `onRestart`, `ui/src/workers/rc-decode-recovery.ts:105` |
+| a restart | one `restart-decode` to the worker, which runs its one rebuild, R1's, with `restart` set: the decoder closed and never flushed, both channels' partial frames dropped, the frame order's held frames dropped and its chain broken, and R1's open outage closed with its budget untouched; then, as R1's rebuild does, the gate closed, the backlog cleared, a decoder built with the session's configuration and one key frame asked past the debounce. The worker answers `decode-restarted` with `attempt` (restarts since its last decoded frame), `framesDecoded` and `kfWhole` | `rebuildDecoder`, `ui/src/workers/rc-dc-worker.ts:795`, the restart's part at `:803`; `restartDecode`, `:849`; `dropPartials`, `ui/src/workers/rc-chunk-framing.ts:439`; `restart`, `ui/src/workers/rc-frame-order.ts:282`; `onRestart`, `ui/src/workers/rc-decode-recovery.ts:105` |
 | fed | a restart was fed when the worker's whole key frame count, its two channels summed, rose after the restart's answer: on a later `stats` window, or on the next restart's answer. An unframed session counts no key frames, so none of its restarts is ever fed | `restarted`, `rcDecodeRestart.ts:177`; `noteKf`, `:191`; `kfWholeSum`, `:68`; `kfWhole`, `rc-dc-worker.ts:856` |
-| the error branch | a decoder error after the first frame keeps the path. It is reported to the agent as before and joins the ladder: at once when no restart came in the last 2 s, else at the ladder's next step, which it names (`why error`). A rebuilt decoder's `decoder-configure-error` joins it too (Q12). The worker's failed decoder reports once and takes nothing more until the page restarts it | `useRemoteControl.ts:9032`; `error`, `rcDecodeRestart.ts:169`; `onDecoderFailure`, `rc-dc-worker.ts:828`, its `configured = false` at `:838` |
-| the codec verdict | bans the transport for this page and remembers the cell for this device, as a failure before the first frame does (R-11, FR-77), then renegotiates | `useRemoteControl.ts:5915`; `banDcTransport`, `:9171` |
-| what R1 keeps | R1's in-place rebuild and its budget, 3 rebuilds in 10 s (§11.11), come first and are unchanged. A restart uses none of the budget and posts no `decode-recovered`, which still counts R1's recoveries in budget alone (R-24d) | `createDecodeRecovery`, `rc-decode-recovery.ts:79` |
+| the error branch | a decoder error after the first frame keeps the path. It is reported to the agent as before and joins the ladder: at once when no restart came in the last 2 s, else at the ladder's next step, which it names (`why error`). A rebuilt decoder's `decoder-configure-error` joins it too. The worker's failed decoder reports once and takes nothing more until the page restarts it | `useRemoteControl.ts:9032`; `error`, `rcDecodeRestart.ts:169`; `onDecoderFailure`, `rc-dc-worker.ts:828`, its `configured = false` at `:838` |
+| the codec verdict | bans the transport for this page and remembers the cell for this device, as a failure before the first frame does (FR-77), then renegotiates | `useRemoteControl.ts:5915`; `banDcTransport`, `:9171` |
+| what R1 keeps | R1's in-place rebuild and its budget, 3 rebuilds in 10 s (§11.11), come first and are unchanged. A restart uses none of the budget and posts no `decode-recovered`, which still counts R1's recoveries in budget alone | `createDecodeRecovery`, `rc-decode-recovery.ts:79` |
 
-**How every stall ends** (R-24b, R-25):
+**How every stall ends:**
 
 | The stall | How it ends |
 |---|---|
-| a frame comes out | the ladder resets, both counts with it (R-10): a later stall starts again at its own tick 10 |
+| a frame comes out | the ladder resets, both counts with it: a later stall starts again at its own tick 10 |
 | the agent says why there are none | no stall: the count holds at 0, with no probe, no restart and no re-create, as before |
 | `transport` from its first tick | re-created at tick 10 through the teardown, as before: FR-93's waits, its ladder and its ceiling |
 | `decode`, then `transport` before the end | re-created at the tick that reads it |
@@ -6226,7 +6226,7 @@ nothing more until a frame comes out or a new path starts (`clear`, `rcDecodeRes
 
 **On the wire.** Each restart's answer is reported as `rc:decode-error` with the stage `restart` and the
 error `attempt <n>, why <error or stall>` (`decodeErrorStage`, `useRemoteControl.ts:2643`): a stage of its
-own, so `decode-recovered` keeps R1's meaning (R-24d). An error after the first frame is reported first,
+own, so `decode-recovered` keeps R1's meaning. An error after the first frame is reported first,
 with its own stage, as before. An agent of today knows the stages `configure`, `decode` and `pipe` and
 reads any other as `other` (`viewer_decode_error`, `agents/roomlerd/src/peer.rs:10884`, the list at
 `:10899`), so it counts each restart as a decode error of stage `other`, and its line still says the viewer
@@ -6283,18 +6283,18 @@ channel relayed and moved) and `workers/rcFrameOrder.spec.ts` (the pure order).
 
 | Cell | Spec | What it shows |
 |---|---|---|
-| `cell 1: classifyStall: bytes moving, pc connected, control open, no frames → decode` | `rcDecodeRestart` | the classifier's `decode`. Beside it: every other stall read as `transport`, no stall where a frame came out or the agent said why, the ladder's times, its two ends and the mixed run (R-24b, R-25), the reset on a frame out (R-10), a key frame credited to the restart it followed, the two re-creates and an error's timing |
+| `cell 1: classifyStall: bytes moving, pc connected, control open, no frames → decode` | `rcDecodeRestart` | the classifier's `decode`. Beside it: every other stall read as `transport`, no stall where a frame came out or the agent said why, the ladder's times, its two ends and the mixed run, the reset on a frame out, a key frame credited to the restart it followed, the two re-creates and an error's timing |
 | `cell 2: tick 10 of a decode stall restarts the decode path and sends no rc:terminate` | `useRemoteControl.decodeRestart` | the restart, its line and its `restart` stage, the key frame it asked, and the session kept: the same peer, worker and open channels, and the page relaying to the same worker |
 | `cell 3: a decoder failing past R1's budget on a data-channel session keeps the path and restarts it in place` | `useRemoteControl.decodeRestart` | the error branch: no `auto-fallback to <video>`, the error counted on the agent and then the restart, and a second error waiting for the ladder's next step |
-| `cell 4: decoder-configure-error after the first frame joins the ladder` | `useRemoteControl.decodeRestart` | Q12, through to the verdict |
+| `cell 4: decoder-configure-error after the first frame joins the ladder` | `useRemoteControl.decodeRestart` | a rebuilt decoder's configure error on the ladder, through to the verdict |
 | `cell 5: restart-decode builds a new decoder, arms the gate, asks one key frame and keeps both channels` | `rcDcWorkerDeadline` | the worker's restart |
 | `cell 6: three restarts each fed a whole key frame with no frame out take the ban path` | `useRemoteControl.decodeRestart` | the verdict at tick 24: its line, the cell remembered, the session torn down, and every request after it off the banned transport |
-| `cell 7: restarts whose key frames never land whole hand over to the re-create after 3` | `useRemoteControl.decodeRestart` | R-24b: the re-create at tick 24, and no cell banned |
-| `cell 8: a mixed run of three restarts hands over to the re-create` | `useRemoteControl.decodeRestart` | R-25 |
-| `cell 9: a frame out resets the ladder and both counts` | `useRemoteControl.decodeRestart` | R-10: the next stall's restart at its own tick 10, and three fed after the frame are the verdict |
+| `cell 7: restarts whose key frames never land whole hand over to the re-create after 3` | `useRemoteControl.decodeRestart` | the re-create at tick 24, and no cell banned |
+| `cell 8: a mixed run of three restarts hands over to the re-create` | `useRemoteControl.decodeRestart` | a run where only some restarts were fed ends in the re-create, not the verdict |
+| `cell 9: a frame out resets the ladder and both counts` | `useRemoteControl.decodeRestart` | the reset: the next stall's restart at its own tick 10, and three fed after the frame are the verdict |
 | `cell 10: a stall that turns transport mid-ladder re-creates at once` | `useRemoteControl.decodeRestart` | bytes that stop, a peer that leaves `connected`, and `control` that closes |
-| `cell 11: a restart posts no decode-recovered and uses none of R1's budget` | `rcDcWorkerDeadline` | R-24d |
-| `cell 12: restart() drops what it holds as late_discardable, breaks the chain, keeps last so an older frame is still late, and keeps the counts and sawDiscardable` | `rcFrameOrder` | R-26, beside 6a's cells |
+| `cell 11: a restart posts no decode-recovered and uses none of R1's budget` | `rcDcWorkerDeadline` | R1's count and budget, left alone by a restart |
+| `cell 12: restart() drops what it holds as late_discardable, breaks the chain, keeps last so an older frame is still late, and keeps the counts and sawDiscardable` | `rcFrameOrder` | the frame order's restart, beside 6a's cells |
 | `past R1's budget the worker reports once, and its dead decoder takes nothing until the page restarts it` | `rcDcWorkerDeadline` | the error the page's ladder answers |
 | `a restart in place is stage restart on the wire, which an agent of today reads as other` | `useRemoteControl.decodeRestart` | the stage |
 
