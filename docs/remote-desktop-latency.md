@@ -133,7 +133,7 @@ min-gap has elapsed, else arm one `setTimeout` for the remainder; latest positio
 wins. 8 ms ≈ a 125 Hz ceiling at ~60 B/message — noise even on a constrained
 relay. Where the browser supports it (Chromium), `pointerrawupdate` feeds the
 coalescer at device rate between rAF-aligned moves, so the freshest position is
-always queued (`useRemoteControl.ts:13242`). The gap is a per-browser knob,
+always queued (`useRemoteControl.ts:13247`). The gap is a per-browser knob,
 0 to 16 ms (`roomler-rc-input-gap`, `:2803` `storedInputGapMs`, from FR-98 C3); the
 same timer drives the relative-pointer path (`:7529`).
 
@@ -279,7 +279,7 @@ heartbeats with a `viewer_age_ms`.
 
 So the wire carries the number the person reads. Each window's `age` goes to the
 pill and to `sendDecodeStat` from one worker `stats` message
-(`useRemoteControl.ts:8084`, `:8744`, `RemoteControl.vue:4865`). A once-a-second
+(`useRemoteControl.ts:8089`, `:8749`, `RemoteControl.vue:4865`). A once-a-second
 read can skip a window, which fits the three misses, though this read can't prove it.
 
 That is all this read shows. The session was VP9 software on a loaded host, under
@@ -296,7 +296,7 @@ day: the worker now reads the offset through a skew the page measures when it st
 the worker (`workerAgentOffsetUs`, `rc-dc-worker.ts:968`). Production runs the old
 arithmetic until a promote. The read above started each session right after loading
 its page, so it stands, and the pill and the wire still take one worker `stats`
-message (`useRemoteControl.ts:8084`, `:8744`, `RemoteControl.vue:4865`). The fleet
+message (`useRemoteControl.ts:8089`, `:8749`, `RemoteControl.vue:4865`). The fleet
 tables above carry the error, and a window whose ages all read negative sent none,
 since `HopStats` drops a negative sample (`rc-hop-stats.ts:54`). AC8 ticks once #3568
 is on production and its owed GREEN read is in.

@@ -7663,6 +7663,17 @@ export function useRemoteControl(
    *  armed per probe; only the one painting frames can answer. */
   function startBench() {
     if (!sessionBench || benchProber) return
+    // #4664 — what files this run's records, read while its session is live.
+    // Every end clears some of it before teardown() stops the bench (the
+    // replay arguments, the session id, or the org in the URL), so the run's
+    // last batch went out without its device or session, or not at all. A run
+    // is one input channel, which opens only once its session was created.
+    const run = {
+      tenantId: expectedOrgTid(null, location.pathname) ?? lastConnectArgs?.orgId ?? null,
+      agentOrgId: lastConnectArgs?.orgId ?? null,
+      agentId: lastConnectArgs?.agentId ?? null,
+      sessionId: sessionId.value,
+    }
     videoBench = createVideoBenchSampler({
       findVideo: () => (benchSurface?.querySelector('video') as HTMLVideoElement | null) ?? null,
       onProbe: (seq, paintedAt) => onBenchProbe(seq, paintedAt, 'video'),
@@ -7676,15 +7687,9 @@ export function useRemoteControl(
         webcodecsWorker?.postMessage({ type: 'bench-arm', seq })
         videoBench?.arm(seq)
       },
-      flush: (batch) => {
+      flush: (batch, final) => {
         console.info('[rc] bench', formatBenchLine(benchStats(batch.rtts, batch.lost), batch.paths))
-        l4Uploader.send(batch, {
-          tenantId: expectedOrgTid(null, location.pathname) ?? lastConnectArgs?.orgId ?? null,
-          agentOrgId: lastConnectArgs?.orgId ?? null,
-          agentId: lastConnectArgs?.agentId ?? null,
-          sessionId: sessionId.value,
-          join: benchJoin(),
-        })
+        l4Uploader.send(batch, { ...run, sessionId: run.sessionId ?? sessionId.value, join: benchJoin() }, { final })
       },
     })
     benchProber.start()
@@ -10208,7 +10213,7 @@ export function useRemoteControl(
     // FR-1 P7 — clock sync is per-connection (a reconnect may land on a
     // restarted agent process with a fresh epoch).
     resetClockSync()
-    // FR-16 L4 — flush the last batch while the session id still names it.
+    // FR-16 L4 — the run's last batch, filed under what named it at its start (#4664).
     stopBench()
     stopWebCodecsPath()
     stopDcPath()

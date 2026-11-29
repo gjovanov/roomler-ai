@@ -333,7 +333,7 @@ fn unix_acquire(id: &str) -> Result<AcquireOutcome> {
 /// found, and left as it is. Only after these checks: the `flock`, then the
 /// pid.
 #[cfg(all(unix, not(target_os = "windows")))]
-fn lock_at(path: &Path, euid: u32) -> Result<AcquireOutcome> {
+pub(crate) fn lock_at(path: &Path, euid: u32) -> Result<AcquireOutcome> {
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::os::fd::AsRawFd;
@@ -489,6 +489,21 @@ fn lock_file_verdict(
         return Err(format!("it has {links} names, not one"));
     }
     Ok(())
+}
+
+/// FR-155 P3 — the one-row lock (`one_row.rs`): the file this lock holds,
+/// made mode `mode` through the descriptor [`lock_at`] checked, where it has
+/// another.
+#[cfg(target_os = "macos")]
+impl InstanceLock {
+    pub(crate) fn keep_mode(&self, mode: u32) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if self._unix.metadata()?.permissions().mode() & 0o7777 != mode {
+            self._unix
+                .set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -792,6 +807,34 @@ mod tests {
             lock_file_verdict(FileKind::Regular, 0, 2, daemon),
             Err("it belongs to uid 0, not to uid 1000".to_string())
         );
+    }
+
+    /// FR-155 P3 — the one-row lock's file, found with another mode, is made
+    /// 600 through the descriptor the lock checked, and one at 600 stays so.
+    /// The lock itself leaves the mode as it is.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_lock_file_found_with_another_mode_is_made_600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("one-row.lock");
+        std::fs::write(&path, "4242\n").expect("an earlier run's file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("644");
+        let mode = || {
+            std::fs::metadata(&path)
+                .expect("the lock file")
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        let AcquireOutcome::Acquired(lock) = lock_at(&path, my_euid()).expect("the lock") else {
+            panic!("a regular file of this uid is taken");
+        };
+        assert_eq!(mode(), 0o644, "the lock leaves the mode as it is");
+        lock.keep_mode(0o600).expect("the mode");
+        assert_eq!(mode(), 0o600);
+        lock.keep_mode(0o600).expect("the mode, again");
+        assert_eq!(mode(), 0o600);
     }
 
     /// Whether a part's name exists, by the same create a start uses. A

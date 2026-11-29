@@ -908,6 +908,7 @@ tag is a deliberate wire break.
 | Agent lifecycle | `rc:agent.hello` · `rc:agent.heartbeat` · `rc:agent.sleeping` · `rc:agent.update` · `rc:agent.join_org` · `rc:goodbye` | Hello carries caps (codecs, transports, rpc), displays, advertised routes; heartbeat every 30 s, with the device's power posture (`power`, FR-55 P4); `rc:agent.sleeping {power}` is the device's goodbye just before the OS sleeps it, which the server records and answers with the ordinary teardown, so the device reads **asleep** instead of **offline** ([power.md](power.md) §3); `goodbye` carries a close reason (deleted / replaced / policy) |
 | Remote-desktop session | `rc:session.request` · `rc:session.created` · `rc:request` · `rc:ready` · `rc:terminate` · `rc:session.stats` · `rc:error` | Session state machine between controller, server, agent |
 | Session resume ([FR-138](fr/FR-138-the-session-outlives-its-control-socket.md), wire only) | `rc:agent.resume_window {secs}` · `rc:session.resumed {session_id}` · `rc:session.detached {session_id, resume_by}` · `rc:session.rejoin {session_id}`, and the fields `kept_sessions` on `rc:agent.hello`, `replaces` on `rc:session.request`, `resume_secs` on `rc:session.created`, with the `rc-resume` verb in `AgentCaps.rpc` | A live session outlives its device's control socket: the device keeps its peer and claims it back in its next hello, the viewer holds and rejoins, and the server decides each claim. **Inert at window 0**, as P1a shipped it: every field is absent unless set, nothing sends the four messages, nothing reads `kept_sessions` or `replaces`, and a rejoin is dropped unanswered, as a server before it drops it. The window (`ROOMLER__RC__SESSION_RESUME_SECS`, default 0) and the platform admin's resume scope (`/api/admin/rc-resume-scope`) gate it. `resume_by` is unix ms on the server's clock. `rc:agent.resume_window` is never sent to an agent without the verb |
+| Tunnel session resume ([FR-158](fr/FR-158-tunnel-session-outlives-control-sockets.md) P2) | `rc:agent.tunnel_resume_window {secs}`, and the field `kept_tunnels: [{session_id, role: client \| exit}]` on `rc:agent.hello`, with the `tunnel-resume` verb in `AgentCaps.rpc` | A live quic-v1 tunnel session outlives either device's control socket for the window: the server detaches the half whose socket dropped, sends nothing, and ends what nobody claims by `resume_by`. The window (`ROOMLER__RC__TUNNEL_RESUME_SECS`, default 0) and FR-138's resume scope gate it; it is told after the hello, right after `rc:agent.resume_window`, and never to an agent without the verb. `kept_tunnels` is absent unless set, and a role this server does not know decodes as `unknown`, which no record names. In P2a every claim is answered `rc:tunnel.terminate {server_terminated}`, `close_connection` true for a claim as `exit` and false for one as `client`. See [tunnels.md](tunnels.md#a-tunnel-session-outlives-its-control-sockets-for-a-window-fr-158-p2) |
 | Control-socket hand-over ([FR-22](fr/FR-22-time-to-first-frame.md) Part 5, wire only) | `rc:agent.handover {level}`, with the `ws-handover` verb in `AgentCaps.rpc` | How far the server accepts a device's replacement control socket at a network change: `shadow` or `act`, told after the hello to a device that says the verb. Silence is `off`, from this server and from one that has never heard of the hand-over alike. The level is `ROOMLER__RC__CONTROL_WS_HANDOVER` (default `shadow`), and the device does the lower of it and its own key. Never sent to an agent without the verb. See [how an agent socket ended](#how-an-agent-socket-ended-3517) |
 | SDP / ICE | `rc:sdp.offer` · `rc:sdp.answer` · `rc:ice` | WebRTC negotiation relayed through the server |
 | Consent | `rc:consent` | Owner consent decision (pairs with the HTTP capability URLs) |
@@ -920,7 +921,7 @@ tag is a deliberate wire break.
 | Relay / DERP | `rc:relay.regions` · `.probe_report` · `.derp_ticket_request`/`.derp_ticket` | Multi-region PoP selection + ticket auth for standalone DERP relays |
 | Fleet RPC | `rc:rpc.exec` · `.cancel` · `.result` · `.request` · `.response` | Remote command execution over the control WS (see [fleet-rpc.md](fleet-rpc.md)) — capability-gated via `AgentCaps.rpc` |
 | Overlay key rotation | `rc:agent.key_rotate` → `rc:agent.key_rotated` | An **order** to re-mint the device's overlay key, never a delivery: the order carries no key material (test-locked), the report carries public keys only and is sent on every outcome, refusals included, then re-sent on the next session (see [overlay-key-rotation.md](overlay-key-rotation.md)) — capability-gated via `AgentCaps.rpc` (`key-rotate`), never sent blind |
-| Retired with FR-90 (FR-137) | `rc:hive.*` · `rc:vault.*` · `rc:knowhow.*`, and the user socket's `hive:*` | **Reserved, never reused.** A 0.4.199 agent, or a tab opened before FR-90 was parked, still sends and expects frames under them, so a new tag named into one would feed a build that means something else by it. The same holds for FR-90's 21 `RpcCap` spellings, which such an agent keeps advertising and which match by equality, and for the module ids `hive`, `vault`, `knowhow`. The lists are `RETIRED_RPC_VERBS` (`crates/remote_control/src/models.rs:1339`), `RETIRED_RC_TAG_FAMILIES` (`:1368`), `RETIRED_USER_WS_NAMESPACES` (`:1373`) and `RETIRED_MODULE_IDS` (`:1377`), locked by `retired_rpc_verbs_are_never_reused` (`:8992`), `retired_wire_families_and_module_ids_are_never_reused` (`:9061`) and a frozen 0.4.199 hello (`a_0_4_199_hello_with_the_retired_words_still_parses`, `crates/remote_control/src/signaling.rs:5341`). The checklist: [retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137) |
+| Retired with FR-90 (FR-137) | `rc:hive.*` · `rc:vault.*` · `rc:knowhow.*`, and the user socket's `hive:*` | **Reserved, never reused.** A 0.4.199 agent, or a tab opened before FR-90 was parked, still sends and expects frames under them, so a new tag named into one would feed a build that means something else by it. The same holds for FR-90's 21 `RpcCap` spellings, which such an agent keeps advertising and which match by equality, and for the module ids `hive`, `vault`, `knowhow`. The lists are `RETIRED_RPC_VERBS` (`crates/remote_control/src/models.rs:1350`), `RETIRED_RC_TAG_FAMILIES` (`:1379`), `RETIRED_USER_WS_NAMESPACES` (`:1384`) and `RETIRED_MODULE_IDS` (`:1388`), locked by `retired_rpc_verbs_are_never_reused` (`:9131`), `retired_wire_families_and_module_ids_are_never_reused` (`:9200`) and a frozen 0.4.199 hello (`a_0_4_199_hello_with_the_retired_words_still_parses`, `crates/remote_control/src/signaling.rs:5391`). The checklist: [retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137) |
 
 ### Remote-desktop session setup
 
@@ -1014,6 +1015,20 @@ UDP-blocked:
   ticket travels like the JWT: `Authorization: Bearer <ticket>`, or `?ticket=` from
   an older daemon, with the same precedence and the same challenge
   ([scripts/relay-pop/README.md](../scripts/relay-pop/README.md#the-admission-ticket-and-the-access-log-3656)).
+  - **Each control connection asks for its ticket once (#4569).** The first
+    `rc:relay.regions` list on a connection that names a regional relay asks for
+    an admission ticket, whatever ticket the org loop's slot already holds, and no
+    later list on that connection asks again (`DerpTicketConn::on_regions`,
+    `agents/roomlerd/src/relay_probe.rs:176`, from the arm at
+    `agents/roomlerd/src/signaling.rs:5308`). The arm that takes the reply fills the
+    slot, which the regional dialer reads at each connect attempt
+    (`agents/roomlerd/src/derp.rs:366`), and schedules the ticket's renewal on the same
+    connection, at about 90 % of its remaining validity
+    (`agents/roomlerd/src/signaling.rs:5350`, `relay_probe.rs:193`).
+    The renewal ends with its connection, so a later connection's ask never waits on
+    it. So while a daemon is connected it holds a regional relay ticket that has not
+    ended, after any number of reconnects, and the tickets minted stay about one per
+    connection, plus the renewals.
 
 **A token rotation (FR-155 P1d).** While the agent token rotation is on, the central
 relay admits a registration only at the device's current token generation, and a
@@ -1085,7 +1100,7 @@ When the network monitor reports a MAJOR change (the default route moved or addr
 vanished, as when a VPN comes up or goes away), the loop does not wait for its keepalive to
 learn whether the control socket survived it. It pings at once and reads the answer at two
 ticks of 10 s (`WS_NETCHANGE_PROBE_DEADLINE`, `agents/roomlerd/src/signaling.rs:526`;
-the arm, `:2638`). A frame since the ping keeps the socket. A first silent tick
+the arm, `:2641`). A frame since the ping keeps the socket. A first silent tick
 pings again, and a second ends the connection as `netchange_probe`, about 20 s after the
 change. The two windows are deliberate: behind a throttling VPN a healthy socket answers in
 6 to 15 s, and the first cut, one window of 5 s, cycled working sockets all over such a
@@ -1135,8 +1150,8 @@ first frame, and the connection's end.
 | Step | Code |
 |---|---|
 | The hello says `ws-handover`, unless the device's key says `off` | `Handover::began` (`agents/roomlerd/src/handover.rs:507`), read once per connection (`agents/roomlerd/src/signaling.rs:2001`) |
-| The server's word arrives, silence is `off`, and a word the hello did not ask for is not stored | the `rc:agent.handover` arm (`signaling.rs:5288`), `Handover::server_said` (`handover.rs:517`) |
-| The probe starts a race where both say `shadow` or more | the MAJOR arm (`signaling.rs:2675`), `Handover::probe` (`handover.rs:594`) |
+| The server's word arrives, silence is `off`, and a word the hello did not ask for is not stored | the `rc:agent.handover` arm (`signaling.rs:5291`), `Handover::server_said` (`handover.rs:517`) |
+| The probe starts a race where both say `shadow` or more | the MAJOR arm (`signaling.rs:2678`), `Handover::probe` (`handover.rs:594`) |
 | The old socket's first frame, and its first pong that answers the probe's own ping | `Handover::frame` (`handover.rs:549`), at the loop's four receive arms |
 | The connection's end, stamped when its exit is named | `SessionTable::end_connection` (`agents/roomlerd/src/session_table.rs:1635`), taken by `run` (`signaling.rs:1339`) |
 | The replacement's dial and its goodbye | `dial_unused` (`handover.rs:392`), `close_unused` (`:408`) |
@@ -1247,14 +1262,14 @@ the fleet.
 ### How an agent socket ended (#3517)
 
 Every end of a registered agent socket leaves one line on the pod that held it, at the
-end of its teardown (`crates/modules/fleet/src/socket.rs:1137-1149`), and its `cause`
+end of its teardown (`crates/modules/fleet/src/socket.rs:1163-1175`), and its `cause`
 says how the socket ended:
 
 ```
 INFO roomler_ai_mod_fleet::socket: remote-control agent WS disconnected agent_id=… cause=error kind=eof error="…"
 ```
 
-Each exit of the read loop (`socket.rs:588`) breaks with a `SocketEnd`
+Each exit of the read loop (`socket.rs:614`) breaks with a `SocketEnd`
 (`crates/modules/fleet/src/socket_end.rs:33`), so an exit added later does not compile
 until it names its cause. `cause` is always on the line. Every other field appears only
 with the cause it belongs to, so the line never carries a field that means nothing for
@@ -1277,25 +1292,26 @@ flowchart LR
 | `cause` | its fields | what ended the socket |
 |---|---|---|
 | `close` | `code`, `reason` (quoted) | the device sent a close frame with a status code |
-| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2380`) |
+| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2383`) |
 | `error` | `kind`, `error` (quoted) | the read failed; `kind` below |
-| `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:610`). The check runs on a tick, so `elapsed_s` reads past the deadline |
+| `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:636`). The check runs on a tick, so `elapsed_s` reads past the deadline |
 | `cancelled` | `by` | the Hub cancelled the loop; `by` below |
 | `sleep` | — | the device said it is going to sleep (FR-55 P4). Its daemon sends a close frame next, which the loop never reads |
 | `stream_end` | — | the stream ended with neither a frame nor an error. tokio-tungstenite ends it that way only after a close or an error, and the loop leaves on both first, so this is not expected |
 
 `by`, for `cause=cancelled`. Each trigger records itself just before its notify
-(`AgentCancel`, `crates/modules/fleet/src/hub.rs:222`), with the notify call itself
+(`AgentCancel`, `crates/modules/fleet/src/hub.rs:228`), with the notify call itself
 unchanged. The cancel arm's own line, `agent connection cancelled by Hub; exiting
 read-loop`, carries the same `by`.
 
 | `by` | the trigger |
 |---|---|
-| `replaced` | a newer connection for the same agent registered (`Hub::register_agent`, `hub.rs:1152`): a reconnect that beat the old socket's teardown, or two daemons on one identity |
-| `idle_nudge` | the idle nudge cycled an idle agent, so its reconnect re-hashes through the LB (`Hub::nudge_agent_if_idle`, `hub.rs:1384`) |
-| `renumber` | an overlay renumber (`Hub::cycle_agent_ws`, `hub.rs:1412`) |
-| `shutdown` | this pod's graceful shutdown (`Hub::cancel_all_agents`, `hub.rs:1427`) |
+| `replaced` | a newer connection for the same agent registered (`Hub::register_agent`, `hub.rs:1176`): a reconnect that beat the old socket's teardown, or two daemons on one identity |
+| `idle_nudge` | the idle nudge cycled an idle agent, so its reconnect re-hashes through the LB (`Hub::nudge_agent_if_idle`, `hub.rs:1426`) |
+| `renumber` | an overlay renumber (`Hub::cycle_agent_ws`, `hub.rs:1454`) |
+| `shutdown` | this pod's graceful shutdown (`Hub::cancel_all_agents`, `hub.rs:1469`) |
 | `rotated` | the device's token rotated (FR-155), and this connection was admitted below the new generation (`Hub::end_below_generation`, `crates/modules/fleet/src/hub/rotation.rs:244`): on the pod the rotation reached, on another through the control channel's `end_below_generation` (`ctrl.rs:284`), or, while the rotation is on, in any pod's own check of its entries against their rows' generations, once a period of `rc.presence_sweep_secs` (`generation_check::run`, `crates/modules/fleet/src/generation_check.rs:57`, FR-155 P1c). Nothing is sent to the device first |
+| `removed` | the device was removed, and 5 s (`REMOVED_CLOSE_WITHIN`, `hub.rs:430`) have passed since the kick took this connection out of the hub (`Hub::kick_removed_agent`, `hub.rs:1354`, #4670): on the pod the removal ran on, or on the one that holds the socket, through the control channel's `kick` (`ctrl.rs:75`). The device was told `rc:goodbye AgentDeleted` at the kick when its removal tells it ([`device-credentials.md`](device-credentials.md#a-connected-device-is-told-at-once-and-its-socket-ends-within-5-s-2267-4670)) |
 | `unknown` | a cancel with no trigger recorded. Nothing fires one today |
 
 `kind`, for `cause=error` (`error_kind`, `socket_end.rs:193`):
@@ -1321,12 +1337,12 @@ pins. If axum moves to another one, every error reads `other`, and the loopback 
 `socket::tests::a_dropped_tcp_leg_reads_eof` fails first.
 
 **Before the hello.** A socket that ends before its `rc:agent.hello` registered nothing,
-so it gets no disconnect line. The hello wait (`read_hello`, `socket.rs:1713`,
-over `read_next_rc`, `:1409`) says how it ended on its own warn line,
+so it gets no disconnect line. The hello wait (`read_hello`, `socket.rs:1739`,
+over `read_next_rc`, `:1435`) says how it ended on its own warn line,
 `agent opened WS without rc:agent.hello — closing`, with the same `cause`, `code`,
 `reason`, `kind` and `error`. Before #3517 that line read `other=None` for every end.
 
-A control socket has 120 s to say its hello (`HELLO_WAIT`, `socket.rs:1709`,
+A control socket has 120 s to say its hello (`HELLO_WAIT`, `socket.rs:1735`,
 FR-22 P5a). One that says none and does not end either is closed then, with
 `cause=no_hello elapsed_s=120` on that warning. The time is the whole wait's: frames that
 are no hello do not start it again. A device says its hello right after the upgrade.
@@ -1354,8 +1370,8 @@ socket only on a connection whose server said it accepts one. A device that can 
 says the `ws-handover` verb in its hello (`RpcCap::WsHandover`,
 `crates/remote_control/src/models.rs:1254`), and the server answers after the
 registration with `rc:agent.handover {level}` (`ServerMsg::AgentHandover`,
-`crates/remote_control/src/signaling.rs:2687`; the send, `socket.rs:276`). The level is
-the server's `rc.control_ws_handover` setting (`crates/config/src/settings.rs:1160`), one
+`crates/remote_control/src/signaling.rs:2720`; the send, `socket.rs:297`). The level is
+the server's `rc.control_ws_handover` setting (`crates/config/src/settings.rs:1170`), one
 word of `Level` (`crates/remote_control/src/handover.rs:21`):
 
 | The hello says `ws-handover` | `rc.control_ws_handover` | The device is told |
@@ -1385,9 +1401,9 @@ A setting that names no level is read as `off` and logged once, as a warning (`a
 **At the registration (FR-155).** A socket refused at its registration registered nothing
 either, and gets no disconnect line; its own line says why. `refusing agent WS: below the
 generation this pod admits for the device`, with `floor`, is the Hub's refusal
-(`socket.rs:259`): a rotation's floor (P1b) or, while the rotation is on, the entry of a
+(`socket.rs:264`): a rotation's floor (P1b) or, while the rotation is on, the entry of a
 higher generation, which stays (P1c). While the rotation is on, the registration first
-reads the row after the hello (`registration_generation`, `socket.rs:1367`), and its
+reads the row after the hello (`registration_generation`, `socket.rs:1393`), and its
 refusals carry `at=registration`: `refusing agent WS: token of another generation`, with
 the upgrade's `reason` and `row_gen`, and `refusing agent WS: row gone (a reaped ephemeral
 device?)`.
