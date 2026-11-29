@@ -3002,6 +3002,7 @@ mod tests {
         for (file, src) in [
             ("tunnel.rs", code(include_str!("tunnel.rs"))),
             ("agent_arms.rs", code(include_str!("agent_arms.rs"))),
+            ("tunnel_resume.rs", code(include_str!("tunnel_resume.rs"))),
         ] {
             for (at, _) in src.match_indices("send_to_agent(") {
                 let call = &src[at..];

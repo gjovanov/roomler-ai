@@ -25,14 +25,14 @@
 //! 4. fleet, only if ours: the Offline write, the presence compare-DEL, the
 //!    `device:presence` OFFLINE transition.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use bson::oid::ObjectId;
 use roomler_ai_remote_control::{
     models::OsKind,
-    signaling::{ClientMsg, ServerMsg},
+    signaling::{ClientMsg, KeptTunnel, ServerMsg},
 };
 use tokio::sync::mpsc;
 
@@ -69,6 +69,9 @@ pub struct AgentCtx {
     /// FR-138 — the window this connection was announced and what its hello
     /// claims back. Empty for every connection announced none.
     pub resume: AgentResume,
+    /// FR-158 P2 — the tunnel window this connection holds and the tunnel
+    /// sessions its hello claims back.
+    pub tunnel: TunnelResume,
     /// Set when the server ends this connection's agent itself (fleet's
     /// `Hub::kick_removed_agent`). Every clone shares it: an arm reads it when
     /// it acts, and [`AgentSocketLifecycle::closing`] reads how the socket
@@ -91,6 +94,48 @@ impl ServerEnded {
     pub fn get(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
+}
+
+/// FR-158 P2 — the tunnel window one connection holds, in seconds (0: none).
+/// One cell per connection, shared by every clone of its context and by the
+/// Hub's entry for it: a scope change sets it while the connection lives, and
+/// the connection's own teardown reads its own window, whoever holds the
+/// device's slot by then.
+#[derive(Clone, Debug, Default)]
+pub struct TunnelWindow(Arc<AtomicU32>);
+
+impl TunnelWindow {
+    /// A cell holding `secs`.
+    pub fn new(secs: u32) -> Self {
+        Self(Arc::new(AtomicU32::new(secs)))
+    }
+
+    /// The window now; 0 when none is held.
+    pub fn get(&self) -> u32 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Hold `secs` from now on; 0 withdraws the window.
+    pub fn set(&self, secs: u32) {
+        self.0.store(secs, Ordering::Release);
+    }
+}
+
+/// FR-158 P2 — what a connection's hello said about its tunnel sessions, as
+/// the agent socket registered it. The module that owns tunnels answers each
+/// claim in its [`AgentSocketLifecycle::hello`], before the read loop starts.
+#[derive(Clone, Debug, Default)]
+pub struct TunnelResume {
+    /// The window this connection holds ([`TunnelWindow`]).
+    pub window: TunnelWindow,
+    /// The tunnel sessions the hello claims back, whatever the window:
+    /// deduplicated, at most 256. A connection announced none still has its
+    /// claims answered.
+    pub claims: Vec<KeptTunnel>,
+    /// The Hub's clock when it registered this connection, set when a tunnel
+    /// window was announced: a record created before it belongs to an earlier
+    /// connection.
+    pub registered_at: Option<bson::DateTime>,
 }
 
 /// FR-138 — what an agent's hello claims back, as the Hub registered it
@@ -248,6 +293,7 @@ mod tests {
             generation: 0,
             tx,
             resume: AgentResume::default(),
+            tunnel: TunnelResume::default(),
             server_ended: ServerEnded::default(),
         }
     }

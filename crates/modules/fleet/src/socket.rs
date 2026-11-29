@@ -76,6 +76,8 @@ pub async fn handle_agent_socket(
             // FR-138 — the sessions the device kept through the loss of its
             // last control socket, which this hello claims back.
             kept_sessions,
+            // FR-158 P2 — the tunnel sessions the device kept, claimed back.
+            kept_tunnels,
         }) => (
             machine_name,
             os,
@@ -85,7 +87,7 @@ pub async fn handle_agent_socket(
             caps,
             advertised_routes,
             supports_relay_regions,
-            (ssh_host_pubkey, peer_auth_key, kept_sessions),
+            (ssh_host_pubkey, peer_auth_key, kept_sessions, kept_tunnels),
         ),
         Ok(other) => {
             warn!(%agent_id, ?other, "agent opened WS without rc:agent.hello — closing");
@@ -116,7 +118,7 @@ pub async fn handle_agent_socket(
         caps,
         advertised_routes,
         supports_relay_regions,
-        (ssh_host_pubkey, peer_auth_key, kept_sessions),
+        (ssh_host_pubkey, peer_auth_key, kept_sessions, kept_tunnels),
     ) = hello;
     // FR-155 P1c — a registration admits only the device's current
     // generation. While the rotation is on, the row is read on the primary
@@ -226,8 +228,11 @@ pub async fn handle_agent_socket(
     // the registration, which holds a place for each session the hello claims
     // back only under one. With the window at 0, or no `rc-resume`, nothing
     // is read.
-    let resume =
-        crate::resume_scope::resume_hello(&state, tenant_id, agent_id, &caps, kept_sessions).await;
+    let crate::resume_scope::HelloWindows {
+        resume,
+        tunnel_advertised,
+        tunnel: tunnel_window,
+    } = crate::resume_scope::resume_hello(&state, tenant_id, agent_id, &caps, kept_sessions).await;
     let resume_window = resume.window;
     let crate::hub::Registration {
         tx: registered_tx,
@@ -276,6 +281,15 @@ pub async fn handle_agent_socket(
     if let Some(say) = crate::handover::announcement(&state.settings.rc.control_ws_handover, &caps)
     {
         let _ = registered_tx.try_send(say);
+    }
+    // FR-158 P2 — this connection's tunnel window cell, installed on the
+    // hub's entry for a connection that advertises `tunnel-resume`, so a
+    // scope change can set it.
+    let tunnel_cell = roomler_core::TunnelWindow::new(tunnel_window.unwrap_or(0));
+    if tunnel_advertised {
+        state
+            .rc_hub
+            .set_agent_tunnel_resume(agent_id, &registered_tx, &tunnel_cell);
     }
     for session_id in &refused_claims {
         let _ = registered_tx.try_send(ServerMsg::Terminate {
@@ -515,6 +529,11 @@ pub async fn handle_agent_socket(
             claims: resume_claims,
             registered_at: resume_window.map(|_| registered_at),
             reaped: reaped_at_registration,
+        },
+        tunnel: roomler_core::TunnelResume {
+            window: tunnel_cell,
+            claims: crate::resume_scope::tunnel_claims(kept_tunnels),
+            registered_at: tunnel_window.map(|_| registered_at),
         },
         server_ended: cancel.server_ended(),
     };

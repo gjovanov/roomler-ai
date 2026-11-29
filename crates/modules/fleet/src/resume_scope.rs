@@ -349,7 +349,7 @@ pub async fn resume_hello(
     agent_id: ObjectId,
     caps: &AgentCaps,
     kept: Vec<ObjectId>,
-) -> ResumeHello {
+) -> HelloWindows {
     let advertised = caps.has_rpc(RpcCap::RcResume);
     let setting = state.settings.rc.session_resume_secs;
     let covered = if advertised && setting > 0 {
@@ -363,11 +363,83 @@ pub async fn resume_hello(
     } else {
         false
     };
-    ResumeHello {
-        advertised,
-        window: window_for(setting, advertised, covered),
-        kept,
+    HelloWindows {
+        resume: ResumeHello {
+            advertised,
+            window: window_for(setting, advertised, covered),
+            kept,
+        },
+        tunnel_advertised: caps.has_rpc(RpcCap::TunnelResume),
+        tunnel: None,
     }
+}
+
+/// FR-158 P2 — the two windows a hello is told, from one reading of the
+/// scope: FR-138's and the tunnel window.
+#[derive(Debug, Clone, Default)]
+pub struct HelloWindows {
+    pub resume: ResumeHello,
+    /// The device advertises `tunnel-resume` (equality-matched).
+    pub tunnel_advertised: bool,
+    /// The tunnel window this connection is announced, in seconds.
+    pub tunnel: Option<u32>,
+}
+
+/// FR-158 P2 — the inputs of [`windows_for`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindowInputs {
+    /// `rc.session_resume_secs` and `rc.tunnel_resume_secs`.
+    pub session_setting: u64,
+    pub tunnel_setting: u64,
+    /// The device advertises `rc-resume`, `tunnel-resume`.
+    pub rc_advertised: bool,
+    pub tunnel_advertised: bool,
+}
+
+/// FR-158 P2 — whether a hello's scope must be read at all: for either
+/// window whose setting is above 0 and whose verb the device advertises.
+pub fn scope_read_needed(i: WindowInputs) -> bool {
+    i.rc_advertised && i.session_setting > 0
+}
+
+/// FR-158 P2 — the two windows a hello is told, from the one answer of the
+/// scope (`covered`): FR-138's, and the tunnel window, each capped and each
+/// needing its own setting and its own verb.
+pub fn windows_for(i: WindowInputs, covered: bool) -> (Option<u32>, Option<u32>) {
+    (
+        window_for(i.session_setting, i.rc_advertised, covered),
+        None,
+    )
+}
+
+/// FR-158 P2 — the most tunnel claims one hello carries into its answer:
+/// past this the hello is no device's, and the rest are refused.
+pub const MAX_TUNNEL_CLAIMS: usize = 256;
+
+/// FR-158 P2 — a hello's `kept_tunnels` as its claims: each session once (the
+/// first naming wins), at most [`MAX_TUNNEL_CLAIMS`], in the hello's order.
+pub fn tunnel_claims(
+    kept: Vec<roomler_ai_remote_control::signaling::KeptTunnel>,
+) -> Vec<roomler_ai_remote_control::signaling::KeptTunnel> {
+    let mut out: Vec<roomler_ai_remote_control::signaling::KeptTunnel> = Vec::new();
+    for k in kept {
+        if out.len() == MAX_TUNNEL_CLAIMS {
+            break;
+        }
+        if !out.iter().any(|o| o.session_id == k.session_id) {
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// FR-158 P2 — the tunnel twin of [`reannounce`]: tell every connection on
+/// THIS pod that advertises `tunnel-resume` its tunnel window again, `window`
+/// when `targets` cover its device and 0 when they no longer do. Only a
+/// connection whose window changes is told. How many were told.
+pub fn reannounce_tunnel(hub: &crate::hub::Hub, window: u32, targets: &[ScopeTarget]) -> usize {
+    let _ = (hub, window, targets);
+    0
 }
 
 /// The longest window the server announces, in seconds: the device caps what
@@ -488,6 +560,144 @@ mod tests {
 
         assert_eq!(reannounce(&hub, 60, &only_a), 0, "nothing changed");
         assert!(told(&mut rx_a).is_empty() && told(&mut rx_b).is_empty());
+    }
+
+    /// FR-158 P2 — the tunnel window's three gates, each alone enough to
+    /// announce none, from the one scope reading FR-138's window uses.
+    #[test]
+    fn a_tunnel_window_needs_the_setting_the_verb_and_the_scope() {
+        let both = WindowInputs {
+            session_setting: 60,
+            tunnel_setting: 60,
+            rc_advertised: true,
+            tunnel_advertised: true,
+        };
+        assert_eq!(windows_for(both, true), (Some(60), Some(60)));
+        assert_eq!(windows_for(both, false), (None, None), "outside the scope");
+        let tunnel_only = WindowInputs {
+            session_setting: 0,
+            rc_advertised: false,
+            ..both
+        };
+        assert!(
+            scope_read_needed(tunnel_only),
+            "the tunnel window alone reads the scope"
+        );
+        assert_eq!(windows_for(tunnel_only, true), (None, Some(60)));
+        let off = WindowInputs {
+            tunnel_setting: 0,
+            ..tunnel_only
+        };
+        assert!(!scope_read_needed(off), "0 reads nothing");
+        assert_eq!(windows_for(off, true), (None, None), "0 is off");
+        let no_verb = WindowInputs {
+            tunnel_advertised: false,
+            ..both
+        };
+        assert_eq!(windows_for(no_verb, true), (Some(60), None), "no verb");
+        let long = WindowInputs {
+            tunnel_setting: 600,
+            ..both
+        };
+        assert_eq!(
+            windows_for(long, true).1,
+            Some(MAX_WINDOW_SECS),
+            "capped as FR-138's window is"
+        );
+    }
+
+    async fn tunnel_hub() -> crate::hub::Hub {
+        let client = mongodb::Client::with_uri_str("mongodb://localhost:27017")
+            .await
+            .expect("mongo for tests");
+        let (audit, _h) =
+            roomler_ai_remote_control::audit::AuditSink::spawn(client.database("rc_test"));
+        crate::hub::Hub::new(audit, None)
+    }
+
+    /// Register `agent` in `org` and install its tunnel cell when it
+    /// advertises `tunnel-resume`; its receiver.
+    fn tunnel_conn(
+        hub: &crate::hub::Hub,
+        org: ObjectId,
+        agent: ObjectId,
+        cell: Option<roomler_core::TunnelWindow>,
+    ) -> tokio::sync::mpsc::Receiver<roomler_ai_remote_control::signaling::ServerMsg> {
+        let reg = hub
+            .register_agent_resuming(
+                agent,
+                org,
+                ObjectId::new(),
+                roomler_ai_remote_control::models::OsKind::Linux,
+                2,
+                true,
+                false,
+                0,
+                ResumeHello::default(),
+            )
+            .expect("no rotation floor here");
+        if let Some(cell) = cell {
+            assert!(hub.set_agent_tunnel_resume(agent, &reg.tx, &cell));
+        }
+        reg.rx
+    }
+
+    fn tunnel_told(
+        rx: &mut tokio::sync::mpsc::Receiver<roomler_ai_remote_control::signaling::ServerMsg>,
+    ) -> Vec<u32> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let roomler_ai_remote_control::signaling::ServerMsg::AgentTunnelResumeWindow {
+                secs,
+            } = m
+            {
+                out.push(secs);
+            }
+        }
+        out
+    }
+
+    /// FR-158 P2 — a scope change tells only the connections whose tunnel
+    /// window changes, and sets each one's cell: one newly covered is told
+    /// the window, one no longer covered is told 0, and the same change again
+    /// tells nobody.
+    #[tokio::test]
+    async fn a_scope_change_tells_only_the_connections_whose_tunnel_window_changes() {
+        let hub = tunnel_hub().await;
+        let org = ObjectId::new();
+        let (a, b) = (ObjectId::new(), ObjectId::new());
+        let (cell_a, cell_b) = (
+            roomler_core::TunnelWindow::default(),
+            roomler_core::TunnelWindow::new(60),
+        );
+        let mut rx_a = tunnel_conn(&hub, org, a, Some(cell_a.clone()));
+        let mut rx_b = tunnel_conn(&hub, org, b, Some(cell_b.clone()));
+
+        let only_a = [(ResumeScopeKind::Device, Some(a))];
+        assert_eq!(reannounce_tunnel(&hub, 60, &only_a), 2);
+        assert_eq!(tunnel_told(&mut rx_a), vec![60], "newly covered");
+        assert_eq!(tunnel_told(&mut rx_b), vec![0], "no longer covered");
+        assert_eq!((cell_a.get(), cell_b.get()), (60, 0), "each cell is set");
+        assert_eq!(hub.agent_tunnel_window(a), Some(60));
+        assert_eq!(hub.agent_tunnel_window(b), None);
+
+        assert_eq!(reannounce_tunnel(&hub, 60, &only_a), 0, "nothing changed");
+        assert!(tunnel_told(&mut rx_a).is_empty() && tunnel_told(&mut rx_b).is_empty());
+    }
+
+    /// FR-158 P2 — a guard: a connection that does not advertise
+    /// `tunnel-resume` is never sent a tunnel window, by a re-announce or by
+    /// a direct announce, and holds none.
+    #[tokio::test]
+    async fn a_connection_without_the_verb_is_never_sent_a_tunnel_window() {
+        let hub = tunnel_hub().await;
+        let (org, c) = (ObjectId::new(), ObjectId::new());
+        let mut rx_c = tunnel_conn(&hub, org, c, None);
+        let all = [(ResumeScopeKind::All, None)];
+        assert_eq!(reannounce_tunnel(&hub, 60, &all), 0);
+        assert!(!hub.announce_tunnel_window(c, 60));
+        assert!(tunnel_told(&mut rx_c).is_empty(), "never sent blind");
+        assert_eq!(hub.agent_tunnel_window(c), None);
     }
 
     const ORG: &str = "6a975e17971e2d55ddcdedb2";

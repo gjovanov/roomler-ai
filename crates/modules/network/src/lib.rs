@@ -68,6 +68,7 @@ pub mod ssh_grant_acks;
 pub mod tunnel;
 pub mod tunnel_admission;
 pub mod tunnel_enrollment;
+pub mod tunnel_resume;
 pub mod turn_usage;
 pub mod routes {
     pub mod agent_ssh;

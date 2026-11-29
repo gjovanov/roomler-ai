@@ -2060,6 +2060,9 @@ async fn connect_once(
         // FR-138 — the sessions kept through the last socket's loss, claimed
         // back. Empty unless the switch is on and a window was announced.
         kept_sessions,
+        // FR-158 P2: this build keeps no tunnel session across a socket's
+        // loss (that is P3), so it claims none.
+        kept_tunnels: Vec::new(),
     };
     // FR-138 P2a-2 (L8) — the send can take `WS_SEND_TIMEOUT`, and what the
     // last connection kept is served meanwhile: its deadlines, its ends.
