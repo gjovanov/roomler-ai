@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use axum::extract::ws::Message;
 use futures::{Sink, SinkExt};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
@@ -188,31 +189,73 @@ impl WsSender {
         )
     }
 
-    /// Put `msg` on the connection's queue, and return.
+    /// Put `msg` on the connection's queue, and return. A queue that holds
+    /// [`USER_SOCKET_QUEUE`] messages, or would hold more than its bytes with
+    /// this one, ends the connection: the message is not queued, and the
+    /// writer ends at once, with [`WriteEnd::Full`].
     pub fn send(&self, msg: Message) -> Queued {
+        if self.shared.state.load(Ordering::Acquire) != LIVE {
+            return Queued::Ended;
+        }
+        let len = weight(&msg);
+        let held = self.shared.bytes.fetch_add(len, Ordering::AcqRel);
+        if held > 0 && held + len > self.shared.max_bytes {
+            self.shared.bytes.fetch_sub(len, Ordering::AcqRel);
+            return self.end_with(FULL);
+        }
         match self.queue.try_send(msg) {
             Ok(()) => Queued::Yes,
-            Err(_) => Queued::Ended,
-        }
-    }
-
-    /// Put `msg` on the connection's queue once it has room.
-    pub async fn deliver(&self, msg: Message) -> Queued {
-        match self.queue.send(msg).await {
-            Ok(()) => Queued::Yes,
-            Err(_) => Queued::Ended,
+            Err(e) => {
+                self.shared.bytes.fetch_sub(len, Ordering::AcqRel);
+                match e {
+                    TrySendError::Full(_) => self.end_with(FULL),
+                    // The writer has ended.
+                    TrySendError::Closed(_) => Queued::Ended,
+                }
+            }
         }
     }
 
     /// End the connection: its writer gives up a write in progress and ends
     /// at once, with [`WriteEnd::Ended`].
     pub fn end(&self) {
+        self.end_with(ENDED);
+    }
+
+    /// The connection's first end sets `why` ([`FULL`] or [`ENDED`]), once,
+    /// and wakes the writer. [`Queued::Full`] to the delivery that found the
+    /// queue full; [`Queued::Ended`] to every other.
+    fn end_with(&self, why: u8) -> Queued {
+        let first = self
+            .shared
+            .state
+            .compare_exchange(LIVE, why, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if !first {
+            return Queued::Ended;
+        }
         self.shared.end.notify_one();
+        if why == FULL {
+            Queued::Full
+        } else {
+            Queued::Ended
+        }
     }
 
     /// Do `self` and `other` name the same connection?
     pub fn same(&self, other: &WsSender) -> bool {
         Arc::ptr_eq(&self.shared, &other.shared)
+    }
+}
+
+impl Queue {
+    /// The writer's end once the connection has ended: [`WriteEnd::Full`] or
+    /// [`WriteEnd::Ended`], as its first end was.
+    fn end(&self) -> WriteEnd {
+        match self.shared.state.load(Ordering::Acquire) {
+            FULL => WriteEnd::Full,
+            _ => WriteEnd::Ended,
+        }
     }
 }
 
@@ -222,6 +265,15 @@ impl Queue {
     /// next.
     pub(crate) fn try_recv(&mut self) -> Option<Message> {
         self.queue.try_recv().ok()
+    }
+}
+
+/// What a message counts against its queue's bytes: its payload.
+fn weight(msg: &Message) -> usize {
+    match msg {
+        Message::Text(text) => text.len(),
+        Message::Binary(data) | Message::Ping(data) | Message::Pong(data) => data.len(),
+        Message::Close(_) => 0,
     }
 }
 
@@ -235,25 +287,49 @@ pub async fn write_side<S>(
     mut sink: S,
     mut queue: Queue,
     _ping_every: Duration,
-    _deadline: Duration,
+    deadline: Duration,
 ) -> WriteEnd
 where
     S: Sink<Message> + Unpin,
 {
-    while let Some(msg) = queue.queue.recv().await {
-        if sink.send(msg).await.is_err() {
-            return WriteEnd::Lost { timed_out: false };
+    loop {
+        let frame = tokio::select! {
+            // The end first: what is still queued is given up with it.
+            biased;
+            () = queue.shared.end.notified() => return queue.end(),
+            msg = queue.queue.recv() => match msg {
+                Some(msg) => {
+                    queue.shared.bytes.fetch_sub(weight(&msg), Ordering::AcqRel);
+                    msg
+                }
+                None => return WriteEnd::QueueClosed,
+            },
+        };
+        tokio::select! {
+            // The end gives up a write in progress.
+            biased;
+            () = queue.shared.end.notified() => return queue.end(),
+            written = tokio::time::timeout(deadline, sink.send(frame)) => match written {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return WriteEnd::Lost { timed_out: false },
+                Err(_) => return WriteEnd::Lost { timed_out: true },
+            },
         }
     }
-    WriteEnd::QueueClosed
 }
 
 /// End a connection's writer that has not ended: ask it ([`WsSender::end`]),
 /// and abort it if it has not ended within [`WRITER_ENDS_WITHIN`]. Its end, or
 /// `None` once aborted.
-pub async fn end_writer(_sender: &WsSender, writer: JoinHandle<WriteEnd>) -> Option<WriteEnd> {
-    writer.abort();
-    None
+pub async fn end_writer(sender: &WsSender, mut writer: JoinHandle<WriteEnd>) -> Option<WriteEnd> {
+    sender.end();
+    match tokio::time::timeout(WRITER_ENDS_WITHIN, &mut writer).await {
+        Ok(ended) => ended.ok(),
+        Err(_) => {
+            writer.abort();
+            None
+        }
+    }
 }
 
 #[cfg(test)]

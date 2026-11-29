@@ -753,7 +753,7 @@ async fn pump_controller_replies(
                 continue;
             }
         };
-        let queued = sender.deliver(axum::extract::ws::Message::text(json)).await;
+        let queued = sender.send(axum::extract::ws::Message::text(json));
         if queued != roomler_core::ws::writer::Queued::Yes {
             break;
         }

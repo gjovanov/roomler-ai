@@ -218,13 +218,23 @@ async fn handle_socket(
     // `serve` ends a connection that has delivered no frame for three.
     let (sink, frames) = socket.split();
     let (ping_every, rx_deadline) = writer::keepalive(&state.settings.rc);
+    let send_deadline = writer::send_deadline(&state.settings.rc);
     let (sender, queue) = WsSender::new();
-    let writer = tokio::spawn(writer::write_side(
-        sink,
-        queue,
-        ping_every,
-        writer::send_deadline(&state.settings.rc),
-    ));
+
+    {
+        // `connection_id` lets the client scope its call sessions to this
+        // exact WS connection (call/join + call/leave bodies) — the id is
+        // minted per socket, so consumers must re-read it after any redial.
+        // #4657 — queued before the connection joins `WsStorage`, so it is
+        // the socket's first frame.
+        let msg = serde_json::json!({
+            "type": "connected",
+            "user_id": user_id.to_hex(),
+            "connection_id": connection_id,
+        });
+        let _ = sender.send(Message::text(serde_json::to_string(&msg).unwrap()));
+    }
+    let writer = tokio::spawn(writer::write_side(sink, queue, ping_every, send_deadline));
 
     state
         .ws_storage
@@ -244,20 +254,6 @@ async fn handle_socket(
     // is the fleet module's; a pod without it has no controller plane, and
     // the tab's `rc:*` frames fall through unhandled.
     let rc = state.modules.register_controller(user_id, sender.clone());
-
-    {
-        // `connection_id` lets the client scope its call sessions to this
-        // exact WS connection (call/join + call/leave bodies) — the id is
-        // minted per socket, so consumers must re-read it after any redial.
-        let msg = serde_json::json!({
-            "type": "connected",
-            "user_id": user_id.to_hex(),
-            "connection_id": connection_id,
-        });
-        let _ = sender
-            .deliver(Message::text(serde_json::to_string(&msg).unwrap()))
-            .await;
-    }
 
     // Resolve a human-friendly display name for this controller once per
     // connection. It's the identity shown to the viewee — the "Being
@@ -279,6 +275,7 @@ async fn handle_socket(
         dialed_tid,
         conn_established_ms,
         sender: sender.clone(),
+        send_deadline,
     };
     serve(frames, writer, &sender, rx_deadline, conn).await;
 }
@@ -325,7 +322,7 @@ trait Conn {
 /// receive deadline (90 s) of its last frame, one frame's handling and 1 s.
 async fn serve<F, C>(
     mut frames: F,
-    writer: JoinHandle<WriteEnd>,
+    mut writer: JoinHandle<WriteEnd>,
     sender: &WsSender,
     _rx_deadline: Duration,
     conn: C,
@@ -334,10 +331,17 @@ async fn serve<F, C>(
     C: Conn,
 {
     let end = loop {
-        match frames.next().await {
+        let frame = tokio::select! {
+            // The writer's end first: a write that failed or did not complete
+            // within the send deadline, a full queue, the server's end.
+            biased;
+            ended = &mut writer => break End::Writer(ended.ok()),
+            frame = frames.next() => frame,
+        };
+        match frame {
             Some(Ok(Message::Text(text))) => conn.text(&text).await,
             Some(Ok(Message::Ping(data))) => {
-                let _ = sender.deliver(Message::Pong(data)).await;
+                let _ = sender.send(Message::Pong(data));
             }
             Some(Ok(Message::Close(_))) | None => break End::Closed,
             Some(Err(e)) => break End::Failed(e.to_string()),
@@ -366,6 +370,8 @@ struct UserConn {
     conn_established_ms: i64,
     /// The connection's handle, as `WsStorage` holds it.
     sender: WsSender,
+    /// Each write's deadline, for the log line of a write that misses it.
+    send_deadline: Duration,
 }
 
 impl Conn for UserConn {
@@ -391,10 +397,23 @@ impl Conn for UserConn {
             rc,
             dialed_tid,
             sender,
+            send_deadline,
             ..
         } = self;
-        if let End::Failed(e) = &end {
-            warn!(?user_id, %connection_id, %e, "WebSocket error");
+        match &end {
+            End::Closed | End::Silent => {}
+            End::Failed(e) => warn!(?user_id, %connection_id, %e, "WebSocket error"),
+            End::Writer(Some(WriteEnd::Lost { timed_out })) => info!(
+                ?user_id, %connection_id, timed_out, deadline_s = send_deadline.as_secs(),
+                "a write to the user WS failed or missed its send deadline; ending it as a lost link"
+            ),
+            End::Writer(Some(WriteEnd::Full)) => info!(
+                ?user_id, %connection_id,
+                "the user WS's queue is full; ending it as a lost link"
+            ),
+            End::Writer(ended) => {
+                debug!(?user_id, %connection_id, ?ended, "user WS write side ended")
+            }
         }
 
         // Cleanup

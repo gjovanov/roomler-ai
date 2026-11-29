@@ -16,7 +16,7 @@ pub async fn broadcast(ws_storage: &WsStorage, user_ids: &[ObjectId], message: &
     for user_id in user_ids {
         let senders = ws_storage.get_senders(user_id);
         for sender in senders {
-            match sender.deliver(Message::Text(text.clone())).await {
+            match sender.send(Message::Text(text.clone())) {
                 // #4402 — TRACE: one line per connection per message, with
                 // no type.
                 Queued::Yes => trace!(?user_id, "WS message queued"),
@@ -110,7 +110,7 @@ pub async fn send_to_connection(
 ) {
     if let Some(sender) = ws_storage.get_sender_by_connection(connection_id) {
         let text = serde_json::to_string(message).unwrap_or_default();
-        match sender.deliver(Message::text(text)).await {
+        match sender.send(Message::text(text)) {
             Queued::Yes => {}
             ended => trace!(%connection_id, ?ended, "WS message not queued: the connection ends"),
         }
