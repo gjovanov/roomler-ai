@@ -1201,6 +1201,14 @@ pub struct RcSettings {
     /// set it short.
     #[serde(skip)]
     pub agent_socket_send_deadline: Option<std::time::Duration>,
+    /// #4685 — a test's pause in a device's control-socket registration: right
+    /// after the Hub admits the connection, and before the registration reads
+    /// the device's row on the primary. `None` everywhere else: a deployment
+    /// never pauses there, and, as for `tunnel_ping_every`, `serde(skip)`
+    /// keeps this out of the environment and every config file. The
+    /// integration tests set it to change the row during the pause.
+    #[serde(skip)]
+    pub registration_row_check_pause: Option<std::time::Duration>,
 }
 
 fn default_agent_token_ttl_secs() -> u64 {
@@ -1246,6 +1254,7 @@ impl Default for RcSettings {
             user_socket_ping_every: None,
             user_socket_send_deadline: None,
             agent_socket_send_deadline: None,
+            registration_row_check_pause: None,
         }
     }
 }
