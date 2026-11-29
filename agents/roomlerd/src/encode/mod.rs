@@ -1290,7 +1290,18 @@ pub struct EncodedPacket {
     /// whether a closed quality loop replaces the area ladder. No
     /// control loop reads it.
     pub qp: Option<i32>,
+    /// FR-148 P4b-6 step 6d — no later frame predicts from this one, so the
+    /// stream decodes the same without it. libvpx sets it on a TL1 frame while
+    /// its [`layering::Layering`] switch is on; every other backend, and every
+    /// key frame, sets false. The VP9 pump's record carries it as bit 1.
+    pub discardable: bool,
 }
+
+/// FR-148 P4b-6 step 6d — the temporal-layer switch the VP9 pump owns and hands
+/// each libvpx encoder it builds, and what a discardable packet changes: the
+/// record's bit 1 and the shed arms' key-frame ask. Nothing turns it on yet.
+#[cfg_attr(not(feature = "vp9-444"), allow(dead_code))]
+pub mod layering;
 
 /// Recover the encoder-reported average QP from an
 /// `AV_PKT_DATA_QUALITY_STATS` side-data payload. Layout (libavcodec

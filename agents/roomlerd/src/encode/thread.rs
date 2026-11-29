@@ -607,6 +607,7 @@ pub(crate) mod stand_in {
                 is_keyframe,
                 duration_us: 33_333,
                 qp: None,
+                discardable: false,
             }])
         }
         fn set_bitrate(&mut self, _bps: u32) {}
@@ -715,6 +716,7 @@ mod tests {
                 is_keyframe: false,
                 duration_us: 33_333,
                 qp: None,
+                discardable: false,
             }])
         }
         fn set_bitrate(&mut self, bps: u32) {

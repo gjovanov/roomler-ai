@@ -2412,6 +2412,7 @@ impl FfmpegEncoder {
                         is_keyframe,
                         duration_us,
                         qp,
+                        discardable: false,
                     });
                 }
                 Err(ffmpeg_next::Error::Other { errno }) if errno == ffmpeg_next::error::EAGAIN => {

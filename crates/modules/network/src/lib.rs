@@ -383,7 +383,7 @@ impl Module for NetworkState {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                     // C-3 — tunnel session records: refresh while the session
-                    // map holds the session (its four teardown paths all drop
+                    // map holds the session (every path that ends one drops
                     // the map entry, which stops the refresh here; the 90 s
                     // TTL then reaps the record — no explicit release).
                     let dead: Vec<ObjectId> = tunnel_tokens
