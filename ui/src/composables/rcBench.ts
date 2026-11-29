@@ -48,8 +48,16 @@ export const BENCH_PROBE_JITTER_MS = 34
 export const BENCH_PROBE_TTL_MS = 2_000
 /** Round trips per uploaded record (about ten seconds of probing). */
 export const BENCH_UPLOAD_EVERY = 40
-/** At most this many records a minute; one per ~10 s is the steady state. */
+/** At most this many full batches a minute; one per ~10 s is the steady state. */
 export const BENCH_UPLOAD_MAX_PER_MIN = 6
+/** #4664 — a run's last batch (the flush at its stop) is capped apart from
+ *  the full batches. Under their cap, a stop within ~6.5 s of a run's last
+ *  full batch made it the seventh record of a minute and lost it, in any run
+ *  that probed for longer than one. A run ends once, so more than this many a
+ *  minute is a session that flaps, and the bench must not add a post to each
+ *  of its attempts. Both caps together: at most 12 records a minute, FR-22's
+ *  ceiling (`RC_CONNECT_UPLOAD_MAX_PER_MIN`). */
+export const BENCH_UPLOAD_FINAL_MAX_PER_MIN = 6
 export const RC_L4_LOG_TARGET = 'rc.l4'
 /** Bump when `fields` changes shape. */
 export const RC_L4_RECORD_VERSION = 1
@@ -156,8 +164,9 @@ export interface BenchProberDeps {
   send: (probe: { t: 'probe'; seq: number }) => boolean
   /** Tell every sampler that probe `seq` is outstanding. */
   arm: (seq: number) => void
-  /** A batch of round trips is ready (every BENCH_UPLOAD_EVERY, and on stop). */
-  flush?: (batch: BenchBatch) => void
+  /** A batch of round trips is ready: every BENCH_UPLOAD_EVERY, and on stop.
+   *  `final` is true for the batch that stop() flushes, the run's last. */
+  flush?: (batch: BenchBatch, final: boolean) => void
   now?: () => number
   random?: () => number
   setTimer?: (fn: () => void, ms: number) => unknown
@@ -210,9 +219,9 @@ export function createBenchProber(deps: BenchProberDeps): BenchProber {
     }
   }
 
-  function flush() {
+  function flush(final: boolean) {
     if (batch.length === 0 && batchLost === 0) return
-    deps.flush?.({ rtts: batch, lost: batchLost, paths: [...batchPaths] })
+    deps.flush?.({ rtts: batch, lost: batchLost, paths: [...batchPaths] }, final)
     batch = []
     batchLost = 0
     batchPaths = new Set()
@@ -248,7 +257,7 @@ export function createBenchProber(deps: BenchProberDeps): BenchProber {
       // What is still in flight never had its full TTL: dropped, not lost.
       expire(now())
       sent.clear()
-      flush()
+      flush(true)
     },
     onPainted(s, paintedAt, path) {
       const at = sent.get(s)
@@ -259,7 +268,7 @@ export function createBenchProber(deps: BenchProberDeps): BenchProber {
       all.push(rtt)
       batch.push(rtt)
       batchPaths.add(path)
-      if (batch.length >= BENCH_UPLOAD_EVERY) flush()
+      if (batch.length >= BENCH_UPLOAD_EVERY) flush(false)
       return rtt
     },
     stats() {
@@ -516,33 +525,39 @@ export function buildL4Upload(
 }
 
 export interface RcL4Uploader {
-  send(batch: BenchBatch, ctx: RcL4UploadContext): void
+  /** `final`: the batch is a run's last, the one its stop flushes (#4664). */
+  send(batch: BenchBatch, ctx: RcL4UploadContext, opts?: { final?: boolean }): void
   sentCount(): number
 }
 
 /** Fire-and-forget, rate-capped, never throws: the FR-22 uploader's rules,
  *  for the same reasons (`rcConnectTimingUpload.ts`). A diagnostic must
- *  never become the incident. */
+ *  never become the incident. Full batches and a run's last batch are capped
+ *  apart (#4664): the full batches before a stop can never take its batch's
+ *  place, and a flapping session still posts a bounded number. */
 export function createL4Uploader(
   deps: {
     fetch?: (input: string, init: RequestInit) => Promise<unknown>
     now?: () => number
     maxPerMinute?: number
+    finalMaxPerMinute?: number
   } = {},
 ): RcL4Uploader {
   const now = deps.now ?? (() => Date.now())
-  const cap = deps.maxPerMinute ?? BENCH_UPLOAD_MAX_PER_MIN
-  const recent: number[] = []
+  // What each kind sent in the last minute, under its own cap.
+  const fulls = { cap: deps.maxPerMinute ?? BENCH_UPLOAD_MAX_PER_MIN, at: [] as number[] }
+  const finals = { cap: deps.finalMaxPerMinute ?? BENCH_UPLOAD_FINAL_MAX_PER_MIN, at: [] as number[] }
   let sent = 0
   return {
-    send(batch, ctx) {
+    send(batch, ctx, opts) {
       try {
         const nowMs = now()
         const body = buildL4Upload(batch, ctx, nowMs)
         if (!body) return
-        while (recent.length > 0 && nowMs - recent[0]! >= 60_000) recent.shift()
-        if (recent.length >= cap) return
-        recent.push(nowMs)
+        const recent = opts?.final ? finals : fulls
+        while (recent.at.length > 0 && nowMs - recent.at[0]! >= 60_000) recent.at.shift()
+        if (recent.at.length >= recent.cap) return
+        recent.at.push(nowMs)
         const init: RequestInit = {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
