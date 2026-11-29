@@ -144,6 +144,7 @@ One server setting with the three levels FR-22 Part 5 uses, and one number for e
 
 This document's anchors are read on the commit its header names, which is older than this code. So this section
 names each item and its file, and the line numbers are in the docs that follow the tree:
+[real-time.md](../real-time.md#the-sockets-an-identity-holds-on-a-pod-fr-162),
 [production-mongo-reads.md](../production-mongo-reads.md#11-the-socket-hours-what-each-identity-held) and
 [deployment.md](../deployment.md).
 
@@ -152,6 +153,13 @@ names each item and its file, and the line numbers are in the docs that follow t
   upgrade to the end of its task, by a permit whose drop takes the count back. A role whose sockets carry work from
   their first frame lets them in at work (`admit_working`): they are counted, they never wait, and no number is
   held against them.
+- **Each socket role takes its permit in its own upgrade function.** A device's in `ws_upgrade_agent`
+  (`crates/modules/fleet/src/socket.rs`), waiting until its hello registers: `handle_agent_socket` calls
+  `Permit::working` there. A person's in `ws_upgrade_user` (`crates/api/src/ws/handler.rs`), a tunnel client's in
+  `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs`) and a relay socket's in `admit`
+  (`crates/modules/network/src/derp.rs`), each at work from its first frame. A permit is taken after the refusals
+  that answer before the upgrade, and it moves into the upgrade's closure, so an upgrade that never completes gives
+  its place back.
 - **No socket is refused, and the one let in is never the one chosen** (`admit`). Over the number, the identity's
   oldest socket with no work yet is the one: ended at `act`, marked at `shadow`. A marked socket stays, and is not
   counted against the number again.

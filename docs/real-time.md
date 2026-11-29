@@ -1098,6 +1098,10 @@ A registration that a rotation ended closes with
   `crates/core/src/ws/writer.rs:31`, `:40`). The page sends its own `ping` every 30 s
   (`ui/src/stores/ws.ts:181`) and dials again 3 s after any close (`:217`). Every
   end of the socket runs its cleanup once (`crates/api/src/ws/handler.rs:334`).
+- Every socket holds a place in its pod's table of sockets, under its identity, from
+  its upgrade to the end of its task. The table is counted and recorded, and it
+  refuses no socket and ends none
+  ([below](#the-sockets-an-identity-holds-on-a-pod-fr-162)).
 
 ### The control socket at a network change (FR-22 Part 5)
 
@@ -1499,3 +1503,61 @@ D="/api/v1/nodes/$N/proxy/logs/pods/roomler-ai_${P}_${U}/roomler2"
 kubectl get --raw "$D/"                  # lists 0.log, 0.log.<ts> and the *.gz files
 kubectl get --raw "$D/0.log.<ts>" | sed -E 's/\x1b\[[0-9;]*m//g' | grep 'remote-control agent WS disconnected'
 ```
+
+### The sockets an identity holds on a pod (FR-162)
+
+A pod keeps one table of the sockets it holds, by identity, for every socket role
+(`SocketBudget`, `crates/core/src/ws/budget.rs:255`). A socket takes its place in the
+table as a **permit** in its upgrade function, and gives the place back when its task
+ends. The first phase of [FR-162](fr/FR-162-socket-budget-per-identity.md) counts and
+records: **the table refuses no socket and ends none.**
+
+| Role | Its upgrade, and where the permit is taken | The identity | Let in | Carries work |
+|---|---|---|---|---|
+| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1574`, `:1674`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:307`) | once its hello registers (`crates/modules/fleet/src/socket.rs:278`) |
+| `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:120`, `:190`) | the signed-in user | at work (`admit_working`, `crates/core/src/ws/budget.rs:318`) | from its first frame |
+| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:2772`, `:2828`) | the tunnel client | at work | from its first frame |
+| `relay` | `admit` (`crates/modules/network/src/derp.rs:327`, `:444`) | the device, as a role of its own | at work | from its first frame |
+
+```mermaid
+stateDiagram-v2
+    [*] --> waiting: a device's upgrade
+    [*] --> working: a person's, a tunnel client's or a relay socket's upgrade
+    waiting --> working: its hello registers
+    waiting --> [*]: its task ends
+    working --> [*]: its task ends
+```
+
+- **A device's relay socket is not one of its control sockets.** It is counted under the
+  same device, as the role `relay`, so the two never add up to one number.
+- **The permit is taken after every refusal that answers before the upgrade.** A
+  credential turned away there takes no place in the table. A socket refused after its
+  upgrade (a removed device's typed goodbye, a revoked tunnel client) holds its place
+  until its task ends.
+- **An upgrade that never completes gives its place back.** The permit moves into the
+  upgrade's closure, and a closure that never runs is dropped with it. Each closure
+  names the permit (`let _permit = permit;`), because a capture the body never names is
+  not moved in at all.
+- **Dropping the permit is the one way out of the table** (`impl Drop for Permit`,
+  `crates/core/src/ws/budget.rs:684`), so every end of a socket's task gives the place
+  back, and none has a line of its own to forget.
+- **A device's socket stops waiting when its hello registers** (`Permit::working`,
+  `crates/core/src/ws/budget.rs:631`). From there the table never chooses it.
+- **Only a device's waiting sockets are held against a number**
+  (`ROOMLER__WS__SOCKET_BUDGET_DEVICE`, 4 by default). In this build the number
+  decides which sockets the record marks, and nothing more: the level never runs above
+  `shadow` (`from_setting`, `crates/core/src/ws/budget.rs:278`, read at
+  `crates/api/src/state.rs:340`).
+- **At `ROOMLER__WS__SOCKET_BUDGET=off` no permit exists.** `admit` answers `None`, and
+  every site carries an `Option`.
+- **Where it shows.** Live, to a platform admin, as `local.sockets` of
+  `GET /api/cluster/status` (`snapshot`, `crates/core/src/ws/budget.rs:439`). Kept, as
+  one `stats_sockets` document per pod and hour
+  ([production-mongo-reads.md](production-mongo-reads.md#11-the-socket-hours-what-each-identity-held)).
+  Both carry counts, and no identity.
+
+Seven integration cells hold it against a real pod (`crates/tests/src/socket_budget_tests.rs`).
+Three of them open real sockets:
+`a_devices_socket_waits_until_its_hello_and_leaves_the_table_with_its_task`,
+`a_persons_a_tunnel_clients_and_the_relays_sockets_are_counted_at_work` and
+`with_the_budget_off_a_real_socket_takes_no_permit`.
