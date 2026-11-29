@@ -6913,8 +6913,8 @@ enum TunnelSweep {
 /// the clock counts the sleep (Windows, #3530), and in turn kept that to one
 /// peer: the order stays. `run` holds the next dial until the wake either way.
 ///
-/// **Every other exit**: the daemon lives on and a dial follows, and a dial
-/// does not wait for a close.
+/// **Every other exit**: the daemon lives on and the next connection follows,
+/// by a dial or on the socket a hand-over opened. Neither waits for a close.
 fn tunnel_sweep_at(exit: ConnExit) -> TunnelSweep {
     match exit {
         ConnExit::Shutdown | ConnExit::Goodbye => TunnelSweep::Waited,
@@ -7721,7 +7721,7 @@ struct Announcer<'a> {
     /// FR-138 — the switch, read once for this connection.
     survive: bool,
     /// FR-22 Part 5 — whether this connection's hello says `ws-handover`
-    /// ([`crate::handover::Handover::says_verb`]), read once at its start.
+    /// ([`crate::handover::Handover::began`]), read once at its start.
     handover: bool,
     /// FR-157 P1 — the screen-worker word this connection says while it holds
     /// no delegate host ([`crate::macos_supervisor::word_without_host`]):

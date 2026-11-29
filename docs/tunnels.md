@@ -1034,9 +1034,9 @@ twice on one socket, then once more past a refusal, then closes it.
 ### A control connection's end closes its tunnel peers off the loop, and waits only where the process may end (FR-22 P5-0)
 
 A WebRTC tunnel peer is welded to the control connection it was offered on: its flows
-signal over that socket. So when the connection ends, by any of its seventeen exits, the
+signal over that socket. So when the connection ends, by any of its eighteen exits, the
 sweep closes every one of them (`close_all_tunnel_peers`,
-`agents/roomlerd/src/signaling.rs:6805`). A QUIC peer is not part of this: its close is
+`agents/roomlerd/src/signaling.rs:6960`). A QUIC peer is not part of this: its close is
 synchronous, and it may be parked instead.
 
 Before FR-22 P5-0 the sweep closed the peers **in turn**, and the loop waited for each,
@@ -1046,15 +1046,15 @@ the device stayed unreachable for up to N × 5 s more than its network required:
 remote-desktop viewer as for everything else that reaches it through its control socket.
 
 Since P5-0 the closes run on tasks of their own, and each exit gets one of three sweeps
-(`TunnelSweep`, `agents/roomlerd/src/signaling.rs:6731`; the rule is `tunnel_sweep_at`,
-`:6764`, a match with no wildcard arm, so an exit added later does not compile until it
+(`TunnelSweep`, `agents/roomlerd/src/signaling.rs:6885`; the rule is `tunnel_sweep_at`,
+`:6918`, a match with no wildcard arm, so an exit added later does not compile until it
 is placed):
 
 | Sweep | Exits | The closes | The loop |
 |---|---|---|---|
 | `Waited` | `Shutdown`, `Goodbye` | all at once, each on a task of its own | waits for all of them together: one budget at most |
 | `InTurn` | `Sleep` | one after the other, on one task | does not wait |
-| `Together` | the other fourteen | all at once, each on a task of its own | does not wait: the dial starts |
+| `Together` | the other fifteen | all at once, each on a task of its own | does not wait: the dial starts, or after a hand-over the next connection |
 
 | | Before P5-0 | Since P5-0 |
 |---|---|---|
@@ -1065,15 +1065,24 @@ is placed):
 
 ```mermaid
 flowchart LR
-    E["a control connection ends<br/>(one of 17 exits)"] --> S["every tunnel peer leaves the map"]
+    E["a control connection ends<br/>(one of 18 exits)"] --> S["every tunnel peer leaves the map"]
     S --> Q{"what may happen next?"}
     Q -- "the process may end:<br/>Shutdown, Goodbye" --> W["all closes at once,<br/>the loop waits: one budget at most"]
     Q -- "the computer may suspend:<br/>Sleep" --> T["one close at a time on one task,<br/>the loop returns at once"]
-    Q -- "a dial follows:<br/>the other 14" --> D["all closes at once,<br/>the loop returns at once: the dial starts"]
+    Q -- "a dial or a hand-over follows:<br/>the other 15" --> D["all closes at once,<br/>the loop returns at once: the next connection starts"]
     W -.-> L["the sweep's line, when the last close ended:<br/>count, exit, took_ms"]
     T -.-> L
     D -.-> L
 ```
+
+**A hand-over** (FR-22 P5b,
+[remote-control.md §12.1.8](remote-control.md#1218-the-control-sockets-hand-over-after-a-network-change-fr-22-part-5))
+ends the connection too, by the exit `handover`, whose sweep is `Together`
+(`agents/roomlerd/src/signaling.rs:6936`). Its WebRTC tunnel peers close at the take
+(`:2838`), although the next connection needs no dial: it starts on the replacement socket
+that is already open. Its QUIC peers are parked for that connection where R3's switch,
+`ROOMLERD_TUNNEL_PEERS_SURVIVE_REATTACH`, is on (`tunnel_peers_survive_enabled`, `:7212`),
+and closed where it is off, its default (`park_survived_quic_peers`, called at `:2839`).
 
 **Why two exits still wait, and where that wait holds.** A shutdown ends the process,
 and so does a goodbye that removes the primary org's install (exit 7). A close left to a
