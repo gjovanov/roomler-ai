@@ -313,8 +313,8 @@ trait Conn {
 }
 
 /// #4657, #4600 — a user connection's read loop. It hands each of the
-/// client's text frames to `conn`, and answers the client's Ping through the
-/// queue. It ends at the client's Close or the stream's end, at a failed
+/// client's text frames to `conn`; the WebSocket library answers a Ping
+/// (#4692). It ends at the client's Close or the stream's end, at a failed
 /// read, at the writer's end, or once `rx_deadline` passes with no frame from
 /// the client. Every end then ends the writer, unless the writer's end was
 /// the end, drops the read half and runs `conn.close` once.
@@ -358,9 +358,9 @@ async fn serve<F, C>(
         };
         match frame {
             Some(Ok(Message::Text(text))) => conn.text(&text).await,
-            Some(Ok(Message::Ping(data))) => {
-                let _ = sender.send(Message::Pong(data));
-            }
+            // The WebSocket library's own Pong answers the Ping. A Pong that
+            // the loop wrote would be a second one.
+            Some(Ok(Message::Ping(_))) => {}
             Some(Ok(Message::Close(_))) | None => break End::Closed,
             Some(Err(e)) => break End::Failed(e.to_string()),
             Some(Ok(_)) => {}
@@ -807,19 +807,35 @@ mod tests {
         assert_eq!(served.log.lock().unwrap().texts.len(), texts);
     }
 
-    /// A client's Ping is answered with a Pong of its data, through the queue.
+    /// A client's Ping puts nothing on the queue: the WebSocket library's own
+    /// Pong answers it. Once the loop has handled the Ping and the text frame
+    /// after it, the next message queued is the first one written.
     #[tokio::test]
-    async fn a_clients_ping_is_answered_through_the_queue() {
+    async fn a_clients_ping_puts_nothing_on_the_queue() {
         let mut served = Served::healthy(HOUR);
 
         let ping = Message::Ping(b"abc".to_vec().into());
         served.client.unbounded_send(Ok(ping)).unwrap();
+        served
+            .client
+            .unbounded_send(Ok(Message::text("{}")))
+            .unwrap();
+        // The loop handles the frames in order: once it has the text, it has
+        // handled the Ping.
+        timeout(SLACK, async {
+            while served.log.lock().unwrap().texts.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the loop handles the text frame");
+        assert_eq!(served.sender.send(Message::text("next")), Queued::Yes);
 
         let frame = timeout(SLACK, served.written.next())
             .await
-            .expect("the Pong is written")
+            .expect("a frame is written")
             .expect("the writer runs");
-        assert_eq!(frame, Message::Pong(b"abc".to_vec().into()));
+        assert_eq!(frame, Message::text("next"));
         served.task.abort();
     }
 

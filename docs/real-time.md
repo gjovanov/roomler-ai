@@ -1095,9 +1095,7 @@ A registration that a rotation ended closes with
   device dials again. At the teardown the writer writes what is queued, within 1 s,
   then ends; a device that does not read is cut at the bound (`socket.rs:1129-1143`).
   The server sends no Ping on this socket: the device's own pings and heartbeats feed
-  its receive deadline, and a socket silent past `rc.ws_rx_deadline_secs` is reaped. A
-  device's Ping is answered by the WebSocket library's own Pong, and the read loop
-  sends none (`socket.rs:1093`).
+  its receive deadline, and a socket silent past `rc.ws_rx_deadline_secs` is reaped.
 - `rc:goodbye` close reasons distinguish *replaced by newer connection* (benign
   restart) from *deleted / policy-rejected* (stop retrying).
 - At a MAJOR network change an agent pings its control link at once and judges it
@@ -1115,6 +1113,10 @@ A registration that a rotation ended closes with
   `crates/core/src/ws/writer.rs:37`, `:46`). The page sends its own `ping` every 30 s
   (`ui/src/stores/ws.ts:181`) and dials again 3 s after any close (`:217`). Every
   end of the socket runs its cleanup once (`crates/api/src/ws/handler.rs:329`).
+- One rule holds on an agent's control socket and on a browser tab's socket: the
+  WebSocket library answers a Ping with one Pong, with the Ping's payload, and neither
+  read loop sends a Pong (#4675, `crates/modules/fleet/src/socket.rs:1093`; #4692,
+  `crates/api/src/ws/handler.rs:363`).
 
 ### The control socket at a network change (FR-22 Part 5)
 
