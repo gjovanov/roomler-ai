@@ -62,6 +62,9 @@ pub const STATS_USAGE_1H: &str = "stats_usage_1h";
 pub const STATS_USAGE_1D: &str = "stats_usage_1d";
 pub const CALL_SESSIONS: &str = "call_sessions";
 pub const STATS_META: &str = "stats_meta";
+/// FR-162 — one document per pod, process and hour: how many sockets each
+/// role's identities held at most. Counts, and no identity.
+pub const STATS_SOCKETS: &str = "stats_sockets";
 
 /// Raw-sample bucket widths (seconds).
 pub const RELAY_BUCKET_SECS: i64 = 30;
@@ -382,6 +385,14 @@ impl StatsDao {
             }},
         )
         .await
+    }
+
+    /// FR-162 — one pod's hour of its socket table, whole. `id` names the
+    /// pod, the process and the hour, so each is written by one process only
+    /// and a second write of the same hour replaces the first.
+    pub async fn put_socket_hour(&self, id: &str, hour: Document) -> DaoResult<()> {
+        self.upsert(STATS_SOCKETS, doc! { "_id": id }, doc! { "$set": hour })
+            .await
     }
 
     /// Presence transition ledger entry. The caller (`note_transition`)

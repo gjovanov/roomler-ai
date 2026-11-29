@@ -105,6 +105,7 @@ pub(crate) fn claiming_connection(
         os: OsKind::Linux,
         dialed_tid: None,
         conn_established_ms: now_ms(),
+        generation: 0,
         tx: reg.tx.clone(),
         resume: AgentResume {
             window_secs: window,
@@ -112,6 +113,7 @@ pub(crate) fn claiming_connection(
             registered_at: Some(reg.registered_at),
             reaped: reg.reaped.clone(),
         },
+        tunnel: Default::default(),
         server_ended: reg.cancel.server_ended(),
     };
     (ctx, reg.rx)

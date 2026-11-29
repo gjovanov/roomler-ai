@@ -36,6 +36,12 @@ pub mod sub_probe;
 // the affinity check, the "say why, then close" refusal); the upgrades
 // themselves live with their owners.
 pub mod upgrade;
+// #4657 — a user connection's one writer, its queue and its send deadline.
+pub mod writer;
+// FR-162 — how many sockets an identity holds on this pod: one table for
+// every role, a permit for each socket.
+pub mod budget;
+pub mod budget_record;
 
 /// The three roles the socket gate admits, as today's `?role=` query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

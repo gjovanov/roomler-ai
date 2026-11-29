@@ -2222,8 +2222,8 @@ pub async fn delete_agent(
     let agent = state.agents.find_live_in_tenant(tid, aid).await?;
 
     // FR-51 — ONE removal sequence, shared with the ephemeral reaper
-    // (overlay release before the row delete before the kick; the ordering
-    // rationale lives on `remove_agent_device`). An EPHEMERAL row is
+    // (overlay release before the row delete, once more after it, then the
+    // kick; the ordering rationale lives on `remove_agent_device`). An EPHEMERAL row is
     // hard-deleted here too — its tombstone would reserve a random,
     // never-reused machine_id forever — while a permanent row tombstones
     // exactly as before.

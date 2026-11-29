@@ -43,7 +43,7 @@ use roomler_ai_remote_control::turn_creds::{
     self, RelayLoadMap, TurnConfig, TurnMap, ice_servers_for_session, pick_region_with_load,
 };
 
-const SERVER_TX_CAPACITY: usize = 64;
+pub(crate) const SERVER_TX_CAPACITY: usize = 64;
 
 // The consent windows (`DEFAULT_CONSENT_TIMEOUT`, `ASYNC_CONSENT_TIMEOUT`,
 // `HOST_PROMPT_TIMEOUT`) live in `roomler_ai_remote_control::consent` — FR-27 moved
@@ -164,7 +164,8 @@ fn rc_overlay_auto_wire(
 /// loop names it on the disconnect line (`by=`), because "the Hub cancelled
 /// it" is several events with different fixes: a second install displacing
 /// the first, an idle nudge re-hashing through the LB, an overlay renumber, a
-/// pod going down, a token rotation (FR-155) ending an earlier generation.
+/// pod going down, a token rotation (FR-155) ending an earlier generation, a
+/// device's removal ending its connection (#4670).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CancelReason {
@@ -181,6 +182,9 @@ pub enum CancelReason {
     /// FR-155 P1b — the device's token rotated, and this connection was
     /// admitted below the new generation ([`Hub::end_below_generation`]).
     Rotated = 5,
+    /// #4670 — the device was removed, and [`REMOVED_CLOSE_WITHIN`] passed
+    /// since its kick ([`Hub::kick_removed_agent`]).
+    Removed = 6,
 }
 
 impl CancelReason {
@@ -192,6 +196,7 @@ impl CancelReason {
             CancelReason::Renumber => "renumber",
             CancelReason::Shutdown => "shutdown",
             CancelReason::Rotated => "rotated",
+            CancelReason::Removed => "removed",
         }
     }
 
@@ -202,6 +207,7 @@ impl CancelReason {
             3 => Some(CancelReason::Renumber),
             4 => Some(CancelReason::Shutdown),
             5 => Some(CancelReason::Rotated),
+            6 => Some(CancelReason::Removed),
             _ => None,
         }
     }
@@ -403,6 +409,12 @@ pub struct ConnectedAgent {
     /// gate counts it) from the registration until the claim is answered,
     /// so a new request cannot slip into a slot a kept session holds.
     pub pending_claims: Vec<ObjectId>,
+    /// FR-158 P2 — the tunnel window THIS connection holds, `Some` only when
+    /// the device advertises `tunnel-resume` on it: the cell its context
+    /// shares ([`roomler_core::TunnelWindow`]), which a scope change sets
+    /// ([`Hub::announce_tunnel_window`]). `None`: the connection could not
+    /// read `rc:agent.tunnel_resume_window`, so it is never sent one.
+    pub tunnel_window: Option<roomler_core::TunnelWindow>,
     /// FR-155 P1b — the token generation this connection was admitted under:
     /// the `gen` claim the agent socket's upgrade checked. A rotation ends the
     /// connections below the generation it makes
@@ -410,20 +422,29 @@ pub struct ConnectedAgent {
     pub generation: u32,
 }
 
+/// #4670 — how long after a removal's kick the removed device's connection
+/// ends: its own cancel then fires with [`CancelReason::Removed`], and its
+/// socket's teardown runs. In that time the pump delivers what the connection
+/// had queued and then the goodbye, and a daemon that reads the goodbye exits
+/// and closes the socket first.
+pub const REMOVED_CLOSE_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// #2267 — what a removal's kick did to the device's connection on this pod
-/// ([`Hub::kick_removed_agent`]).
+/// ([`Hub::kick_removed_agent`]). In every outcome but
+/// [`Self::NotRegistered`], the connection ends within
+/// [`REMOVED_CLOSE_WITHIN`] of the kick (#4670).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KickOutcome {
     /// This pod holds no connection for the device.
     NotRegistered,
     /// Taken out of the hub, and `rc:goodbye AgentDeleted` queued behind
-    /// whatever was queued to it before. The device closes the socket.
+    /// whatever was queued to it before.
     Told,
     /// Taken out of the hub and not told: the caller asked not to (the device
     /// is leaving by itself, or `rc.removal_goodbye` is off).
     NotTold,
     /// Taken out of the hub; the goodbye could not be queued (the channel is
-    /// full or closed). The socket ends as it did before #2267.
+    /// full or closed).
     GoodbyeLost,
 }
 
@@ -952,7 +973,7 @@ impl Hub {
     ///   * `cancel` — `Arc<AgentCancel>` the WS handler `select!`s on so a
     ///     displacement triggers an immediate read-loop exit, NOT a 25 s
     ///     wait for the agent's own keepalive ping to fail.
-    ///   * `rx` — pump source for `pump_server_messages`.
+    ///   * `rx` — what `pump_server_messages` puts on the socket's queue.
     // Eight positional args, all of them distinct facts about the connecting
     // agent that the Hub must hold. Bundling them into a struct would move the
     // "did you pass the right bool?" hazard from the call site to the literal
@@ -1091,6 +1112,9 @@ impl Hub {
             advertises_resume: hello.advertised,
             resume_window,
             pending_claims: claims.clone(),
+            // FR-158 P2 — set right after registration, for this connection
+            // only ([`Hub::set_agent_tunnel_resume`]).
+            tunnel_window: None,
             generation,
         };
         // FR-138 — a row created before this instant belongs to an earlier
@@ -1316,11 +1340,17 @@ impl Hub {
     /// sessions end. Then, when `goodbye`, `rc:goodbye AgentDeleted` is queued
     /// on the connection the entry held. The channel is FIFO and the socket's
     /// handler keeps its own sender, so the pump still delivers what was
-    /// queued before and then the goodbye. The daemon stops
-    /// on it exactly as it does at a refused connection (exit 7), and closes
-    /// the socket itself, so no cancel is needed. Before #2267 the kick ended
-    /// here without the goodbye, and the device kept its socket until
-    /// something else dropped it.
+    /// queued before and then the goodbye. The daemon stops on it exactly as
+    /// it does at a refused connection (exit 7), and closes the socket.
+    ///
+    /// #4670 — told or not, the connection's own cancel fires once
+    /// [`REMOVED_CLOSE_WITHIN`] has passed, with [`CancelReason::Removed`],
+    /// and the socket's teardown runs: it ends the device's tunnel sessions
+    /// and tells their other sides. There `unregister_agent` reads not-ours,
+    /// so the teardown writes no `Offline`, releases no presence and runs no
+    /// overlay leave, as for any connection whose entry another took out. The
+    /// timer holds that connection's cancel and nothing else, so a connection
+    /// the device opens later, with a cancel of its own, is never its to end.
     pub fn kick_removed_agent(&self, agent_id: ObjectId, goodbye: bool) -> KickOutcome {
         let Some((_, entry)) = self.inner.agents.remove(&agent_id) else {
             return KickOutcome::NotRegistered;
@@ -1330,6 +1360,15 @@ impl Hub {
         // from here on, and its teardown, carry an end the server decided.
         entry.cancel.server_ended.set();
         self.end_agent_sessions(agent_id);
+        // The bound starts here, and the goodbye below is queued in this same
+        // call. `notify_one` latches a permit for a loop that is mid-dispatch;
+        // on a connection that already ended, nobody reads it.
+        let cancel = entry.cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(REMOVED_CLOSE_WITHIN).await;
+            cancel.set_reason(CancelReason::Removed);
+            cancel.notify_one();
+        });
         if !goodbye {
             return KickOutcome::NotTold;
         }
@@ -1343,7 +1382,10 @@ impl Hub {
         match entry.tx.try_send(msg) {
             Ok(()) => KickOutcome::Told,
             Err(e) => {
-                warn!(%agent_id, %e, "removed device's goodbye not queued; its socket ends as before #2267");
+                warn!(
+                    %agent_id, %e, within_s = REMOVED_CLOSE_WITHIN.as_secs(),
+                    "removed device's goodbye not queued; its socket ends within the bound"
+                );
                 KickOutcome::GoodbyeLost
             }
         }
@@ -7855,6 +7897,149 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    // ─── #4670: a removal's kick ends the connection it removed ──────────
+
+    /// A connection's three halves as the socket's handler holds them: its
+    /// own sender, its cancel, and the queue the pump reads.
+    type Connection = (ClientTx, Arc<AgentCancel>, mpsc::Receiver<ServerMsg>);
+
+    fn connect(hub: &Hub, agent_id: ObjectId) -> Connection {
+        hub.register_agent(
+            agent_id,
+            ObjectId::new(),
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            false,
+        )
+    }
+
+    /// A connection, kicked so that the kick reads `want`: `Told`, `NotTold`,
+    /// or `GoodbyeLost` with the connection's queue full.
+    fn kicked(hub: &Hub, want: KickOutcome) -> Connection {
+        let agent_id = ObjectId::new();
+        let conn = connect(hub, agent_id);
+        if want == KickOutcome::GoodbyeLost {
+            let mut id = 0;
+            while hub.send_to_agent(agent_id, ServerMsg::Pong { id }).is_ok() {
+                id += 1;
+            }
+        }
+        assert_eq!(
+            hub.kick_removed_agent(agent_id, want != KickOutcome::NotTold),
+            want
+        );
+        conn
+    }
+
+    /// Whether the connection's cancel has fired: a fired one holds a permit,
+    /// which this takes.
+    fn fired(cancel: &AgentCancel) -> bool {
+        use futures::FutureExt;
+        cancel.notified().now_or_never().is_some()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kick_ends_the_removed_connection_once_its_bound_passes() {
+        use crate::socket_end::SocketEnd;
+        let hub = test_hub().await;
+        for want in [
+            KickOutcome::Told,
+            KickOutcome::NotTold,
+            KickOutcome::GoodbyeLost,
+        ] {
+            let (_tx, cancel, _rx) = kicked(&hub, want);
+            tokio::time::sleep(REMOVED_CLOSE_WITHIN - Duration::from_millis(1)).await;
+            assert!(!fired(&cancel), "{want:?}: not before the bound");
+            assert_eq!(cancel.reason(), None, "{want:?}: nothing recorded yet");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            assert!(fired(&cancel), "{want:?}: the cancel fires once it passes");
+            assert_eq!(cancel.reason(), Some(CancelReason::Removed), "{want:?}");
+            assert_eq!(
+                SocketEnd::Cancelled(cancel.reason()).by(),
+                Some("removed"),
+                "{want:?}: the disconnect line names the removal"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kick_that_finds_no_connection_ends_nothing() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        assert_eq!(
+            hub.kick_removed_agent(agent_id, true),
+            KickOutcome::NotRegistered
+        );
+        let (_tx, cancel, _rx) = connect(&hub, agent_id);
+        tokio::time::sleep(REMOVED_CLOSE_WITHIN * 2).await;
+        assert!(!fired(&cancel));
+        assert_eq!(cancel.reason(), None);
+        assert!(hub.is_agent_online(agent_id));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_goodbye_is_queued_before_the_removed_connection_ends() {
+        let hub = test_hub().await;
+        let (_tx, cancel, mut rx) = kicked(&hub, KickOutcome::Told);
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(ServerMsg::Goodbye {
+                    reason: AgentCloseReason::AgentDeleted,
+                    ..
+                })
+            ),
+            "the goodbye is queued at the kick"
+        );
+        assert!(!fired(&cancel), "and the cancel waits out its bound");
+        tokio::time::sleep(REMOVED_CLOSE_WITHIN + Duration::from_millis(1)).await;
+        assert!(fired(&cancel));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kick_ends_only_the_connection_it_removed() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let (_old_tx, old, _old_rx) = connect(&hub, agent_id);
+        assert_eq!(hub.kick_removed_agent(agent_id, true), KickOutcome::Told);
+        // The device enrols again with the same machine: the same agent id,
+        // a new connection.
+        let (_tx, new, _rx) = connect(&hub, agent_id);
+        tokio::time::sleep(REMOVED_CLOSE_WITHIN + Duration::from_millis(1)).await;
+        assert!(fired(&old), "the removed connection ends");
+        assert_eq!(old.reason(), Some(CancelReason::Removed));
+        assert!(!fired(&new), "the new connection is not the kick's to end");
+        assert_eq!(new.reason(), None);
+        assert!(!new.server_ended().get());
+        assert!(hub.is_agent_online(agent_id));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_kick_control_event_ends_the_removed_connection_once_its_bound_passes() {
+        let hub = test_hub().await;
+        for goodbye in [true, false] {
+            let agent_id = ObjectId::new();
+            let (_tx, cancel, _rx) = connect(&hub, agent_id);
+            crate::ctrl::apply_rc_ctrl(
+                &hub,
+                &serde_json::json!({
+                    "class": "rc",
+                    "evt": "kick",
+                    "agent_id": agent_id.to_hex(),
+                    "goodbye": goodbye,
+                }),
+            );
+            assert!(!hub.is_agent_online(agent_id));
+            tokio::time::sleep(REMOVED_CLOSE_WITHIN - Duration::from_millis(1)).await;
+            assert!(!fired(&cancel), "goodbye {goodbye}: not before the bound");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            assert!(fired(&cancel), "goodbye {goodbye}: once it passes");
+            assert_eq!(cancel.reason(), Some(CancelReason::Removed));
+        }
     }
 
     /// FR-132 P1b — the document a test pushes: a managed key at `revision`,

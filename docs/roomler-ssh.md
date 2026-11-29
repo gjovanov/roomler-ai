@@ -270,7 +270,10 @@ account, with no `sftp-server`, or on Windows as a named account or under
 `ROOMLERD_SFTP_AS_USER=0`; any other subsystem; the guards for a session with no
 policy, which authentication never leaves), and the shell of a session whose
 account mode is unusable: unset for a key-list session, above
-`ssh_max_privilege`, or above the SYSTEM service's ceiling.
+`ssh_max_privilege`, or above the SYSTEM service's ceiling. Since #4230 a
+command whose bytes are not UTF-8 is answered this way too, and since #4229 so
+is `sftp` that was accepted and then could not be served
+([Refused after the success](#refused-after-the-success-4229-4230), below).
 
 | # | The device sends | What OpenSSH's client (V_10_6_P2) does with it |
 |---|---|---|
@@ -294,15 +297,10 @@ channel it has closed. When the client's window has no room for the reason, or
 a key exchange is running, russh holds the EOF and the close back behind it.
 Until they go, the handler's `refused` set answers a request on that channel
 with a failure and drops its data, EOF and window changes
-(`Handler::answer_refusal`, [`ssh.rs:2417`](../agents/roomlerd/src/ssh.rs#L2417)).
+(`Handler::answer_refusal`, [`ssh.rs:2614`](../agents/roomlerd/src/ssh.rs#L2614)).
 The log lines are as before: `ssh: refused an unsupported request` with `peer`
 and `request`, and the account-mode shell's
 `ssh: refusing a shell — unusable account mode`.
-
-Left as they were: a command whose bytes are not UTF-8 is answered with a bare
-failure and no reason, so `ssh` exits 255 with `exec request failed on channel
-0`. A refusal made after the request was accepted (consent refused, an account
-that cannot be reached) already sends its reason after the success.
 
 Tested in `ssh::tests`: `unsupported_requests_are_refused_with_a_reason`,
 `sftp_is_refused_when_the_session_resolved_to_no_account`,
@@ -315,24 +313,95 @@ for on that channel are refused, and the data and EOF sent there reach no
 process. `a_shell_refused_for_its_account_mode_takes_nothing_more` does the same
 for the account-mode shell: a second shell, a command and `sftp` are refused.
 
+#### Refused after the success (#4229, #4230)
+
+Two refusals were left out of #4168 and now end the same way.
+
+- **A command whose bytes are not UTF-8** (#4230) is answered by
+  `answer_refusal` like the requests above
+  ([`ssh.rs:2121`](../agents/roomlerd/src/ssh.rs#L2121)): `roomler-ssh: the
+  command is not valid UTF-8, so it was not run: …`, then exit status 1, EOF
+  and close. It is
+  refused rather than converted, because a command with its invalid bytes
+  replaced is not the command that was sent. Before #4230 it got a bare
+  `CHANNEL_FAILURE` with no reason, so `ssh` printed `exec request failed on
+  channel 0` and exited 255. Its log line is as before: `ssh: exec payload is
+  not valid UTF-8 — refused`.
+- **`sftp` that was accepted and then cannot be served** (#4229): the person at
+  the device declined, or nobody answered; the session's account could not be
+  applied to `sftp-server` (`apply_run_as_at_home`); or `sftp-server` did not
+  start. The success has already gone out by then. What follows is the reason
+  as `roomler-ssh: …`, exit status 1, EOF and close
+  (`end_accepted_refusal`,
+  [`ssh.rs:2687`](../agents/roomlerd/src/ssh.rs#L2687)). Before #4229 the
+  device wrote
+  `roomler: …` and closed, with no exit status and no EOF: `sftp` printed the
+  reason and `Connection closed`, and the `ssh` under it exited 255. On Windows
+  the `console_user` spawn (FR-97 P4b) already sent the status, EOF and close
+  after its error, and its reason now starts with `roomler-ssh:` as well. No
+  `sftp-server` runs, and the log lines and activity rows are as before.
+
+`sftp`'s ending goes through the session's handle, sent and awaited by the
+channel's own task (`end_accepted_refusal`), never by a handler (#4620):
+
+- **After the note**: the consent note (`waiting up to 30s for approval at
+  the device…`) goes out on the `Session` with the request's answer, as the
+  handler returns (§ [A consent wait runs in the channel's task](#a-consent-wait-runs-in-the-channels-task-4620)),
+  so the reason, sent later through the handle, arrives after it.
+- **From a task**: russh drains the handle's queue (10 messages) only between
+  handlers, and only while no channel has data waiting on the client's window.
+  A handler that waited on a full queue would wait for good, and so would the
+  whole connection.
+
+So the close can wait in that queue behind another channel's data while the
+channel has no data of its own waiting. Until it goes out, russh still delivers
+what the client sends on the channel. The channel is `taken` (one request per
+channel, #4620), so a request on it is answered with a failure, and the task
+drops the channel's input queue before it sends the reason, so its data reaches
+nothing. `refused` keeps the channels `answer_refusal` closed for as long as
+russh still holds them (their `max_packet_size` is not 0,
+[`ssh.rs:1964`](../agents/roomlerd/src/ssh.rs#L1964)), not for as long as they
+have data waiting.
+
+Tested in `ssh::tests::refusal_ending_tests`, each reading the five messages in
+order and finding no `sftp-server` or command started:
+`sftp_the_person_declines_ends_as_a_refusal` (the note, then the reason),
+`sftp_whose_account_cannot_be_applied_ends_as_a_refusal` (Unix),
+`sftp_whose_server_does_not_start_ends_as_a_refusal`,
+`sftp_as_the_console_user_that_cannot_start_ends_as_a_refusal` (Windows) and
+`a_command_that_is_not_utf8_is_refused_with_a_reason`.
+`a_refused_sftp_channel_takes_nothing_more_while_its_close_waits` holds `sftp`'s
+close in the handle's queue behind a shell's reason, with a client window of 0,
+and opens another channel meanwhile: a command asked for on the `sftp` channel
+is refused, and does not run. It fails without the fix, and it fails with the
+fix and the old rule that kept a channel only while it had data waiting. Since
+#4620 the `taken` mark refuses that command.
+
 ### Several channels on one connection
 
 One connection carries several channels at once (`ControlMaster` sessions, `scp`
 beside a shell, an `-L` forward beside a command), and each channel keeps its own
 state ([`ssh.rs:1032`](../agents/roomlerd/src/ssh.rs#L1032)), found by the id
 russh passes to every callback. `data` feeds the process that channel started and
-no other (`:2111`); a forward's bytes go to its own stream. `channel_eof` ends that
-process's input alone (`:2165`). `window_change_request` resizes that channel's
-terminal, and a channel without one resizes nothing (`:2132`). `pty_request` is
-recorded for that channel (`:2069`): only its own shell starts on it, a shell on a
+no other (`:2296`); a forward's bytes go to its own stream. `channel_eof` ends that
+process's input alone (`:2357`). `window_change_request` resizes that channel's
+terminal, and a channel without one resizes nothing (`:2317`). Since #4620 the
+terminal is a slot shared with the channel's task: a window change while the
+shell waits on the person records the size, and the shell starts at it.
+`pty_request` is
+recorded for that channel (`:2249`): only its own shell starts on it, a shell on a
 channel that asked for no terminal is refused, and a second terminal on one
 connection is a terminal of its own. A channel opened as a forward takes no
 session request: RFC 4254 §6 gives pty-req, shell, exec, subsystem and env to
 session channels, so each of them on a forward is answered with a failure and
-starts nothing (`:1048`, `env_request` at `:2231`). On a refused channel whose
-close waits (above) the `refused` checks run first, so nothing more is recorded
-for it. The state goes when the client closes the channel (`:2187`), or, for a
-channel the server closed itself, at the next channel open (`:1200`; a forward
+starts nothing (`:1053`, `env_request` at `:2428`). A channel takes one shell,
+command or subsystem (RFC 4254 §6.5, #4620): once one is accepted the channel is
+`taken`, and a further `exec`, `shell`, `subsystem` or `pty-req` on it is
+answered with a failure and starts nothing, for the channel's life. Data, EOF,
+window changes and the close never read the mark, since a running shell needs
+them. On a refused channel whose close waits (above) the `refused` checks run
+first, so nothing more is recorded for it. The state goes when the client closes the channel (`:2379`), or, for a
+channel the server closed itself, at the next channel open (`:1245`; a forward
 stays while its splice runs): russh forgets a channel it closed, so the client's
 answering close never reaches the handler. Tested in
 `ssh::tests::channel_scope_tests`.
@@ -400,7 +469,13 @@ since each answer resets the inactivity timer; a connection whose client
 stopped answering stops counting 90 s after its last packet, and still ends at
 that timer. On Windows the stamp is the worker's, on the client's side of the
 carry to the service. `ROOMLERD_LIVE_WORK_PROOF=0` gives both servers no
-keepalive and counts every open connection, as before.
+keepalive and counts every open connection, as before. On Windows the service
+hands the switch it reads to the worker it starts as the person (FR-156 P1c:
+`worker_switches` and `start_handing_on`, `crates/tunnel-core/src/env.rs:325`,
+`:350`, called at the worker's spawn,
+`agents/roomlerd/src/win_service/supervisor.rs:2094-2118`), so the two
+servers agree, and `roomlerd set-service-env-var` sets it for both
+([installation.md](installation.md#an-update-waits-for-live-work-3429)).
 
 ⚠️ russh accepts and **discards** data for a channel the client has closed —
 the pump cannot tell — which is why `channel_close` is wired rather than
@@ -487,7 +562,7 @@ Mechanics worth knowing:
   `agents/roomlerd/src/pty/unix.rs:276`). It marks and never closes, so it
   cannot undo the drop. A one-shot command and a Fleet RPC command
   (`agents/roomlerd/src/exec.rs:2445`) and `sftp-server`
-  (`agents/roomlerd/src/ssh.rs:1338`) sweep the same way. The overlay's TUN
+  (`agents/roomlerd/src/ssh.rs:1526`) sweep the same way. The overlay's TUN
   device is close-on-exec too ([overlay-communication.md](overlay-communication.md)).
 - **The parent must close the slave** after spawning, or reads on the master
   never see EOF and a session whose shell exited would hang forever.
@@ -847,7 +922,8 @@ person by one rule (#3688's `files::seat_of`). Nothing ever stands in for the
 person: not root, not the daemon's own identity, not the person a lookup found
 before. A refusal reaches the caller where every refusal does: the Fleet RPC
 result's `error` (and so `exec_audit`), and `roomler-ssh: …` on the SSH client's
-stderr for a command or a shell, `roomler: …` for `sftp`. macOS reads
+stderr for a command, a shell and `sftp` (`roomler: …` for `sftp` before #4229,
+which also gave it no exit status). macOS reads
 `/dev/console`'s owner off the async worker too since #3853, and the account the
 person's name resolves to is looked up the same way on both
 (§ The account is looked up off the async worker, below).
@@ -918,8 +994,9 @@ on a thread named `console-owner`, `exec::ask_console_owner`,
 [`exec.rs:1018`](../agents/roomlerd/src/exec.rs#L1018), with #3822's
 try-again words when it gives no answer), then looks the person's account up as
 above, so it waits 3 s at most. The refusal reaches the caller where every refusal
-does: the Fleet RPC result's `error` (and `exec_audit`), `roomler-ssh: …` on the SSH
-client's stderr for a command or a shell, and `roomler: …` for `sftp`.
+does: the Fleet RPC result's `error` (and `exec_audit`), and `roomler-ssh: …` on the
+SSH client's stderr for a command, a shell and `sftp` (`roomler: …` for `sftp`
+before #4229).
 
 Tested, with the account database stood in for each test's own tasks:
 `exec::console_lookup_tests::account_database` runs as the runner (rust-agent's
@@ -1361,8 +1438,8 @@ Now the window is the TTL from **arrival**, on the device's monotonic clock:
 
 | side | where | what it does |
 |---|---|---|
-| the device | `record_grant` ([`ssh.rs:3363`](../agents/roomlerd/src/ssh.rs#L3363)) | holds the grant `GRANT_TTL_SECS` (60 s) from the moment it arrives, whatever the timestamp says. It logs the timestamp's reading by its own clock as `server_expiry_in_ms` on `ssh: grant recorded`, and warns when that is already past (`:3395-3404`), so a skewed clock stays visible |
-| the server | `decide` ([`agent_ssh.rs:445`](../crates/modules/network/src/routes/agent_ssh.rs#L445)) | tells the TARGET `expires_at_ms` = mint + 60 s + `DEVICE_EXPIRY_SLACK_SECS` (10 min, [`models.rs:2942`](../crates/remote_control/src/models.rs#L2942)), on `rc:ssh.grant` (`agent_ssh.rs:465`) and in the FR-105 `ssh_pending` row the service claims (`:491`). The caller's copy stays mint + 60 s |
+| the device | `record_grant` ([`ssh.rs:3637`](../agents/roomlerd/src/ssh.rs#L3637)) | holds the grant `GRANT_TTL_SECS` (60 s) from the moment it arrives, whatever the timestamp says. It logs the timestamp's reading by its own clock as `server_expiry_in_ms` on `ssh: grant recorded`, and warns when that is already past (`:3669-3678`), so a skewed clock stays visible |
+| the server | `decide` ([`agent_ssh.rs:445`](../crates/modules/network/src/routes/agent_ssh.rs#L445)) | tells the TARGET `expires_at_ms` = mint + 60 s + `DEVICE_EXPIRY_SLACK_SECS` (10 min, [`models.rs:2965`](../crates/remote_control/src/models.rs#L2965)), on `rc:ssh.grant` (`agent_ssh.rs:465`) and in the FR-105 `ssh_pending` row the service claims (`:491`). The caller's copy stays mint + 60 s |
 
 The slack is for agents released before #3511, which still take
 `min(expires_at_ms − now, 60 s)`. From the server release that carries it they
@@ -1380,7 +1457,7 @@ server's. These bounds hold whatever the device's clock says:
 
 1. **FR-83.** The caller is told where to dial only once the target's
    `rc:ssh.grant_ack` is back, within `GRANT_ACK_TIMEOUT_SECS` (10 s,
-   `models.rs:2954`). Later than that the answer is `grant_unconfirmed`
+   `models.rs:2977`). Later than that the answer is `grant_unconfirmed`
    (`agent_ssh.rs:599`), never an address.
 2. **FR-105.** The SYSTEM service can claim a via-service grant only before
    `claim_by`, mint + 10 s on the server's clock (`agent_ssh.rs:496`; the claim
@@ -1389,12 +1466,12 @@ server's. These bounds hold whatever the device's clock says:
    session (`agents/roomler-cli/src/sshcmd.rs:46`) and drops it on any refusal
    (`:59-61`), so a grant that lands late admits a key nobody holds.
 4. **A queued grant dies with its connection.** It waits on the connection's
-   own queue (`crates/modules/fleet/src/hub.rs:3343`), so a reconnect drops it,
+   own queue (`crates/modules/fleet/src/hub.rs:3385`), so a reconnect drops it,
    and a connection that hears nothing for 80 s (`WS_RX_DEADLINE`,
-   `agents/roomlerd/src/signaling.rs:67`, checked at `:2452`) reconnects. On a
+   `agents/roomlerd/src/signaling.rs:67`, checked at `:2602`) reconnects. On a
    live connection a grant cannot be recorded much later than that.
 5. **The table.** Single use, 16 pending at most
-   (`agents/roomlerd/src/ssh.rs:3297`), and no window longer than 60 s from
+   (`agents/roomlerd/src/ssh.rs:3571`), and no window longer than 60 s from
    arrival. A copy of a grant gets no window at all: it is refused while its
    id is pending and for ten minutes after the id left the table (#3558, next
    section).
@@ -1405,7 +1482,7 @@ One case is left: a caller of the HTTP route who keeps a reusable key after a
 could then be redeemed up to about 165 s after mint, instead of 60 s. That
 matters only if the caller's authorization was revoked in between, and a
 redeemed session already outlives a revocation for its `session_secs` (12 h at
-most, `MAX_SESSION_SECS`, `models.rs:2958`). #3511 records that decision.
+most, `MAX_SESSION_SECS`, `models.rs:2981`). #3511 records that decision.
 
 | | server before #3511 | server with #3511 |
 |---|---|---|
@@ -1424,16 +1501,16 @@ table exists for: a captured key must not open a second session.
 
 Now a process honours a grant id at most once. `record_grant` checks the id
 after its prune and before the table changes
-([`ssh.rs:3422-3432`](../agents/roomlerd/src/ssh.rs#L3422)), and a copy is
+([`ssh.rs:3696-3706`](../agents/roomlerd/src/ssh.rs#L3696)), and a copy is
 never recorded, so the first copy keeps its entry, its window and its
 acknowledgement:
 
 | What became of the first copy | A copy is refused | Where the id is remembered |
 |---|---|---|
 | pending: in the table, waiting for its connection | while it stays pending, then as below | the table itself refuses it |
-| redeemed by a connection | for ten minutes after the redemption | `take_grant_for` ([`ssh.rs:3484`](../agents/roomlerd/src/ssh.rs#L3484)) |
-| expired unredeemed: its 60 s ran out | for ten minutes after the prune that found it expired: a grant that timed out is burned too | `prune` ([`ssh.rs:3463`](../agents/roomlerd/src/ssh.rs#L3463)) |
-| dropped from a full table (16 pending) | for ten minutes after the drop | `record_grant` ([`ssh.rs:3443`](../agents/roomlerd/src/ssh.rs#L3443)) |
+| redeemed by a connection | for ten minutes after the redemption | `take_grant_for` ([`ssh.rs:3758`](../agents/roomlerd/src/ssh.rs#L3758)) |
+| expired unredeemed: its 60 s ran out | for ten minutes after the prune that found it expired: a grant that timed out is burned too | `prune` ([`ssh.rs:3737`](../agents/roomlerd/src/ssh.rs#L3737)) |
+| dropped from a full table (16 pending) | for ten minutes after the drop | `record_grant` ([`ssh.rs:3717`](../agents/roomlerd/src/ssh.rs#L3717)) |
 
 `record_grant`, in order:
 
@@ -1452,17 +1529,17 @@ flowchart TD
 ```
 
 - **The horizon**, `GRANT_ID_HORIZON`
-  ([`ssh.rs:3511`](../agents/roomlerd/src/ssh.rs#L3511)): ten minutes, ten
+  ([`ssh.rs:3785`](../agents/roomlerd/src/ssh.rs#L3785)): ten minutes, ten
   windows of `GRANT_TTL_SECS`, counted from the moment the id left the table.
   While the grant is pending the table itself refuses a copy, so an id is
   refused for its whole window and ten minutes after: at least the window, by
   construction.
 - **The bound**, `MAX_REMEMBERED_GRANTS`
-  ([`ssh.rs:3520`](../agents/roomlerd/src/ssh.rs#L3520)): 256 ids, the oldest
+  ([`ssh.rs:3794`](../agents/roomlerd/src/ssh.rs#L3794)): 256 ids, the oldest
   forgotten first, a few KiB. The server mints one grant per session asked for,
   so 256 inside ten minutes is a scripted loop, not a person. The pending table
   keeps its own bound of 16.
-- **The memory**, `SPENT` ([`ssh.rs:3601`](../agents/roomlerd/src/ssh.rs#L3601)),
+- **The memory**, `SPENT` ([`ssh.rs:3875`](../agents/roomlerd/src/ssh.rs#L3875)),
   is locked only while the pending table is held, and always after it: one lock
   order, and no moment at which a grant has left the table and its id is not
   yet remembered.
@@ -1470,12 +1547,12 @@ flowchart TD
   at a restart. The memory belongs to the process, as the table does.
 
 **The refusal** is `invalid` (`SshGrantRefusal::Invalid`,
-[`ssh.rs:3334`](../agents/roomlerd/src/ssh.rs#L3334)), which the caller hears
+[`ssh.rs:3608`](../agents/roomlerd/src/ssh.rs#L3608)), which the caller hears
 as `grant_refused`. The wire gets no new value, so every server release reads
 it. It is not `other`, a reason this build would not know, and not `expired`,
 which #3511 retired. The worker logs it as it logs any refusal of
 `record_grant`, `rc:ssh.grant rejected` with the grant id
-([`signaling.rs:6290`](../agents/roomlerd/src/signaling.rs#L6290)), and the
+([`signaling.rs:6520`](../agents/roomlerd/src/signaling.rs#L6520)), and the
 error names the case: "a grant id is honoured at most once, and its first copy
 was redeemed" (or is still pending, expired unredeemed, or was dropped from a
 full table).
@@ -1485,8 +1562,8 @@ differently so that it does:
 
 | Path | A copy is | Why the first copy's answer stands |
 |---|---|---|
-| the worker's own table | refused, `invalid` | One loop records and acknowledges each grant in order (`handle_server_msg`, [`signaling.rs:3405`](../agents/roomlerd/src/signaling.rs#L3405)), and its answers leave on one queue ([`signaling.rs:2839`](../agents/roomlerd/src/signaling.rs#L2839)). The server reads one socket's frames in order ([`socket.rs:607-630`](../crates/modules/fleet/src/socket.rs#L607)), and the first answer removes the caller's wait ([`ssh_grant_acks.rs:108-120`](../crates/modules/network/src/ssh_grant_acks.rs#L108)). The copy's refusal finds no wait, and the server logs `ssh: grant ack with no waiter` at debug ([`agent_socket.rs:141-155`](../crates/modules/network/src/agent_socket.rs#L141)) |
-| the SYSTEM service (FR-105) | dropped by the worker: no second ring and no acknowledgement, only a warning, `rc:ssh.grant already handed to the SYSTEM service (or refused); this copy is dropped, no ack` ([`signaling.rs:6190-6199`](../agents/roomlerd/src/signaling.rs#L6190)) | Here a refusal could undo the first copy. The service's claim is single use ([`ssh_pending.rs:44-68`](../crates/services/src/dao/ssh_pending.rs#L44)), so a copy's ring ends in a 404 ([`agent_ssh.rs:1263-1290`](../crates/modules/network/src/routes/agent_ssh.rs#L1263)), which the worker would answer as a refusal. The first copy's claim can land on a server instance other than the one holding the caller's wait. That wait reads the claim from the shared row every 400 ms, and until then it still takes a worker's refusal ([`ssh_grant_acks.rs:115`](../crates/modules/network/src/ssh_grant_acks.rs#L115)): its refusal arm would deny the caller ([`agent_ssh.rs:545-566`](../crates/modules/network/src/routes/agent_ssh.rs#L545)) while the service holds the grant. So the worker remembers each via-service id at first sight, before any outcome (`first_sight_via_service`, [`ssh.rs:3629`](../agents/roomlerd/src/ssh.rs#L3629)), in a memory of its own with the same horizon and bound, never the table's. A grant the worker refused is as dead as one the service took, and its first refusal already answered |
+| the worker's own table | refused, `invalid` | One loop records and acknowledges each grant in order (`handle_server_msg`, [`signaling.rs:3625`](../agents/roomlerd/src/signaling.rs#L3625)), and its answers leave on one queue ([`signaling.rs:3058`](../agents/roomlerd/src/signaling.rs#L3058)). The server reads one socket's frames in order ([`socket.rs:673-696`](../crates/modules/fleet/src/socket.rs#L673)), and the first answer removes the caller's wait ([`ssh_grant_acks.rs:108-120`](../crates/modules/network/src/ssh_grant_acks.rs#L108)). The copy's refusal finds no wait, and the server logs `ssh: grant ack with no waiter` at debug ([`agent_socket.rs:154-168`](../crates/modules/network/src/agent_socket.rs#L154)) |
+| the SYSTEM service (FR-105) | dropped by the worker: no second ring and no acknowledgement, only a warning, `rc:ssh.grant already handed to the SYSTEM service (or refused); this copy is dropped, no ack` ([`signaling.rs:6420-6429`](../agents/roomlerd/src/signaling.rs#L6420)) | Here a refusal could undo the first copy. The service's claim is single use ([`ssh_pending.rs:44-68`](../crates/services/src/dao/ssh_pending.rs#L44)), so a copy's ring ends in a 404 ([`agent_ssh.rs:1263-1290`](../crates/modules/network/src/routes/agent_ssh.rs#L1263)), which the worker would answer as a refusal. The first copy's claim can land on a server instance other than the one holding the caller's wait. That wait reads the claim from the shared row every 400 ms, and until then it still takes a worker's refusal ([`ssh_grant_acks.rs:115`](../crates/modules/network/src/ssh_grant_acks.rs#L115)): its refusal arm would deny the caller ([`agent_ssh.rs:545-566`](../crates/modules/network/src/routes/agent_ssh.rs#L545)) while the service holds the grant. So the worker remembers each via-service id at first sight, before any outcome (`first_sight_via_service`, [`ssh.rs:3903`](../agents/roomlerd/src/ssh.rs#L3903)), in a memory of its own with the same horizon and bound, never the table's. A grant the worker refused is as dead as one the service took, and its first refusal already answered |
 
 Left as they are:
 
@@ -1536,7 +1613,9 @@ roomler-ssh: waiting up to 30s for approval at the device…
 ```
 
 Without that line a policy of `prompt` is indistinguishable from a 30-second
-hang. Denial and timeout both refuse with their own reason and exit 1.
+hang. Denial and timeout both refuse with their own reason and exit 1. Since
+#4620 the line leaves with the request's answer, and the wait runs in the
+channel's own task (§ [A consent wait runs in the channel's task](#a-consent-wait-runs-in-the-channels-task-4620)).
 
 A channel that joins a question already standing for its grant (below) waits
 only for what is left of that question's window, and is told so:
@@ -1564,7 +1643,7 @@ global, `consent::set_shared`, whose absence the server had to treat as a
 denial; "no broker ⇒ deny" is now unrepresentable rather than documented.)
 
 ⚠️ **Armed before it is shown (#3442).** The device registers the question with
-the broker first (`ask_here`, [`ssh.rs:2661`](../agents/roomlerd/src/ssh.rs#L2661)), then puts it up: the native panel, the
+the broker first (`ask_here`, [`ssh.rs:2940`](../agents/roomlerd/src/ssh.rs#L2940)), then puts it up: the native panel, the
 `.pending` marker the companion and `roomlerd consent --list` read, a companion
 it may have to start (up to 3 s), a notification. An answer counts from the
 moment anything shows the question. Until #3442 the question was armed last,
@@ -1572,12 +1651,12 @@ so an answer given while the surfaces went up was refused ("no active prompt"),
 and the native panel went down with it, leaving the question asking with
 nothing on the screen. The window still runs from the show: the prompt starts
 its clock at its first look. A screen-control request and `rc:rpc.exec` arm
-first the same way ([`signaling.rs:4419`](../agents/roomlerd/src/signaling.rs#L4419), [`:5984`](../agents/roomlerd/src/signaling.rs#L5984)), as the recording question does
+first the same way ([`signaling.rs:4642`](../agents/roomlerd/src/signaling.rs#L4642), [`:6214`](../agents/roomlerd/src/signaling.rs#L6214)), as the recording question does
 (`docs/recording.md` §10).
 
 **One question per grant and activity, each under an id of its own (#3442,
-[`ssh.rs:2527`](../agents/roomlerd/src/ssh.rs#L2527)).** Channels of one session can ask at once: a command waits in a
-task of its own, so a second channel can ask while the first waits. A channel
+[`ssh.rs:2801`](../agents/roomlerd/src/ssh.rs#L2801)).** Channels of one session can ask at once: each request waits in a
+task of its own (#4620), so a second channel can ask while the first waits. A channel
 that asks what a question already standing for its grant asks (the same
 activity: "run a command", "open an interactive shell", "transfer files over
 SFTP") waits on that question, and one answer settles every channel waiting on
@@ -1585,7 +1664,7 @@ it. A different activity is a different question: the question names the
 activity (FR-27), so an Allow given for a command never opens a shell. Each
 question is filed under a fresh object id, never the grant's, and the daemon
 logs the two side by side. A channel that joins a standing question logs that
-question's id ([`ssh.rs:2545`](../agents/roomlerd/src/ssh.rs#L2545)), and the answer's line carries the grant ([`:2758`](../agents/roomlerd/src/ssh.rs#L2758)), so a
+question's id ([`ssh.rs:2819`](../agents/roomlerd/src/ssh.rs#L2819)), and the answer's line carries the grant ([`:3037`](../agents/roomlerd/src/ssh.rs#L3037)), so a
 joiner is matched to the answer it took by id, not by timing.
 
 **One Allow settles every channel of the grant that asks about the same
@@ -1601,19 +1680,21 @@ the grant's identity.
 | different activities | two questions, two ids, each answered on its own | the same withdrawal; and on a desktop notification, which is dismissed by id, the older question's end took down the newer one's |
 
 A grant is single-use, so every question under it belongs to one connection.
-The question stands while any channel waits on it (a shared future): one
-channel closing does not withdraw it from the others. It comes off the table
-when it is answered, or when the last channel waiting on it goes. A channel
-that asks in the instant between the person's answer and the question coming
-off the table gets that answer. It is the same caller asking about the same
-activity, so the person could not have told the two channels apart.
+The question runs its window whoever waits on it (#4620): a task of its own
+drives the shared future to the answer or the window's end, so one channel
+closing does not withdraw it from the others, and the last one going does not
+either. Its teardown (the panel and the marker taken down) stays in its one
+place. It comes off the table when it is answered. A channel that asks in the
+instant between the person's answer and the question coming off the table gets
+that answer. It is the same caller asking about the same activity, so the
+person could not have told the two channels apart.
 
-⚠️ **A channel's wait outlives its connection.** russh awaits the handler
-inside the connection's read loop and never aborts the session's task, and a
-command waits in a task of its own. So the last waiter going is, in practice,
-the daemon shutting down: a question runs until it is answered or its window
-ends, even after its connection died, and an Allow given then still starts
-what was asked (#3465).
+**A channel's wait ends with its channel (#4620).** Until #4620 a wait outlived
+its connection, and an Allow given after the client had gone still started
+`sftp-server` or the shell (#3465); a command waited on, and then did not start.
+Now the channel's close or the connection's end stops the
+channel's wait, and nothing starts; the question still runs its window. See
+[A consent wait runs in the channel's task](#a-consent-wait-runs-in-the-channels-task-4620).
 
 The SYSTEM service (FR-105) coalesces before it relays, and the relayed
 question carries its own id, which the worker checks is an object id
@@ -1644,6 +1725,133 @@ and they exist as the break-glass route for when the control plane is the broken
 thing. Gating them on a prompt would remove the emergency path exactly when it
 is needed. The device owner already consented by listing the key and setting
 `ssh_account_mode`.
+
+### A consent wait runs in the channel's task (#4620)
+
+russh 0.62.7 awaits a server handler inline in the connection's read loop, and
+drains the session handle's queue (10 messages) only between handlers. Until
+#4620 `sftp` and a shell on a terminal waited on the person inside their
+handler, and each wait cost the whole connection:
+
+| | before #4620 | now |
+|---|---|---|
+| the note (`waiting up to 30s…`) | queued on the handle behind the wait: the client read it, and the request's answer, only after the person answered | written on the `Session` behind the answer: both leave as the handler returns |
+| the connection's other channels | not read for up to the 30 s window: no channel opened, no data moved | keep moving |
+| the client leaving during the wait | not read either: an Allow given afterwards still started `sftp-server` or the shell (#3465) | the channel's close or the connection's end stops the wait, and nothing starts |
+| a command (`exec`) | waited in a task of its own, through the question's window after its client had left | asked and waited on the way `sftp` and a shell are |
+
+```mermaid
+sequenceDiagram
+    participant C as client
+    participant L as russh read loop
+    participant H as request handler
+    participant T as channel task
+    participant P as person at the device
+    C->>L: subsystem sftp / shell / exec
+    L->>H: the request
+    H->>P: the question (ask_now)
+    H-->>C: success, then the note (Session)
+    H->>T: spawn (input queue, abort)
+    Note over L: reads on: other channels, data, the close
+    P-->>T: Allow, No, or the window ends
+    T->>T: the abort fired? then nothing starts
+    T-->>C: the process's output, or the refusal (handle)
+```
+
+**The split.** Each request that may ask the person returns from its handler
+at once, whether the session asks or not:
+
+| request | the handler | the channel's task |
+|---|---|---|
+| `subsystem sftp` (`start_sftp_session`, [`ssh.rs:1309`](../agents/roomlerd/src/ssh.rs#L1309)) | the gates and every refusal before the answer, as before; the success; the question and its note (`ask_now`, [`:2656`](../agents/roomlerd/src/ssh.rs#L2656)); the channel's input queue, abort and `taken` mark (`accept_request`, [`:1276`](../agents/roomlerd/src/ssh.rs#L1276)) | `serve_sftp` ([`:1479`](../agents/roomlerd/src/ssh.rs#L1479)): the verdict, raced with the abort; the refusal ending; `apply_run_as_at_home` and the spawn, or the Windows console-user spawn; the pumps |
+| `shell` on a terminal (`start_pty_session`, [`:1401`](../agents/roomlerd/src/ssh.rs#L1401)) | the same, plus the terminal slot | `serve_pty` ([`:1724`](../agents/roomlerd/src/ssh.rs#L1724)): the verdict, raced with the abort; the refusal ending; the terminal's spawn at the slot's size; the pumps |
+| `exec` (`exec_request`, [`:2097`](../agents/roomlerd/src/ssh.rs#L2097)) | the same | `run_exec` ([`:3124`](../agents/roomlerd/src/ssh.rs#L3124)): the verdict, raced with the abort, then the run as before |
+
+**Nothing runs or reads before the grant**, and a reader sees it in the code
+and in the log:
+
+- the process is spawned only in the task, after `Ok` from the question and a
+  second look at the abort (`the_persons_verdict`,
+  [`ssh.rs:2726`](../agents/roomlerd/src/ssh.rs#L2726));
+- the channel's input queue (64 chunks) is registered before the wait, and its
+  receiving half reaches a process only after an Allow; a refusal, a timeout or
+  a client gone drops it unread;
+- the channel is `taken`, so no other shell, command or subsystem starts on it
+  meanwhile;
+- `ssh: sftp session started`, `ssh: interactive session started` and
+  `exec: streaming command` never follow a refusal, a timeout or a client gone.
+
+**A client that leaves during the wait.** The channel's close
+(`channel_close`) or the connection's end (the handler's `Drop`) fires the
+channel's abort. The task logs `ssh: the channel closed while it waited on the
+person at the device — nothing starts`, and sends and starts nothing. The
+question runs its window anyway: a task of its own drives it, so its answer is
+logged and its panel and marker come down as before. An Allow given then starts
+nothing and writes no start line. The records are the ones a refused request
+leaves: for `sftp` and a shell the request's activity row, written at the request
+as before (a command's row is written after its run, so a command that never ran
+has none, as before), the consent answer's log line, and the session's open and
+close rows. A command already did not start then (FR-89's look at the abort after
+the answer); what changed for it is that its wait now ends at the close, not at
+the question's end.
+
+**What a handler still awaits.** No handler awaits a send on the session's
+handle:
+
+| await in a handler | why it never waits on the handle |
+|---|---|
+| `ChannelOpenHandle::accept` / `reject` | an unbounded priority sender: it never waits |
+| `data`'s send to the channel's own input queue ([`ssh.rs:2307`](../agents/roomlerd/src/ssh.rs#L2307)) | not the handle; it waits only while the channel's 64 chunks are full (below) |
+| `channel_open_direct_tcpip`'s `TcpStream::connect` | not the handle; a forward to an unreachable host holds the connection for the connect's timeout (#4641) |
+
+The tasks' own sends (a refusal ending, the pumps) wait on the handle's
+bounded queue in the task, never in the read loop, and end when the session
+ends: its receiver drops, and every pending send returns at once.
+
+⚠️ **The residual: more than 64 chunks before the grant.** russh 0.62.7 refills
+every window itself, so there is no per-channel flow control to hold the client
+with. The 65th chunk sent before the grant makes `data` wait, and the
+connection then waits for the grant, as every connection did for every wait
+before #4620. It holds only the connection of the client that sent the flood,
+and never longer than before. A shell or `sftp` sends a few chunks at most
+before its answer; `ssh node 'cat > f' < big` can reach it.
+
+**One request per channel.** RFC 4254 §6.5 gives a channel one shell, command
+or subsystem. The handler that accepts one marks the channel `taken`
+(`ChannelState::taken`, [`ssh.rs:1063`](../agents/roomlerd/src/ssh.rs#L1063)),
+for the channel's life, and `exec_request`, `shell_request`,
+`subsystem_request` and `pty_request` answer a further one with a failure.
+Nothing else reads the mark: data, EOF, window changes and the close keep
+reaching what runs on the channel. It is the one change a client can see, and
+only when it asks twice on one channel. Before it, a second `exec` was answered
+with a success and started a second command whose abort replaced the first's,
+so the channel's close no longer ended the first, which then outlived its
+channel and its connection.
+
+**A window change during the wait** is recorded in the channel's terminal slot
+(`TerminalSlot`, [`ssh.rs:1077`](../agents/roomlerd/src/ssh.rs#L1077)), and the
+shell starts at that size. ⚠️ The slot's lock is never held across the
+terminal's spawn, a blocking call or an `.await`: `window_change_request` takes
+it inside the read loop, so a spawn under it would hold the connection behind
+the spawn, the stall this removes.
+
+Tested in `ssh::tests::consent_wait_tests`, loopback only, with the person
+played through the broker. Each RED test failed on master and passes with the
+fix, and each guard passed on master and must keep passing:
+
+| test | on master | holds |
+|---|---|---|
+| `sftp_reads_the_waits_note_while_the_question_stands`, `a_shell_reads_the_waits_note_while_the_question_stands` | RED: nothing within 5 s (a shell: the terminal's answer only) | the answers, then the note, while the question stands |
+| `a_command_reads_the_waits_note_while_the_question_stands` | guard | the same for a command |
+| `another_channel_moves_while_sftp_waits`, `another_channel_moves_while_a_shell_waits` | RED: the second channel's open stalls | another channel opens and is answered during the wait |
+| `another_channel_moves_while_a_command_waits` | guard | the same beside a command |
+| `an_allow_after_sftps_client_left_starts_nothing`, `an_allow_after_a_shells_client_left_starts_nothing` | RED: the late Allow starts `sftp-server` or the shell | the client drops during the wait, the server logs the stop, and a late Allow starts nothing |
+| `an_allow_after_a_commands_client_left_starts_nothing` | RED: no stop before the question's end | the same for a command |
+| `a_second_command_on_a_running_channel_is_refused` | RED: answered with a success, and run | a second `exec` on a channel is refused and runs nothing |
+| `the_first_command_ends_at_the_channels_close` | RED: the first command left its mark after the close | the close ends the channel's command |
+| `what_sftp_sends_during_the_wait_reaches_sftp_server`, `what_is_typed_during_the_wait_reaches_the_shell`, `what_a_command_is_sent_during_the_wait_reaches_it` | guard | what is sent during the wait reaches the process after the Allow |
+| `a_resize_during_the_wait_is_the_shells_size` | guard | a window change during the wait is the shell's size |
+| `nothing_more_starts_on_a_channel_whose_sftp_waits`, `nothing_more_starts_on_a_channel_whose_shell_waits` | not run (the requests were not read during the wait) | a command, `sftp`, a terminal and a shell asked on a waiting channel are refused, and the command does not run |
 
 ### Host-key verification, not TOFU (P6a — shipped)
 
@@ -1814,7 +2022,7 @@ channel — SFTP is binary and injected text corrupts a transfer. It is one
 `ssh: sftp-server stderr` line a session, written when the child closes its
 stderr, with the text as ONE escaped field, `msg="…"`: its first 4 KiB, and
 `cut_bytes` counting the rest (#3890, `SftpStderr`,
-`agents/roomlerd/src/ssh.rs:2345`). A line break or a control character in
+`agents/roomlerd/src/ssh.rs:2542`). A line break or a control character in
 it, or in a path it quotes from the client, stays inside that line. Up to 0.4.222
 the text was logged as it came, and on Windows one line per chunk.
 
@@ -2075,9 +2283,9 @@ stay, each for a reason that outlives it:
 
 | What stays | Why | Where | It may go when |
 |---|---|---|---|
-| `ssh_ticket` on `ClientMsg::SshRequest`, parse-only, sent by no build | a 0.4.199 agent still sends it, and `ClientMsg` ignores a field it does not know: dropped from the wire, a ticketed request would parse as the device owner's own | `crates/remote_control/src/signaling.rs:858` | no agent at 0.4.199 or older is left (FR-137 D8) |
+| `ssh_ticket` on `ClientMsg::SshRequest`, parse-only, sent by no build | a 0.4.199 agent still sends it, and `ClientMsg` ignores a field it does not know: dropped from the wire, a ticketed request would parse as the device owner's own | `crates/remote_control/src/signaling.rs:891` | no agent at 0.4.199 or older is left (FR-137 D8) |
 | a request that carries one is refused `TicketRefused` and audited, never served as the owner's | the same | bound to a refused caller at `crates/modules/network/src/agent_arms.rs:193`, refused at `crates/modules/network/src/routes/agent_ssh.rs:348`, and recorded by `dispatch` like any refusal | with the field |
-| `SshDenyReason::{TicketRefused, SessionNotAllowed, TargetTooOld}` (`ticket_refused`, `session_not_allowed`, `target_too_old`) | `ssh_audit` keeps its rows for 90 days and the enum is strict, with no `#[serde(other)]`: one unknown word fails a whole listing. No build writes the last two now | `crates/remote_control/src/models.rs:5545-5555` | 90 days after P1's roll of 2026-11-04, so 2027-02-02 at the earliest (FR-137 D7); `ticket_refused` goes with the field |
+| `SshDenyReason::{TicketRefused, SessionNotAllowed, TargetTooOld}` (`ticket_refused`, `session_not_allowed`, `target_too_old`) | `ssh_audit` keeps its rows for 90 days and the enum is strict, with no `#[serde(other)]`: one unknown word fails a whole listing. No build writes the last two now | `crates/remote_control/src/models.rs:5696-5706` | 90 days after P1's roll of 2026-11-04, so 2027-02-02 at the earliest (FR-137 D7); `ticket_refused` goes with the field |
 
 A 0.4.199 SYSTEM service also still claims its grants with `one_command=true`.
 `claim_service_grant` reads no query, so the word is ignored
@@ -2087,7 +2295,7 @@ A 0.4.199 SYSTEM service also still claims its grants with `one_command=true`.
 `a_ticketed_ssh_request_is_refused_and_audited`
 (`crates/tests/src/parked_wire_tests.rs:43`), `ssh_audit_rows_written_before_p2_list`
 (`:118`) and `ssh_audit_rows_written_before_p2_still_load`
-(`crates/remote_control/src/models.rs:9646`) lock it. The other surfaces FR-90
+(`crates/remote_control/src/models.rs:9797`) lock it. The other surfaces FR-90
 left reserved are listed in
 [retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137).
 

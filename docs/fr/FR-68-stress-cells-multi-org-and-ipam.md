@@ -69,7 +69,7 @@ to **approved subnet routes**.
 
 - **The decoder pin.** No test feeds a P5d netmap *containing* `cidrs` into a pre-P5d
   decoder. `a_pre_p5d_netmap_still_decodes_and_carries_no_block_list`
-  (`crates/remote_control/src/signaling.rs:7315`) only tests old-server → new-decoder.
+  (`crates/remote_control/src/signaling.rs:7381`) only tests old-server → new-decoder.
   Copy `agent-v0.4.42`'s `OverlayNetworkInfo` verbatim as a local struct and decode a real
   grown-org netmap into it.
 - **Cross-tenant carve racing a grow.** `allocate`'s `DuplicateKey` arm
@@ -79,7 +79,7 @@ to **approved subnet routes**.
   no-op, and the joiner is refused `AddressSpaceExhausted`.
 - **Renumber-after-grow `seq` collision.** The renumber route
   (`crates/api/src/routes/overlay_block.rs:538-552`) uses the **singular**
-  `find_assigned_for_network` and stamps `seq: 0`; `crates/db/src/indexes.rs:408` is a
+  `find_assigned_for_network` and stamps `seq: 0`; `crates/db/src/indexes.rs:417` is a
   plain, non-unique `{network_id, seq}`. A tie on the sort key silently re-points every
   ordinal above it — the exact failure `seq` exists to prevent.
 - **The one-way door.** `ensure_indexes(db, false)` after a network holds two assigned

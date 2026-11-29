@@ -437,10 +437,21 @@ async fn admit(
     // FR-155 P1d — the registration is judged again under what the upgrade
     // admitted.
     let generation = claims.generation;
+    // FR-162 — counted from here to the end of the socket's task, under the
+    // device's id as its own role: a device's relay socket is not one of its
+    // control sockets. It carries work from its first frame. An upgrade that
+    // never completes drops the permit with the closure below.
+    let permit = state
+        .core
+        .socket_budget
+        .admit_working(roomler_core::ws::budget::Role::Relay, agent_id);
     ws.max_message_size(roomler_core::ws::upgrade::MAX_WS_MESSAGE_BYTES)
         .max_frame_size(roomler_core::ws::upgrade::MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| {
-            handle_derp_socket(state, socket, agent_id, tenant_id, generation)
+        .on_upgrade(move |socket| async move {
+            // Named, so the task owns it to its end: a capture the body never
+            // names is not moved in at all.
+            let _permit = permit;
+            handle_derp_socket(state, socket, agent_id, tenant_id, generation).await
         })
 }
 /// FR-40 P2 — the org's retired-key mode and, unless it is `off`, the ledger
@@ -487,8 +498,9 @@ async fn retired_key_at_derp(
 /// time from the read to the admit to stay inside the floor.
 const REGISTRATION_READ_SECS: u64 = 10;
 
-/// FR-155 P1d — what the registration's read of the row found.
-enum RegistrationGeneration {
+/// FR-155 P1d — what the registration's read of the row found. P1e: the DERP
+/// ticket arm reads it too (`crate::agent_arms::handle_derp_ticket_request`).
+pub(crate) enum RegistrationGeneration {
     /// The upgrade's checks pass on the row as the primary holds it.
     Admit,
     /// Removed, quarantined, or of another generation: refused, with the
@@ -502,7 +514,7 @@ enum RegistrationGeneration {
 /// row as the primary holds it, in the upgrade's order: `refusal_reason`,
 /// then `generation_refusal`. Fails closed, as the upgrade does: a row that
 /// cannot be read within [`REGISTRATION_READ_SECS`] refuses.
-async fn registration_generation(
+pub(crate) async fn registration_generation(
     state: &NetworkState,
     tenant_id: ObjectId,
     agent_id: ObjectId,
