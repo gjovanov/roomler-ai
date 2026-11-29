@@ -3933,19 +3933,27 @@ flowchart TD
   connection, and no flow. Each process reads the switch from its own
   environment. On Linux it goes in `/etc/default/roomlerd`, the system unit's
   `EnvironmentFile` (`agents/roomlerd/packaging/linux/roomlerd.service:47`),
-  or in a drop-in of the per-user `roomler.service`. On macOS it goes in each
-  half's own launchd plist, under `EnvironmentVariables`, since each half
-  reads its own: the root daemon's
+  or in a drop-in of the per-user `roomler.service`. On the default two-row
+  Mac, whose person's half is the LaunchAgent, it goes in each half's own
+  launchd plist, under `EnvironmentVariables`, since each half reads its own:
+  the root daemon's
   (`agents/roomlerd/packaging/macos/com.roomler.daemon.plist:77`) and the
   person's LaunchAgent's
-  (`agents/roomlerd/packaging/macos/com.roomler.agent.plist:53`). A package
-  update writes both plists anew
+  (`agents/roomlerd/packaging/macos/com.roomler.agent.plist:53`). On a
+  supervised Mac (`macos_supervise_gui_worker = true`: a one-row Mac, and a
+  supervised two-row Mac, whose package removes the LaunchAgent,
+  `agents/roomlerd/packaging/macos/postinstall:390-391`) the root daemon's
+  plist is enough: its worker starts through `sudo`, which drops the root's
+  environment, so the supervisor hands the switch the root reads to that
+  worker ([FR-156 P1d](fr/FR-156-update-never-cuts-live-work-by-surprise.md#kill-switches),
+  `worker_env_args`, `agents/roomlerd/src/macos_supervisor.rs:478`). A
+  package update writes the plists anew
   (`agents/roomlerd/packaging/macos/postinstall:433`, `:628`), so set it again
   after one. On Windows `roomlerd set-service-env-var` and `restart-service`
   set it for the `Roomler` service and for its worker: a SystemContext worker
   inherits the service's environment, and one started as the person is handed
   the switch ([FR-156 P1c](fr/FR-156-update-never-cuts-live-work-by-surprise.md#kill-switches),
-  `worker_switches`, `crates/tunnel-core/src/env.rs:323`), so the 2223 server
+  `worker_switches`, `crates/tunnel-core/src/env.rs:325`), so the 2223 server
   and the worker's count agree. If the worker cannot be started with it, it
   is started without it, and the service's log says so in a WARN that names
   FR-156 P1c. A machine-wide value reaches the service and a SystemContext

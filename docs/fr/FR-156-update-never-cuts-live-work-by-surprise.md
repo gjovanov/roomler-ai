@@ -1,8 +1,9 @@
 # FR-156: An update never cuts live work by surprise
 
-**Issue:** [#4491](https://github.com/gjovanov/roomler-ai/issues/4491) · **Status:** P1 built ([#4523](https://github.com/gjovanov/roomler-ai/pull/4523)), not yet
-field-verified; P1b–P5 not built. D1 and D5 are ruled (Decisions 9 and 10); D2–D4 and D6–D9 are open, each with a
-proposal.
+**Issue:** [#4491](https://github.com/gjovanov/roomler-ai/issues/4491) · **Status:** P1 and P1c built
+([#4523](https://github.com/gjovanov/roomler-ai/pull/4523), [#4588](https://github.com/gjovanov/roomler-ai/pull/4588)),
+and P1d in this pull request, none yet field-verified; P1b and P2–P5 not built. D1 and D5 are ruled (Decisions 9 and
+10); D2–D4 and D6–D10 are open, each with a proposal.
 **From:** the issue's design, and the operator's rulings of 2026-11-27 on
 [#3429](https://github.com/gjovanov/roomler-ai/issues/3429#issuecomment-7214879318) (the push, the notice, the rejoin)
 and [#4469](https://github.com/gjovanov/roomler-ai/issues/4469#issuecomment-7214882225) (fix the count, in P1). Where
@@ -396,6 +397,13 @@ reaches the service and a SystemContext worker only after a reboot. The person's
 where the service reads none, since a value the service reads is the one handed on. A start that hands the switches
 on and fails is followed by today's start, with a WARN that says so (`start_handing_on`).
 
+On a Mac whose root daemon supervises the person's worker (`macos_supervise_gui_worker`: every one-row Mac, and a
+supervised two-row Mac, whose package removes the person's LaunchAgent), the worker starts through `sudo`, whose
+`env_reset` drops the root's environment. The root hands it the same list the same way (P1d): `worker_env_args` adds
+the `worker_switches` of the root's own reads after the session knobs it forwards. So the root's plist is enough
+there. The default two-row Mac, whose person's half is that LaunchAgent, still sets each switch in each half's own
+plist.
+
 ### Security
 
 | A local user or a party tries to | They get |
@@ -441,6 +449,11 @@ GREEN. The wire pins arrive with the types, and each kill-switch cell is green o
 | P1c-9 | tunnel-core `env::with_nothing_to_hand_on_the_worker_is_started_as_before` (off Windows) | with nothing to hand on, the plain start alone |
 | P1c-10 | tunnel-core `env::the_switches_handed_on_include_p1s` (off Windows) | the switches handed on name P1's by its constant, `liveness::SWITCH` |
 | P1c-11 | `win_service::supervisor::crash_sweep::every_worker_start_asks_for_the_sweep_first` (Windows CI) | both of the person's spawn calls follow the crash sweep, and every place each spawn call is written is checked, not only its first |
+| P1d-1 | `macos_supervisor::the_roots_live_work_switch_read_off_reaches_the_worker_off` (Linux, macOS and Windows CI) | a Mac's root that reads the switch as any off word hands the worker it supervises `ROOMLERD_LIVE_WORK_PROOF=0` among its `env` arguments |
+| P1d-2 | `macos_supervisor::any_other_value_of_the_roots_switch_reaches_the_worker_on` (Linux, macOS and Windows CI) | any other value, an empty one too, is handed on as `1` |
+| P1d-3 | `macos_supervisor::with_no_switch_read_the_worker_is_handed_the_forwarded_knobs_alone` (Linux, macOS and Windows CI) | a root that reads no switch, every host today, hands its worker exactly the forwarded session knobs it reads, in `WORKER_ENV_FORWARD`'s order, as before |
+| P1d-4 | `macos_supervisor::every_live_work_switch_the_root_reads_reaches_the_worker_once` (Linux, macOS and Windows CI) | each switch of `LIVE_WORK_SWITCHES` the root reads gives exactly one entry, after the forwarded knobs, so a switch P2–P4 add reaches the worker with no change to the cell |
+| P1d-5 | `macos_supervisor::no_live_work_switch_is_also_a_forwarded_knob` (Linux, macOS and Windows CI) | no suffix is on both `LIVE_WORK_SWITCHES` and `WORKER_ENV_FORWARD`, so no switch is handed on twice |
 | W1 | `updater::a_push_with_nothing_live_installs_at_once` | `Busy::IDLE`: install, no notice |
 | W2 | `updater::a_push_waits_for_live_work_and_installs_when_it_ends` | a session: wait, a look in 60 s; the next look idle: install |
 | W3 | `updater::a_push_at_its_deadline_notices_then_installs` | a session at the deadline: the notice arm, then the install 60 s later, with the warning |
@@ -515,7 +528,8 @@ rule.
 | P0 | this spec and its row in `docs/fr/README.md` | none | this pull request |
 | P1 | proven liveness: the keepalives and the read stamp, the connections' registry and its window; the flows' stamps, the process-wide list and the SOCKS front's counting copy; `Busy.tunnel_flows`, `LiveWorkInfo.tunnel_flows` and the helper's mapping; S1–S4, T1–T3, B1, U1, H1, L1 | `ROOMLERD_LIVE_WORK_PROOF=0` | merged 2026-11-28 ([#4523](https://github.com/gjovanov/roomler-ai/pull/4523), `05c2e6fdf`), not yet field-verified |
 | P1b | D4: #4457's hold retired or kept, once F1 is GREEN on Windows and Linux | the hold's own code, kept until then | — |
-| P1c | the Windows service hands the live-work switch it reads to the worker it starts as the person, and starts it as before if that fails; P1c-1–P1c-11 | the old binary (no switch of its own) | PR [#4588](https://github.com/gjovanov/roomler-ai/pull/4588) |
+| P1c | the Windows service hands the live-work switch it reads to the worker it starts as the person, and starts it as before if that fails; P1c-1–P1c-11 | the old binary (no switch of its own) | merged 2026-11-29 ([#4588](https://github.com/gjovanov/roomler-ai/pull/4588), `edaf8a422`), not yet field-verified |
+| P1d | a one-row Mac's supervised worker, and a supervised two-row Mac's, is handed the FR-156 switches its root reads, from the one list P1c added; P1d-1–P1d-5 | the old binary (the worker reads the default) | this pull request |
 | P2 | the push's deadline: the wire, the daemon's push arm, the wedge rule on every path and the cap, the Mac helper's deadline rule, the server's routes and the row's report, the dashboard; W1–W14 | `ROOMLERD_UPDATE_DEADLINE=0`; `rc.update_wait` | — |
 | P3 | the notice and the update end: the arm, the viewer's countdown and its retry rule, the host's surfaces, SSH's line and disconnect with the Windows carry's frame, the Mac's verb, the hub's `update` limit and its announcement; N1–N8 | `ROOMLERD_UPDATE_NOTICE=0`; `rc.update_end` | — |
 | P4 | the rejoin: the viewer's pause and `continues`, the server's admission, the device's record and consent as D3 decides, the audit's link, the maximum length; R1–R4 | `ROOMLERD_UPDATE_REJOIN=0`; `rc.update_rejoin` | — |
@@ -524,10 +538,10 @@ rule.
 ## Acceptance criteria
 
 - [ ] **AC1** (P1 unit cells, each RED on master first): S1, S2 and T1, with B1, H1 and U1, are RED on the seam and
-  GREEN after it, and P1c-1, P1c-3 and P1c-4 RED on the seam (WSL), GREEN after, as P1c-7 and P1c-8 are on phase B's
-  seam (WSL). An SSH connection whose client stops answering keepalives stops counting within the window; an idle
-  SSH connection whose client answers keeps counting; a tunnel flow with bytes in the window counts, and an idle one
-  does not.
+  GREEN after it; P1c-1 and P1c-4 are RED on phase A's seam and P1c-7 and P1c-8 on phase B's (WSL), each GREEN
+  after; and P1d-1, P1d-2 and P1d-4 are RED on P1d's seam (WSL) and GREEN after. An SSH connection whose client stops
+  answering keepalives stops counting within the window; an idle SSH connection whose client answers keeps counting;
+  a tunnel flow with bytes in the window counts, and an idle one does not.
 - [ ] **AC2** (P1 field, Windows and Linux): F1 and F1b. F1's RED, the hold taken, is read on the release before P1.
   On the candidate the update installs at the first look after the move's window, and #4457's hold is never taken;
   with a session that is still live, the update keeps waiting.
