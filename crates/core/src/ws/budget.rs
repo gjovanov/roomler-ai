@@ -40,8 +40,8 @@ use serde::Serialize;
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
-/// How far the budget goes on this pod.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How far the budget goes on this pod, in order: `Off < Shadow < Act`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     /// No permit is taken and nothing is counted: the code path of a build
     /// without this table.
@@ -253,17 +253,26 @@ impl SocketBudget {
         }))
     }
 
-    /// From the setting's word. A word that names no level is `off`, and
-    /// this says so once.
-    pub fn from_word(word: &str) -> Self {
-        let level = Level::named(word).unwrap_or_else(|| {
+    /// From the setting's word, and never above `at_most`, the most this
+    /// build's sockets do: a level they could not act on would mark sockets
+    /// as ended that nothing closes. A word that names no level is `off`.
+    /// Both cases are said once, here.
+    pub fn from_setting(word: &str, at_most: Level) -> Self {
+        let named = Level::named(word).unwrap_or_else(|| {
             warn!(
                 word,
                 "ws.socket_budget names no level (off, shadow, act): the socket budget is off"
             );
             Level::Off
         });
-        Self::new(level)
+        if named > at_most {
+            warn!(
+                asked = named.word(),
+                runs_at = at_most.word(),
+                "ws.socket_budget asks for more than this build's sockets do"
+            );
+        }
+        Self::new(named.min(at_most))
     }
 
     pub fn level(&self) -> Level {
@@ -664,7 +673,24 @@ mod tests {
         }
         for word in ["", "on", "enforce", "true", "1"] {
             assert_eq!(Level::named(word), None, "{word:?}");
-            assert_eq!(SocketBudget::from_word(word).level(), Level::Off);
+            assert_eq!(
+                SocketBudget::from_setting(word, Level::Act).level(),
+                Level::Off
+            );
+        }
+    }
+
+    #[test]
+    fn a_setting_never_runs_above_what_the_build_does() {
+        for (word, at_most, runs_at) in [
+            ("act", Level::Act, Level::Act),
+            ("act", Level::Shadow, Level::Shadow),
+            ("shadow", Level::Act, Level::Shadow),
+            ("off", Level::Shadow, Level::Off),
+            ("act", Level::Off, Level::Off),
+        ] {
+            let budget = SocketBudget::from_setting(word, at_most);
+            assert_eq!(budget.level(), runs_at, "{word} capped at {at_most:?}");
         }
     }
 
