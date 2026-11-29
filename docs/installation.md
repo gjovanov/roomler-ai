@@ -787,7 +787,7 @@ serving its zip. One wizard, four roles:
 |---|---|---|
 | **Daemon — system** | perMachine MSI + SystemContext enabled | SCM service `Roomler` (LocalSystem) — controls lock screen, UAC, pre-logon |
 | **Daemon — per user** | perUser MSI | the account's own Scheduled Task, `Roomler-<SID>` ([one per account](#two-accounts-on-one-machine-a-task-each-3801)), at logon (limited), with no window: [what the task runs](#what-the-per-user-scheduled-task-runs-3292) |
-| **Daemon — machine (attended)** | perMachine MSI | SCM service, no SystemContext. Its worker runs only as the person signed in at the **console**: an RDP session never gets one, and while nobody is signed in there the service runs with no worker and the device shows offline (`agents/roomlerd/src/win_service/supervisor.rs:826` spawns in the console session, `:2142` idles without a user token). A server reached only over RDP wants **Daemon — system** |
+| **Daemon — machine (attended)** | perMachine MSI | SCM service, no SystemContext. Its worker runs only as the person signed in at the **console**: an RDP session never gets one, and while nobody is signed in there the service runs with no worker and the device shows offline (`agents/roomlerd/src/win_service/supervisor.rs:826` spawns in the console session, `:2165` idles without a user token). A server reached only over RDP wants **Daemon — system** |
 | **Tunnel client** | CLI archive + PATH entry | on demand |
 
 Details worth knowing:
@@ -1845,7 +1845,7 @@ flowchart LR
 ```
 
 The service host starts the SystemContext worker with `CREATE_NO_WINDOW` and passes it
-no standard handles (`agents/roomlerd/src/win_service/supervisor.rs:353`). So the
+no standard handles (`agents/roomlerd/src/system_context/winlogon_token.rs:434-435`). So the
 worker's stdout and stderr are a console with no window, served by a `conhost.exe` of its
 own at Normal priority, and nobody reads it. Until #3438 every log line went there first.
 The console layer sat ahead of the file layer, so the file got a line only once the
@@ -3930,7 +3930,28 @@ flowchart TD
   `CLOCK_BOOTTIME`, macOS `CLOCK_MONOTONIC`, Windows `QueryPerformanceCounter`),
   so a laptop that slept an hour does not read its last packet as recent.
   `ROOMLERD_LIVE_WORK_PROOF=0` counts as before FR-156: every open SSH
-  connection, and no flow. A Fleet RPC command for as long as
+  connection, and no flow. Each process reads the switch from its own
+  environment. On Linux it goes in `/etc/default/roomlerd`, the system unit's
+  `EnvironmentFile` (`agents/roomlerd/packaging/linux/roomlerd.service:47`),
+  or in a drop-in of the per-user `roomler.service`. On macOS it goes in each
+  half's own launchd plist, under `EnvironmentVariables`, since each half
+  reads its own: the root daemon's
+  (`agents/roomlerd/packaging/macos/com.roomler.daemon.plist:77`) and the
+  person's LaunchAgent's
+  (`agents/roomlerd/packaging/macos/com.roomler.agent.plist:53`). A package
+  update writes both plists anew
+  (`agents/roomlerd/packaging/macos/postinstall:433`, `:628`), so set it again
+  after one. On Windows `roomlerd set-service-env-var` and `restart-service`
+  set it for the `Roomler` service and for its worker: a SystemContext worker
+  inherits the service's environment, and one started as the person is handed
+  the switch ([FR-156 P1c](fr/FR-156-update-never-cuts-live-work-by-surprise.md#kill-switches),
+  `worker_switches`, `crates/tunnel-core/src/env.rs:323`), so the 2223 server
+  and the worker's count agree. If the worker cannot be started with it, it
+  is started without it, and the service's log says so in a WARN that names
+  FR-156 P1c. A machine-wide value reaches the service and a SystemContext
+  worker only after a reboot; the person's worker reads one at its next start
+  where the service reads none, since a value the service reads is the one
+  handed on. A Fleet RPC command for as long as
   it runs, 5 min at most, counted by the exec engine for each run
   (`agents/roomlerd/src/exec.rs:2350`); a command an SSH session runs
   belongs to that connection and is not counted twice. On a Windows device
