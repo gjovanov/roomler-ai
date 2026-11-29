@@ -802,6 +802,24 @@ pub struct OrgStatus {
     pub token_expires_at: Option<i64>,
 }
 
+/// FR-155 P3 — where one enrollment's credentials stand against the re-key
+/// root's daemon carries after a one-row conversion.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Credentials {
+    /// Nothing is left to do: no re-key is recorded for the enrollment, or
+    /// its new credentials are in root's file.
+    Current,
+    /// Recorded, or asked for, and not in root's file yet.
+    RekeyPending,
+    /// The server answered the request 401.
+    RekeyRefused,
+    /// A word this reader does not know: a newer daemon's. A daemon never
+    /// produces it.
+    #[serde(other)]
+    Unknown,
+}
+
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
