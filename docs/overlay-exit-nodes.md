@@ -254,7 +254,7 @@ shows on the admin row and in `roomler status`, where the probe's reason does.
 The field rides `rc:overlay.join` (`crates/remote_control/src/signaling.rs:1716`),
 is stored on the node's row as sent (`crates/remote_control/src/models.rs:7626`;
 the rehydrate `$unset`s it for a join that states nothing,
-`crates/services/src/dao/overlay_node.rs:362`), and reaches every client in its
+`crates/services/src/dao/overlay_node.rs:384`), and reaches every client in its
 netmap peer (`crates/remote_control/src/signaling.rs:4108`, `to_netmap_peer`
 `crates/modules/network/src/overlay.rs:3223`). Absent stays absent on every
 hop: never `null`, never read as `false`.

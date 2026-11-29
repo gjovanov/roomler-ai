@@ -752,5 +752,5 @@ and counts what it would have done before it can move anything.
   the first is still registered is what every reconnect after a half-open socket is today. It is
   asked for its say (above), and to read an unused probe's close as the expected end it is.
   Since P5a it also ends a control socket that has said no hello for 120 s (`HELLO_WAIT`,
-  `crates/modules/fleet/src/socket.rs:1708`): a hand-over probe whose path went
+  `crates/modules/fleet/src/socket.rs:1709`): a hand-over probe whose path went
   away before its close frame was read is one, and it says nothing more.

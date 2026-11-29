@@ -158,9 +158,9 @@ Signalling always rides the control WebSocket (`rc:tunnel.*`,
 [real-time.md](real-time.md)). The server relays a device's exit-side frames (flow
 accepts, rejects and closes, the SDP answer, ICE, QUIC-ready, terminate) to a
 session's client only for the sessions that device serves as their exit: every arm
-of `relay_tunnel_msg_from_agent` (`crates/modules/network/src/agent_arms.rs:454`)
-asks `serves_as_exit` (`:368`) first, and a frame for a session another device
-serves is dropped and counted (`:420`).
+of `relay_tunnel_msg_from_agent` (`crates/modules/network/src/agent_arms.rs:481`)
+asks `serves_as_exit` (`:395`) first, and a frame for a session another device
+serves is dropped and counted (`:447`).
 
 Flow bytes ride one of the negotiated transports:
 
@@ -1213,7 +1213,7 @@ it ends itself, and no other:
 |---|---|---|
 | a tunnel-client connection the server ends: the connection loop tells the exit at once, and the client is told after it | `true` | `exit_end` (`crates/modules/network/src/tunnel.rs:1763`), from the end-signal arm of `handle_tunnel_client_socket` (`:244`); `signal_end` (`:1777`) sets the flag first and waits for that arm at most 5 s (`END_TOLD_WITHIN`, `:104`) |
 | that client's ack, relayed, and the connection's teardown | `true` | `Originator::exit_terminate` (`crates/modules/network/src/tunnel.rs:630`), which reads `Originator::server_ended` |
-| an agent connection the server ends itself: `Hub::kick_removed_agent` sets the connection's `ServerEnded` (`crates/modules/fleet/src/hub.rs:1331`), which `AgentCtx::server_ended` shares (`crates/core/src/agent_socket.rs:72`); the agent's relays from then on, and its teardown | `true` | `relay_tunnel_client_msg_from_agent` (`crates/modules/network/src/tunnel.rs:2057`), `teardown_agent_originated_sessions` (`:2285`) |
+| an agent connection the server ends itself: `Hub::kick_removed_agent` sets the connection's `ServerEnded` (`crates/modules/fleet/src/hub.rs:1331`), which `AgentCtx::server_ended` shares (`crates/core/src/agent_socket.rs:76`); the agent's relays from then on, and its teardown | `true` | `relay_tunnel_client_msg_from_agent` (`crates/modules/network/src/tunnel.rs:2057`), `teardown_agent_originated_sessions` (`:2285`) |
 | every other relay and teardown: a socket that drops, a roll, a replacement | `false` | the same sites |
 | a push to a client (`terminate_agent_sessions_now`, the relays in `agent_arms.rs`) | `false` | `crates/modules/network/src/tunnel.rs:2383`, `crates/modules/network/src/agent_arms.rs` |
 
@@ -2070,7 +2070,7 @@ Ping of its own every 30 s from its writer, whatever its reader is doing.
   deadline is the read loop's, which takes no lock, so a write stuck on a silent
   client never keeps its socket alive. A Ping sent from the read loop would wait on
   that lock: that trap is why the agent socket's server sends no Ping at all
-  (`crates/modules/fleet/src/socket.rs:558-567`). Here the Ping has its own task, on
+  (`crates/modules/fleet/src/socket.rs:559-568`). Here the Ping has its own task, on
   the write side.
 - ⚠️ **A frame that has arrived wins.** The `select!` is `biased` with the deadline
   last, so a client whose frames waited while a handler ran is not ended for the wait.
