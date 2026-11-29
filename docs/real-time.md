@@ -1014,6 +1014,20 @@ UDP-blocked:
   ticket travels like the JWT: `Authorization: Bearer <ticket>`, or `?ticket=` from
   an older daemon, with the same precedence and the same challenge
   ([scripts/relay-pop/README.md](../scripts/relay-pop/README.md#the-admission-ticket-and-the-access-log-3656)).
+  - **Each control connection asks for its ticket once (#4569).** The first
+    `rc:relay.regions` list on a connection that names a regional relay asks for
+    an admission ticket, whatever ticket the org loop's slot already holds, and no
+    later list on that connection asks again (`DerpTicketConn::on_regions`,
+    `agents/roomlerd/src/relay_probe.rs:176`, from the arm at
+    `agents/roomlerd/src/signaling.rs:5305`). The arm that takes the reply fills the
+    slot, which the regional dialer reads at each connect attempt
+    (`agents/roomlerd/src/derp.rs:366`), and schedules the ticket's renewal on the same
+    connection, at about 90 % of its remaining validity
+    (`agents/roomlerd/src/signaling.rs:5347`, `relay_probe.rs:193`).
+    The renewal ends with its connection, so a later connection's ask never waits on
+    it. So while a daemon is connected it holds a regional relay ticket that has not
+    ended, after any number of reconnects, and the tickets minted stay about one per
+    connection, plus the renewals.
 
 **A token rotation (FR-155 P1d).** While the agent token rotation is on, the central
 relay admits a registration only at the device's current token generation, and a
