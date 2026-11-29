@@ -18,7 +18,7 @@ fleet, and what the watch itself costs (measured, FR-65 AC1).
 | | |
 |---|---|
 | Verdict + bookkeeping | `encode::stall` (`agents/roomlerd/src/encode/stall.rs`) — a pure module on the **default** feature set, so `cargo test -p roomlerd --lib` covers it although the pump is behind `ffmpeg-encoder` |
-| The pump's sites | `peer.rs:7060` (the watch), `:7072` (the one phase list), `:7544` (the pass boundary), `:10479` (the heartbeat's rebase) |
+| The pump's sites | `peer.rs:7060` (the watch), `:7072` (the one phase list), `:7544` (the pass boundary), `:10494` (the heartbeat's rebase) |
 | Kill switch | `pump_stall_watch` / `ROOMLERD_PUMP_STALL_WATCH=0` (`encode/mod.rs:564`), restart required |
 | The bar | `pump_stall_warn_ms` / `ROOMLERD_PUMP_STALL_WARN_MS`, default 100 (`encode/mod.rs:652`) |
 | Its own cost | `roomlerd stall-watch-cost` (`stall.rs:593`, §8) |
@@ -79,7 +79,7 @@ eleven exist only for the watch and cost nothing when it is off.
 | `close` | dropping an encoder — which **joins its thread** (`peer.rs:7585`, `:7871`, `:9221`, `:9353`) | yes | no | 2026-10-30 |
 | `recapture` | rebuilding the capturer: a flip's reopen, the error arm's backoff + reopen (`peer.rs:7851`, `:8584`) | yes | no | 2026-10-30 |
 | `poll` | an empty poll's 2 ms sleep, or the yield while the display is held (`peer.rs:8419`, `:8564`) | yes | no | 2026-10-30 |
-| `heartbeat` | the heartbeat block itself (`peer.rs:10106`) | yes | no | 2026-10-30 |
+| `heartbeat` | the heartbeat block itself (`peer.rs:10118`) | yes | no | 2026-10-30 |
 
 ⚠️ **`apply` is timed inside `swap`, `gate` and `send` on three paths** (a
 background adoption, a backpressure decrease, an overflow decrease), so on those
@@ -146,7 +146,7 @@ counted as work, its encoder open as nothing, and the pass went to `other`.
 🔑 A pass longer than the heartbeat interval **always** holds a heartbeat — the
 long pass is what makes it due — so the rule was blind to exactly the stalls
 worth finding. `PassWatch::rebase` (`stall.rs:523`) carries what the open pass
-had accrued and moves its mark past the reset (`peer.rs:10479`). The census that
+had accrued and moves its mark past the reset (`peer.rs:10494`). The census that
 found it is §6.
 
 ### 3.2 The governor reads a total that never resets (fixed 2026-10-30)

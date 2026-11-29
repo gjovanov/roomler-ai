@@ -110,7 +110,7 @@ flowchart TB
 
 The heartbeat carries the tally as `evidence_rejected=[agent-stalled,
 transit-stalled, stall-shadow, carrier-changed, opening, keyframe-burst]` (`Rejections`,
-`evidence.rs:219`; printed at `peer.rs:10296` for the FFmpeg pump and `:5446` for
+`evidence.rs:219`; printed at `peer.rs:10308` for the FFmpeg pump and `:5446` for
 VP9's) — one field where T1b, T2 and
 T2b each had their own counter. `opening` was appended (P2b-8) and then
 `keyframe-burst` (P2b-13), so the earlier positions keep their meaning for a
@@ -177,7 +177,7 @@ a permanent stall, and a stall never lowers the floor it is measured against.
 **The heartbeat.** `pipe_state` is the last window's verdict, `pipe_states` the
 session's windows per verdict as `[unknown, clear, overproduced,
 transit-stalled, viewer-late]`, and `pipe_gap_stalls` the subset of the
-transit-stalled count that came from the gap rule (`peer.rs:10310`–`:10320` for
+transit-stalled count that came from the gap rule (`peer.rs:10322`–`:10332` for
 the FFmpeg pump; `:5444`–`:5454` for VP9's, whose transit share is an upper
 bound because that pump hands its split no send wait: it prints one since FR-148,
 and its split still takes none). Three rules for reading them:
@@ -388,7 +388,7 @@ entry at all, so the entry stands until a session measures or carries a hold, or
 
 The heartbeat carries `pipe_measured` (what a stall is judged against),
 `readings_refuted`, and `link_unoffered`, a subset of `link_stats`' congested count: a
-link loop gone quiet with this climbing is rule (b) (`peer.rs:5459`, `:10329`).
+link loop gone quiet with this climbing is rule (b) (`peer.rs:5459`, `:10341`).
 
 ### The ceiling learner (FR-35 P1) — growth above the nominal
 
@@ -1297,7 +1297,7 @@ that lost nothing and on a scroll spending 14 times the shadow's target.
 
 So the report also compares the shadow with what was actually sent. `bytes_written` is
 the send task's running total of whole frames the transport took (`peer.rs:7484`,
-`:4392`), on both heartbeats (`peer.rs:10262`, `:5419`):
+`:4392`), on both heartbeats (`peer.rs:10274`, `:5419`):
 
 ```mermaid
 flowchart LR
@@ -1315,7 +1315,7 @@ flowchart LR
 |---|---|---|
 | `spent > shadow`, clean window | the shadow would have capped spending the path was carrying | that the picture needed those bits. Every FFmpeg backend but NVENC anchors `bit_rate = maxrate` (`ffmpeg/encoder.rs:1887-1896`), so a high target can also draw spend, which is why the report splits by encoder. A small excess can be overshoot, hence the "by > 25 %" column |
 | `spent ≤ shadow` | the window's average fit | that no burst inside the window was capped |
-| the encoder's demand | `spent` bounds it from below | nothing bounds it from above: the heartbeat has no maxrate field (`peer.rs:10148-10163`), and a new field cannot help a read of logs already written |
+| the encoder's demand | `spent` bounds it from below | nothing bounds it from above: the heartbeat has no maxrate field (`peer.rs:10160-10175`), and a new field cannot help a read of logs already written |
 
 The live cap cannot hide a bite: while `shadow < live`, a window capped by live spends
 about live, which is over the shadow. Elevated windows are kept out of the table, since
@@ -1617,7 +1617,7 @@ FR-148 P1 it reads three values, `off`, `shadow` (the default) and `on`
 | the standing queue: the rule, the one take, the reading, the fold | `agents/roomlerd/src/media_delivery.rs:95` (`QUEUED_OVER_MS`), `:117` (`counts`), `:851-860` (`DeliverySampler::observe`, the one take), `:919` (`judge`), `:560` (`Fold::add_queue`) |
 | the gauges | `crates/vendored/webrtc-sctp/src/association/gauges.rs:146` (`Gauges`), `:194` (`take`), `:202` (`peek`); through the transport, `crates/vendored/webrtc/src/sctp_transport/mod.rs:486` (`RTCSctpTransport::gauges`) |
 | the VP9-444 pump | `agents/roomlerd/src/peer.rs:4017` (made), `:5490` (drained, after the heartbeat line) |
-| the FFmpeg pump | `agents/roomlerd/src/peer.rs:6640` (made), `:10455` (drained, after the heartbeat line) |
+| the FFmpeg pump | `agents/roomlerd/src/peer.rs:6640` (made), `:10470` (drained, after the heartbeat line) |
 | the clock | `crates/vendored/webrtc-sctp/src/association/delivery.rs:93` (`DeliveryClock`), `:101` (`read`) |
 
 **The tests** (`cargo test -p roomlerd --lib -- media_delivery`):
@@ -2206,7 +2206,7 @@ of 1 MiB holds either path under 34 Mbit/s.
 so each data-channel pump writes one line at its first media write:
 `path open (FR-148 P0, O10)` (`OPEN_LINE`, `agents/roomlerd/src/media_delivery.rs:1582`).
 The call sits where the pump hands each media message to its send task
-(`agents/roomlerd/src/peer.rs:5330` in the VP9 4:4:4 pump, `:10011` in the FFmpeg one),
+(`agents/roomlerd/src/peer.rs:5330` in the VP9 4:4:4 pump, `:10025` in the FFmpeg one),
 and only its first call reads anything (`DeliverySampler::on_first_write`,
 `agents/roomlerd/src/media_delivery.rs:1012`). It reads the gauges through
 `RTCSctpTransport::gauges` (`crates/vendored/webrtc/src/sctp_transport/mod.rs:486`),
@@ -3966,7 +3966,7 @@ the base (`peer.rs:3433`).
 | the tags and the model | `agents/roomlerd/src/encode/pipe.rs:772` (`Basis`), `:807` (`PathNumber`), `:890` (`PathModel`), `:1222` (`PathView`); `Pipe` takes the class at `:314` (`observe_delivered`) and `:400` (`observe_capacity`) |
 | the governor's tags and the view | `agents/roomlerd/src/encode/governor.rs:1648` (a delivery, classed), `:1855` (an arrival-rate push-back, classed), `:2328` (`path_view`), `:2601` (`PathTags`) |
 | the line and the seed's age | `agents/roomlerd/src/media_delivery.rs:980` (`on_view`), `:1531` (`emit_model`), `:1569` (`seed_at_open`) |
-| the pumps | `agents/roomlerd/src/peer.rs:5490` (VP9-444), `:10455` (FFmpeg), `:6727` (the FFmpeg pump's seed and its age) |
+| the pumps | `agents/roomlerd/src/peer.rs:5490` (VP9-444), `:10470` (FFmpeg), `:6727` (the FFmpeg pump's seed and its age) |
 
 **The tests** (`cargo test -p roomlerd --lib -- pipe:: governor:: media_delivery`):
 
@@ -4091,7 +4091,7 @@ the constrained replay's still span, 0.48 Mbit/s under a 0.33 to 0.52 Mbit/s tar
 | `FFmpeg DC pump set_bitrate (AIMD)` (`peer.rs:9679`) | `why` | when the number changed, held or not (`deferred`) |
 | `FFmpeg DC pump: deferred bitrate scheduled (background rebuild)` (`peer.rs:9720`) | `why`, the held target's | when a held target starts its rebuild |
 | `FFmpeg DC pump: deferred bitrate applied at quiet` (`peer.rs:9733`) | `why`, the held target's | when a held target is applied in place |
-| `FFmpeg DC pump heartbeat (≈2s window)` (`peer.rs:10258`) | `target_moves` | every heartbeat |
+| `FFmpeg DC pump heartbeat (≈2s window)` (`peer.rs:10270`) | `target_moves` | every heartbeat |
 
 `why` is the causes joined by `+`, or `none`. `target_moves` is the moves handed out since
 the last heartbeat line, as `why:count` joined by `,` in the order each first happened, or
@@ -4139,7 +4139,7 @@ target lines beside the heartbeats' `target_moves` ([production-mongo-reads.md](
 |---|---|
 | the causes | `agents/roomlerd/src/encode/aimd.rs:108` (`Congestion`), `:140` (`CeilingSource`), `:172` (`FloorSource`), `:193` (`Cause`), `:234` (`Causes`), `:419` (`take_move`) |
 | the `why` and the count | `agents/roomlerd/src/encode/governor.rs:84` (`Why`), `:124` (`Moves`), `:572` (`retag`), `:1640` (the window's R3 verdict), `:2242` (`take_moves`), `:2305` (`record_applied`) |
-| the pumps | `agents/roomlerd/src/peer.rs:5103`, `:5292`, `:5428` (VP9-444); `:9679`, `:9720`, `:9733`, `:10258` (FFmpeg); `:7350` (the held target) |
+| the pumps | `agents/roomlerd/src/peer.rs:5103`, `:5292`, `:5428` (VP9-444); `:9679`, `:9720`, `:9733`, `:10270` (FFmpeg); `:7350` (the held target) |
 
 **The tests** (`cargo test -p roomlerd --lib encode:: -- --skip clipboard::`):
 
@@ -4859,7 +4859,7 @@ direct gate (`:8130`) and FR-71 T1a's sender window (`:9378`), each read from wh
 read (`SendWaitSince`, `agents/roomlerd/src/media_inflight.rs:1456`), as their own cursors
 did. Both heartbeats print `send_wait_avg_ms`, the window's average in whole µs, as ms (0
 with no frame), and `send_wait_max_ms`, its longest: the FFmpeg heartbeat over its 2 s
-(`agents/roomlerd/src/peer.rs:10126`), the VP9-444 heartbeat over its 30 encoded frames
+(`agents/roomlerd/src/peer.rs:10138`), the VP9-444 heartbeat over its 30 encoded frames
 (`:5414`). Only the FFmpeg pump hands the figure to its governor; the VP9-444 governor gets
 nothing new.
 
@@ -6675,7 +6675,7 @@ encoder is never handed.
 | the pump's side | `agents/roomlerd/src/media_inflight.rs:1598` (`Shadow`), `:1630` (`for_pump`), `:1667` (`on_frame`), `:1680` (`on_frame_with`), `:1844` (`on_pair_check`); the count: `:1316` (`PumpBytes`), `:1335` (`PumpCount`), `:1355` (`Unsent`) |
 | the sampler and the line | `agents/roomlerd/src/media_delivery.rs:660` (the field), `:1043` (`on_frame`), `:1121` (`on_pair_check`), `:1131` (`note_gate`), `:1283` (`on_handed`), `:1292` (`pump_count`), `:966` (`report`), `:1409` (`emit`) |
 | the VP9-444 pump | `agents/roomlerd/src/peer.rs:4345` (the send task's count), `:4359` and `:4387` (each frame taken, each chunk released), `:4442` (the pair), `:4561` (the gate's count), `:4580` (the step), `:5299` (the watermark), `:5334` (`on_handed`), `:5351` (a full channel) |
-| the FFmpeg pump | `agents/roomlerd/src/peer.rs:7403` (the send task's count), `:7424` and `:7479` (each frame taken, each chunk released), `:7808` (the pair), `:8211` (the gate's count, the ledger beside the channel), `:8286` (the step), `:10022` (`on_handed`), `:10048` (a full channel) |
+| the FFmpeg pump | `agents/roomlerd/src/peer.rs:7403` (the send task's count), `:7424` and `:7479` (each frame taken, each chunk released), `:7808` (the pair), `:8211` (the gate's count, the ledger beside the channel), `:8286` (the step), `:10036` (`on_handed`), `:10053` (a full channel) |
 | the config key | `crates/agent-core/src/config.rs:1242` (the field), `:3637` (the env fallback); `crates/agent-core/src/config_surface.rs:1460` (the key), `:2175` (its echo), `:2767` (its check) |
 | the harness's outages and reads | `agents/roomlerd/src/media_delivery.rs:5061` (`Outages`), `:5333` (`out_direction`), `:7947` (`outaged`), `:9097` (`print_releases`), `:9157` (`recoveries`), `:9313` (`stalls_against_today`), `:9542` (`outages_against_today`) |
 | B2's view of the budget | `agents/roomlerd/src/media_inflight.rs:625` (`Over`), `:868` (`over`), `:925` (`held_each`), `:820` (`still_after`), `:833` (`take_mark`), `:738` (the mark in `step`), `:1873` (`Shadow::take_mark`); the opening: `:644` (`Over::opening`), `:897` (its reading in `over`), `:734` (the first measured rate, in `step`), `:1175` (the rate's provenance, in `rate_at`), `:986` (a new association's opening, in `on_new_association`) |
@@ -6699,7 +6699,7 @@ encoder is never handed.
 | B4g's source of the measured reading | `agents/roomlerd/src/encode/pipe.rs:966` (`MeasuredBy`), `:987` (`word_of`), `:1230` (`PathView::measured_by`); `agents/roomlerd/src/encode/governor.rs:2490` (`measured_tagged`), `:2348` (in `path_view`); `agents/roomlerd/src/media_delivery.rs:1542` (the line's field) |
 | C11's reading | `agents/roomlerd/src/media_inflight.rs:811` (`Budget::held_lately`), `:607` (`own`), `:994` (`forget_reading`), `:963` (`reset_least`), `:972` (`on_new_association`), `:1180` (`own` in `rate_at`), `:381` (`Figure::from`) |
 | the harness's B4f and B4g | `agents/roomlerd/src/media_delivery.rs:10410` (the encoder model's charge), `:10239` (its gate clock), `:10256` and `:10281` (a pass skipped, a pass let through), `:10379` (a drain pause, FR-148), `:10406` (the take), `:9839` (`SLOW_CAPTURE`), `:11392` (C6s), `:10087` (the bar's marks in `Pumped`), `:10094` (each encode's gated and charged time), `:11176` (`Bar`), `:11197` (`settled_from`), `:11201` (`bar`), `:11250` (`bar_words`), `:11290` (`print_gate`, which carries the bar), `:11356` (the cell) |
-| the send wait (FR-148) | `agents/roomlerd/src/media_inflight.rs:1392` (`SendWait`), `:1402` (`sent`), `:1411` (`take`), `:1423` (`max_ms`), `:1431` (`SendWaitWindow`), `:1440` (`ms`), `:1456` (`SendWaitSince`), `:1464` (`avg_ms`); `agents/roomlerd/src/media_delivery.rs:678` (the sampler's field), `:1303` (`send_wait`); the VP9-444 pump: `agents/roomlerd/src/peer.rs:4320` (the channel, each frame with its hand-off instant), `:4346` (the send task's handle), `:4398` (a frame that reached the wire), `:5331` (the hand-off), `:5414` (the heartbeat's take); the FFmpeg pump: `:7203` and `:7230` (the sender window's and the direct gate's places), `:7395` (the send task's handle), `:7496` (a frame that reached the wire), `:8130` (the direct gate's read), `:9378` and `:9383` (the sender window's), `:10126` (the heartbeat's take) |
+| the send wait (FR-148) | `agents/roomlerd/src/media_inflight.rs:1392` (`SendWait`), `:1402` (`sent`), `:1411` (`take`), `:1423` (`max_ms`), `:1431` (`SendWaitWindow`), `:1440` (`ms`), `:1456` (`SendWaitSince`), `:1464` (`avg_ms`); `agents/roomlerd/src/media_delivery.rs:678` (the sampler's field), `:1303` (`send_wait`); the VP9-444 pump: `agents/roomlerd/src/peer.rs:4320` (the channel, each frame with its hand-off instant), `:4346` (the send task's handle), `:4398` (a frame that reached the wire), `:5331` (the hand-off), `:5414` (the heartbeat's take); the FFmpeg pump: `:7203` and `:7230` (the sender window's and the direct gate's places), `:7395` (the send task's handle), `:7496` (a frame that reached the wire), `:8130` (the direct gate's read), `:9378` and `:9383` (the sender window's), `:10138` (the heartbeat's take) |
 | the harness's send wait | `agents/roomlerd/src/media_delivery.rs:10175` (the channel), `:10180` (the send task's handle), `:10213` (a frame that reached the wire), `:10454` (the heartbeat's take, every 30 frames), `:10097` (`Pumped::send_waits`), `:11192` (the bar's figures) |
 
 ### The tests
@@ -6969,6 +6969,75 @@ decoder needs rides SCTP's reliable, ordered lane end to end, since a TCP leg co
 in FR-148's P5V runs the loss sat on the agent's UDP leg while the report read `tcp_end=viewer`. And
 the switch was the code that put the chain's key frames on `video-deadline`, which lost 33 to 55 % of
 them there. The class and `tcp_end` stay on the lines as facts.
+
+### The chain rule (FR-148 P4b-6 step 6f) — after a shed, no frame until a key frame
+
+The FFmpeg pump hands each encoded packet to its send task with a `try_send` that never waits (rc.106).
+Production waits for room in the queue first (rc.111, `agents/roomlerd/src/peer.rs:8005`), so the queue is
+full at a hand-off only when one encode drains more packets than the queue has room for, as a hardware
+pipeline can. The packet that finds it full is shed: the `Full` arm counts it in `frames_dropped_backpressure`
+(`:10051`). A shed packet never reaches the lane, so it takes no `frame_seq` and the viewer sees no
+gap, while every delta after it predicts from a frame the viewer never got. Since 6f the owner's send queue
+gets no frame after a shed until a key frame (`KeyframeGate::on_shed`, `KeyframeGate::chain_rule`,
+`agents/roomlerd/src/encode/kf_policy.rs:285`, `:300`):
+
+| The packet | What the pump does |
+|---|---|
+| any packet, the chain whole | hands it off as before, and asks nothing |
+| a packet that finds the queue full | sheds it, and the chain is broken. The key frame is asked at once, at the shed (`request_keyframe`, counted as `resync` in `idr_causes`), and the ask arms the pending clock, keeping an origin already armed |
+| a delta, the chain broken | withholds it: no `on_media_write`, no `try_send`, no `frame_seq`, counted in `chain_withheld`. It asks again only when no force is pending (the fallback's `CoolingDown` abandoned one), and arms the clock again |
+| a key-flagged packet, the chain broken | hands it off as any packet, and the chain is whole again. If the queue sheds it, that is a new shed |
+
+The order in the hand-off loop is the followers' fan-out first (`pipeline.fan_out`,
+`agents/roomlerd/src/peer.rs:10004`), since each follower keeps its own gate; then the rule (`:10012`), whose
+withheld packet goes no further (`:10019`); then the hand-off (`:10025`). The `Full` arm reports the shed to
+the gate and asks there (`:10056`). A cell pins that order on the pump's text, since the pump compiles only
+with `ffmpeg-encoder` (`the_ffmpeg_pump_asks_the_chain_rule_after_the_fan_out_and_reports_each_shed`,
+`:15711`).
+
+**What ends the withholding** is the packet's own key flag, bit 0 of its record, the bit the viewer's
+leading-delta gate reads. Every FFmpeg backend takes it from the packet's `AV_PKT_FLAG_KEY` in one place,
+for H.264, HEVC, AV1 and VP9 alike (`FfmpegEncoder::drain_packets`,
+`agents/roomlerd/src/encode/ffmpeg/encoder.rs:2396`), so no codec releases the chain its own way. An intra
+frame its backend does not flag (an I slice outside an IDR, an unflagged HEVC CRA, an AV1 or VP9 intra-only
+frame) stays withheld. An encoder that honours the force answers once it has drained the deltas its
+pipeline still held. One that ignores it, as `vp9_qsv` does, is answered through the clock the ask armed:
+the backstop retries after `KEYFRAME_BACKSTOP` (`kf_policy.rs:58`), and the force-ignored fallback rebuilds
+the encoder after `KEYFRAME_FORCE_REBUILD_AFTER` (`:96`); the rebuilt encoder's first frame is a flagged IDR.
+
+**The bound.** `CHAIN_WITHHOLD_BOUND` (`kf_policy.rs:138`) is derived, never typed: k ×
+`KEYFRAME_FORCE_REBUILD_AFTER`, with k = ⌈`KEYFRAME_FORCE_REBUILD_COOLDOWN` ÷
+`KEYFRAME_FORCE_REBUILD_AFTER`⌉ and at least 1, so 2 × 6.5 s = 13 s. The worst case is an encoder that
+ignores every force, whose last fallback rebuild came just before the shed. At 6.5 s the fallback reads
+`CoolingDown` (rc.217, `KEYFRAME_FORCE_REBUILD_COOLDOWN`, `:108`) and abandons the force, the next withheld
+frame asks again and re-arms, and at 13 s the fallback rebuilds. Only the fallback's rebuild sets the
+cooldown's clock, and it consumes the pending force, so that rebuild cannot come after the shed; a force
+armed before the shed only brings the fallback sooner. The cell
+`the_force_ignored_fallback_ends_the_withholding_within_chain_withhold_bound` (`kf_policy.rs:701`) runs that
+case with a pass every millisecond: `CoolingDown` at 6.5 s, the rebuild at 13 s, the IDR one pass later, and
+12 999 frames withheld. The bound leaves out the wait for the pump's next pass at each fallback, the rebuilt
+encoder's open and first encode, and any time the pump encodes nothing (its capacity gate holding production,
+a display off), when nothing is withheld because nothing is made. It does not cover a backend that never
+key-flags a frame, not even a fresh encoder's first. Such a backend cannot start a picture today either: the
+viewer's leading-delta gate waits for a key flag after every configure.
+
+**Followers already had the rule.** A follower of a shared pipeline gets each packet through `fan_out`
+(`agents/roomlerd/src/media_share.rs:580`): a synced follower whose queue is full is desynced and asks the
+pipeline's IDR, and an unsynced follower skips every delta until a key frame. The owner's own queue was the
+one queue without it.
+
+**No switch.** The rule acts in every `video_deadline` mode, `off` included, with no environment read, no
+config key and no viewer key. A shed happens before the lane, under every value of the switch, and a delta
+whose reference never reached the viewer is wrong under each. The heartbeat (`FFmpeg DC pump heartbeat`)
+carries `chain_withheld` (`agents/roomlerd/src/peer.rs:10462`), cumulative from the pump's start as
+`frames_dropped_backpressure` is, just before `capture_wait`, which stays the line's last field. The VP9-444
+pump is not part of this step: its `Full` arm forces the next encode to a key frame, and libvpx encodes
+synchronously.
+
+**History (2026-11-29, FR-148 P4b-6 step 6f).** From rc.106 to 6c the `Full` arm noted a resync and the
+pump handed the next packet off whatever it was, asking a key frame only once that packet was queued
+(`take_resync`): the viewer decoded that delta against a reference it never had, one frame before the ask,
+and a hardware pipeline could still hold more such deltas, each handed off before the key frame came.
 
 ### The deadline channel's fields
 

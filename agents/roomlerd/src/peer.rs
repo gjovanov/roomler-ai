@@ -6691,8 +6691,8 @@ async fn media_pump_ffmpeg_dc(
         );
     }
     // P8b stage 2 — the keyframe-force policy machine (lock edge, backstop
-    // retry, force-ignored rebuild fallback + rc.217 cooldown, rc.106
-    // resync scheduling). See `encode::kf_policy` module docs; this pump
+    // retry, force-ignored rebuild fallback + rc.217 cooldown, the FR-148
+    // P4b-6 6f chain rule after a shed). See `encode::kf_policy` module docs; this pump
     // stays the executor (it holds the encoder and writes the logs).
     let mut kf_gate = crate::encode::kf_policy::KeyframeGate::new(matches!(
         *lock_state_rx.borrow(),
@@ -9981,7 +9981,7 @@ async fn media_pump_ffmpeg_dc(
         // chunk-sending inline. `try_send` NEVER blocks the capture/encode
         // loop: if the task is behind (the link can't drain a big motion/IDR
         // frame fast enough) the bounded channel fills and we shed THIS frame,
-        // scheduling a resync keyframe for when the queue drains. The send
+        // and the chain rule withholds what follows until a key frame. The send
         // task owns the 16 KiB chunking + the flow-controlled `dc.send().await`
         // (still ≤ 16 KiB per message — the webrtc-data 65535-byte read-buffer
         // cap that rc.85 fixed). A single consumer preserves chunk order for
@@ -10007,6 +10007,20 @@ async fn media_pump_ffmpeg_dc(
                 native_dims_packed,
                 encoded_dims_packed,
             );
+            // FR-148 P4b-6 6f — the chain rule (`kf_policy`): after a shed, the
+            // owner's queue gets no frame until a key frame.
+            let chain = kf_gate.chain_rule(pkt.is_keyframe, std::time::Instant::now());
+            if chain.ask {
+                enc.request_keyframe().await;
+                if let Some(w) = media_window.as_mut() {
+                    w.on_force(crate::media_window::IdrCause::Resync);
+                }
+            }
+            if !chain.hand_off {
+                // Withheld: it never reaches the lane, so it consumes no
+                // `frame_seq`, and the viewer sees no gap.
+                continue;
+            }
             let wire_len = wire.len();
             delivery.on_media_write(&pc, session_id, crate::media_delivery::Pump::FfmpegDc); // FR-148 O10
             match send_tx.try_send((
@@ -10033,20 +10047,18 @@ async fn media_pump_ffmpeg_dc(
                             w.on_key_queued(waited);
                         }
                     }
-                    if kf_gate.take_resync() {
-                        // First frame through after a drop burst — make the
-                        // NEXT one a keyframe so the browser resyncs the
-                        // deltas it missed during congestion.
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    frames_dropped_backpressure += 1;
+                    delivery.note_full(); // FR-148 D46
+                    // FR-148 P4b-6 6f — the shed breaks the chain, and the key
+                    // frame is asked here, at the shed.
+                    if kf_gate.on_shed(std::time::Instant::now()) {
                         enc.request_keyframe().await;
                         if let Some(w) = media_window.as_mut() {
                             w.on_force(crate::media_window::IdrCause::Resync);
                         }
                     }
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    frames_dropped_backpressure += 1;
-                    delivery.note_full(); // FR-148 D46
-                    kf_gate.note_resync_needed();
                     // Phase B — a full channel at try_send (a big IDR / motion
                     // frame the link can't drain) is a secondary congestion
                     // signal; note it to the AIMD (rate-limited MD internally).
@@ -10445,6 +10457,9 @@ async fn media_pump_ffmpeg_dc(
                 viewer_freezes = ?viewer.and_then(|v| v.report.freezes),
                 viewer_painted = ?viewer.and_then(|v| v.report.painted),
                 viewer_decoder_hw = ?viewer.and_then(|v| v.report.decoder_hw),
+                // FR-148 P4b-6 6f: the frames the chain rule withheld, cumulative as
+                // `frames_dropped_backpressure` is; `capture_wait` stays last (`capture::pace`).
+                chain_withheld = kf_gate.chain_withheld(),
                 // FR-135 R4a (#3275), appended: whether this session waits in
                 // the capture (`capture_wait`) or sleeps here on an empty. With
                 // it, `frames_captured` + `frames_empty` is the asks a read
@@ -15678,6 +15693,65 @@ mod tests {
             arm.contains("\"control: rc:decode-error (past the logged few)\""),
             "{arm}"
         );
+    }
+
+    /// FR-148 P4b-6 step 6f — the FFmpeg pump runs the chain rule
+    /// (`encode::kf_policy::KeyframeGate::chain_rule`, whose cells are in
+    /// `kf_policy`). `media_pump_ffmpeg_dc` compiles only with
+    /// `ffmpeg-encoder`, so its wiring is proved on its text, as the
+    /// `rc:decode-error` arm's is above. In its hand-off loop the followers'
+    /// fan-out comes first, then the rule, and only then the send task's
+    /// hand-off (`on_media_write`, `try_send`), with the withheld packet's
+    /// `continue` between the rule and the hand-off. The `Full` arm reports the
+    /// shed and asks there. Each ask is counted as `resync`, the heartbeat
+    /// carries `chain_withheld`, and 6c's one-frame-late resync is gone from the
+    /// pump and from the gate. The pump's head is built with `concat!`, since
+    /// the other pins on it count one in this file.
+    #[test]
+    fn the_ffmpeg_pump_asks_the_chain_rule_after_the_fan_out_and_reports_each_shed() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let head = concat!("async fn ", "media_pump_ffmpeg_dc", "(");
+        assert_eq!(src.matches(head).count(), 1, "one {head:?} in peer.rs");
+        let pump = &src[src.find(head).unwrap()..];
+        let pump = &pump[..pump.find("\n}\n").unwrap()];
+        let at = |hay: &str, needle: &str| {
+            hay.find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is not in the FFmpeg pump's hand-off"))
+        };
+        let lp = &pump[at(pump, "for pkt in packets {")..];
+        let lp = &lp[..at(lp, "send_us += send_start.elapsed()")];
+        let fan_out = at(lp, "pipeline.fan_out(");
+        let rule = at(lp, "kf_gate.chain_rule(pkt.is_keyframe,");
+        let write = at(lp, "delivery.on_media_write(");
+        let send = at(lp, "send_tx.try_send(");
+        assert!(
+            fan_out < rule && rule < write && write < send,
+            "fan_out {fan_out}, the rule {rule}, on_media_write {write}, try_send {send}"
+        );
+        let withheld = &lp[rule..write];
+        assert!(withheld.contains("if chain.ask {"), "{withheld}");
+        assert!(withheld.contains("if !chain.hand_off {"), "{withheld}");
+        assert!(withheld.contains("continue;"), "{withheld}");
+        let full =
+            &lp[at(lp, "TrySendError::Full(_)) => {")..at(lp, "TrySendError::Closed(_)) => {")];
+        assert!(full.contains("kf_gate.on_shed("), "{full}");
+        assert_eq!(
+            lp.matches("enc.request_keyframe().await;").count(),
+            2,
+            "{lp}"
+        );
+        assert_eq!(lp.matches("IdrCause::Resync").count(), 2, "{lp}");
+        assert!(
+            pump.contains("chain_withheld = kf_gate.chain_withheld(),"),
+            "the heartbeat's field"
+        );
+        for old in ["take_resync", "note_resync_needed"] {
+            assert!(!pump.contains(old), "{old} is still in the pump");
+        }
+        let gate = include_str!("encode/kf_policy.rs");
+        for old in ["fn take_resync", "fn note_resync_needed", "resync_pending:"] {
+            assert!(!gate.contains(old), "{old} is still in kf_policy");
+        }
     }
 
     /// FR-132 P1 — only a viewer that says so counts: `de: 1` (what
