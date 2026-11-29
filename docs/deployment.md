@@ -185,7 +185,7 @@ alone returns the scope to its last stage. From the agent release that carries F
 device's switch is on unless someone turned it off, so every device on such a release is told the window.
 Whatever the setting says, the server announces at most 120 s (`MAX_WINDOW_SECS`,
 `crates/modules/fleet/src/resume_scope.rs:489`), and the device keeps a peer no longer than that
-either (`WINDOW_CAP`, `agents/roomlerd/src/session_table.rs:70`).
+either (`WINDOW_CAP`, `agents/roomlerd/src/session_table.rs:71`).
 
 ⚠️ **The `PUT` replaces the whole list.** Read the list first and send it back with your change: a
 list of one entry leaves exactly one device or org in the scope. An id that names no org or device
