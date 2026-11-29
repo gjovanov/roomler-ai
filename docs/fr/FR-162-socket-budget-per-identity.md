@@ -116,8 +116,9 @@ budget would end each other for as long as both stay open.
 
 ### The three levels
 
-One server setting with the three levels FR-22 Part 5 uses, and one number for each role. Proposed:
-`ROOMLER__WS__SOCKET_BUDGET`, beside the settings FR-22 added (`rc.control_ws_handover`,
+One server setting with the three levels FR-22 Part 5 uses, and one number for each role:
+`ROOMLER__WS__SOCKET_BUDGET` and, for devices, `ROOMLER__WS__SOCKET_BUDGET_DEVICE` (`WsSettings` in
+`crates/config/src/settings.rs`), beside the settings FR-22 added (`rc.control_ws_handover`,
 `crates/config/src/settings.rs:1170`). A word that names no level reads as `off`, with one warning in the log.
 
 | Level | What the server does |
@@ -134,9 +135,48 @@ One server setting with the three levels FR-22 Part 5 uses, and one number for e
   `waiting` sockets.
 - **Kept.** One record for each pod and hour. For each role it holds how many identities peaked at 1, at 2, at 3 to
   4, at 5 to 8, at 9 to 16 and above that in the hour, and the largest peak. A record holds counts and no identity.
-- **Where it is kept is D2.** A pod's log does not outlive a roll, and the week spans several rolls.
+- **Where it is kept is D2.** A pod's log does not outlive a roll, and the week spans several rolls. P0 built the
+  recommended choice, a collection of its own (`stats_sockets`), so that there is a week to read.
 - **The identity that holds the most** is named in the pod's log only, in the line that says a budget would have
   acted.
+
+### What P0 built
+
+This document's anchors are read on the commit its header names, which is older than this code. So this section
+names each item and its file, and the line numbers are in the docs that follow the tree:
+[production-mongo-reads.md](../production-mongo-reads.md#11-the-socket-hours-what-each-identity-held) and
+[deployment.md](../deployment.md).
+
+- **One table for every role, in the core** (`SocketBudget` in `crates/core/src/ws/budget.rs`). A role's owner
+  hands its number in with each socket (`Policy`), so the core holds no role's rule. A socket is counted from its
+  upgrade to the end of its task, by a permit whose drop takes the count back.
+- **No socket is refused, and the one let in is never the one chosen** (`admit`). Over the number, the identity's
+  oldest socket with no work yet is the one: ended at `act`, marked at `shadow`. A marked socket stays, and is not
+  counted against the number again.
+- **Two counts say whether a number is safe before it acts.** `would_end_then_worked` counts the marked sockets
+  that went on to carry work (`Permit::working`): at `act` each of them would have been a connection cut before
+  its work. `youngest_ms` is the age of the youngest socket the rule reached. A number is safe for a role where
+  the first stays 0 through the week.
+- **A build never runs above what its sockets do** (`from_setting`). P0's sockets only count, so a deployment
+  that names `act` early still counts, with one warning at boot. A level the sockets could not act on would record
+  sockets as ended that nothing closes. P1 raises it for devices.
+- **The table's lock is never held across a wake or a log line.** `admit` collects what to end and what to say
+  under the lock, and does both after it.
+- **The hour is the clock's**, so the pods' records line up (`hour_is_over` in
+  `crates/core/src/ws/budget_record.rs`), and a clock set back starts no new hour. The hour is taken whether or
+  not it is written: the table keeps a peak for each identity, so an hour nobody takes would keep every identity
+  the pod ever saw.
+- **The record** is one `stats_sockets` document per pod, process and hour (`hour_document`), kept 90 days, as
+  the other hourly stats are. Its `_id` names all three, so a second write of an hour replaces the first, and a
+  restarted pod never writes over what the process before it left. Beside the counts it carries the number in
+  force, so a read knows what the marks were measured against.
+- **Its switches.** `stats.enabled = false` stops the write and nothing else. Level `off` stops the count and the
+  write. A write has 5 s. A stopping pod's last, short hour has 2 s (`record_now`). A record that cannot be
+  written is logged whole and let go, and the next hour is not held up for it.
+- **Live**, the same table answers `/api/cluster/status` under `local.sockets` (`snapshot`).
+- **The reader** is `scripts/socket-budget-read.cjs`. A test in the core holds it to the record
+  (`the_reader_reads_the_record_the_pod_writes`). A number is read from `shadow` hours: at `act` the budget ends
+  the socket over the number, so a peak there says nothing about a larger number.
 
 ### What must not break
 
@@ -205,11 +245,13 @@ One server setting with the three levels FR-22 Part 5 uses, and one number for e
 - **D1: the budgets.** From P0's numbers. Recommended for devices: twice the largest peak of `waiting` sockets a
   real device shows in the week, and never under 4. Four is one reconnect in flight, FR-22's replacement, and two
   attempts the daemon gave up that the server still holds.
-- **D2: where P0's hourly record is kept.** Recommended: a small collection of its own with a 30-day expiry, written
+- **D2: where P0's hourly record is kept.** Recommended: a small collection of its own with an expiry, written
   once an hour the way the relay's usage is flushed (`spawn_derp_usage_flush`,
   `crates/modules/network/src/derp.rs:187`), and read through the bounded reader
   ([production-mongo-reads.md](../production-mongo-reads.md)). The other choice is the pods' logs alone, read daily
-  and before every roll.
+  and before every roll. **P0 built the recommended choice, and the decision stays open.** One thing differs from
+  the first draft: the records are kept 90 days, the term of the other hourly stats, where the draft said 30. A
+  ruling for the logs alone takes the collection, the write and the reader out again, and the count itself stays.
 - **D3: a person over the budget.** Which socket ends (the oldest, or the one hidden longest) and what its page
   shows. After P0.
 - **D4: who builds it. Answered 2026-11-29** by the lane whose queue holds the sockets' files: the lane that claimed
