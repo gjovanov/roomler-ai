@@ -66,6 +66,10 @@ pub struct Settings {
     /// installers and the download cards. Absent ⇒ every switch off.
     #[serde(default)]
     pub setup: SetupSettings,
+    /// FR-162 — how many sockets one identity holds on a pod. Absent ⇒
+    /// `shadow`: sockets are counted and none is ended.
+    #[serde(default)]
+    pub ws: WsSettings,
 }
 
 /// FR-129 B1-s — `[setup]`, env `ROOMLER__SETUP__*`: the switches
@@ -1676,6 +1680,61 @@ pub struct RelayCosts {
     pub sfu_participant_hour: Option<f64>,
 }
 
+/// FR-162 — `[ws]`, env `ROOMLER__WS__*`: how many sockets one identity holds
+/// on a pod (`roomler_core::ws::budget`). The section is optional, and an
+/// absent one counts sockets and ends none.
+#[derive(Debug, Deserialize, Clone)]
+pub struct WsSettings {
+    /// How far the socket budget goes: `off`, `shadow` or `act`.
+    ///
+    /// - `off` takes no permit: the code path of a build without the budget.
+    /// - `shadow` counts every socket by its identity, and marks the one
+    ///   `act` would have ended.
+    /// - `act` ends, for a role that has a number below, an identity's oldest
+    ///   socket that carries no work when a newer one is let in over that
+    ///   number. A role with no number is counted.
+    ///
+    /// A word that names no level is read as `off`. Default **shadow**. Env:
+    /// `ROOMLER__WS__SOCKET_BUDGET`.
+    #[serde(default = "ws_default_socket_budget")]
+    pub socket_budget: String,
+    /// A device's number: how many control sockets of one device that have
+    /// not said hello a pod holds. A number under
+    /// [`WS_SOCKET_BUDGET_DEVICE_FLOOR`] is read as the floor. Default **4**.
+    /// Env: `ROOMLER__WS__SOCKET_BUDGET_DEVICE`.
+    #[serde(default = "ws_default_socket_budget_device")]
+    pub socket_budget_device: usize,
+}
+
+/// The least a device's number can be: one reconnect in flight, the
+/// replacement a daemon dials at a network change (FR-22 Part 5), and two
+/// attempts the daemon gave up that the server still holds.
+pub const WS_SOCKET_BUDGET_DEVICE_FLOOR: usize = 4;
+
+fn ws_default_socket_budget() -> String {
+    "shadow".to_string()
+}
+
+fn ws_default_socket_budget_device() -> usize {
+    WS_SOCKET_BUDGET_DEVICE_FLOOR
+}
+
+impl Default for WsSettings {
+    fn default() -> Self {
+        Self {
+            socket_budget: ws_default_socket_budget(),
+            socket_budget_device: ws_default_socket_budget_device(),
+        }
+    }
+}
+
+impl WsSettings {
+    /// A device's number, never under the floor.
+    pub fn device_waiting_at_most(&self) -> usize {
+        self.socket_budget_device.max(WS_SOCKET_BUDGET_DEVICE_FLOOR)
+    }
+}
+
 impl Settings {
     /// [`ModulesSettings::switched_off`] — what boot logs and
     /// `GET /api/capabilities` report, so `modules = compiled − switched_off`
@@ -2282,5 +2341,34 @@ mod tunnel_resume_tests {
             include_str!("settings.rs").contains(".set_default(\"rc.tunnel_resume_secs\", 0)"),
             "the loader names the default too"
         );
+    }
+}
+
+#[cfg(test)]
+mod ws_socket_budget_tests {
+    use super::{WS_SOCKET_BUDGET_DEVICE_FLOOR, WsSettings};
+
+    /// FR-162: a deployment that names nothing counts sockets and ends none,
+    /// and a device's number is never under its floor.
+    #[test]
+    fn an_absent_section_counts_and_a_devices_number_keeps_its_floor() {
+        let absent = WsSettings::default();
+        assert_eq!(absent.socket_budget, "shadow");
+        assert_eq!(absent.device_waiting_at_most(), 4);
+        assert_eq!(WS_SOCKET_BUDGET_DEVICE_FLOOR, 4);
+
+        // A section that names one key keeps the other's default.
+        let level_only: WsSettings =
+            serde_json::from_value(serde_json::json!({ "socket_budget": "off" })).unwrap();
+        assert_eq!(level_only.socket_budget, "off");
+        assert_eq!(level_only.device_waiting_at_most(), 4);
+
+        for (given, read_as) in [(0usize, 4usize), (1, 4), (4, 4), (5, 5), (64, 64)] {
+            let s: WsSettings =
+                serde_json::from_value(serde_json::json!({ "socket_budget_device": given }))
+                    .unwrap();
+            assert_eq!(s.device_waiting_at_most(), read_as, "given {given}");
+            assert_eq!(s.socket_budget, "shadow");
+        }
     }
 }

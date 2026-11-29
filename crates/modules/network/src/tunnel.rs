@@ -2821,10 +2821,21 @@ pub fn ws_upgrade_tunnel_client(
         }
     };
     let token_gen = claims.generation;
+    // FR-162 — counted from here to the end of the socket's task. A tunnel
+    // client's socket has no hello to wait for: it carries work from its
+    // first frame. An upgrade that never completes drops the permit with the
+    // closure below.
+    let permit = state.core.socket_budget.admit_working(
+        roomler_core::ws::budget::Role::TunnelClient,
+        tunnel_client_id,
+    );
 
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
+        // Named, so the task owns it to its end: a capture the body never
+        // names is not moved in at all.
+        let _permit = permit;
         // Connect-time revocation check. The periodic re-check (every 60 s)
         // is `spawn_revocation_check`, which `handle_tunnel_client_socket`
         // starts, and each `rc:tunnel.open` is asked by `open_refusal`. All

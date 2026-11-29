@@ -437,10 +437,21 @@ async fn admit(
     // FR-155 P1d — the registration is judged again under what the upgrade
     // admitted.
     let generation = claims.generation;
+    // FR-162 — counted from here to the end of the socket's task, under the
+    // device's id as its own role: a device's relay socket is not one of its
+    // control sockets. It carries work from its first frame. An upgrade that
+    // never completes drops the permit with the closure below.
+    let permit = state
+        .core
+        .socket_budget
+        .admit_working(roomler_core::ws::budget::Role::Relay, agent_id);
     ws.max_message_size(roomler_core::ws::upgrade::MAX_WS_MESSAGE_BYTES)
         .max_frame_size(roomler_core::ws::upgrade::MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| {
-            handle_derp_socket(state, socket, agent_id, tenant_id, generation)
+        .on_upgrade(move |socket| async move {
+            // Named, so the task owns it to its end: a capture the body never
+            // names is not moved in at all.
+            let _permit = permit;
+            handle_derp_socket(state, socket, agent_id, tenant_id, generation).await
         })
 }
 /// FR-40 P2 — the org's retired-key mode and, unless it is `off`, the ledger

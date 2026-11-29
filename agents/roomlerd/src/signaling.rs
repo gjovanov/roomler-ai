@@ -37,6 +37,7 @@ use crate::tunnel::quic_setup::{Begin, QuicSetupError, Settled};
 use crate::watchdog;
 use tunnel_core::localapi::OverlayView;
 use tunnel_core::transport::relay;
+use tunnel_core::transport::webrtc_dc::Gather;
 
 /// Capacity of the outbound channel peers use to push `ClientMsg` back into
 /// the signaling loop (ICE trickles, terminate signals). 64 is generous for
@@ -757,6 +758,13 @@ pub struct OrgCtx {
     /// the race a MAJOR network change starts. One per loop, and every clone
     /// of the context is the same loop's.
     handover: crate::handover::Handover,
+    /// #4611 — where this loop's remote-desktop session peers gather their
+    /// host candidates: on every interface, production's value, which
+    /// [`Self::primary`] and [`Self::secondary`] write out. On loopback only
+    /// when a test asks through [`Self::with_rc_gather`] (#4500,
+    /// docs/testing.md, "How tests bind"). Nothing reads it from the
+    /// environment, the config or the wire.
+    rc_gather: Gather,
 }
 
 impl OrgCtx {
@@ -774,6 +782,7 @@ impl OrgCtx {
             renewal: Default::default(),
             renewal_connected: Arc::new(tokio::sync::Notify::new()),
             flat_redial: crate::ws_connect::FlatRedial::from_config(),
+            rc_gather: Gather::AllInterfaces,
         }
     }
 
@@ -793,6 +802,7 @@ impl OrgCtx {
             renewal: Default::default(),
             renewal_connected: Arc::new(tokio::sync::Notify::new()),
             flat_redial: crate::ws_connect::FlatRedial::from_config(),
+            rc_gather: Gather::AllInterfaces,
         }
     }
 
@@ -816,6 +826,14 @@ impl OrgCtx {
     /// FR-28 — replace the flat redial the config picked (a test passes its own).
     pub fn with_flat_redial(mut self, flat_redial: crate::ws_connect::FlatRedial) -> Self {
         self.flat_redial = flat_redial;
+        self
+    }
+
+    /// #4611 — where this loop's session peers gather (`rc_gather`, the
+    /// field). A test passes [`Gather::LoopbackOnly`] (#4500); production
+    /// never calls it, so a daemon's sessions gather on every interface.
+    pub fn with_rc_gather(mut self, gather: Gather) -> Self {
+        self.rc_gather = gather;
         self
     }
 
@@ -5106,6 +5124,9 @@ async fn handle_server_msg(
                 // loop that holds it (the clone drops with the peer).
                 carrier_ready_tx.clone(),
                 media_paths,
+                // #4611 — every interface, as `OrgCtx::primary`/`secondary`
+                // set it; loopback only in a test that asked for it.
+                ctx.rc_gather,
             )
             .await
             {
@@ -9252,6 +9273,7 @@ mod tests {
             // the helper the arm would call.
             mpsc::channel(1).0,
             crate::media_paths::MediaPaths::default(),
+            Gather::LoopbackOnly,
         )
         .await
         .expect("AgentPeer::new")
@@ -9358,6 +9380,53 @@ mod tests {
         assert!(
             ctx.note_ws_down(),
             "after a hello, the next failure starts a new one"
+        );
+    }
+
+    /// #4611 — a daemon's session peers gather on every interface, as they did
+    /// before the switch: each `OrgCtx` the daemon builds (`run_cmd`'s
+    /// primary, unenrolled or not, and its secondaries, each with the
+    /// environment's renewal knobs) carries `AllInterfaces`. Only
+    /// `with_rc_gather`, which no production code calls, confines it.
+    #[test]
+    fn a_daemons_session_peers_gather_on_every_interface() {
+        let slot = || crate::token_slot::TokenSlot::new("t");
+        let renewal = crate::token_renewal::Settings::default;
+        assert_eq!(Gather::default(), Gather::AllInterfaces);
+        for (what, ctx) in [
+            ("primary", OrgCtx::primary(slot())),
+            (
+                "primary, renewal",
+                OrgCtx::primary(slot()).with_renewal(renewal()),
+            ),
+            (
+                "primary, renewal, unenrolled",
+                OrgCtx::primary(slot()).with_renewal(renewal()).unenrolled(),
+            ),
+            ("secondary", OrgCtx::secondary("acme", slot())),
+            (
+                "secondary, renewal",
+                OrgCtx::secondary("acme", slot()).with_renewal(renewal()),
+            ),
+            (
+                "a test's flat redial",
+                OrgCtx::primary(slot()).with_flat_redial(crate::ws_connect::FlatRedial::off()),
+            ),
+        ] {
+            assert_eq!(ctx.rc_gather, Gather::AllInterfaces, "{what}");
+            // A clone (`run_cmd` hands each loop one) keeps it.
+            assert_eq!(
+                ctx.clone().rc_gather,
+                Gather::AllInterfaces,
+                "{what}, cloned"
+            );
+        }
+        let confined = OrgCtx::primary(slot()).with_rc_gather(Gather::LoopbackOnly);
+        assert_eq!(confined.rc_gather, Gather::LoopbackOnly);
+        assert_eq!(
+            confined.with_renewal(renewal()).unenrolled().rc_gather,
+            Gather::LoopbackOnly,
+            "the other builders leave a test's choice alone"
         );
     }
 

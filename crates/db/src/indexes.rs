@@ -364,6 +364,15 @@ pub fn index_plan(multi_block: bool) -> IndexPlan {
         ],
     ));
 
+    // FR-162 — one document per pod, process and hour: how many sockets each
+    // role's identities held at most (`roomler_core::ws::budget_record`).
+    // Counts only, and already hourly, so it is kept as long as the hourly
+    // rollups are. `ts` is the hour's start: the expiry and every read.
+    sets.push(set(
+        "stats_sockets",
+        vec![index_ttl(bson::doc! { "ts": 1 }, 90 * 24 * 60 * 60)],
+    ));
+
     // Presence transition ledger (online|stale|offline), appended after the
     // `agents.last_presence` CAS — exactly-once across pods by construction.
     // Long TTL: transitions are rare and the 1-year uptime strips need them.

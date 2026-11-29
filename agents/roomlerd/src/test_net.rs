@@ -16,7 +16,11 @@
 //! * the switches that production code passes its own values through where a
 //!   test reaches it: [`rc_engine`], [`GATHER`] and [`any_v4`]. Outside this
 //!   crate's own test build each is the identity, so a daemon on a real host
-//!   binds exactly as before.
+//!   binds exactly as before. A test in another crate reaches the first through
+//!   the session peer's `Gather` (#4611): `OrgCtx::with_rc_gather` for the
+//!   sessions a signalling loop builds, the last argument of `AgentPeer::new`
+//!   for one it builds itself. Production passes `Gather::AllInterfaces`,
+//!   which `rc_engine` returns the engine untouched for.
 //!
 //! A test that has to bind elsewhere (the socket webrtc-ice opens for a STUN
 //! or TURN server, quinn-udp's GSO probe, mDNS) says why in a
@@ -31,20 +35,28 @@ use tunnel_core::transport::webrtc_dc::Gather;
 use webrtc::api::setting_engine::SettingEngine;
 
 /// The remote-desktop session's engine, after production has set its own
-/// filters on it: confined to loopback in this crate's tests, and returned
-/// as it came anywhere else. The one vnet a session's engine can carry, the
-/// L0 harness's hook (`peer::l0`), is installed by an integration test only,
-/// where this is the identity: a loopback filter would leave a vnet no
-/// address.
+/// filters on it, gathering where `gather` says: the session's loop passes
+/// its `OrgCtx`'s value, every interface outside a test, and the engine comes
+/// back as it came; a test in another crate passes `Gather::LoopbackOnly`
+/// (#4611), and the engine is confined to loopback, as it is in this crate's
+/// own tests whatever the caller passed. The one vnet a session's engine can
+/// carry, the L0 harness's hook (`peer::l0`), is installed by an integration
+/// test only, which passes `Gather::AllInterfaces` and turns the vnet's mDNS
+/// off itself: a loopback filter would leave a vnet no address.
 #[inline]
-pub(crate) fn rc_engine(setting: SettingEngine) -> SettingEngine {
-    #[cfg(test)]
-    let setting = {
-        let mut setting = setting;
-        tunnel_core::transport::webrtc_dc::confine_to_loopback(&mut setting);
-        setting
+pub(crate) fn rc_engine(mut setting: SettingEngine, gather: Gather) -> SettingEngine {
+    let gather = if cfg!(test) {
+        Gather::LoopbackOnly
+    } else {
+        gather
     };
-    setting
+    match gather {
+        Gather::AllInterfaces => setting,
+        Gather::LoopbackOnly => {
+            tunnel_core::transport::webrtc_dc::confine_to_loopback(&mut setting);
+            setting
+        }
+    }
 }
 
 /// Where a tunnel's peer gathers: every interface, and loopback in this
