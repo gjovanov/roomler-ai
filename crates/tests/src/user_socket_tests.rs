@@ -7,7 +7,8 @@
 //! nothing is ended within the receive deadline and leaves the pod's
 //! connections, as a close leaves them. And on the default settings: the
 //! server ignores a client's `presence:update`, which no client sends and no
-//! UI reads.
+//! UI reads; and a client's Ping is answered by one Pong, with its payload
+//! (#4692).
 
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ use futures::{SinkExt, StreamExt};
 use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::agent_socket_writer_tests::pongs_within;
 use crate::fixtures::test_app::TestApp;
 
 /// The Ping period the cells run.
@@ -254,4 +256,26 @@ async fn the_server_ignores_a_clients_presence_update() {
         updates.is_empty(),
         "the member gets no presence:update: {updates:?}"
     );
+}
+
+/// A client sends a Ping with a payload of its own: within the next 2 s it
+/// hears exactly one Pong, with that payload. The server runs its default
+/// settings here.
+#[tokio::test]
+async fn a_clients_ping_is_answered_by_one_pong() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("usersocket4").await;
+    let mut ws = connect(&app, &tenant.member.access_token).await;
+
+    ws.send(Message::Ping(b"4692".to_vec().into()))
+        .await
+        .expect("the Ping goes out");
+    let pongs = pongs_within(&mut ws).await;
+    assert_eq!(
+        pongs,
+        ["4692"],
+        "one Pong, with the Ping's payload: heard {} Pongs",
+        pongs.len()
+    );
+    let _ = ws.close(None).await;
 }
