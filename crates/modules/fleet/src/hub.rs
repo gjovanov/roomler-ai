@@ -7890,6 +7890,149 @@ mod tests {
         ));
     }
 
+    // ─── #4670: a removal's kick ends the connection it removed ──────────
+
+    /// A connection's three halves as the socket's handler holds them: its
+    /// own sender, its cancel, and the queue the pump reads.
+    type Connection = (ClientTx, Arc<AgentCancel>, mpsc::Receiver<ServerMsg>);
+
+    fn connect(hub: &Hub, agent_id: ObjectId) -> Connection {
+        hub.register_agent(
+            agent_id,
+            ObjectId::new(),
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            false,
+        )
+    }
+
+    /// A connection, kicked so that the kick reads `want`: `Told`, `NotTold`,
+    /// or `GoodbyeLost` with the connection's queue full.
+    fn kicked(hub: &Hub, want: KickOutcome) -> Connection {
+        let agent_id = ObjectId::new();
+        let conn = connect(hub, agent_id);
+        if want == KickOutcome::GoodbyeLost {
+            let mut id = 0;
+            while hub.send_to_agent(agent_id, ServerMsg::Pong { id }).is_ok() {
+                id += 1;
+            }
+        }
+        assert_eq!(
+            hub.kick_removed_agent(agent_id, want != KickOutcome::NotTold),
+            want
+        );
+        conn
+    }
+
+    /// Whether the connection's cancel has fired: a fired one holds a permit,
+    /// which this takes.
+    fn fired(cancel: &AgentCancel) -> bool {
+        use futures::FutureExt;
+        cancel.notified().now_or_never().is_some()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kick_ends_the_removed_connection_once_its_bound_passes() {
+        use crate::socket_end::SocketEnd;
+        let hub = test_hub().await;
+        for want in [
+            KickOutcome::Told,
+            KickOutcome::NotTold,
+            KickOutcome::GoodbyeLost,
+        ] {
+            let (_tx, cancel, _rx) = kicked(&hub, want);
+            tokio::time::sleep(REMOVED_CLOSE_WITHIN - Duration::from_millis(1)).await;
+            assert!(!fired(&cancel), "{want:?}: not before the bound");
+            assert_eq!(cancel.reason(), None, "{want:?}: nothing recorded yet");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            assert!(fired(&cancel), "{want:?}: the cancel fires once it passes");
+            assert_eq!(cancel.reason(), Some(CancelReason::Removed), "{want:?}");
+            assert_eq!(
+                SocketEnd::Cancelled(cancel.reason()).by(),
+                Some("removed"),
+                "{want:?}: the disconnect line names the removal"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kick_that_finds_no_connection_ends_nothing() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        assert_eq!(
+            hub.kick_removed_agent(agent_id, true),
+            KickOutcome::NotRegistered
+        );
+        let (_tx, cancel, _rx) = connect(&hub, agent_id);
+        tokio::time::sleep(REMOVED_CLOSE_WITHIN * 2).await;
+        assert!(!fired(&cancel));
+        assert_eq!(cancel.reason(), None);
+        assert!(hub.is_agent_online(agent_id));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_goodbye_is_queued_before_the_removed_connection_ends() {
+        let hub = test_hub().await;
+        let (_tx, cancel, mut rx) = kicked(&hub, KickOutcome::Told);
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(ServerMsg::Goodbye {
+                    reason: AgentCloseReason::AgentDeleted,
+                    ..
+                })
+            ),
+            "the goodbye is queued at the kick"
+        );
+        assert!(!fired(&cancel), "and the cancel waits out its bound");
+        tokio::time::sleep(REMOVED_CLOSE_WITHIN + Duration::from_millis(1)).await;
+        assert!(fired(&cancel));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kick_ends_only_the_connection_it_removed() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let (_old_tx, old, _old_rx) = connect(&hub, agent_id);
+        assert_eq!(hub.kick_removed_agent(agent_id, true), KickOutcome::Told);
+        // The device enrols again with the same machine: the same agent id,
+        // a new connection.
+        let (_tx, new, _rx) = connect(&hub, agent_id);
+        tokio::time::sleep(REMOVED_CLOSE_WITHIN + Duration::from_millis(1)).await;
+        assert!(fired(&old), "the removed connection ends");
+        assert_eq!(old.reason(), Some(CancelReason::Removed));
+        assert!(!fired(&new), "the new connection is not the kick's to end");
+        assert_eq!(new.reason(), None);
+        assert!(!new.server_ended().get());
+        assert!(hub.is_agent_online(agent_id));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_kick_control_event_ends_the_removed_connection_once_its_bound_passes() {
+        let hub = test_hub().await;
+        for goodbye in [true, false] {
+            let agent_id = ObjectId::new();
+            let (_tx, cancel, _rx) = connect(&hub, agent_id);
+            crate::ctrl::apply_rc_ctrl(
+                &hub,
+                &serde_json::json!({
+                    "class": "rc",
+                    "evt": "kick",
+                    "agent_id": agent_id.to_hex(),
+                    "goodbye": goodbye,
+                }),
+            );
+            assert!(!hub.is_agent_online(agent_id));
+            tokio::time::sleep(REMOVED_CLOSE_WITHIN - Duration::from_millis(1)).await;
+            assert!(!fired(&cancel), "goodbye {goodbye}: not before the bound");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            assert!(fired(&cancel), "goodbye {goodbye}: once it passes");
+            assert_eq!(cancel.reason(), Some(CancelReason::Removed));
+        }
+    }
+
     /// FR-132 P1b — the document a test pushes: a managed key at `revision`,
     /// provenance included, because the ctrl lane carries it as JSON.
     fn desired_at(revision: u64, deny: &str) -> DesiredConfig {
