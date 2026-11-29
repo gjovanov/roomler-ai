@@ -31,8 +31,9 @@
 //      or E is a call to a closure of that function, or to a function of the same file, whose body
 //      does one of the two. A vnet's addresses are virtual, but its mDNS socket is a real one.
 //   2. `signaling::run(`: the loop's `OrgCtx`, its first argument, is given
-//      `.with_rc_gather(Gather::LoopbackOnly)`, so each session peer the loop builds gathers on
-//      loopback (production's loops are given nothing, and gather on every interface).
+//      `.with_rc_gather(Gather::LoopbackOnly)`, so each session peer and each tunnel answerer the
+//      loop builds gathers on loopback (production's loops are given nothing, and gather on every
+//      interface).
 //   3. `AgentPeer::new(`: it is passed `Gather::LoopbackOnly`, or the function that calls it puts the
 //      session on a vnet with mDNS off through the L0 hook (`l0::set_setting_engine_hook`).
 //   4. `TunnelClientHub::new(`: the agent's tunnel client builds the offering peer of every webrtc
@@ -388,7 +389,7 @@ function auditFile(rel, src) {
       fault(
         m.index,
         2,
-        'the session peers this loop builds gather on every interface. ' +
+        'the session peers and tunnel answerers this loop builds gather on every interface. ' +
           'Give it its OrgCtx as `<ctx>.with_rc_gather(Gather::LoopbackOnly)`.'
       );
     }

@@ -50,7 +50,7 @@ use crate::forward::{
 use crate::signaling_link::{TunnelSignalingSink, TunnelSignalingSource};
 use crate::transport::quic::{self, QuicConnection, QuicPeer};
 use crate::transport::relay;
-use crate::transport::webrtc_dc::TunnelPeer;
+use crate::transport::webrtc_dc::{Gather, TunnelPeer};
 use crate::transport::{TRANSPORT_QUIC_DERP_V1, TRANSPORT_QUIC_V1, TRANSPORT_WEBRTC_DC_V1};
 
 /// A `JoinHandle` that aborts its task when dropped.
@@ -402,6 +402,13 @@ pub struct SessionParams {
     /// [`ListeningHook`]). `None` when the caller has no liveness state to
     /// publish, or owns the listener itself (the daemon, FR-86 P1).
     pub on_listening: Option<ListeningHook>,
+    /// #4631 — where a `webrtc-dc-v1` session's peer gathers its host
+    /// candidates. Production passes [`Gather::AllInterfaces`]: the CLI writes
+    /// it, and the daemon's tunnel client passes its hub's, which is that
+    /// unless a test built the hub for loopback. In this crate's own tests the
+    /// peer gathers on loopback whatever is passed, as [`TunnelPeer::new`]'s
+    /// does. The QUIC flavors bind no peer of this kind and never read it.
+    pub gather: Gather,
 }
 
 /// Bind the session's loopback listener and, once it is bound, tell the owner
@@ -1100,6 +1107,7 @@ pub async fn establish_tunnel_session(
         params.target,
         session,
         terminate_guard,
+        params.gather,
     )
     .await?;
     Ok(Establishment::Established(Box::new(carrier)))
@@ -1108,7 +1116,9 @@ pub async fn establish_tunnel_session(
 /// The proven WebRTC SCTP DataChannel data plane (`webrtc-dc-v1`):
 /// build the peer, run the SDP/ICE handshake, open the DC pool and install
 /// its demuxes + keepalive, then hand back a [`Carrier`] that serves local
-/// TCP connections over round-robin flows.
+/// TCP connections over round-robin flows. The peer gathers where `gather`
+/// says ([`SessionParams::gather`]).
+#[allow(clippy::too_many_arguments)]
 async fn establish_webrtc(
     source: Box<dyn TunnelSignalingSource>,
     sink: Arc<dyn TunnelSignalingSink>,
@@ -1117,6 +1127,7 @@ async fn establish_webrtc(
     target: Target,
     session: Arc<SessionThroughput>,
     terminate: TerminateOnDrop,
+    gather: Gather,
 ) -> Result<Carrier> {
     // ────────────── Build TunnelPeer + SDP/ICE handshake ───────────
     let rtc_ice_servers: Vec<RTCIceServer> = ice_servers
@@ -1128,7 +1139,14 @@ async fn establish_webrtc(
         })
         .collect();
 
-    let peer = TunnelPeer::new(rtc_ice_servers)
+    // #4631 — loopback in this crate's own tests whatever the caller passed, as
+    // `TunnelPeer::new` does; outside them, where the caller says.
+    let gather = if cfg!(test) {
+        Gather::LoopbackOnly
+    } else {
+        gather
+    };
+    let peer = TunnelPeer::new_with(rtc_ice_servers, gather)
         .await
         .context("constructing TunnelPeer")?;
 

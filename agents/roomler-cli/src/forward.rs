@@ -441,6 +441,9 @@ async fn run_session(
             // #1685: one forward per process and no liveness state to
             // publish — the daemon's route reconciler is the consumer.
             on_listening: None,
+            // #4631: the CLI is production, and its peer gathers on every
+            // interface. Written out, so no default can change it.
+            gather: tunnel_core::transport::webrtc_dc::Gather::AllInterfaces,
         },
         supported_transports,
         request_transport,
