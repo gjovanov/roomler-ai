@@ -6182,7 +6182,9 @@ export function useRemoteControl(
    *  (`workers/rc-decode-recovery.ts`), which is all of them unless this
    *  browser set `roomler-rc-decode-recover=0`. Resolved beside
    *  `sessionChunkFraming`; the data-channel worker gets it in `init-canvas`,
-   *  and the media watchdog reads it for what counts as progress. */
+   *  and the media watchdog reads it for what counts as progress. FR-148
+   *  P4b-6 — the worker's frame order runs its rules 3 to 5 under it too, and
+   *  each `rc:decodestat` says so (`lanes: 2`, `sendDecodeStat`). */
   let sessionDecodeRecover = false
   /** FR-135 R3 — true when THIS session tries to move its video channel into
    *  the decode worker (`storedDcWorker`, `roomler-rc-dc-worker`). Resolved
@@ -7937,15 +7939,24 @@ export function useRemoteControl(
     media?: Partial<ViewerMediaWindow> | null,
     queueArrMs?: number | null,
     kf?: unknown,
+    order?: unknown,
   ) {
     const ch = channels.control
     if (!ch || ch.readyState !== 'open') return
+    const msg = decodeStatWireMessage(fps, struggling, age, probeRttMs, link, arrival, media, queueArrMs, statsRelay, kf)
+    // FR-148 P4b-6 — the declaration: with this session's switch on, its
+    // decode worker orders frames across its two video channels
+    // (`rc-frame-order.ts`), and every window says so. An agent writes a
+    // discardable frame on `video-deadline` only for a viewer that does. The
+    // order's counts ride along while any is non-zero (`decodeStatOrder`).
+    // With the switch off, neither key.
+    if (sessionDecodeRecover) {
+      msg.lanes = 2
+      const counts = decodeStatOrder(order)
+      if (counts) msg.order = counts
+    }
     try {
-      ch.send(
-        JSON.stringify(
-          decodeStatWireMessage(fps, struggling, age, probeRttMs, link, arrival, media, queueArrMs, statsRelay, kf),
-        ),
-      )
+      ch.send(JSON.stringify(msg))
     } catch {
       /* channel closed between check and send — drop */
     }
@@ -7977,6 +7988,9 @@ export function useRemoteControl(
     /** FR-148 P4b-5a — the key frames completed whole by channel, on a framed
      *  session's stats alone. */
     kf?: unknown
+    /** FR-148 P4b-6 — the frame order's counts, on a framed session's stats
+     *  with the switch on alone. */
+    order?: unknown
   }) {
     const drops = typeof m.framesDroppedBacklog === 'number' ? m.framesDroppedBacklog : 0
     const delta = Math.max(0, drops - lastBacklogDrops)
@@ -8027,6 +8041,8 @@ export function useRemoteControl(
       typeof m.queueArrMs === 'number' ? m.queueArrMs : null,
       // FR-148 P4b-5a — as it came; `decodeStatWireMessage` keeps two counts or none.
       m.kf,
+      // FR-148 P4b-6 — as it came; `decodeStatOrder` keeps four counts or none.
+      m.order,
     )
   }
 
@@ -14706,6 +14722,30 @@ export function selectedRelayProtocol(report: RTCStatsReport): RelayProtocol | n
   if (!local || local.type !== 'local-candidate' || local.candidateType !== 'relay') return null
   const p = local.relayProtocol
   return p === 'udp' || p === 'tcp' || p === 'tls' ? p : null
+}
+
+/** FR-148 P4b-6 — the frame order's counts, by name (`rc-frame-order.ts`). */
+const DECODE_STAT_ORDER_KEYS = ['gaps_unordered', 'held', 'late_discardable', 'lost_discardable'] as const
+
+/**
+ * FR-148 P4b-6 — the frame order's counts as `rc:decodestat` carries them, in
+ * `order`: exactly the four, each a non-negative integer clamped to a safe
+ * integer, and only while any of them is non-zero. `null`, so no key, for
+ * anything else, as for `kf`. The page puts them on with the switch on alone
+ * (`sendDecodeStat`).
+ */
+export function decodeStatOrder(v: unknown): Record<string, number> | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null
+  const src = v as Record<string, unknown>
+  const out: Record<string, number> = {}
+  let any = false
+  for (const key of DECODE_STAT_ORDER_KEYS) {
+    const n = src[key]
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) return null
+    out[key] = Math.min(n, Number.MAX_SAFE_INTEGER)
+    if (n > 0) any = true
+  }
+  return any ? out : null
 }
 
 /**
