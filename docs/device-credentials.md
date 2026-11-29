@@ -97,11 +97,11 @@ Enrollment **revives** a removed row in place for the same `(tenant_id, machine_
 | Site | Where |
 |---|---|
 | `AuthAgent` (every agent HTTP route) | `generation_refusal`, `crates/modules/fleet/src/auth_agent.rs:103` |
-| the agent socket, decided before the upgrade (answers 401) | `ws_upgrade_agent`, `crates/modules/fleet/src/socket.rs:1539` |
-| the agent socket's registration, after the hello, while the token rotation is on: a refusal registers and writes nothing, and a removed or quarantined row is the removal's to answer | `registration_generation`, on its own read of the row on the primary, `crates/modules/fleet/src/socket.rs:1367` |
+| the agent socket, decided before the upgrade (answers 401) | `ws_upgrade_agent`, `crates/modules/fleet/src/socket.rs:1565` |
+| the agent socket's registration, after the hello, while the token rotation is on: a refusal registers and writes nothing, and a removed or quarantined row is the removal's to answer | `registration_generation`, on its own read of the row on the primary, `crates/modules/fleet/src/socket.rs:1393` |
 | DERP, decided before the upgrade (answers 401) | `crates/modules/network/src/derp.rs:410` |
 | DERP's registration, after the registration frame, while the token rotation is on: a refusal writes nothing, and the row is judged in the upgrade's order (removed or quarantined first, then the generation), so a row that cannot be read refuses, as at the upgrade | `registration_generation`, on its own read of the row on the primary, `crates/modules/network/src/derp.rs:506` |
-| the tunnel-client socket: its upgrade, its 60 s check and each `rc:tunnel.open`, each asking the tunnel-client admission rule ([tunnels.md](tunnels.md#one-rule-admits-a-tunnel-client-4574)) | `tunnel_admission::refusal`, `crates/modules/network/src/tunnel_admission.rs:62`, asked at `crates/modules/network/src/tunnel.rs:2791` (the upgrade), `:2177` (the 60 s check) and `:1930` (`open_refusal`) |
+| the tunnel-client socket: its upgrade, its 60 s check and each `rc:tunnel.open`, each asking the tunnel-client admission rule ([tunnels.md](tunnels.md#one-rule-admits-a-tunnel-client-4574)) | `tunnel_admission::refusal`, `crates/modules/network/src/tunnel_admission.rs:62`, asked at `crates/modules/network/src/tunnel.rs:2838` (the upgrade), `:2196` (the 60 s check) and `:1949` (`open_refusal`) |
 | the tunnel-client HTTP routes, the renewal and the agent roster, asking the same rule | `accepted_tunnel_client`, `crates/modules/network/src/routes/tunnel.rs:580` |
 
 - **The order at each site:** the deleted/quarantined check runs first, so a removed device still gets its typed `Goodbye AgentDeleted` and exits 7. The generation is compared only on a live row.
@@ -133,7 +133,7 @@ What a revive keeps, and nothing else:
 
 Everything else is what a new enrollment writes: every policy and approval at its closed default, no connect code, no approved routes, no key-rotation order, the machine's own name with no admin label or tag, and as owner the person whose enrollment token revived it. The device's own reports (capabilities, host key, device key, power, keep busy) wait for its first hello, as a new device's do. This holds by construction: the revive **replaces** the document with the one `AgentDao::new_row` builds for a new enrollment, so a field added later resets too.
 
-Before the row comes back, `HookRegistry::agent_revived` asks each holder to drop what it holds about the removed device (`network`, `crates/modules/network/src/hooks.rs:74`):
+Before the row comes back, `HookRegistry::agent_revived` asks each holder to drop what it holds about the removed device (`network`, `crates/modules/network/src/hooks.rs:90`):
 
 - **its place in the org's tunnel policies**: its id leaves every live policy's subjects and targets (`TunnelPolicyDao::forget_agent`). A policy that named only this device is left naming nobody and grants nothing; it stays in the list to edit or delete;
 - **a lease its removal left behind**, normally none. A removal releases the device's overlay lease before the row goes; if that release did not happen, the leftover node goes through the same release (tombstone, then the pool, then the peers' `removes`). The device's first join then takes a fresh lease, as any device does ([overlay-communication.md](overlay-communication.md#address-leases--allocation-and-release)).
@@ -148,7 +148,7 @@ The server logs each revive: `enroll: a removed device enrolled again and starts
 
 ### A connected device is told at once, and its socket ends within 5 s (#2267, #4670)
 
-A removal ends with a **kick**, run on the pod the request landed on and, through the control channel, on the pod that holds the device's socket (`kick`, `crates/modules/fleet/src/removal.rs:98`). It takes the device out of the hub and queues `rc:goodbye AgentDeleted` on its socket (`Hub::kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1345`). The daemon stops on it exactly as it does when a connection is refused: it closes its peers, raises the needs-attention sentinel, drops any exit-node routes and exits 7 (`agents/roomlerd/src/signaling.rs:1486`).
+A removal ends with a **kick**, run on the pod the request landed on and, through the control channel, on the pod that holds the device's socket (`kick`, `crates/modules/fleet/src/removal.rs:98`). It takes the device out of the hub and queues `rc:goodbye AgentDeleted` on its socket (`Hub::kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1354`). The daemon stops on it exactly as it does when a connection is refused: it closes its peers, raises the needs-attention sentinel, drops any exit-node routes and exits 7 (`agents/roomlerd/src/signaling.rs:1486`).
 
 Before #2267 the kick took the device out of the hub, with no goodbye.
 
