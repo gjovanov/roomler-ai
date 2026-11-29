@@ -1337,7 +1337,7 @@ one still in setup, and one whose exit holds no window take today's path.
 **The window.** Fleet reads the scope once per hello for both windows (`resume_hello`,
 `crates/modules/fleet/src/resume_scope.rs:380`; `windows_for`, `:447`) and sends
 `rc:agent.tunnel_resume_window {secs}` right after FR-138's `rc:agent.resume_window`
-(`crates/modules/fleet/src/socket.rs:287`), only to a connection that advertises the verb. Each connection holds its
+(`crates/modules/fleet/src/socket.rs:296`), only to a connection that advertises the verb. Each connection holds its
 window in a cell (`TunnelWindow`, `crates/core/src/agent_socket.rs:105`), shared by its context and the hub's entry. A
 scope change sets the cell and tells the device again (`reannounce_tunnel`, `resume_scope.rs:474`;
 `Hub::announce_tunnel_window`, `crates/modules/fleet/src/hub/resume.rs:400`), and a teardown reads its own
@@ -1859,7 +1859,7 @@ flowchart TD
 | `…::a_device_forwards_on_its_owners_roles_until_its_owner_leaves_the_org` (`:398`) | a device forwards on its owner's role, and is refused once the owner left the org |
 | `…::a_role_of_another_org_or_one_the_org_deleted_satisfies_no_policy_here` (`:455`) | a role of another org, and a role the org deleted, grant nothing here; the rule naming the other org's role is a stored one, because a policy write takes only the org's roles |
 | `…::the_other_subject_kinds_forward_as_before` (`:539`) | user, tunnel client, all users and device subjects as before; a role-or-user policy still forwards through the user |
-| `tunnel::tests` (`crates/modules/network/src/tunnel.rs:2903`) | no live role subject: no read; only a deleted role policy: no read; the roles read decide the role policy; a failed read: no roles, the WARN, no allow, while a user subject still allows |
+| `tunnel::tests` (`crates/modules/network/src/tunnel.rs:2914`) | no live role subject: no read; only a deleted role policy: no read; the roles read decide the role policy; a failed read: no roles, the WARN, no allow, while a user subject still allows |
 
 ### A retired agent-session grant is refused (FR-137)
 
@@ -2090,7 +2090,7 @@ never a lookup failure.
 
 | Asked by | The token's generation | When the rule refuses | When the row cannot be read | Where it asks |
 |---|---|---|---|---|
-| the socket's upgrade | the one the upgrade is handed | `rc:tunnel.revoked` and close 4003; the socket does not start | no frame; the socket is dropped | `ws_upgrade_tunnel_client`, `crates/modules/network/src/tunnel.rs:2857` |
+| the socket's upgrade | the one the upgrade is handed | `rc:tunnel.revoked` and close 4003; the socket does not start | no frame; the socket is dropped | `ws_upgrade_tunnel_client`, `crates/modules/network/src/tunnel.rs:2868` |
 | the 60 s check, on every tick while the socket is open | the one the upgrade admitted | the session's exit is told first, once, then `rc:tunnel.revoked` with the rule's reason; the socket closes, in bounded time ([below](#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)) | the socket stays open | `spawn_revocation_check`, `crates/modules/network/src/tunnel.rs:2216` |
 | each `rc:tunnel.open` on the socket | the one the upgrade admitted | `rc:error` `origin_revoked` with the rule's reason; no session starts, and the session the socket holds is left as it is | `rc:error` `origin_lookup_failed`; no session starts | `open_refusal`, `crates/modules/network/src/tunnel.rs:1967` |
 | the client's HTTP routes, `POST /api/tunnel-client/renew` and `GET /api/tunnel-client/agents` | the request's | 401 with the rule's reason | 500; a row that does not exist is 401 `no such tunnel client` | `accepted_tunnel_client`, `crates/modules/network/src/routes/tunnel.rs:600` |
@@ -2138,8 +2138,8 @@ which reads the deletion before the status.
   archive does for each of its devices, and the daemon stops on the goodbye: it exits 7
   for its primary org, and a secondary org's loop ends. A deleted or quarantined device
   that connects hears `rc:goodbye` at its connect
-  (`crates/modules/fleet/src/socket.rs:1694-1702`), and one whose row is gone is refused
-  401 before the upgrade (`:1630-1638`). No server path quarantines a device's row
+  (`crates/modules/fleet/src/socket.rs:1716-1724`), and one whose row is gone is refused
+  401 before the upgrade (`:1639-1647`). No server path quarantines a device's row
   while it is connected: the one writer of a device's `quarantined` is a re-enrolment
   that carries it over from a quarantined tombstone
   (`crates/services/src/dao/agent.rs:376-377`). A temporary device's removal deletes its
@@ -2204,7 +2204,7 @@ it opens once more at the next control socket the daemon is given (`Stop`,
 between its row's write and the daemon's stop on the goodbye
 ([step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639)), and a deleted or
 quarantined device that connects hears `rc:goodbye` at its connect
-(`crates/modules/fleet/src/socket.rs:1694-1702`), on which the daemon exits 7 for its
+(`crates/modules/fleet/src/socket.rs:1716-1724`), on which the daemon exits 7 for its
 primary org, and a secondary org's loop ends. So a re-armed flow serves again only on
 a control socket whose row the server admits. The supervisor's `Err` arm reads the
 classifier (`client_mgr.rs:1515`):
@@ -2385,7 +2385,7 @@ Ping of its own every 30 s from its writer, whatever its reader is doing.
   in the queue at most as long
   ([below](#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)). A Ping
   sent from the read loop would wait on the socket's sink: that trap is why the agent
-  socket's server sends no Ping at all (`crates/modules/fleet/src/socket.rs:585-594`).
+  socket's server sends no Ping at all (`crates/modules/fleet/src/socket.rs:594-603`).
   Here the Ping goes from the write side.
 - ⚠️ **A frame that has arrived wins.** The `select!` is `biased` with the deadline
   last, so a client whose frames waited while a handler ran is not ended for the wait.

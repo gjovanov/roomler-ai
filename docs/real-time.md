@@ -1097,7 +1097,7 @@ A registration that a rotation ended closes with
   that has delivered no frame for 90 s, as a lost link (#4600,
   `crates/core/src/ws/writer.rs:31`, `:40`). The page sends its own `ping` every 30 s
   (`ui/src/stores/ws.ts:181`) and dials again 3 s after any close (`:217`). Every
-  end of the socket runs its cleanup once (`crates/api/src/ws/handler.rs:324`).
+  end of the socket runs its cleanup once (`crates/api/src/ws/handler.rs:334`).
 
 ### The control socket at a network change (FR-22 Part 5)
 
@@ -1310,14 +1310,14 @@ matter, is still proven on the fleet.
 ### How an agent socket ended (#3517)
 
 Every end of a registered agent socket leaves one line on the pod that held it, at the
-end of its teardown (`crates/modules/fleet/src/socket.rs:1163-1175`), and its `cause`
+end of its teardown (`crates/modules/fleet/src/socket.rs:1172-1184`), and its `cause`
 says how the socket ended:
 
 ```
 INFO roomler_ai_mod_fleet::socket: remote-control agent WS disconnected agent_id=… cause=error kind=eof error="…"
 ```
 
-Each exit of the read loop (`socket.rs:614`) breaks with a `SocketEnd`
+Each exit of the read loop (`socket.rs:623`) breaks with a `SocketEnd`
 (`crates/modules/fleet/src/socket_end.rs:33`), so an exit added later does not compile
 until it names its cause. `cause` is always on the line. Every other field appears only
 with the cause it belongs to, so the line never carries a field that means nothing for
@@ -1342,7 +1342,7 @@ flowchart LR
 | `close` | `code`, `reason` (quoted) | the device sent a close frame with a status code |
 | `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2493`) |
 | `error` | `kind`, `error` (quoted) | the read failed; `kind` below |
-| `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:636`). The check runs on a tick, so `elapsed_s` reads past the deadline |
+| `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:645`). The check runs on a tick, so `elapsed_s` reads past the deadline |
 | `cancelled` | `by` | the Hub cancelled the loop; `by` below |
 | `sleep` | — | the device said it is going to sleep (FR-55 P4). Its daemon sends a close frame next, which the loop never reads |
 | `stream_end` | — | the stream ended with neither a frame nor an error. tokio-tungstenite ends it that way only after a close or an error, and the loop leaves on both first, so this is not expected |
@@ -1385,12 +1385,12 @@ pins. If axum moves to another one, every error reads `other`, and the loopback 
 `socket::tests::a_dropped_tcp_leg_reads_eof` fails first.
 
 **Before the hello.** A socket that ends before its `rc:agent.hello` registered nothing,
-so it gets no disconnect line. The hello wait (`read_hello`, `socket.rs:1739`,
-over `read_next_rc`, `:1435`) says how it ended on its own warn line,
+so it gets no disconnect line. The hello wait (`read_hello`, `socket.rs:1762`,
+over `read_next_rc`, `:1444`) says how it ended on its own warn line,
 `agent opened WS without rc:agent.hello — closing`, with the same `cause`, `code`,
 `reason`, `kind` and `error`. Before #3517 that line read `other=None` for every end.
 
-A control socket has 120 s to say its hello (`HELLO_WAIT`, `socket.rs:1735`,
+A control socket has 120 s to say its hello (`HELLO_WAIT`, `socket.rs:1758`,
 FR-22 P5a). One that says none and does not end either is closed then, with
 `cause=no_hello elapsed_s=120` on that warning. The time is the whole wait's: frames that
 are no hello do not start it again. A device says its hello right after the upgrade.
@@ -1418,7 +1418,7 @@ socket only on a connection whose server said it accepts one. A device that can 
 says the `ws-handover` verb in its hello (`RpcCap::WsHandover`,
 `crates/remote_control/src/models.rs:1254`), and the server answers after the
 registration with `rc:agent.handover {level}` (`ServerMsg::AgentHandover`,
-`crates/remote_control/src/signaling.rs:2720`; the send, `socket.rs:297`). The level is
+`crates/remote_control/src/signaling.rs:2720`; the send, `socket.rs:306`). The level is
 the server's `rc.control_ws_handover` setting (`crates/config/src/settings.rs:1174`), one
 word of `Level` (`crates/remote_control/src/handover.rs:21`):
 
@@ -1449,9 +1449,9 @@ A setting that names no level is read as `off` and logged once, as a warning (`a
 **At the registration (FR-155).** A socket refused at its registration registered nothing
 either, and gets no disconnect line; its own line says why. `refusing agent WS: below the
 generation this pod admits for the device`, with `floor`, is the Hub's refusal
-(`socket.rs:264`): a rotation's floor (P1b) or, while the rotation is on, the entry of a
+(`socket.rs:268`): a rotation's floor (P1b) or, while the rotation is on, the entry of a
 higher generation, which stays (P1c). While the rotation is on, the registration first
-reads the row after the hello (`registration_generation`, `socket.rs:1393`), and its
+reads the row after the hello (`registration_generation`, `socket.rs:1402`), and its
 refusals carry `at=registration`: `refusing agent WS: token of another generation`, with
 the upgrade's `reason` and `row_gen`, and `refusing agent WS: row gone (a reaped ephemeral
 device?)`.
