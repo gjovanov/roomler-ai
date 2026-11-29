@@ -54,14 +54,53 @@ struct NetConn {
 /// relay, DERP-ticket, SSH and key-rotation code.
 pub struct NetworkAgentSocket {
     state: NetworkState,
-    conns: DashMap<String, Arc<Mutex<NetConn>>>,
+    conns: Arc<DashMap<String, Arc<Mutex<NetConn>>>>,
+}
+
+/// FR-158 P2b — the connections' session maps, as a tunnel claim moves a
+/// client half's session into the claiming connection's.
+#[derive(Clone)]
+pub(crate) struct ClientSessions(Arc<DashMap<String, Arc<Mutex<NetConn>>>>);
+
+impl ClientSessions {
+    /// The claimed client half's `session` goes into `conn`'s map, out of the
+    /// map of `from` (the connection on this pod that held the half until the
+    /// claim, if any). `false` when `conn` has closed: its teardown took its
+    /// map out before the session was in it, so the caller ends what that
+    /// teardown would have. No map guard is held across the awaits (R4).
+    pub(crate) async fn adopt(
+        &self,
+        conn: &str,
+        session: TunnelSession,
+        from: Option<&str>,
+    ) -> bool {
+        let sid = session.tunnel_session_id;
+        let older = from
+            .filter(|c| *c != conn)
+            .and_then(|c| self.0.get(c).map(|e| e.value().clone()));
+        if let Some(older) = older {
+            older.lock().await.sessions.remove(&sid);
+        }
+        let Some(mine) = self.0.get(conn).map(|e| e.value().clone()) else {
+            return false;
+        };
+        mine.lock().await.sessions.insert(sid, session);
+        // A teardown that took the connection out meanwhile may have taken
+        // its map before the insert: then the session is in a map nobody
+        // reads. One that took it after the insert sees the session itself,
+        // and the caller's end then finds the half no longer this
+        // connection's.
+        self.0
+            .get(conn)
+            .is_some_and(|e| Arc::ptr_eq(e.value(), &mine))
+    }
 }
 
 impl NetworkAgentSocket {
     pub fn new(state: NetworkState) -> Self {
         Self {
             state,
-            conns: DashMap::new(),
+            conns: Arc::new(DashMap::new()),
         }
     }
 
@@ -246,8 +285,11 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
             })),
         );
         // FR-158 P2 — the hello's tunnel claims, each answered once before
-        // the read loop starts (R2: within `tunnel_resume::CLAIM_DEADLINE`).
-        crate::tunnel_resume::answer_claims(&self.state, ctx).await;
+        // the read loop starts (R2: decided within
+        // `tunnel_resume::CLAIM_DEADLINE`). A claimed client half's session
+        // moves into this connection's map.
+        crate::tunnel_resume::answer_claims(&self.state, ctx, &ClientSessions(self.conns.clone()))
+            .await;
     }
 
     /// The device's warm-relay choice mirrored onto its overlay node.

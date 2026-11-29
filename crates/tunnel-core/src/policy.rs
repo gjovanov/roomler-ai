@@ -156,11 +156,16 @@ pub fn target_matches(targets: &[PolicyTarget], agent_id: ObjectId) -> bool {
 /// forward's to decide ([`evaluate`]). As for [`evaluate`], callers pass the
 /// device's tenant's policies only.
 pub fn admits_any(
-    _policies: &[TunnelPolicy],
-    _subject: &ResolvedSubject,
-    _agent_id: ObjectId,
+    policies: &[TunnelPolicy],
+    subject: &ResolvedSubject,
+    agent_id: ObjectId,
 ) -> bool {
-    false
+    policies.iter().any(|p| {
+        p.deleted_at.is_none()
+            && subject_matches(&p.subjects, subject)
+            && target_matches(&p.targets, agent_id)
+            && !p.allowlist.is_empty()
+    })
 }
 
 // ────────────────────────────────────────────────────────────────────────────

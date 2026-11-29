@@ -8,10 +8,14 @@
 //! `tunnel_sessions`. When a device's control socket drops, the halves that
 //! connection held are detached (`resume_by = now + window`) and nothing is
 //! sent to anyone. A claim in the device's next hello is decided from the
-//! record; in P2a every claim is refused. The pod that holds a waiting half
-//! ends the session at `resume_by`, and a sweep ends the records no pod holds.
-//! Each end the server decides asks the exit to close its connection, and
-//! never the client (#4542).
+//! record (P2b): one that passes every check commits at the next
+//! `attach_seq`, the pod rebuilds what it holds of the session, and the
+//! device hears `rc:tunnel.resumed`; any other is refused. A forward request
+//! that comes while the exit is away waits for the exit's claim. The hello's
+//! registration read ends the records naming the device that it did not
+//! claim. The pod that holds a waiting half ends the session at `resume_by`,
+//! and a sweep ends the records no pod holds. Each end the server decides
+//! asks the exit to close its connection, and never the client (#4542).
 //!
 //! **What a pod holds.** One [`Kept`] entry per kept session it holds a half
 //! of ([`NetworkState::tunnel_kept`]), each half named by the connection that
@@ -29,6 +33,7 @@
 //! connection held.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bson::{DateTime, oid::ObjectId};
@@ -42,12 +47,14 @@ use roomler_ai_remote_control::signaling::{
 };
 use roomler_ai_services::dao::tunnel_session::{EndFence, HalfKey};
 use roomler_core::{AgentCtx, ServerEnded, TunnelWindow};
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
-use tunnel_core::policy::Principal;
+use tunnel_core::policy::{Principal, ProtocolKind};
 use tunnel_core::transport::TRANSPORT_QUIC_V1;
 
 use crate::NetworkState;
-use crate::tunnel::{Originator, unindex_session_target};
+use crate::agent_socket::ClientSessions;
+use crate::tunnel::{OriginQueue, Originator, Pushed, TunnelSession, unindex_session_target};
 
 /// The most records one sweep cycle ends; the next cycle reads on.
 const SWEEP_LIMIT: i64 = 200;
@@ -65,6 +72,22 @@ pub const CLAIMS_AT_ONCE: usize = 8;
 /// How long a device's removal waits on ending its kept sessions
 /// ([`end_removed`]).
 pub const REMOVAL_BUDGET: Duration = Duration::from_secs(5);
+/// P2b — how long past [`CLAIM_DEADLINE`] a hello waits for the commits its
+/// claims started. A commit still running then answers its own claim.
+pub const ANSWER_GRACE: Duration = Duration::from_secs(2);
+/// The most open records one hello's registration read ends.
+const REGISTRATION_LIMIT: i64 = 256;
+/// How long the newest-connection gate waits on the device's presence.
+const PRESENCE_READ_BUDGET: Duration = Duration::from_millis(250);
+/// O2 — the claims on this pod that found the session's other half attached
+/// on another pod.
+static SPLIT_CLAIMS: AtomicU64 = AtomicU64::new(0);
+
+/// O2's counter: the claims on this pod that found the session's other half
+/// attached on another pod.
+pub fn split_claims() -> u64 {
+    SPLIT_CLAIMS.load(Ordering::Relaxed)
+}
 
 /// One half of a kept session, as this pod holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +125,71 @@ pub struct Kept {
     /// What the close's audit names when no client half is left to write it.
     client_version: String,
     client_os: OsKind,
+    /// The forward requests held while the exit is away (P2b).
+    pub held: HeldRequests<HeldForward>,
+}
+
+impl Kept {
+    /// P2b — the entry a claim makes when this pod holds none for the session
+    /// (after a roll, the first claim on the survivor): both halves away
+    /// until claimed, at the record's number and `resume_by`, the opener's
+    /// version and OS as its device row names them at the claim.
+    fn from_row(row: &TunnelSessionRecord, opener: &Opener) -> Self {
+        Self {
+            tenant_id: row.tenant_id,
+            owner_user_id: row.owner_user_id,
+            client: Half {
+                agent_id: row.client.id,
+                conn: None,
+            },
+            exit: Half {
+                agent_id: row.exit.agent_id,
+                conn: None,
+            },
+            live: true,
+            seq: row.attach_seq,
+            resume_by_ms: row.resume_by.map(|d| d.timestamp_millis()),
+            whole_until_ms: i64::MAX,
+            client_window: TunnelWindow::default(),
+            client_ended: ServerEnded::default(),
+            client_version: opener.version.clone(),
+            client_os: opener.os,
+            held: HeldRequests::default(),
+        }
+    }
+}
+
+/// The opener's device as its row reads at a claim: the subject's owner, and
+/// what the close's audit names.
+#[derive(Debug, Clone)]
+struct Opener {
+    owner: ObjectId,
+    version: String,
+    os: OsKind,
+}
+
+/// FR-158 P2b — a forward request a kept session holds while its exit is
+/// away: what the forward path needs to decide it again once the exit's claim
+/// is in ([`crate::tunnel::replay_forward`]).
+#[derive(Clone)]
+pub struct HeldForward {
+    pub proto: ProtocolKind,
+    pub flow_id: u32,
+    pub dst_host: String,
+    pub dst_port: u16,
+    /// The originator as the request found it on its connection (owned).
+    pub orig: Originator,
+    pub session: TunnelSession,
+}
+
+impl std::fmt::Debug for HeldForward {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldForward")
+            .field("session", &self.session.tunnel_session_id)
+            .field("flow_id", &self.flow_id)
+            .field("proto", &self.proto)
+            .finish()
+    }
 }
 
 /// What decides whether a session is kept.
@@ -157,9 +245,9 @@ impl RowView {
     }
 }
 
-/// How the server answers one claim that a window lets it read. In P2a every
-/// claim is refused: it writes nothing, or it ends the record at the number
-/// it read.
+/// How the server answers one claim that a window lets it read: refused with
+/// nothing written, refused with the record ended at the number read, or
+/// resumed; or the fact the answer needs next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimAnswer {
     /// Refused, and nothing is written.
@@ -204,7 +292,7 @@ pub fn decide_claim(
     device: ObjectId,
     tenant: ObjectId,
     now_ms: i64,
-    _facts: &ClaimFacts,
+    facts: &ClaimFacts,
 ) -> ClaimAnswer {
     let Ok(Some(row)) = read else {
         return ClaimAnswer::Refuse;
@@ -220,22 +308,33 @@ pub fn decide_claim(
     if !names_this_device || row.ended {
         return ClaimAnswer::Refuse;
     }
-    // P2b: the newest-connection gate goes here, before any write.
+    let seq = row.attach_seq;
+    // The newest-connection gate, before any write: a displaced connection's
+    // claims never write. R6: at a hand-over's `act`, the new socket's hello
+    // comes while the old socket still holds the half; the new connection is
+    // the device's newest, so its claim goes on, and the old socket's later
+    // writes carry the old connection and number and lose.
+    match facts.newest {
+        None => return ClaimAnswer::Need(ClaimFact::Newest),
+        Some(false) => return ClaimAnswer::Refuse,
+        Some(true) => {}
+    }
     if row.resume_by_ms.is_some_and(|by| by <= now_ms) {
         // FR-138's rule: a claim past `resume_by` is refused, and the record
         // ends at the number read.
-        return ClaimAnswer::RefuseAndEnd {
-            seq: row.attach_seq,
-        };
+        return ClaimAnswer::RefuseAndEnd { seq };
     }
-    // P2a only: any other claim is refused the same way, and its session
-    // ends. R6: at a hand-over's `act` (a later phase), a claim on the new
-    // socket can come while the old socket still holds the half, and this row
-    // would end that session. No P2a device sends a claim (its hello's
-    // `kept_tunnels` is empty), so it never happens here; P2b's
-    // newest-connection gate is that case.
-    ClaimAnswer::RefuseAndEnd {
-        seq: row.attach_seq,
+    // The open's own checks, again: neither device removed.
+    match facts.devices_live {
+        None => return ClaimAnswer::Need(ClaimFact::Devices),
+        Some(false) => return ClaimAnswer::RefuseAndEnd { seq },
+        Some(true) => {}
+    }
+    // The exit's org still admits the opener toward the exit (O3).
+    match facts.admitted {
+        None => ClaimAnswer::Need(ClaimFact::Policy),
+        Some(false) => ClaimAnswer::RefuseAndEnd { seq },
+        Some(true) => ClaimAnswer::Resume { seq },
     }
 }
 
@@ -410,6 +509,7 @@ pub fn track_open(
             client_ended: orig.server_ended.clone(),
             client_version: orig.client_version.clone(),
             client_os: orig.client_os,
+            held: HeldRequests::default(),
         },
     );
 }
@@ -546,10 +646,26 @@ pub fn on_client_teardown(
     orig: &Originator,
     session_id: ObjectId,
 ) -> Teardown {
+    client_teardown(
+        state,
+        orig.tunnel_window.get(),
+        orig.server_ended.get(),
+        &orig.conn_id,
+        session_id,
+    )
+}
+
+/// [`on_client_teardown`] from the connection's window, end flag and id: a
+/// claim whose connection closed before the session reached that
+/// connection's map runs it too ([`claimed_conn_gone`]).
+fn client_teardown(
+    state: &NetworkState,
+    window: u32,
+    ended: bool,
+    conn: &str,
+    session_id: ObjectId,
+) -> Teardown {
     let now = now_ms();
-    let window = orig.tunnel_window.get();
-    let ended = orig.server_ended.get();
-    let conn = orig.conn_id.as_str();
     let (seq, resume_by) = {
         let Some(mut k) = state.tunnel_kept.get_mut(&session_id) else {
             return Teardown::Today;
@@ -589,6 +705,9 @@ pub fn on_client_teardown(
         let by = now + i64::from(window) * 1000;
         let resume_by = k.resume_by_ms.map_or(by, |r| r.min(by));
         k.resume_by_ms = Some(resume_by);
+        // P2b: what this connection asked for while the exit was away goes
+        // with it; nobody is left to answer.
+        k.held.drop_conn(conn);
         state.tunnel_clients_by_session.remove(&session_id);
         unindex_session_target(
             &state.tunnel_sessions_by_origin_agent,
@@ -763,8 +882,9 @@ pub fn split_kept(
 /// `rc:tunnel.quic.ready` keeps the session ([`on_quic_ready`]), and its own
 /// terminate ends a kept one ([`asked_end`]). Whether the frame was consumed
 /// here: an exit's own end of a kept session whose client is away ends the
-/// session here, and with no client to tell, nothing is relayed. Every other
-/// frame is relayed as today.
+/// session here, and with no client to tell, nothing is relayed; one whose
+/// exit half is away is told to its attached client there. Every other frame
+/// is relayed as today.
 pub fn on_exit_frame(state: &NetworkState, ctx: &AgentCtx, msg: &ClientMsg) -> bool {
     match msg {
         ClientMsg::TunnelQuicReady { session_id, .. } => {
@@ -794,8 +914,11 @@ fn ends_where_asked(source: TunnelEndSource, k: &Kept) -> bool {
 /// and its record ends at any number; the caller's today's lines follow. An
 /// exit's end of a kept session whose client is away ends the session here:
 /// no client answers it, so its index entry and the close's audit are done
-/// here, and with no client to tell, the caller relays nothing. Whether the
-/// end was that one.
+/// here, and with no client to tell, the caller relays nothing. An exit's end
+/// of a kept session whose exit half is away while its client is attached
+/// here is told to that client here (P2b), and the caller relays nothing
+/// either. The held forward requests are refused once the session has ended.
+/// Whether the frame was consumed here.
 pub fn asked_end(
     state: &NetworkState,
     session_id: ObjectId,
@@ -809,7 +932,7 @@ pub fn asked_end(
             TunnelEndSource::Exit => k.exit.agent_id == by,
             _ => k.client.agent_id == by,
         });
-    let Some((_, k)) = removed else {
+    let Some((_, mut k)) = removed else {
         return false;
     };
     if !k.live {
@@ -825,7 +948,26 @@ pub fn asked_end(
         );
         spawn_close_audit(state, session_id, &k);
     }
-    here
+    let mut consumed = here;
+    // P2b: an exit's end of a kept session whose exit half is away, while its
+    // client is attached here: the client is told here, with the exit's
+    // reason, as an exit's end is told to its client, and nothing is relayed.
+    if source == TunnelEndSource::Exit && k.exit.conn.is_none() && k.client.conn.is_some() {
+        reply_path_push(
+            state,
+            session_id,
+            ServerMsg::TunnelTerminate {
+                session_id,
+                reason,
+                close_connection: false,
+            },
+        );
+        consumed = true;
+    }
+    // After the end, the session is gone: what it held is refused as a
+    // request for a missing session.
+    spawn_refuse_held(k.held.take());
+    consumed
 }
 
 /// End what this pod holds of a kept session whose entry was taken out, and
@@ -834,8 +976,10 @@ pub fn asked_end(
 /// attached here or not (a device back on this pod without a claim is told
 /// too); tell an attached client, without that flag; and write the close's
 /// audit when no client half is left to write it (an attached client
-/// answers with its own terminate, whose path writes it). Never awaits.
-fn finish_entry(state: &NetworkState, session_id: ObjectId, k: Kept, tell_exit: bool) {
+/// answers with its own terminate, whose path writes it). P2b: then each held
+/// forward request is refused as a request for a missing session, after the
+/// client's terminate. Never awaits.
+fn finish_entry(state: &NetworkState, session_id: ObjectId, mut k: Kept, tell_exit: bool) {
     if k.exit.conn.is_some() {
         unindex_session_target(
             &state.tunnel_sessions_by_target_agent,
@@ -850,15 +994,86 @@ fn finish_entry(state: &NetworkState, session_id: ObjectId, k: Kept, tell_exit: 
             .send_to_agent(k.exit.agent_id, exit_end_terminate(session_id));
     }
     if k.client.conn.is_some() {
-        let queue = state
-            .tunnel_clients_by_session
-            .get(&session_id)
-            .map(|e| e.value().clone());
-        if let Some(queue) = queue {
-            let _ = queue.send(client_terminate(session_id));
-        }
+        reply_path_push(state, session_id, client_terminate(session_id));
     } else if k.live {
         spawn_close_audit(state, session_id, &k);
+    }
+    spawn_refuse_held(k.held.take());
+}
+
+/// The one place P2b inserts a client's reply path: the claiming
+/// connection's queue, for the session's frames, as the open inserts it.
+fn reply_path_insert(state: &NetworkState, session_id: ObjectId, queue: OriginQueue) {
+    state.tunnel_clients_by_session.insert(session_id, queue);
+}
+
+/// The one place P2b pushes into a client's reply path. The push returns at
+/// once ([`OriginQueue::send`]), so a teardown's path never waits on it;
+/// whether it was queued.
+fn reply_path_push(state: &NetworkState, session_id: ObjectId, msg: ServerMsg) -> bool {
+    let queue = state
+        .tunnel_clients_by_session
+        .get(&session_id)
+        .map(|e| e.value().clone());
+    queue.is_some_and(|q| q.send(msg) == Pushed::Queued)
+}
+
+/// Refuse held forward requests as requests for a missing session, in order,
+/// from a spawned task: queued after whatever the caller queued first (the
+/// client's terminate) on the same connection.
+fn spawn_refuse_held(held: Vec<HeldForward>) {
+    if held.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        for h in &held {
+            crate::tunnel::refuse_held_forward(h).await;
+        }
+    });
+}
+
+/// P2b — a forward request on a kept session whose exit is away is held in
+/// the session's entry until the exit's claim, while `resume_by` is ahead,
+/// and only from the connection that holds the client half. Decided under the
+/// entry's guard, dropped before any await: the request's connection runs
+/// every frame under its lock, so nothing waits here. `false`: the request
+/// goes on as today (no entry, the exit attached, the window past, another
+/// connection, or the cap reached).
+pub fn hold_forward(
+    state: &NetworkState,
+    orig: &Originator,
+    session: &TunnelSession,
+    proto: ProtocolKind,
+    flow_id: u32,
+    dst_host: &str,
+    dst_port: u16,
+) -> bool {
+    let sid = session.tunnel_session_id;
+    let Some(mut k) = state.tunnel_kept.get_mut(&sid) else {
+        return false;
+    };
+    let waiting = k.live
+        && k.exit.conn.is_none()
+        && k.client.conn.as_deref() == Some(orig.conn_id.as_str())
+        && k.resume_by_ms.is_some_and(|by| by > now_ms());
+    if !waiting {
+        return false;
+    }
+    let held = HeldForward {
+        proto,
+        flow_id,
+        dst_host: dst_host.to_string(),
+        dst_port,
+        orig: orig.clone(),
+        session: session.clone(),
+    };
+    match k.held.hold(&orig.conn_id, held) {
+        Ok(()) => true,
+        Err(_) => {
+            drop(k);
+            info!(session = %sid, %flow_id, "tunnel forward not held: the session holds {MAX_HELD} already");
+            false
+        }
     }
 }
 
@@ -1002,6 +1217,11 @@ fn gives_up(k: &Kept, half: HalfKey, lost_seq: i64) -> bool {
 /// The number and `resume_by` an entry holds once it adopts the record's as
 /// a lost write read them: `held` is the entry's, `read` the record's.
 pub fn adopted(held: (i64, Option<i64>), read: (i64, Option<i64>)) -> (i64, Option<i64>) {
+    // Only upward: a claim on this pod can raise the entry's number between
+    // the record's read and this adopt, and that number stands.
+    if read.0 < held.0 {
+        return held;
+    }
     (read.0, read.1.or(held.1))
 }
 
@@ -1042,19 +1262,28 @@ impl<T> Default for HeldRequests<T> {
 impl<T> HeldRequests<T> {
     /// Hold `req`, sent on `conn`. Past [`MAX_HELD`] it comes back, to be
     /// answered as today.
-    pub fn hold(&mut self, _conn: &str, req: T) -> Result<(), T> {
-        Err(req)
+    pub fn hold(&mut self, conn: &str, req: T) -> Result<(), T> {
+        if self.queue.len() >= MAX_HELD {
+            return Err(req);
+        }
+        self.queue.push_back((conn.to_string(), req));
+        Ok(())
     }
 
     /// Every held request, in the order they came (the release, or an end).
     pub fn take(&mut self) -> Vec<T> {
-        Vec::new()
+        std::mem::take(&mut self.queue)
+            .into_iter()
+            .map(|(_, req)| req)
+            .collect()
     }
 
     /// Drop what `conn` queued: its socket is gone, and nobody is left to
     /// answer. How many.
-    pub fn drop_conn(&mut self, _conn: &str) -> usize {
-        0
+    pub fn drop_conn(&mut self, conn: &str) -> usize {
+        let before = self.queue.len();
+        self.queue.retain(|(c, _)| c != conn);
+        before - self.queue.len()
     }
 
     pub fn len(&self) -> usize {
@@ -1222,108 +1451,737 @@ pub async fn run_sweep(state: &NetworkState) -> usize {
 }
 
 /// Network's lifecycle `hello`, before the read loop: answer each of the
-/// hello's tunnel claims exactly once (R2: awaited here, so the device's next
-/// frames meet its sessions decided). At window 0 each is refused at once,
-/// with nothing read. With a window each reads its record, at most
-/// [`CLAIMS_AT_ONCE`] at a time and the first `MAX_TUNNEL_CLAIMS` only (the
-/// rest are refused at once), under one [`CLAIM_DEADLINE`]; a claim not
-/// answered by then is refused there. In P2a every claim is refused
-/// ([`decide_claim`]).
-pub async fn answer_claims(state: &NetworkState, ctx: &AgentCtx) {
+/// hello's tunnel claims exactly once (R2), then the registration read.
+///
+/// At window 0 each claim is refused at once, with nothing read. With a
+/// window, the first `MAX_TUNNEL_CLAIMS` are decided from their records (the
+/// rest are refused at once), at most [`CLAIMS_AT_ONCE`] at a time, under one
+/// [`CLAIM_DEADLINE`]. A decision only reads, so a claim not decided by then
+/// is refused with nothing written. A claim decided to resume, or to end its
+/// record, goes on in a task of its own that the deadline never cuts short,
+/// and that task answers it; the hello waits for those tasks up to
+/// [`ANSWER_GRACE`] past the deadline, so the device's next frames meet its
+/// sessions decided. Every answer is an awaited send into the connection's
+/// queue, bounded by the same time, with no guard held.
+pub(crate) async fn answer_claims(state: &NetworkState, ctx: &AgentCtx, sessions: &ClientSessions) {
+    let who = Claimant::of(ctx, sessions);
+    let window = who.window.get();
+    let decide_by = tokio::time::Instant::now() + CLAIM_DEADLINE;
+    let answer_by = decide_by + ANSWER_GRACE;
     let claims = &ctx.tunnel.claims;
-    if claims.is_empty() {
-        return;
-    }
     let cap = claims
         .len()
         .min(roomler_ai_mod_fleet::resume_scope::MAX_TUNNEL_CLAIMS);
     let (read, rest) = claims.split_at(cap);
+    let mut lost = 0;
     for claim in rest {
-        refuse(ctx, *claim);
-    }
-    if ctx.tunnel.window.get() == 0 {
-        for claim in read {
-            refuse(ctx, *claim);
+        if !who
+            .answer(refusal(claim.session_id, claim.role), answer_by)
+            .await
+        {
+            lost += 1;
         }
-        info!(agent = %ctx.agent_id, claims = claims.len(), "tunnel claims refused: no tunnel window");
+    }
+    if window == 0 {
+        for claim in read {
+            if !who
+                .answer(refusal(claim.session_id, claim.role), answer_by)
+                .await
+            {
+                lost += 1;
+            }
+        }
+        if !claims.is_empty() {
+            info!(agent = %ctx.agent_id, claims = claims.len(), lost, "tunnel claims refused: no tunnel window");
+        }
         return;
     }
-    let now = now_ms();
-    let mut answered: HashSet<ObjectId> = HashSet::new();
-    let decided = futures::stream::iter(read.iter().copied())
-        .map(|claim| claim_one(state, ctx, claim, now))
-        .buffer_unordered(CLAIMS_AT_ONCE);
-    tokio::pin!(decided);
-    let _ = tokio::time::timeout(CLAIM_DEADLINE, async {
-        while let Some(session_id) = decided.next().await {
-            answered.insert(session_id);
+    if !claims.is_empty() {
+        let now = now_ms();
+        let mut decided: HashSet<ObjectId> = HashSet::new();
+        let mut refused: Vec<KeptTunnel> = Vec::new();
+        let mut tasks = Vec::new();
+        let (mut resumed, mut ended) = (0, 0);
+        {
+            let who = &who;
+            let stream = futures::stream::iter(read.iter().copied())
+                .map(|claim| async move { (claim, decide_one(state, who, claim, now).await) })
+                .buffer_unordered(CLAIMS_AT_ONCE);
+            tokio::pin!(stream);
+            let _ = tokio::time::timeout_at(decide_by, async {
+                while let Some((claim, decision)) = stream.next().await {
+                    decided.insert(claim.session_id);
+                    match decision {
+                        Decided::Refuse => refused.push(claim),
+                        Decided::RefuseAndEnd(seq) => {
+                            ended += 1;
+                            let (state, who) = (state.clone(), who.clone());
+                            tasks.push(tokio::spawn(async move {
+                                refuse_and_end(&state, &who, claim, seq, answer_by).await;
+                            }));
+                        }
+                        Decided::Resume(row, seq, opener) => {
+                            resumed += 1;
+                            tasks.push(tokio::spawn(commit_and_rebuild(
+                                state.clone(),
+                                who.clone(),
+                                claim,
+                                *row,
+                                seq,
+                                opener,
+                                answer_by,
+                            )));
+                        }
+                    }
+                }
+            })
+            .await;
         }
-    })
-    .await;
-    let mut late = 0;
-    for claim in read.iter().filter(|c| !answered.contains(&c.session_id)) {
-        late += 1;
-        refuse(ctx, *claim);
+        let mut late = 0;
+        for claim in read.iter().filter(|c| !decided.contains(&c.session_id)) {
+            late += 1;
+            refused.push(*claim);
+        }
+        for claim in &refused {
+            if !who
+                .answer(refusal(claim.session_id, claim.role), answer_by)
+                .await
+            {
+                lost += 1;
+            }
+        }
+        let _ = tokio::time::timeout_at(answer_by, futures::future::join_all(tasks)).await;
+        info!(
+            agent = %ctx.agent_id, claims = claims.len(), resumed, ended,
+            refused = refused.len(), late, lost,
+            "tunnel claims answered"
+        );
     }
-    info!(agent = %ctx.agent_id, claims = claims.len(), late, "tunnel claims refused");
+    if let Some(before) = ctx.tunnel.registered_at {
+        let claimed = claims.iter().map(|c| c.session_id).collect();
+        spawn_registration_read(state, &who, before, claimed);
+    }
 }
 
-/// Decide and answer one claim; the session it named.
-async fn claim_one(
-    state: &NetworkState,
-    ctx: &AgentCtx,
-    claim: KeptTunnel,
-    now_ms: i64,
-) -> ObjectId {
-    let read = state
-        .tunnel_sessions
-        .get(claim.session_id)
-        .await
+/// The claiming connection, owned, for the tasks its claims spawn.
+#[derive(Clone)]
+struct Claimant {
+    agent_id: ObjectId,
+    tenant_id: ObjectId,
+    conn_id: String,
+    tx: mpsc::Sender<ServerMsg>,
+    /// The same connection's queue as the server's other parts reach it, as
+    /// the hello's originator holds it: a claimed client half's reply path.
+    queue: OriginQueue,
+    window: TunnelWindow,
+    ended: ServerEnded,
+    version: String,
+    os: OsKind,
+    sessions: ClientSessions,
+}
+
+impl Claimant {
+    fn of(ctx: &AgentCtx, sessions: &ClientSessions) -> Self {
+        Self {
+            agent_id: ctx.agent_id,
+            tenant_id: ctx.tenant_id,
+            conn_id: ctx.conn_id.clone(),
+            tx: ctx.tx.clone(),
+            queue: OriginQueue::device_origin(ctx.agent_id, ctx.tx.clone()),
+            window: ctx.tunnel.window.clone(),
+            ended: ctx.server_ended.clone(),
+            version: ctx.agent_version.clone(),
+            os: ctx.os,
+            sessions: sessions.clone(),
+        }
+    }
+
+    /// Queue `msg` on the claiming connection by `by`: an awaited send with
+    /// no guard held, so an answer waits for room in the connection's queue
+    /// instead of being dropped. A queue that does not drain by then belongs
+    /// to a connection that is not writing, and the answer is counted as
+    /// lost. Whether it was queued.
+    async fn answer(&self, msg: ServerMsg, by: tokio::time::Instant) -> bool {
+        matches!(
+            tokio::time::timeout_at(by, self.tx.send(msg)).await,
+            Ok(Ok(()))
+        )
+    }
+}
+
+/// The answer deadline `by`, or a fresh grace when a commit finished past it.
+fn answer_deadline(by: tokio::time::Instant) -> tokio::time::Instant {
+    by.max(tokio::time::Instant::now() + ANSWER_GRACE)
+}
+
+/// What a claim's read-only decision came to.
+enum Decided {
+    Refuse,
+    RefuseAndEnd(i64),
+    Resume(Box<TunnelSessionRecord>, i64, Opener),
+}
+
+/// Decide one claim from its record and the facts the table asks for, in
+/// order (R3: each fact that cannot be read is `false`). Reads only, so the
+/// hello's deadline may cancel it with nothing written.
+async fn decide_one(state: &NetworkState, who: &Claimant, claim: KeptTunnel, now: i64) -> Decided {
+    let row = state.tunnel_sessions.get(claim.session_id).await.map_err(|e| {
+        warn!(session = %claim.session_id, %e, "tunnel claim: the record could not be read; refused");
+    });
+    let view = row
+        .as_ref()
         .map(|r| r.as_ref().map(RowView::of))
-        .map_err(|e| {
-            warn!(session = %claim.session_id, %e, "tunnel claim: the record could not be read; refused");
-        });
-    if let ClaimAnswer::RefuseAndEnd { seq } = decide_claim(
-        read,
-        claim,
-        ctx.agent_id,
-        ctx.tenant_id,
-        now_ms,
-        &ClaimFacts::default(),
-    ) {
-        let reason = word(CloseReason::ServerTerminated);
-        match state
+        .map_err(|_| ());
+    let mut facts = ClaimFacts::default();
+    let mut opener = None;
+    loop {
+        match decide_claim(view, claim, who.agent_id, who.tenant_id, now, &facts) {
+            ClaimAnswer::Need(ClaimFact::Newest) => {
+                facts.newest = Some(newest_connection(state, who.agent_id, &who.tx).await);
+            }
+            ClaimAnswer::Need(ClaimFact::Devices) => {
+                opener = match &row {
+                    Ok(Some(r)) => devices_live(state, r).await,
+                    _ => None,
+                };
+                facts.devices_live = Some(opener.is_some());
+            }
+            ClaimAnswer::Need(ClaimFact::Policy) => {
+                facts.admitted = Some(match (&row, &opener) {
+                    (Ok(Some(r)), Some(o)) => admitted(state, r, o.owner).await,
+                    _ => false,
+                });
+            }
+            ClaimAnswer::Refuse => return Decided::Refuse,
+            ClaimAnswer::RefuseAndEnd { seq } => return Decided::RefuseAndEnd(seq),
+            ClaimAnswer::Resume { seq } => {
+                return match (row, opener) {
+                    (Ok(Some(r)), Some(o)) => Decided::Resume(Box::new(r), seq, o),
+                    _ => Decided::Refuse,
+                };
+            }
+        }
+    }
+}
+
+/// The newest-connection gate (FR-138's `newest_connection`, keyed on the
+/// connection): the hub holds `tx` as the device's connection on this pod,
+/// and the device's presence names no other pod (a later connection to
+/// another pod sets the presence before its hello's claims run). One pod
+/// without Redis: no other pod can hold a connection. A presence that cannot
+/// be read counts as another pod's.
+async fn newest_connection(
+    state: &NetworkState,
+    agent_id: ObjectId,
+    tx: &mpsc::Sender<ServerMsg>,
+) -> bool {
+    if !state.fleet.rc_hub.is_current_connection(agent_id, tx) {
+        return false;
+    }
+    let Some(redis) = state.redis_pubsub.as_ref() else {
+        return true;
+    };
+    matches!(
+        tokio::time::timeout(
+            PRESENCE_READ_BUDGET,
+            redis.agent_presence_foreign(&agent_id.to_hex()),
+        )
+        .await,
+        Ok(Ok(None))
+    )
+}
+
+/// Neither device of the session has been removed: both rows read as the
+/// agent socket checks them (deleted or quarantined refuses), in the
+/// session's org. The opener as its row reads now (its owner is the subject's
+/// owner); `None` refuses, an unreadable row included.
+async fn devices_live(state: &NetworkState, row: &TunnelSessionRecord) -> Option<Opener> {
+    let agents = &state.fleet.agents.base;
+    let (client, exit) = tokio::join!(
+        agents.find_by_id(row.client.id),
+        agents.find_by_id(row.exit.agent_id)
+    );
+    let (client, exit) = (client.ok()?, exit.ok()?);
+    let live = |a: &roomler_ai_remote_control::models::Agent| {
+        roomler_ai_mod_fleet::auth_agent::refusal_reason(a).is_none()
+            && a.tenant_id == row.tenant_id
+    };
+    (live(&client) && live(&exit)).then(|| Opener {
+        owner: client.owner_user_id,
+        version: client.reported_version().unwrap_or_default().to_string(),
+        os: client.os,
+    })
+}
+
+/// O3 — the exit's org still admits the opener toward the exit: some active
+/// policy names the subject, built as each forward builds it
+/// ([`crate::tunnel::forward_subject`]), and the exit, and allows a
+/// destination. A policy read that fails admits nothing.
+async fn admitted(state: &NetworkState, row: &TunnelSessionRecord, owner: ObjectId) -> bool {
+    let policies = match state
+        .tunnel_policies
+        .list_active_for_tenant(row.tenant_id)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(session = %row.id, %e, "tunnel claim: the policies could not be read; refused");
+            return false;
+        }
+    };
+    let subject = crate::tunnel::forward_subject(
+        state,
+        &policies,
+        row.tenant_id,
+        owner,
+        Principal::Agent(row.client.id),
+    )
+    .await;
+    tunnel_core::policy::admits_any(&policies, &subject, row.exit.agent_id)
+}
+
+/// A refused claim that ends the record at the number read (`claim`): the
+/// end, then the other half's tell on this pod, then the claimant's refusal.
+/// From a task of its own, which the hello's deadline never cuts short.
+async fn refuse_and_end(
+    state: &NetworkState,
+    who: &Claimant,
+    claim: KeptTunnel,
+    seq: i64,
+    answer_by: tokio::time::Instant,
+) {
+    let reason = word(CloseReason::ServerTerminated);
+    match state
+        .tunnel_sessions
+        .end(
+            claim.session_id,
+            EndFence::Decided { seq, half: None },
+            Some(&reason),
+            TunnelEndSource::Claim,
+            DateTime::now(),
+        )
+        .await
+    {
+        Ok(true) => {
+            if let Some((_, k)) = state.tunnel_kept.remove(&claim.session_id) {
+                // The claimant hears its own refusal; the other half is told
+                // here.
+                let claimant_is_exit =
+                    claim.role == KeptRole::Exit && k.exit.agent_id == who.agent_id;
+                finish_entry(state, claim.session_id, k, !claimant_is_exit);
+            }
+        }
+        Ok(false) => {}
+        Err(e) => {
+            warn!(session = %claim.session_id, %e, "tunnel claim: the record's end not recorded");
+        }
+    }
+    let _ = who
+        .answer(
+            refusal(claim.session_id, claim.role),
+            answer_deadline(answer_by),
+        )
+        .await;
+}
+
+/// The other half, as this pod holds it attached: the claim then makes the
+/// session whole here. Never across an await.
+fn whole_here(
+    state: &NetworkState,
+    session_id: ObjectId,
+    half: HalfKey,
+) -> Option<(HalfKey, String)> {
+    let k = state.tunnel_kept.get(&session_id)?;
+    if !k.live {
+        return None;
+    }
+    match half {
+        HalfKey::Client => k.exit.conn.clone().map(|c| (HalfKey::Exit, c)),
+        HalfKey::Exit => k.client.conn.clone().map(|c| (HalfKey::Client, c)),
+    }
+}
+
+/// A claim decided to resume: its commit at the next `attach_seq`, one re-read
+/// when the commit matched nothing, the rebuild and the answer. Spawned and
+/// never cancelled, so a commit that reached MongoDB is always followed by its
+/// rebuild; it answers its own claim exactly once.
+async fn commit_and_rebuild(
+    state: NetworkState,
+    who: Claimant,
+    claim: KeptTunnel,
+    row: TunnelSessionRecord,
+    seq: i64,
+    opener: Opener,
+    answer_by: tokio::time::Instant,
+) {
+    let sid = claim.session_id;
+    let half = if claim.role == KeptRole::Client {
+        HalfKey::Client
+    } else {
+        HalfKey::Exit
+    };
+    let pod = state.pod.pod_id.clone();
+    let window_ms = i64::from(who.window.get()) * 1000;
+    let (mut row, mut seq, mut retried) = (row, seq, false);
+    let committed = loop {
+        let at = DateTime::now();
+        let whole = whole_here(&state, sid, half);
+        let wait_until = DateTime::from_millis(at.timestamp_millis() + window_ms);
+        let wrote = state
             .tunnel_sessions
-            .end(
-                claim.session_id,
-                EndFence::Decided { seq, half: None },
-                Some(&reason),
-                TunnelEndSource::Claim,
-                DateTime::now(),
+            .commit_claim(
+                sid,
+                half,
+                seq,
+                &who.conn_id,
+                &pod,
+                at,
+                whole.as_ref().map(|(h, c)| (*h, c.as_str())),
+                wait_until,
+            )
+            .await;
+        match wrote {
+            Ok(true) => break Some((seq.saturating_add(1), whole.is_some(), at)),
+            Ok(false) if !retried => {
+                // One re-read (FR-138's retry): ended or gone refuses with
+                // nothing written; past `resume_by` refuses and ends it; else,
+                // while this connection is still the device's newest, the
+                // claim commits once more at the number read.
+                retried = true;
+                match state.tunnel_sessions.get(sid).await {
+                    Ok(Some(r)) if r.ended_at.is_none() => {
+                        if r.resume_by
+                            .is_some_and(|by| by.timestamp_millis() <= now_ms())
+                        {
+                            refuse_and_end(&state, &who, claim, r.attach_seq, answer_by).await;
+                            return;
+                        }
+                        if !newest_connection(&state, who.agent_id, &who.tx).await {
+                            break None;
+                        }
+                        seq = r.attach_seq;
+                        row = r;
+                    }
+                    _ => break None,
+                }
+            }
+            Ok(false) => break None,
+            Err(e) => {
+                warn!(session = %sid, %e, "tunnel claim: the commit failed; refused");
+                break None;
+            }
+        }
+    };
+    let Some((seq, committed_whole, at)) = committed else {
+        let _ = who
+            .answer(refusal(sid, claim.role), answer_deadline(answer_by))
+            .await;
+        return;
+    };
+    rebuild(
+        &state,
+        &who,
+        claim,
+        &row,
+        &opener,
+        (seq, committed_whole, at),
+        answer_by,
+    )
+    .await;
+}
+
+/// A claimed client half whose connection closed before the session reached
+/// that connection's map: what the connection's own teardown does for a
+/// session in its map, which it never saw.
+fn claimed_conn_gone(state: &NetworkState, who: &Claimant, row: &TunnelSessionRecord) {
+    let sid = row.id;
+    let teardown = client_teardown(state, who.window.get(), who.ended.get(), &who.conn_id, sid);
+    if teardown != Teardown::Today {
+        return;
+    }
+    state
+        .tunnel_clients_by_session
+        .remove_if(&sid, |_, queue| queue.same_channel(&who.tx));
+    unindex_session_target(
+        &state.tunnel_sessions_by_target_agent,
+        row.exit.agent_id,
+        sid,
+    );
+    unindex_session_target(&state.tunnel_sessions_by_origin_agent, row.client.id, sid);
+    let _ = state.fleet.rc_hub.send_to_agent(
+        row.exit.agent_id,
+        crate::tunnel::exit_terminate_for(sid, CloseReason::ClientShutdown, who.ended.get()),
+    );
+}
+
+/// The rebuild after a commit: the pod's entry (made from the record when this
+/// pod has none, a roll's first claim), the claimed half's connection and
+/// number, its reply path and indexes, all under the entry's guard (§1.3's
+/// lock order); then, outside it, a client half's session into its
+/// connection's map, the directory record, the timer while the session waits,
+/// the answer, and the release of the held requests once the exit is back.
+/// `committed` is the number the commit wrote, whether it made the session
+/// whole, and when.
+async fn rebuild(
+    state: &NetworkState,
+    who: &Claimant,
+    claim: KeptTunnel,
+    row: &TunnelSessionRecord,
+    opener: &Opener,
+    committed: (i64, bool, DateTime),
+    answer_by: tokio::time::Instant,
+) {
+    let (seq, committed_whole, at) = committed;
+    let sid = claim.session_id;
+    let now = at.timestamp_millis();
+    let is_client = claim.role == KeptRole::Client;
+    let window_ms = i64::from(who.window.get()) * 1000;
+    let (older, released, wait, whole_both, held_seq) = {
+        let mut k = state
+            .tunnel_kept
+            .entry(sid)
+            .or_insert_with(|| Kept::from_row(row, opener));
+        k.live = true;
+        let older = if is_client {
+            k.client.conn.replace(who.conn_id.clone())
+        } else {
+            k.exit.conn.replace(who.conn_id.clone())
+        };
+        k.seq = k.seq.max(seq);
+        if is_client {
+            // What an older connection of the opener asked for goes with it,
+            // as at its detach; the device asks again on this one.
+            if let Some(old) = older.as_deref().filter(|o| *o != who.conn_id) {
+                k.held.drop_conn(old);
+            }
+            reply_path_insert(state, sid, who.queue.for_session(sid));
+            state
+                .tunnel_sessions_by_origin_agent
+                .entry(k.client.agent_id)
+                .or_default()
+                .insert(sid);
+            k.client_window = who.window.clone();
+            k.client_ended = who.ended.clone();
+            k.client_version = who.version.clone();
+            k.client_os = who.os;
+        } else {
+            // The claimed exit half is indexed again, as at the open, before
+            // its answer is queued.
+            state
+                .tunnel_sessions_by_target_agent
+                .entry(k.exit.agent_id)
+                .or_default()
+                .insert(sid);
+        }
+        let whole = k.client.conn.is_some() && k.exit.conn.is_some();
+        let wait = if whole {
+            k.resume_by_ms = None;
+            k.whole_until_ms = now + TunnelSessionRecord::WHOLE_RETENTION_MS;
+            None
+        } else {
+            let by = [
+                k.resume_by_ms,
+                row.resume_by.map(|d| d.timestamp_millis()),
+                Some(now + window_ms),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(now + window_ms);
+            k.resume_by_ms = Some(by);
+            Some(by)
+        };
+        // The exit is back: what the session held goes to it.
+        let released = if is_client { Vec::new() } else { k.held.take() };
+        let whole_both = whole.then(|| {
+            (
+                k.client.conn.clone().unwrap_or_default(),
+                k.exit.conn.clone().unwrap_or_default(),
+            )
+        });
+        (older, released, wait, whole_both, k.seq)
+    };
+    if is_client {
+        let session =
+            TunnelSession::kept(sid, row.exit.agent_id, row.tenant_id, row.transport.clone());
+        if !who
+            .sessions
+            .adopt(&who.conn_id, session, older.as_deref())
+            .await
+        {
+            claimed_conn_gone(state, who, row);
+        }
+    }
+    if let Some(dir) = &state.cluster_directory {
+        let token = dir.owner_token(&sid.to_hex());
+        if let Err(e) = dir
+            .claim_lww(
+                &roomler_core::cluster::directory::tunnel_key(&sid.to_hex()),
+                &token,
             )
             .await
         {
-            Ok(true) => {
-                if let Some((_, k)) = state.tunnel_kept.remove(&claim.session_id) {
-                    // The claimant hears its refusal below; the other half
-                    // is told here.
-                    let claimant_is_exit =
-                        claim.role == KeptRole::Exit && k.exit.agent_id == ctx.agent_id;
-                    finish_entry(state, claim.session_id, k, !claimant_is_exit);
-                }
-            }
-            Ok(false) => {}
-            Err(e) => {
-                warn!(session = %claim.session_id, %e, "tunnel claim: the record's end not recorded");
-            }
+            // Kept anyway (#3840): the heartbeat re-sets an absent record.
+            debug!(session = %sid, %e, "tunnel ownership claim failed");
         }
+        state.tunnel_presence_tokens.insert(sid, token);
     }
-    refuse(ctx, claim);
-    claim.session_id
+    if let Some((client_conn, exit_conn)) = whole_both.filter(|_| !committed_whole) {
+        spawn_whole_again(state, sid, held_seq, client_conn, exit_conn);
+    }
+    if let Some(by) = wait {
+        arm_timer(state, sid, held_seq, by);
+        note_split(state, sid, row, is_client);
+    }
+    let queued = who
+        .answer(
+            ServerMsg::TunnelResumed { session_id: sid },
+            answer_deadline(answer_by),
+        )
+        .await;
+    info!(session = %sid, role = ?claim.role, attach_seq = held_seq, whole = wait.is_none(), queued, "tunnel session resumed by its claim");
+    spawn_replay(state, released);
 }
 
-fn refuse(ctx: &AgentCtx, claim: KeptTunnel) {
-    let _ = ctx.tx.try_send(refusal(claim.session_id, claim.role));
+/// O2 — a claim that finds the session's other half attached on another pod:
+/// counted, and named with both pods. The pod holding the other half learns
+/// of the end at `resume_by` only when that half next writes the record.
+fn note_split(
+    state: &NetworkState,
+    session_id: ObjectId,
+    row: &TunnelSessionRecord,
+    is_client: bool,
+) {
+    let (conn, pod) = if is_client {
+        (&row.exit.conn, &row.exit.pod)
+    } else {
+        (&row.client.conn, &row.client.pod)
+    };
+    let here = &state.pod.pod_id;
+    if let (Some(_), Some(other)) = (conn, pod)
+        && other != here
+    {
+        SPLIT_CLAIMS.fetch_add(1, Ordering::Relaxed);
+        info!(session = %session_id, pod = %here, other_pod = %other, "tunnel claim: the other half is attached on another pod; the session waits until resume_by");
+    }
+}
+
+/// The session became whole here after its claim committed it waiting.
+fn spawn_whole_again(
+    state: &NetworkState,
+    session_id: ObjectId,
+    seq: i64,
+    client_conn: String,
+    exit_conn: String,
+) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = state
+            .tunnel_sessions
+            .whole_again(session_id, seq, &client_conn, &exit_conn, DateTime::now())
+            .await
+        {
+            warn!(session = %session_id, %e, "tunnel session whole again not recorded");
+        }
+    });
+}
+
+/// R1 — the release: the held forward requests replayed in order, in a
+/// spawned task, each through the whole forward path, so the server decides
+/// every flow again. The replay needs from the originator's connection only
+/// what each request carried when it was held (its originator and its
+/// session, owned); it reads and changes no state of that connection's map,
+/// so it takes no connection lock. A replayed flow may cross a new request
+/// from the same originator: flows are independent, each with its own id and
+/// its own answer. A request whose originator's channel has closed is skipped;
+/// one whose session ended meanwhile is refused as a request for a missing
+/// session.
+fn spawn_replay(state: &NetworkState, held: Vec<HeldForward>) {
+    if held.is_empty() {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        for h in &held {
+            if h.orig.outbound_tx.is_closed() {
+                continue;
+            }
+            if !state.tunnel_kept.contains_key(&h.session.tunnel_session_id) {
+                crate::tunnel::refuse_held_forward(h).await;
+                continue;
+            }
+            crate::tunnel::replay_forward(&state, h).await;
+        }
+    });
+}
+
+/// The registration read (FR-138's model, P2b): while this connection is the
+/// device's newest, every open record naming the device that its hello did
+/// not claim, created before this registration, ends at the number read
+/// (`registration`), oldest first, at most [`REGISTRATION_LIMIT`] a hello;
+/// the halves this pod holds are told. From a spawned task, after the claims.
+fn spawn_registration_read(
+    state: &NetworkState,
+    who: &Claimant,
+    before: DateTime,
+    claimed: Vec<ObjectId>,
+) {
+    let state = state.clone();
+    let who = who.clone();
+    tokio::spawn(async move {
+        if !newest_connection(&state, who.agent_id, &who.tx).await {
+            return;
+        }
+        let rows = match state
+            .tunnel_sessions
+            .open_unclaimed_before(
+                who.tenant_id,
+                who.agent_id,
+                before,
+                &claimed,
+                REGISTRATION_LIMIT,
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!(agent = %who.agent_id, %e, "tunnel registration read failed");
+                return;
+            }
+        };
+        let reason = word(CloseReason::ServerTerminated);
+        let mut ended = 0;
+        for row in rows {
+            match state
+                .tunnel_sessions
+                .end(
+                    row.id,
+                    EndFence::Decided {
+                        seq: row.attach_seq,
+                        half: None,
+                    },
+                    Some(&reason),
+                    TunnelEndSource::Registration,
+                    DateTime::now(),
+                )
+                .await
+            {
+                Ok(true) => {
+                    ended += 1;
+                    if let Some((_, k)) = state.tunnel_kept.remove(&row.id) {
+                        finish_entry(&state, row.id, k, true);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    warn!(session = %row.id, %e, "tunnel registration read: an end not recorded")
+                }
+            }
+        }
+        if ended > 0 {
+            info!(agent = %who.agent_id, ended, "tunnel sessions the hello did not claim ended at its registration");
+        }
+    });
 }
 
 /// O7 (a) at window 0: whether a device's removal reads `tunnel_sessions`.
@@ -1819,6 +2677,7 @@ mod tests {
             client_ended: ServerEnded::default(),
             client_version: String::new(),
             client_os: OsKind::Linux,
+            held: HeldRequests::default(),
         }
     }
 

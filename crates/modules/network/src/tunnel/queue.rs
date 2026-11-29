@@ -289,6 +289,13 @@ impl OriginQueue {
             },
         }
     }
+
+    /// FR-158 P2b — whether this handle puts its frames on `tx`'s channel: a
+    /// claim whose connection went before its session was adopted removes the
+    /// session's reply path only while it is still that connection's.
+    pub(crate) fn same_channel(&self, tx: &mpsc::Sender<ServerMsg>) -> bool {
+        self.tx.same_channel(tx)
+    }
 }
 
 impl ClientEnd {
