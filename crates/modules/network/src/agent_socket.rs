@@ -36,7 +36,7 @@ use crate::agent_arms::{
 };
 use crate::overlay::NodeIdentity;
 use crate::tunnel::{
-    Originator, TunnelSession, relay_tunnel_client_msg_from_agent,
+    OriginQueue, Originator, TunnelSession, relay_tunnel_client_msg_from_agent,
     teardown_agent_originated_sessions, terminate_sessions_targeting_agent,
 };
 
@@ -92,7 +92,13 @@ impl AgentMsgHandler for NetworkAgentSocket {
         let msg =
             relay_tunnel_client_msg_from_agent(state, orig.as_ref(), sessions, transports, msg)
                 .await?;
-        // This agent as a tunnel TARGET.
+        // This agent as a tunnel TARGET. FR-158 P2: its ready keeps a session
+        // and its own terminate ends a kept one, before the relay. Its end of
+        // a kept session whose client is away ends the session there, and
+        // with no client to tell, nothing is relayed.
+        if crate::tunnel_resume::on_exit_frame(state, ctx, &msg) {
+            return None;
+        }
         let msg = relay_tunnel_msg_from_agent(state, ctx.agent_id, msg).await?;
         // The overlay node behind this socket.
         let msg = crate::overlay::relay_overlay_msg_from_node(
@@ -107,7 +113,14 @@ impl AgentMsgHandler for NetworkAgentSocket {
                 None
             }
             ClientMsg::DerpTicketRequest {} => {
-                handle_derp_ticket_request(state, ctx.agent_id, &ctx.tx).await;
+                handle_derp_ticket_request(
+                    state,
+                    ctx.agent_id,
+                    ctx.tenant_id,
+                    ctx.generation,
+                    &ctx.tx,
+                )
+                .await;
                 None
             }
             ClientMsg::SshRequest {
@@ -213,9 +226,15 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
             client_version: ctx.agent_version.clone(),
             client_os: ctx.os,
             outbound_tx: ctx.tx.clone(),
+            // #4662 — a session this device originates: a full queue drops
+            // the frame, as the Hub's own sends to a device do.
+            queue: OriginQueue::device_origin(ctx.agent_id, ctx.tx.clone()),
             dialed_tid: ctx.dialed_tid.clone(),
             conn_established_ms: ctx.conn_established_ms,
             server_ended: ctx.server_ended.clone(),
+            reply_deadline: None,
+            tunnel_window: ctx.tunnel.window.clone(),
+            conn_id: ctx.conn_id.clone(),
         };
         self.conns.insert(
             ctx.conn_id.clone(),
@@ -226,6 +245,9 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
                 last_probe_persist: None,
             })),
         );
+        // FR-158 P2 — the hello's tunnel claims, each answered once before
+        // the read loop starts (R2: within `tunnel_resume::CLAIM_DEADLINE`).
+        crate::tunnel_resume::answer_claims(&self.state, ctx).await;
     }
 
     /// The device's warm-relay choice mirrored onto its overlay node.
@@ -243,7 +265,9 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
     /// Before the Hub unregistration, regardless of who owns the slot: the
     /// tunnel sessions this connection originated die with its peers (P3b-2),
     /// and every session targeting the agent is unrecoverable on a new
-    /// connection instance (P7 flap resilience).
+    /// connection instance (P7 flap resilience). FR-158 P2: a kept session
+    /// this connection holds a half of is detached for its window instead
+    /// ([`crate::tunnel_resume`]).
     async fn closing(&self, ctx: &AgentCtx) {
         if let Some((_, conn)) = self.conns.remove(&ctx.conn_id) {
             let conn = match Arc::try_unwrap(conn) {
@@ -264,6 +288,7 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
             teardown_agent_originated_sessions(&self.state, conn.orig.as_ref(), conn.sessions)
                 .await;
         }
+        crate::tunnel_resume::on_exit_teardown(&self.state, ctx);
         terminate_sessions_targeting_agent(&self.state, ctx.agent_id).await;
     }
 

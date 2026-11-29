@@ -1403,9 +1403,9 @@ fn say_budget_mode(session_id: ObjectId, acts: bool) {
 /// sample of the line was read with SCTP's gauges, and are left out when none
 /// was. FR-148 D46's in-flight budget follows when its switch is not `off`,
 /// and FR-148 P4b-3's video channel closes the line when its switch is not
-/// `off`, FR-148 P4b-4's key frame asks and its rule's gap after it, and
-/// FR-148 P4b-5a's key frame ledger last; with both off the line is as
-/// before, to the byte.
+/// `off`, FR-148 P4b-4's key frame asks and its rule's gap after it,
+/// FR-148 P4b-5a's key frame ledger, and FR-148 P4b-6 step 6e's layering
+/// verdict last; with both off the line is as before, to the byte.
 pub fn emit(session_id: ObjectId, line: &LineReport) {
     // The line's fields, each group after the first in its order:
     // `path_line!([] queue(q) budget(b) deadline(d))`.
@@ -1459,18 +1459,17 @@ pub fn emit(session_id: ObjectId, line: &LineReport) {
             path_line!([$($fields)*
                 forward_tsns = ?$d.forward_tsns,
                 late_dropped = $d.late,
-                drain_dropped = $d.drained,
-                channel_switches = $d.switches,
-                video_channel = %$d.channel_label(),
                 kf_asks_viewer = $d.asks.viewer,
-                kf_asks_lane = $d.asks.lane,
                 kf_refused_gap = $d.asks.refused_gap,
                 kf_refused_rule = $d.asks.refused_rule,
                 kf_owed_granted = $d.asks.owed_granted,
                 kf_gap_ms = ?$d.kf_gap_ms,
                 kf_written = ?$d.kf_written,
-                kf_dropped = ?$d.kf_dropped,
                 viewer_kf = %crate::media_deadline::PairOrNone($d.viewer_kf),
+                disc_written = ?$d.disc_written,
+                disc_stale = $d.disc_stale,
+                layers = %crate::media_deadline::LayersOrNone($d.layers),
+                layers_toward = %crate::media_deadline::TowardOrNone($d.layers),
             ] $($rest)*)
         };
     }
@@ -1675,7 +1674,7 @@ pub fn emit_open(session_id: ObjectId, pump: Pump, gauges: Option<&Gauges>) {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use super::shaped_link::{self, OpenPath};
     use super::*;
@@ -1701,34 +1700,13 @@ mod tests {
 
     /// What `f` logs, as the daemon's log file writes it (`roomler_node_core::
     /// logging::init`'s file layer: time, level, message, fields; no target).
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "a test's own log capture, never a console (root clippy.toml, #3938)"
-    )]
     pub(super) fn logged(f: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        // Two dispatchers, never one: with one, a callsite's interest is taken
-        // once for every thread.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let subscriber = tracing_subscriber::fmt()
+        let log = roomler_log_capture::Captured::default();
+        let subscriber = roomler_log_capture::fmt(log.clone())
             .with_target(false)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned()
+        roomler_log_capture::with_default(subscriber, f);
+        log.text()
     }
 
     #[test]
@@ -2233,46 +2211,52 @@ mod tests {
     /// FR-148 P4b-4 (D59) — N12's split of the key frame asks follows
     /// P4b-3's five fields: the viewer's asks, the lane's, the refusals by
     /// the 500 ms gap and by the rule, the owed asks granted; then the rule's
-    /// gap. FR-148 P4b-5a — the key frame ledger closes the line: the key
-    /// frames written whole and dropped, each a pair, and the viewer's newest
-    /// count of the key frames it completed, `None` before one came.
+    /// gap. FR-148 P4b-5a — the key frame ledger: the key frames written
+    /// whole, a pair, and the viewer's newest count of the key frames it
+    /// completed, `None` before one came. FR-148 P4b-6 — the switch's three
+    /// fields, the lane's asks and the key frames dropped are gone, and the
+    /// discardable frames' ledger follows them: written whole, a pair, and
+    /// dropped by D. FR-148 P4b-6 step 6e — the layering verdict closes the
+    /// line: on or off, then its windows toward on and toward off, a pair;
+    /// `None` for both on a lane with no verdict.
     #[test]
     fn the_video_channel_s_counts_close_the_line() {
-        use crate::media_deadline::{Channel, Counters, DeadlineLine, Mode};
+        use crate::media_deadline::{Counters, DeadlineLine, LayersRead, Mode};
         use crate::session_telemetry::KeyframeSplit;
         let deadline = DeadlineLine {
             forward_tsns: Some(17),
             late: 3,
-            drained: 5,
-            switches: 1,
-            channel: Some(Channel::Deadline),
             asks: KeyframeSplit {
                 viewer: 4,
-                lane: 9,
                 refused_gap: 2,
                 refused_rule: 6,
                 owed_granted: 3,
             },
             kf_gap_ms: Some(1_280),
-            kf_written: (7, 12),
-            kf_dropped: (2, 1),
+            kf_written: (7, 0),
             viewer_kf: Some((7, 10)),
+            disc_written: (5, 8),
+            disc_stale: 9,
+            layers: Some(LayersRead {
+                on: true,
+                toward_on: 0,
+                toward_off: 4,
+            }),
         };
         let fields = [
             "forward_tsns=Some(17)",
             "late_dropped=3",
-            "drain_dropped=5",
-            "channel_switches=1",
-            "video_channel=video-deadline",
             "kf_asks_viewer=4",
-            "kf_asks_lane=9",
             "kf_refused_gap=2",
             "kf_refused_rule=6",
             "kf_owed_granted=3",
             "kf_gap_ms=Some(1280)",
-            "kf_written=(7, 12)",
-            "kf_dropped=(2, 1)",
+            "kf_written=(7, 0)",
             "viewer_kf=(7, 10)",
+            "disc_written=(5, 8)",
+            "disc_stale=9",
+            "layers=on",
+            "layers_toward=(0, 4)",
         ];
         let off = logged(|| emit(sid(), &busy_line()));
         for (before, line) in [
@@ -2307,10 +2291,11 @@ mod tests {
             assert_eq!(rest.trim(), "", "the counts close the line: {out:?}");
             let without = logged(|| emit(sid(), &line));
             assert!(
-                !without.contains("video_channel") && !without.contains("forward_tsns"),
+                !without.contains("late_dropped") && !without.contains("forward_tsns"),
                 "{without:?}"
             );
             assert!(!without.contains("kf_"), "{without:?}");
+            assert!(!without.contains("disc_"), "{without:?}");
         }
         // Off, the line is today's to the byte, past its timestamp: with and
         // without the gauges' fields and the budget's.
@@ -2336,17 +2321,23 @@ mod tests {
             assert_eq!(body(logged(|| emit(sid(), &line))), today, "off");
         }
         assert!(
-            !off.contains("video_channel") && !off.contains("kf_"),
+            !off.contains("late_dropped") && !off.contains("kf_"),
             "{off:?}"
         );
-        for gone in ["kf_written", "kf_dropped", "viewer_kf"] {
+        for gone in [
+            "kf_written",
+            "viewer_kf",
+            "disc_written",
+            "disc_stale",
+            "layers",
+        ] {
             assert!(!off.contains(gone), "off: {gone:?} in {off:?}");
         }
         let none = DeadlineLine {
-            channel: None,
             forward_tsns: None,
             kf_gap_ms: None,
             viewer_kf: None,
+            layers: None,
             ..deadline
         };
         let out = logged(|| {
@@ -2359,9 +2350,13 @@ mod tests {
             )
         });
         assert!(out.contains("forward_tsns=None"), "{out:?}");
-        assert!(out.contains("video_channel=none"), "{out:?}");
         assert!(out.contains("kf_gap_ms=None"), "{out:?}");
-        assert!(out.trim_end().ends_with("viewer_kf=None"), "{out:?}");
+        assert!(out.contains("viewer_kf=None disc_written="), "{out:?}");
+        assert!(
+            out.trim_end()
+                .ends_with("disc_stale=9 layers=None layers_toward=None"),
+            "{out:?}"
+        );
         // The pump's read: `new` carries the switch off, and so no counts.
         let sampler = DeliverySampler::new(true);
         assert_eq!(sampler.deadline().mode(), Mode::Off);
@@ -4905,6 +4900,157 @@ pub(crate) mod shaped_link {
         /// waits for room, as a socket write blocks, and is never dropped.
         /// `None`: no first hop.
         hop: Option<u64>,
+        /// FR-148 4b-4 — a policer ahead of the queue; `None`: none.
+        policer: Option<Policer>,
+        /// FR-148 4b-4 — what a test reads of this end.
+        watch: Watch,
+    }
+
+    /// FR-148 4b-4 — a policer ahead of a direction's queue: a token bucket
+    /// filled at `bps`, `depth` deep. A packet that finds its length in the
+    /// bucket takes it and goes on to the queue; one that does not is
+    /// dropped whole and takes nothing, as a policer drops what exceeds its
+    /// profile instead of holding it. The bucket is full at the start and is
+    /// filled at each packet for the time since the one before, read at the
+    /// instant the queue reads for that packet, so it needs no task and no
+    /// timer, as the queue needs none. It counts in bits times 10^9: a fill
+    /// of `bps` a nanosecond is exact, and a packet costs its bytes, as the
+    /// queue's wire time counts them.
+    struct Policer {
+        bps: u64,
+        /// The bucket's depth, bits times 10^9.
+        depth: u64,
+        /// The last fill's instant, and what the bucket held after it.
+        bucket: StdMutex<(Instant, u64)>,
+        /// Packets dropped.
+        drops: AtomicU64,
+    }
+
+    impl Policer {
+        fn new(bps: u64, depth_bytes: u64) -> Self {
+            let depth = depth_bytes.saturating_mul(8_000_000_000);
+            Self {
+                bps,
+                depth,
+                bucket: StdMutex::new((Instant::now(), depth)),
+                drops: AtomicU64::new(0),
+            }
+        }
+
+        /// Whether a packet of `len` bytes finds its tokens at `now`; one that
+        /// does takes them.
+        fn passes(&self, now: Instant, len: usize) -> bool {
+            let mut bucket = self.bucket.lock().unwrap();
+            let (last, held) = *bucket;
+            let ns =
+                u64::try_from(now.saturating_duration_since(last).as_nanos()).unwrap_or(u64::MAX);
+            let held = held
+                .saturating_add(ns.saturating_mul(self.bps))
+                .min(self.depth);
+            let cost = (len as u64).saturating_mul(8_000_000_000);
+            let passes = held >= cost;
+            *bucket = (now.max(last), if passes { held - cost } else { held });
+            if !passes {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+            passes
+        }
+    }
+
+    /// FR-148 4b-4 — the span the first gather is read over
+    /// ([`FromMark::gather`]).
+    pub(crate) const GATHER: Duration = Duration::from_millis(1);
+
+    /// FR-148 4b-4 — what a test reads of one end: what the end put on the
+    /// link from a mark the test set, and since when its reader has waited
+    /// for a packet. Nothing here changes what the link does.
+    #[derive(Debug, Default)]
+    struct Watch {
+        marked: StdMutex<Option<Marked>>,
+        /// Since when the end's reader has waited in `recv`: set as it
+        /// enters, cleared as a packet is handed to it.
+        parked: StdMutex<Option<Instant>>,
+    }
+
+    impl Watch {
+        /// Writes `f` into the record from the mark, once a test set one.
+        fn note(&self, f: impl FnOnce(&mut Marked)) {
+            if let Some(marked) = self.marked.lock().unwrap().as_mut() {
+                f(marked);
+            }
+        }
+    }
+
+    /// What one end put on the link from a mark on, and what its policer and
+    /// queue did with it.
+    #[derive(Debug, Default)]
+    struct Marked {
+        /// Each packet the end put on the link: when, and its bytes.
+        sent: Vec<(Instant, u64)>,
+        /// When the first packet from the far end was handed to this end.
+        first_in: Option<Instant>,
+        /// The longest a packet that was queued waited for the wire.
+        peak_wait: Duration,
+        tail_drops: u64,
+        policed: u64,
+    }
+
+    impl Marked {
+        /// The record, read on a wire of `bps`.
+        fn read(&self, bps: u64) -> FromMark {
+            let mut sent = self.sent.clone();
+            sent.sort_by_key(|&(at, _)| at);
+            // The most bytes in any GATHER: the most is in one that starts
+            // at a packet, so each packet starts one.
+            let (mut gather, mut window, mut end) = (0, 0, 0);
+            for &(at, bytes) in &sent {
+                while end < sent.len() && sent[end].0 < at + GATHER {
+                    window += sent[end].1;
+                    end += 1;
+                }
+                gather = gather.max(window);
+                window -= bytes;
+            }
+            let at_once = sent
+                .iter()
+                .filter(|&&(at, _)| self.first_in.is_none_or(|first| at < first))
+                .map(|&(_, bytes)| bytes)
+                .sum();
+            let peak_ns = u64::try_from(self.peak_wait.as_nanos()).unwrap_or(u64::MAX);
+            FromMark {
+                gather,
+                at_once,
+                bytes: sent.iter().map(|&(_, bytes)| bytes).sum(),
+                packets: sent.len() as u64,
+                peak_wait: self.peak_wait,
+                peak_bytes: peak_ns.saturating_mul(bps) / 8_000_000_000,
+                tail_drops: self.tail_drops,
+                policed: self.policed,
+            }
+        }
+    }
+
+    /// FR-148 4b-4 — what one end put on the link from a test's mark on
+    /// ([`ShapedConn::mark`]), and what became of it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct FromMark {
+        /// The first gather: the most bytes the end put on the link within
+        /// any [`GATHER`].
+        pub(crate) gather: u64,
+        /// The bytes it put on the link before the first packet from the far
+        /// end was handed to it: what left on the window alone, before an
+        /// acknowledgement could clock more out.
+        pub(crate) at_once: u64,
+        /// The bytes and packets it put on the link.
+        pub(crate) bytes: u64,
+        pub(crate) packets: u64,
+        /// The queue's peak: the longest a packet waited for the wire, and
+        /// the bytes ahead of it then, at the wire's rate.
+        pub(crate) peak_wait: Duration,
+        pub(crate) peak_bytes: u64,
+        /// Packets dropped at the queue's tail, and by the policer.
+        pub(crate) tail_drops: u64,
+        pub(crate) policed: u64,
     }
 
     /// FR-148 D46 — a link's outages: from `t0 + every` on, one every `every`,
@@ -4944,16 +5090,26 @@ pub(crate) mod shaped_link {
                 return; // Lost on the way, as a lossy carrier loses it.
             }
             let now = Instant::now();
+            if self
+                .policer
+                .as_ref()
+                .is_some_and(|policer| !policer.passes(now, b.len()))
+            {
+                self.watch.note(|m| m.policed += 1);
+                return; // Dropped by the policer, ahead of the queue.
+            }
             let mut next_free = self.next_free.lock().unwrap();
             let start = (*next_free).max(now);
             let start = self.outages.map_or(start, |o| o.after(start));
             let wait = start.saturating_duration_since(now);
             if wait > self.queue {
                 self.tail_drops.fetch_add(1, Ordering::Relaxed);
+                self.watch.note(|m| m.tail_drops += 1);
                 return; // Dropped at the tail, as a full router queue does.
             }
             let wait_ns = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
             self.peak_wait_ns.fetch_max(wait_ns, Ordering::Relaxed);
+            self.watch.note(|m| m.peak_wait = m.peak_wait.max(wait));
             let bps = match self.step {
                 Some((at, bps)) if start >= at => bps,
                 _ => self.bps,
@@ -4998,6 +5154,47 @@ pub(crate) mod shaped_link {
         pub(crate) fn with_hop(mut self, bytes: u64) -> Self {
             self.out.hop = Some(bytes);
             self
+        }
+
+        /// FR-148 4b-4 — this end's packets go through a policer ahead of
+        /// its queue, filled at `bps` and `depth_bytes` deep ([`Policer`]).
+        pub(crate) fn with_policer(mut self, bps: u64, depth_bytes: u64) -> Self {
+            self.out.policer = Some(Policer::new(bps, depth_bytes));
+            self
+        }
+
+        /// The packets this end's policer dropped.
+        pub(crate) fn policed(&self) -> u64 {
+            self.out
+                .policer
+                .as_ref()
+                .map_or(0, |policer| policer.drops.load(Ordering::Relaxed))
+        }
+
+        /// FR-148 4b-4 — a test's mark: from now on, what this end puts on
+        /// the link is recorded, with its queue's peak and its drops
+        /// ([`ShapedConn::since_mark`]). A new mark starts a new record.
+        pub(crate) fn mark(&self) {
+            *self.out.watch.marked.lock().unwrap() = Some(Marked::default());
+        }
+
+        /// What this end put on the link since the mark; `None` before one.
+        pub(crate) fn since_mark(&self) -> Option<FromMark> {
+            self.out
+                .watch
+                .marked
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|marked| marked.read(self.out.bps))
+        }
+
+        /// FR-148 4b-4 — since when this end's reader has waited for a
+        /// packet, if it waits now: nothing reached the association through
+        /// this end since then. `None` while it handles a packet, and before
+        /// its first read.
+        pub(crate) fn parked_since(&self) -> Option<Instant> {
+            *self.out.watch.parked.lock().unwrap()
         }
     }
 
@@ -5126,6 +5323,8 @@ pub(crate) mod shaped_link {
             outages: None,
             step: None,
             hop: None,
+            policer: None,
+            watch: Watch::default(),
         };
         (shaper, inbox_rx)
     }
@@ -5162,6 +5361,8 @@ pub(crate) mod shaped_link {
             outages: Some(outages),
             step: None,
             hop: None,
+            policer: None,
+            watch: Watch::default(),
         };
         (shaper, inbox_rx)
     }
@@ -5307,6 +5508,8 @@ pub(crate) mod shaped_link {
             outages: None,
             step: None,
             hop: None,
+            policer: None,
+            watch: Watch::default(),
         };
         (shaper, inbox_rx)
     }
@@ -5352,8 +5555,16 @@ pub(crate) mod shaped_link {
             Ok(())
         }
         async fn recv(&self, buf: &mut [u8]) -> UResult<usize> {
-            match self.inbox.lock().await.recv().await {
+            // FR-148 4b-4 — the reader waits from here until a packet is
+            // handed to it.
+            *self.out.watch.parked.lock().unwrap() = Some(Instant::now());
+            let got = self.inbox.lock().await.recv().await;
+            *self.out.watch.parked.lock().unwrap() = None;
+            match got {
                 Some(p) => {
+                    self.out.watch.note(|m| {
+                        m.first_in.get_or_insert_with(Instant::now);
+                    });
                     let n = p.len().min(buf.len());
                     buf[..n].copy_from_slice(&p[..n]);
                     Ok(n)
@@ -5365,6 +5576,11 @@ pub(crate) mod shaped_link {
             Ok((self.recv(buf).await?, self.remote))
         }
         async fn send(&self, b: &[u8]) -> UResult<usize> {
+            // FR-148 4b-4 — what this end puts on the link, from a test's
+            // mark on.
+            self.out
+                .watch
+                .note(|m| m.sent.push((Instant::now(), b.len() as u64)));
             // FR-148 D51 — a full first hop holds the write until the
             // bottleneck has taken enough of what waits.
             if let Some(hop) = self.out.hop {
@@ -7701,6 +7917,8 @@ pub(crate) mod shaped_link {
                 outages: None,
                 step: None,
                 hop: None,
+                policer: None,
+                watch: Watch::default(),
             };
             let (b_out, a_inbox) = direction(bps, RTT / 2, queue, 0, None);
             let (a, b): (SocketAddr, SocketAddr) = (

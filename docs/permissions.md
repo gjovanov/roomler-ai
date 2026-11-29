@@ -44,7 +44,7 @@ org only if it is a `roles` row of that org at the moment a decision is made.** 
 id the row lists for a role the org has deleted since, or for a role of another
 org, adds no permission bit and satisfies no rule that names it. One read applies
 the rule for every consumer, `TenantDao::org_roles_among`
-(`crates/services/src/dao/tenant.rs:660`): the permission mask and every
+(`crates/services/src/dao/tenant.rs:672`): the permission mask and every
 role-scoped rule read through it, so the two never disagree on who holds what.
 
 ```mermaid
@@ -67,9 +67,9 @@ next decision, and a role taken back or deleted stops counting there.
 
 | reader | decides | asked | a read that fails |
 |---|---|---|---|
-| `get_member_permissions` (`tenant.rs:712`) | the permission mask behind `require_permission` and every gate that asks for a bit | every request | the request fails; no mask is guessed. No membership row is `not_a_member` |
-| `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1084`) | a tunnel policy's `RoleId` subjects ([tunnels.md](tunnels.md#who-a-forward-is-matched-as-3635)) | every forward, when a live policy names a role | no roles, WARN |
-| `CompileRoles` (`crates/modules/network/src/overlay.rs:2706`) | the overlay ACL's `RoleId` sources: netmap shaping, the DERP allow table, org-relay grants | every compile: the org's role ids in one query, kept for the nodes it resolves, intersected with each node owner's row | shaping: no roles, WARN; a relay grant: refused; the relay reconcile: no decision for that member |
+| `get_member_permissions` (`tenant.rs:724`) | the permission mask behind `require_permission` and every gate that asks for a bit | every request | the request fails; no mask is guessed. No membership row is `not_a_member` |
+| `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1278`) | a tunnel policy's `RoleId` subjects ([tunnels.md](tunnels.md#who-a-forward-is-matched-as-3635)) | every forward, when a live policy names a role | no roles, WARN |
+| `CompileRoles` (`crates/modules/network/src/overlay.rs:2756`) | the overlay ACL's `RoleId` sources: netmap shaping, the DERP allow table, org-relay grants | every compile: the org's role ids in one query, kept for the nodes it resolves, intersected with each node owner's row | shaping: no roles, WARN; a relay grant: refused; the relay reconcile: no decision for that member |
 | `resolve_session_authz` (`crates/modules/remote/src/controller.rs:979`) | a device's remote-control allow-list (`access_policy.allowed_role_ids`) | every session request | no roles, WARN |
 | `resume_gate` (`controller.rs:1174`) | the same allow-list when a session resumes | every resume | the resume is refused, and the viewer's redial runs the whole gate |
 | `authorize` gate 3 (`crates/modules/network/src/routes/agent_ssh.rs:259`) | `ssh_policy.allowed_role_ids` | every SSH request, when the list names a role | no roles, WARN |
@@ -79,7 +79,7 @@ Two readers only show or notify. The members list keeps each row to the org's ro
 with one roles query per listing (`list_members`, `crates/api/src/routes/user.rs:119`),
 so the role chips show what counts. Who is told that a device was paired, or that
 someone from outside came near a device (FR-52), comes from `members_with_permission`
-(`tenant.rs:802`), the same fold over the org's own roles.
+(`tenant.rs:814`), the same fold over the org's own roles.
 
 ⚠️ **No roles is a refusal for role entries, and nothing else.** A user who is not a
 member, a read that fails and a row whose ids the org no longer has all give an
@@ -105,8 +105,8 @@ of a grant, never the lookup.
 
 | write | gate | a role that is not the org's |
 |---|---|---|
-| assign a role, `POST …/role/{rid}/assign/{uid}` | `MANAGE_ROLES` | 404: `check_grant_roles` (`crates/api/src/routes/role.rs:82`) resolves each id in the org, then `check_grant` (`:50`) checks the bits; `TenantDao::assign_role` (`tenant.rs:620`) refuses it as well |
-| add a member with roles, `POST …/member` | `INVITE_MEMBERS` | 404, the same two checks (`TenantDao::add_member`, `tenant.rs:520`) |
+| assign a role, `POST …/role/{rid}/assign/{uid}` | `MANAGE_ROLES` | 404: `check_grant_roles` (`crates/api/src/routes/role.rs:82`) resolves each id in the org, then `check_grant` (`:50`) checks the bits; `TenantDao::assign_role` (`tenant.rs:632`) refuses it as well |
+| add a member with roles, `POST …/member` | `INVITE_MEMBERS` | 404, the same two checks (`TenantDao::add_member`, `tenant.rs:532`) |
 | create an invite, `POST …/invite`, `…/invite/batch` | `INVITE_MEMBERS` | 404, `check_grant_roles` |
 | redeem an invite, `POST /api/invite/{code}/accept` or registering with its code | the invitee | the invite's roles the org still has (`redeemed_role_ids`, `crates/api/src/routes/invite.rs:166`). If none is left, 409 `conflict` and nothing is spent: the inviter sends a new invite. An invite that names no role gives `member` |
 | a device's remote-control, exec or SSH allow-list: `PUT …/agent/{aid}`, `…/exec-policy`, `…/ssh-policy` | `MANAGE_AGENTS` | 400 `bad_request` `Unknown role id: <hex>` (`guards::require_org_roles`, `crates/core/src/guards.rs:71`; called at `crates/modules/fleet/src/agent.rs:2110`, `crates/modules/fleet/src/agent_exec.rs:1002`, `crates/modules/network/src/routes/agent_ssh.rs:1012`) |
@@ -143,7 +143,7 @@ The overlay ACL is compiled into each node's netmap, the DERP allow table and th
 org-relay grants, so a change of who holds which role reaches the nodes when they
 are recompiled. Every write that changes it (assign, unassign, delete, adding a
 member, an invite's redemption, registration with an invite) calls
-`HookRegistry::org_roles_changed` (`crates/core/src/hooks.rs:402`) after its write.
+`HookRegistry::org_roles_changed` (`crates/core/src/hooks.rs:423`) after its write.
 The network module's hook (`crates/modules/network/src/membership.rs:85`) re-fans the
 org 750 ms later, and only while the org's overlay ACL is `warn` or `enforce`
 (`refan_for_role_change`, `crates/modules/network/src/routes/overlay_policy.rs:346`):
@@ -215,7 +215,7 @@ still hold them:
 - any role an owner granted `HIVE_RUN` holds bit 32.
 
 §3's reconcile only adds (`stored | definition`,
-`crates/services/src/dao/tenant.rs:459`), so nothing takes them out. A new
+`crates/services/src/dao/tenant.rs:471`), so nothing takes them out. A new
 permission on one of these bits would reach every role that ever held the old
 one at the next boot, with no migration to review. Deleting a name opens the
 same door: `all_contains_every_named_permission` and

@@ -99,6 +99,10 @@ pub async fn snapshot(state: &crate::state::AppState) -> serde_json::Value {
             // owner's FR-30 pause is a different flag and not counted here).
             "media_video_paused": video_paused_total,
             "media_rooms_detail": media_rooms,
+            // FR-162 — sockets by identity on this pod, for each role: how
+            // many, how many identities, the most one identity holds. Counts
+            // and no identity.
+            "sockets": state.socket_budget.snapshot(),
         },
     })
 }

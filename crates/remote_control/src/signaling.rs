@@ -94,6 +94,31 @@ pub const REJECT_REASON_NO_SESSION: &str = "no open session (send rc:tunnel.open
 /// Wire-stable, do not reword. Emitted at `crates/modules/network/src/tunnel.rs`.
 pub const REJECT_REASON_SESSION_MISMATCH: &str = "session_id mismatch";
 
+/// FR-158 P2: one tunnel session a device kept through the loss of its
+/// control socket, as its hello claims it back (`kept_tunnels`): the session
+/// and the half the device holds of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptTunnel {
+    #[serde(with = "oid_hex")]
+    pub session_id: ObjectId,
+    pub role: KeptRole,
+}
+
+/// FR-158 P2: the half of a tunnel session a device claims. The server reads
+/// the role against the session's record and never trusts it: a claim whose
+/// role does not name the device in that record is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeptRole {
+    /// The device opened the session.
+    Client,
+    /// The device serves the session as its exit.
+    Exit,
+    /// A role this build does not know: always refused.
+    #[serde(other)]
+    Unknown,
+}
+
 /// FR-137 S-B3 — the `rc:error` code that refuses an `rc:tunnel.open`
 /// carrying FR-90's retired agent-session grant ([`ClientMsg::TunnelOpen`]'s
 /// `net_grant`). Wire-stable since FR-90 P3-7-2a named it: a 0.4.199 device
@@ -591,6 +616,14 @@ pub enum ClientMsg {
         /// sessions end at the device's deadline.
         #[serde(default, skip_serializing_if = "Vec::is_empty", with = "vec_oid_hex")]
         kept_sessions: Vec<ObjectId>,
+        /// FR-158 P2: the tunnel sessions this device kept through the loss of
+        /// its last control socket, each with the half it holds. The server
+        /// answers each from the session's record before it reads the
+        /// device's next frame. Sent only by an agent that advertises
+        /// `tunnel-resume` and was announced a tunnel window, never sent
+        /// empty. An older server ignores the field.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        kept_tunnels: Vec<KeptTunnel>,
     },
 
     /// Agent periodic stats.
@@ -2670,6 +2703,33 @@ pub enum ServerMsg {
     #[serde(rename = "rc:agent.resume_window")]
     AgentResumeWindow { secs: u32 },
 
+    /// FR-22 Part 5 — how far this server accepts a control socket's
+    /// hand-over: a [`crate::handover::Level`] word, `shadow` or `act`. Sent
+    /// after the hello to an agent that advertises `ws-handover`, unless the
+    /// server's level is `off`. The device opens a second control socket at a
+    /// network change only on a connection that carried this, and does the
+    /// lower of this level and its own key's. A device reads a word it does
+    /// not know as `off`.
+    ///
+    /// ⚠️ Never sent to an agent without `ws-handover`, for the reason
+    /// `rc:agent.resume_window` is never sent blind. And a server that sends
+    /// it must read the unused probe's close as the expected end it is
+    /// ([`crate::ws_close::UNUSED_HANDOVER_PROBE`]), or every network change
+    /// on every device writes it a warning.
+    #[serde(rename = "rc:agent.handover")]
+    AgentHandover { level: String },
+
+    /// FR-158 P2: the window, in seconds, for which a live quic-v1 tunnel
+    /// session of this device outlives the loss of its control socket. Sent
+    /// after the hello to an agent that advertises `tunnel-resume` and is in
+    /// the resume scope while `rc.tunnel_resume_secs` is above 0, and again
+    /// when the scope changes; 0 withdraws it. The device caps it at 120 s.
+    ///
+    /// ⚠️ Never sent to an agent without `tunnel-resume`, for the reason
+    /// `rc:agent.resume_window` is never sent blind.
+    #[serde(rename = "rc:agent.tunnel_resume_window")]
+    AgentTunnelResumeWindow { secs: u32 },
+
     /// FR-138 — a claim was accepted: the device's (`kept_sessions` in its
     /// hello) or the viewer's (`rc:session.rejoin`). The session goes on as
     /// it was, under its own id. Sent to the agent and to the viewer.
@@ -4284,6 +4344,7 @@ mod tests {
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
             kept_sessions: vec![],
+            kept_tunnels: vec![],
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""t":"rc:agent.hello""#));
@@ -4743,6 +4804,7 @@ mod tests {
             ssh_host_pubkey: KEY.into(),
             peer_auth_key: String::new(),
             kept_sessions: vec![],
+            kept_tunnels: vec![],
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(
@@ -4786,6 +4848,7 @@ mod tests {
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
             kept_sessions: vec![],
+            kept_tunnels: vec![],
         };
         assert!(
             !serde_json::to_string(&none)
@@ -4835,6 +4898,7 @@ mod tests {
             ssh_host_pubkey: String::new(),
             peer_auth_key,
             kept_sessions: vec![],
+            kept_tunnels: vec![],
         };
         let g = p256_g_b64();
         let s = serde_json::to_string(&hello(g.clone())).unwrap();
@@ -5191,6 +5255,7 @@ mod tests {
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
             kept_sessions: vec![],
+            kept_tunnels: vec![],
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""arch":"aarch64""#), "{s}");
@@ -5228,6 +5293,7 @@ mod tests {
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
             kept_sessions: vec![],
+            kept_tunnels: vec![],
         };
         let s = serde_json::to_string(&native).unwrap();
         assert!(
@@ -9291,6 +9357,7 @@ mod fr138_wire_tests {
             ssh_host_pubkey: String::new(),
             peer_auth_key: String::new(),
             kept_sessions,
+            kept_tunnels: vec![],
         }
     }
 
@@ -9299,6 +9366,80 @@ mod fr138_wire_tests {
             ClientMsg::AgentHello { kept_sessions, .. } => kept_sessions,
             other => panic!("wrong variant: {other:?}"),
         }
+    }
+
+    fn tunnels_of(m: ClientMsg) -> Vec<KeptTunnel> {
+        match m {
+            ClientMsg::AgentHello { kept_tunnels, .. } => kept_tunnels,
+            other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// FR-158 P2: `kept_tunnels` crosses as raw hex with its role, and only
+    /// when it holds something; a hello without it parses with none.
+    #[test]
+    fn the_hello_names_kept_tunnels_only_when_it_kept_some() {
+        let none = serde_json::to_value(hello(vec![])).unwrap();
+        assert!(none.get("kept_tunnels").is_none(), "{none}");
+        assert!(tunnels_of(serde_json::from_value(none).unwrap()).is_empty());
+
+        let mut two = hello(vec![]);
+        if let ClientMsg::AgentHello { kept_tunnels, .. } = &mut two {
+            *kept_tunnels = vec![
+                KeptTunnel {
+                    session_id: oid(S1),
+                    role: KeptRole::Client,
+                },
+                KeptTunnel {
+                    session_id: oid(S2),
+                    role: KeptRole::Exit,
+                },
+            ];
+        }
+        let two = serde_json::to_value(two).unwrap();
+        assert_eq!(
+            two["kept_tunnels"],
+            serde_json::json!([
+                { "session_id": S1, "role": "client" },
+                { "session_id": S2, "role": "exit" },
+            ])
+        );
+        assert_eq!(
+            tunnels_of(serde_json::from_value(two).unwrap())
+                .iter()
+                .map(|k| (k.session_id, k.role))
+                .collect::<Vec<_>>(),
+            vec![(oid(S1), KeptRole::Client), (oid(S2), KeptRole::Exit)]
+        );
+    }
+
+    /// FR-158 P2: a role this build does not know decodes as `unknown`, so a
+    /// newer device's hello still parses, and its claim is refused.
+    #[test]
+    fn a_kept_tunnel_with_an_unknown_role_decodes_as_unknown() {
+        let k: KeptTunnel =
+            serde_json::from_str(&format!(r#"{{"session_id":"{S1}","role":"relay"}}"#)).unwrap();
+        assert_eq!((k.session_id, k.role), (oid(S1), KeptRole::Unknown));
+        assert!(
+            serde_json::from_str::<KeptTunnel>(r#"{"session_id":"nothex","role":"exit"}"#).is_err(),
+            "a session id that is no id does not decode"
+        );
+    }
+
+    /// FR-158 P2: the tunnel window's tag and shape; 0 is a withdrawal.
+    #[test]
+    fn the_tunnel_window_has_its_wire_shape() {
+        let window = serde_json::to_value(ServerMsg::AgentTunnelResumeWindow { secs: 60 }).unwrap();
+        assert_eq!(
+            window,
+            serde_json::json!({ "t": "rc:agent.tunnel_resume_window", "secs": 60 })
+        );
+        let withdraw: ServerMsg =
+            serde_json::from_str(r#"{"t":"rc:agent.tunnel_resume_window","secs":0}"#).unwrap();
+        assert!(matches!(
+            withdraw,
+            ServerMsg::AgentTunnelResumeWindow { secs: 0 }
+        ));
     }
 
     /// `kept_sessions` crosses as raw hex and only when it holds something;

@@ -11,15 +11,15 @@ use bson::oid::ObjectId;
 use roomler_ai_remote_control::signaling::{ClientMsg, RelayRegionRtt, ServerMsg};
 use tracing::{debug, info, warn};
 
-use crate::NetworkState;
+use crate::{NetworkState, TunnelClientOutbound, tunnel::Pushed};
 
 // FR-69 P5a: the rc control pair (publish + apply) is the fleet module's now;
 // re-exported so every path in this crate reads as before.
 pub use roomler_ai_mod_fleet::ctrl::{apply_rc_ctrl, publish_rc_ctrl};
 // FR-69 P5c — the agent socket and its pump moved to the fleet module too;
-// the tunnel socket and the controller socket share the pump, and the relay
-// probe report (network's, still here) reads the RTT ladder the hello uses.
-pub use roomler_ai_mod_fleet::socket::{prefs_from_rtt, pump_server_messages};
+// the relay probe report (network's, still here) reads the RTT ladder the
+// hello uses.
+pub use roomler_ai_mod_fleet::socket::prefs_from_rtt;
 
 /// Minimum spacing between Mongo persists of an agent's probe table. The
 /// Hub's live copy refreshes on EVERY report regardless.
@@ -260,9 +260,21 @@ pub async fn handle_agent_ssh_request(
 /// overlay `(network_id, wg_public_key)` — exactly the invariants the central
 /// `/derp` enforces from Mongo, so a PoP relay can enforce them with the
 /// PUBLIC key alone.
+///
+/// FR-155 P1e: it carries `generation`, the generation of the control socket
+/// that asked (its Hub entry's), never the row's. While the token rotation is
+/// on, a ticket is minted only to a socket the row admits, read on the
+/// primary within the DERP registration's bound
+/// (`crate::derp::registration_generation`), and nothing is awaited from that
+/// read to the mint. So every ticket below the row's generation was minted
+/// before its rotation's commit or within that read just after it, and the
+/// floor the commit pushes to the regional relays lasts at least as long as
+/// that ticket does (`roomler_core::relay_floors`).
 pub async fn handle_derp_ticket_request(
     state: &NetworkState,
     agent_id: ObjectId,
+    tenant_id: ObjectId,
+    generation: u32,
     tx: &tokio::sync::mpsc::Sender<ServerMsg>,
 ) {
     let Some(signer) = &state.derp_ticket else {
@@ -275,7 +287,22 @@ pub async fn handle_derp_ticket_request(
         debug!(%agent_id, "derp ticket requested but agent has no overlay node");
         return;
     };
-    match signer.mint(&node.network_id.to_hex(), &node.wg_public_key) {
+    // The row's read is the last await before the mint, so the ticket is
+    // minted within the read's bound of the read's start.
+    if state.fleet.rc_hub.token_rotation() {
+        match crate::derp::registration_generation(state, tenant_id, agent_id, generation).await {
+            crate::derp::RegistrationGeneration::Admit => {}
+            crate::derp::RegistrationGeneration::Refused { reason, row_gen } => {
+                info!(%agent_id, generation, row_gen, reason, "derp ticket not minted: the socket is not at the row's generation");
+                return;
+            }
+            crate::derp::RegistrationGeneration::Unavailable(e) => {
+                warn!(%agent_id, generation, %e, "derp ticket not minted: the row could not be read");
+                return;
+            }
+        }
+    }
+    match signer.mint_at(&node.network_id.to_hex(), &node.wg_public_key, generation) {
         Ok((ticket, exp)) => {
             let _ = tx.try_send(ServerMsg::DerpTicket { ticket, exp });
         }
@@ -395,9 +422,9 @@ enum ExitCheck {
 /// `clients` (this pod's [`NetworkState::tunnel_clients_by_session`]) holds
 /// the session's client. Both lookups end inside this call, so the result
 /// holds no map guard.
-fn check_exit_frame(
+fn check_exit_frame<Client>(
     exits: &dashmap::DashMap<ObjectId, std::collections::HashSet<ObjectId>>,
-    clients: &dashmap::DashMap<ObjectId, tokio::sync::mpsc::Sender<ServerMsg>>,
+    clients: &dashmap::DashMap<ObjectId, Client>,
     device: ObjectId,
     session_id: ObjectId,
 ) -> ExitCheck {
@@ -695,18 +722,33 @@ pub async fn relay_tunnel_msg_from_agent(
 /// `session_id`. No-op when the client has gone away (peer torn
 /// down between agent emit + relay).
 async fn relay_to_client(state: &NetworkState, session_id: bson::oid::ObjectId, msg: ServerMsg) {
-    let Some(tx) = state
-        .tunnel_clients_by_session
-        .get(&session_id)
-        .map(|entry| entry.value().clone())
-    else {
+    if relay_into(&state.tunnel_clients_by_session, session_id, msg)
+        .await
+        .is_none()
+    {
         debug!(%session_id, "agent → client relay: no registered tunnel-client; dropping");
         probe_split_evidence(state, session_id);
-        return;
-    };
-    if let Err(e) = tx.send(msg).await {
-        debug!(%session_id, %e, "agent → client relay: channel closed");
     }
+}
+
+/// #4662 — [`relay_to_client`]'s push: `msg` onto the queue `clients` holds
+/// for `session_id`, which returns at once
+/// ([`crate::tunnel::OriginQueue::send`]): a full queue ends a tunnel client's
+/// socket, and drops a device origin's frame. `None` when no client is
+/// registered for the session.
+async fn relay_into(
+    clients: &TunnelClientOutbound,
+    session_id: ObjectId,
+    msg: ServerMsg,
+) -> Option<Pushed> {
+    let queue = clients
+        .get(&session_id)
+        .map(|entry| entry.value().clone())?;
+    let pushed = queue.send(msg);
+    if pushed == Pushed::Closed {
+        debug!(%session_id, "agent → client relay: channel closed");
+    }
+    Some(pushed)
 }
 
 /// C-3 split evidence for a tunnel frame dropped because this pod holds no
@@ -866,5 +908,148 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    // ─── #4662: what the session's exit relays, onto its client's queue ──
+
+    use crate::tunnel::{OriginQueue, QueuedBytes};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    /// Longer than a relay that returns at once takes.
+    const AT_ONCE: Duration = Duration::from_secs(1);
+    /// Longer than any cell waits.
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// The registry with `queue` in it for `session_id`, as the session's open
+    /// registers it.
+    fn registered(session_id: ObjectId, queue: &OriginQueue) -> TunnelClientOutbound {
+        let clients = TunnelClientOutbound::default();
+        clients.insert(session_id, queue.for_session(session_id));
+        clients
+    }
+
+    /// A tunnel client's queue of `frames` frames, which the cell fills
+    /// itself, and a stand-in for its write side that runs until the queue
+    /// ends it.
+    fn client_queue(
+        frames: usize,
+    ) -> (
+        OriginQueue,
+        mpsc::Receiver<ServerMsg>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (tx, rx) = mpsc::channel(frames);
+        let write_side = tokio::spawn(std::future::pending::<()>());
+        let queue = OriginQueue::tunnel_client(
+            ObjectId::new(),
+            tx,
+            QueuedBytes::new(usize::MAX),
+            write_side.abort_handle(),
+        );
+        (queue, rx, write_side)
+    }
+
+    /// The exit's accept for flow `n`, relayed, which returns at once.
+    async fn relay(clients: &TunnelClientOutbound, session_id: ObjectId, n: u32) -> Option<Pushed> {
+        let accept = ServerMsg::TcpForwardAccept {
+            session_id,
+            flow_id: n,
+            dc_index: 0,
+        };
+        tokio::time::timeout(AT_ONCE, relay_into(clients, session_id, accept))
+            .await
+            .expect("the relay returns at once")
+    }
+
+    /// The flow ids of the accepts `rx` holds, in order.
+    fn flows(rx: &mut mpsc::Receiver<ServerMsg>) -> Vec<u32> {
+        let mut flows = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                ServerMsg::TcpForwardAccept { flow_id, .. } => flows.push(flow_id),
+                other => panic!("expected rc:tunnel.tcp.accept, got {other:?}"),
+            }
+        }
+        flows
+    }
+
+    #[tokio::test]
+    async fn a_relay_to_a_full_tunnel_client_queue_ends_that_socket_once() {
+        let session_id = ObjectId::new();
+        let (queue, mut rx, write_side) = client_queue(1);
+        let clients = registered(session_id, &queue);
+        assert_eq!(relay(&clients, session_id, 0).await, Some(Pushed::Queued));
+
+        assert_eq!(relay(&clients, session_id, 1).await, Some(Pushed::Full));
+
+        let ended = tokio::time::timeout(WAIT, write_side)
+            .await
+            .expect("the full queue ends the socket");
+        assert!(ended.is_err_and(|e| e.is_cancelled()));
+        assert_eq!(
+            relay(&clients, session_id, 2).await,
+            Some(Pushed::Closed),
+            "a later relay finds the socket ended"
+        );
+        assert_eq!(flows(&mut rx), [0], "nothing more is queued");
+    }
+
+    #[tokio::test]
+    async fn a_relay_to_a_full_device_origin_queue_drops_the_frame() {
+        let session_id = ObjectId::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        let clients = registered(session_id, &OriginQueue::device_origin(ObjectId::new(), tx));
+        assert_eq!(relay(&clients, session_id, 0).await, Some(Pushed::Queued));
+
+        assert_eq!(relay(&clients, session_id, 1).await, Some(Pushed::Full));
+
+        assert_eq!(flows(&mut rx), [0], "the frame is dropped");
+        assert_eq!(
+            relay(&clients, session_id, 2).await,
+            Some(Pushed::Queued),
+            "nothing ends: the device's socket takes the next frame"
+        );
+        assert_eq!(flows(&mut rx), [2]);
+    }
+
+    #[tokio::test]
+    async fn a_relay_to_a_queue_with_room_queues_every_frame_in_order() {
+        let session_id = ObjectId::new();
+        let (queue, mut rx, mut write_side) = client_queue(8);
+        let clients = registered(session_id, &queue);
+
+        for n in 0..8 {
+            assert_eq!(relay(&clients, session_id, n).await, Some(Pushed::Queued));
+        }
+
+        assert_eq!(flows(&mut rx), (0..8).collect::<Vec<_>>());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut write_side)
+                .await
+                .is_err(),
+            "nothing ends the socket"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_relay_to_a_closed_queue_does_nothing() {
+        let session_id = ObjectId::new();
+        let (queue, rx, mut write_side) = client_queue(1);
+        drop(rx);
+        let clients = registered(session_id, &queue);
+
+        assert_eq!(relay(&clients, session_id, 0).await, Some(Pushed::Closed));
+        assert_eq!(
+            relay(&clients, ObjectId::new(), 1).await,
+            None,
+            "a session with no client registered"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut write_side)
+                .await
+                .is_err(),
+            "nothing ends the socket"
+        );
     }
 }

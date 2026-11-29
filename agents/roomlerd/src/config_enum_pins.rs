@@ -67,6 +67,27 @@ fn path_model_declares_every_mode_the_pump_reads() {
     );
 }
 
+/// `handover::device_level`, at every MAJOR network change and at each
+/// connection's hello, from the config itself. The device's key goes no
+/// higher than this build does (`DEVICE_CEILING`), so a build that raises the
+/// ceiling fails here until the surface declares the new word.
+#[test]
+fn control_ws_handover_declares_every_level_the_device_reads() {
+    use roomler_ai_remote_control::handover::Level;
+    let modes: Vec<Level> = Level::ALL
+        .into_iter()
+        .filter(|level| *level <= crate::handover::DEVICE_CEILING)
+        .map(|level| match level {
+            Level::Off | Level::Shadow | Level::Act => level,
+        })
+        .collect();
+    pin_declared_values(
+        "control_ws_handover",
+        |cfg| crate::handover::device_level(cfg.control_ws_handover.as_deref()),
+        &modes,
+    );
+}
+
 /// `media_inflight::mode`, once per pump, through `INFLIGHT_BUDGET`.
 #[test]
 fn inflight_budget_declares_every_mode_the_pump_reads() {
@@ -169,6 +190,7 @@ fn every_enum_key_is_pinned() {
         "video_deadline",
         "power_policy",
         "external_consent_mode",
+        "control_ws_handover",
         // `encode::ffmpeg::encoder`'s tests, beside `QsvRateMode::parse`.
         "qsv_rate_mode",
         // `roomler_node_core::config_surface`'s tests: typed fields.

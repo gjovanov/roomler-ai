@@ -24,11 +24,11 @@
 //!
 //! # First use of the hooks
 //!
-//! Removing an agent releases its overlay lease first — `network`'s, which
-//! fleet cannot call. [`removal::remove_agent_device`] runs the holders
-//! through [`roomler_core::hooks::HookRegistry`] in `HOOK_ORDER` and then
-//! deletes the row and kicks the socket; renaming an agent propagates the
-//! MagicDNS label the same way. The host registers its transitional
+//! Removing an agent releases its overlay lease first — `network`'s, which fleet cannot
+//! call. [`removal::remove_agent_device`] runs the holders through
+//! [`roomler_core::hooks::HookRegistry`] in `HOOK_ORDER`, deletes the row, tells the holders
+//! once more (`agent_row_removed`, #4674) and kicks the socket; renaming an agent
+//! propagates the MagicDNS label the same way. The host registers its transitional
 //! implementation of those hooks under the `network` id.
 
 use std::sync::Arc;
@@ -81,6 +81,9 @@ pub mod external_access;
 /// FR-155 P1c — every pod's check of the entries it holds against their
 /// rows' generations.
 pub mod generation_check;
+/// FR-22 Part 5 — this server's say on a control socket's hand-over: what a
+/// device that asks is told after its hello.
+pub(crate) mod handover;
 pub mod hub;
 pub mod install_trace;
 pub mod keep_busy;
@@ -176,8 +179,9 @@ pub struct FleetState {
     pub keep_busy_events: Arc<KeepBusyEventDao>,
     /// FR-138 — the orgs and devices a remote session may outlive its
     /// device's control socket on: the platform admin's list, read by the hub
-    /// at a device's registration (from P1b). Nothing reads it while
-    /// `rc.session_resume_secs` is 0.
+    /// at a device's registration (from P1b). FR-158 P2: it scopes the tunnel
+    /// window too. Nothing reads it while both `rc.session_resume_secs` and
+    /// `rc.tunnel_resume_secs` are 0.
     pub rc_resume_scope: Arc<RcResumeScopeDao>,
     /// FR-138 P1b-2 (review 2, N2) — the turn a reading of the scope takes on
     /// this pod (`resume_scope::reconcile`): one at a time, so the last one

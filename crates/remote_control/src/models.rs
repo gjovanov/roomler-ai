@@ -1242,6 +1242,25 @@ pub enum RpcCap {
     /// ⚠️ Equality-matched like every verb here. `rc-overlay-auto` shares its
     /// `rc-` start, and neither is a prefix of the other.
     RcResume,
+    /// FR-22 Part 5 — at a network change this device can open a second
+    /// control socket beside the one it has, and it reads the server's say on
+    /// that (`rc:agent.handover`). Advertised unless the device's own
+    /// `control_ws_handover` key is `off`. The server announces its level only
+    /// to a connection advertising this, and a device opens no second socket
+    /// on a connection whose server announced none.
+    ///
+    /// ⚠️ Equality-matched like every verb here. No other verb starts with
+    /// `ws-`, and it is a prefix of none.
+    WsHandover,
+    /// FR-158 P2: this device keeps a live quic-v1 tunnel session across the
+    /// loss of its control socket, and reads the window the server announces
+    /// for it (`rc:agent.tunnel_resume_window`). The server announces that
+    /// window only to a connection advertising this, and keeps a session only
+    /// when both of its devices hold one.
+    ///
+    /// ⚠️ Equality-matched like every verb here. No other verb starts with
+    /// `tunnel-`, and it is a prefix of none.
+    TunnelResume,
 }
 
 impl RpcCap {
@@ -1277,11 +1296,13 @@ impl RpcCap {
             Self::RcOverlayAuto => "rc-overlay-auto",
             Self::MediaPlan => "media-plan",
             Self::RcResume => "rc-resume",
+            Self::WsHandover => "ws-handover",
+            Self::TunnelResume => "tunnel-resume",
         }
     }
 
     /// Every verb THIS build knows about.
-    pub const ALL: [RpcCap; 24] = [
+    pub const ALL: [RpcCap; 26] = [
         Self::Exec,
         Self::Originate,
         Self::Ssh,
@@ -1306,6 +1327,8 @@ impl RpcCap {
         Self::RcOverlayAuto,
         Self::MediaPlan,
         Self::RcResume,
+        Self::WsHandover,
+        Self::TunnelResume,
     ];
 
     /// Parse a wire verb. `None` for anything unrecognised — see
@@ -5399,6 +5422,134 @@ pub struct TunnelAuditEvent {
 
 impl TunnelAuditEvent {
     pub const COLLECTION: &'static str = "tunnel_audit";
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// FR-158 P2 — a tunnel session kept across its sockets' drops
+// ────────────────────────────────────────────────────────────────────────────
+
+/// FR-158 P2 — who opened a kept tunnel session: a device. `tunnel_client`
+/// is reserved for the phase that keeps a tunnel client's sessions.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelOpenerKind {
+    Agent,
+    TunnelClient,
+}
+
+/// FR-158 P2 — the client half of a kept session's record: the opener, the
+/// connection and pod that hold the half (`conn` is null while it is away),
+/// when it last attached, and when it left.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TunnelSessionClient {
+    pub kind: TunnelOpenerKind,
+    pub id: ObjectId,
+    pub conn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod: Option<String>,
+    pub attached_at: DateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_at: Option<DateTime>,
+}
+
+/// FR-158 P2 — the exit half of a kept session's record: the target device,
+/// in the client half's shape.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TunnelSessionExit {
+    pub agent_id: ObjectId,
+    pub conn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod: Option<String>,
+    pub attached_at: DateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_at: Option<DateTime>,
+}
+
+/// FR-158 P2 — what ended a kept session's record.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelEndSource {
+    /// The opener's own terminate.
+    Client,
+    /// The exit's own terminate.
+    Exit,
+    /// A socket loss the session was not kept across.
+    Drop,
+    /// One of its devices was removed.
+    Removed,
+    /// A claim was refused.
+    Claim,
+    /// The pod that held a waiting half, at `resume_by`.
+    Timer,
+    /// The sweep, for a record no pod ended at `resume_by`.
+    Sweep,
+    /// A device's registration that did not claim it (P2b).
+    Registration,
+}
+
+impl TunnelEndSource {
+    /// The word the record stores.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Exit => "exit",
+            Self::Drop => "drop",
+            Self::Removed => "removed",
+            Self::Claim => "claim",
+            Self::Timer => "timer",
+            Self::Sweep => "sweep",
+            Self::Registration => "registration",
+        }
+    }
+}
+
+/// FR-158 P2 — one record per tunnel session kept across its sockets' drops
+/// (`tunnel_sessions`), `_id` the session id. Inserted when the session goes
+/// live, written at each detach and claim, ended once. A session that is not
+/// kept has none. `attach_seq` fences every write a pod decides.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TunnelSessionRecord {
+    #[serde(rename = "_id")]
+    pub id: ObjectId,
+    /// The org both devices are in.
+    pub tenant_id: ObjectId,
+    pub client: TunnelSessionClient,
+    pub exit: TunnelSessionExit,
+    /// The opener's owner: the subject a user policy matches.
+    pub owner_user_id: ObjectId,
+    /// `quic-v1`, the only transport kept.
+    pub transport: String,
+    /// The fencing number: 0 at the insert, bumped by each claim.
+    pub attach_seq: i64,
+    /// The earliest detach of a half still away; absent while whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_at: Option<DateTime>,
+    /// When the session ends unless claimed; absent while whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_by: Option<DateTime>,
+    pub created_at: DateTime,
+    /// Always written: null until the end.
+    #[serde(default)]
+    pub ended_at: Option<DateTime>,
+    /// The `CloseReason` word the end sent, when it sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_source: Option<TunnelEndSource>,
+    /// Retention, always set: the last attach plus 30 days while whole,
+    /// `resume_by` plus a day while a half is away, `ended_at` plus a week
+    /// once ended.
+    pub expires_at: DateTime,
+}
+
+impl TunnelSessionRecord {
+    pub const COLLECTION: &'static str = "tunnel_sessions";
+    /// While whole, a record is kept this long past its last attach.
+    pub const WHOLE_RETENTION_MS: i64 = 30 * 86_400_000;
+    /// While a half is away, this long past `resume_by`.
+    pub const AWAY_RETENTION_MS: i64 = 86_400_000;
+    /// Once ended, this long past `ended_at`.
+    pub const ENDED_RETENTION_MS: i64 = 7 * 86_400_000;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -11898,6 +12049,44 @@ mod fr138_resume_tests {
             assert!(
                 !cap.wire().starts_with("rc-resume") && !"rc-resume".starts_with(cap.wire()),
                 "{cap:?} and rc-resume must not be prefixes of each other"
+            );
+        }
+    }
+
+    /// FR-158 P2: the tunnel verb is the 26th, spelled once, and matched by
+    /// equality: no near spelling and no other verb reads as it.
+    #[test]
+    fn tunnel_resume_is_spelled_once_and_matched_by_equality() {
+        assert_eq!(RpcCap::TunnelResume.wire(), "tunnel-resume");
+        assert_eq!(
+            RpcCap::from_wire("tunnel-resume"),
+            Some(RpcCap::TunnelResume)
+        );
+        assert_eq!(RpcCap::ALL.len(), 26);
+        assert!(!RETIRED_RPC_VERBS.contains(&"tunnel-resume"));
+        for near in [
+            "tunnel",
+            "tunnel-",
+            "tunnel-resum",
+            "tunnel-resume ",
+            "TUNNEL-RESUME",
+            "rc-resume",
+            "resume",
+        ] {
+            assert!(
+                !caps(&[near]).has_rpc(RpcCap::TunnelResume),
+                "{near:?} must not read as tunnel-resume"
+            );
+        }
+        assert!(!caps(&["tunnel-resume"]).has_rpc(RpcCap::RcResume));
+        for cap in RpcCap::ALL
+            .into_iter()
+            .filter(|c| *c != RpcCap::TunnelResume)
+        {
+            assert!(
+                !cap.wire().starts_with("tunnel-resume")
+                    && !"tunnel-resume".starts_with(cap.wire()),
+                "{cap:?} and tunnel-resume must not be prefixes of each other"
             );
         }
     }
