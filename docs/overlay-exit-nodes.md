@@ -255,7 +255,7 @@ The field rides `rc:overlay.join` (`crates/remote_control/src/signaling.rs:1757`
 is stored on the node's row as sent (`crates/remote_control/src/models.rs:7765`;
 the rehydrate `$unset`s it for a join that states nothing,
 `crates/services/src/dao/overlay_node.rs:388`), and reaches every client in its
-netmap peer (`crates/remote_control/src/signaling.rs:4152`, `to_netmap_peer`
+netmap peer (`crates/remote_control/src/signaling.rs:4160`, `to_netmap_peer`
 `crates/modules/network/src/overlay.rs:3273`). Absent stays absent on every
 hop: never `null`, never read as `false`.
 

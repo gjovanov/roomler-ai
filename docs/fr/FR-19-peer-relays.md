@@ -206,7 +206,7 @@ the "unknown" half and the code does not implement it.** The enum is a plain
 and no custom decoder. `#[serde(default)]` on `NetmapPeer.relay_strategy` (`:2204`) handles a
 *missing* field, not an *unrecognised* one. An unknown tag is a hard serde error failing the
 **entire enclosing `ServerMsg`**, and the agent's parse arm swallows it at `debug!`
-(`agents/roomlerd/src/signaling.rs:3681`).
+(`agents/roomlerd/src/signaling.rs:3705`).
 
 Add a variant carelessly and every pre-FR-19 agent **drops whole netmap frames** and stops
 installing peers — a fleet-wide outage delivered by the server, visible only at `debug!`.
@@ -214,7 +214,7 @@ installing peers — a fleet-wide outage delivered by the server, visible only a
 Four requirements, all in P0:
 
 1. A **`supports_org_relay` hello bit** (`#[serde(default)] bool`, the shape of
-   `supports_server_relay_strategy`, `crates/remote_control/src/signaling.rs:1677`), gated at the existing both-ends
+   `supports_server_relay_strategy`, `crates/remote_control/src/signaling.rs:1685`), gated at the existing both-ends
    gate in `server_relay_verdict` (`crates/modules/network/src/overlay.rs:2906-2908`). The gate is
    **permanent**, not "until everyone upgrades".
 2. `#[serde(other)] Unknown` (or a `deserialize_with` mapping unknown → `None`), making the
@@ -372,7 +372,7 @@ Verdict machinery to extend, verified against master:
 | Server verdict entry point | `crates/modules/network/src/overlay.rs:2870` `server_relay_verdict` |
 | …delegating to the pure decision | `crates/modules/network/src/overlay.rs:3075` `relay_verdict_core` |
 | Measured caps supersede presence | `crates/modules/network/src/overlay.rs:3020-3031` (in `verdict_from_nodes`, `:3003`) |
-| Wire verdict enum | `crates/remote_control/src/signaling.rs:3949` `RelayStrategyWire` |
+| Wire verdict enum | `crates/remote_control/src/signaling.rs:3957` `RelayStrategyWire` |
 | Client-side cascade consuming it | `crates/tunnel-core/src/overlay/relay_link.rs:1289` `relay_strategy` |
 
 ### 2. Gates — and an honest account of which are actually armed
