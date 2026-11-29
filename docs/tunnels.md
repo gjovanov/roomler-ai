@@ -1194,11 +1194,11 @@ it ends itself, and no other:
 
 | Path | `close_connection` | Where |
 |---|---|---|
-| a tunnel-client connection the server ends: the connection loop tells the exit at once, and the client is told after it | `true` | `exit_end` (`crates/modules/network/src/tunnel.rs:1763`), from the end-signal arm of `handle_tunnel_client_socket` (`:244`); `signal_end` (`:1777`) sets the flag first and waits for that arm at most 5 s (`END_TOLD_WITHIN`, `:104`) |
-| that client's ack, relayed, and the connection's teardown | `true` | `Originator::exit_terminate` (`crates/modules/network/src/tunnel.rs:630`), which reads `Originator::server_ended` |
-| an agent connection the server ends itself: `Hub::kick_removed_agent` sets the connection's `ServerEnded` (`crates/modules/fleet/src/hub.rs:1331`), which `AgentCtx::server_ended` shares (`crates/core/src/agent_socket.rs:76`); the agent's relays from then on, and its teardown | `true` | `relay_tunnel_client_msg_from_agent` (`crates/modules/network/src/tunnel.rs:2057`), `teardown_agent_originated_sessions` (`:2285`) |
+| a tunnel-client connection the server ends: the connection loop tells the exit at once, or the end does once 5 s pass without the loop's answer; the exit is told once, whoever gets there first, and the client is told after it | `true` | `exit_end` (`crates/modules/network/src/tunnel.rs:1876`), from the end-signal arm of `handle_tunnel_client_socket` (`:287`) and from `end_socket` (`:2089`); `signal_end` (`:1894`) sets the flag first and waits for that arm at most 5 s (`END_TOLD_WITHIN`, `:104`) |
+| that connection's teardown, for a session the end has not told (one opened after it) | `true` | `Originator::exit_terminate` (`crates/modules/network/src/tunnel.rs:753`), which reads `Originator::server_ended`; a session the end told is told nothing more, on the client's ack or at the teardown (`Held::terminate`, `:659`) |
+| an agent connection the server ends itself: `Hub::kick_removed_agent` sets the connection's `ServerEnded` (`crates/modules/fleet/src/hub.rs:1331`), which `AgentCtx::server_ended` shares (`crates/core/src/agent_socket.rs:76`); the agent's relays from then on, and its teardown | `true` | `relay_tunnel_client_msg_from_agent` (`crates/modules/network/src/tunnel.rs:2308`), `teardown_agent_originated_sessions` (`:2536`) |
 | every other relay and teardown: a socket that drops, a roll, a replacement | `false` | the same sites |
-| a push to a client (`terminate_agent_sessions_now`, the relays in `agent_arms.rs`) | `false` | `crates/modules/network/src/tunnel.rs:2383`, `crates/modules/network/src/agent_arms.rs` |
+| a push to a client (`terminate_agent_sessions_now`, the relays in `agent_arms.rs`) | `false` | `crates/modules/network/src/tunnel.rs:2634`, `crates/modules/network/src/agent_arms.rs` |
 
 ```mermaid
 sequenceDiagram
@@ -1206,13 +1206,12 @@ sequenceDiagram
     participant X as exit agent
     participant C as client
 
-    Note over S: the server ends the session
+    Note over S: the server ends a tunnel client's connection
     S->>X: rc:tunnel.terminate { close_connection: true }
     Note over X: AgentQuicPeer::end — connection closed (code 2), then flows stop
     S->>C: tells the client
     C->>S: ack (rc:tunnel.terminate)
-    S->>X: rc:tunnel.terminate { close_connection: true } (relayed)
-    Note over X: nothing left to end — a no-op
+    Note over S: the exit was told once — the ack ends the session here, and nothing is relayed
 ```
 
 **What the exit does.** The `ServerMsg::TunnelTerminate` arm
@@ -1620,7 +1619,7 @@ Locked by lib tests, each shown red with a one-line negative control:
    ([security-baseline.md](security-baseline.md#a-tunnel-policy-is-a-grant-manage_agents-reads-included)).
    The forward itself reads no permission bit: the policy is the grant, made to let
    people who hold no management bit reach what a holder named them for
-   (`crates/modules/network/src/tunnel.rs:1257`). Every decision lands in
+   (`crates/modules/network/src/tunnel.rs:1350`). Every decision lands in
    `tunnel_audit` (90 d). A device the org
    removed is refused as a target while it is removed; if its machine enrolls
    again, the device is taken out of every live policy's subjects and targets
@@ -1632,7 +1631,7 @@ Locked by lib tests, each shown red with a one-line negative control:
 ### Who a forward is matched as (#3635)
 
 A forward is matched in the org whose policies decide it, the target device's
-(`policy_tenant`, `crates/modules/network/src/tunnel.rs:1251`); a forward from
+(`policy_tenant`, `crates/modules/network/src/tunnel.rs:1344`); a forward from
 another org is refused `cross_tenant` whatever those policies say. In that org the
 originator is matched as the person it acts for, its `owner_user_id`:
 
@@ -1641,7 +1640,7 @@ originator is matched as the person it acts for, its `owner_user_id`:
 | A tunnel client: `roomler` on its own socket, with its tunnel-client credential | the person who enrolled it; for a paired client, whoever approved the pairing | a role that person holds in the org | `TunnelClientId` = this client; an `AgentId` never matches it | yes |
 | A device opening forwards over its own device socket: `forward --daemon`, a declared route, a supervised SOCKS5 listener ([tunnel-install.md](tunnel-install.md#declared-routes-daemon-supervised--p6)) | the device's owner, as read when the device's socket connected | a role the device's owner holds in the org | `AgentId` = this device; a `TunnelClientId` never matches it | yes |
 
-The roles come from `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1143`),
+The roles come from `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1245`),
 through `TenantDao::member_live_role_ids` (`crates/services/src/dao/tenant.rs:757`),
 the same read every gate that matches a role makes
 ([permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where-they-are-used)):
@@ -1686,7 +1685,7 @@ flowchart TD
 | `…::a_device_forwards_on_its_owners_roles_until_its_owner_leaves_the_org` (`:398`) | a device forwards on its owner's role, and is refused once the owner left the org |
 | `…::a_role_of_another_org_or_one_the_org_deleted_satisfies_no_policy_here` (`:455`) | a role of another org, and a role the org deleted, grant nothing here; the rule naming the other org's role is a stored one, because a policy write takes only the org's roles |
 | `…::the_other_subject_kinds_forward_as_before` (`:539`) | user, tunnel client, all users and device subjects as before; a role-or-user policy still forwards through the user |
-| `tunnel::tests` (`crates/modules/network/src/tunnel.rs:2542`) | no live role subject: no read; only a deleted role policy: no read; the roles read decide the role policy; a failed read: no roles, the WARN, no allow, while a user subject still allows |
+| `tunnel::tests` (`crates/modules/network/src/tunnel.rs:2793`) | no live role subject: no read; only a deleted role policy: no read; the roles read decide the role policy; a failed read: no roles, the WARN, no allow, while a user subject still allows |
 
 ### A retired agent-session grant is refused (FR-137)
 
@@ -1699,8 +1698,8 @@ reach whatever the device may reach. So:
 - `net_grant` stays on `ClientMsg::TunnelOpen`, parse-only
   (`crates/remote_control/src/signaling.rs:1363`), and no build sends it;
 - the server refuses any open that carries one, at step 3c
-  (`crates/modules/network/src/tunnel.rs:840`), before a tunnel session exists
-  (step 4, `:924`), with `rc:error {code: net_grant_refused}`
+  (`crates/modules/network/src/tunnel.rs:948`), before a tunnel session exists
+  (step 4, `:1029`), with `rc:error {code: net_grant_refused}`
   (`NET_GRANT_REFUSED`, `signaling.rs:102`). An old device reads that code as the
   end of its grant, never as a reason to retry.
 
@@ -1914,9 +1913,9 @@ never a lookup failure.
 
 | Asked by | The token's generation | When the rule refuses | When the row cannot be read | Where it asks |
 |---|---|---|---|---|
-| the socket's upgrade | the one the upgrade is handed | `rc:tunnel.revoked` and close 4003; the socket does not start | no frame; the socket is dropped | `ws_upgrade_tunnel_client`, `crates/modules/network/src/tunnel.rs:2496` |
-| the 60 s check, on every tick while the socket is open | the one the upgrade admitted | the session's exit is told first, then `rc:tunnel.revoked` with the rule's reason; the socket closes | the socket stays open | `spawn_revocation_check`, `crates/modules/network/src/tunnel.rs:1891` |
-| each `rc:tunnel.open` on the socket | the one the upgrade admitted | `rc:error` `origin_revoked` with the rule's reason; no session starts | `rc:error` `origin_lookup_failed`; no session starts | `open_refusal`, `crates/modules/network/src/tunnel.rs:1817` |
+| the socket's upgrade | the one the upgrade is handed | `rc:tunnel.revoked` and close 4003; the socket does not start | no frame; the socket is dropped | `ws_upgrade_tunnel_client`, `crates/modules/network/src/tunnel.rs:2747` |
+| the 60 s check, on every tick while the socket is open | the one the upgrade admitted | the session's exit is told first, once, then `rc:tunnel.revoked` with the rule's reason; the socket closes, in bounded time ([below](#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)) | the socket stays open | `spawn_revocation_check`, `crates/modules/network/src/tunnel.rs:2139` |
+| each `rc:tunnel.open` on the socket | the one the upgrade admitted | `rc:error` `origin_revoked` with the rule's reason; no session starts, and the session the socket holds is left as it is | `rc:error` `origin_lookup_failed`; no session starts | `open_refusal`, `crates/modules/network/src/tunnel.rs:1934` |
 | the client's HTTP routes, `POST /api/tunnel-client/renew` and `GET /api/tunnel-client/agents` | the request's | 401 with the rule's reason | 500; a row that does not exist is 401 `no such tunnel client` | `accepted_tunnel_client`, `crates/modules/network/src/routes/tunnel.rs:600` |
 
 The rule's reasons are `tunnel client has been deleted`, `tunnel client is
@@ -1985,9 +1984,9 @@ live client nor its trail.
 
 | When | What | Where |
 |---|---|---|
-| connect | `last_seen_at` is touched (the check's first run is a full period away); the socket takes a seat on this pod; a client new to this pod gets its token there; the record is claimed with `claim_if_newer`, newest wins by the time each pod minted its token | `handle_tunnel_client_socket` (`crates/modules/network/src/tunnel.rs:131-134`), `PresenceRecord::open` (`:1966`) |
-| every 60 s | the check that re-reads the row and applies the upgrade's rule to it, `tunnel_admission::refusal` (`crates/modules/network/src/tunnel_admission.rs:62`), the rule each `rc:tunnel.open` and the client's HTTP routes ask too ([above](#one-rule-admits-a-tunnel-client-4574)), with the generation the socket was admitted at: a socket the rule refuses is told `rc:tunnel.revoked` with the rule's reason, once its exit is told, and closed; a socket it admits touches `last_seen_at` and refreshes the record with `refresh_if_mine`, the token read live: ours or gone is set again, another pod's is left alone | `spawn_revocation_check` (`crates/modules/network/src/tunnel.rs:1862`), its refresh at `:1900` and, when the row could not be read, `:1926` |
-| close, or 90 s with no frame ([below](#a-socket-that-goes-silent-is-ended-4571)) | the check is aborted and awaited, then the seat leaves; the client's LAST socket on this pod releases the record, compare-and-delete, so an old pod's late close never takes a newer socket's record | `:530-536`, `PresenceRecord::close` (`:2017`) |
+| connect | `last_seen_at` is touched (the check's first run is a full period away); the socket takes a seat on this pod; a client new to this pod gets its token there; the record is claimed with `claim_if_newer`, newest wins by the time each pod minted its token | `handle_tunnel_client_socket` (`crates/modules/network/src/tunnel.rs:158-161`), `PresenceRecord::open` (`:2217`) |
+| every 60 s | the check that re-reads the row and applies the upgrade's rule to it, `tunnel_admission::refusal` (`crates/modules/network/src/tunnel_admission.rs:62`), the rule each `rc:tunnel.open` and the client's HTTP routes ask too ([above](#one-rule-admits-a-tunnel-client-4574)), with the generation the socket was admitted at: a socket the rule refuses is told `rc:tunnel.revoked` with the rule's reason, once its exit is told, and closed; a socket it admits touches `last_seen_at` and refreshes the record with `refresh_if_mine`, the token read live: ours or gone is set again, another pod's is left alone | `spawn_revocation_check` (`crates/modules/network/src/tunnel.rs:2110`), its refresh at `:2148` and, when the row could not be read, `:2177` |
+| close, 90 s with no frame, or a write past its deadline ([below](#a-socket-that-goes-silent-is-ended-4571)) | the check is aborted and awaited, then the seat leaves; the client's LAST socket on this pod releases the record, compare-and-delete, so an old pod's late close never takes a newer socket's record | `:577-583`, `PresenceRecord::close` (`:2268`) |
 | pod shutdown | every token this pod holds is taken, so no refresh writes it back, then released | `NetworkState::shutdown` (`crates/modules/network/src/lib.rs:995`) |
 
 - ⚠️ **The client's sockets on one pod share one token**, as an agent's hub slot holds
@@ -2029,9 +2028,9 @@ pings every tunnel client's socket and ends one that has gone silent.
 
 | What | How | Where |
 |---|---|---|
-| The keepalive | a WebSocket Ping every 30 s, from the write side: a task beside the pump that writes through the socket's one sink, as the pump and the 60 s check do. The first goes one period after the connect | `spawn_keepalive` (`crates/modules/network/src/tunnel.rs:1842`), `TUNNEL_PING_EVERY` (`:82`) |
-| The deadline | the read loop ends a socket that has delivered no frame for 3 periods, 90 s. Any frame resets it before it is matched: a message, the client's own Ping, its Pong to the server's | the read loop's `select!` (`:236-270`), `TUNNEL_SILENT_PERIODS` (`:91`) |
-| The end | a lost link: it leaves the loop as a read error does (`:274`), so the socket's normal teardown runs, the seat leaves, the record is released and both lists read the client `offline`. The exit is told what a lost link tells it, and nothing new is audited: whatever a lost link does to the client's tunnel sessions, a silent socket does the same. One INFO line names the client: `tunnel-client WS delivered no frame within its receive deadline; ending it as a lost link` | `:260-269` |
+| The keepalive | a WebSocket Ping every 30 s, from the write side: the socket's one writer, which also writes the queue's frames and the server's end ([below](#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)). The first goes one period after the connect | `write_side` (`crates/modules/network/src/tunnel.rs:1974`), `TUNNEL_PING_EVERY` (`:81`) |
+| The deadline | the read loop ends a socket that has delivered no frame for 3 periods, 90 s. Any frame resets it before it is matched: a message, the client's own Ping, its Pong to the server's | the read loop's `select!` (`:279-327`), `TUNNEL_SILENT_PERIODS` (`:90`) |
+| The end | a lost link: it leaves the loop as a read error does (`:331`), so the socket's normal teardown runs, the seat leaves, the record is released and both lists read the client `offline`. The exit is told what a lost link tells it, and nothing new is audited: whatever a lost link does to the client's tunnel sessions, a silent socket does the same. One INFO line names the client: `tunnel-client WS delivered no frame within its receive deadline; ending it as a lost link` | `:317-326` |
 
 Why these numbers: 30 s is the client's own keepalive (`WS_KEEPALIVE`,
 `agents/roomler-cli/src/forward.rs:67`) and the DERP socket's (`DERP_KEEPALIVE`,
@@ -2047,19 +2046,59 @@ socket for the socket's whole life (the driver's dispatcher,
 tungstenite answers each Ping as it reads it; since tunnel-v0.3.0-rc.148 it also sends a
 Ping of its own every 30 s from its writer, whatever its reader is doing.
 
-- ⚠️ **The deadline never waits on a write.** A client that has gone silent stops
-  acknowledging, so the send buffer can fill, and a write, the Ping's included, then
-  waits while it holds the sink, until TCP gives the link up minutes later. The
-  deadline is the read loop's, which takes no lock, so a write stuck on a silent
-  client never keeps its socket alive. A Ping sent from the read loop would wait on
-  that lock: that trap is why the agent socket's server sends no Ping at all
-  (`crates/modules/fleet/src/socket.rs:559-568`). Here the Ping has its own task, on
-  the write side.
+- ⚠️ **The deadline never waits on a write.** It is the read loop's, and the loop
+  makes no write of its own: the write side, a task beside it, writes every frame,
+  Ping and close, each within the send deadline, and the loop's replies wait for room
+  in the queue at most as long
+  ([below](#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)). A Ping
+  sent from the read loop would wait on the socket's sink: that trap is why the agent
+  socket's server sends no Ping at all (`crates/modules/fleet/src/socket.rs:559-568`).
+  Here the Ping goes from the write side.
 - ⚠️ **A frame that has arrived wins.** The `select!` is `biased` with the deadline
   last, so a client whose frames waited while a handler ran is not ended for the wait.
 - The integration tests run the keepalive at 1 s through `rc.tunnel_ping_every`, a
-  `serde(skip)` field (`crates/config/src/settings.rs:983`): no environment variable or
-  file can set it, so a deployment always runs 30 s and 90 s.
+  `serde(skip)` field (`crates/config/src/settings.rs:983`), and the send deadline at
+  0.5 s through `rc.tunnel_send_deadline` (`:1168`), another: no environment variable or
+  file can set either, so a deployment always runs 30 s, 90 s and 30 s.
+
+#### Each write has a deadline, and the server's end is bounded (#4649)
+
+Every write the server makes to a tunnel client's socket completes within the send
+deadline, 30 s, or the socket ends as a lost link, and an end the server starts itself
+completes in bounded time. A client that reads never meets
+either bound: it takes each of these frames in milliseconds, and the frames it reads,
+in their order, are the queue's.
+
+| What | How | Where |
+|---|---|---|
+| The write side | the socket's one writer, a task that owns the sink. It writes the queue's frames in order, the keepalive's Ping between them, and, on the server's end, what is queued and then the close. Each write, the close's included, completes within the send deadline, or the write side ends | `write_side` (`crates/modules/network/src/tunnel.rs:1974`), `write` (`:2023`) |
+| The send deadline | 30 s, the keepalive's period. A write waits only once the client has read nothing for as long as the buffers between the two sides take to fill, so a client that reads never meets it. A write that misses it ends the socket as a lost link: the read loop, which selects on the write side, leaves through the teardown the receive deadline's end takes. One INFO line names the client: `a write to the tunnel-client WS failed or missed its send deadline; ending it as a lost link` | `TUNNEL_SEND_DEADLINE` (`crates/modules/network/src/tunnel.rs:119`), the loop's arm for the write side (`:299-308`) |
+| A reply | the read loop's replies wait for room in the socket's queue at most the send deadline, so the loop never waits on the queue without a bound. A reply that finds no room within it ends the write side, and the socket ends as a lost link: `a reply to the tunnel-client WS found no room in its queue within the send deadline; ending it as a lost link` | `Originator::reply` (`crates/modules/network/src/tunnel.rs:733`), `ReplyDeadline` (`:722`) |
+| The server's end | the 60 s check's refusal. The session's exit is told first, once: by the connection loop, or by the end itself once 5 s pass without the loop's answer. Then `rc:tunnel.revoked`, behind what is queued, and the close, within 5 s, best-effort; the write side is then ended, and the loop's teardown drops the connection. At most 10 s from the refusal to the write side's end | `end_socket` (`crates/modules/network/src/tunnel.rs:2089`), `exit_end` (`:1876`), `WriteSide::end` (`:2059`), `END_TOLD_WITHIN` (`:104`), `END_CLOSE_WITHIN` (`:130`) |
+| The teardown | it ends the write side and drops the read half first, so the connection closes there. The session's exit is told what a lost link tells it, unless the server's end told it already | `handle_tunnel_client_socket` (`crates/modules/network/src/tunnel.rs:575-576`), `Held::terminate` (`:659`) |
+
+- **A reply waits; a full queue alone ends nothing.** The queue (256 frames) is
+  shared with what the session's exit relays and with overlay pushes, which can fill it
+  for a moment on a healthy link. A reply that waits the whole send deadline finds a
+  write side that has taken nothing from the queue for as long, the condition a
+  write's own deadline ends the socket on.
+- **The exit is told once.** `exit_end` marks the held session told under the lock the
+  loop and the check share (`HeldSession`, `crates/modules/network/src/tunnel.rs:618`),
+  so of the loop's arm and the end's
+  own tell only one sends, and the client's ack and the teardown tell that session's
+  exit nothing more.
+- Locked by the lib tests in `crates/modules/network/src/tunnel.rs`, each over a sink
+  whose writes never complete or one that takes every write:
+  `a_write_that_does_not_complete_within_the_deadline_ends_the_socket`,
+  `a_ping_that_does_not_complete_within_the_deadline_ends_the_socket`,
+  `a_reply_that_cannot_be_queued_within_the_deadline_ends_the_socket`,
+  `the_servers_end_completes_within_its_bound_and_tells_the_exit_once`,
+  `the_servers_end_tells_the_exit_once_when_the_loop_has_told_it`,
+  `the_exit_of_a_held_session_is_told_once` and
+  `a_write_side_whose_client_reads_is_never_ended_early`; and by the integration cell
+  `a_client_that_reads_stays_connected_while_the_server_writes_to_it`
+  (`crates/tests/src/tunnel_client_presence_tests.rs`), a client that reads, kept
+  connected past several shortened deadlines.
 
 ## LocalAPI
 

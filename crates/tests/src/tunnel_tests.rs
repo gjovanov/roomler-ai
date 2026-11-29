@@ -1125,9 +1125,9 @@ async fn a_tunnel_clients_open_asks_the_admission_rule() {
 /// #4649 — a new `rc:tunnel.open` on a tunnel client's socket ends the session
 /// the socket holds, as a close does: the session's exit is told once, with a
 /// close's terminate, the session leaves the session map and the by-exit
-/// index, and its close is audited; the new session is the one registered. An
-/// open the admission rule refuses leaves the held session alone, and the
-/// socket's end then ends it.
+/// index, and its close is audited; the new session is the one the socket
+/// holds. An open the admission rule refuses leaves the held session alone,
+/// and the socket's end then ends it.
 #[tokio::test]
 async fn a_new_open_ends_the_session_it_replaces() {
     use bson::{doc, oid::ObjectId};
@@ -1182,7 +1182,7 @@ async fn a_new_open_ends_the_session_it_replaces() {
     );
     assert!(
         network.tunnel_clients_by_session.contains_key(&second),
-        "the new session is registered"
+        "the new session is in the session map"
     );
     assert_eq!(
         by_exit(),
@@ -1209,7 +1209,7 @@ async fn a_new_open_ends_the_session_it_replaces() {
     );
     assert!(
         network.tunnel_clients_by_session.contains_key(&second),
-        "a refused open leaves the held session registered"
+        "a refused open leaves the held session in the session map"
     );
     assert_eq!(by_exit(), std::collections::HashSet::from([second]));
 
