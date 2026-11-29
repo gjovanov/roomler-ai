@@ -36,7 +36,7 @@ use crate::agent_arms::{
 };
 use crate::overlay::NodeIdentity;
 use crate::tunnel::{
-    Originator, TunnelSession, relay_tunnel_client_msg_from_agent,
+    OriginQueue, Originator, TunnelSession, relay_tunnel_client_msg_from_agent,
     teardown_agent_originated_sessions, terminate_sessions_targeting_agent,
 };
 
@@ -226,6 +226,9 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
             client_version: ctx.agent_version.clone(),
             client_os: ctx.os,
             outbound_tx: ctx.tx.clone(),
+            // #4662 — a session this device originates: a full queue drops
+            // the frame, as the Hub's own sends to a device do.
+            queue: OriginQueue::device_origin(ctx.agent_id, ctx.tx.clone()),
             dialed_tid: ctx.dialed_tid.clone(),
             conn_established_ms: ctx.conn_established_ms,
             server_ended: ctx.server_ended.clone(),
