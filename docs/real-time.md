@@ -1340,7 +1340,7 @@ says the `ws-handover` verb in its hello (`RpcCap::WsHandover`,
 `crates/remote_control/src/models.rs:1254`), and the server answers after the
 registration with `rc:agent.handover {level}` (`ServerMsg::AgentHandover`,
 `crates/remote_control/src/signaling.rs:2687`; the send, `socket.rs:276`). The level is
-the server's `rc.control_ws_handover` setting (`crates/config/src/settings.rs:1150`), one
+the server's `rc.control_ws_handover` setting (`crates/config/src/settings.rs:1160`), one
 word of `Level` (`crates/remote_control/src/handover.rs:21`):
 
 | The hello says `ws-handover` | `rc.control_ws_handover` | The device is told |
