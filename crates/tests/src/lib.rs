@@ -490,6 +490,11 @@ mod tunnel_enroll_tests;
 /// the policy's to decide.
 #[cfg(test)]
 mod tunnel_policy_permission_tests;
+/// FR-158 P2a — a live quic-v1 tunnel session kept across a drop of either
+/// device's control socket for a window: the record, the detach, and every
+/// end (the pod's timer, the sweep, a refused claim, a removed device).
+#[cfg(test)]
+mod tunnel_resume_tests;
 /// #3635 — a tunnel policy whose subject is a role forwards for the people who
 /// hold that role in the policy's org, read on every forward request.
 #[cfg(test)]

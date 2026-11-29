@@ -409,6 +409,12 @@ pub struct ConnectedAgent {
     /// gate counts it) from the registration until the claim is answered,
     /// so a new request cannot slip into a slot a kept session holds.
     pub pending_claims: Vec<ObjectId>,
+    /// FR-158 P2 — the tunnel window THIS connection holds, `Some` only when
+    /// the device advertises `tunnel-resume` on it: the cell its context
+    /// shares ([`roomler_core::TunnelWindow`]), which a scope change sets
+    /// ([`Hub::announce_tunnel_window`]). `None`: the connection could not
+    /// read `rc:agent.tunnel_resume_window`, so it is never sent one.
+    pub tunnel_window: Option<roomler_core::TunnelWindow>,
     /// FR-155 P1b — the token generation this connection was admitted under:
     /// the `gen` claim the agent socket's upgrade checked. A rotation ends the
     /// connections below the generation it makes
@@ -1106,6 +1112,9 @@ impl Hub {
             advertises_resume: hello.advertised,
             resume_window,
             pending_claims: claims.clone(),
+            // FR-158 P2 — set right after registration, for this connection
+            // only ([`Hub::set_agent_tunnel_resume`]).
+            tunnel_window: None,
             generation,
         };
         // FR-138 — a row created before this instant belongs to an earlier

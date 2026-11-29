@@ -201,9 +201,9 @@ sequenceDiagram
 ### 3.1 The posture
 
 `PowerBrief { policy, on_ac?, held }`
-([`models.rs:2303`](../crates/remote_control/src/models.rs#L2303)) rides the
+([`models.rs:2314`](../crates/remote_control/src/models.rs#L2314)) rides the
 heartbeat as an optional `power`
-([`signaling.rs:686`](../crates/remote_control/src/signaling.rs#L686)). It is a
+([`signaling.rs:719`](../crates/remote_control/src/signaling.rs#L719)). It is a
 claim by the device, shown and never enforced on. The keeper publishes it before
 anything connects ([`app.rs:5115`](../agents/roomlerd/src/app.rs#L5115)) and
 after every pass, with what it actually holds, not what it wanted
@@ -216,7 +216,7 @@ not answered yet holds nothing (§1.1).
   stay two answers.
 - `held: false` is what **asleep by policy** means: nothing was holding the
   machine, so the OS slept it as the policy allows
-  ([`models.rs:2324`](../crates/remote_control/src/models.rs#L2324)
+  ([`models.rs:2335`](../crates/remote_control/src/models.rs#L2335)
   `by_policy`). `held: true` means it slept past the hold: a closed lid, a
   person, or the OS overruling it.
 
@@ -237,7 +237,7 @@ every live control connection its goodbye
 
 The connection's own arm sends the frame, says it has gone out, closes every
 WebRTC peer and tunnel peer, and closes the socket
-([`signaling.rs:2389`](../agents/roomlerd/src/signaling.rs#L2389)). Then the run
+([`signaling.rs:2392`](../agents/roomlerd/src/signaling.rs#L2392)). Then the run
 loop holds every new dial until the wake
 ([`signaling.rs:1282`](../agents/roomlerd/src/signaling.rs#L1282),
 [`sleep_notice.rs:329`](../agents/roomlerd/src/sleep_notice.rs#L329)
@@ -247,7 +247,7 @@ sleep would say hello again and erase the reason.
 ### 3.3 The server
 
 - The fleet socket treats `rc:agent.sleeping` as the goodbye
-  ([`socket.rs:786`](../crates/modules/fleet/src/socket.rs#L786)). It records the
+  ([`socket.rs:812`](../crates/modules/fleet/src/socket.rs#L812)). It records the
   notice first, then leaves its loop, so the ordinary teardown runs at once: the
   hub unregistration, the `Offline` write, and the offline transition. Without
   the goodbye the device would read online until the receive deadline reaped a
@@ -263,7 +263,7 @@ sleep would say hello again and erase the reason.
 - The next hello `$unset`s `sleep`
   ([`agent.rs:668`](../crates/services/src/dao/agent.rs#L668)), and every reader
   goes through `SleepView::of`, which shows a notice only on a device that is not
-  online ([`models.rs:2353`](../crates/remote_control/src/models.rs#L2353)). A
+  online ([`models.rs:2364`](../crates/remote_control/src/models.rs#L2364)). A
   read between the reconnect and that write never shows a stale "asleep".
 
 ### 3.4 What each surface shows
@@ -275,7 +275,7 @@ sleep would say hello again and erase the reason.
 | the dashboard's devices grid | `sleep { since, power }` ([`device.rs:123`](../crates/api/src/routes/device.rs#L123)) | an `asleep` chip with `mdi-sleep`; its title says since when, the posture, and how to keep the device reachable ([`devicePresence.ts:97`](../ui/src/utils/devicePresence.ts#L97) `sleepTitle`) |
 | the sidebar's device list | `presence` | a grey dot and a disabled row, the same as offline. It has no words, and nothing can connect to a sleeping device anyway; the grid says which it is |
 | the admin agent API | `power`, `sleep` ([`agent.rs:1400`](../crates/modules/fleet/src/agent.rs#L1400)) | the posture as last reported, and the notice on a device that is not online. ⚠️ The grid's route has `sleep` and no `power`, so a read of `power` belongs here |
-| peers (the agent-facing device list) | `asleep_since` only ([`models.rs:3903`](../crates/remote_control/src/models.rs#L3903)) | the fact and the moment, never the policy: a peer sees the netmap's view, not the fleet record |
+| peers (the agent-facing device list) | `asleep_since` only ([`models.rs:3914`](../crates/remote_control/src/models.rs#L3914)) | the fact and the moment, never the policy: a peer sees the netmap's view, not the fleet record |
 
 The dashboard's words, for a device that announced a sleep:
 
