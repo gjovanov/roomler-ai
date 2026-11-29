@@ -368,3 +368,62 @@ describe('FR-148 P4b-5a — the page carries the worker’s key frame counts on 
     expect(decodeStatWireMessage(30, false)).not.toHaveProperty('kf')
   })
 })
+
+describe('FR-148 P4b-6 — the page declares its frame order on each rc:decodestat', () => {
+  /** A session with the per-browser switch as `stored` leaves it, and what it
+   *  sends the agent once a stats window comes from its worker. */
+  async function session(stored: string | null) {
+    if (stored === null) localStorage.removeItem('roomler-rc-decode-recover')
+    else localStorage.setItem('roomler-rc-decode-recover', stored)
+    const { pc, worker } = await connect(['chunk-framing'])
+    const control = pc.made.find((c) => c.label === 'control')
+    expect(control).toBeDefined()
+    control!.readyState = 'open'
+    return {
+      decodestats: () =>
+        control!.sent
+          .map((s) => JSON.parse(s as string) as Record<string, unknown>)
+          .filter((m) => m.t === 'rc:decodestat'),
+      window: (extra: Record<string, unknown> = {}) =>
+        worker.onmessage!({ data: { type: 'stats', fps: 30, ...extra } } as MessageEvent),
+    }
+  }
+
+  it('cell 6: rc:decodestat carries lanes 2 with the switch on and no lanes key with it off', async () => {
+    const on = await session(null)
+    on.window()
+    on.window({ kf: [1, 0] })
+    on.window({ kf: [2, 1] })
+    expect(on.decodestats()).toHaveLength(3)
+    for (const m of on.decodestats()) expect(m).toMatchObject({ t: 'rc:decodestat', lanes: 2, de: 1 })
+
+    const off = await session('0')
+    off.window()
+    off.window({ kf: [1, 0] })
+    expect(off.decodestats()).toHaveLength(2)
+    for (const m of off.decodestats()) expect(m).not.toHaveProperty('lanes')
+  })
+
+  it('carries the frame order’s counts as `order` while the switch is on and any is non-zero, and never with it off', async () => {
+    const counts = { gaps_unordered: 1, held: 2, late_discardable: 3, lost_discardable: 0 }
+    const on = await session(null)
+    on.window({ order: counts })
+    expect(on.decodestats().at(-1)!.order).toEqual(counts)
+    on.window({ order: { gaps_unordered: 0, held: 0, late_discardable: 0, lost_discardable: 0 } })
+    expect(on.decodestats().at(-1)).not.toHaveProperty('order')
+    on.window({})
+    expect(on.decodestats().at(-1)).not.toHaveProperty('order')
+    const bad = [null, 5, '1', [1, 2, 3, 4], { held: 1 }, { ...counts, held: -1 }, { ...counts, held: 1.5 }, { ...counts, held: '2' }]
+    for (const order of bad) {
+      on.window({ order })
+      expect(on.decodestats().at(-1), JSON.stringify(order)).not.toHaveProperty('order')
+    }
+    // Clamped to a safe integer, and only the four counts.
+    on.window({ order: { ...counts, held: Number.MAX_SAFE_INTEGER + 2, extra: 9 } })
+    expect(on.decodestats().at(-1)!.order).toEqual({ ...counts, held: Number.MAX_SAFE_INTEGER })
+
+    const off = await session('0')
+    off.window({ order: counts })
+    expect(off.decodestats().at(-1)).not.toHaveProperty('order')
+  })
+})

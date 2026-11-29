@@ -3,9 +3,10 @@
 /**
  * FR-148 P4b-2 (D55) — the data-channel worker reads two video channels:
  * `video-bytes`, reliable and ordered, and `video-deadline`, unordered with no
- * retransmits. The agent will send each frame on one of them, keep one
- * frame_seq space across both and switch only at a key frame (P4b-3), so the
- * worker feeds both into its one chunk assembler, keyed by frame_seq.
+ * retransmits. The agent sends each frame on one of them and keeps one
+ * frame_seq space across both (P4b-3). Since P4b-6 step 6a each channel has an
+ * assembler of its own, and the frame order (`rc-frame-order.ts`) decides
+ * which whole frames go on to the gate and the decoder, and in what order.
  *
  * Black-box, in the manner of `rcDcWorker.spec.ts`: the real worker, driven
  * through the messages the page sends it, with WebCodecs replaced by recording
@@ -15,10 +16,13 @@
  * not look at it (`rcDcWorker.spec.ts` covers every codec).
  *
  * The cells are the brief's: 1 order across the channels, 2 stragglers, 3 one
- * key-frame ask per gap, 4 an old agent (nothing on `video-deadline`).
+ * key-frame ask per gap, 4 an old agent (nothing on `video-deadline`). P4b-6
+ * step 6a's cells follow them; its pure cells are in `rcFrameOrder.spec.ts`.
+ * Step 6b's worker cells come last: the page's `restart-decode`, 5 and 11, the
+ * page's half in `composables/useRemoteControl.decodeRestart.spec.ts`.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { agentChunks, oldAgentStream, wireFrame, type StreamFrame } from './dcFrames'
+import { agentChunks, oldAgentStream, wireFrame, wireRecord, type StreamFrame } from './dcFrames'
 
 type DecoderInit = { output: (frame: unknown) => void; error: (err: unknown) => void }
 type Decoded = { type: string; timestamp: number; data: Uint8Array }
@@ -154,14 +158,15 @@ interface Session {
 }
 
 /** A framed session whose two channels reach the worker the `mode` way. The
- *  session defaults are the page's: framing negotiated, recovery on. The
- *  decoder keeps up (each message's frames come out at once), so the backlog
- *  shed, which also closes the gate and asks, stays out of every cell. */
-async function session(mode: Mode): Promise<Session> {
-  const send = await boot({ chunkFraming: true, decodeRecover: true })
+ *  session defaults are the page's: framing negotiated, recovery on; `init`
+ *  overrides them. The decoder keeps up (each message's frames come out at
+ *  once), so the backlog shed, which also closes the gate and asks, stays out
+ *  of every cell; `paint` false leaves the frames in the decoder instead. */
+async function session(mode: Mode, init: Record<string, unknown> = {}, paint = true): Promise<Session> {
+  const send = await boot({ chunkFraming: true, decodeRecover: true, ...init })
   const thenPaint = (deliver: (buf: ArrayBuffer) => void) => (buf: ArrayBuffer) => {
     deliver(buf)
-    paintAll()
+    if (paint) paintAll()
   }
   if (mode === RELAYED) {
     const sentAt = () => performance.timeOrigin + clock
@@ -185,7 +190,7 @@ const CHANNELS = ['video-bytes', 'video-deadline'] as const
 type Channel = (typeof CHANNELS)[number]
 const on = (s: Session, ch: Channel) => (ch === 'video-bytes' ? s.bytes : s.deadline)
 
-describe.each(MODES)('FR-148 P4b-2 — two video channels into one assembler, %s', (mode) => {
+describe.each(MODES)('FR-148 P4b-2 — two video channels into the one worker, %s', (mode) => {
   it('cell 1: assembles frames whose chunks interleave across the two channels, by frame_seq', async () => {
     const s = await session(mode)
     // Frames 1-3 on video-bytes; the switch's key frame 4 and its deltas 5-6 on
@@ -266,7 +271,7 @@ describe.each(MODES)('FR-148 P4b-2 — two video channels into one assembler, %s
     },
   )
 
-  it.each(CHANNELS)('cell 3: a gap revealed on %s gives one key-frame ask per debounce window', async (ch) => {
+  it.each(CHANNELS)('cell 3: a gap in the referenced frames, revealed on %s, gives one key-frame ask per debounce window', async (ch) => {
     const s = await session(mode)
     const send = on(s, ch)
     let seq = 0
@@ -274,7 +279,8 @@ describe.each(MODES)('FR-148 P4b-2 — two video channels into one assembler, %s
       seq++
       for (const m of agentChunks(seq, wireFrame(key, seq * 1_000, 900))) send(m)
     }
-    /** A two-chunk frame whose second chunk never arrives. */
+    /** A two-chunk referenced frame whose second chunk never arrives: its
+     *  first carries the record's header, which says so (FR-148 P4b-6, rule 5). */
     const lost = () => {
       seq++
       send(agentChunks(seq, wireFrame(false, seq * 1_000, 20_000))[0]!)
@@ -303,33 +309,28 @@ describe.each(MODES)('FR-148 P4b-2 — two video channels into one assembler, %s
     expect(ofType('frame-rejected')).toHaveLength(2)
     expect(ofType('request-keyframe')).toHaveLength(1)
 
-    // The next window. Behind a gap on video-bytes the gate holds the deltas
-    // and asks once a window until the key frame lands (today's handling).
-    // Behind one on video-deadline the deltas decode, as on the retired
-    // unordered opt-in, and nothing more is asked.
+    // The next window. Behind the gap the gate holds the deltas and asks once a
+    // window until the key frame lands, on either channel: the frames lost were
+    // referenced, and the deltas behind them need them. (Before P4b-6 they
+    // decoded on video-deadline, against the references that never came.)
     clock += 100
     whole(false)
     clock += 10
     whole(false)
-    expect(ofType('request-keyframe')).toHaveLength(ch === 'video-bytes' ? 2 : 1)
+    expect(ofType('request-keyframe')).toHaveLength(2)
     clock += 300
     whole(false)
-    expect(ofType('request-keyframe')).toHaveLength(ch === 'video-bytes' ? 3 : 1)
+    expect(ofType('request-keyframe')).toHaveLength(3)
     // The key frame ends it.
     whole(true)
     clock += 300
     whole(false)
     paintAll()
-    expect(ofType('request-keyframe')).toHaveLength(ch === 'video-bytes' ? 3 : 1)
-    expect(ofType('keyframe-acquired')).toHaveLength(ch === 'video-bytes' ? 1 : 0)
+    expect(ofType('request-keyframe')).toHaveLength(3)
+    expect(ofType('keyframe-acquired')).toHaveLength(1)
     const types = FakeDecoder.instances[0]!.chunks.map((c) => c.type)
-    // 1-2 before the losses, then the frames that completed: gated on
-    // video-bytes until the key frame, every one on video-deadline.
-    expect(types).toEqual(
-      ch === 'video-bytes'
-        ? ['key', 'delta', 'key', 'delta']
-        : ['key', 'delta', ...Array<string>(20).fill('delta'), 'key', 'delta'],
-    )
+    // 1-2 before the losses, then the key frame and the delta behind it.
+    expect(types).toEqual(['key', 'delta', 'key', 'delta'])
   })
 })
 
@@ -502,5 +503,340 @@ describe('FR-148 P4b-5a — the count rides every stats of a framed session, and
     const stats = ofType('stats')
     expect(stats.length).toBeGreaterThan(2)
     for (const st of stats) expect(st).not.toHaveProperty('kf')
+  })
+})
+
+// ── FR-148 P4b-6 step 6a: an assembler per channel, and the frame order ───────
+
+describe.each(MODES)('FR-148 P4b-6 step 6a — the frame order between the channels and the decoder, %s', (mode) => {
+  const FLAGS = { key: 0x01, ref: 0x00, disc: 0x02 } as const
+  type Kind = keyof typeof FLAGS
+  /** Frame `seq`'s messages: a key frame, a referenced delta or a discardable
+   *  one (bit 1) of `size` payload bytes, timestamped `seq` ms. */
+  const rec = (seq: number, kind: Kind, size = 900) => agentChunks(seq, wireRecord(FLAGS[kind], seq * 1_000, size))
+  const whole = (s: Session, ch: Channel, seq: number, kind: Kind, size?: number) => {
+    for (const m of rec(seq, kind, size)) on(s, ch)(m)
+  }
+  /** The newest stats, 1.2 s on, read at the lone first chunk of a two-chunk
+   *  frame on video-bytes, which completes nothing. */
+  const statsNow = (s: Session) => {
+    clock += 1_200
+    s.bytes(rec(999, 'ref', 20_000)[0]!)
+    return ofType('stats').at(-1)!
+  }
+  const ORDER0 = { gaps_unordered: 0, held: 0, late_discardable: 0, lost_discardable: 0 }
+
+  it('cell 1: a delta lost whole on video-deadline closes the gate and asks one key frame', async () => {
+    const s = await session(mode)
+    whole(s, 'video-deadline', 1, 'key')
+    whole(s, 'video-deadline', 2, 'ref')
+    clock += 1_000 // past the resync debounce
+    posted = []
+    // Frame 3 is lost whole: no chunk of it comes, so no assembler sees it.
+    whole(s, 'video-deadline', 4, 'ref')
+    expect(ofType('frame-rejected')).toEqual([{ type: 'frame-rejected', reason: 'order-gap', seq: 4, last: 2 }])
+    expect(ofType('request-keyframe')).toHaveLength(1)
+    clock += 10
+    whole(s, 'video-deadline', 5, 'ref')
+    expect(ofType('request-keyframe')).toHaveLength(1)
+    expect(decoded()).toEqual([['key', 1_000], ['delta', 2_000]])
+    // The key frame mends it, and the delta behind it decodes.
+    whole(s, 'video-deadline', 6, 'key')
+    whole(s, 'video-deadline', 7, 'ref')
+    expect(decoded()).toEqual([['key', 1_000], ['delta', 2_000], ['key', 6_000], ['delta', 7_000]])
+    expect(ofType('keyframe-acquired')).toHaveLength(1)
+    expect(statsNow(s).order).toEqual({ ...ORDER0, gaps_unordered: 1 })
+  })
+
+  it('cell 2: a discardable delta ahead of its reference waits for it and decodes after it', async () => {
+    const s = await session(mode)
+    whole(s, 'video-bytes', 1, 'key')
+    clock += 1_000
+    posted = []
+    // Frame 2, referenced, in two chunks on video-bytes: the first comes, and
+    // the second is in flight when 3, discardable and predicting from 2,
+    // completes on video-deadline.
+    const two = rec(2, 'ref', 20_000)
+    s.bytes(two[0]!)
+    clock += 5
+    whole(s, 'video-deadline', 3, 'disc')
+    expect(decoded()).toEqual([['key', 1_000]])
+    clock += 5
+    s.bytes(two[1]!)
+    expect(decoded()).toEqual([['key', 1_000], ['delta', 2_000], ['delta', 3_000]])
+    expect(ofType('frame-rejected')).toEqual([])
+    expect(ofType('request-keyframe')).toEqual([])
+    expect(statsNow(s)).toMatchObject({ chunkGaps: 0, chunkStragglers: 0, order: { ...ORDER0, held: 1 } })
+  })
+
+  it('cell 3: a discardable delta behind a newer frame handed over is dropped, never decoded', async () => {
+    const s = await session(mode)
+    whole(s, 'video-bytes', 1, 'key')
+    whole(s, 'video-bytes', 2, 'ref')
+    clock += 1_000
+    posted = []
+    // Frame 3, discardable, in two chunks on video-deadline: its first, then 4
+    // on video-bytes, then its last. And 5 comes whole after 6.
+    const three = rec(3, 'disc', 20_000)
+    s.deadline(three[0]!)
+    whole(s, 'video-bytes', 4, 'ref')
+    s.deadline(three[1]!)
+    whole(s, 'video-bytes', 6, 'ref')
+    whole(s, 'video-deadline', 5, 'disc')
+    expect(decoded()).toEqual([['key', 1_000], ['delta', 2_000], ['delta', 4_000], ['delta', 6_000]])
+    expect(ofType('frame-rejected')).toEqual([])
+    expect(ofType('request-keyframe')).toEqual([])
+    // Counted where late chunks are: 3's two, and 5's one.
+    expect(statsNow(s)).toMatchObject({ chunkGaps: 0, chunkStragglers: 3, order: { ...ORDER0, late_discardable: 2 } })
+  })
+
+  it('cell 4: a discardable delta lost, whole or partial, is no gap: no ask, the gate stays open', async () => {
+    const s = await session(mode)
+    whole(s, 'video-bytes', 1, 'key')
+    whole(s, 'video-bytes', 2, 'ref')
+    clock += 1_000
+    posted = []
+    // In part, its header in hand: 3's first chunk, then 5 completes over it
+    // on video-deadline, and waits for 4.
+    s.deadline(rec(3, 'disc', 20_000)[0]!)
+    whole(s, 'video-deadline', 5, 'disc')
+    whole(s, 'video-bytes', 4, 'ref')
+    // Whole: 7 never comes.
+    whole(s, 'video-bytes', 6, 'ref')
+    whole(s, 'video-bytes', 8, 'ref')
+    whole(s, 'video-deadline', 9, 'disc')
+    // In part, its header lost: 11's second chunk alone, read as discardable
+    // because discardable frames have come whole (5, 9).
+    whole(s, 'video-bytes', 10, 'ref')
+    s.deadline(rec(11, 'disc', 20_000)[1]!)
+    whole(s, 'video-deadline', 13, 'disc')
+    whole(s, 'video-bytes', 12, 'ref')
+    expect(ofType('frame-rejected')).toEqual([])
+    expect(ofType('request-keyframe')).toEqual([])
+    expect(ofType('awaiting-keyframe')).toEqual([])
+    expect(decoded().map(([, ts]) => (ts as number) / 1_000)).toEqual([1, 2, 4, 5, 6, 8, 9, 10, 12, 13])
+    // The deadline assembler wrote both partials off; the order read both as discardable.
+    expect(statsNow(s)).toMatchObject({ chunkGaps: 2, order: { ...ORDER0, held: 2, lost_discardable: 2 } })
+  })
+
+  it('cell 5: a partial on video-bytes survives a newer frame completing on video-deadline', async () => {
+    const s = await session(mode)
+    whole(s, 'video-bytes', 1, 'key')
+    clock += 1_000
+    posted = []
+    // Key frame 2 crosses video-bytes in three chunks, and 3, discardable,
+    // completes on video-deadline before 2's last.
+    const two = rec(2, 'key', 40_000)
+    s.bytes(two[0]!)
+    s.bytes(two[1]!)
+    whole(s, 'video-deadline', 3, 'disc')
+    s.bytes(two[2]!)
+    expect(decoded()).toEqual([['key', 1_000], ['key', 2_000], ['delta', 3_000]])
+    // Whole: its own bytes, and no other frame's.
+    expect(FakeDecoder.instances[0]!.chunks[1]!.data).toEqual(wireRecord(0x01, 2_000, 40_000).subarray(13))
+    expect(ofType('frame-rejected')).toEqual([])
+    expect(ofType('request-keyframe')).toEqual([])
+    expect(statsNow(s)).toMatchObject({ chunkGaps: 0, chunkStragglers: 0, kf: [2, 0] })
+  })
+
+  it('cell 7: two frames handed over before either decodes read no gap', async () => {
+    const s = await session(mode, {}, false)
+    whole(s, 'video-deadline', 1, 'key')
+    paintAll()
+    clock += 1_000
+    posted = []
+    // Nothing comes out of the decoder from here: the order hands 3 over
+    // behind 2 by its own record of what it handed over.
+    whole(s, 'video-deadline', 2, 'ref')
+    clock += 1
+    whole(s, 'video-deadline', 3, 'ref')
+    expect(decoded()).toEqual([['key', 1_000], ['delta', 2_000], ['delta', 3_000]])
+    expect(ofType('frame-rejected')).toEqual([])
+    expect(ofType('request-keyframe')).toEqual([])
+    // And the hole that is one: 4 is lost whole, so 5 is a gap.
+    clock += 1
+    whole(s, 'video-deadline', 5, 'ref')
+    expect(ofType('frame-rejected')).toEqual([{ type: 'frame-rejected', reason: 'order-gap', seq: 5, last: 3 }])
+    expect(decoded()).toHaveLength(3)
+  })
+
+  it('cell 10: with roomler-rc-decode-recover=0, a gap on video-deadline leaves the gate open and nothing is declared', async () => {
+    /** One lossy stream on video-deadline: 3 lost whole, 5 in part with its
+     *  header, which says referenced, in hand. */
+    const run = async (decodeRecover: boolean) => {
+      vi.resetModules()
+      FakeDecoder.instances = []
+      posted = []
+      painted = 0
+      clock = 100_000
+      const s = await session(mode, { decodeRecover })
+      whole(s, 'video-deadline', 1, 'key')
+      whole(s, 'video-deadline', 2, 'ref')
+      clock += 1_000
+      posted = []
+      whole(s, 'video-deadline', 4, 'ref')
+      s.deadline(rec(5, 'ref', 20_000)[0]!)
+      clock += 300
+      whole(s, 'video-deadline', 6, 'ref')
+      const stats = statsNow(s)
+      return {
+        decoded: decoded(),
+        rejected: ofType('frame-rejected').map((m) => m.reason),
+        asks: ofType('request-keyframe').length,
+        gated: ofType('awaiting-keyframe').length,
+        stats,
+      }
+    }
+    const off = await run(false)
+    // Master's path: every delta behind both losses decodes, and the partial
+    // one asks, as before.
+    expect(off.decoded).toEqual([['key', 1_000], ['delta', 2_000], ['delta', 4_000], ['delta', 6_000]])
+    expect(off.rejected).toEqual(['chunk-gap'])
+    expect(off.asks).toBe(1)
+    expect(off.gated).toBe(0)
+    // No counts, and the page declares nothing (`useRemoteControl.videoDeadline.spec.ts`, cell 6).
+    expect(off.stats).not.toHaveProperty('order')
+    // The same stream with the switch on: the gate closes at the first loss.
+    const on2 = await run(true)
+    expect(on2.decoded).toEqual([['key', 1_000], ['delta', 2_000]])
+    expect(on2.rejected).toEqual(['order-gap', 'chunk-gap'])
+    expect(on2.gated).toBe(1)
+    expect(on2.stats.order).toEqual({ ...ORDER0, gaps_unordered: 2 })
+  })
+})
+
+// ── FR-148 P4b-6 step 6b: the decode path restarts in place ──────────────────
+
+describe.each(MODES)('FR-148 P4b-6 step 6b — the decode path restarts in place, %s', (mode) => {
+  const rec = (seq: number, key: boolean, size = 900) => agentChunks(seq, wireFrame(key, seq * 1_000, size))
+  /** The page's message, whichever way the channels reach the worker. */
+  const page = (msg: Record<string, unknown>) => scope.onmessage!({ data: msg })
+  /** What decoder `i` was given, as [type, ms]. */
+  const fed = (i: number) => FakeDecoder.instances[i]!.chunks.map((c) => [c.type, c.timestamp / 1_000])
+  /** The newest decoder puts out what it was given; a closed one, nothing. */
+  const out = new Map<FakeDecoder, number>()
+  const paint = () => {
+    const d = FakeDecoder.instances.at(-1)!
+    let n = out.get(d) ?? 0
+    while (d.state !== 'closed' && n < d.chunks.length) d.init.output(fakeFrame(d.chunks[n++]!.timestamp))
+    out.set(d, n)
+  }
+  /** The browser's error path: the codec closes, then its callback runs. Closed,
+   *  it throws on decode(), as WebCodecs does. */
+  const fail = () => {
+    const d = FakeDecoder.instances.at(-1)!
+    d.state = 'closed'
+    d.decode = () => {
+      throw new DOMException('Cannot call decode on a closed codec.', 'InvalidStateError')
+    }
+    d.init.error(new Error('Decoding error.'))
+  }
+  let total = 0
+  const deliver = (s: Session, ch: Channel, m: ArrayBuffer) => {
+    total += m.byteLength
+    on(s, ch)(m)
+    paint()
+  }
+  const whole = (s: Session, ch: Channel, seq: number, key: boolean) => {
+    for (const m of rec(seq, key)) deliver(s, ch, m)
+  }
+  beforeEach(() => {
+    out.clear()
+    total = 0
+  })
+
+  it('cell 5: restart-decode builds a new decoder, arms the gate, asks one key frame and keeps both channels', async () => {
+    const s = await session(mode, {}, false)
+    whole(s, 'video-bytes', 1, true)
+    whole(s, 'video-deadline', 2, false)
+    // Key frame 3 is partial on video-bytes, and 4 on video-deadline, when the page restarts.
+    const three = rec(3, true, 20_000)
+    const four = rec(4, false, 20_000)
+    deliver(s, 'video-bytes', three[0]!)
+    deliver(s, 'video-deadline', four[0]!)
+    clock += 100
+    posted = []
+    page({ type: 'restart-decode', why: 'stall' })
+    expect(FakeDecoder.instances).toHaveLength(2)
+    expect(FakeDecoder.instances[0]!.state).toBe('closed')
+    expect(FakeDecoder.instances[1]!.state).toBe('configured')
+    expect(ofType('request-keyframe')).toHaveLength(1)
+    expect(ofType('decode-restarted')).toEqual([{ type: 'decode-restarted', attempt: 1, framesDecoded: 2, kfWhole: [1, 0] }])
+    // A stage of its own: no R1 message.
+    expect(ofType('decode-recovering')).toEqual([])
+    // Both partials were written off: their last chunks are late, and never decoded.
+    deliver(s, 'video-bytes', three[1]!)
+    deliver(s, 'video-deadline', four[1]!)
+    // The gate is armed: a delta waits for a key frame, and asks nothing more.
+    whole(s, 'video-bytes', 5, false)
+    expect(fed(1)).toEqual([])
+    expect(ofType('awaiting-keyframe')).toHaveLength(1)
+    expect(ofType('request-keyframe')).toHaveLength(1)
+    // Both channels still feed it: the key frame on one, the delta behind it on the other.
+    whole(s, 'video-bytes', 6, true)
+    whole(s, 'video-deadline', 7, false)
+    expect(fed(1)).toEqual([['key', 6], ['delta', 7]])
+    expect(ofType('frame-rejected')).toEqual([])
+    expect(ofType('decode-recovered')).toEqual([])
+    // framesDecoded and the byte counters run on from before the restart.
+    clock += 1_200
+    deliver(s, 'video-bytes', rec(8, false, 20_000)[0]!)
+    expect(ofType('stats').at(-1)).toMatchObject({
+      framesDecodedTotal: 4,
+      bytesReceivedTotal: total,
+      kf: [2, 0],
+      chunkGaps: 0,
+      chunkStragglers: 4,
+    })
+  })
+
+  it("cell 11: a restart posts no decode-recovered and uses none of R1's budget", async () => {
+    const s = await session(mode, {}, false)
+    whole(s, 'video-bytes', 1, true)
+    // R1 replaces a failed decoder in place, and its outage opens.
+    clock += 50
+    fail()
+    expect(ofType('decode-recovering')).toHaveLength(1)
+    // The page restarts the path before R1's key frame lands.
+    page({ type: 'restart-decode', why: 'stall' })
+    whole(s, 'video-bytes', 2, true)
+    expect(fed(2)).toEqual([['key', 2]])
+    expect(ofType('decode-recovered')).toEqual([])
+    // R1's budget is as R1 left it: two more failures are in it, each
+    // recovered and reported, and the third is past it.
+    for (const seq of [3, 4]) {
+      clock += 50
+      fail()
+      whole(s, 'video-bytes', seq, true)
+    }
+    expect(ofType('decode-recovering').map((m) => m.attempt)).toEqual([1, 1, 1])
+    expect(ofType('decode-recovered')).toHaveLength(2)
+    expect(ofType('decoder-error')).toEqual([])
+    fail()
+    expect(ofType('decoder-error')).toEqual([{ type: 'decoder-error', error: 'Decoding error.' }])
+  })
+
+  it("past R1's budget the worker reports once, and its dead decoder takes nothing until the page restarts it", async () => {
+    const s = await session(mode, {}, false)
+    whole(s, 'video-bytes', 1, true)
+    for (const seq of [2, 3, 4]) {
+      clock += 50
+      fail()
+      whole(s, 'video-bytes', seq, true)
+    }
+    expect(ofType('decode-recovering')).toHaveLength(3)
+    fail()
+    expect(ofType('decoder-error')).toHaveLength(1)
+    // Frames keep coming while the page's ladder waits: none reaches the dead
+    // decoder, so none reports again (each report is an rc:decode-error).
+    whole(s, 'video-bytes', 5, true)
+    whole(s, 'video-bytes', 6, false)
+    expect(ofType('decode-error')).toEqual([])
+    expect(ofType('decoder-error')).toHaveLength(1)
+    // The page's restart brings it back.
+    page({ type: 'restart-decode', why: 'error' })
+    whole(s, 'video-bytes', 7, true)
+    expect(fed(FakeDecoder.instances.length - 1)).toEqual([['key', 7]])
+    expect(ofType('decode-restarted')).toEqual([{ type: 'decode-restarted', attempt: 1, framesDecoded: 4, kfWhole: [5, 0] }])
   })
 })

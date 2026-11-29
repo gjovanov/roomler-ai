@@ -1147,10 +1147,25 @@ pub struct RcSettings {
     /// Env: `ROOMLER__RC__TUNNEL_INSTANCE_ID`.
     #[serde(default = "default_true")]
     pub tunnel_instance_id: bool,
+    /// FR-22 Part 5 — how far this server accepts a control socket's
+    /// hand-over: `off`, `shadow` or `act`. It is told after the hello to a
+    /// device that advertises `ws-handover` (`rc:agent.handover`), and the
+    /// device then does the lower of this level and its own
+    /// `control_ws_handover` key. Default **shadow**: such a device opens a
+    /// second control socket at a network change, times it and closes it
+    /// unused. `off` is the fleet-wide switch: nothing is announced, and from
+    /// its next connection no device opens a second socket. A word that names
+    /// no level is read as `off`. Env: `ROOMLER__RC__CONTROL_WS_HANDOVER`.
+    #[serde(default = "default_control_ws_handover")]
+    pub control_ws_handover: String,
 }
 
 fn default_agent_token_ttl_secs() -> u64 {
     365 * 24 * 60 * 60
+}
+
+fn default_control_ws_handover() -> String {
+    "shadow".to_string()
 }
 
 impl Default for RcSettings {
@@ -1182,6 +1197,7 @@ impl Default for RcSettings {
             session_resume_secs: 0,
             gui_worker_read: false,
             tunnel_instance_id: true,
+            control_ws_handover: default_control_ws_handover(),
         }
     }
 }
@@ -1692,6 +1708,7 @@ impl Settings {
             .set_default("rc.session_resume_secs", 0)?
             .set_default("rc.gui_worker_read", false)?
             .set_default("rc.tunnel_instance_id", true)?
+            .set_default("rc.control_ws_handover", "shadow")?
             .set_default("s3.enabled", false)?
             .set_default("s3.endpoint", "http://localhost:9000")?
             .set_default("s3.access_key", "minioadmin")?

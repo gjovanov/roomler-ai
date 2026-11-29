@@ -96,6 +96,10 @@ pub mod free_space;
 #[cfg(any(target_os = "linux", all(unix, feature = "recording")))]
 pub(crate) mod fs_identity;
 pub mod gpu_clock;
+/// FR-22 Part 5 — the control socket's hand-over: at a MAJOR network change a
+/// replacement is dialled beside the old socket and the two race. In shadow
+/// (P5a) the replacement is closed unused and the race is one log line.
+pub(crate) mod handover;
 /// FR-67 P5 / #3332 — the last install's verdict and the crash ladder's state,
 /// read off the signalling loop for every caps announcement.
 pub mod health_words;
