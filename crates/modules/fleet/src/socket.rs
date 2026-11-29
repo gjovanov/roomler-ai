@@ -330,11 +330,14 @@ pub async fn handle_agent_socket(
     // holders' `hello` all come after it. A row the upgrade refuses (removed
     // or quarantined), or a row that is gone, ends this connection as a
     // kicked one ends: its own entry leaves the Hub by its tx identity, so a
-    // newer connection of the device keeps its entry; the typed goodbye and
-    // the close frame go out through the writer; and the teardown runs, which
-    // finds the entry gone and so writes no Offline. Its pump never starts,
-    // so nothing the Hub queued for this connection reaches the device. A
-    // read that fails admits, as the upgrade's read does.
+    // newer connection of the device is never taken out by it; the typed
+    // goodbye and the close frame go out through the writer; and the teardown
+    // runs, which finds the entry gone and so writes no Offline. Its pump
+    // never starts, so nothing the Hub queued for this connection reaches the
+    // device. A read that fails admits, as the upgrade's read does. The
+    // removal writes the row before its kick, on every pod
+    // (`removal::remove_agent_device`), so in any order of the two a removed
+    // device's connection is taken by the kick or ends here.
     if let Some(pause) = state.settings.rc.registration_row_check_pause {
         tokio::time::sleep(pause).await;
     }

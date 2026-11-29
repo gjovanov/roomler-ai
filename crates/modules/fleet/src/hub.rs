@@ -1393,11 +1393,11 @@ impl Hub {
 
     /// #4685 — the registration's read of the device's row, after its admit,
     /// refused the connection whose channel is `tx`: the row is removed,
-    /// quarantined or gone (`crate::socket`). That connection's own entry
-    /// leaves the hub, by its tx identity, so a newer connection of the
-    /// device keeps its entry. As at a kick, the end is the server's, and the
-    /// device's sessions end: none is detached for FR-138's resume. The socket
-    /// answers the device itself and runs its teardown at once.
+    /// quarantined or gone (`crate::socket`). Only that connection's entry
+    /// leaves the hub, by its tx identity: a newer connection of the device
+    /// is never taken out by it. As at a kick, the end is the server's, and
+    /// the device's sessions end, none detached for FR-138's resume. The
+    /// socket answers the device itself and runs its teardown at once.
     ///
     /// Whether the entry was this connection's: `false` when a kick took it
     /// first, or a newer connection holds the slot.
@@ -8106,8 +8106,8 @@ mod tests {
             !hub.end_refused_registration(agent_id, &older_tx),
             "a newer connection holds the slot"
         );
-        assert!(hub.is_agent_online(agent_id), "and keeps its entry");
-        assert!(hub.session_snapshot(sid).is_some(), "and its session");
+        assert!(hub.is_agent_online(agent_id), "it takes out no other entry");
+        assert!(hub.session_snapshot(sid).is_some(), "nor its session");
         assert!(!cancel.server_ended().get());
 
         assert!(hub.end_refused_registration(agent_id, &tx));
@@ -8132,7 +8132,7 @@ mod tests {
         assert_eq!(hub.kick_removed_agent(agent_id, true), KickOutcome::Told);
         assert!(!hub.end_refused_registration(agent_id, &tx));
         assert!(cancel.server_ended().get(), "the kick's end stands");
-        // A connection the device opens later is not the refusal's to take.
+        // A connection opened after a re-enrollment is not the refusal's to take.
         let (_later_tx, later, _later_rx) = connect(&hub, agent_id);
         assert!(!hub.end_refused_registration(agent_id, &tx));
         assert!(hub.is_agent_online(agent_id));
