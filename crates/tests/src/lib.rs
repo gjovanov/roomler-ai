@@ -119,6 +119,10 @@ mod agent_self_tests;
 /// #3517 — the agent socket's disconnect line says how the socket ended.
 #[cfg(test)]
 mod agent_socket_end_tests;
+/// #4675 — the agent socket's writer, its queue and its send deadline, on a
+/// real server.
+#[cfg(test)]
+mod agent_socket_writer_tests;
 #[cfg(test)]
 mod agent_tests;
 /// #4189 — four answers that sent a stored id or time raw, read through the
