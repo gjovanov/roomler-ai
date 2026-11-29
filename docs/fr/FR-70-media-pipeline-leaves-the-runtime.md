@@ -989,8 +989,8 @@ been lost.
     Re-rated there although the plan did not move is a divergence — the `zeus`
     finding above.
   - **It moved**: a **stale adoption**, counted apart — `plan_stale_swaps` on
-    the heartbeat (`peer.rs:10372`), and the session's first logs once at INFO
-    with its three rates (`log_plan_stale_swap`, `peer.rs:10514`): *`FR-70 M3a: a
+    the heartbeat (`peer.rs:10384`), and the session's first logs once at INFO
+    with its three rates (`log_plan_stale_swap`, `peer.rs:10529`): *`FR-70 M3a: a
     replacement was adopted after the plan moved while it opened (built at the
     plan of its spawn; first time this session)`*. Not judged at the tick. That
     is the lag M4 will trade against an IDR per adoption.
