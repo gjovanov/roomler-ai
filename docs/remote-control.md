@@ -504,6 +504,8 @@ INFO per-session ICE path detected (adaptive bitrate) session_id=<id> relay=fals
 
 `route` is the agent's read of the pair and, on the mesh, the overlay's carrier to the remote's peer, in the carrier record's words (`path_route`, `carrier_rank.rs:324`): `native` (off the mesh, no relay), `turn` (off the mesh, a relay at either end), `mesh-direct`, `mesh-relayed` (TURN or DERP), `mesh-org`, and `mesh-unknown` when the overlay cannot say. Under every other value the line is the one above, byte for byte (the cell `the_path_line_names_the_route_under_route_only`). The readers match it by its message and read its fields by name (`scripts/rc-path-report.cjs:357`, `rc-path-timeline.cjs:341`, `rc-shadow-report.cjs:124`), so the added fields change nothing for them. The carrier line keeps its words (D21); under `route` it decides "rides the overlay" by the same predicate ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)).
 
+**The path line and the carrier record can name different pairs, as built.** The path line names the pair the pump opened on, which is the first selection (`path_detected`, `agents/roomlerd/src/carrier_rank.rs:264`). The carrier record reads the pair again after its 2 s settle (`observe`, `agents/roomlerd/src/session_carrier.rs:684`), because the controlling browser nominates each better pair as its check passes. In one lab session on 0.4.240 the agent selected four pairs in 520 ms, so its path line named the first and its carrier record the fourth. The agent's `selected pair changed: <from> -> <to>` lines, at WARN, name every move between the two (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:437`). For the pair the session settled on, read the carrier record. For the pair whose type fixed the pump's constrained flag at its opening, read the path line.
+
 **The kill switch.** `rc_carrier_rank` back to `1`, `prio` or `0` (or `ROOMLERD_RC_CARRIER_RANK`), then a restart; it is read once per session. Under every value but `route` the agent gets no route rank, and every branch above is a no-op: the vnet cells `kill_switch_under_prio_and_1_every_pair_is_formed_and_nothing_is_held` and `kill_switch_under_prio_shapes_a_and_b_still_open_on_the_mesh` hold that.
 
 **The cells** (`crates/vendored/webrtc-ice/src/agent/agent_carrier_rank_test.rs`, on a vnet with a TURN server off the mesh and the viewer's relay on it):
@@ -6258,11 +6260,17 @@ nothing more until a frame comes out or a new path starts (`clear`, `rcDecodeRes
 **On the wire.** Each restart's answer is reported as `rc:decode-error` with the stage `restart` and the
 error `attempt <n>, why <error or stall>` (`decodeErrorStage`, `useRemoteControl.ts:2643`): a stage of its
 own, so `decode-recovered` keeps R1's meaning. An error after the first frame is reported first,
-with its own stage, as before. An agent of today knows the stages `configure`, `decode` and `pipe` and
-reads any other as `other` (`viewer_decode_error`, `agents/roomlerd/src/peer.rs:10912`, the list at
-`:10927`), so it counts each restart as a decode error of stage `other`, and its line still says the viewer
-falls back to `<video>` (`peer.rs:10945`), which on a data-channel path with the switch on it no longer
-does. The word `restart` is owed in that list; step 6b does not change the agent.
+with its own stage, as before. Since step 6c the agent knows `restart` beside `configure`, `decode` and
+`pipe`, each matched by equality, and reads any other spelling as `other`
+(`viewer_decode_error`, `agents/roomlerd/src/peer.rs:10912`, the list at `:10927`). Its log line keeps
+the prefix `control: rc:decode-error` byte for byte and ends with the viewer's stage: `stage=restart` for a
+restart, `stage=other` for a spelling it does not know, and `stage=none` when the message names no stage
+(`decode_error_message`, `agents/roomlerd/src/peer.rs:10940`, the line at `:10945`). It no longer says the
+viewer falls back to `<video>`. Every restart counts in `decode_errors` on `rc:session.stats`, and the first
+eight errors a session are logged, whatever their stage (§11.10). The cell
+`rc_decode_error_s_log_names_the_stage_and_keeps_its_prefix` holds the tail for each stage, `other` and
+`none` among them, the prefix, and the arm's one use of that text. An agent before step 6c reads `restart`
+as `other`, and its line still says the viewer falls back to `<video>`.
 
 **The switch.** `roomler-rc-decode-recover=0` (§11.11) turns step 6b off with R1: the watchdog re-creates
 at tick 10 whatever moves, and a decoder error after the first frame stops the path, as before. There is
