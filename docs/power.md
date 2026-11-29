@@ -237,9 +237,9 @@ every live control connection its goodbye
 
 The connection's own arm sends the frame, says it has gone out, closes every
 WebRTC peer and tunnel peer, and closes the socket
-([`signaling.rs:2373`](../agents/roomlerd/src/signaling.rs#L2373)). Then the run
+([`signaling.rs:2389`](../agents/roomlerd/src/signaling.rs#L2389)). Then the run
 loop holds every new dial until the wake
-([`signaling.rs:1274`](../agents/roomlerd/src/signaling.rs#L1274),
+([`signaling.rs:1282`](../agents/roomlerd/src/signaling.rs#L1282),
 [`sleep_notice.rs:329`](../agents/roomlerd/src/sleep_notice.rs#L329)
 `hold_while_asleep`). A dial inside the window the OS gave the computer to go to
 sleep would say hello again and erase the reason.
@@ -247,7 +247,7 @@ sleep would say hello again and erase the reason.
 ### 3.3 The server
 
 - The fleet socket treats `rc:agent.sleeping` as the goodbye
-  ([`socket.rs:762`](../crates/modules/fleet/src/socket.rs#L762)). It records the
+  ([`socket.rs:763`](../crates/modules/fleet/src/socket.rs#L763)). It records the
   notice first, then leaves its loop, so the ordinary teardown runs at once: the
   hub unregistration, the `Offline` write, and the offline transition. Without
   the goodbye the device would read online until the receive deadline reaped a

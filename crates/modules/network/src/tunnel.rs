@@ -34,7 +34,7 @@
 
 use axum::extract::ws::{Message, WebSocket};
 use bson::{DateTime, oid::ObjectId};
-use futures::{SinkExt, StreamExt, stream::SplitSink};
+use futures::{Sink, SinkExt, StreamExt};
 use roomler_ai_remote_control::{
     models::{AgentStatus, OsKind, RelayMode, TunnelAuditEvent, TunnelAuditKind},
     signaling::{
@@ -44,7 +44,7 @@ use roomler_ai_remote_control::{
 };
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 use tunnel_core::policy::{
     GateResult, PolicySubject, Principal, ProtocolKind, ResolvedSubject, TunnelPolicy,
@@ -53,7 +53,6 @@ use tunnel_core::policy::{
 use tunnel_core::transport::{TRANSPORT_QUIC_V1, TRANSPORT_WEBRTC_DC_V1};
 
 use crate::NetworkState;
-use crate::agent_arms::pump_server_messages;
 use crate::tunnel_admission::{self, Refusal};
 use axum::{extract::WebSocketUpgrade, response::Response};
 use roomler_ai_mod_fleet::agent::{TunnelClientSeat, TunnelClientSockets};
@@ -75,7 +74,7 @@ const OUTBOUND_CAP: usize = 256;
 const REVOCATION_CHECK_INTERVAL: Duration = Duration::from_secs(TUNNEL_CLIENT_CHECK_SECS);
 
 /// #4571 — the server's keepalive on a tunnel client's socket: a Ping every
-/// period, sent from the write side ([`spawn_keepalive`]). 30 s is the
+/// period, sent from the write side ([`write_side`]). 30 s is the
 /// client's own keepalive (`roomler`'s `WS_KEEPALIVE`) and the DERP socket's
 /// (`DERP_KEEPALIVE`, whose note records the 300 s idle timeout of the proxy
 /// in front of the pods): ten periods inside it.
@@ -98,14 +97,42 @@ fn keepalive(rc: &roomler_ai_config::RcSettings) -> (Duration, Duration) {
     (every, every * TUNNEL_SILENT_PERIODS)
 }
 
-/// How long the check waits for the connection loop to have told the
-/// session's exit that the connection ends, before it tells the client
-/// either way ([`signal_end`]).
+/// How long the check's end waits for the connection loop to have told the
+/// session's exit that the connection ends ([`signal_end`]). Past it, the end
+/// tells the exit itself; [`exit_end`] tells it once, whoever gets there
+/// first ([`end_socket`]).
 const END_TOLD_WITHIN: Duration = Duration::from_secs(5);
 
+/// #4649 — how long one write to a tunnel client's socket may take. A write
+/// that has not completed by then ends the socket as a lost link, through the
+/// teardown the receive deadline's end takes ([`write_side`]).
+///
+/// A write waits only once the client has read nothing for as long as the
+/// buffers between the two sides take to fill, so a client that reads never
+/// meets the deadline. What the server writes here is small: its replies, what
+/// the session's exit relays, overlay pushes, a Ping each keepalive period. The
+/// one client of this socket, `roomler`, reads it for the socket's whole life
+/// (`agents/roomler-cli/src/forward.rs`); the daemon drives its own tunnel
+/// sessions over its agent socket. 30 s is the keepalive's period
+/// ([`TUNNEL_PING_EVERY`]) and a third of the receive deadline, where a
+/// client that reads takes each of these frames in milliseconds.
+const TUNNEL_SEND_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The send deadline a tunnel client's socket runs: [`TUNNEL_SEND_DEADLINE`],
+/// or a test's (`rc.tunnel_send_deadline`, which no deployment can set).
+fn send_deadline(rc: &roomler_ai_config::RcSettings) -> Duration {
+    rc.tunnel_send_deadline.unwrap_or(TUNNEL_SEND_DEADLINE)
+}
+
+/// How long the server's end gives a tunnel client's write side ([`WriteSide::end`]) to
+/// write the queue until it reads empty (`rc:tunnel.revoked` behind what was queued
+/// before it, not always last) and then the close. Both are best-effort; it is then ended.
+const END_CLOSE_WITHIN: Duration = Duration::from_secs(5);
+
 /// Drive a tunnel-client WS until either the client closes, the
-/// signalling layer errors, or the revocation re-check kills the
-/// connection. Replaces the T1 stub message loop with real
+/// signalling layer errors, the receive deadline or the send deadline
+/// ends it ([`TUNNEL_SEND_DEADLINE`]), or the revocation re-check kills
+/// the connection. Replaces the T1 stub message loop with real
 /// `rc:tunnel.*` dispatch.
 ///
 /// `admitted_gen` is the generation of the token the upgrade admitted the
@@ -134,22 +161,33 @@ pub async fn handle_tunnel_client_socket(
     let (presence_seat, presence) = PresenceRecord::open(&state, tunnel_client_id).await;
 
     let (socket_tx, mut socket_rx) = socket.split();
-    let socket_tx = Arc::new(Mutex::new(socket_tx));
 
     // Outbound channel pattern — mirrors the agent WS handler's
     // Hub-owned mpsc. All `ServerMsg` writes go through `outbound_tx`;
-    // a single pump task drains the receiver onto the socket. Once
+    // the socket's write side drains the receiver onto the socket. Once
     // the tunnel-session is established we register a clone of
     // `outbound_tx` in `NetworkState::tunnel_clients_by_session` so the
     // agent's WS handler can push relayed `TcpForwardAccept` etc.
     // back to this client.
     let (outbound_tx, outbound_rx) = mpsc::channel::<ServerMsg>(OUTBOUND_CAP);
-    let pump = tokio::spawn(pump_server_messages(outbound_rx, socket_tx.clone()));
-    // #4571 — the server's keepalive, beside the pump on the write side. The
-    // read loop below ends the socket once the client has been silent for
-    // `rx_deadline`.
+    // #4649 — the write side is the socket's one writer: the queue's frames,
+    // #4571's keepalive Ping and the server's end, each write within the send
+    // deadline. The read loop below ends the socket once the client has been
+    // silent for `rx_deadline`, and once the write side has ended.
     let (ping_every, rx_deadline) = keepalive(&state.settings.rc);
-    let pinger = spawn_keepalive(socket_tx.clone(), ping_every);
+    let deadline = send_deadline(&state.settings.rc);
+    let (end_write_tx, end_write_rx) = mpsc::channel(1);
+    let mut writer = tokio::spawn(write_side(
+        socket_tx,
+        outbound_rx,
+        end_write_rx,
+        ping_every,
+        deadline,
+    ));
+    let write = WriteSide {
+        end: end_write_tx,
+        abort: writer.abort_handle(),
+    };
 
     // Register this connection in the overlay registry (keyed by
     // tunnel_client_id) so the overlay broker can fan netmaps/deltas to
@@ -183,8 +221,9 @@ pub async fn handle_tunnel_client_socket(
     };
 
     // Per-connection session state. Set on `TunnelOpen` and carried
-    // by every audit row + outbound message.
-    let mut session: Option<TunnelSession> = None;
+    // by every audit row + outbound message. #4649 — shared with the 60 s
+    // check, whose end tells the session's exit when this loop has not.
+    let held = HeldSession::default();
 
     // Transports the client advertised in `rc:tunnel.hello`. Captured
     // here so `TunnelOpen` can intersect them with the requested
@@ -209,20 +248,24 @@ pub async fn handle_tunnel_client_socket(
         dialed_tid,
         conn_established_ms,
         server_ended: roomler_core::ServerEnded::default(),
+        reply_deadline: Some(ReplyDeadline {
+            within: deadline,
+            write_side: write.abort.clone(),
+        }),
     };
 
     // Periodic revocation re-check task — same as T1 stub, but now
     // sends a typed `TunnelRevoked` `ServerMsg` instead of an
     // ad-hoc JSON frame. When it ends the connection it signals this
     // loop on `end_tx` first, and waits, at most `END_TOLD_WITHIN`, for
-    // the loop to have told the session's exit.
+    // the loop to have told the session's exit ([`end_socket`]).
     let (end_tx, mut end_rx) = mpsc::channel::<oneshot::Sender<()>>(1);
     let revocation_handle = spawn_revocation_check(
         state.clone(),
-        socket_tx.clone(),
-        outbound_tx.clone(),
+        orig.clone(),
+        held.clone(),
+        write.clone(),
         end_tx,
-        orig.server_ended.clone(),
         tunnel_client_id,
         tenant_id,
         admitted_gen,
@@ -237,17 +280,31 @@ pub async fn handle_tunnel_client_socket(
     tokio::pin!(silence);
     loop {
         let msg = tokio::select! {
-            // The end signal first, which comes once; the deadline last, as a
-            // frame that has arrived proves the client however late the loop
-            // reads it.
+            // The end signal first, which comes once; then the write side's
+            // end; the deadline last, as a frame that has arrived proves the
+            // client however late the loop reads it.
             biased;
             Some(told) = end_rx.recv() => {
-                if let Some((agent_id, msg)) = exit_end(&orig, session.as_ref()) {
+                if let Some((agent_id, msg)) = exit_end(&orig, &held) {
                     info!(%tunnel_client_id, exit = %agent_id, "tunnel-client connection ends; the session's exit closes its connection");
                     let _ = state.fleet.rc_hub.send_to_agent(agent_id, msg);
                 }
                 let _ = told.send(());
                 continue;
+            }
+            // #4649 — the write side has ended: a write failed or missed the
+            // send deadline, a reply found no room within it, or the server's
+            // end closed the socket. Each ends the socket through the teardown
+            // below, as a lost link does.
+            ended = &mut writer => {
+                match ended {
+                    Ok(WriteEnd::Lost { timed_out }) => info!(
+                        %tunnel_client_id, timed_out, deadline_s = deadline.as_secs(),
+                        "a write to the tunnel-client WS failed or missed its send deadline; ending it as a lost link"
+                    ),
+                    ended => debug!(%tunnel_client_id, ?ended, "tunnel-client WS write side ended"),
+                }
+                break;
             }
             msg = socket_rx.next() => {
                 // Every frame resets the deadline before it is matched: a
@@ -279,13 +336,7 @@ pub async fn handle_tunnel_client_socket(
             Ok(m) => m,
             Err(e) => {
                 warn!(%tunnel_client_id, %e, "tunnel-client sent malformed JSON; dropping");
-                send_error(
-                    &outbound_tx,
-                    None,
-                    "bad_request",
-                    &format!("malformed JSON: {e}"),
-                )
-                .await;
+                send_error(&orig, None, "bad_request", &format!("malformed JSON: {e}")).await;
                 continue;
             }
         };
@@ -303,6 +354,8 @@ pub async fn handle_tunnel_client_socket(
             continue;
         };
 
+        // The session the socket holds, as the handlers below read it.
+        let session = held.current();
         match parsed {
             ClientMsg::TunnelHello {
                 role: _,
@@ -333,28 +386,32 @@ pub async fn handle_tunnel_client_socket(
                 if let Some((code, message)) =
                     open_refusal(&state, tenant_id, tunnel_client_id, admitted_gen).await
                 {
-                    send_msg(
-                        &outbound_tx,
-                        ServerMsg::Error {
-                            session_id: None,
-                            code: code.into(),
-                            message,
-                            open_nonce,
-                        },
-                    )
+                    orig.reply(ServerMsg::Error {
+                        session_id: None,
+                        code: code.into(),
+                        message,
+                        open_nonce,
+                    })
                     .await;
                 } else {
-                    session = handle_tunnel_open(
-                        &state,
-                        &orig,
-                        agent_id,
-                        transport,
-                        open_nonce,
-                        derp_pubkey,
-                        net_grant,
-                        &client_supported_transports,
-                    )
-                    .await;
+                    // #4649 — a new open ends the session the socket holds,
+                    // as a close does, before it opens its own.
+                    if let Some(ended) = held.take() {
+                        end_session(&state, &orig, ended, Some(CloseReason::ClientShutdown)).await;
+                    }
+                    held.hold(
+                        handle_tunnel_open(
+                            &state,
+                            &orig,
+                            agent_id,
+                            transport,
+                            open_nonce,
+                            derp_pubkey,
+                            net_grant,
+                            &client_supported_transports,
+                        )
+                        .await,
+                    );
                 }
             }
 
@@ -398,25 +455,12 @@ pub async fn handle_tunnel_client_socket(
 
             ClientMsg::TunnelTerminate { session_id, reason } => {
                 info!(%tunnel_client_id, %session_id, ?reason, "rc:tunnel.terminate");
-                // Relay the teardown to the agent so it tears down
-                // its peer state too. Best-effort — agent may be
-                // offline.
-                if let Some(s) = session.as_ref()
-                    && s.tunnel_session_id == session_id
-                {
-                    let _ = state.fleet.rc_hub.send_to_agent(
-                        s.agent_id,
-                        orig.exit_terminate(s.tunnel_session_id, reason),
-                    );
-                }
-                if let Some(s) = session.take() {
-                    state.tunnel_clients_by_session.remove(&s.tunnel_session_id);
-                    unindex_session_target(
-                        &state.tunnel_sessions_by_target_agent,
-                        s.agent_id,
-                        s.tunnel_session_id,
-                    );
-                    audit_peer_close(&state, &s, &orig).await;
+                // The socket's session ends. Its exit is told when the
+                // terminate names it, so it tears down its peer state too.
+                // Best-effort — agent may be offline.
+                if let Some(ended) = held.take() {
+                    let named = ended.session.tunnel_session_id == session_id;
+                    end_session(&state, &orig, ended, named.then_some(reason)).await;
                 }
             }
 
@@ -525,8 +569,11 @@ pub async fn handle_tunnel_client_socket(
         }
     }
 
-    // The socket has ended: no more keepalive.
-    pinger.abort();
+    // The socket has ended: its write side goes, the keepalive with it, and
+    // with the read half the connection closes. Nothing below touches the
+    // socket.
+    write.abort.abort();
+    drop(socket_rx);
     revocation_handle.abort();
     // #4553 — waited out before the seat leaves: a refresh still in flight
     // would set the record again after the release deleted it
@@ -545,28 +592,11 @@ pub async fn handle_tunnel_client_socket(
     )
     .await;
 
-    if let Some(s) = session {
-        state.tunnel_clients_by_session.remove(&s.tunnel_session_id);
-        unindex_session_target(
-            &state.tunnel_sessions_by_target_agent,
-            s.agent_id,
-            s.tunnel_session_id,
-        );
+    if let Some(ended) = held.take() {
         // Best-effort: tell the agent the peer is gone so it tears
         // down its side.
-        let _ = state.fleet.rc_hub.send_to_agent(
-            s.agent_id,
-            orig.exit_terminate(s.tunnel_session_id, CloseReason::ClientShutdown),
-        );
-        audit_peer_close(&state, &s, &orig).await;
+        end_session(&state, &orig, ended, Some(CloseReason::ClientShutdown)).await;
     }
-    // Drop our outbound_tx so the pump task can exit cleanly. Any
-    // clones in tunnel_clients_by_session were just removed; any
-    // clones the revocation task held are dropped when its handle
-    // aborts. Defensive `pump.abort()` covers the edge case where
-    // some other clone is still alive.
-    drop(outbound_tx);
-    pump.abort();
     info!(%tunnel_client_id, "tunnel-client WS disconnected");
 }
 
@@ -579,6 +609,64 @@ pub struct TunnelSession {
     agent_tenant_id: ObjectId,
     #[allow(dead_code)] // T2.6 will plumb this into the agent-WS relay
     transport: String,
+}
+
+/// #4649 — the session a tunnel client's socket holds, shared by the socket's
+/// loop, which opens and ends it, and the socket's 60 s check, whose end tells
+/// the session's exit when the loop has not ([`end_socket`]).
+#[derive(Clone, Default)]
+struct HeldSession(Arc<std::sync::Mutex<Option<Held>>>);
+
+/// The session a socket holds, and whether the server's end has told its exit
+/// ([`exit_end`]), which nothing then tells again.
+struct Held {
+    session: TunnelSession,
+    told: bool,
+}
+
+impl HeldSession {
+    /// Never held across an await. A panic while it is held leaves a value
+    /// both sides can still read, so a poisoned lock is read as it is.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Held>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The held session, as the handlers read it.
+    fn current(&self) -> Option<TunnelSession> {
+        self.lock().as_ref().map(|held| held.session.clone())
+    }
+
+    /// Hold the session an open returned; an open that failed holds none.
+    fn hold(&self, session: Option<TunnelSession>) {
+        *self.lock() = session.map(|session| Held {
+            session,
+            told: false,
+        });
+    }
+
+    /// The held session, taken out to be ended ([`end_session`]).
+    fn take(&self) -> Option<Held> {
+        self.lock().take()
+    }
+}
+
+impl Held {
+    /// Where the terminate goes that tells the session's exit the session
+    /// ended with `reason`, and the frame. `None` without a reason, and once
+    /// the server's end has told the exit.
+    fn terminate(
+        &self,
+        orig: &Originator,
+        reason: Option<CloseReason>,
+    ) -> Option<(ObjectId, ServerMsg)> {
+        let reason = reason.filter(|_| !self.told)?;
+        Some((
+            self.session.agent_id,
+            orig.exit_terminate(self.session.tunnel_session_id, reason),
+        ))
+    }
 }
 
 /// Identity + reply channel of whoever originated a tunnel-CLIENT session
@@ -621,9 +709,44 @@ pub struct Originator {
     /// terminate an exit gets for this originator's sessions from then on
     /// asks it to close the session's connection ([`Self::exit_terminate`]).
     pub server_ended: roomler_core::ServerEnded,
+    /// #4649 — `Some` for a tunnel-client WS: how long a reply waits for room
+    /// in its queue ([`Self::reply`]). `None` for an agent, whose replies wait
+    /// for room in its agent socket's queue.
+    pub reply_deadline: Option<ReplyDeadline>,
+}
+
+/// #4649 — the bound on a tunnel-client WS's replies: a reply that cannot be
+/// queued `within` the send deadline ends the socket's write side, and the
+/// socket ends as a lost link.
+#[derive(Clone)]
+pub struct ReplyDeadline {
+    within: Duration,
+    write_side: tokio::task::AbortHandle,
 }
 
 impl Originator {
+    /// Queue `msg` for the originator's socket. On a tunnel-client WS the
+    /// wait for room is bounded ([`ReplyDeadline`]), so a handler of its
+    /// connection loop always returns to the loop: a reply that finds no room
+    /// within the send deadline ends the socket's write side, and the loop
+    /// then ends the socket as a lost link.
+    async fn reply(&self, msg: ServerMsg) {
+        let Some(bound) = &self.reply_deadline else {
+            return send_msg(&self.outbound_tx, msg).await;
+        };
+        match tokio::time::timeout(bound.within, self.outbound_tx.send(msg)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => debug!(%e, "outbound channel closed; dropping ServerMsg"),
+            Err(_) => {
+                info!(
+                    origin = %self.log_id(), deadline_s = bound.within.as_secs(),
+                    "a reply to the tunnel-client WS found no room in its queue within the send deadline; ending it as a lost link"
+                );
+                bound.write_side.abort();
+            }
+        }
+    }
+
     /// The `rc:tunnel.terminate` an exit gets for one of this originator's
     /// sessions. It asks the exit to close the session's connection once the
     /// server ended this originator itself, and not before.
@@ -678,15 +801,12 @@ async fn handle_tunnel_open(
     let agent = match state.fleet.agents.base.find_by_id(agent_id).await {
         Ok(a) => a,
         Err(_) => {
-            send_msg(
-                &orig.outbound_tx,
-                ServerMsg::Error {
-                    session_id: None,
-                    code: "agent_not_found".into(),
-                    message: format!("device {agent_id} does not exist"),
-                    open_nonce: open_nonce.clone(),
-                },
-            )
+            orig.reply(ServerMsg::Error {
+                session_id: None,
+                code: "agent_not_found".into(),
+                message: format!("device {agent_id} does not exist"),
+                open_nonce: open_nonce.clone(),
+            })
             .await;
             return None;
         }
@@ -701,15 +821,12 @@ async fn handle_tunnel_open(
             agent_tenant_id = %agent.tenant_id,
             "tunnel originator tried to open a peer to a cross-tenant agent"
         );
-        send_msg(
-            &orig.outbound_tx,
-            ServerMsg::Error {
-                session_id: None,
-                code: "cross_tenant".into(),
-                message: "device belongs to a different tenant".into(),
-                open_nonce: open_nonce.clone(),
-            },
-        )
+        orig.reply(ServerMsg::Error {
+            session_id: None,
+            code: "cross_tenant".into(),
+            message: "device belongs to a different tenant".into(),
+            open_nonce: open_nonce.clone(),
+        })
         .await;
         return None;
     }
@@ -717,15 +834,12 @@ async fn handle_tunnel_open(
     // 3. Refuse if the TARGET agent is soft-deleted or quarantined —
     // early signal beats waiting for the relay step to fail.
     if agent.deleted_at.is_some() || matches!(agent.status, AgentStatus::Quarantined) {
-        send_msg(
-            &orig.outbound_tx,
-            ServerMsg::Error {
-                session_id: None,
-                code: "agent_unavailable".into(),
-                message: "device is quarantined or deleted".into(),
-                open_nonce: open_nonce.clone(),
-            },
-        )
+        orig.reply(ServerMsg::Error {
+            session_id: None,
+            code: "agent_unavailable".into(),
+            message: "device is quarantined or deleted".into(),
+            open_nonce: open_nonce.clone(),
+        })
         .await;
         return None;
     }
@@ -792,44 +906,34 @@ async fn handle_tunnel_open(
         // Pod identity stays in server logs; the wire carries only the
         // actionable fact + the open_nonce so the CLI fails the exact
         // pending flow and its reconnect loop dials fresh.
-        send_msg(
-            &orig.outbound_tx,
-            ServerMsg::Error {
-                session_id: None,
-                code: "agent_on_other_pod".into(),
-                message: "device is homed on another pod; re-dial and retry".into(),
-                open_nonce: open_nonce.clone(),
-            },
-        )
+        orig.reply(ServerMsg::Error {
+            session_id: None,
+            code: "agent_on_other_pod".into(),
+            message: "device is homed on another pod; re-dial and retry".into(),
+            open_nonce: open_nonce.clone(),
+        })
         .await;
         return None;
     }
 
     // 3b. Defence-in-depth for an AGENT origin (P3b-2 Risk 7): refuse if
-    // the ORIGINATING agent's row is soft-deleted / quarantined. Its WS
-    // auth already gated it at connect and the Hub closes a deleted
-    // agent's socket, but re-checking at the origination entry point stops
-    // a mid-session quarantine from spawning a fresh tunnel. A tunnel-client
-    // origin is asked the tunnel-client admission rule by its socket's loop
-    // (`open_refusal`), which hands this function only an open the rule admits.
-    if let Principal::Agent(origin_id) = orig.principal {
-        let origin_ok = matches!(
-            state.fleet.agents.base.find_by_id(origin_id).await,
-            Ok(a) if a.deleted_at.is_none() && !matches!(a.status, AgentStatus::Quarantined)
-        );
-        if !origin_ok {
-            send_msg(
-                &orig.outbound_tx,
-                ServerMsg::Error {
-                    session_id: None,
-                    code: "origin_unavailable".into(),
-                    message: "originating device is quarantined or deleted".into(),
-                    open_nonce: open_nonce.clone(),
-                },
-            )
-            .await;
-            return None;
-        }
+    // the ORIGINATING device's own row refuses it (`agent_origin_refusal`).
+    // Its WS auth already gated it at connect, and an open it sends between
+    // its row's write and its daemon's stop on `rc:goodbye` must not spawn a
+    // fresh tunnel. A tunnel-client origin is asked the tunnel-client admission
+    // rule by its socket's loop (`open_refusal`), which hands this function
+    // only an open the rule admits.
+    if let Principal::Agent(origin_id) = orig.principal
+        && let Some((code, message)) = agent_origin_refusal(state, origin_id).await
+    {
+        orig.reply(ServerMsg::Error {
+            session_id: None,
+            code: code.into(),
+            message,
+            open_nonce: open_nonce.clone(),
+        })
+        .await;
+        return None;
     }
 
     // 3c. FR-137 S-B3 — an agent SESSION's grant (FR-90, parked) refuses the
@@ -840,15 +944,12 @@ async fn handle_tunnel_open(
     if net_grant.is_some() {
         let why = "an agent session's grant, and FR-90 is parked";
         warn!(origin = %orig.log_id(), %agent_id, why, "tunnel open refused");
-        send_msg(
-            &orig.outbound_tx,
-            ServerMsg::Error {
-                session_id: None,
-                code: NET_GRANT_REFUSED.into(),
-                message: why.into(),
-                open_nonce: open_nonce.clone(),
-            },
-        )
+        orig.reply(ServerMsg::Error {
+            session_id: None,
+            code: NET_GRANT_REFUSED.into(),
+            message: why.into(),
+            open_nonce: open_nonce.clone(),
+        })
         .await;
         return None;
     }
@@ -1044,18 +1145,15 @@ async fn handle_tunnel_open(
     // in T2.7 for the webrtc path; quic carries its own handshake. The
     // SCTP rwnd value mirrors the vendored webrtc patch's target so the
     // CLI's `diagnose` subcommand can verify the patch took effect.
-    send_msg(
-        &orig.outbound_tx,
-        ServerMsg::TunnelOpened {
-            session_id: tunnel_session_id,
-            transport: negotiated_transport,
-            dc_pool_size: 8,
-            sctp_rwnd_bytes: 8 * 1024 * 1024,
-            ice_servers: quic_ice_servers,
-            quic_auth_token,
-            open_nonce,
-        },
-    )
+    orig.reply(ServerMsg::TunnelOpened {
+        session_id: tunnel_session_id,
+        transport: negotiated_transport,
+        dc_pool_size: 8,
+        sctp_rwnd_bytes: 8 * 1024 * 1024,
+        ice_servers: quic_ice_servers,
+        quic_auth_token,
+        open_nonce,
+    })
     .await;
 
     Some(new_session)
@@ -1186,30 +1284,24 @@ async fn handle_forward_request(
 ) {
     let Some(s) = session else {
         // No prior TunnelOpen — client is using the wire wrong.
-        send_msg(
-            &orig.outbound_tx,
-            forward_reject_msg(
-                proto,
-                request_session_id,
-                flow_id,
-                RejectKind::AgentError,
-                REJECT_REASON_NO_SESSION.into(),
-            ),
-        )
+        orig.reply(forward_reject_msg(
+            proto,
+            request_session_id,
+            flow_id,
+            RejectKind::AgentError,
+            REJECT_REASON_NO_SESSION.into(),
+        ))
         .await;
         return;
     };
     if s.tunnel_session_id != request_session_id {
-        send_msg(
-            &orig.outbound_tx,
-            forward_reject_msg(
-                proto,
-                request_session_id,
-                flow_id,
-                RejectKind::AgentError,
-                REJECT_REASON_SESSION_MISMATCH.into(),
-            ),
-        )
+        orig.reply(forward_reject_msg(
+            proto,
+            request_session_id,
+            flow_id,
+            RejectKind::AgentError,
+            REJECT_REASON_SESSION_MISMATCH.into(),
+        ))
         .await;
         return;
     }
@@ -1230,16 +1322,13 @@ async fn handle_forward_request(
                 "device row vanished",
             )
             .await;
-            send_msg(
-                &orig.outbound_tx,
-                forward_reject_msg(
-                    proto,
-                    request_session_id,
-                    flow_id,
-                    RejectKind::AgentError,
-                    "device row vanished".into(),
-                ),
-            )
+            orig.reply(forward_reject_msg(
+                proto,
+                request_session_id,
+                flow_id,
+                RejectKind::AgentError,
+                "device row vanished".into(),
+            ))
             .await;
             return;
         }
@@ -1349,16 +1438,13 @@ async fn handle_forward_request(
                         &format!("device unreachable: {e}"),
                     )
                     .await;
-                    send_msg(
-                        &orig.outbound_tx,
-                        forward_reject_msg(
-                            proto,
-                            request_session_id,
-                            flow_id,
-                            RejectKind::AgentError,
-                            format!("device unreachable: {e}"),
-                        ),
-                    )
+                    orig.reply(forward_reject_msg(
+                        proto,
+                        request_session_id,
+                        flow_id,
+                        RejectKind::AgentError,
+                        format!("device unreachable: {e}"),
+                    ))
                     .await;
                 }
             }
@@ -1366,10 +1452,13 @@ async fn handle_forward_request(
         GateResult::Reject { kind, reason } => {
             info!(origin = %orig.log_id(), %flow_id, %dst_host, %dst_port, ?proto, ?kind, %reason, "forward rejected");
             audit_tcp_reject(state, s, orig, flow_id, dst_host, dst_port, kind, &reason).await;
-            send_msg(
-                &orig.outbound_tx,
-                forward_reject_msg(proto, request_session_id, flow_id, kind, reason),
-            )
+            orig.reply(forward_reject_msg(
+                proto,
+                request_session_id,
+                flow_id,
+                kind,
+                reason,
+            ))
             .await;
         }
     }
@@ -1487,34 +1576,51 @@ async fn audit_peer_close(state: &NetworkState, session: &TunnelSession, orig: &
         .await;
 }
 
+/// The end of a session a tunnel client's socket held: its exit is told the
+/// session ended, with `reason` (not told without one), the session leaves the
+/// session map and the by-exit index, and its close is audited. The close arm,
+/// a new open (for the session it replaces) and the socket's teardown each end
+/// a session through here.
+async fn end_session(
+    state: &NetworkState,
+    orig: &Originator,
+    ended: Held,
+    reason: Option<CloseReason>,
+) {
+    if let Some((exit, msg)) = ended.terminate(orig, reason) {
+        let _ = state.fleet.rc_hub.send_to_agent(exit, msg);
+    }
+    let s = ended.session;
+    state.tunnel_clients_by_session.remove(&s.tunnel_session_id);
+    unindex_session_target(
+        &state.tunnel_sessions_by_target_agent,
+        s.agent_id,
+        s.tunnel_session_id,
+    );
+    audit_peer_close(state, &s, orig).await;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Wire helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Push `msg` onto the per-connection outbound channel. The pump task
-/// serialises + writes to the socket. A closed channel means the
-/// socket has gone away or the pump exited — log + drop.
+/// Push `msg` onto the per-connection outbound channel. The socket's
+/// writer (a tunnel client's write side, an agent socket's pump)
+/// serialises + writes it. A closed channel means the socket has gone
+/// away or its writer exited — log + drop.
 async fn send_msg(outbound: &mpsc::Sender<ServerMsg>, msg: ServerMsg) {
     if let Err(e) = outbound.send(msg).await {
         debug!(%e, "outbound channel closed; dropping ServerMsg");
     }
 }
 
-async fn send_error(
-    outbound: &mpsc::Sender<ServerMsg>,
-    session_id: Option<ObjectId>,
-    code: &str,
-    message: &str,
-) {
-    send_msg(
-        outbound,
-        ServerMsg::Error {
-            session_id,
-            code: code.into(),
-            message: message.into(),
-            open_nonce: None,
-        },
-    )
+async fn send_error(orig: &Originator, session_id: Option<ObjectId>, code: &str, message: &str) {
+    orig.reply(ServerMsg::Error {
+        session_id,
+        code: code.into(),
+        message: message.into(),
+        open_nonce: None,
+    })
     .await;
 }
 
@@ -1755,19 +1861,26 @@ async fn audit_tcp_close(
 // Revocation re-check (lifted from T1 stub, now sends typed ServerMsg)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The tunnel-client connection loop's end signal: the server ends this
-/// connection itself. Sets `orig.server_ended`, so the client's ack and the
-/// teardown also ask the exit to close, and returns the terminate the
-/// session's exit gets at once: where to send it and the frame. `None` when
-/// the connection holds no session.
-fn exit_end(orig: &Originator, session: Option<&TunnelSession>) -> Option<(ObjectId, ServerMsg)> {
+/// The tunnel-client connection's end signal: the server ends this connection
+/// itself. Sets `orig.server_ended`, so the client's ack and the teardown also
+/// ask the exit to close, and returns the terminate the held session's exit
+/// gets at once: where to send it and the frame. `None` when the connection
+/// holds no session, and when its exit has been told: the connection loop's
+/// end-signal arm calls it, and so does the check's end ([`end_socket`]), and
+/// the exit is told once, by whichever gets there first. Nothing tells it
+/// again for that session ([`Held::terminate`]).
+fn exit_end(orig: &Originator, held: &HeldSession) -> Option<(ObjectId, ServerMsg)> {
     orig.server_ended.set();
-    session.map(|s| {
-        (
-            s.agent_id,
-            orig.exit_terminate(s.tunnel_session_id, CloseReason::ServerTerminated),
-        )
-    })
+    let mut guard = held.lock();
+    let held = guard.as_mut().filter(|held| !held.told)?;
+    held.told = true;
+    Some((
+        held.session.agent_id,
+        orig.exit_terminate(
+            held.session.tunnel_session_id,
+            CloseReason::ServerTerminated,
+        ),
+    ))
 }
 
 /// The check's half of the end signal. Sets `server_ended` first, so the
@@ -1796,12 +1909,12 @@ async fn signal_end(
 /// tombstone is an answer), with the generation the socket was admitted at.
 /// One rule answers every path that asks whether a tunnel client may act, as
 /// step 3b of [`handle_tunnel_open`] does for an agent origin.
-/// - the rule refuses: `origin_revoked` and the rule's reason. The code names a
-///   revocation, as `rc:tunnel.revoked` does, so a client that sorts open
-///   errors reads it as permanent (`roomlerd`'s `permanent_session_error`
-///   stops on an error that names `revoked`).
-/// - the row cannot be read: `origin_lookup_failed`, which names none, so the
-///   open is retried: a database wobble never ends a healthy client's route.
+/// - the rule refuses: `origin_revoked` and the rule's reason. The clients'
+///   classifier, `tunnel_core::refusal::refused_for_good`, reads that code as
+///   it reads `rc:tunnel.revoked`, a refusal that cannot heal, comparing the
+///   code with `==`, never an error's text.
+/// - the row cannot be read: `origin_lookup_failed`, which the classifier does not
+///   name, so the open is retried: a database wobble never ends a healthy client's route.
 async fn open_refusal(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -1832,39 +1945,212 @@ async fn open_refusal(
     }
 }
 
-/// #4571 — the server's keepalive Ping on a tunnel client's socket, from the
-/// write side as the DERP socket's write task sends its own (`derp.rs`):
-/// through the socket's one sink, which the pump and the 60 s check also write
-/// through. A Ping that cannot be written, to a client that has gone silent,
-/// holds this task and the sink but never the read loop, whose deadline then
-/// ends the socket. A client answers each Ping while it reads (tungstenite
-/// does it), so every released `roomler` stays inside that deadline.
-fn spawn_keepalive(
-    socket_tx: Arc<Mutex<SplitSink<WebSocket, Message>>>,
-    every: Duration,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(every);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // The first tick is now: the first Ping goes one period in.
-        tick.tick().await;
-        loop {
-            tick.tick().await;
-            let mut sink = socket_tx.lock().await;
-            if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
-                return;
-            }
+/// #4639 — step 3b of [`handle_tunnel_open`]: the answer to an `rc:tunnel.open`
+/// that a device sends over its own agent socket, as [`open_refusal`] is to a
+/// tunnel client's: `Some((code, message))` for the `rc:error` that refuses it,
+/// `None` to go on. The device's row is read for this open, deleted or not
+/// (`find_by_id`: a tombstone is an answer), and judged by fleet's one rule for
+/// a device, [`refusal_reason`](roomler_ai_mod_fleet::auth_agent::refusal_reason),
+/// which reads the deletion before the status.
+/// - the rule refuses: `origin_revoked` and the rule's reason, the code a refused
+///   tunnel client's open gets, which every client reads as a refusal that cannot
+///   heal (`tunnel_core::refusal::refused_for_good`).
+/// - the row cannot be read, a missing one included: `origin_lookup_failed`,
+///   which every client retries, so a database wobble never ends a healthy
+///   device's route. A row that is gone is a removed temporary device's: its
+///   removal deletes the row outright.
+async fn agent_origin_refusal(
+    state: &NetworkState,
+    origin_id: ObjectId,
+) -> Option<(&'static str, String)> {
+    match state.fleet.agents.base.find_by_id(origin_id).await {
+        Ok(origin) => {
+            let reason = roomler_ai_mod_fleet::auth_agent::refusal_reason(&origin)?;
+            info!(origin = %origin_id, reason, "tunnel open refused: the originating device's row refuses it");
+            Some(("origin_revoked", reason.to_string()))
         }
-    })
+        Err(e) => {
+            warn!(origin = %origin_id, %e, "tunnel open refused: the originating device's row could not be read");
+            Some((
+                "origin_lookup_failed",
+                "originating device could not be read; retry the open".to_string(),
+            ))
+        }
+    }
+}
+
+/// Why a tunnel client's write side ended.
+#[derive(Debug, PartialEq, Eq)]
+enum WriteEnd {
+    /// A write failed, or did not complete within the send deadline
+    /// (`timed_out`): a lost link.
+    Lost { timed_out: bool },
+    /// The server's end: what was queued and the close were written, or one of
+    /// those writes failed or ran out of time, and the rest were not made.
+    Closed,
+    /// Nothing can be queued any more: every sender has gone.
+    QueueClosed,
+}
+
+/// #4649 — the one writer of a tunnel client's socket, which owns the sink. It
+/// writes the queue's frames in order; #4571's keepalive Ping every
+/// `ping_every`, as the DERP socket's write task sends its own (`derp.rs`);
+/// and, on the server's end ([`WriteSide::end`]), what is queued and then the
+/// close. Each write completes within `deadline`, or the writer ends with
+/// [`WriteEnd::Lost`] and the connection loop, which selects on this task,
+/// ends the socket as a lost link. A client answers each Ping while it reads
+/// (tungstenite does it), so every released `roomler` stays inside the
+/// receive deadline.
+async fn write_side<S>(
+    mut sink: S,
+    mut queue: mpsc::Receiver<ServerMsg>,
+    mut end: mpsc::Receiver<oneshot::Sender<()>>,
+    ping_every: Duration,
+    deadline: Duration,
+) -> WriteEnd
+where
+    S: Sink<Message> + Unpin,
+{
+    let mut tick = tokio::time::interval(ping_every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick is now: the first Ping goes one period in.
+    tick.tick().await;
+    loop {
+        let frame = tokio::select! {
+            biased;
+            Some(done) = end.recv() => {
+                // The queue in order until it reads empty, then the close: what
+                // was queued before `rc:tunnel.revoked`, the revoked frame, then
+                // whatever another producer queued behind it by then. A failed
+                // write stops the drain, and no close follows it.
+                let mut written = true;
+                while written {
+                    let Ok(msg) = queue.try_recv() else { break };
+                    if let Some(frame) = text_frame(&msg) {
+                        written = write(&mut sink, frame, deadline).await.is_ok();
+                    }
+                }
+                if written {
+                    let _ = tokio::time::timeout(deadline, sink.close()).await;
+                }
+                let _ = done.send(());
+                return WriteEnd::Closed;
+            }
+            _ = tick.tick() => Message::Ping(Vec::new().into()),
+            msg = queue.recv() => match msg {
+                Some(msg) => match text_frame(&msg) {
+                    Some(frame) => frame,
+                    None => continue,
+                },
+                None => return WriteEnd::QueueClosed,
+            },
+        };
+        if let Err(lost) = write(&mut sink, frame, deadline).await {
+            return lost;
+        }
+    }
+}
+
+/// One frame onto the sink, within `deadline`: [`WriteEnd::Lost`] for a write
+/// that failed or did not complete in time.
+async fn write<S>(sink: &mut S, frame: Message, deadline: Duration) -> Result<(), WriteEnd>
+where
+    S: Sink<Message> + Unpin,
+{
+    match tokio::time::timeout(deadline, sink.send(frame)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(WriteEnd::Lost { timed_out: false }),
+        Err(_) => Err(WriteEnd::Lost { timed_out: true }),
+    }
+}
+
+/// `msg` as the text frame the socket carries; `None`, logged, for one that
+/// does not serialise, as the fleet pump skips it.
+fn text_frame(msg: &ServerMsg) -> Option<Message> {
+    match serde_json::to_string(msg) {
+        Ok(json) => Some(Message::text(json)),
+        Err(e) => {
+            warn!(%e, "serializing ServerMsg failed");
+            None
+        }
+    }
+}
+
+/// #4649 — what the server's end holds of a tunnel client's write side.
+#[derive(Clone)]
+struct WriteSide {
+    /// The end request: the write side sends what is queued, then the close,
+    /// and answers.
+    end: mpsc::Sender<oneshot::Sender<()>>,
+    abort: tokio::task::AbortHandle,
+}
+
+impl WriteSide {
+    /// The server's end of the socket's write side. `revoked` is queued behind what
+    /// is queued, and then the end request is sent: the write side writes the queue
+    /// in order until it reads empty, and then the close. So `revoked` follows every
+    /// frame queued before it, and a frame another producer queues behind it before
+    /// the queue reads empty follows it. A keepalive Ping can go out until the end
+    /// request is taken, never after. All of it is given `within`; the write side is
+    /// then ended.
+    async fn end(&self, queue: &mpsc::Sender<ServerMsg>, revoked: ServerMsg, within: Duration) {
+        let (done, written) = oneshot::channel();
+        let sent = async {
+            if queue.send(revoked).await.is_ok() && self.end.send(done).await.is_ok() {
+                let _ = written.await;
+            }
+        };
+        if tokio::time::timeout(within, sent).await.is_err() {
+            debug!(
+                within_s = within.as_secs(),
+                "tunnel-client WS end reached its bound; the write side is ended"
+            );
+        }
+        self.abort.abort();
+    }
+}
+
+/// #4649 — the server's end of a tunnel client's socket, as its 60 s check
+/// starts it on a refusal. It completes in bounded time:
+/// 1. the connection loop tells the held session's exit, if it answers within
+///    `told_within` ([`signal_end`]); otherwise this tells it, through
+///    `tell_exit`. [`exit_end`] tells it once, whoever gets there first;
+/// 2. the write side writes `revoked` behind what was queued before it, then any
+///    frame queued behind it before the queue reads empty, then the close, within
+///    `close_within` ([`WriteSide::end`]), and is then ended.
+///
+/// The loop, which selects on the write side, then ends the socket through
+/// its teardown, which drops the connection. Worst case, `told_within` +
+/// `close_within` (10 s) from the refusal to the write side's end: each step
+/// has its own bound.
+#[allow(clippy::too_many_arguments)]
+async fn end_socket(
+    orig: &Originator,
+    held: &HeldSession,
+    end_tx: &mpsc::Sender<oneshot::Sender<()>>,
+    write: &WriteSide,
+    revoked: ServerMsg,
+    tell_exit: impl Fn(ObjectId, ServerMsg),
+    told_within: Duration,
+    close_within: Duration,
+) {
+    // The connection loop tells the session's exit first; past
+    // `told_within`, the end tells it.
+    signal_end(&orig.server_ended, end_tx, told_within).await;
+    if let Some((exit, msg)) = exit_end(orig, held) {
+        info!(origin = %orig.log_id(), %exit, "tunnel-client connection ends; the session's exit closes its connection");
+        tell_exit(exit, msg);
+    }
+    write.end(&orig.outbound_tx, revoked, close_within).await;
 }
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_revocation_check(
     state: NetworkState,
-    socket_tx: Arc<Mutex<SplitSink<WebSocket, Message>>>,
-    outbound_tx: mpsc::Sender<ServerMsg>,
+    orig: Originator,
+    held: HeldSession,
+    write: WriteSide,
     end_tx: mpsc::Sender<oneshot::Sender<()>>,
-    server_ended: roomler_core::ServerEnded,
     tunnel_client_id: ObjectId,
     tenant_id: ObjectId,
     admitted_gen: u32,
@@ -1901,20 +2187,23 @@ fn spawn_revocation_check(
                 }
                 Ok(Some(refusal)) => {
                     info!(%tunnel_client_id, reason = refusal.reason(), "tunnel-client revoked mid-session; closing WS");
-                    // The connection loop tells the session's exit first.
-                    signal_end(&server_ended, &end_tx, END_TOLD_WITHIN).await;
-                    send_msg(
-                        &outbound_tx,
-                        ServerMsg::TunnelRevoked {
-                            reason: refusal.reason().into(),
-                        },
+                    let revoked = ServerMsg::TunnelRevoked {
+                        reason: refusal.reason().into(),
+                    };
+                    let tell_exit = |exit, msg| {
+                        let _ = state.fleet.rc_hub.send_to_agent(exit, msg);
+                    };
+                    end_socket(
+                        &orig,
+                        &held,
+                        &end_tx,
+                        &write,
+                        revoked,
+                        tell_exit,
+                        END_TOLD_WITHIN,
+                        END_CLOSE_WITHIN,
                     )
                     .await;
-                    // Give the pump a moment to flush the revocation
-                    // message before slamming the socket shut.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    let mut guard = socket_tx.lock().await;
-                    let _ = guard.close().await;
                     return;
                 }
                 Err(e) => {
@@ -2476,12 +2765,18 @@ pub fn ws_upgrade_tunnel_client(
         // three apply one rule, `tunnel_admission::refusal`, as the client's
         // HTTP routes do (`routes::tunnel::accepted_tunnel_client`).
         //
-        // ANY, deliberately (#1829): the tombstone is what this read is FOR
-        // — `deleted_at` below selects the typed `rc:tunnel.revoked` goodbye
-        // (close 4003, "re-enrol to revive") the CLI logs and stops on. A
+        // ANY, deliberately (#1829): the tombstone is what this read is FOR.
+        // A deleted row is refused below as every row the rule refuses is,
+        // with the typed `rc:tunnel.revoked` goodbye before close 4003, and
+        // the commands that hold this socket, `roomler forward` and `roomler
+        // socks5` (with `--agent` or as the mesh), stop on it with exit 7. A
         // LIVE lookup would turn a removal into the `Err` arm's frameless
-        // `return`, and the CLI would reconnect forever against what reads
-        // as a network fault.
+        // `return`, which they retry as a lost link, forever. A daemon route
+        // never holds this socket: it rides its device's agent socket, its
+        // open is answered from the device's own row (step 3b of
+        // `handle_tunnel_open`), and a flow refused there `origin_revoked`
+        // stops and starts again at the daemon's next control socket the
+        // server accepts.
         let client = match state
             .tunnel_clients
             .find_any_in_tenant(tenant_id, tunnel_client_id)
@@ -2560,6 +2855,7 @@ mod tests {
             dialed_tid: None,
             conn_established_ms: 0,
             server_ended: roomler_core::ServerEnded::default(),
+            reply_deadline: None,
         }
     }
 
@@ -2613,8 +2909,10 @@ mod tests {
         let orig = originator();
         let exit = ObjectId::new();
         let s = quic_session(exit);
+        let held = HeldSession::default();
+        held.hold(Some(s.clone()));
 
-        let (to, msg) = exit_end(&orig, Some(&s)).expect("the session's exit is told");
+        let (to, msg) = exit_end(&orig, &held).expect("the session's exit is told");
 
         assert_eq!(to, exit, "the terminate goes to the session's exit");
         assert_eq!(
@@ -2638,7 +2936,7 @@ mod tests {
 
     #[test]
     fn the_end_signal_without_a_session_tells_no_exit() {
-        assert!(exit_end(&originator(), None).is_none());
+        assert!(exit_end(&originator(), &HeldSession::default()).is_none());
     }
 
     #[tokio::test]
@@ -2732,6 +3030,368 @@ mod tests {
         assert_eq!(
             keepalive(&rc),
             (Duration::from_millis(400), Duration::from_millis(1200))
+        );
+    }
+
+    // ─── #4649: the send deadline, the bounded end, the session a socket holds ──
+
+    /// The send deadline and the end's bounds the cells below run.
+    const BOUND: Duration = Duration::from_millis(200);
+    /// What a cell allows the runtime on top of a bound.
+    const SLACK: Duration = Duration::from_secs(1);
+    /// Longer than any cell waits.
+    const WAIT: Duration = Duration::from_secs(5);
+    /// A keepalive period no cell reaches.
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// A sink whose writes never complete.
+    struct NeverWrites;
+
+    impl Sink<Message> for NeverWrites {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _: Message) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// A reply the loop sends, numbered.
+    fn reply_n(n: usize) -> ServerMsg {
+        ServerMsg::Error {
+            session_id: None,
+            code: "bad_request".into(),
+            message: format!("reply {n}"),
+            open_nonce: None,
+        }
+    }
+
+    fn revoked() -> ServerMsg {
+        ServerMsg::TunnelRevoked {
+            reason: "revoked".into(),
+        }
+    }
+
+    /// A deployment gives each write 30 s; only a test's deadline replaces it.
+    #[test]
+    fn a_deployment_gives_each_write_30_s() {
+        let mut rc = roomler_ai_config::RcSettings::default();
+        assert_eq!(send_deadline(&rc), Duration::from_secs(30));
+        rc.tunnel_send_deadline = Some(Duration::from_millis(250));
+        assert_eq!(send_deadline(&rc), Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn a_write_that_does_not_complete_within_the_deadline_ends_the_socket() {
+        let (queue_tx, queue) = mpsc::channel(4);
+        let (_end_tx, end) = mpsc::channel(1);
+        let started = tokio::time::Instant::now();
+        let writer = tokio::spawn(write_side(NeverWrites, queue, end, HOUR, BOUND));
+        queue_tx.try_send(reply_n(0)).unwrap();
+
+        let ended = tokio::time::timeout(BOUND + SLACK, writer)
+            .await
+            .expect("the write side ends within the deadline")
+            .unwrap();
+
+        assert_eq!(ended, WriteEnd::Lost { timed_out: true });
+        assert!(started.elapsed() >= BOUND, "the write had its deadline");
+    }
+
+    #[tokio::test]
+    async fn a_ping_that_does_not_complete_within_the_deadline_ends_the_socket() {
+        let (_queue_tx, queue) = mpsc::channel::<ServerMsg>(4);
+        let (_end_tx, end) = mpsc::channel(1);
+        let started = tokio::time::Instant::now();
+
+        let ended = tokio::time::timeout(
+            2 * BOUND + SLACK,
+            write_side(NeverWrites, queue, end, BOUND, BOUND),
+        )
+        .await
+        .expect("the write side ends within the period and the deadline");
+
+        assert_eq!(ended, WriteEnd::Lost { timed_out: true });
+        assert!(
+            started.elapsed() >= 2 * BOUND,
+            "the Ping goes one period in and has its deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_cannot_be_queued_within_the_deadline_ends_the_socket() {
+        // A queue of one, and a write side whose write never completes: it
+        // takes the first frame and holds it, and the second fills the queue.
+        let (queue_tx, queue) = mpsc::channel(1);
+        let (_end_tx, end) = mpsc::channel(1);
+        let writer = tokio::spawn(write_side(NeverWrites, queue, end, HOUR, 4 * WAIT));
+        queue_tx.try_send(reply_n(0)).unwrap();
+        tokio::time::timeout(WAIT, async {
+            while queue_tx.capacity() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the write side takes the first frame");
+        queue_tx.try_send(reply_n(1)).unwrap();
+        let orig = Originator {
+            outbound_tx: queue_tx.clone(),
+            reply_deadline: Some(ReplyDeadline {
+                within: BOUND,
+                write_side: writer.abort_handle(),
+            }),
+            ..originator()
+        };
+
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(BOUND + SLACK, orig.reply(reply_n(2)))
+            .await
+            .expect("the reply returns to the loop within the deadline");
+        assert!(started.elapsed() >= BOUND, "the reply waited for room");
+
+        let ended = tokio::time::timeout(WAIT, writer)
+            .await
+            .expect("the reply ends the write side");
+        assert!(
+            ended.as_ref().is_err_and(|e| e.is_cancelled()),
+            "the socket ends as a lost link: {ended:?}"
+        );
+        // The loop runs on: its next reply returns at once.
+        tokio::time::timeout(BOUND, orig.reply(reply_n(3)))
+            .await
+            .expect("a reply on an ended socket returns at once");
+    }
+
+    /// A healthy client: it reads, so every write completes. The write side
+    /// runs past six deadlines, writes every frame in order and a Ping each
+    /// period, and ends only when the queue does.
+    #[tokio::test]
+    async fn a_write_side_whose_client_reads_is_never_ended_early() {
+        let (sink, read) = futures::channel::mpsc::unbounded::<Message>();
+        let (queue_tx, queue) = mpsc::channel(8);
+        let (_end_tx, end) = mpsc::channel(1);
+        let writer = tokio::spawn(write_side(sink, queue, end, BOUND / 2, BOUND));
+        let mut sent = Vec::new();
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < 6 * BOUND {
+            let msg = reply_n(sent.len());
+            sent.push(serde_json::to_string(&msg).unwrap());
+            queue_tx
+                .send(msg)
+                .await
+                .expect("the write side takes every frame");
+            tokio::time::sleep(BOUND / 10).await;
+        }
+        assert!(
+            !writer.is_finished(),
+            "a write side whose client reads ran past six deadlines"
+        );
+        drop(queue_tx);
+
+        let ended = tokio::time::timeout(WAIT, writer)
+            .await
+            .expect("the write side ends with its queue")
+            .unwrap();
+        assert_eq!(ended, WriteEnd::QueueClosed);
+        let written: Vec<Message> = read.collect().await;
+        let texts: Vec<String> = written
+            .iter()
+            .filter_map(|m| match m {
+                Message::Text(t) => Some(t.as_str().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, sent, "every frame is written, in order");
+        let pings = written
+            .iter()
+            .filter(|m| matches!(m, Message::Ping(_)))
+            .count();
+        assert!(pings >= 6, "a Ping each period: {pings}");
+    }
+
+    /// The server's end, with a write side whose writes never complete and a
+    /// connection loop that never answers: the end completes within its two
+    /// bounds, tells the session's exit itself, once, and ends the write side.
+    #[tokio::test]
+    async fn the_servers_end_completes_within_its_bound_and_tells_the_exit_once() {
+        let (queue_tx, queue) = mpsc::channel(4);
+        let (end_write_tx, end_write) = mpsc::channel(1);
+        let writer = tokio::spawn(write_side(NeverWrites, queue, end_write, HOUR, 4 * WAIT));
+        let write = WriteSide {
+            end: end_write_tx,
+            abort: writer.abort_handle(),
+        };
+        let orig = Originator {
+            outbound_tx: queue_tx,
+            ..originator()
+        };
+        let exit = ObjectId::new();
+        let s = quic_session(exit);
+        let held = HeldSession::default();
+        held.hold(Some(s.clone()));
+        let (end_tx, _loop_never_answers) = mpsc::channel(1);
+        let told = std::sync::Mutex::new(Vec::new());
+
+        tokio::time::timeout(
+            2 * BOUND + SLACK,
+            end_socket(
+                &orig,
+                &held,
+                &end_tx,
+                &write,
+                revoked(),
+                |to, msg| told.lock().unwrap().push((to, msg)),
+                BOUND,
+                BOUND,
+            ),
+        )
+        .await
+        .expect("the end completes within its bounds");
+
+        let told = told.into_inner().unwrap();
+        assert_eq!(told.len(), 1, "the exit is told once: {told:?}");
+        let (to, msg) = told.into_iter().next().unwrap();
+        assert_eq!(to, exit, "the terminate goes to the session's exit");
+        assert_eq!(
+            terminate_fields(msg),
+            (s.tunnel_session_id, CloseReason::ServerTerminated, true),
+            "the end's terminate asks the exit to close"
+        );
+        let ended = tokio::time::timeout(WAIT, writer)
+            .await
+            .expect("the end ends the write side");
+        assert!(ended.is_err_and(|e| e.is_cancelled()));
+        assert!(
+            exit_end(&orig, &held).is_none(),
+            "the loop's arm, after the end, tells the exit nothing more"
+        );
+    }
+
+    /// The server's end, with a loop that answers: the loop's arm tells the
+    /// exit, the end tells it nothing more, and a client that reads is sent
+    /// `rc:tunnel.revoked`, then the close.
+    #[tokio::test]
+    async fn the_servers_end_tells_the_exit_once_when_the_loop_has_told_it() {
+        let (sink, read) = futures::channel::mpsc::unbounded::<Message>();
+        let (queue_tx, queue) = mpsc::channel(4);
+        let (end_write_tx, end_write) = mpsc::channel(1);
+        let writer = tokio::spawn(write_side(sink, queue, end_write, HOUR, BOUND));
+        let write = WriteSide {
+            end: end_write_tx,
+            abort: writer.abort_handle(),
+        };
+        let orig = Originator {
+            outbound_tx: queue_tx,
+            ..originator()
+        };
+        let held = HeldSession::default();
+        held.hold(Some(quic_session(ObjectId::new())));
+        let (end_tx, mut end_rx) = mpsc::channel::<oneshot::Sender<()>>(1);
+        let connection_loop = {
+            let (orig, held) = (orig.clone(), held.clone());
+            tokio::spawn(async move {
+                let told = end_rx.recv().await.expect("the loop gets the signal");
+                let terminate = exit_end(&orig, &held);
+                let _ = told.send(());
+                terminate
+            })
+        };
+        let told = std::sync::Mutex::new(Vec::new());
+
+        tokio::time::timeout(
+            2 * BOUND + SLACK,
+            end_socket(
+                &orig,
+                &held,
+                &end_tx,
+                &write,
+                revoked(),
+                |to, msg| told.lock().unwrap().push((to, msg)),
+                BOUND,
+                BOUND,
+            ),
+        )
+        .await
+        .expect("the end completes within its bounds");
+
+        assert!(
+            connection_loop.await.unwrap().is_some(),
+            "the loop's arm tells the exit"
+        );
+        assert!(
+            told.lock().unwrap().is_empty(),
+            "the end tells it nothing more"
+        );
+        let ended = tokio::time::timeout(WAIT, writer).await.unwrap().unwrap();
+        assert_eq!(ended, WriteEnd::Closed);
+        let written: Vec<Message> = read.collect().await;
+        assert_eq!(
+            written,
+            vec![Message::text(serde_json::to_string(&revoked()).unwrap())],
+            "the client is sent rc:tunnel.revoked, and the close ends what it reads"
+        );
+    }
+
+    /// Whoever ends the held session, its exit is told once: the socket's own
+    /// close or teardown tells it, unmarked; after the server's end, which
+    /// tells it, nothing tells it again.
+    #[test]
+    fn the_exit_of_a_held_session_is_told_once() {
+        let orig = originator();
+        let s = quic_session(ObjectId::new());
+        let held = HeldSession::default();
+
+        held.hold(Some(s.clone()));
+        let ended = held.take().expect("the socket holds the session");
+        assert!(held.current().is_none(), "an ended session is not held");
+        let (to, msg) = ended
+            .terminate(&orig, Some(CloseReason::ClientShutdown))
+            .expect("the exit is told the session ended");
+        assert_eq!(to, s.agent_id);
+        assert_eq!(
+            terminate_fields(msg),
+            (s.tunnel_session_id, CloseReason::ClientShutdown, false)
+        );
+        assert!(
+            ended.terminate(&orig, None).is_none(),
+            "a close that names another session tells no exit"
+        );
+
+        held.hold(Some(s.clone()));
+        assert!(
+            exit_end(&orig, &held).is_some(),
+            "the server's end tells it"
+        );
+        assert!(
+            exit_end(&orig, &held).is_none(),
+            "a second end tells it nothing more"
+        );
+        let ended = held.take().expect("the end leaves the session held");
+        assert!(
+            ended
+                .terminate(&orig, Some(CloseReason::ClientShutdown))
+                .is_none(),
+            "the teardown after the end tells it nothing more"
         );
     }
 
@@ -2925,10 +3585,10 @@ mod tests {
     /// lines). The tunnel client prints an open error as `{code}: {message}`
     /// and the tunnel audit stores a forward's reject reason, so each names
     /// the device, never an "agent"; the codes are wire names and stay. The
-    /// daemon's supervisor reads an open error by its code (`cross_tenant`),
-    /// and a forward's reason must never read as the client's session-death
-    /// signal (`is_session_gone_reject`). `roomler ssh` and the web app print
-    /// the SSH route's refusals.
+    /// clients' classifier reads an open error by its code (`origin_revoked`,
+    /// `cross_tenant`), and a forward's reason must never read as the client's
+    /// session-death signal (`is_session_gone_reject`). `roomler ssh` and the web
+    /// app print the SSH route's refusals.
     #[test]
     fn network_refusals_say_device_not_agent() {
         use roomler_ai_remote_control::signaling::{
@@ -2946,7 +3606,7 @@ mod tests {
                     "\"device belongs to a different tenant\"",
                     "\"device is quarantined or deleted\"",
                     "\"device is homed on another pod; re-dial and retry\"",
-                    "\"originating device is quarantined or deleted\"",
+                    "\"originating device could not be read; retry the open\"",
                     "\"device row vanished\"",
                     "\"device unreachable: {e}\"",
                 ],

@@ -1765,6 +1765,7 @@ mod tests {
                 is_keyframe: key,
                 duration_us: 33_333,
                 qp: None,
+                discardable: false,
             };
             Ok(if key {
                 vec![packet(30), packet(5_000)]
