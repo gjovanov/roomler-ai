@@ -39,6 +39,11 @@
 //!   rule's reason and closed within one period, and a socket the rule admits
 //!   is still served once its check has run.
 //!
+//! * `a_tunnel_clients_open_asks_the_admission_rule` (#4574) — each
+//!   `rc:tunnel.open` asks the same rule, with the generation the socket was
+//!   admitted at: an open the rule refuses is answered `rc:error` with code
+//!   `origin_revoked` and the rule's reason, and a socket the rule admits opens.
+//!
 //! * `agent_originates_tunnel_authorized_and_relayed_to_target` (P3b-2)
 //!   — an agent drives the tunnel-CLIENT role over its own agent WS
 //!   (`Principal::Agent`), opens a tunnel to another agent, and the
@@ -51,6 +56,11 @@
 //!   exit, carries `close_connection: false`; once the server ends the
 //!   originating agent (its device removed), the teardown's terminate carries
 //!   `close_connection: true`.
+//!
+//! * `the_exits_frames_reach_its_sessions_client_and_again_after_it_reconnects`
+//!   (#4608) — one frame of each kind the server relays from a session's exit
+//!   reaches the session's client, and again from the exit's next control
+//!   socket after it reconnects within `rc.tunnel_grace_secs`.
 //!
 //! * `agent_tunnel_open_cross_tenant_rejected` (P3b-2) — the cross-tenant
 //!   wall holds for an agent origin (a tenant-1 agent must not open a
@@ -508,7 +518,7 @@ async fn enroll_tunnel_client(
 }
 
 /// [`enroll_tunnel_client`], with the client's token: `(id, token)`.
-async fn enroll_tunnel_client_with_token(
+pub(crate) async fn enroll_tunnel_client_with_token(
     app: &TestApp,
     seeded: &crate::fixtures::seed::SeededTenant,
     machine_id: &str,
@@ -760,7 +770,7 @@ async fn a_live_tunnel_client_whose_deleted_at_field_is_absent_is_still_live() {
 }
 
 /// The tunnel client's row, deleted or not.
-async fn tunnel_client_row(
+pub(crate) async fn tunnel_client_row(
     app: &TestApp,
     tid: bson::oid::ObjectId,
     cid: bson::oid::ObjectId,
@@ -968,6 +978,148 @@ async fn the_check_closes_a_socket_the_rule_refuses_within_one_period() {
         let told = told.unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(told, want.reason(), "{name}: the rule's reason");
     }
+}
+
+/// The answer an `rc:tunnel.open` gets on `ws`: the first `rc:tunnel.opened`
+/// or `rc:error` within 5 s, or `null` when neither comes.
+async fn open_answer(ws: &mut TunnelWs) -> Value {
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout_at(until, ws.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+                if v["t"] == "rc:tunnel.opened" || v["t"] == "rc:error" {
+                    return v;
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => return Value::Null,
+        }
+    }
+}
+
+/// #4574 — each `rc:tunnel.open` a tunnel client sends asks the admission
+/// rule, `tunnel_admission::refusal`, with the generation its socket was
+/// admitted at. One socket per refusal the rule gives, each named by its
+/// refusal: the socket is open and served, its row is changed so that the rule
+/// gives it (the generation's row stays live), and the open it sends at once
+/// is answered `rc:error` with code `origin_revoked` and the rule's reason. A
+/// socket whose row the rule admits opens.
+#[tokio::test]
+async fn a_tunnel_clients_open_asks_the_admission_rule() {
+    use crate::tunnel_policy_permission_tests::assert_no_problems;
+    use bson::{doc, oid::ObjectId};
+    use roomler_ai_mod_network::tunnel_admission::{Refusal, refusal};
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("tunnel-open-rule").await;
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let network = app.state.network();
+    let clients = app.db.collection::<bson::Document>("tunnel_clients");
+    // `rc.token_generation_check`, on in every test app.
+    let enforced = app.state.settings.rc.token_generation_check;
+    assert!(enforced, "the generation's case needs the switch on");
+
+    // The device every open names: of the org, live and online.
+    let (target_id, target_token) =
+        enroll_agent(&app, &seeded, "mach-open-rule-target", "target").await;
+    let _target = connect_agent_ws(&app, &target_token, "target").await;
+    wait_agent_online(&app, &seeded, &target_id).await;
+    let open = json!({
+        "t": "rc:tunnel.open",
+        "agent_id": target_id,
+        "transport": "webrtc-dc-v1",
+    });
+
+    // A socket whose row the rule admits opens.
+    let (_, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "mach-open-rule-admits", "Admitted").await;
+    let mut admitted = connect_tunnel_client(&app, &token).await;
+    send_frame(&mut admitted, open.clone()).await;
+    let answer = open_answer(&mut admitted).await;
+    assert_eq!(
+        answer["t"], "rc:tunnel.opened",
+        "the rule admits the row, so the client opens: {answer}"
+    );
+
+    // One socket per refusal the rule gives, named by it.
+    let generation = Refusal::Generation(
+        roomler_ai_mod_fleet::auth_agent::generation_refusal(0, 1, false, true)
+            .expect("fleet's generation reason"),
+    );
+    let mut wrong = Vec::new();
+    for want in [
+        Refusal::Deleted,
+        Refusal::Quarantined,
+        Refusal::Unenrolled,
+        generation,
+    ] {
+        let name = match want {
+            Refusal::Deleted => "Deleted",
+            Refusal::Quarantined => "Quarantined",
+            Refusal::Unenrolled => "Unenrolled",
+            Refusal::Generation(_) => "Generation",
+        };
+        let machine = format!("mach-open-rule-{name}");
+        let (id, token) = enroll_tunnel_client_with_token(&app, &seeded, &machine, name).await;
+        let cid = ObjectId::parse_str(&id).unwrap();
+        // Enrollment mints the token at the row's generation.
+        let socket_gen = tunnel_client_row(&app, tid, cid).await.token_gen;
+        let mut ws = connect_tunnel_client(&app, &token).await;
+        // A pong means the socket's loop runs: the upgrade admitted it.
+        served_unrevoked(&mut ws)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: the upgrade admits the socket: {e}"));
+        match want {
+            Refusal::Deleted => {
+                assert!(network.tunnel_clients.soft_delete(tid, cid).await.unwrap());
+            }
+            Refusal::Quarantined => {
+                assert!(network.tunnel_clients.quarantine(tid, cid).await.unwrap());
+            }
+            Refusal::Unenrolled => {
+                clients
+                    .update_one(
+                        doc! { "_id": cid },
+                        doc! { "$set": { "status": "unenrolled" } },
+                    )
+                    .await
+                    .unwrap();
+            }
+            // The row stays live, at a later generation.
+            Refusal::Generation(_) => {
+                clients
+                    .update_one(doc! { "_id": cid }, doc! { "$inc": { "token_gen": 1 } })
+                    .await
+                    .unwrap();
+            }
+        }
+        let row = tunnel_client_row(&app, tid, cid).await;
+        assert_eq!(
+            refusal(&row, socket_gen, enforced),
+            Some(want),
+            "{name}: the rule gives it for the changed row"
+        );
+        send_frame(&mut ws, open.clone()).await;
+        let answer = open_answer(&mut ws).await;
+        let told = (
+            answer["t"].as_str(),
+            answer["code"].as_str(),
+            answer["message"].as_str(),
+        );
+        let refused = (
+            Some("rc:error"),
+            Some("origin_revoked"),
+            Some(want.reason()),
+        );
+        if told != refused {
+            wrong.push(format!(
+                "{name}: wants rc:error origin_revoked with {:?}",
+                want.reason()
+            ));
+        }
+    }
+    assert_no_problems("an open the admission rule refuses", &wrong);
 }
 
 #[tokio::test]
@@ -1513,6 +1665,149 @@ async fn an_exit_is_asked_to_close_the_connection_of_a_session_the_server_ends()
         json!(true),
         "a session the server ends asks the exit to close the connection: {torn}"
     );
+}
+
+/// One frame of each kind the server relays from a session's exit, sent on
+/// `exit` for `session`. Each must reach `client` as the server's frame of the
+/// same name, carrying every field the exit set as the exit set it. `base`
+/// numbers the flows and marks the texts, so one call's frames are never read
+/// as another's.
+async fn exit_frames_reach_the_client(
+    exit: &mut AgentWs,
+    client: &mut AgentWs,
+    session: &str,
+    base: u64,
+) {
+    let frames = [
+        json!({
+            "t": "rc:tunnel.tcp.accept",
+            "session_id": session,
+            "flow_id": base,
+            "dc_index": 1,
+        }),
+        json!({
+            "t": "rc:tunnel.tcp.reject",
+            "session_id": session,
+            "flow_id": base + 1,
+            "kind": "dial_failed",
+            "reason": format!("refused {base}"),
+        }),
+        json!({
+            "t": "rc:tunnel.tcp.half_close",
+            "session_id": session,
+            "flow_id": base,
+            "direction": "dst_to_src",
+        }),
+        json!({
+            "t": "rc:tunnel.tcp.closed",
+            "session_id": session,
+            "flow_id": base,
+            "reason": "eof",
+        }),
+        json!({
+            "t": "rc:tunnel.udp.accept",
+            "session_id": session,
+            "flow_id": base + 2,
+            "dc_index": 2,
+        }),
+        json!({
+            "t": "rc:tunnel.udp.reject",
+            "session_id": session,
+            "flow_id": base + 3,
+            "kind": "dial_failed",
+            "reason": format!("refused {base}"),
+        }),
+        json!({
+            "t": "rc:tunnel.udp.closed",
+            "session_id": session,
+            "flow_id": base + 2,
+            "reason": "idle_timeout",
+        }),
+        json!({
+            "t": "rc:tunnel.sdp.answer",
+            "session_id": session,
+            "sdp": format!("v=0 answer {base}"),
+        }),
+        json!({
+            "t": "rc:tunnel.ice",
+            "session_id": session,
+            "candidate": {
+                "candidate": format!("candidate:{base} 1 udp 1 127.0.0.1 9 typ host"),
+            },
+        }),
+        json!({
+            "t": "rc:tunnel.quic.ready",
+            "session_id": session,
+            "cert_fingerprint": format!("{base:064x}"),
+            "addrs": [format!("127.0.0.1:{}", 4000 + base)],
+            "derp_pubkey": format!("{:064x}", base + 1),
+        }),
+        json!({
+            "t": "rc:tunnel.terminate",
+            "session_id": session,
+            "reason": "io_error",
+        }),
+    ];
+    for sent in frames {
+        let t = sent["t"].as_str().expect("a frame's name").to_owned();
+        send_frame(exit, sent.clone()).await;
+        let got = read_until(client, &t)
+            .await
+            .unwrap_or_else(|| panic!("the client receives the exit's {t} ({base})"));
+        for (field, value) in sent.as_object().expect("a frame is an object") {
+            assert_eq!(
+                &got[field], value,
+                "{t} ({base}): {field} as the exit sent it: {got}"
+            );
+        }
+    }
+}
+
+/// #4608 — the server relays the exit's frames to the client of the session
+/// it serves: one frame of each relayed kind, and the same again from the
+/// exit's next control socket, after its first one drops and the exit
+/// reconnects within the grace.
+#[tokio::test]
+async fn the_exits_frames_reach_its_sessions_client_and_again_after_it_reconnects() {
+    let app = TestApp::spawn_with_settings(|s| {
+        // The grace keeps the session while the exit is away (R3).
+        s.rc.tunnel_grace_secs = 30;
+        // Fast presence writes, so the reconnect's offline and online marks
+        // land inside their waits.
+        s.rc.presence_batch_ms = 50;
+    })
+    .await;
+    let seeded = app.seed_tenant("t4608-exit").await;
+    let (a_id, a_tok) = enroll_agent(&app, &seeded, "mach-4608-A", "client-A").await;
+    let (b_id, b_tok) = enroll_agent(&app, &seeded, "mach-4608-B", "exit-B").await;
+    let mut a_ws = connect_agent_ws(&app, &a_tok, "client-A").await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    wait_agent_online(&app, &seeded, &a_id).await;
+    wait_agent_online(&app, &seeded, &b_id).await;
+    send_frame(
+        &mut a_ws,
+        json!({
+            "t": "rc:tunnel.hello",
+            "role": "client",
+            "version": "0.3.0",
+            "supported_transports": ["webrtc-dc-v1"],
+        }),
+    )
+    .await;
+    let session = open_tunnel_from(&mut a_ws, &b_id).await;
+
+    exit_frames_reach_the_client(&mut b_ws, &mut a_ws, &session, 1).await;
+
+    // The exit's control socket drops, and the exit comes back on a new one
+    // within the grace, after the gap a real reconnect has
+    // (`wait_agent_offline`).
+    let _ = b_ws.close(None).await;
+    drop(b_ws);
+    wait_agent_offline(&app, &seeded, &b_id).await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    wait_agent_online(&app, &seeded, &b_id).await;
+
+    exit_frames_reach_the_client(&mut b_ws, &mut a_ws, &session, 101).await;
 }
 
 #[tokio::test]
