@@ -1337,7 +1337,7 @@ one still in setup, and one whose exit holds no window take today's path.
 **The window.** Fleet reads the scope once per hello for both windows (`resume_hello`,
 `crates/modules/fleet/src/resume_scope.rs:380`; `windows_for`, `:447`) and sends
 `rc:agent.tunnel_resume_window {secs}` right after FR-138's `rc:agent.resume_window`
-(`crates/modules/fleet/src/socket.rs:291`), only to a connection that advertises the verb. Each connection holds its
+(`crates/modules/fleet/src/socket.rs:300`), only to a connection that advertises the verb. Each connection holds its
 window in a cell (`TunnelWindow`, `crates/core/src/agent_socket.rs:105`), shared by its context and the hub's entry. A
 scope change sets the cell and tells the device again (`reannounce_tunnel`, `resume_scope.rs:474`;
 `Hub::announce_tunnel_window`, `crates/modules/fleet/src/hub/resume.rs:400`), and a teardown reads its own
@@ -2138,8 +2138,8 @@ which reads the deletion before the status.
   archive does for each of its devices, and the daemon stops on the goodbye: it exits 7
   for its primary org, and a secondary org's loop ends. A deleted or quarantined device
   that connects hears `rc:goodbye` at its connect
-  (`crates/modules/fleet/src/socket.rs:1830-1838`), and one whose row is gone is refused
-  401 before the upgrade (`:1766-1774`). No server path quarantines a device's row
+  (`crates/modules/fleet/src/socket.rs:1852-1860`), and one whose row is gone is refused
+  401 before the upgrade (`:1775-1783`). No server path quarantines a device's row
   while it is connected: the one writer of a device's `quarantined` is a re-enrolment
   that carries it over from a quarantined tombstone
   (`crates/services/src/dao/agent.rs:376-377`). A temporary device's removal deletes its
@@ -2204,7 +2204,7 @@ it opens once more at the next control socket the daemon is given (`Stop`,
 between its row's write and the daemon's stop on the goodbye
 ([step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639)), and a deleted or
 quarantined device that connects hears `rc:goodbye` at its connect
-(`crates/modules/fleet/src/socket.rs:1830-1838`), on which the daemon exits 7 for its
+(`crates/modules/fleet/src/socket.rs:1852-1860`), on which the daemon exits 7 for its
 primary org, and a secondary org's loop ends. So a re-armed flow serves again only on
 a control socket whose row the server admits. The supervisor's `Err` arm reads the
 classifier (`client_mgr.rs:1515`):
