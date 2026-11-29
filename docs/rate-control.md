@@ -471,7 +471,7 @@ that seed — see the write-back rows below for what that did to the memory. Sin
 V5b's q3 a hold counts only if a valid window carried at least 70 % of it.
 Kill switches: `relay_ceiling_learn` (tribool, default on; off ⇒ `hi` = 0 ⇒ the
 plan ceiling verbatim and no memory) and `relay_max_hi_kbps`
-(`crates/agent-core/src/config_surface.rs:1145`, `:1257`; `mod.rs:969`). Direct
+(`crates/agent-core/src/config_surface.rs:1154`, `:1266`; `mod.rs:969`). Direct
 sessions never touch the learner (`governor.rs:786` gates on `constrained`).
 
 ⚠️ **Only the FFmpeg DC pump runs the learner.** `relay_max_hi_bps()` has one
@@ -3154,6 +3154,163 @@ cargo test -p roomlerd --lib media_train::cells -- --ignored --skip shallow_buff
 | `machine::*` | forty-one tests of the machine alone, on readings made up by hand: the cap's trial (a stalled sample never caps; a second stall never confirms a trial; a true queue caps within the derived lag and is confirmed; a queue that stands in one sample of four confirms it; a sample exactly 10 ms above the least confirms; a stall that ends at the trial's edge lifts it; a round held on trial is no plateau; a stall's released SACKs read no faster than their bytes were sent; a slow link's pair engages the cap in the first round, and a paced first sample is no pair; every lead read as a link is a claim, the pair's on any path: a delivery refutes it once SCTP has the probe out and over a least round trip, and lifts the trial unless a sample stood; no delivery confirms one; the probe follows the trial's cap in whole SACKs, grows while a window is too short to refute over, and keeps within the write budget), the first write and its budget, round 1's window, a stopped train's answer, the floors, the train's own losses, the deadline, the budget, a delay stop at a round's end and none in a round of fewer than four samples, P-d's edge, the high edge, a run of samples that stands, one that a sample or a silence starts again, the write budget (a spent one holds the writer and ends on a floor; it counts from the first cap and never turns off; a lifted trial never moves it; it holds P-f at 0.4 Mbit/s), and the pacing: the share, the largest whose queue keeps within three quarters of P-e's bound; the pace, which follows the least round trip and then the cap; its end on every stop; and the switch, off once the writer stops, ends or is dropped |
 | `association::pacer::pacer_test::*`, `test_pacer_*`, `test_assoc_pacer_the_write_loop_wakes_for_the_chunk_it_held` (the fork: `cargo test --manifest-path crates/vendored/webrtc-sctp/Cargo.toml --lib pacer`, seeded as `docs/tunnels.md` says) | the pacer: twelve tests of it alone (off, before a round trip, the share in slow start, the whole window above the threshold, the least round trip, the 2 ms and 17 ms spans, the cap, the two wakes, the tokens, a switch of no association); three of the association's send path with it (nothing held when off or before a round trip; the round trip from a SACK, and new data held; the cap holds new data, and a retransmission never waits); and one of the write loop, which wakes for a chunk the pacer held (`crates/vendored/webrtc-sctp/src/association/association_test.rs:3668`) |
 
+### In a session (4b)
+
+FR-148 P0, step 4b (#3953). Step 4b runs the train in a real session, at its open, in
+nine steps. **Built so far, and run by no session**: the vendored handles onto the
+association's windows and pacer (4b-1, 4b-2) and the task (4b-3). Nothing a session sends,
+reads or logs changes until 4b-7 and 4b-8 start the task, behind a switch.
+
+#### The task and its ends
+
+**What runs.** `media_probe::run` (`agents/roomlerd/src/media_probe.rs:637`) runs one train
+beside a session. It reaches the association's handles, opens `rc-probe`, turns the pacer on,
+and steps the machine every millisecond (`TICK`, `:64`), as 4a's runner does: it writes
+what each step asks on `rc-probe`, as messages of the machine's length, and steers the pacer to
+each step's pace (`train`, `:684`). It ends at the first of the ends below. After its exit
+it waits out **the span**: from the train's first write until `rc-probe`'s buffered amount reads
+0, every byte it wrote acknowledged, or until twice D38's 2.5 s has passed (`SPAN`, `:70`;
+`settle`, `:797`). Only `stopped`, `yield`, `path_changed` and `send_timeout` wait it out:
+any other end closes it at once, and the token closes it at any of its waits. `ProbeState`
+(`:358`) carries the hand-off, the span and the outcome, for the pump and for 4b-6's fences.
+
+**What it holds (R11).** The association's clock, gauges and pacer are atomics, and keep no
+association alive. Its window handle, which 4b-4 uses, is a `Weak`. `rc-probe` holds its
+transport as a `Weak`. And the task holds a `Weak` of the session's connection and one of its
+SCTP transport (`PeerLink`, `:288`). It upgrades the connection for one call, the
+creation of `rc-probe` (R2), inside the open's bound (`:329`); 4b-5 adds the two pair
+reads. Each handle comes from the transport's accessors, which never wait
+(`crates/vendored/webrtc/src/sctp_transport/mod.rs:478`, `:486`, `:534`, `:545`): they answer
+`None` before the association exists or while `stop()` holds its slot, and the task asks again
+every tick, within `no_association`'s bound. The task never closes `rc-probe` and sets no handler
+on it: it stays open until the connection closes (ruling Q12).
+
+**Its lifetime (C8, ruling Q13).** `Lifetime::new` (`:132`) makes the task's token a
+child of the session's `session_end`, and hands the pump a guard that cancels it. So the
+session's stop, close or drop ends the task, and so does a pump that returns, is aborted or
+panics. Every wait races the token first, and so does every wait of the span. The pump threads
+`session_end` in at 4b-7 and 4b-8.
+
+| End | When | Bound |
+|---|---|---|
+| `stopped` | the machine stopped (`delay`, `plateau`, `loss`, `budget`, `deadline`, `stall`), or read `ready` at the step after the hand-off | the machine's own (D38) |
+| `yield` | control's message waited (C3); 4b-5 reads it | `YIELD_AFTER` and the least round trip (4b-5) |
+| `session_end` | `session_end` fired: the session's stop, close or drop | at the wait it fired in |
+| `pump_ended` | the pump's guard dropped | the same |
+| `send_failed` | a write erred: the channel or the association closed | — |
+| `send_timeout` | a write waited past what was left of D38's 2.5 s (`:767`) | the deadline's remainder |
+| `no_association` | the handles answered none | 5 s (`NO_ASSOCIATION`, `:66`) |
+| `no_channel` | `rc-probe` was refused, or did not open | 1 s (`NO_CHANNEL`, `:68`) |
+| `path_changed` | the pair at the stop is not the start's (D31); 4b-5 reads it | one pair read, 100 ms (4b-5) |
+| `gone` | the session dropped its connection, or its transport is gone | the next tick |
+| `first_frame_first` | the first frame was handed over before the train wrote a byte: it writes nothing | the next tick |
+| (a panic) | the unwind drops `Pacing`, which turns the pacer off; nothing is recorded | — |
+
+```mermaid
+flowchart TD
+  R["run: a token under session_end,<br/>and the pump's guard"] --> H{"the association's handles?"}
+  H -- "none yet" --> H2{"5 s passed?"}
+  H2 -- no --> H
+  H2 -- yes --> NA["no_association"]
+  H -- "the connection dropped" --> G["gone"]
+  H -- yes --> O{"rc-probe open within 1 s?"}
+  O -- "refused, or not in 1 s" --> NC["no_channel"]
+  O -- yes --> P["the pacer on"]
+  P --> S["a step: the hand-off read,<br/>then the clock and the gauges"]
+  S -- "a stop: delay, plateau, loss,<br/>budget, deadline, stall, ready" --> X
+  S -- "write n" --> W["steer the pacer, then write each message<br/>within what is left of 2.5 s"]
+  W -- "erred" --> SF["send_failed"]
+  W -- "past its bound" --> ST["send_timeout"]
+  W -- "the hand-off" --> S
+  W --> T["a tick"] --> S
+  NA --> X
+  NC --> X
+  G --> X
+  SF --> X
+  ST --> X
+  X["the one exit: its work (4b-4: the window lowered),<br/>then Pacing dropped, the pacer off"] --> SP["the span: until rc-probe drains,<br/>or 5 s from the first write"]
+  K["session_end or the pump's guard,<br/>at any wait"] -.-> X
+  F["the seam's hand-off:<br/>the pacer capped at what is in flight"] -.-> S
+```
+
+**The hand-off (ruling C4).** At the seam the pump calls `ProbeState::handoff`
+(`:437`). It records the hand-off and its instant and, if the pacer is on, caps it at
+the bytes in flight now (the gauges' `inflight_bytes`), or at the train's cap where that is
+lower, with `PaceSwitch::steer`, which is lock-free. It never turns the pacer off and never
+takes the association's lock: the lock it takes is the state's, which no await holds. So the
+first frame waits behind what the train has out, and the task reads the hand-off at its next
+step, which stops `ready`, and leaves through the exit within a tick. A hand-off that comes
+while a write waits ends that wait at once, and the message is never queued: SCTP queues a
+small message at its last step, with no await after it
+(`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:355`). Called with the pacer off, after
+the exit or before the pacer went on, the seam writes nothing to it; called again, it writes
+nothing either.
+
+**The cap is a minimum, whatever the interleaving.** Every write to the pacer, the task's and
+the seam's, is made under the state's one lock: the pacer on (`Paced::on`, `:591`), a step's
+steer (`Paced::steer`, `:615`), the seam's cap, and the pacer off (`off`, `:673`). The
+seam sets the hand-off under the same lock as its cap. A step reads the hand-off's flag without
+the lock, before it steps, so a step can read "not handed" just before the seam caps. But it
+steers under the lock and reads the hand-off again there, and after the seam's cap a step only
+lowers the cap and keeps the share. A steer before the seam's leaves a cap the seam then takes
+the least of; a steer after it can only lower it. So the cap after the seam is the least of the
+train's and the seam's, and nothing the task does raises it.
+
+**One exit (ruling C4, item 3).** Every end but a panic leaves through `one_exit::exit`
+(`:648`): first the exit's work, where 4b-4 lowers the window (`work`, `:667`), then
+`Pacing` dropped, which turns the pacer off. The order is the code's, not a convention. Only
+`one_exit` can make, steer or drop the task's `Pacing` (`Paced`, `:579`), and `off` takes
+the receipt that only `work` gives. The task never calls `Pacing::follow(None)`, which turns the
+pacer off at once: a stop goes to the exit like every other end.
+
+| Test | Shows |
+|---|---|
+| `media_probe::tests::every_end_turns_the_pacer_off` | each end 4b-3 reaches, on a stand-in under tokio's paused clock: the machine's four stops on readings its own tests make by hand (`budget`, `deadline`, `loss`, `stall`), `ready`, `session_end`, `pump_ended`, `send_failed`, `send_timeout`, `no_association`, `no_channel` (never open, and refused), `gone` (no transport, the open, and the connection dropped mid-train), and `first_frame_first`; each leaves the pacer off and one outcome, through one exit. A panic mid-train, with the pacer on, leaves it off, with no exit and no outcome |
+| `…::a_cancel_at_any_wait_returns_within_a_tick` | cancelled by the session or by the pump at each wait (the handles, the open, a write, the tick, and the span's read and tick), the task returns within TICK and 10 ms |
+| `…::a_handoff_caps_the_pacer_at_once` | when `handoff()` returns, the pacer is on and capped at what is in flight, or at the train's lower cap; a second call writes nothing |
+| `…::the_task_turns_the_pacer_off_within_a_tick_of_the_handoff` | a hand-off between steps and one in a write that waits: the exit begins with the pacer on, within a tick |
+| `…::a_handoff_mid_step_keeps_the_cap` | the seam caps inside a step that read "not handed" and the cap stays the seam's; then, step by step, a step's cap lowers the seam's and never raises it, and the share stays |
+| `…::with_the_pacer_already_off_the_seam_writes_nothing` | after the train's exit, and before the pacer went on |
+| `…::the_first_frame_before_the_first_write_writes_nothing` | handed over in the handles' wait or the open: `first_frame_first`, 0 bytes, the pacer never on; handed over after the pacer went on and before the first write: 0 bytes, the pacer capped at 0 until the exit |
+| `…::a_send_past_its_bound_ends_send_timeout` | a write that never completes ends the train at the first write and 2.5 s, whichever write it is, and each write's bound is what is left |
+| `…::a_stop_never_turns_the_pacer_off_outside_the_exit` | at each of the machine's stops, and at `ready`, the pacer is on when the exit begins, and no step found it off |
+| `…::the_task_holds_no_strong_peer` | an in-process pair closes and drops while the task runs, and the connection is freed: waiting for the association, the task ends `gone`; in a write, `send_failed`, since a connection's close closes its channels before the task's next tick could find it gone |
+| `…::the_probe_channel_is_ordered_and_reliable` | `rc-probe` is ordered and reliable at both ends, and 200 numbered messages arrive once each, in order |
+| `…::the_task_never_creates_session_counters`, `…::the_probe_registers_no_buffered_amount_low_handler`, `…::media_probe_reads_no_env_but_its_switch` | source pins (R9, R17 and ruling Q12, R35 and ruling Q14): no session counters, no buffered-amount-low handler, and no environment read at all; 4b-7 adds the switch |
+| `…::beside_4a::the_session_runner_reads_what_4as_runner_reads` | ignored, a measurement (D44): the task on `shaped_link`, on 4a's nine named cells and the three stall placements that fail before any trial (ruling Q19) |
+
+**The task reads what 4a's runner reads (ruling Q19, D44).** The measurement runs the task
+itself on `shaped_link`, with the association's own stream as `rc-probe` and, in the four
+cells of 0.3 s, the seam's hand-off 300 ms after the first write as the first frame. It runs
+on 4a's nine named cells and on the three stall placements that fail before any trial in the
+model (above): 8 Mbit/s and 20 ms on path I with the stall at 250 ms
+(`path_i_8_mbps_20_ms_stalls_before_the_cap`), the shallow buffer on path I at 1,100 ms
+(`path_i_a_shallow_buffer_stalls_before_the_cap`), and the viewer's window on path C at 300 ms
+(`path_c_a_peer_window_stalls_in_the_first_round`). It applies 4a's properties and each
+cell's own check. In one run beside 4a's twelve, on a Windows box, every cell read the stop
+4a's runner read, and none broke a property:
+
+| Cell | 4a's runner | The task |
+|---|---|---|
+| `path_c_a_shallow_buffer_reads_a_floor_or_stops_on_loss` | `deadline` at 0.29, 21 rounds | `deadline` at 0.30, 21 rounds |
+| `path_i_a_peer_window_limit_is_a_floor` | `budget` at 0.12, 13 rounds | `budget` at 0.12, 13 rounds |
+| `path_c_a_peer_window_limit_is_a_floor` | `deadline` at 0.04, 21 rounds | `deadline` at 0.05, 21 rounds |
+| `path_i_a_link_with_room_ends_on_budget_or_deadline` | `budget` at 0.05, 7 rounds | `budget` at 0.05, 7 rounds |
+| `path_c_a_link_with_room_ends_on_budget_or_deadline` | `deadline` at 0.00, 5 rounds | `deadline` at 0.00, 5 rounds |
+| `path_i_a_window_of_0_3_s_at_80_ms_reads_a_floor` | `ready` at 0.03, 301 ms | `ready` at 0.03, 300 ms |
+| `path_i_a_window_of_0_3_s_at_250_ms_reads_a_floor` | `ready` at 0.00, 302 ms | `ready` at 0.00, 301 ms |
+| `path_c_a_window_of_0_3_s_at_80_ms_reads_a_floor` | `ready` at 0.00, 302 ms | `ready` at 0.00, 300 ms |
+| `path_c_a_window_of_0_3_s_at_250_ms_reads_a_floor` | `ready` at 0.00, 300 ms | `ready` at 0.00, 301 ms |
+| `path_i_8_mbps_20_ms_stalls_before_the_cap` | `delay` at 1.05, a queue of 21.6 ms | `delay` at 1.02, a queue of 21.7 ms |
+| `path_i_a_shallow_buffer_stalls_before_the_cap` | `loss` at 0.86 | `loss` at 0.99 |
+| `path_c_a_peer_window_stalls_in_the_first_round` | `budget` at 0.00, 9 rounds | `budget` at 0.00, 9 rounds |
+
+It takes 4a's turn (`TURN`), as the two cells on a real pair do, and is run beside 4a's cells, one at a time:
+
+```
+cargo test -p roomlerd --lib -- --include-ignored --nocapture --test-threads=1 media_probe::tests::beside_4a <4a's twelve cell names>
+```
+
 ## Path numbers and their provenance (FR-148 P0) — how each was obtained, and how old it is
 
 FR-148 P0, step 3 (#3953). **A shadow: nothing reads a tag or the model.** Every path
@@ -3570,7 +3727,7 @@ pump's 4 s wait), `carrier_unknown`, `no_user`, or `learner_off` (`relay_max_hi_
 
 **Where the viewer's facts come from.** `PairFacts` (`media_pair_memory.rs:61`) is
 registered by session id in `AgentPeer::new`, before the pump starts. The user comes from
-the `rc:request`'s record (`agents/roomlerd/src/signaling.rs:4874`). The srflx addresses
+the `rc:request`'s record (`agents/roomlerd/src/signaling.rs:4918`). The srflx addresses
 are taken from the candidates the viewer trickles (`AgentPeer::add_remote_candidate`), at
 most 16. They are not read through `get_stats`: the vendored ICE agent's accessor is
 crate-private, and a stats read takes the ICE and SCTP locks. **Limit**: a candidate
@@ -4246,8 +4403,8 @@ beside `ROOMLERD_PATH_MODEL` (`media_inflight::mode`,
 With `ROOMLERD_PATH_MODEL=off` the budget stays off whatever its switch says, with one
 INFO line: its fields ride on the `path delivery` line, which `off` does not write. The
 config key is built as `path_model`'s: the field, its env fallback, the key's metadata,
-its echo and its check (`crates/agent-core/src/config.rs:1233`,
-`crates/agent-core/src/config_surface.rs:1451`). A set variable wins over the key, any
+its echo and its check (`crates/agent-core/src/config.rs:1242`,
+`crates/agent-core/src/config_surface.rs:1460`). A set variable wins over the key, any
 value but `off`, `shadow` or `on` is refused at `config set`, and remote config cannot
 set it ([remote-config.md](remote-config.md)). The read is in `media_inflight`, inside
 the FR-135 ratchet's media path, so the ratchet counts it (ledger `p2:BUDGET-1`).
@@ -6034,7 +6191,7 @@ encoder is never handed.
 | the sampler and the line | `agents/roomlerd/src/media_delivery.rs:660` (the field), `:1043` (`on_frame`), `:1121` (`on_pair_check`), `:1131` (`note_gate`), `:1283` (`on_handed`), `:1292` (`pump_count`), `:966` (`report`), `:1409` (`emit`) |
 | the VP9-444 pump | `agents/roomlerd/src/peer.rs:4334` (the send task's count), `:4348` and `:4376` (each frame taken, each chunk released), `:4431` (the pair), `:4550` (the gate's count), `:4569` (the step), `:5288` (the watermark), `:5323` (`on_handed`), `:5340` (a full channel) |
 | the FFmpeg pump | `agents/roomlerd/src/peer.rs:7392` (the send task's count), `:7413` and `:7468` (each frame taken, each chunk released), `:7797` (the pair), `:8200` (the gate's count, the ledger beside the channel), `:8275` (the step), `:10011` (`on_handed`), `:10037` (a full channel) |
-| the config key | `crates/agent-core/src/config.rs:1233` (the field), `:3627` (the env fallback); `crates/agent-core/src/config_surface.rs:1451` (the key), `:2165` (its echo), `:2754` (its check) |
+| the config key | `crates/agent-core/src/config.rs:1242` (the field), `:3637` (the env fallback); `crates/agent-core/src/config_surface.rs:1460` (the key), `:2175` (its echo), `:2767` (its check) |
 | the harness's outages and reads | `agents/roomlerd/src/media_delivery.rs:4916` (`Outages`), `:5135` (`out_direction`), `:7730` (`outaged`), `:8880` (`print_releases`), `:8940` (`recoveries`), `:9096` (`stalls_against_today`), `:9325` (`outages_against_today`) |
 | B2's view of the budget | `agents/roomlerd/src/media_inflight.rs:625` (`Over`), `:868` (`over`), `:925` (`held_each`), `:820` (`still_after`), `:833` (`take_mark`), `:738` (the mark in `step`), `:1873` (`Shadow::take_mark`); the opening: `:644` (`Over::opening`), `:897` (its reading in `over`), `:734` (the first measured rate, in `step`), `:1175` (the rate's provenance, in `rate_at`), `:986` (a new association's opening, in `on_new_association`) |
 | B2's push-backs | `agents/roomlerd/src/media_delivery.rs:255` (`SamplePushBack`), `:277` (`Burst`), `:321` (`BURST`), `:331` (`settle`), `:412` (`push_back_of`), `:454` (P3, with the opening's), `:903` (`Budget::over` at a sample's close), `:756` (`heartbeat`, the hand-off), `:789` (`due_read`), `:799` (`on_mark`), `:1043` (`on_frame`, the mark) |
@@ -6223,11 +6380,12 @@ under on, on video-deadline, once, before the frame's first chunk is written:
 | it is read once, at the frame's turn | the road is decided before the first write, so a frame begun is finished: cutting one after its first chunk would cost the viewer the whole frame and the link the chunks already sent |
 | from the hand-off | the instant each frame already carries through the send channel for the send wait ([§ Where it runs](#where-it-runs)): the VP9-444 send task's (`agents/roomlerd/src/peer.rs:4347`) and the FFmpeg one's (`:7411`) |
 | on `video-deadline` only | `video-bytes` stays reliable and ordered: D drops nothing there, under any value of the switch |
-| a drop consumes its `frame_seq` | the viewer reads it as a gap, as it reads a loss on that channel (P4b-2): on `video-deadline` a gap does not re-arm its decode gate |
+| a drop consumes its `frame_seq` | no chunk of the frame is sent, so no assembler of the viewer's abandons one. Since FR-148 P4b-6 the viewer's frame order sees the hole at the next frame: a referenced delta off `video-deadline` that does not follow the last frame handed to the decoder is a gap, which closes the decode gate until a key frame ([remote-control.md §11.20.1](remote-control.md#11201-the-viewers-half-an-assembler-per-channel-and-the-frame-order-fr-148-p4b-6-step-6a)). Before P4b-6, and with the viewer's `roomler-rc-decode-recover=0`, nothing reads it as a gap |
 | the recovery key frame | asked through the session's gate, the one the viewer's `rc:keyframe` passes through (`KeyframeGate`, `media_deadline.rs:614`). P4b-3 let one forced key frame through per 500 ms at most, whoever asked (`MIN_KF_GAP`, `:416`). Under `on`, on `video-deadline`, P4b-4's key frame rule spaces them by their cost on the path instead ([§ The key frame rule](#the-key-frame-rule-fr-148-p4b-4--recovery-costs-at-most-a-quarter-of-the-path)) |
 
-The frames that follow a dropped one are written while they are young enough, and the viewer decodes
-them as it decodes the frames after a loss on that channel, until the key frame lands. Under `shadow`
+The frames that follow a dropped one are written while they are young enough. The viewer's frame order
+refuses the referenced ones, as the gate drops a delta, until the key frame lands; before P4b-6 the
+viewer decoded them against the frame that never came. Under `shadow`
 the lane computes the same age on the channel `on` would be on, counts the frames D would drop, and
 drops none.
 
@@ -6284,8 +6442,8 @@ waits a whole gap after it.
 Unlike the in-flight budget's, this switch acts with `ROOMLERD_PATH_MODEL=off`: only its counts ride
 that line, and its own lines are written either way. The config key is built as `inflight_budget`'s: the
 field, its env fallback, the key's metadata, its echo and its check
-(`crates/agent-core/src/config.rs:1241`, `:3630`; `crates/agent-core/src/config_surface.rs:1459`,
-`:2166`, `:2756`). A set variable wins over the key, any value but `off`, `shadow` or `on` is refused
+(`crates/agent-core/src/config.rs:1250`, `:3640`; `crates/agent-core/src/config_surface.rs:1468`,
+`:2176`, `:2769`). A set variable wins over the key, any value but `off`, `shadow` or `on` is refused
 at `config set`, and remote config cannot set it ([remote-config.md](remote-config.md)). The read is
 inside the FR-135 ratchet's media path, so the ratchet counts it (ledger `p4:DEADLINE-1`, which
 retires with FR-148 P5).
@@ -6344,19 +6502,23 @@ flowchart LR
 ```
 
 **The viewer's count.** The assembler names a frame a key frame when a message completes it, from its
-record's flags byte, as the agent reads it (`finish`, `ui/src/workers/rc-chunk-framing.ts:337`). The
+record's flags byte, as the agent reads it (`finish`, `ui/src/workers/rc-chunk-framing.ts:375`). The
 worker counts it on the channel the completing message came on, by the page's flag on it
-(`ui/src/workers/rc-dc-worker.ts:647`). A frame evicted, abandoned or overtaken while partial never
+(`ui/src/workers/rc-dc-worker.ts:689`). A frame evicted, abandoned or overtaken while partial never
 completes, and a straggler's chunks are discarded, so a key frame `video-deadline` lost part of is never
-counted. The worker's stats carry the pair on a framed session alone (`:464`), and `rc:decodestat`
+counted. Since FR-148 P4b-6 each channel has an assembler of its own, so a key frame is overtaken only
+by a newer frame on its own channel, and one that completes behind the frames the frame order handed on
+still counts: it came whole off the wire, though the order drops it
+([remote-control.md §11.20.1](remote-control.md#11201-the-viewers-half-an-assembler-per-channel-and-the-frame-order-fr-148-p4b-6-step-6a)).
+The worker's stats carry the pair on a framed session alone (`rc-dc-worker.ts:483`), and `rc:decodestat`
 carries it as `kf` when it is two non-negative integers (`decodeStatWireMessage`,
-`ui/src/composables/useRemoteControl.ts:2622`). The agent keeps the newest under `shadow` and `on`, and
+`ui/src/composables/useRemoteControl.ts:2624`). The agent keeps the newest under `shadow` and `on`, and
 a report without it leaves the last in place.
 
 **How P4b-5 reads O20.** At a session's last line, `kf_written.1 − viewer_kf.1`, less the key frames
 written within one report period before the line, is the key frames written on `video-deadline` that
 the viewer never completed: the wire's losses. The worker posts its stats at most once a second, at a
-chunk or at a decoded frame (`STATS_EMIT_INTERVAL_MS`, `rc-dc-worker.ts:352`), so the newest
+chunk or at a decoded frame (`STATS_EMIT_INTERVAL_MS`, `rc-dc-worker.ts:369`), so the newest
 `viewer_kf` can lag the agent's count by that second and the report's trip. On the data-channel pumps a
 still screen still sends its keepalive every 60 ms ([below](#the-wake-lines-fr-148-p4b-5a-d60)), so that
 bound holds through a session, except while a pump holds its frames: then no stats come, and nothing is
