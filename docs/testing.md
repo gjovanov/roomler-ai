@@ -120,8 +120,8 @@ other pod) · cluster · stats · relay-region · remote-control · agent
   character, so the `input` event the soft keyboard types through never fires
   and a key's second owner is invisible. `softkbd.html` mounts the real
   `MobileKeyboard.vue` and a window-level capture listener running the real
-  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:15498`,
-  `:15588`), both recording what the host would get and WHO sent it.
+  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:15503`,
+  `:15593`), both recording what the host would get and WHO sent it.
   `softkbd.spec.ts` presses hardware keys (`page.keyboard.press`), types as the
   OS keyboard does (`insertText`: an `input` event and no keydown), composes
   through the IME (CDP `Input.imeSetComposition`), pastes, and asserts one
@@ -866,14 +866,15 @@ sequenceDiagram
     A-->>W: frames carrying N in the bottom-right marker
     Note over W: clone before paint, stamp paintedAt after it,<br/>copy only the 144×48 corner, decode, in paint order
     W->>P: bench-probe {seq: N, paintedAt}
-    Note over P: round trip = paintedAt − t_send<br/>every ~40 round trips → console + one rc.l4 record
+    Note over P: round trip = paintedAt − t_send<br/>every 40 round trips, and the rest at the run's stop → console + one rc.l4 record
 ```
 
 **Run it.** Start an agent built with `synthetic-frame-source` with `ROOMLERD_SYNTHETIC_FRAMES=1`
 and `ROOMLERD_BENCH=1`; its hello then advertises `bench` in `AgentCaps.video`. In the viewer's
 browser, set `localStorage['roomler-rc-bench'] = '1'`, reload, and connect with input. About
 every ten seconds the console prints `[rc] bench L4 n=… lost=… p50=… p95=… max=… path=…`, and
-the same batch is posted as one `rc.l4` line to `agent_logs`. Since FR-135 R0 the line also names
+the same batch is posted as one `rc.l4` line to `agent_logs`. When the run stops, what is left
+(under 40 round trips) is printed and posted the same way. Since FR-135 R0 the line also names
 what it measured (`target_fps`, `width`, `height`, `codec`, `chroma`, `carrier`, `render`,
 `decoder_hw`), each absent when the page did not know it, so a record reads without a join
 ([remote-control.md §11.13.1](remote-control.md#11131-the-viewers-half-r0c)).
@@ -882,7 +883,7 @@ what it measured (`target_fps`, `width`, `height`, `codec`, `chroma`, `carrier`,
 |---|---|---|
 | Marker decoder | `ui/src/workers/rc-bench-marker.ts` | The Rust `marker` module ported bit for bit. Both test suites pin the same CRC words, so a drift on either side fails one of them |
 | Worker sampler | `ui/src/workers/rc-bench-sampler.ts` | Armed per probe. Clones the frame before paint and reads only the corner region after. Reads one frame at a time in paint order; an unanswered probe expires after 2 s |
-| Prober, `<video>` sampler, upload | `ui/src/composables/rcBench.ts` | Sends probes 250 ms apart plus up to 34 ms of jitter. Reads the `<video>` through `requestVideoFrameCallback`, stamped with its `presentationTime`. Posts `rc.l4` through FR-22's route, capped at 6 records a minute |
+| Prober, `<video>` sampler, upload | `ui/src/composables/rcBench.ts` | Sends probes 250 ms apart plus up to 34 ms of jitter. Reads the `<video>` through `requestVideoFrameCallback`, stamped with its `presentationTime`. Posts `rc.l4` through FR-22's route: at most 6 full batches a minute, and apart from them at most 6 runs' last batches (#4664) |
 
 - **Gated at every entry point in the viewer.** The knob is honoured only when the hello
   advertises `bench`. Each worker samples only when its `init-canvas` says `bench: true`.
@@ -901,6 +902,20 @@ what it measured (`target_fps`, `width`, `height`, `codec`, `chroma`, `carrier`,
   no round trip came back fast enough to trust, a worker's stamp is its own, as before.
 - ⚠️ **Readbacks are paid only while a probe is out.** A GPU-backed frame reads back whole
   however small the rect, so sampling every frame would tax the path being measured.
+- ⚠️ **A run's records are filed under the names it started with** (#4664). A run is one input
+  channel, which opens only once its session was created. When it opens, the viewer reads the org
+  the records go under (the page's, else the device's), the device and the session
+  (`startBench`, `ui/src/composables/useRemoteControl.ts:7671`). Every end clears one of them
+  before `teardown()` stops the bench: Disconnect, a failure and a final `rc:terminate` or
+  `rc:ended` drop the device, the ladder drops the session id, and a view that unmounts on its
+  way off the org's routes no longer has the org in its URL. Read at the flush, a run's last batch
+  went out with `agent_id: null` or no `session_id`, or was never posted, and a read by device
+  missed it.
+- ⚠️ **A run's last batch is capped apart from the full ones** (`BENCH_UPLOAD_FINAL_MAX_PER_MIN`,
+  `ui/src/composables/rcBench.ts:60`; the uploader `:538`). Under the full batches' cap of 6 a
+  minute, a stop within ~6.5 s of a run's last full batch made it the seventh record of the minute,
+  and it was dropped. A run ends once, so its own cap of 6 a minute binds only a session that flaps,
+  and the bench never posts more than 12 records a minute, FR-22's ceiling.
 
 **Mining it** (the same place and the same 7-day TTL as `rc.connect`, above in
 [remote-control.md](remote-control.md)):
@@ -922,6 +937,10 @@ db.agent_logs.aggregate([
   { $group: { _id: '$lines.fields.agent_id', answered: { $sum: '$lines.fields.n' },
               lost: { $sum: '$lines.fields.lost' } } } ])
 ```
+
+A record with `n` under 40 is the last batch of its run. A viewer from before #4664 posted that
+batch with `agent_id: null` or without its `session_id`, or not at all, so a read by device of
+its records counts each run without it.
 
 ### L4 on a release build: `roomlerd probe-target`
 

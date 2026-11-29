@@ -1330,7 +1330,7 @@ pub async fn run(
             connected.clone(),
             overlay_view_tx.clone(),
             rtt_sample_slot.clone(),
-            derp_ticket_slot.clone(),
+            crate::relay_probe::DerpTicketConn::new(derp_ticket_slot.clone()),
             tunnel_hub.clone(),
             &mut slowness_cycles,
             &mut delegation,
@@ -1856,8 +1856,8 @@ async fn connect_once(
     // B1 — this connection publishes its downgraded overlay event sender
     // here (the RTT prober bridge reads it).
     rtt_sample_slot: RttSampleSlot,
-    // rc.307 (B) — process-scope DERP admission-ticket cache (see run()).
-    derp_ticket_slot: crate::relay_probe::DerpTicketSlot,
+    // #4569 — this connection's part in the DERP ticket; its slot spans reconnects (see run()).
+    mut derp_ticket: crate::relay_probe::DerpTicketConn,
     tunnel_hub: crate::tunnel::client_mgr::TunnelClientHub,
     // Slowness-cycle treadmill counter (see [`WS_SLOWNESS_TREADMILL_CAP`]) —
     // lives in `run`'s loop so it spans reconnects; reset on a clean close
@@ -2191,7 +2191,7 @@ async fn connect_once(
             ctx.token.clone(),
             outbound_tx.clone(),
             overlay_view_tx.clone(),
-            derp_ticket_slot.clone(),
+            derp_ticket.slot(),
             crate::ssh::SessionServices {
                 power_activity: Some(crate::power::shared_activity().clone()),
                 asker: crate::ssh::Asker::Here {
@@ -2453,7 +2453,7 @@ async fn connect_once(
                         ctx.token.clone(),
                         outbound_tx.clone(),
                         overlay_view_tx.clone(),
-                        derp_ticket_slot.clone(),
+                        derp_ticket.slot(),
                         crate::ssh::SessionServices {
                             power_activity: Some(crate::power::shared_activity().clone()),
                             asker: crate::ssh::Asker::Here {
@@ -2738,7 +2738,7 @@ async fn connect_once(
                             &consent_broker,
                             &cfg.forward_acl,
                             &relay_regions_slot,
-                            &derp_ticket_slot,
+                            &mut derp_ticket,
                             cfg,
                             remote_cfg,
                             delegate.as_ref(),
@@ -3386,7 +3386,7 @@ async fn connect_once(
                     &consent_broker,
                     &cfg.forward_acl,
                     &relay_regions_slot,
-                    &derp_ticket_slot,
+                    &mut derp_ticket,
                     cfg,
                     remote_cfg,
                     delegate.as_ref(),
@@ -3484,7 +3484,7 @@ async fn connect_once(
                                 &consent_broker,
                                 &cfg.forward_acl,
                                 &relay_regions_slot,
-                                &derp_ticket_slot,
+                                &mut derp_ticket,
                                 cfg,
                                 remote_cfg,
                                 delegate.as_ref(),
@@ -3813,7 +3813,7 @@ async fn handle_server_msg(
     consent_broker: &crate::consent::ConsentBroker,
     forward_acl: &crate::tunnel::acl::AgentForwardAcl,
     relay_regions_slot: &crate::relay_probe::RegionSlot,
-    derp_ticket_slot: &crate::relay_probe::DerpTicketSlot,
+    derp_ticket: &mut crate::relay_probe::DerpTicketConn,
     // Multi-org: this loop's OWN enrollment — the server_url + machine
     // identity a pushed `rc:agent.join_org` enrolls with. Never a value
     // taken off the wire.
@@ -5324,18 +5324,18 @@ async fn handle_server_msg(
         // when the set actually changed (rev), else let the periodic
         // re-prober use the stored copy.
         ServerMsg::RelayRegions { regions, rev } => {
-            // Multi-region DERP: any region carrying a derp_url ⇒ fetch an
-            // admission ticket (once; the reply arm schedules refreshes).
-            // Only when this build can actually dial regional relays.
+            // Multi-region DERP (#4569): any region carrying a derp_url ⇒ this
+            // control connection asks for an admission ticket of its own, once:
+            // at the first list that names one, whatever the org's slot holds,
+            // and the reply arm renews that ticket on this connection. A request
+            // the queue could not take is asked again at the next list. Only
+            // when this build can actually dial regional relays
+            // (`DerpTicketConn::on_regions`).
             #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-            if regions.iter().any(|r| r.derp_url.is_some())
-                && tunnel_core::overlay::direct::derp_enabled()
-                && derp_ticket_slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_none()
+            if tunnel_core::overlay::direct::derp_enabled()
+                && derp_ticket.on_regions(&regions, outbound_tx)
             {
-                let _ = outbound_tx.try_send(ClientMsg::DerpTicketRequest {});
+                debug!("derp ticket asked for on this connection");
             }
             if crate::relay_probe::probing_enabled() {
                 let changed = {
@@ -5354,28 +5354,28 @@ async fn handle_server_msg(
             }
         }
 
-        // Multi-region DERP: cache the admission ticket + schedule a refresh
-        // at ~90 % of its remaining validity (the refresher dies with the
-        // connection — its send fails once the outbound channel closes).
+        // Multi-region DERP: cache the admission ticket in the org's slot (the
+        // regional dialer reads it at each connect attempt) and schedule its
+        // renewal on THIS connection, at ~90 % of its remaining validity.
+        //
+        // #4569 — the renewal belongs to this connection: it sends only on this
+        // connection's queue and ends when the connection does. So a later
+        // connection asks for its own ticket without waiting on it, and no
+        // renewal scheduled on an ended connection reaches a live one. With one
+        // ask per connection (the `rc:relay.regions` arm above), the tickets
+        // minted stay about one per connection, plus one renewal per ~90 % of a
+        // ticket's validity while the connection lives (`DerpTicketConn`).
         ServerMsg::DerpTicket { ticket, exp } => {
-            *derp_ticket_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((ticket, exp));
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            let refresh_in =
-                std::time::Duration::from_secs(exp.saturating_sub(now).saturating_mul(9) / 10)
-                    .max(std::time::Duration::from_secs(60));
-            let tx = outbound_tx.clone();
+            let refresh_in = derp_ticket.on_ticket(ticket, exp, now, outbound_tx);
             debug!(
                 exp,
                 refresh_in_s = refresh_in.as_secs(),
                 "derp ticket cached"
             );
-            tokio::spawn(async move {
-                tokio::time::sleep(refresh_in).await;
-                let _ = tx.send(ClientMsg::DerpTicketRequest {}).await;
-            });
         }
 
         // rc:tunnel.tcp.forward — server has gated the request, asks
@@ -12463,5 +12463,178 @@ mod connected_guard_tests {
         drop(guard);
         assert!(lost_at.load(Ordering::Relaxed) >= stamped);
         assert!(!flag.load(Ordering::Acquire));
+    }
+}
+
+/// #4569 — each control connection asks for its own regional relay ticket,
+/// once, and the renewal runs on the live connection. Driven through the
+/// arms' seam ([`crate::relay_probe::DerpTicketConn`]) with one outbound
+/// queue per connection: the test answers a ticket request as the server
+/// does, on the connection that sent it, and paused time drives the renewal.
+#[cfg(test)]
+mod derp_ticket_tests {
+    use crate::relay_probe::{DerpTicketConn, DerpTicketSlot};
+    use roomler_ai_remote_control::signaling::{ClientMsg, RelayRegionInfo};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    /// The wall clock when the first ticket is minted, unix seconds.
+    const NOW: u64 = 1_800_000_000;
+    /// How long a ticket the test mints is valid.
+    const DAY: u64 = 24 * 3600;
+
+    /// A region list that names the central relay and one regional relay.
+    fn regions() -> Vec<RelayRegionInfo> {
+        vec![
+            RelayRegionInfo {
+                id: "central".into(),
+                stun: "stun.central.test:3478".into(),
+                derp_url: None,
+                relay_band: None,
+            },
+            RelayRegionInfo {
+                id: "pop".into(),
+                stun: "stun.pop.test:3478".into(),
+                derp_url: Some("wss://pop.test/derp".into()),
+                relay_band: None,
+            },
+        ]
+    }
+
+    /// One control connection: the arms' seam for it, its outbound queue and
+    /// the server's end of that queue.
+    struct Connection {
+        derp: DerpTicketConn,
+        outbound: mpsc::Sender<ClientMsg>,
+        server: mpsc::Receiver<ClientMsg>,
+    }
+
+    impl Connection {
+        fn up(slot: &DerpTicketSlot) -> Self {
+            let (outbound, server) = mpsc::channel(super::PEER_OUTBOUND_CAP);
+            Self {
+                derp: DerpTicketConn::new(slot.clone()),
+                outbound,
+                server,
+            }
+        }
+
+        /// The server pushes its region list on this connection.
+        fn push_regions(&mut self) {
+            self.derp.on_regions(&regions(), &self.outbound);
+        }
+
+        /// The ticket requests this connection sent since the last read.
+        fn requests(&mut self) -> usize {
+            let mut n = 0;
+            while let Ok(msg) = self.server.try_recv() {
+                if matches!(msg, ClientMsg::DerpTicketRequest {}) {
+                    n += 1;
+                }
+            }
+            n
+        }
+
+        /// The server answers on this connection with a ticket minted at `now`.
+        fn answer(&self, ticket: &str, now: u64) {
+            self.derp
+                .on_ticket(ticket.to_string(), now + DAY, now, &self.outbound);
+        }
+    }
+
+    fn in_slot(slot: &DerpTicketSlot) -> Option<String> {
+        slot.lock().unwrap().as_ref().map(|(t, _)| t.clone())
+    }
+
+    /// After a reconnect, the new connection's first region list that names a
+    /// regional relay asks for a ticket, though the slot holds the one the
+    /// earlier connection was given.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_reconnect_the_first_region_list_asks_though_the_slot_holds_a_ticket() {
+        let slot = DerpTicketSlot::default();
+        let mut first = Connection::up(&slot);
+        first.push_regions();
+        assert_eq!(first.requests(), 1, "the first connection asks");
+        first.answer("ticket-1", NOW);
+        drop(first); // the control socket reconnects
+
+        assert_eq!(in_slot(&slot).as_deref(), Some("ticket-1"));
+        let mut second = Connection::up(&slot);
+        second.push_regions();
+        assert_eq!(
+            second.requests(),
+            1,
+            "the new connection asks for a ticket of its own"
+        );
+    }
+
+    /// The ask is once per connection: a second region list on the same
+    /// connection does not ask again, before the ticket arrives or after.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_region_list_on_the_same_connection_does_not_ask_again() {
+        let slot = DerpTicketSlot::default();
+        let mut conn = Connection::up(&slot);
+        conn.push_regions();
+        conn.push_regions();
+        assert_eq!(
+            conn.requests(),
+            1,
+            "two region lists before the ticket ask once"
+        );
+        conn.answer("ticket-1", NOW);
+        conn.push_regions();
+        assert_eq!(
+            conn.requests(),
+            0,
+            "a region list after the ticket does not ask again"
+        );
+    }
+
+    /// After a reconnect the renewal runs on the live connection: the ticket
+    /// the new connection asked for is renewed on it, once, and the slot holds
+    /// the live connection's ticket.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_reconnect_the_renewal_runs_on_the_live_connection() {
+        let slot = DerpTicketSlot::default();
+        let mut first = Connection::up(&slot);
+        first.push_regions();
+        for _ in 0..first.requests() {
+            first.answer("ticket-1", NOW);
+        }
+        drop(first); // the control socket reconnects an hour later
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let mut second = Connection::up(&slot);
+        second.push_regions();
+        for _ in 0..second.requests() {
+            second.answer("ticket-2", NOW + 3600);
+        }
+
+        // Past the renewal of a ticket that is valid for a day.
+        tokio::time::sleep(Duration::from_secs(DAY)).await;
+        assert_eq!(
+            second.requests(),
+            1,
+            "the renewal asks on the live connection, once"
+        );
+        assert_eq!(in_slot(&slot).as_deref(), Some("ticket-2"));
+    }
+
+    /// The renewal a connection scheduled ends with that connection: once the
+    /// connection's end of its queue is gone, the renewal keeps no sender to it.
+    #[tokio::test(start_paused = true)]
+    async fn the_renewal_of_a_connection_that_ended_ends_with_it() {
+        let slot = DerpTicketSlot::default();
+        let conn = Connection::up(&slot);
+        conn.answer("ticket-1", NOW);
+        let outbound = conn.outbound.clone();
+        assert_eq!(outbound.strong_count(), 3, "the renewal is scheduled");
+        drop(conn); // the connection ends
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            outbound.strong_count(),
+            1,
+            "the renewal ended with its connection"
+        );
     }
 }
