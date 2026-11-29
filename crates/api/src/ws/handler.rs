@@ -234,7 +234,12 @@ async fn handle_socket(
         });
         let _ = sender.send(Message::text(serde_json::to_string(&msg).unwrap()));
     }
-    let writer = tokio::spawn(writer::write_side(sink, queue, ping_every, send_deadline));
+    let writer = tokio::spawn(writer::write_side(
+        sink,
+        queue,
+        Some(ping_every),
+        writer::SendDeadline::fixed(send_deadline),
+    ));
 
     state
         .ws_storage
@@ -612,6 +617,11 @@ mod tests {
     /// A period or a deadline no cell reaches.
     const HOUR: Duration = Duration::from_secs(3600);
 
+    /// The same send deadline for every frame, as the user socket runs.
+    fn fixed(deadline: Duration) -> writer::SendDeadline {
+        writer::SendDeadline::fixed(deadline)
+    }
+
     /// A sink whose writes never complete.
     struct NeverWrites;
 
@@ -705,7 +715,7 @@ mod tests {
         fn healthy(period: Duration) -> Self {
             let (sink, written) = futures::channel::mpsc::unbounded();
             let (sender, queue) = WsSender::new();
-            let writer = tokio::spawn(writer::write_side(sink, queue, period, HOUR));
+            let writer = tokio::spawn(writer::write_side(sink, queue, Some(period), fixed(HOUR)));
             let (client, frames) = futures::channel::mpsc::unbounded();
             let log = Arc::new(Mutex::new(Log::default()));
             let rx_deadline = period * USER_SOCKET_SILENT_PERIODS;
@@ -818,7 +828,12 @@ mod tests {
     #[tokio::test]
     async fn a_write_that_does_not_complete_ends_the_connection_through_the_cleanup() {
         let (sender, queue) = WsSender::new();
-        let writer = tokio::spawn(writer::write_side(NeverWrites, queue, HOUR, BOUND));
+        let writer = tokio::spawn(writer::write_side(
+            NeverWrites,
+            queue,
+            Some(HOUR),
+            fixed(BOUND),
+        ));
         let (_client, frames) = futures::channel::mpsc::unbounded();
         let log = Arc::new(Mutex::new(Log::default()));
         let started = Instant::now();
@@ -840,7 +855,12 @@ mod tests {
     #[tokio::test]
     async fn a_full_queue_ends_the_connection_through_the_cleanup() {
         let (sender, queue) = WsSender::with_limits(2, USER_SOCKET_QUEUE_BYTES);
-        let writer = tokio::spawn(writer::write_side(NeverWrites, queue, HOUR, HOUR));
+        let writer = tokio::spawn(writer::write_side(
+            NeverWrites,
+            queue,
+            Some(HOUR),
+            fixed(HOUR),
+        ));
         let (_client, frames) = futures::channel::mpsc::unbounded();
         let log = Arc::new(Mutex::new(Log::default()));
         let task = spawn_serve(frames, writer, &sender, HOUR, &log);

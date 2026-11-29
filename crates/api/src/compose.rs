@@ -800,7 +800,9 @@ mod tests {
     use axum::extract::ws::Message;
     use futures::StreamExt;
     use roomler_ai_remote_control::ServerMsg;
-    use roomler_core::ws::writer::{Queued, USER_SOCKET_QUEUE_BYTES, WsSender, write_side};
+    use roomler_core::ws::writer::{
+        Queued, SendDeadline, USER_SOCKET_QUEUE_BYTES, WsSender, write_side,
+    };
     use std::time::Duration;
     use tokio::time::timeout;
 
@@ -817,7 +819,12 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         let (sender, queue) = WsSender::new();
         let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
-        let _writer = tokio::spawn(write_side(sink, queue, HOUR, HOUR));
+        let _writer = tokio::spawn(write_side(
+            sink,
+            queue,
+            Some(HOUR),
+            SendDeadline::fixed(HOUR),
+        ));
         let pump = tokio::spawn(pump_controller_replies(rx, sender));
 
         for id in 1..=3 {
