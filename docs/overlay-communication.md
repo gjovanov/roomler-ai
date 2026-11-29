@@ -175,7 +175,7 @@ together:
   node, and before it builds the netmap or fans the node, a join reads its
   owner's row (the agent's or the tunnel client's) and its org again, on the
   primary, and applies its start's two gates once more
-  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3648`,
+  (`settle_join_against_owner`, `crates/modules/network/src/overlay.rs:3661`,
   called at `:629`). A removed or missing owner row, one that cannot be read,
   or an archived org releases the node through the one writer above, and the
   join sends nothing else. An org that cannot be read admits, as at the start.
