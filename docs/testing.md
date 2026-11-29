@@ -561,8 +561,8 @@ each a check named `Vendored <fork> tests`, so the two old checks keep their nam
 |---|---|---|---|---|
 | `rtp` ([`:3243`](../.github/workflows/ci.yml#L3243)) | ubuntu-latest | `--lib` | none | 68 passed |
 | `scrap` ([`:3251`](../.github/workflows/ci.yml#L3251)) | ubuntu-latest, after the apt sets of `ci-linux-system-deps` | `--lib`. The fork has no tests: the entry builds its X11 arm, patched too, as a test binary, which links libxcb, so a test added to the fork runs from its first PR. The quartz and DXGI arms compile in the macOS and Windows jobs' agent builds | none | 0 |
-| `webrtc` ([`:3256`](../.github/workflows/ci.yml#L3256)) | ubuntu-latest | `--lib`, with the `webrtc-sctp`, `webrtc-ice` and `rtp` forks given as `--config` patches: the fork calls their patched API, and against crates.io's copies it does not compile. On Windows, `test-binds.yml` runs the same tests under the bind audit, where the one that binds off loopback on purpose, mDNS gathering, is ignored ([above](#how-tests-bind-4500)) | none | 149 passed, 1 ignored upstream (`test_rtp_transceiver_stopping`) |
-| `webrtc-ice` ([`:3265`](../.github/workflows/ci.yml#L3265)) | ubuntu-latest | `--lib`. Since FR-148 P4 the fork holds the carrier rank, and `agent_carrier_rank_test.rs` is its only proof | none | 134 passed with the four mDNS cells skipped, and each of the four passed alone; `test_udp_mux` failed on a WSL2 host (below) |
+| `webrtc` ([`:3256`](../.github/workflows/ci.yml#L3256)) | ubuntu-latest | `--lib`, with the `webrtc-sctp`, `webrtc-ice` and `rtp` forks given as `--config` patches: the fork calls their patched API, and against crates.io's copies it does not compile. On Windows, `test-binds.yml` runs the same tests under the bind audit, where the one that binds off loopback on purpose, mDNS gathering, is ignored ([above](#how-tests-bind-4500)) | none | 154 passed, 1 ignored upstream (`test_rtp_transceiver_stopping`) |
+| `webrtc-ice` ([`:3265`](../.github/workflows/ci.yml#L3265)) | ubuntu-latest | `--lib`. Since FR-148 P4 the fork holds the carrier rank, and `agent_carrier_rank_test.rs` is its only proof | none | 141 passed on ubuntu-latest, the four mDNS cells among them. By hand on a WSL2 host the four were skipped and each passed alone; `test_udp_mux` fails there, and `test_agent_restart_both_side` can hang (below) |
 | `webrtc-sctp` ([`:3269`](../.github/workflows/ci.yml#L3269)) | ubuntu-latest | `--lib` | `fuzz_artifact_test::packet_crash_artifacts` and `fuzz_artifact_test::param_crash_artifacts`: both read `fuzz/artifacts`, which the crates.io package does not ship | 181 passed |
 | `wintun-bindings` ([`:3285`](../.github/workflows/ci.yml#L3285)) | windows-latest | `--lib --all-features`: the features the agent ships (`tun` asks for `panic_on_unsent_packets`, `async`, `enable_inner_logging` and `winreg`) and `verify_binary_signature`, which the fork's one test needs. It checks the publisher's signature on the bundled `wintun/bin/amd64/wintun.dll`, with no driver, no admin and no revocation fetch | none | 1 passed, natively on Windows |
 
@@ -633,6 +633,10 @@ Known limits:
   networking mode, alone too. Its three connections are each registered by their first
   packet, and then only one of them carries its 8 KiB datagrams. It passed in the old
   `vendored-ice` job on ubuntu-latest, where the entry runs, so it is not skipped.
+- `webrtc-ice`'s `agent::agent_test::test_agent_restart_both_side` hung on a WSL2 host in
+  mirrored networking mode until a 30-minute timeout ended the run (#4549, 2026-11-28). Its two
+  agents take no STUN or TURN URL and gather host candidates on every interface of the host. It
+  passes on ubuntu-latest, where the entry runs.
 - The four upstream mDNS cells of `webrtc-ice` run on ubuntu-latest since #4536, and no entry
   runs them on Windows: one of them hung for minutes on a Windows box. The fork's patch leaves
   `src/mdns/` alone, but the two connection cells resolve the other agent's `.local` names, the
