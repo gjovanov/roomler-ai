@@ -37,7 +37,7 @@ use crate::agent_presence_tests::{enroll, open_agent_socket};
 use crate::fixtures::seed::SeededTenant;
 use crate::fixtures::test_app::TestApp;
 use crate::session_carrier_tests::{enrol_real, spawn_real_agent, wait_online};
-use crate::session_media_plan_tests::{Logged, LoggedGuard};
+use crate::session_media_plan_tests::Logged;
 
 const HANDOVER: &str = "rc:agent.handover";
 
@@ -433,7 +433,7 @@ fn lines_with(logged: &Logged, needle: &str) -> usize {
 /// sessions for a minute, with the device's own key at `key`.
 struct Raced {
     logged: Logged,
-    _log: LoggedGuard,
+    _log: roomler_log_capture::Scope,
     _app: TestApp,
     cfg: AgentConfig,
     relay: Relay,
