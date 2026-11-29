@@ -613,8 +613,8 @@ credentials root's file holds changes no credential, and the switch lets that re
 renewed since is a splice, and is refused.
 
 **What the plan says.** `--dry-run` and the plan name each `next.json` that goes in place first (`describe_revert`
-`:3658-3665`), and `revert_digest` covers its bytes (`:2206-2209`), so a detached run that reads another
-`next.json` plans again. The undo is unchanged.
+`:3658-3665`), and `revert_digest` covers its bytes (`:2206-2209`), so a detached run whose plan reads another
+`next.json` changes nothing and says that the Mac changed after the plan was said. The undo is unchanged.
 
 **The Mac host.** `write_root` (`:4652-4689`, the arm `:4656`) takes `Next { uid }` through the arm that checks
 `/etc/roomler/one-row` and the uid's folder before the write; its temporary file, `fsync` and link are unchanged.
