@@ -184,8 +184,8 @@ pub async fn handle_agent_socket(
     // writes `Offline` only while no newer hello has replaced it.
     let conn_id = uuid::Uuid::new_v4().to_string();
 
-    // Persist: mark online, update hello fields on the Mongo row. Best-effort —
-    // signaling still works if Mongo lags.
+    // Persist: mark online, update hello fields on the Mongo row, while it is live
+    // and not quarantined (#4685). Best-effort: signaling still works if Mongo lags.
     if let Err(e) = state
         .agents
         .update_hello(
@@ -338,7 +338,7 @@ pub async fn handle_agent_socket(
     // goodbye and the close frame go out through the writer; and the teardown
     // runs, which finds the entry gone and so writes no Offline. Its pump
     // never starts, so nothing the Hub queued for this connection reaches the
-    // device. A read that fails admits, as the upgrade's read does. The
+    // device. A read that fails admits, as the rotation's read does. The
     // removal writes the row before its kick, on every pod
     // (`removal::remove_agent_device`), so in any order of the two a removed
     // device's connection is taken by the kick or ends here.
@@ -1626,7 +1626,7 @@ enum RowVerdict {
 /// #4685 — the verdict on the registration's read, from the read's result
 /// alone: `Ok` carries the row as `refusal_reason` judges it (`Some` refuses).
 /// A row it refuses and a row that is gone refuse; a row it admits admits,
-/// and so does a read that failed, as the upgrade's read does, so a database
+/// and so does a read that failed, as the rotation's read does, so a database
 /// error never reads as a removed row.
 fn row_verdict(read: DaoResult<Option<&'static str>>) -> RowVerdict {
     match read {
@@ -2703,9 +2703,9 @@ mod tests {
     // ─── #4685: the registration's read of the row after its admit ───────
 
     /// The verdict is `refusal_reason`'s on the row: a live row admits, a
-    /// removed row refuses whatever its status reads (the hello writes
-    /// `Online` before the admit), and a quarantined row refuses. A row that
-    /// is gone refuses; a read that fails admits, as the upgrade's read does.
+    /// removed row refuses whatever its status reads (a removal leaves the
+    /// status as it was), and a quarantined row refuses. A row that
+    /// is gone refuses; a read that fails admits, as the rotation's read does.
     #[test]
     fn the_registrations_read_admits_only_a_row_the_upgrade_admits() {
         use crate::auth_agent::refusal_reason_parts as rule;

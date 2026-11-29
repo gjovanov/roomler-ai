@@ -16,13 +16,17 @@
 //! after the admit (`rc.registration_row_check_pause`, which no deployment
 //! can set): through the DAO, or through the admin's removal, whose kick
 //! takes the entry the admit made.
+//!
+//! Before the admit, the hello's write of the row matches only a row a
+//! registration admits: it writes nothing on a quarantined row or on a
+//! removed one (the last cell, at the DAO).
 
 use std::time::Duration;
 
 use bson::doc;
 use bson::oid::ObjectId;
 use futures::StreamExt;
-use roomler_ai_remote_control::models::AgentStatus;
+use roomler_ai_remote_control::models::{AgentCaps, AgentStatus};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -344,4 +348,87 @@ async fn a_registered_connection_is_taken_by_its_devices_removal_on_another_pod(
     );
     assert!(!app2.state.fleet().rc_hub.is_agent_online(aid), "{case}");
     assert_ne!(present(&app1, aid).await, Some(true), "{case}: no presence");
+}
+
+/// The hello's write of the row matches only a row a registration admits. On
+/// a live row it writes `online`, the connection's id and what the device
+/// reports. On a quarantined row and on a removed one it writes nothing and
+/// answers `false`, as it does for a row that is gone, so the registration's
+/// read finds each of them as it was.
+#[tokio::test]
+async fn a_hello_writes_only_on_a_row_a_registration_admits() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("rghw").await;
+    let tenant_id = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let agents = &app.state.fleet().agents;
+    let hello = |aid: ObjectId, conn: &'static str| async move {
+        agents
+            .update_hello(
+                aid,
+                "9.9.9",
+                &[],
+                &AgentCaps::default(),
+                &[],
+                "",
+                "",
+                "",
+                false,
+                conn,
+            )
+            .await
+            .expect("the hello's write")
+    };
+
+    let (agent_id, _) = enroll(&app, &seeded, "mach-rghw-live").await;
+    let live = ObjectId::parse_str(&agent_id).unwrap();
+    assert!(hello(live, "conn-live").await, "a live row is written");
+    let written = row(&app, live).await.expect("the live row");
+    assert_eq!(written.get_str("status").ok(), Some("online"));
+    assert_eq!(written.get_str("conn_id").ok(), Some("conn-live"));
+    assert_eq!(written.get_str("agent_version").ok(), Some("9.9.9"));
+
+    let (agent_id, _) = enroll(&app, &seeded, "mach-rghw-quarantined").await;
+    let quarantined = ObjectId::parse_str(&agent_id).unwrap();
+    assert!(
+        agents
+            .mark_status(quarantined, AgentStatus::Quarantined)
+            .await
+            .expect("the quarantine"),
+        "the row is quarantined"
+    );
+    let before = row(&app, quarantined).await.expect("the quarantined row");
+    assert!(
+        !hello(quarantined, "conn-quarantined").await,
+        "a quarantined row is not written"
+    );
+    assert_eq!(
+        row(&app, quarantined).await.as_ref(),
+        Some(&before),
+        "a quarantined row stays as it was"
+    );
+
+    let (agent_id, _) = enroll(&app, &seeded, "mach-rghw-removed").await;
+    let removed = ObjectId::parse_str(&agent_id).unwrap();
+    assert!(
+        agents
+            .soft_delete(tenant_id, removed)
+            .await
+            .expect("the removal"),
+        "the row is removed"
+    );
+    let before = row(&app, removed).await.expect("the tombstone");
+    assert!(
+        !hello(removed, "conn-removed").await,
+        "a removed row is not written"
+    );
+    assert_eq!(
+        row(&app, removed).await.as_ref(),
+        Some(&before),
+        "a removed row stays as it was"
+    );
+
+    assert!(
+        !hello(ObjectId::new(), "conn-gone").await,
+        "a row that is gone is not written"
+    );
 }

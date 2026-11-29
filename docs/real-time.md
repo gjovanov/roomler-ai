@@ -1498,7 +1498,7 @@ Then, whatever the rotation says, every registration runs in one order (#4685):
 2. **The row, on the primary.** The registration reads the device's row
    (`registration_row`, `socket.rs:1642`) and judges it as the upgrade does
    (`refusal_reason`): a row that is removed or quarantined refuses, and so does a row that
-   is gone. A read that fails admits, as the upgrade's read does, with the warning `agent row
+   is gone. A read that fails admits, as the rotation's read does, with the warning `agent row
    unreadable after the admit: admitted, as at the upgrade`.
 3. **The announcement**, for a row the read admits: the sessions' and the tunnels' resume
    announcements and the hand-over level, the ONLINE transition, the presence claim and the
@@ -1516,6 +1516,11 @@ the device. The line is `refusing agent WS with rc:goodbye`, with `at=registrati
 writes the row before its kick, on every pod
 ([`device-credentials.md`](device-credentials.md#a-registration-reads-the-row-after-its-admit-4685)),
 so in any order of a removal and a registration the device's connection ends the same way.
+
+The hello's write of the row comes before step 1 (`socket.rs:189-206`). It matches only a row
+that is live and not quarantined (`AgentDao::update_hello`,
+`crates/services/src/dao/agent.rs:628`), so on a removed or quarantined row it writes nothing,
+and step 2 reads such a row as it was.
 
 **The grep.** Since #4402 a pod's log is plain text; a log written before that roll carries
 ANSI colour codes, which the `sed` below strips (on plain text it changes nothing). Tenant affinity pins
