@@ -1322,6 +1322,9 @@ pub async fn run(
     let mut tunnel_peers: HashMap<bson::oid::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>> =
         HashMap::new();
     let mut tunnel_quic_peers: TunnelQuicPeers = HashMap::new();
+    // #4719 — what this org parked in R3's stash ends with this loop, however
+    // the loop ends: no connection of it comes back to reclaim it.
+    let _parked = EndParkedQuicPeers(cfg.tenant_id.clone());
     // FR-138 P2a — this org's remote-control sessions, owned here and lent to
     // each connection, so a live one can outlive the socket it was built on.
     // Every return below closes it first.
@@ -7354,8 +7357,12 @@ fn reap_quic_peer(
 /// keeps the session from being terminated meanwhile. Gated on
 /// `tunnel_peers_survive_reattach` (default off ⇒ pre-R3 byte-identical).
 /// Size-capped so a long agent outage (client re-opened elsewhere ⇒ orphaned
-/// peers) can't leak sockets without bound; a dropped peer self-closes via
-/// its #602 Drop.
+/// peers) can't leak sockets without bound. #4719 — every way out of the
+/// stash but a reclaim's re-adoption ends the peer
+/// ([`crate::tunnel::quic_peer::AgentQuicPeer::end`]) once the stash's lock is
+/// released: past the cap, displaced by a park for its own session, at a
+/// reclaim that reads the switch off or finds its accept loop ended, and at
+/// the end of its org's loop ([`EndParkedQuicPeers`]).
 /// A control-WS session's live QUIC tunnel peers, keyed by tunnel session id.
 type TunnelQuicPeers = HashMap<bson::oid::ObjectId, Arc<crate::tunnel::quic_peer::AgentQuicPeer>>;
 
@@ -7373,22 +7380,21 @@ fn tunnel_peers_survive_enabled() -> bool {
 }
 
 /// Reclaim the tenant's stashed QUIC peers at the start of a control-WS
-/// session. Empty when the flag is off — pre-R3 behaviour byte-identical.
+/// session. Empty when the flag is off: what an earlier exit parked for the
+/// tenant is then ended (#4719), and a device that never turns R3 on has
+/// parked none.
 fn reclaim_survived_quic_peers(tenant: &str) -> TunnelQuicPeers {
     reclaim_quic_peers(tenant, tunnel_peers_survive_enabled())
 }
 
 /// [`reclaim_survived_quic_peers`], with the R3 gate read by the caller.
 fn reclaim_quic_peers(tenant: &str, survive: bool) -> TunnelQuicPeers {
+    let mut map = take_parked_quic_peers(tenant);
     if !survive {
+        end_quic_peers_out_of_stash(map.into_values(), "r3_off");
         return HashMap::new();
     }
-    let mut map = TUNNEL_QUIC_SURVIVAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(tenant)
-        .unwrap_or_default();
-    drop_parked_quic_corpses(&mut map, tenant);
+    end_parked_quic_corpses(&mut map);
     if !map.is_empty() {
         info!(
             count = map.len(),
@@ -7398,26 +7404,27 @@ fn reclaim_quic_peers(tenant: &str, survive: bool) -> TunnelQuicPeers {
     map
 }
 
-/// #1754 — drop from a reclaimed R3 stash every peer whose one connection
+/// #1754 — take out of a reclaimed R3 stash every peer whose one connection
 /// already ended while it was parked (the client gave up during the
 /// outage). Such a peer is a corpse: re-adopted into the new session's map,
 /// its endpoint socket and, on the relayed flavours, its TURN allocation
 /// would live until a terminate that a client already gone never sends.
-/// Its own report on the reap channel is answered by an empty map. Each is
-/// reaped as the reap arm does ([`reap_quic_peer`]). Returns how many were
-/// dropped.
-fn drop_parked_quic_corpses(map: &mut TunnelQuicPeers, tenant: &str) -> usize {
-    let before = map.len();
+/// Its own report on the reap channel is answered by an empty map. #4719 —
+/// each is ended ([`crate::tunnel::quic_peer::AgentQuicPeer::end`]). Returns
+/// how many were ended.
+fn end_parked_quic_corpses(map: &mut TunnelQuicPeers) -> usize {
+    let mut corpses = Vec::new();
     map.retain(|sid, peer| {
-        if peer.accept_ended() {
-            info!(session_id = %sid, "R3: dropping a parked QUIC tunnel peer whose client left during the reattach (#1754)");
-            reap_quic_peer(tenant, *sid, peer);
-            false
-        } else {
-            true
+        if !peer.accept_ended() {
+            return true;
         }
+        info!(session_id = %sid, "R3: ending a parked QUIC tunnel peer whose client left during the reattach (#1754)");
+        corpses.push(Arc::clone(peer));
+        false
     });
-    before - map.len()
+    let ended = corpses.len();
+    end_quic_peers_out_of_stash(corpses, "accept_ended");
+    ended
 }
 
 /// On a TRANSIENT control-WS exit (RX deadline, resume-skew, netstate probe,
@@ -7429,7 +7436,10 @@ async fn park_survived_quic_peers(tunnel_quic_peers: &mut TunnelQuicPeers, tenan
     park_quic_peers(tunnel_quic_peers, tenant, tunnel_peers_survive_enabled()).await;
 }
 
-/// [`park_survived_quic_peers`], with the R3 gate read by the caller.
+/// [`park_survived_quic_peers`], with the R3 gate read by the caller. The
+/// stash holds one peer a session and [`TUNNEL_QUIC_SURVIVAL_CAP`] a tenant:
+/// a peer that a park displaces for its own session, and each one past the
+/// cap, leaves it ended (#4719).
 async fn park_quic_peers(tunnel_quic_peers: &mut TunnelQuicPeers, tenant: &str, survive: bool) {
     if !survive {
         close_all_tunnel_quic_peers(tunnel_quic_peers).await;
@@ -7439,25 +7449,79 @@ async fn park_quic_peers(tunnel_quic_peers: &mut TunnelQuicPeers, tenant: &str, 
         return;
     }
     let count = tunnel_quic_peers.len();
-    let mut stash = TUNNEL_QUIC_SURVIVAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let slot = stash.entry(tenant.to_string()).or_default();
-    for (sid, peer) in tunnel_quic_peers.drain() {
-        slot.insert(sid, peer);
-    }
-    while slot.len() > TUNNEL_QUIC_SURVIVAL_CAP {
-        let Some(k) = slot.keys().next().cloned() else {
-            break;
-        };
-        slot.remove(&k); // dropped peer self-closes (#602 Drop)
-    }
-    let stashed = slot.len();
-    drop(stash);
+    let mut out = Vec::new();
+    let stashed = {
+        let mut stash = TUNNEL_QUIC_SURVIVAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let slot = stash.entry(tenant.to_string()).or_default();
+        for (sid, peer) in tunnel_quic_peers.drain() {
+            // The same peer parked again stays; another one leaves.
+            if let Some(held) = slot.insert(sid, Arc::clone(&peer))
+                && !Arc::ptr_eq(&held, &peer)
+            {
+                out.push(held);
+            }
+        }
+        while slot.len() > TUNNEL_QUIC_SURVIVAL_CAP {
+            let Some(k) = slot.keys().next().cloned() else {
+                break;
+            };
+            out.extend(slot.remove(&k));
+        }
+        slot.len()
+    };
+    // The stash's lock is released here.
+    end_quic_peers_out_of_stash(out, "park");
     info!(
         count,
         stashed, "R3: parked QUIC tunnel peers to survive the control-WS reattach"
     );
+}
+
+/// #4719 — `tenant`'s slot taken out of R3's stash
+/// ([`TUNNEL_QUIC_SURVIVAL`]), under its lock and for no longer.
+fn take_parked_quic_peers(tenant: &str) -> TunnelQuicPeers {
+    TUNNEL_QUIC_SURVIVAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(tenant)
+        .unwrap_or_default()
+}
+
+/// #4719 — end each peer that leaves R3's stash and is not re-adopted
+/// ([`crate::tunnel::quic_peer::AgentQuicPeer::end`]), with one line that says
+/// how many and which way out. The caller took them out under the stash's
+/// lock and calls this once it is released.
+fn end_quic_peers_out_of_stash(
+    peers: impl IntoIterator<Item = Arc<crate::tunnel::quic_peer::AgentQuicPeer>>,
+    way: &'static str,
+) {
+    let peers: Vec<_> = peers.into_iter().collect();
+    if peers.is_empty() {
+        return;
+    }
+    for peer in &peers {
+        peer.end();
+    }
+    info!(
+        count = peers.len(),
+        way, "R3: ended QUIC tunnel peers that left the stash"
+    );
+}
+
+/// #4719 — what an org's loop (`run`) parked in R3's stash ends with the
+/// loop, however the loop ends: a return, a `?`, or its task dropped. No
+/// connection of it comes back to reclaim it.
+struct EndParkedQuicPeers(String);
+
+impl Drop for EndParkedQuicPeers {
+    fn drop(&mut self) {
+        end_quic_peers_out_of_stash(
+            take_parked_quic_peers(&self.0).into_values(),
+            "org_loop_ended",
+        );
+    }
 }
 
 type Ws =
@@ -9969,8 +10033,8 @@ mod tests {
     }
 
     /// #1754 — the R3 reclaim re-adopts only parked peers whose connection
-    /// is still open; one whose accept task ended while parked is closed and
-    /// dropped instead of living on until a terminate that never comes.
+    /// is still open; one whose accept task ended while parked is ended
+    /// instead of re-adopted (#4719).
     #[tokio::test(flavor = "multi_thread")]
     async fn the_reclaim_drops_a_parked_quic_peer_whose_connection_ended() {
         let (reap_tx, _reap_rx) = mpsc::channel(8);
@@ -9991,11 +10055,7 @@ mod tests {
         assert!(!live.accept_ended(), "the live one has not");
 
         let mut map: TunnelQuicPeers = HashMap::from([(live_sid, live), (dead_sid, dead)]);
-        assert_eq!(
-            drop_parked_quic_corpses(&mut map, &bson::oid::ObjectId::new().to_hex()),
-            1,
-            "one corpse dropped"
-        );
+        assert_eq!(end_parked_quic_corpses(&mut map), 1, "one corpse ended");
         assert!(map.contains_key(&live_sid), "the live peer is re-adopted");
         assert!(!map.contains_key(&dead_sid), "the corpse is not");
         map[&live_sid].close();
@@ -11876,6 +11936,29 @@ mod tests {
             end_stashed(&tenant);
         }
 
+        /// The same peer parked twice stays the one the stash holds for its
+        /// session: it does not leave the stash, and it is not ended.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_peer_parked_again_is_not_ended() {
+            let tenant = ObjectId::new().to_hex();
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let (sid, peer, link) = peer_and_link(&reap_tx);
+            park_quic_peers(
+                &mut HashMap::from([(sid, Arc::clone(&peer))]),
+                &tenant,
+                true,
+            )
+            .await;
+            park_quic_peers(&mut HashMap::from([(sid, peer)]), &tenant, true).await;
+            assert!(!link.ended(), "a peer parked again is not ended");
+            assert_eq!(
+                stashed(&tenant),
+                Some(vec![sid]),
+                "and the stash still holds it"
+            );
+            end_stashed(&tenant);
+        }
+
         /// A reclaim that reads R3's switch off re-adopts nothing, and what the
         /// stash held for the tenant leaves it ended.
         #[tokio::test(flavor = "multi_thread")]
@@ -11897,6 +11980,27 @@ mod tests {
                 None,
                 "and the stash keeps nothing for the tenant"
             );
+        }
+
+        /// A device that never turns R3 on: its park puts nothing in the
+        /// stash, and its reclaim and the end of its org's loop find nothing
+        /// there and say nothing of R3.
+        #[tokio::test]
+        async fn with_r3_never_on_the_stash_holds_and_ends_nothing() {
+            let logs = Logged::start();
+            let tenant = ObjectId::new().to_hex();
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let sid = ObjectId::new();
+            let mut peers = HashMap::from([(sid, quic_peer_for(sid, &reap_tx))]);
+            park_quic_peers(&mut peers, &tenant, false).await;
+            assert_eq!(stashed(&tenant), None, "nothing is parked");
+            assert!(
+                reclaim_quic_peers(&tenant, false).is_empty(),
+                "nothing is reclaimed"
+            );
+            drop(EndParkedQuicPeers(tenant));
+            let said = logs.lines_with("R3:");
+            assert!(said.is_empty(), "nothing of R3 is said: {said:?}");
         }
 
         /// A parked peer whose accept loop ended is not re-adopted at the
