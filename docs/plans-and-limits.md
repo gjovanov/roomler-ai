@@ -88,9 +88,9 @@ staged by the mode.
 | tunnel clients | `crates/modules/network/src/routes/tunnel.rs:453` | 403, before the single-use token is claimed (#3328) |
 | members | invite and admin add (`crates/api/src/routes/invite.rs:241`) | 403 naming the counts |
 | storage | upload (`crates/modules/chat/src/file.rs:312`) | 403; the check is `current + incoming`, so a file that exactly fills the quota fits |
-| meeting participants | `media:join` on the owner pod (`crates/modules/conference/src/ws_media.rs:414`) | `media:error`; a rejoining participant keeps their seat |
+| meeting participants | `media:join` on the owner pod (`crates/modules/conference/src/ws_media.rs:448`) | `media:error`; a rejoining participant keeps their seat |
 | meeting length | the sweep (`crates/modules/conference/src/meeting_cap.rs:100`) | `room:call_ending_soon` at 55, `room:call_ended {reason: plan_limit}` at 60 |
-| concurrent sessions | the hub, after its coalesce (`crates/modules/fleet/src/hub.rs:1889`); with `rc.session_slots` on, a cluster-wide slot claimed on the pod that owns the device before the hub runs (`crates/modules/remote/src/slots.rs`) | `org_session_limit`, naming who holds the slot and where; an external session gets `session_limit` |
+| concurrent sessions | the hub, after its coalesce (`crates/modules/fleet/src/hub.rs:1965`); with `rc.session_slots` on, a cluster-wide slot claimed on the pod that owns the device before the hub runs (`crates/modules/remote/src/slots.rs`) | `org_session_limit`, naming who holds the slot and where; an external session gets `session_limit` |
 | relay past the month's allowance | the DERP forward path, on the API pods (`crates/modules/network/src/derp.rs:853`) and on every PoP (`crates/derp-relay/src/main.rs:186`) | **never refused**: bulk frames are held to the plan's rate (*The relay allowance* below) |
 | recordings, exit nodes, MagicDNS | `require_feature` at each route | 403 in feature wording ("not available on the Free plan"). Every plan has exit nodes (since P4d) and MagicDNS, so of these three only recordings is refused today |
 
@@ -278,10 +278,10 @@ the plan that still gets the 409 says the same and reads the summary again
 Every org is created on `free`, on every server (`crates/services/src/dao/tenant.rs:328`).
 On the hosted service that is a plan; on a self-hosted server it only means nobody sold the
 org anything. `Core::plans_sold` (`crates/core/src/state.rs:141`) is true only where the
-hosted `saas` module is compiled in and switched on (`crates/api/src/state.rs:352`); the
+hosted `saas` module is compiled in and switched on (`crates/api/src/state.rs:341`); the
 published self-host image and the compose build both leave it out. With it false,
 `roomler_core::quota` refuses nothing and counts nothing (`crates/core/src/quota.rs:49`), and
-the session cap (`crates/modules/remote/src/controller.rs:854`) and the meeting sweep
+the session cap (`crates/modules/remote/src/controller.rs:898`) and the meeting sweep
 (`crates/modules/conference/src/meeting_cap.rs:104`) stand down.
 
 ⚠️ Until FR-115 found it, nothing exempted a self-hosted server: the device cap had always

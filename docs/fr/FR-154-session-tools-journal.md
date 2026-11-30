@@ -210,4 +210,7 @@ holds and never holds, the writers, the report, and the kill switches, with link
 ## Related
 
 FR-8 (#780, crestore) · FR-136 (#3457, hub-guard) · FR-152 (#4290, the cold rotation; its `events.log` is the
-model for this journal) · Cache Keeper, the hold for a person's cold prompt.
+model for this journal) · FR-161 (#4573, which took over this FR's fix-list rows on cold re-reads; its gate, its replay
+and the journal lines they write are in
+[`agent-hub.md` §12.6](../agent-hub.md#126-the-session-tools-no-re-read-a-pack-would-replace)) · Cache Keeper, the hold
+for a person's cold prompt.

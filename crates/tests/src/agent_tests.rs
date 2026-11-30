@@ -111,7 +111,10 @@ async fn run_agent_signaling_on(
         // an empty slot is the correct value, not a stub.
         Default::default(),
         broker,
-        roomlerd::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+        roomlerd::tunnel::client_mgr::TunnelClientHub::new_with(
+            "test".into(),
+            Gather::LoopbackOnly,
+        ),
         remote_cfg,
         // FR-27 — the live remote-control session registry. Tests never
         // read it back, but the signalling loop registers into it, so a

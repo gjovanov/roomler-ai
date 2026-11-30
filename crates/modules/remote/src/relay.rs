@@ -41,6 +41,7 @@ use roomler_ai_mod_fleet::hub::{DispatchCtx, OrgPolicy};
 use roomler_ai_remote_control::models::{ConsentMode, InputMode, RcOverlayMode, SessionPolicy};
 use roomler_ai_remote_control::signaling::{ClientMsg, Role, ServerMsg};
 use roomler_core::cluster::bus::BusError;
+use roomler_core::ws::budget::Mark;
 use tracing::{debug, info, warn};
 
 use crate::RemoteState;
@@ -234,7 +235,8 @@ pub fn wire_rc_relay(state: &RemoteState) {
                     agent_id, replaces, ..
                 } = &frame
                 {
-                    crate::row_end::before_request(&state, user_id, *agent_id, *replaces).await;
+                    crate::row_end::before_request(&state, user_id, *agent_id, *replaces, &tx)
+                        .await;
                 }
                 // FR-115 P3b — this pod owns the device, so the org's slot is
                 // claimed here, exactly as the local path claims it.
@@ -532,6 +534,8 @@ pub async fn relay_rc_frame(
 /// pod that hosted proxied sessions for this conn (fire-and-forget;
 /// the janitor sweep is the belt if the notice is lost).
 pub fn forward_conn_closed(state: &RemoteState, conn: &str) {
+    // FR-162 P2 — the mark its seat carried for those sessions goes with it.
+    crate::seat::connection_closed(&state.rc_relay_marks, conn);
     let Some((_, owners)) = state.remote_rc_conns.remove(conn) else {
         return;
     };
@@ -868,19 +872,24 @@ where
 /// refusal reaches the viewer in the words it reads on one pod. A relay Redis
 /// lost is dropped, as one lost in flight (#3840). An owner that gives no answer
 /// costs the deadline once, and its route is forgotten.
+///
+/// FR-162 P2 — `mark` is the one a request set on `conn`'s seat
+/// (`crate::seat`): the session the hub makes takes it out and keeps it. A
+/// request the hub refuses leaves it with the caller.
 pub async fn dispatch(
     state: &RemoteState,
     ctx: &DispatchCtx,
     msg: ClientMsg,
     text: &str,
     conn: &str,
+    mark: &mut Option<Mark>,
 ) -> roomler_ai_remote_control::Result<()> {
     let hub = &state.fleet.rc_hub;
     let not_held_here = matches!(
         &msg,
         ClientMsg::Terminate { session_id, .. } if hub.session_snapshot(*session_id).is_none()
     );
-    let dispatched = hub.dispatch(ctx, msg);
+    let dispatched = hub.dispatch_marked(ctx, msg, mark);
     if !not_held_here || dispatched.is_err() {
         return dispatched;
     }
