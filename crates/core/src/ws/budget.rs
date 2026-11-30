@@ -643,8 +643,8 @@ impl Permit {
     ///
     /// `false` if the budget ended this socket first (`act`). Its end is
     /// already told, so its task closes it and takes the work up nowhere.
-    /// That socket is counted (`ended_then_worked`): it is the case a number
-    /// must not cause, as a marked socket that then works is at `shadow`.
+    /// That socket is counted (`ended_then_worked`): the budget ended a
+    /// socket with work to carry, which a number that is too low does.
     ///
     /// One step under the table's lock, so a socket is ended or at work and
     /// never both. Without it, a socket told to end between its task's last
@@ -692,7 +692,7 @@ impl Permit {
             warn!(
                 role = self.role.word(),
                 identity = %self.identity,
-                times_this_hour = times,
+                role_times_this_hour = times,
                 "socket budget: a socket had work to carry, and the budget {}",
                 if goes_on { "would have ended it at act" } else { "had ended it" }
             );
@@ -884,9 +884,15 @@ mod tests {
         // does. Nothing is left to end.
         let went_on: Vec<bool> = later.iter().map(Permit::working).collect();
         assert_eq!(went_on, [false, false, false, false, true]);
-        let newest = budget.admit(Role::Device, id, policy).unwrap();
-        assert!(!newest.is_ended() && !first.is_ended());
-        assert!(!later[4].is_ended(), "a socket at work is never chosen");
+        // Two more: the first of them waits when the second is let in, so
+        // one socket is over the number. It is that one, and neither of the
+        // two older sockets at work.
+        let newer = let_in(&budget, Role::Device, id, policy, 2);
+        assert_eq!(ended(&newer), [true, false]);
+        assert!(
+            !first.is_ended() && !later[4].is_ended(),
+            "a socket at work is never chosen"
+        );
     }
 
     #[test]

@@ -186,8 +186,8 @@ impl SocketEnd {
     /// FR-162 P1 — a socket the socket budget ended is at debug too. That end
     /// is the server's own doing, and the table has said and counted it: its
     /// line names the device at the 1st, 2nd, 4th, 8th... time in an hour, so
-    /// a device that stays over its number does not fill the log, and a line
-    /// here for each socket would undo that.
+    /// a device that stays over its number does not fill the log with
+    /// warnings. A warning here for each socket would undo that.
     pub(crate) fn log_before_hello(&self, agent_id: ObjectId) {
         if matches!(self, SocketEnd::Budget) {
             debug!(

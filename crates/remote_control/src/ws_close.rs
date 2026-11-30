@@ -24,8 +24,8 @@ pub const UNUSED_HANDOVER_PROBE: &str = "handover-probe-unused";
 /// holds more of them on a pod than its number, the newest is let in and the
 /// oldest is ended: an attempt its daemon gave up when it dialed again. No
 /// typed goodbye goes in front of the close, so a daemon of any version reads
-/// it as one failed attempt. The reason says why to whoever reads the
-/// device's log.
+/// it as one failed attempt. No released daemon reads a close frame's code or
+/// its reason: they say why to whoever reads a capture, and to the tests.
 ///
 /// The server writes it.
 pub const SOCKET_BUDGET: &str = "socket-budget";

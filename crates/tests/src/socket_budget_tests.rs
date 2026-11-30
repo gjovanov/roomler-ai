@@ -250,7 +250,7 @@ async fn a_devices_socket_waits_until_its_hello_and_leaves_the_table_with_its_ta
     );
     assert_eq!(now.would_end_total, 0, "{now:?}");
 
-    // Its hello registers: it carries work, and waits no longer.
+    // Its hello is read: it carries work, and its wait is over.
     say_hello(&mut first).await;
     wait_agent_online(&app, &seeded, &agent_id).await;
     let now = eventually(budget, Role::Device, |g| g.waiting == 1).await;
@@ -440,10 +440,24 @@ async fn at_act_a_device_over_its_number_holds_the_number_and_its_newest_socket_
         );
     }
 
-    // A hello on the newest registers: the device is online, and that socket
-    // waits no longer.
+    // A hello on the newest registers: the device is online, the Hub holds
+    // its connection, and that socket's wait is over. The row's status is
+    // written before the registration, so the Hub is asked too.
     say_hello(&mut newest).await;
     wait_agent_online(&app, &seeded, &agent_id).await;
+    let device = ObjectId::parse_str(&agent_id).unwrap();
+    let mut registered = false;
+    for _ in 0..100 {
+        registered = app.state.fleet().rc_hub.is_agent_online(device);
+        if registered {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        registered,
+        "the newest socket's hello did not register in the Hub within 5 s"
+    );
     let now = eventually(budget, Role::Device, |g| g.waiting == number - 1).await;
     assert_eq!(
         (now.sockets, now.waiting, now.ended_total),
