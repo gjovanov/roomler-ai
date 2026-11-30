@@ -437,10 +437,27 @@ async fn admit(
     // FR-155 P1d — the registration is judged again under what the upgrade
     // admitted.
     let generation = claims.generation;
+    // FR-162 — counted from here to the end of the socket's task, under the
+    // device's id as its own role: a device's relay socket is not one of its
+    // control sockets. P3: it waits until its registration frame is read and
+    // admitted (`crate::derp_budget`). Its number and its wait are the role's
+    // settings. An upgrade that never completes drops the permit with the
+    // closure below.
+    let policy = state.settings.ws.relay_waiting_at_most().map_or(
+        roomler_core::ws::budget::Policy::COUNTED,
+        roomler_core::ws::budget::Policy::waiting_at_most,
+    );
+    let permit =
+        state
+            .core
+            .socket_budget
+            .admit(roomler_core::ws::budget::Role::Relay, agent_id, policy);
+    let (wait, ends) = crate::derp_budget::wait_of(&state.settings.ws);
+    let waits = crate::socket_wait::SocketWait::new(permit, wait, ends);
     ws.max_message_size(roomler_core::ws::upgrade::MAX_WS_MESSAGE_BYTES)
         .max_frame_size(roomler_core::ws::upgrade::MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| {
-            handle_derp_socket(state, socket, agent_id, tenant_id, generation)
+        .on_upgrade(move |socket| async move {
+            handle_derp_socket(state, socket, agent_id, tenant_id, generation, waits).await
         })
 }
 /// FR-40 P2 — the org's retired-key mode and, unless it is `off`, the ledger
@@ -546,14 +563,26 @@ pub(crate) async fn registration_generation(
 /// Drive one DERP connection: resolve the agent's node, validate its
 /// registration pubkey, add it to the registry, then pump frames until the
 /// socket closes. `tenant_id` and `generation` are what its upgrade admitted
-/// it under (FR-155 P1d).
+/// it under (FR-155 P1d). `waits` holds the socket's place in the socket
+/// budget until its registration (FR-162 P3, `crate::derp_budget`).
 async fn handle_derp_socket(
     state: NetworkState,
     socket: WebSocket,
     agent_id: ObjectId,
     tenant_id: ObjectId,
     generation: u32,
+    mut waits: crate::socket_wait::SocketWait,
 ) {
+    // FR-162 P3 — a socket the budget ended does none of the reads below.
+    // Ahead of each its task asks, and stops there with nothing written,
+    // giving back what it took by then: here its permit. The ask ahead of
+    // the retired-key read is the one at its first frame (`ended_at_frame`),
+    // and the one ahead of the generation's read is below. A read already
+    // begun runs to its end.
+    if waits.is_ended() {
+        crate::derp_budget::say_ended(agent_id, "node");
+        return;
+    }
     // Resolve this agent's overlay node → its network + its stored pubkey.
     // Refusals log at INFO: the client marks its mux "up" after merely
     // SENDING the registration frame, so a silent server-side refusal is a
@@ -574,7 +603,20 @@ async fn handle_derp_socket(
     // First frame MUST be the 32-byte registration pubkey, and it MUST equal
     // this node's own `wg_public_key` — a node can only register ITS OWN key,
     // never a peer's (which would let it intercept that peer's frames).
-    let self_pubkey: DerpPubKey = match ws_rx.next().await {
+    //
+    // FR-162 P3 — the wait for that frame hears the budget's end and the end
+    // of the socket's wait. A socket ended by then is dropped with nothing
+    // written, ahead of the registration's reads.
+    let Some(first) = crate::derp_budget::first_frame(&mut ws_rx, &mut waits).await else {
+        crate::derp_budget::say_ended(agent_id, "waiting");
+        return;
+    };
+    let registration = matches!(&first, Some(Ok(Message::Binary(b))) if b.len() == 32);
+    if crate::derp_budget::ended_at_frame(&mut waits, registration) {
+        crate::derp_budget::say_ended(agent_id, "frame");
+        return;
+    }
+    let self_pubkey: DerpPubKey = match first {
         Some(Ok(Message::Binary(b))) if b.len() == 32 => {
             let mut k = [0u8; 32];
             k.copy_from_slice(&b[..]);
@@ -635,6 +677,13 @@ async fn handle_derp_socket(
     // applied (`crate::derp_rotation`).
     let rotation = state.fleet.rc_hub.token_rotation();
     if rotation {
+        // FR-162 P3 — ended since its first frame: dropped ahead of this read,
+        // its registration counted as work that reached an ended socket, as
+        // at the deciding step below.
+        if crate::derp_budget::ended_at_frame(&mut waits, true) {
+            crate::derp_budget::say_ended(agent_id, "generation");
+            return;
+        }
         match registration_generation(&state, tenant_id, agent_id, generation).await {
             RegistrationGeneration::Admit => {}
             RegistrationGeneration::Refused { reason, row_gen } => {
@@ -670,6 +719,14 @@ async fn handle_derp_socket(
     // while the rotation is on, below the generation of the registration in
     // place for the key. An equal or a higher generation replaces it, as
     // above.
+    // FR-162 P3 — the step that turns this socket to carrying work: one step
+    // under the socket table's lock, with nothing awaited between it and the
+    // admit below. A socket the budget ended first writes no registration,
+    // replaces none, and is dropped with nothing written.
+    if !crate::derp_budget::registers(&mut waits) {
+        crate::derp_budget::say_ended(agent_id, "registration");
+        return;
+    }
     let admitted = match state.derp_generations.admit(
         &state.derp_registry,
         &state.derp_cancels,

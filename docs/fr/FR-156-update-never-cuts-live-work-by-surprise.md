@@ -1,8 +1,10 @@
 # FR-156: An update never cuts live work by surprise
 
-**Issue:** [#4491](https://github.com/gjovanov/roomler-ai/issues/4491) · **Status:** P1 built ([#4523](https://github.com/gjovanov/roomler-ai/pull/4523)), not yet
-field-verified; P1b–P5 not built. D1 and D5 are ruled (Decisions 9 and 10); D2–D4 and D6–D9 are open, each with a
-proposal.
+**Issue:** [#4491](https://github.com/gjovanov/roomler-ai/issues/4491) · **Status:** P1, P1c and P1d built
+([#4523](https://github.com/gjovanov/roomler-ai/pull/4523), [#4588](https://github.com/gjovanov/roomler-ai/pull/4588),
+[#4646](https://github.com/gjovanov/roomler-ai/pull/4646)); P1 and P1c field-verified on 0.4.241, P1 on Windows and
+Linux and P1c on Windows; F2, on the Mac, open; P1b and P2–P5 not built. D1 and D5 are ruled (Decisions 9 and
+10); D2–D4 and D6–D10 are open, each with a proposal.
 **From:** the issue's design, and the operator's rulings of 2026-11-27 on
 [#3429](https://github.com/gjovanov/roomler-ai/issues/3429#issuecomment-7214879318) (the push, the notice, the rejoin)
 and [#4469](https://github.com/gjovanov/roomler-ai/issues/4469#issuecomment-7214882225) (fix the count, in P1). Where
@@ -396,6 +398,13 @@ reaches the service and a SystemContext worker only after a reboot. The person's
 where the service reads none, since a value the service reads is the one handed on. A start that hands the switches
 on and fails is followed by today's start, with a WARN that says so (`start_handing_on`).
 
+On a Mac whose root daemon supervises the person's worker (`macos_supervise_gui_worker`: every one-row Mac, and a
+supervised two-row Mac, whose package removes the person's LaunchAgent), the worker starts through `sudo`, whose
+`env_reset` drops the root's environment. The root hands it the same list the same way (P1d): `worker_env_args` adds
+the `worker_switches` of the root's own reads after the session knobs it forwards. So the root's plist is enough
+there. The default two-row Mac, whose person's half is that LaunchAgent, still sets each switch in each half's own
+plist.
+
 ### Security
 
 | A local user or a party tries to | They get |
@@ -441,6 +450,11 @@ GREEN. The wire pins arrive with the types, and each kill-switch cell is green o
 | P1c-9 | tunnel-core `env::with_nothing_to_hand_on_the_worker_is_started_as_before` (off Windows) | with nothing to hand on, the plain start alone |
 | P1c-10 | tunnel-core `env::the_switches_handed_on_include_p1s` (off Windows) | the switches handed on name P1's by its constant, `liveness::SWITCH` |
 | P1c-11 | `win_service::supervisor::crash_sweep::every_worker_start_asks_for_the_sweep_first` (Windows CI) | both of the person's spawn calls follow the crash sweep, and every place each spawn call is written is checked, not only its first |
+| P1d-1 | `macos_supervisor::the_roots_live_work_switch_read_off_reaches_the_worker_off` (Linux, macOS and Windows CI) | a Mac's root that reads the switch as any off word hands the worker it supervises `ROOMLERD_LIVE_WORK_PROOF=0` among its `env` arguments |
+| P1d-2 | `macos_supervisor::any_other_value_of_the_roots_switch_reaches_the_worker_on` (Linux, macOS and Windows CI) | any other value, an empty one too, is handed on as `1` |
+| P1d-3 | `macos_supervisor::with_no_switch_read_the_worker_is_handed_the_forwarded_knobs_alone` (Linux, macOS and Windows CI) | a root that reads no switch, every host today, hands its worker exactly the forwarded session knobs it reads, in `WORKER_ENV_FORWARD`'s order, as before |
+| P1d-4 | `macos_supervisor::every_live_work_switch_the_root_reads_reaches_the_worker_once` (Linux, macOS and Windows CI) | each switch of `LIVE_WORK_SWITCHES` the root reads gives exactly one entry, after the forwarded knobs, so a switch P2–P4 add reaches the worker with no change to the cell |
+| P1d-5 | `macos_supervisor::no_live_work_switch_is_also_a_forwarded_knob` (Linux, macOS and Windows CI) | no suffix is on both `LIVE_WORK_SWITCHES` and `WORKER_ENV_FORWARD`, so no switch is handed on twice |
 | W1 | `updater::a_push_with_nothing_live_installs_at_once` | `Busy::IDLE`: install, no notice |
 | W2 | `updater::a_push_waits_for_live_work_and_installs_when_it_ends` | a session: wait, a look in 60 s; the next look idle: install |
 | W3 | `updater::a_push_at_its_deadline_notices_then_installs` | a session at the deadline: the notice arm, then the install 60 s later, with the warning |
@@ -512,10 +526,11 @@ rule.
 
 | Phase | What | Kill switch, or back-out | Status |
 |---|---|---|---|
-| P0 | this spec and its row in `docs/fr/README.md` | none | this pull request |
-| P1 | proven liveness: the keepalives and the read stamp, the connections' registry and its window; the flows' stamps, the process-wide list and the SOCKS front's counting copy; `Busy.tunnel_flows`, `LiveWorkInfo.tunnel_flows` and the helper's mapping; S1–S4, T1–T3, B1, U1, H1, L1 | `ROOMLERD_LIVE_WORK_PROOF=0` | merged 2026-11-28 ([#4523](https://github.com/gjovanov/roomler-ai/pull/4523), `05c2e6fdf`), not yet field-verified |
+| P0 | this spec and its row in `docs/fr/README.md` | none | merged 2026-11-27 ([#4499](https://github.com/gjovanov/roomler-ai/pull/4499), `dc0f6d8c0`) |
+| P1 | proven liveness: the keepalives and the read stamp, the connections' registry and its window; the flows' stamps, the process-wide list and the SOCKS front's counting copy; `Busy.tunnel_flows`, `LiveWorkInfo.tunnel_flows` and the helper's mapping; S1–S4, T1–T3, B1, U1, H1, L1 | `ROOMLERD_LIVE_WORK_PROOF=0` | merged 2026-11-28 ([#4523](https://github.com/gjovanov/roomler-ai/pull/4523), `05c2e6fdf`), field-verified on 0.4.241 on Windows and Linux (F1, F1b, F3); the Mac's F2 open |
 | P1b | D4: #4457's hold retired or kept, once F1 is GREEN on Windows and Linux | the hold's own code, kept until then | — |
-| P1c | the Windows service hands the live-work switch it reads to the worker it starts as the person, and starts it as before if that fails; P1c-1–P1c-11 | the old binary (no switch of its own) | PR [#4588](https://github.com/gjovanov/roomler-ai/pull/4588) |
+| P1c | the Windows service hands the live-work switch it reads to the worker it starts as the person, and starts it as before if that fails; P1c-1–P1c-11 | the old binary (no switch of its own) | merged 2026-11-29 ([#4588](https://github.com/gjovanov/roomler-ai/pull/4588), `edaf8a422`), field-verified on 0.4.241 (P1c's row) |
+| P1d | a one-row Mac's supervised worker, and a supervised two-row Mac's, is handed the FR-156 switches its root reads, from the one list P1c added; P1d-1–P1d-5 | the old binary (the worker reads the default) | merged 2026-11-29 ([#4646](https://github.com/gjovanov/roomler-ai/pull/4646), `62b051635`), not yet field-verified (F2, on the Mac) |
 | P2 | the push's deadline: the wire, the daemon's push arm, the wedge rule on every path and the cap, the Mac helper's deadline rule, the server's routes and the row's report, the dashboard; W1–W14 | `ROOMLERD_UPDATE_DEADLINE=0`; `rc.update_wait` | — |
 | P3 | the notice and the update end: the arm, the viewer's countdown and its retry rule, the host's surfaces, SSH's line and disconnect with the Windows carry's frame, the Mac's verb, the hub's `update` limit and its announcement; N1–N8 | `ROOMLERD_UPDATE_NOTICE=0`; `rc.update_end` | — |
 | P4 | the rejoin: the viewer's pause and `continues`, the server's admission, the device's record and consent as D3 decides, the audit's link, the maximum length; R1–R4 | `ROOMLERD_UPDATE_REJOIN=0`; `rc.update_rejoin` | — |
@@ -523,16 +538,24 @@ rule.
 
 ## Acceptance criteria
 
-- [ ] **AC1** (P1 unit cells, each RED on master first): S1, S2 and T1, with B1, H1 and U1, are RED on the seam and
-  GREEN after it, and P1c-1, P1c-3 and P1c-4 RED on the seam (WSL), GREEN after, as P1c-7 and P1c-8 are on phase B's
-  seam (WSL). An SSH connection whose client stops answering keepalives stops counting within the window; an idle
-  SSH connection whose client answers keeps counting; a tunnel flow with bytes in the window counts, and an idle one
-  does not.
-- [ ] **AC2** (P1 field, Windows and Linux): F1 and F1b. F1's RED, the hold taken, is read on the release before P1.
+- [x] **AC1** (P1 unit cells, each RED on master first): S1, S2 and T1, with B1, H1 and U1, are RED on the seam and
+  GREEN after it; P1c-1 and P1c-4 are RED on phase A's seam and P1c-7 and P1c-8 on phase B's (WSL), each GREEN
+  after; and P1d-1, P1d-2 and P1d-4 are RED on P1d's seam (WSL) and GREEN after. An SSH connection whose client stops
+  answering keepalives stops counting within the window; an idle SSH connection whose client answers keeps counting;
+  a tunnel flow with bytes in the window counts, and an idle one does not. Each cell's RED and GREEN are recorded in
+  its pull request's body: [#4523](https://github.com/gjovanov/roomler-ai/pull/4523) (RED on the seam `5a96eaea1`,
+  GREEN on `095ae7501` and in CI on `ebe045ee6`), [#4588](https://github.com/gjovanov/roomler-ai/pull/4588) (RED on
+  phase A's seam `35cedfd9b`, GREEN on `47422b404`; RED on phase B's seam `1dd773b18`, GREEN on `8b52964ec`) and
+  [#4646](https://github.com/gjovanov/roomler-ai/pull/4646) (RED on the seam `bbf5687b8`, GREEN on `20fc0007e`).
+- [x] **AC2** (P1 field, Windows and Linux): F1 and F1b. F1's RED, the hold taken, is read on the release before P1.
   On the candidate the update installs at the first look after the move's window, and #4457's hold is never taken;
-  with a session that is still live, the update keeps waiting.
+  with a session that is still live, the update keeps waiting. Field-verified on 0.4.241:
+  [the lab's GREEN](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7267788705); the install over
+  the candidate is read at the next release (Lab cells).
 - [ ] **AC3** (P1 field, Mac): F2, #4469's cell, with the same two outcomes. #4469 closes with it.
-- [ ] **AC4** (P1 field, tunnels): F3. A forward that carries bytes holds the update, and an idle one does not.
+- [x] **AC4** (P1 field, tunnels): F3. A forward that carries bytes holds the update, and an idle one does not.
+  Field-verified on 0.4.241: [the lab's GREEN](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7267788705);
+  the install over the candidate is read at the next release (Lab cells).
 - [ ] **AC5** (#4457's hold): after AC2, D4 is decided and recorded here, and the hold is retired or kept by a pull
   request of its own.
 - [ ] **AC6** (P2 unit cells, each RED on master first): W1–W10 cover the push's arm on the daemon and on the Mac
@@ -619,8 +642,29 @@ P1's design note on D1, not part of the ruling: a liveness age counts the time t
 
 ## Field log
 
-Empty. Each lab cell's RED (Lab cells) is read on the release before its phase and logged here first, then its GREEN
-on the candidate.
+Each lab cell's RED (Lab cells) is read on the release before its phase and logged here first, then its GREEN on the
+candidate.
 
 | date | what | result |
 |---|---|---|
+| 2026-11-27 | F1 on a Linux system install, on 0.4.239, the release before P1 ([the lab's REDs](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7229062291)) | **RED** (AC2): at the reconnect after a 64-min control outage, #4457's hold was taken for an SSH session that the network move had ended: `21:29:58.822206Z  INFO auto-updater: deferring once, uncounted — the network just moved, and the live work counted may have ended with it busy=1 SSH connection(s), the network moved in the last 10 min consecutive_defers=0 next_check_secs=600 cycle=outage_recheck`. That session, the only one, ended 14.6 s after the hold, and nothing had reached its client for 4 min 58 s |
+| 2026-11-27 | F1 on a Windows 11 per-machine install, on 0.4.239 ([the lab's REDs](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7229062291)) | **RED** (AC2): the same hold, at the reconnect after a 63-min outage: `21:28:22.131452Z  INFO auto-updater: deferring once, uncounted — the network just moved, and the live work counted may have ended with it busy=1 SSH connection(s), the network moved in the last 10 min consecutive_defers=0 next_check_secs=600 cycle=outage_recheck`. The only session ended 2.4 s after the hold |
+| 2026-11-27 | F3 on a Linux system install, on 0.4.238, which installs the published 0.4.239 ([the lab's REDs](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7229062291)) | **RED** (AC4): the periodic check installed over a forwarded TCP connection that moved a line every 2 s: `21:19:44.587996Z  WARN new release available — spawning installer and exiting current=0.4.238 latest=agent-v0.4.239`, with no `deferring` line in the journal. The connection was cut, and its client logged `CUT: no byte in 30 s` |
+| 2026-11-28 | F2 on a lab Mac, on 0.4.239 with a lab feed ([the lab's VOID](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7235421975)) | **VOID**, no verdict: the SSH client never reached the Mac guest directly, so no cut was made. Its peer list read the guest's path as `relay:derp/tcp` three times, and the guest logged `06:21:44Z  overlay: make-before-break — direct probe did not handshake within deadline; kept relay (no stall)`. A relayed session rides the server's address, which the cut blocks, so it would end at the cut: a different failure from #4469's. F2 moves to a later Mac slot, with its SSH client on the same Mac |
+| 2026-11-30 | F1 on a Linux system install, on the published 0.4.241 ([the lab's GREEN](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7267788705)) | **GREEN** (AC2): after a 64-min control outage and a network move 4 min before the lift, the outage recheck deferred for the move alone: `auto-updater: deferring — live work a restart would cut, or the network just moved busy=the network moved in the last 10 min consecutive_defers=1 next_check_secs=120 cycle=outage_recheck`. At the first look past the move's 10-min window, 653 s after the move, the gate's go-ahead: the download refused, `update check could not reach the release server reason=download: GET asset: …`, followed by the early recheck, `auto-updater: rechecking early — the last check failed on the network consecutive=1 next_check_secs=300`. The whole log holds no `deferring once, uncounted` line |
+| 2026-11-30 | F1 on a Windows 11 system-context install, on the published 0.4.241 ([the lab's GREEN](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7267788705)) | **GREEN** (AC2): the same lines, in the service's log: a 63-min outage, the outage recheck's defer for the move (`consecutive_defers=1 … cycle=outage_recheck`), two periodic defers 120 s apart, then, 603 s after the move, the gate's go-ahead: the download of the `.msi` refused, followed by the early recheck, `rechecking early … consecutive=1 next_check_secs=300`. No `deferring once, uncounted` line. The 10-min window counts from the Major move, not from a Minor change 9 s after it |
+| 2026-11-30 | F1b on the same Linux install, after F1's go-ahead, on 0.4.241 ([the lab's GREEN](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7267788705)) | **GREEN** (AC2): a quiet SSH session, whose client answered the server's keepalives (14 of them) and typed nothing, held the next look: `auto-updater: deferring — live work a restart would cut, or the network just moved busy=1 SSH connection(s) consecutive_defers=1 next_check_secs=3600 cycle=periodic`. No check followed inside the read |
+| 2026-11-30 | F1b on the same Windows 11 install, after F1's go-ahead, on 0.4.241 ([the lab's GREEN](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7267788705)) | **GREEN** (AC2): `busy=1 SSH connection(s) consecutive_defers=1 next_check_secs=3600 cycle=periodic`, with 13 keepalives answered and no check after it from that worker |
+| 2026-11-30 | F3 on a Linux system install, with a forward from a second guest over a relayed path, on 0.4.241 ([the lab's GREEN](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7267788705)) | **GREEN** (AC4): with the forwarded connection open and idle for 270 s, the gate went ahead (the download refused, followed by the early recheck). With the connection moving a line every 2 s, the gate deferred: `auto-updater: deferring — live work a restart would cut, or the network just moved busy=1 tunnel flow(s) consecutive_defers=1 next_check_secs=3600 cycle=periodic`. The connection held: 449 ticks, none cut |
+| 2026-11-30 | P1c on a Windows 11 service with a person signed in, on 0.4.241 ([the lab's GREEN](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7267788705)) | **GREEN** on every log line (P1c's row). Set for the service, the switch was handed to the worker started as the person: `supervisor: FR-156 P1c — the worker is handed this service's live-work switch name=ROOMLERD_LIVE_WORK_PROOF value=0`, then `supervisor: spawned worker pid=… session_id=1 elevated=false …`, and the same pair for each restart of that worker. A start of the SYSTEM worker alone logged no hand-on: `supervisor: spawned SYSTEM-context worker via winlogon-token pid=… session_id=1`. Not read: the owner of the person's worker in the process list. Each worker started as the person exits within 0.5 s in this lab (`code=78`, after the service's `supervisor: SystemContext is on, but SYSTEM can open no machine enrollment…`), so a list read 60 s apart cannot catch one |
+
+The real install of a newer release over 0.4.241 is read at the next release, as the Lab cells rule says, and is
+logged under the same boxes (AC2 and AC4); a failure there reopens them. F2 (AC3) did not run on 0.4.241: on the lab
+Mac its network form waits for a choice of guest networking.
+
+An observation, not a finding (anchors at `70c5e9a22`). On F3's Linux guest on 0.4.241, a live-work defer came
+between two checks that failed on the network, and it did not reset the network-failure count: the early recheck's
+line read `consecutive=2`, then came the defer, then `consecutive=3 next_check_secs=3600`. That is by design. The
+count is of checks in a row that failed on the transport (`agents/roomlerd/src/updater.rs:3589-3590`,
+`transport_failures`), and a defer `continue`s (`:3745`) before `recheck_after` (`:3776`), so it neither raises the
+count nor resets it.

@@ -88,6 +88,19 @@ pub async fn relay_overlay_msg_from_node(
     ident: NodeIdentity,
     parsed: ClientMsg,
 ) -> Option<ClientMsg> {
+    relay_overlay_msg_from_node_judged(state, ident, parsed)
+        .await
+        .0
+}
+
+/// [`relay_overlay_msg_from_node`], and for an `rc:overlay.join` whether the
+/// join was admitted ([`handle_overlay_join`]): `Some(admitted)` for a join,
+/// `None` for every other frame (FR-162 P3).
+pub(crate) async fn relay_overlay_msg_from_node_judged(
+    state: &NetworkState,
+    ident: NodeIdentity,
+    parsed: ClientMsg,
+) -> (Option<ClientMsg>, Option<bool>) {
     match parsed {
         ClientMsg::OverlayJoin {
             wg_public_key,
@@ -109,7 +122,7 @@ pub async fn relay_overlay_msg_from_node(
             exit_serves_v6,
             ..
         } => {
-            handle_overlay_join(
+            let admitted = handle_overlay_join(
                 state,
                 ident,
                 wg_public_key,
@@ -131,11 +144,11 @@ pub async fn relay_overlay_msg_from_node(
                 exit_serves_v6,
             )
             .await;
-            None
+            (None, Some(admitted))
         }
         ClientMsg::OverlayEndpoints { candidates } => {
             handle_overlay_endpoints(state, ident, candidates).await;
-            None
+            (None, None)
         }
         ClientMsg::OverlaySrflx {
             candidates,
@@ -143,15 +156,15 @@ pub async fn relay_overlay_msg_from_node(
             udp_dialer_ok,
         } => {
             handle_overlay_srflx(state, ident, candidates, nat, udp_dialer_ok).await;
-            None
+            (None, None)
         }
         ClientMsg::OverlayNetcheck { caps } => {
             handle_overlay_netcheck(state, ident, caps).await;
-            None
+            (None, None)
         }
         ClientMsg::OverlayLeave {} => {
             handle_overlay_leave(state, ident).await;
-            None
+            (None, None)
         }
         ClientMsg::OverlayRelayRequest {
             peer_node_id,
@@ -170,11 +183,11 @@ pub async fn relay_overlay_msg_from_node(
                 },
             )
             .await;
-            None
+            (None, None)
         }
         ClientMsg::OverlayWarmRelayRequest {} => {
             handle_overlay_warm_relay_request(state, ident).await;
-            None
+            (None, None)
         }
         ClientMsg::OverlayRelayProbe {
             relay_node_id,
@@ -191,9 +204,9 @@ pub async fn relay_overlay_msg_from_node(
                 rtt_ms,
             )
             .await;
-            None
+            (None, None)
         }
-        other => Some(other),
+        other => (Some(other), None),
     }
 }
 
@@ -244,6 +257,11 @@ async fn handle_overlay_warm_relay_request(state: &NetworkState, ident: NodeIden
 
 /// Join: IPAM (allocate or rehydrate) → persist → full netmap to the
 /// joiner → upsert delta to each permitted peer.
+///
+/// Whether the join is admitted (FR-162 P3): `true` once the node's row is
+/// written and kept, past [`settle_join_against_owner`], whatever happens
+/// after; `false` for every exit ahead of that. An admitted join is the
+/// step that turns a tunnel client's socket to carrying work.
 #[allow(clippy::too_many_arguments)]
 async fn handle_overlay_join(
     state: &NetworkState,
@@ -265,7 +283,7 @@ async fn handle_overlay_join(
     advertised_routes: Vec<String>,
     route_offer_withheld: Option<String>,
     exit_serves_v6: Option<bool>,
-) {
+) -> bool {
     let node_ref = ident.node_ref();
     // FR-97 P0b — the device's own words, shown to admins: bounded and kept to
     // printable text, whatever the device sent (it bounds its own to 200).
@@ -307,7 +325,7 @@ async fn handle_overlay_join(
     }) = resolve_tenant_and_machine(state, ident).await
     else {
         warn!(?ident, "overlay.join from an unknown node; ignoring");
-        return;
+        return false;
     };
     // #1829, #1821 — a removed device or tunnel client takes no lease. Its socket
     // can outlive its row by the kick's trip or the 60 s revocation poll, and a
@@ -316,7 +334,7 @@ async fn handle_overlay_join(
     // the wire, because the goodbye that says why is already on its way.
     if removed {
         warn!(?ident, "overlay.join from a removed node; ignoring");
-        return;
+        return false;
     }
     // #3042 — and an archived org's mesh takes no new member. Archiving tombstones
     // its devices and quarantines its block, so this is for a live row that slipped
@@ -329,7 +347,7 @@ async fn handle_overlay_join(
         .is_ok_and(|t| t.is_archived)
     {
         warn!(%tenant_id, ?ident, "overlay.join into an archived org; ignoring");
-        return;
+        return false;
     }
     // Phase 0 — the DNS-safe base label from the node's display name.
     let base_name = dns_label(&display_name, &machine_id);
@@ -340,12 +358,12 @@ async fn handle_overlay_join(
         Ok(n) => n,
         Err(e) => {
             refuse(OverlayJoinRefusal::NetworkUnavailable, format!("{e}")).await;
-            return;
+            return false;
         }
     };
     let Some(network_id) = network.id else {
         warn!(%tenant_id, "overlay network missing _id");
-        return;
+        return false;
     };
 
     // Rehydrate-on-rejoin (keeps the leased IP) or allocate a fresh one. The
@@ -367,14 +385,14 @@ async fn handle_overlay_join(
                 %tenant_id, %machine_id,
                 "overlay.join: refused — wg_public_key already held by another live node"
             );
-            return;
+            return false;
         }
         Ok(false) => {}
         Err(e) => {
             // Fail CLOSED: this check exists to stop one node hijacking
             // another's identity, so an unverifiable claim must not proceed.
             warn!(%tenant_id, %e, "overlay.join: wg key uniqueness check failed");
-            return;
+            return false;
         }
     }
 
@@ -398,7 +416,7 @@ async fn handle_overlay_join(
                     order_rotation_for_retired_key(state, tenant_id, agent_id, &wg_public_key)
                         .await;
                 }
-                return;
+                return false;
             }
             Ok(Some(retired)) => {
                 warn!(
@@ -414,7 +432,7 @@ async fn handle_overlay_join(
                     format!("the retired-key check failed: {e}"),
                 )
                 .await;
-                return;
+                return false;
             }
             Err(e) => {
                 warn!(%tenant_id, %e, "overlay.join: retired-key check failed (warn; admitted)");
@@ -422,13 +440,23 @@ async fn handle_overlay_join(
         }
     }
 
-    let self_node = match state
+    let live = match state
         .overlay_nodes
         .find_live_by_tenant_and_machine(tenant_id, &machine_id)
         .await
     {
-        Ok(Some(existing)) => {
-            let Some(id) = existing.id else { return };
+        Ok(live) => live,
+        Err(e) => {
+            warn!(%tenant_id, %e, "overlay.join: node lookup failed");
+            return false;
+        }
+    };
+    // #4674 — the rehydrate writes only while the node is live. A node released
+    // since the lookup answers `None`: nothing was written, and the join takes a
+    // fresh lease below, as for no live node.
+    let rehydrated = match live {
+        Some(existing) => {
+            let Some(id) = existing.id else { return false };
             // Keep the existing stable name (DNS mustn't churn on rejoin);
             // backfill a freshly-deduped one for a pre-Phase-0 empty row.
             let name = if existing.name.is_empty() {
@@ -476,14 +504,23 @@ async fn handle_overlay_join(
                 )
                 .await
             {
-                Ok(n) => n,
+                Ok(Some(n)) => Some(n),
+                Ok(None) => {
+                    debug!(%tenant_id, %machine_id, node = %id,
+                        "overlay.join: the live node it found is released; taking a fresh lease");
+                    None
+                }
                 Err(e) => {
                     warn!(%tenant_id, %e, "overlay.join: rehydrate failed");
-                    return;
+                    return false;
                 }
             }
         }
-        Ok(None) => {
+        None => None,
+    };
+    let self_node = match rehydrated {
+        Some(n) => n,
+        None => {
             // Fresh node — a per-network-unique name from the base label.
             let name = unique_node_name(state, tenant_id, network_id, &base_name, None).await;
             // Bounded retry: a `DuplicateKey` here means the address we were
@@ -532,7 +569,7 @@ async fn handle_overlay_join(
                             _ => OverlayJoinRefusal::StoreUnavailable,
                         };
                         refuse(reason, format!("{e}")).await;
-                        return;
+                        return false;
                     }
                 };
                 // FR-47 P5c — resolve through the BLOCK LIST, not the
@@ -555,7 +592,7 @@ async fn handle_overlay_join(
                         ),
                     )
                     .await;
-                    return;
+                    return false;
                 };
                 match state
                     .overlay_nodes
@@ -593,20 +630,23 @@ async fn handle_overlay_join(
                     }
                     Err(e) => {
                         warn!(%tenant_id, %e, "overlay.join: node create failed");
-                        return;
+                        return false;
                     }
                 }
             }
             match created {
                 Some(n) => n,
-                None => return,
+                None => return false,
             }
         }
-        Err(e) => {
-            warn!(%tenant_id, %e, "overlay.join: node lookup failed");
-            return;
-        }
     };
+    // #4674 — the owner's row and its org once more, on the primary, now that
+    // the node is written: the start's two gates again. A refusal releases the
+    // node through the one release, and the join sends nothing, as the start
+    // sends nothing for a removed row.
+    if settle_join_against_owner(state, ident, &self_node).await == JoinSettlement::Released {
+        return false;
+    }
     // FR-19 P3c — what the join said beyond the row, for the mint: whether
     // this is the device's PRIMARY org and which port its relay server
     // listens on. Pod-local by design (the mint runs on this pod, by tenant
@@ -630,7 +670,7 @@ async fn handle_overlay_join(
         Ok(v) => v,
         Err(e) => {
             warn!(%tenant_id, %e, "overlay.join: peer list failed");
-            return;
+            return true;
         }
     };
 
@@ -804,6 +844,7 @@ async fn handle_overlay_join(
     // the ONLY re-delivery path a single-relay DIALER has — it never sends a
     // relay_request, so it can't pick the pin back up reactively.
     repush_forced_pairs_on_join(state, &self_node).await;
+    true
 }
 
 /// FR-40 P2 — the words a `key_retired` refusal carries: to the device's log
@@ -1921,6 +1962,14 @@ pub fn spawn_removes_applier(
 /// `machine_id`, and the unique index means only ONE of them can own the
 /// overlay node — so deleting the agent must not release a node the
 /// still-enrolled tunnel-client owns.
+///
+/// #4674 — the lookup reads the primary, whatever the connection string
+/// prefers, because the release acts on what it reads: the release a removal
+/// makes after its row (`agent_row_removed`, and a tunnel client's
+/// `end_tunnel_client`) sees every node written before that row went, which
+/// is what a join's check after its write ([`settle_join_against_owner`])
+/// relies on. No live node: `None`, said at no level. A failed read: `None`,
+/// logged at `warn`.
 pub async fn release_overlay_node_for(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -1928,12 +1977,19 @@ pub async fn release_overlay_node_for(
     expect: &NodeRef,
     reason: &str,
 ) -> Option<ReleasedNode> {
-    let node = state
+    let node = match state
         .overlay_nodes
-        .find_live_by_tenant_and_machine(tenant_id, machine_id)
+        .find_live_by_tenant_and_machine_on_the_primary(tenant_id, machine_id)
         .await
-        .ok()
-        .flatten()?;
+    {
+        Ok(Some(node)) => node,
+        Ok(None) => return None,
+        Err(e) => {
+            warn!(%tenant_id, machine_id, reason, %e,
+                "overlay release: the machine's node could not be read; nothing released");
+            return None;
+        }
+    };
     if &node.node_ref != expect {
         debug!(%tenant_id, machine_id,
             "overlay release: the node on this machine belongs to another role; skipping");
@@ -3578,6 +3634,96 @@ async fn resolve_pick_worker(host: &str, port: u16, pair_key: &str) -> Option<Ip
     // `remote_control::worker_pick` implementation (invariant I6) — the
     // overlay client computes its own fallback pick with the same fn.
     pick_worker_fnv1a(pair_key, ips)
+}
+
+/// What a join's check of its owner after its write decided
+/// ([`settle_join_against_owner`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinSettlement {
+    /// The owner's row is live and its org is not archived: the join goes on
+    /// to the netmap and the fan.
+    Admitted,
+    /// The owner's row is removed or gone or could not be read, or its org is
+    /// archived: the node the join wrote is released, and the join sends
+    /// nothing.
+    Released,
+}
+
+/// The release reason when the owner's row is removed or gone at the check.
+const JOIN_OWNER_REMOVED: &str = "join_owner_removed";
+/// The release reason when the owner's row could not be read at the check.
+const JOIN_OWNER_UNREAD: &str = "join_owner_unread";
+/// The release reason when the owner's org is archived at the check.
+const JOIN_ORG_ARCHIVED: &str = "join_org_archived";
+
+/// #4674 — a join's check of its owner, after it wrote its node and before it
+/// builds the netmap or fans the node (`handle_overlay_join`).
+///
+/// The join's start reads the owner's row (the agent's or the tunnel
+/// client's) and its org once, and refuses a removed row (#1829) or an
+/// archived org (#3042). This reads both again, on the primary, and applies
+/// the same two gates. When one refuses, the node is released through
+/// [`release_overlay_node`] (the tombstone, then the pool, then the peers'
+/// `removes`) and the answer is [`JoinSettlement::Released`]: the join
+/// returns and sends nothing else, no netmap, no fan and no refusal frame, as
+/// the start sends nothing for a removed row.
+///
+/// A removal releases the machine's node again after its row
+/// (`agent_row_removed`), a tunnel client's removal tombstones its row before
+/// it releases, and an archive sets its flag before it releases the org's
+/// nodes, each reading them on the primary. So they agree with a join in any
+/// order: this read sees the row or the flag, or that release sees the node.
+///
+/// A failed read does what the start's does. An owner row that cannot be read
+/// refuses, as the start admits no join whose owner it could not read; an org
+/// that cannot be read admits, as the start's archive read goes on.
+pub async fn settle_join_against_owner(
+    state: &NetworkState,
+    ident: NodeIdentity,
+    node: &OverlayNode,
+) -> JoinSettlement {
+    let tenant_id = node.tenant_id;
+    let owner_removed = match ident {
+        NodeIdentity::Agent(id) => state
+            .fleet
+            .agents
+            .find_any_in_tenant_on_the_primary(tenant_id, id)
+            .await
+            .map(|a| a.deleted_at.is_some()),
+        NodeIdentity::TunnelClient(id) => state
+            .tunnel_clients
+            .find_any_in_tenant_on_the_primary(tenant_id, id)
+            .await
+            .map(|c| c.deleted_at.is_some()),
+    };
+    let refusal = match owner_removed {
+        Ok(false) => None,
+        Ok(true) | Err(DaoError::NotFound) => Some(JOIN_OWNER_REMOVED),
+        Err(e) => {
+            warn!(?ident, %tenant_id, %e,
+                "overlay.join: the owner's row could not be read at the check after the write");
+            Some(JOIN_OWNER_UNREAD)
+        }
+    };
+    let refusal = match refusal {
+        Some(reason) => Some(reason),
+        None => match state.tenants.find_by_id_on_the_primary(tenant_id).await {
+            Ok(t) if t.is_archived => Some(JOIN_ORG_ARCHIVED),
+            Ok(_) => None,
+            Err(e) => {
+                debug!(%tenant_id, %e,
+                    "overlay.join: the org could not be read at the check after the write; admitted");
+                None
+            }
+        },
+    };
+    let Some(reason) = refusal else {
+        return JoinSettlement::Admitted;
+    };
+    warn!(?ident, %tenant_id, node = ?node.id, reason,
+        "overlay.join: refused at the check after the write; releasing the node it wrote");
+    release_overlay_node(state, node, reason).await;
+    JoinSettlement::Released
 }
 
 #[cfg(test)]

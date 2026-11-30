@@ -836,6 +836,98 @@ impl RemoteConfigServices {
         .ok()
         .flatten()
     }
+
+    /// FR-155 P3-2 — the agent token the config file holds for the
+    /// `[[orgs]]` entry `label`, where that entry is the enrollment of
+    /// `(server_url, tenant_id)` and of device `agent_id`. `Ok(None)` when the
+    /// file holds no such entry: another label, another identity or another
+    /// device. `Err` when the file cannot be read.
+    ///
+    /// Read under the write lock so it never sees a save half-applied.
+    pub async fn held_agent_token(
+        &self,
+        label: &str,
+        server_url: &str,
+        tenant_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<String>, String> {
+        let _guard = self.lock.lock().await;
+        let path = self.path.clone();
+        let (label, server_url) = (label.to_string(), server_url.to_string());
+        let (tenant_id, agent_id) = (tenant_id.to_string(), agent_id.to_string());
+
+        tokio::task::spawn_blocking(move || {
+            let cfg = crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
+            Ok(cfg
+                .find_org(&label)
+                .filter(|o| {
+                    o.server_url == server_url && o.tenant_id == tenant_id && o.agent_id == agent_id
+                })
+                .map(|o| o.agent_token.clone()))
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("token read task join: {e}")))
+    }
+
+    /// FR-155 P3-2 — save `new_token`, the next generation's token of the
+    /// enrollment `(server_url, tenant_id)` of device `agent_id`, wherever
+    /// the file holds it now (as [`Self::persist_agent_token`] finds it),
+    /// under the same write lock and the same atomic `config::save`.
+    ///
+    /// Generations are compared, never bytes: a file that already holds a
+    /// token of this generation or a later one keeps it, and that token is
+    /// returned ([`Saved::Kept`]). A renewal saved meanwhile changed the
+    /// file's bytes at the earlier generation, so it is written over. A file
+    /// with no such enrollment, or one of another device, writes nothing
+    /// ([`Saved::NotHeld`]).
+    ///
+    /// The re-key saves only under the one-row lock: `_permit` is the proof
+    /// that this process holds it ([`crate::one_row::WritePermit`]).
+    ///
+    /// [`Saved::Kept`]: crate::credential_rotation::Saved::Kept
+    /// [`Saved::NotHeld`]: crate::credential_rotation::Saved::NotHeld
+    pub async fn persist_rotated_token(
+        &self,
+        _permit: &crate::one_row::WritePermit,
+        server_url: &str,
+        tenant_id: &str,
+        agent_id: &str,
+        new_token: String,
+    ) -> Result<crate::credential_rotation::Saved, String> {
+        use crate::credential_rotation::Saved;
+        let _guard = self.lock.lock().await;
+        let path = self.path.clone();
+        let (server_url, tenant_id) = (server_url.to_string(), tenant_id.to_string());
+        let agent_id = agent_id.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let mut cfg =
+                crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
+            let (token, stored_id) = if cfg.is_primary_identity(&server_url, &tenant_id) {
+                (&mut cfg.agent_token, &cfg.agent_id)
+            } else {
+                match cfg.find_org_by_identity_mut(&server_url, &tenant_id) {
+                    Some(org) => (&mut org.agent_token, &org.agent_id),
+                    None => return Ok(Saved::NotHeld),
+                }
+            };
+            if *stored_id != agent_id {
+                return Ok(Saved::NotHeld);
+            }
+            let held = crate::jwt_introspect::generation(token);
+            let new = crate::jwt_introspect::generation(&new_token);
+            if let (Some(held), Some(new)) = (held, new)
+                && held >= new
+            {
+                return Ok(Saved::Kept(token.clone()));
+            }
+            *token = new_token;
+            crate::config::save(&path, &cfg).map_err(|e| format!("saving config: {e:#}"))?;
+            Ok(Saved::Saved)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("token save task join: {e}")))
+    }
 }
 
 /// FR-103 — what [`RemoteConfigServices::persist_agent_token`] did.
@@ -1582,6 +1674,74 @@ mod tests {
         let back = crate::config::load(&path).unwrap();
         assert_eq!(back.overlay_wg_key_epoch, 5);
         assert_eq!(back.orgs[0].overlay_wg_key_epoch, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FR-155 M16 — what P3 rests on: a key order on an `[[orgs]]` entry whose
+    /// overlay is off, with the secret handed in, bumps that entry's epoch by
+    /// one and saves it, the overlay still off, and leaves every other
+    /// identity as it was.
+    #[tokio::test]
+    async fn a_key_order_changes_an_overlay_off_orgs_entry() {
+        let dir = std::env::temp_dir().join(format!("fr155-m16-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.overlay_wg_secret_key = Some("PRIMARY-KEY".into());
+        cfg.overlay_wg_key_epoch = 2;
+        for (label, epoch) in [("moved", 6), ("other", 3)] {
+            cfg.orgs.push(crate::config::OrgEntry {
+                label: label.into(),
+                server_url: cfg.server_url.clone(),
+                ws_url: None,
+                agent_token: format!("tok-{label}"),
+                agent_id: format!("aid-{label}"),
+                tenant_id: format!("tid-{label}"),
+                enabled: true,
+                overlay_mode: crate::config::OrgOverlayMode::Off,
+                overlay_wg_secret_key: Some(format!("{label}-KEY")),
+                overlay_wg_key_epoch: epoch,
+                overlay_advertised_routes: Vec::new(),
+                overlay_exit_node_enabled: false,
+                advertise_routes: Vec::new(),
+                netstack_socks_port: None,
+            });
+        }
+        assert!(
+            !cfg.for_org(&cfg.orgs[0]).overlay_enabled,
+            "the entry's overlay is off"
+        );
+        crate::config::save(&path, &cfg).unwrap();
+        let svc = RemoteConfigServices::new(
+            path.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            true,
+        );
+
+        let epoch = svc
+            .rotate_overlay_key(false, "tid-moved", "moved-NEW".into())
+            .await
+            .unwrap();
+        assert_eq!(epoch, 7, "the epoch + 1");
+        let back = crate::config::load(&path).unwrap();
+        let entry = |tenant: &str| {
+            back.orgs
+                .iter()
+                .find(|o| o.tenant_id == tenant)
+                .unwrap()
+                .clone()
+        };
+        let moved = entry("tid-moved");
+        assert_eq!(moved.overlay_wg_secret_key.as_deref(), Some("moved-NEW"));
+        assert_eq!(moved.overlay_wg_key_epoch, 7, "saved");
+        assert_eq!(moved.overlay_mode, crate::config::OrgOverlayMode::Off);
+        let other = entry("tid-other");
+        assert_eq!(other.overlay_wg_secret_key.as_deref(), Some("other-KEY"));
+        assert_eq!(other.overlay_wg_key_epoch, 3);
+        assert_eq!(back.overlay_wg_secret_key.as_deref(), Some("PRIMARY-KEY"));
+        assert_eq!(back.overlay_wg_key_epoch, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -10,6 +10,7 @@ use crate::fixtures::test_app::TestApp;
 use roomlerd::{config::AgentConfig, encode::EncoderPreference, enrollment, signaling};
 use serde_json::{Value, json};
 use std::time::Duration;
+use tunnel_core::transport::webrtc_dc::Gather;
 
 /// Spawn the agent signaling loop with test-friendly defaults for the
 /// LocalAPI / consent handles `signaling::run` gained in the Unification
@@ -74,9 +75,8 @@ async fn run_agent_signaling_on(
     stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // Value type (OverlayView) is inferred from `run`'s Sender param, so
-    // the tests crate needs no direct tunnel-core dep. Keep `_view_rx`
-    // alive for the lifetime of `run` so its sends don't fail.
+    // Value type (OverlayView) is inferred from `run`'s Sender param. Keep
+    // `_view_rx` alive for the lifetime of `run` so its sends don't fail.
     let (view_tx, _view_rx) = tokio::sync::watch::channel(Default::default());
     let broker = roomlerd::consent::ConsentBroker::new(
         roomlerd::consent::Mode::AutoGrant,
@@ -96,7 +96,8 @@ async fn run_agent_signaling_on(
     )
     .running_on(&cfg);
     signaling::run(
-        ctx,
+        // #4611 — every session peer this loop builds gathers on loopback.
+        ctx.with_rc_gather(Gather::LoopbackOnly),
         // FR-43 P2b — no GUI-worker delegation in tests: `Off` is not a
         // stub but the real production value on every platform except a
         // macOS daemon supervising a worker, or the worker it supervises.
@@ -110,7 +111,10 @@ async fn run_agent_signaling_on(
         // an empty slot is the correct value, not a stub.
         Default::default(),
         broker,
-        roomlerd::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+        roomlerd::tunnel::client_mgr::TunnelClientHub::new_with(
+            "test".into(),
+            Gather::LoopbackOnly,
+        ),
         remote_cfg,
         // FR-27 — the live remote-control session registry. Tests never
         // read it back, but the signalling loop registers into it, so a
@@ -555,8 +559,10 @@ async fn agent_answers_sdp_offer_with_real_webrtc_peer() {
     // offer and produced an answer the browser side would apply).
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::{connect_async, tungstenite::Message};
+    use tunnel_core::transport::webrtc_dc::confine_to_loopback;
     use webrtc::api::APIBuilder;
     use webrtc::api::media_engine::MediaEngine;
+    use webrtc::api::setting_engine::SettingEngine;
     use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
     use webrtc::peer_connection::configuration::RTCConfiguration;
     use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
@@ -591,7 +597,13 @@ async fn agent_answers_sdp_offer_with_real_webrtc_peer() {
     // Build a browser-side PC and a data channel (so the offer has media).
     let mut me = MediaEngine::default();
     me.register_default_codecs().unwrap();
-    let api = APIBuilder::new().with_media_engine(me).build();
+    // #4500, #4611 — host candidates on loopback only, and no mDNS socket.
+    let mut setting = SettingEngine::default();
+    confine_to_loopback(&mut setting);
+    let api = APIBuilder::new()
+        .with_media_engine(me)
+        .with_setting_engine(setting)
+        .build();
     let browser_pc = api
         .new_peer_connection(RTCConfiguration::default())
         .await

@@ -62,6 +62,7 @@ use roomler_core::cluster::directory::{
 use roomler_core::ws::upgrade::{MAX_WS_MESSAGE_BYTES, send_goodbye_and_close, tid_matches_claim};
 
 /// #4662 — a tunnel client's queue, as the server's other parts reach it.
+mod budget;
 mod queue;
 pub use queue::OriginQueue;
 pub(crate) use queue::{Pushed, QueuedBytes};
@@ -138,7 +139,13 @@ const END_CLOSE_WITHIN: Duration = Duration::from_secs(5);
 /// `admitted_gen` is the generation of the token the upgrade admitted the
 /// socket with: the 60 s check and each `rc:tunnel.open` apply the upgrade's
 /// rule with it ([`tunnel_admission::refusal`]).
-pub async fn handle_tunnel_client_socket(
+///
+/// FR-162 P3 — `waits` holds the socket's place in the socket budget. The
+/// socket waits until its session is in the pod's table or the overlay admits
+/// its client's join over it, and the loop drops it with nothing written when
+/// the budget ends it first ([`budget`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_tunnel_client_socket(
     state: NetworkState,
     socket: WebSocket,
     tunnel_client_id: ObjectId,
@@ -146,6 +153,7 @@ pub async fn handle_tunnel_client_socket(
     owner_user_id: ObjectId,
     dialed_tid: Option<String>,
     admitted_gen: u32,
+    mut waits: crate::socket_wait::SocketWait,
 ) {
     info!(%tunnel_client_id, %tenant_id, %owner_user_id, "tunnel-client WS connected");
     let conn_established_ms = bson::DateTime::now().timestamp_millis();
@@ -155,10 +163,27 @@ pub async fn handle_tunnel_client_socket(
     // pod that cannot reach the directory reads the trail alone. Then this
     // socket's seat on this pod and the cross-pod record, both before the
     // check that refreshes the record starts.
+    //
+    // FR-162 P3 — a socket the budget ended does none of the waits below.
+    // Ahead of each its task asks, and stops there with nothing written to
+    // the socket, giving back what it took by then: ahead of this write the
+    // upgrade asks, ahead of the presence the permit goes back, and ahead of
+    // the client's row the presence seat too. A wait already begun runs to
+    // its end.
     if let Err(e) = state.tunnel_clients.touch_heartbeat(tunnel_client_id).await {
         debug!(%tunnel_client_id, %e, "tunnel-client connect: last_seen_at write failed");
     }
+    if waits.is_ended() {
+        budget::say_ended(tunnel_client_id, "presence");
+        return;
+    }
     let (presence_seat, presence) = PresenceRecord::open(&state, tunnel_client_id).await;
+    if waits.is_ended() {
+        budget::say_ended(tunnel_client_id, "client_row");
+        drop(socket);
+        presence.close(presence_seat).await;
+        return;
+    }
 
     let (socket_tx, mut socket_rx) = socket.split();
 
@@ -200,13 +225,11 @@ pub async fn handle_tunnel_client_socket(
         write.abort.clone(),
     );
 
-    // Register this connection in the overlay registry (keyed by
-    // tunnel_client_id) so the overlay broker can fan netmaps/deltas to
-    // it as a node. Harmless if the client never joins the overlay;
-    // removed on disconnect below.
-    state
-        .overlay_nodes_by_id
-        .insert(tunnel_client_id, queue.clone());
+    // FR-162 P3 — the overlay registry's entry for this client, which the
+    // broker fans netmaps and deltas through, is taken by this socket's join
+    // (`budget::overlay_step`), given back by a join the overlay refuses
+    // (`budget::after_join`), and given back at the socket's end only while
+    // it is this socket's (`budget::release_entry`).
 
     // Look up tunnel-client metadata once for audit-row enrichment
     // (client_version + client_os). Best-effort — audit rows still
@@ -329,6 +352,13 @@ pub async fn handle_tunnel_client_socket(
                     .reset(tokio::time::Instant::now() + rx_deadline);
                 msg
             }
+            // FR-162 P3 — the budget ended this socket while it waited for
+            // its work, or at the end of its wait. A frame already read comes
+            // first, so that work which reached an ended socket is counted.
+            () = waits.ended() => {
+                budget::say_ended(tunnel_client_id, "waiting");
+                break;
+            }
             () = &mut silence => {
                 info!(
                     %tunnel_client_id, silent_s = rx_deadline.as_secs(),
@@ -347,7 +377,14 @@ pub async fn handle_tunnel_client_socket(
             Ok(_) => continue,
         };
 
-        let parsed: ClientMsg = match serde_json::from_str(&text) {
+        let read = serde_json::from_str::<ClientMsg>(&text);
+        // FR-162 P3 — a socket the budget has ended is dropped here with
+        // nothing written to it, a reply to this frame included.
+        if budget::ended_at_read(&mut waits, read.as_ref().ok()) {
+            budget::say_ended(tunnel_client_id, "frame");
+            break;
+        }
+        let parsed: ClientMsg = match read {
             Ok(m) => m,
             Err(e) => {
                 warn!(%tunnel_client_id, %e, "tunnel-client sent malformed JSON; dropping");
@@ -356,16 +393,53 @@ pub async fn handle_tunnel_client_socket(
             }
         };
 
+        // FR-162 P3 — an overlay join takes the client's overlay entry for
+        // this socket, since the join's answers reach it through the entry.
+        // A leave acts only from the socket that holds the entry.
+        let step = budget::overlay_step(
+            &state.overlay_nodes_by_id,
+            tunnel_client_id,
+            (&orig.queue, &outbound_tx),
+            &parsed,
+        );
+        if let budget::Step::Skip = step {
+            debug!(%tunnel_client_id, "rc:overlay.leave from a socket that does not hold the client's overlay entry; ignored");
+            continue;
+        }
+
         // Overlay `rc:overlay.*` variants are brokered separately (this
         // tunnel-client is an overlay node). Consumed messages return
         // None; everything else falls through to the tunnel match below.
-        let Some(parsed) = crate::overlay::relay_overlay_msg_from_node(
-            &state,
-            crate::overlay::NodeIdentity::TunnelClient(tunnel_client_id),
-            parsed,
-        )
-        .await
-        else {
+        let ident = crate::overlay::NodeIdentity::TunnelClient(tunnel_client_id);
+        let (parsed, admitted) =
+            crate::overlay::relay_overlay_msg_from_node_judged(&state, ident, parsed).await;
+        // FR-162 P3 — the join the overlay admitted is the step that turns
+        // this socket to carrying work. A refused one leaves the socket as it
+        // was and gives the entry back.
+        if let budget::Step::Join(held) = step {
+            match budget::after_join(
+                &state.overlay_nodes_by_id,
+                &mut waits,
+                tunnel_client_id,
+                &outbound_tx,
+                held,
+                admitted == Some(true),
+            ) {
+                budget::Joined::Go => {}
+                budget::Joined::Ended => {
+                    budget::say_ended(tunnel_client_id, "overlay_join");
+                    break;
+                }
+                budget::Joined::LeaveNode => {
+                    info!(
+                        %tunnel_client_id,
+                        "the socket whose overlay entry a refused join took has ended; leaving its node"
+                    );
+                    crate::overlay::handle_overlay_leave(&state, ident).await;
+                }
+            }
+        }
+        let Some(parsed) = parsed else {
             continue;
         };
 
@@ -424,6 +498,7 @@ pub async fn handle_tunnel_client_socket(
                             derp_pubkey,
                             net_grant,
                             &client_supported_transports,
+                            Some(&mut waits),
                         )
                         .await,
                     );
@@ -588,6 +663,11 @@ pub async fn handle_tunnel_client_socket(
     // with the read half the connection closes. Nothing below touches the
     // socket.
     write.abort.abort();
+    // FR-162 P3 — said here, ahead of the entry's release below: a refused
+    // join on another socket of this client that reads this queue under the
+    // entry's guard finds it ended from this line on, and not from whenever
+    // the write side lets its receiver go (`budget::after_join`).
+    orig.queue.close();
     drop(socket_rx);
     revocation_handle.abort();
     // #4553 — waited out before the seat leaves: a refresh still in flight
@@ -598,14 +678,17 @@ pub async fn handle_tunnel_client_socket(
     presence.close(presence_seat).await;
 
     // Overlay teardown: drop this node from the registry + mark it
-    // offline so peers' netmaps lose it. Best-effort; no-op if the
-    // client never joined the overlay.
-    state.overlay_nodes_by_id.remove(&tunnel_client_id);
-    crate::overlay::handle_overlay_leave(
-        &state,
-        crate::overlay::NodeIdentity::TunnelClient(tunnel_client_id),
-    )
-    .await;
+    // offline so peers' netmaps lose it. FR-162 P3 — only while the entry is
+    // this socket's: the socket that joined. The end of another socket of the
+    // client, one that never joined or whose join a newer one replaced,
+    // leaves the node and its entry as they are.
+    if budget::release_entry(&state.overlay_nodes_by_id, tunnel_client_id, &outbound_tx) {
+        crate::overlay::handle_overlay_leave(
+            &state,
+            crate::overlay::NodeIdentity::TunnelClient(tunnel_client_id),
+        )
+        .await;
+    }
 
     if let Some(ended) = held.take() {
         // Best-effort: tell the agent the peer is gone so it tears
@@ -613,6 +696,22 @@ pub async fn handle_tunnel_client_socket(
         end_session(&state, &orig, ended, Some(CloseReason::ClientShutdown)).await;
     }
     info!(%tunnel_client_id, "tunnel-client WS disconnected");
+}
+
+/// [`Originator::exit_terminate`], from the originating connection's own end
+/// flag (`server_ended`): FR-158 P2b's claim holds the flag without the
+/// originator when its connection closed before the session reached that
+/// connection's map.
+pub(crate) fn exit_terminate_for(
+    session_id: ObjectId,
+    reason: CloseReason,
+    server_ended: bool,
+) -> ServerMsg {
+    ServerMsg::TunnelTerminate {
+        session_id,
+        reason,
+        close_connection: server_ended,
+    }
 }
 
 /// Per-connection state created on `TunnelOpen` and consumed by every
@@ -624,6 +723,25 @@ pub struct TunnelSession {
     agent_tenant_id: ObjectId,
     #[allow(dead_code)] // T2.6 will plumb this into the agent-WS relay
     transport: String,
+}
+
+impl TunnelSession {
+    /// FR-158 P2b — the session a claimed client half holds again on its new
+    /// connection, made from the kept session's record: its exit, the exit's
+    /// org, and its transport.
+    pub(crate) fn kept(
+        tunnel_session_id: ObjectId,
+        agent_id: ObjectId,
+        agent_tenant_id: ObjectId,
+        transport: String,
+    ) -> Self {
+        Self {
+            tunnel_session_id,
+            agent_id,
+            agent_tenant_id,
+            transport,
+        }
+    }
 }
 
 /// #4649 — the session a tunnel client's socket holds, shared by the socket's
@@ -779,11 +897,7 @@ impl Originator {
     /// sessions. It asks the exit to close the session's connection once the
     /// server ended this originator itself, and not before.
     pub fn exit_terminate(&self, session_id: ObjectId, reason: CloseReason) -> ServerMsg {
-        ServerMsg::TunnelTerminate {
-            session_id,
-            reason,
-            close_connection: self.server_ended.get(),
-        }
+        exit_terminate_for(session_id, reason, self.server_ended.get())
     }
 
     /// The originating tunnel-client row id, or `None` for an agent origin.
@@ -821,6 +935,9 @@ async fn handle_tunnel_open(
     // agent may still send. Refused, never verified.
     net_grant: Option<String>,
     client_supported: &[String],
+    // FR-162 P3 — a tunnel client's socket's place in the socket budget;
+    // `None` for an agent origin, whose socket carries work from its hello.
+    waits: Option<&mut crate::socket_wait::SocketWait>,
 ) -> Option<TunnelSession> {
     // 1. Fetch the agent (any tenant — we need the row to enforce
     // the cross-tenant gate ourselves). `find_in_tenant` is wrong
@@ -1063,9 +1180,21 @@ async fn handle_tunnel_open(
         agent_tenant_id: agent.tenant_id,
         transport: negotiated_transport.clone(),
     };
-    state
-        .tunnel_clients_by_session
-        .insert(tunnel_session_id, orig.queue.for_session(tunnel_session_id));
+    // FR-162 P3 — the step that turns a tunnel client's socket to carrying
+    // work, with nothing awaited between it and this write: a socket the
+    // budget ended first enters no session and is answered nothing, and its
+    // loop drops it.
+    if !budget::enter_session(
+        &state.tunnel_clients_by_session,
+        waits,
+        tunnel_session_id,
+        orig.queue.for_session(tunnel_session_id),
+    ) {
+        if let Some(client) = orig.tunnel_client_id() {
+            budget::say_ended(client, "session");
+        }
+        return None;
+    }
     // C-3 — ownership record: which pod owns this session's WS legs
     // (observability + the C-6 metrics; refreshed by the directory
     // heartbeat while the map entry above lives, TTL-reaped after).
@@ -1303,6 +1432,75 @@ where
     }
 }
 
+/// The subject a forward's policies are matched against. FR-158 P2b: the
+/// claim that resumes a kept session builds the same one
+/// ([`crate::tunnel_resume`]), so a claim is admitted by what admits a
+/// forward.
+pub(crate) async fn forward_subject(
+    state: &NetworkState,
+    policies: &[TunnelPolicy],
+    policy_tenant: ObjectId,
+    owner: ObjectId,
+    principal: Principal,
+) -> ResolvedSubject {
+    let origin = match principal {
+        Principal::TunnelClient(id) | Principal::Agent(id) => id,
+    };
+    // The roles a `RoleId` subject is matched against: those the originator's
+    // owner holds in `policy_tenant`, read now, on this forward (#3635).
+    let tenants = &state.tenants;
+    let role_ids = forward_role_ids(
+        policies,
+        move || tenants.member_live_role_ids(policy_tenant, owner),
+        origin,
+    )
+    .await;
+    ResolvedSubject {
+        // `UserId` subjects match the originator's owner: the person who
+        // enrolled the tunnel client, or the device's owner, read when the
+        // device's socket connected.
+        user_id: owner,
+        role_ids,
+        // Subject-agnostic (P3b-2): a tunnel-client WS carries
+        // `Principal::TunnelClient`, an agent driving the client role over
+        // its own WS carries `Principal::Agent`. The ACL evaluator
+        // discriminates the id-specific subjects on the principal kind.
+        principal,
+    }
+}
+
+/// FR-158 P2b — a forward request a kept session held while its exit was
+/// away, decided again through the whole forward path once the exit's claim
+/// is in ([`crate::tunnel_resume`]): the device's re-read, the policies, the
+/// roles and the gate.
+pub(crate) async fn replay_forward(state: &NetworkState, held: &crate::tunnel_resume::HeldForward) {
+    handle_forward_request(
+        held.proto,
+        state,
+        &held.orig,
+        Some(&held.session),
+        held.session.tunnel_session_id,
+        held.flow_id,
+        &held.dst_host,
+        held.dst_port,
+    )
+    .await;
+}
+
+/// FR-158 P2b — a held forward request of a session that ended before its
+/// exit came back: refused as a request for a missing session.
+pub(crate) async fn refuse_held_forward(held: &crate::tunnel_resume::HeldForward) {
+    held.orig
+        .reply(forward_reject_msg(
+            held.proto,
+            held.session.tunnel_session_id,
+            held.flow_id,
+            RejectKind::AgentError,
+            REJECT_REASON_NO_SESSION.into(),
+        ))
+        .await;
+}
+
 /// Server-side forward gate + relay, shared by TCP CONNECT
 /// (`proto = Tcp`) and UDP ASSOCIATE (`proto = Udp`) forwards. The ACL
 /// eval, cross-tenant gate, agent-liveness re-check, and audit trail are
@@ -1340,6 +1538,13 @@ async fn handle_forward_request(
             REJECT_REASON_SESSION_MISMATCH.into(),
         ))
         .await;
+        return;
+    }
+
+    // FR-158 P2b — a kept session whose exit is away holds the request until
+    // the exit's claim, bounded by `resume_by`; the claim replays it through
+    // this whole path. Past the cap, it goes on as today.
+    if crate::tunnel_resume::hold_forward(state, orig, s, proto, flow_id, dst_host, dst_port) {
         return;
     }
 
@@ -1396,29 +1601,14 @@ async fn handle_forward_request(
         }
     };
 
-    // The roles a `RoleId` subject is matched against: those the originator's
-    // owner holds in `policy_tenant`, read now, on this forward (#3635).
-    let tenants = &state.tenants;
-    let owner = orig.owner_user_id;
-    let role_ids = forward_role_ids(
+    let subject = forward_subject(
+        state,
         &policies,
-        move || tenants.member_live_role_ids(policy_tenant, owner),
-        orig.log_id(),
+        policy_tenant,
+        orig.owner_user_id,
+        orig.principal,
     )
     .await;
-
-    let subject = ResolvedSubject {
-        // `UserId` subjects match the originator's owner: the person who
-        // enrolled the tunnel client, or the device's owner, read when the
-        // device's socket connected.
-        user_id: orig.owner_user_id,
-        role_ids,
-        // Subject-agnostic (P3b-2): a tunnel-client WS carries
-        // `Principal::TunnelClient`, an agent driving the client role over
-        // its own WS carries `Principal::Agent`. The ACL evaluator
-        // discriminates the id-specific subjects on the principal kind.
-        principal: orig.principal,
-    };
 
     let result = check_forward_request(
         orig.tenant_id,
@@ -2416,6 +2606,7 @@ pub async fn relay_tunnel_client_msg_from_agent(
                 // FR-137 S-B3 — refused if present.
                 net_grant,
                 supported_transports,
+                None,
             )
             .await
             {
@@ -2821,6 +3012,22 @@ pub fn ws_upgrade_tunnel_client(
         }
     };
     let token_gen = claims.generation;
+    // FR-162 — counted from here to the end of the socket's task, and (P3)
+    // waiting until it carries work: its session in the pod's table, or its
+    // client's overlay join over it. Its number and its wait are the role's
+    // settings. An upgrade that never completes drops the permit with the
+    // closure below.
+    let policy = state.settings.ws.tunnel_client_waiting_at_most().map_or(
+        roomler_core::ws::budget::Policy::COUNTED,
+        roomler_core::ws::budget::Policy::waiting_at_most,
+    );
+    let permit = state.core.socket_budget.admit(
+        roomler_core::ws::budget::Role::TunnelClient,
+        tunnel_client_id,
+        policy,
+    );
+    let (wait, ends) = budget::wait_of(&state.settings.ws);
+    let waits = crate::socket_wait::SocketWait::new(permit, wait, ends);
 
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
@@ -2843,6 +3050,11 @@ pub fn ws_upgrade_tunnel_client(
         // `handle_tunnel_open`), and a flow refused there `origin_revoked`
         // stops and starts again at the daemon's next control socket the
         // server accepts.
+        //
+        // FR-162 P3 — the read does not hear the budget's end (P1's rule):
+        // the goodbye it decides is what stops a removed client's dialing,
+        // so it is answered whatever the budget did. The budget's end is
+        // asked once the read has answered, ahead of the socket's task.
         let client = match state
             .tunnel_clients
             .find_any_in_tenant(tenant_id, tunnel_client_id)
@@ -2886,6 +3098,13 @@ pub fn ws_upgrade_tunnel_client(
             send_goodbye_and_close(socket, &revoked, 4003, "tunnel_client_superseded").await;
             return;
         }
+        // FR-162 P3 — a socket the budget ended while its row was read goes
+        // no further: it is dropped with nothing written, and its permit
+        // goes with it.
+        if waits.is_ended() {
+            budget::say_ended(tunnel_client_id, "connect");
+            return;
+        }
         handle_tunnel_client_socket(
             state,
             socket,
@@ -2894,6 +3113,7 @@ pub fn ws_upgrade_tunnel_client(
             owner_user_id,
             tid,
             token_gen,
+            waits,
         )
         .await;
     })

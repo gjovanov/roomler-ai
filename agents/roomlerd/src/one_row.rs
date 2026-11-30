@@ -26,11 +26,12 @@
 //! | Keep | root's kept copy, `root.json`, then one folder per uid under [`RECORDS`], its `record.json` last | | puts back what it did, and stops |
 //! | LaunchAgent | booted out by label | | the same |
 //! | Read again | where an agent's save as it stopped moved only its own run state, that person's files kept again, `record.json` last ([`since_read`], #4097) | `read` again, for each person whose agent was booted out | the same; anything else that moved stops it here |
+//! | `rekey.json` | FR-155 P3-4: one `pending` entry per moved enrollment whose token's generation reads ([`rekey_record`]) | | the same; the undo removes it first |
 //! | Root's file | both switches on, moved enrollments appended to `[[orgs]]` | | the same |
 //! | People's files | | `convert`, over the bytes root kept last: identity blanked, `[[orgs]]` emptied, every other key kept, the new file kept as its `.prev` too (#4184); the plist removed. A `.prev` it cannot replace stops it before the config (exit 1) | `put-back` for every person started, answered or not, but one whose process refused before any change ([`before_any_change`]) |
 //! | Restart | `launchctl kickstart -k`, which ends live sessions | | puts everything back, and restarts |
 //! | Verify | within 60 s: connected, the worker attached, `screen-capture` | | the same, and says what it saw |
-//! | Report | each retired row, and where a person deletes it | | |
+//! | Report | each retired row, and where a person deletes it. FR-155 P3-4: then the one-row lock is let go, and within [`REKEY_WITHIN`] where each moved enrollment's new credentials stand ([`settle`]) | | |
 //!
 //! Root's records go only after a restart answered, so a stop part-way leaves
 //! what the next `--revert` reads; an undo that could not put root's file back
@@ -62,10 +63,24 @@
 //! leftovers. `--revert` reads it in its plan and is refused before anything
 //! changes while an entry is `requested` ([`rekey_in_flight`]) or while it is
 //! a file this release cannot read; it removes it last, after `root.json` and
-//! root's kept file. The conversion and `--revert` hold the one-row lock
-//! ([`ONE_ROW_LOCK`]) from before their read to their end, in the process that
-//! applies; a `--dry-run` takes none. A run that finds the lock held waits for
-//! it [`LOCK_WITHIN`] at most, then is refused with nothing changed.
+//! root's kept file. `--revert` holds the one-row lock ([`ONE_ROW_LOCK`]) from
+//! before its read to its end, and the conversion from before its read to its
+//! report (P3-4, below), in the process that applies; a `--dry-run` takes
+//! none. A run that finds the lock held waits for it [`LOCK_WITHIN`] at most,
+//! then is refused with nothing changed.
+//!
+//! FR-155 P3-4 — the conversion writes `rekey.json` after the second read and
+//! before root's file ([`rekey_record`]): one `pending` entry for each moved
+//! enrollment whose token's generation reads
+//! ([`crate::jwt_introspect::generation`]), named as root's file names it after
+//! the move, from which root's daemon gives each its new credentials
+//! ([`crate::credential_rotation`]). With `ROOMLERD_CREDENTIAL_ROTATION=0`
+//! ([`Host::rekey_on`]) it writes none, and converts as before P3. Its undo
+//! removes it first. Once its report is said, the conversion lets go of the
+//! one-row lock, which root's daemon's looks take, and reads `Status` for
+//! [`REKEY_WITHIN`] at most to say where each moved enrollment's new
+//! credentials stand ([`settle`]). Nothing it reads there undoes the
+//! conversion, and it ends in success either way.
 //!
 //! The command cannot delete a row: a device holds no user credential, and
 //! `POST /api/agent/self/unenroll` refuses a permanent row on purpose. A row it
@@ -94,7 +109,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use tunnel_core::localapi::{DaemonInstance, NodeStatus};
+use tunnel_core::localapi::{Credentials as StatusCredentials, DaemonInstance, NodeStatus};
 
 use crate::config::{AgentConfig, OrgEntry, OrgOverlayMode, PRIMARY_ORG_LABEL, sanitize_org_label};
 use crate::one_row_home::Verb;
@@ -133,17 +148,54 @@ pub const NEXT_NAME: &str = "next.json";
 /// FR-155 P3 — the name of [`RootFile::Rekey`] in [`RECORDS`].
 pub const REKEY_NAME: &str = "rekey.json";
 /// FR-155 P3 — the one-row lock: `flock(LOCK_EX)` on this file, beside the
-/// records' folder. The conversion and `--revert` hold it from their read to
-/// their end; root's daemon takes it without waiting for each look of a
-/// re-key.
+/// records' folder. `--revert` holds it from its read to its end, and the
+/// conversion from its read to its report (P3-4); root's daemon takes it
+/// without waiting for each look of a re-key.
 pub const ONE_ROW_LOCK: &str = "/etc/roomler/one-row.lock";
 /// FR-155 P3 — how long a conversion or a revert waits for the one-row lock
 /// before it refuses, with nothing changed.
 pub const LOCK_WITHIN: Duration = Duration::from_secs(60);
+/// FR-155 P3-4 (D6) — how long the conversion waits, once its report is said
+/// and the one-row lock let go, for root's daemon to give each moved
+/// enrollment its new credentials.
+pub const REKEY_WITHIN: Duration = Duration::from_secs(90);
+/// FR-155 P3-4 (D6) — the most one `Status` read of that wait takes: the
+/// bound the Mac's host gives each read (`MacHost::status`). The wait starts
+/// no read that this bound could carry past [`REKEY_WITHIN`].
+pub const STATUS_WITHIN: Duration = Duration::from_secs(5);
 /// FR-147 — the section of the docs a refusal names where it prints no
 /// command, in the package's words (`packaging/macos/postinstall:259`).
 pub const INSTALL_DOC: &str =
     "docs/installation.md, section \"Which account each step of the package's script writes as\"";
+
+/// FR-155 P3-2 — proof that this process holds the one-row lock
+/// ([`ONE_ROW_LOCK`]) through an open of its own. It has no public
+/// constructor: on a Mac, root's records make one as they take the lock
+/// ([`crate::credential_rotation::Records::try_lock`]), and dropping it lets
+/// go of the lock. What root's daemon writes for a re-key, `rekey.json` and
+/// root's file, takes it.
+pub struct WritePermit {
+    /// The lock as it is held: let go as this drops.
+    _held: Box<dyn Send + Sync>,
+}
+
+/// Hand-written: it names the permit and nothing it holds.
+impl std::fmt::Debug for WritePermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WritePermit")
+    }
+}
+
+impl WritePermit {
+    /// A stand-in's permit: `held` drops as the permit does, which is how a
+    /// fake lets go of its lock.
+    #[cfg(test)]
+    pub(crate) fn for_test(held: impl Send + Sync + 'static) -> Self {
+        Self {
+            _held: Box::new(held),
+        }
+    }
+}
 
 /// FR-147 — a file of root's own that the command reads or writes. No
 /// variant leads into a home: [`root_path`] maps each one under
@@ -300,9 +352,10 @@ pub enum RekeyState {
     Requested,
     /// Root's file holds a token of a generation above `from_gen`.
     Done,
-    /// The server answered 401 or 403.
+    /// The server answered 401.
     Refused,
-    /// Root's file no longer holds the enrollment.
+    /// Root's file no longer holds the enrollment, or a `--revert` began
+    /// while the entry was `pending` (FR-155 P3-2, R1).
     Moot,
 }
 
@@ -594,6 +647,23 @@ pub struct Plan {
     pub converts: Vec<Convert>,
     /// What a person should know before saying yes.
     pub notes: Vec<String>,
+    /// FR-155 P3-4 — each moved enrollment `rekey.json` records, in the order
+    /// of [`Plan::items`]: every moved one whose token's generation reads.
+    /// Empty with `ROOMLERD_CREDENTIAL_ROTATION=0` ([`migrate`]).
+    pub rekey: Vec<PlannedRekey>,
+}
+
+/// FR-155 P3-4 — one moved enrollment whose new credentials root's daemon
+/// asks for: named as root's `[[orgs]]` entry names it after the move, which
+/// is how root's daemon finds it in root's file, with the generation (the
+/// `gen` claim) of the token the conversion moves.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PlannedRekey {
+    pub label: String,
+    pub server_url: String,
+    pub tenant_id: String,
+    pub agent_id: String,
+    pub from_gen: u32,
 }
 
 /// FR-147 — one person's `convert`, on the bytes Read kept of each file:
@@ -619,6 +689,11 @@ impl Plan {
 
     pub fn retired(&self) -> impl Iterator<Item = &Item> {
         self.items.iter().filter(|i| i.fate == Fate::Retired)
+    }
+
+    /// FR-155 P3-4 — the labels `rekey.json` records, in plan order.
+    pub fn rekey_labels(&self) -> Vec<String> {
+        self.rekey.iter().map(|r| r.label.clone()).collect()
     }
 }
 
@@ -1052,12 +1127,33 @@ pub fn plan(root: &AgentConfig, people: &[Person]) -> Result<Plan> {
             plist: Expect::of(present(&p.seen.plist).map(|(b, _)| b)),
         })
         .collect();
+    // FR-155 P3-4 — each moved enrollment, as root's file names it after the
+    // move. One whose token carries no generation this release reads, which
+    // no token the server mints does, gets no entry: root's daemon would
+    // never ask for it.
+    let rekey = items
+        .iter()
+        .filter_map(|i| match &i.fate {
+            Fate::Moved { label } => root_after.find_org(label),
+            Fate::Retired => None,
+        })
+        .filter_map(|o| {
+            Some(PlannedRekey {
+                label: o.label.clone(),
+                server_url: o.server_url.clone(),
+                tenant_id: o.tenant_id.clone(),
+                agent_id: o.agent_id.clone(),
+                from_gen: crate::jwt_introspect::generation(&o.agent_token)?,
+            })
+        })
+        .collect();
     Ok(Plan {
         items,
         root_after,
         people_after,
         converts,
         notes,
+        rekey,
     })
 }
 
@@ -1169,6 +1265,16 @@ pub fn describe(read: &Read, plan: &Plan) -> Vec<String> {
                  unchanged. It keeps its row"
             ),
         });
+        // FR-155 P3-4 — a moved enrollment `rekey.json` records.
+        if let Fate::Moved { label } = &item.fate
+            && plan.rekey.iter().any(|r| &r.label == label)
+        {
+            out.push(
+                "    then new credentials: root's daemon asks its server for them once the \
+                 conversion is done, and the row keeps working meanwhile"
+                    .to_string(),
+            );
+        }
     }
     for person in read.people.iter().filter(|p| p.has_plist) {
         out.push(format!(
@@ -2078,6 +2184,11 @@ pub trait Host: Send {
     /// then the folder's `fsync`. Root's config is written over; any other
     /// file never over a name that is there. Its folders are root:wheel 700.
     fn write_root(&mut self, file: RootFile, bytes: &[u8]) -> Result<()>;
+    /// FR-155 P3-2 — one of root's records replaced in one step: a
+    /// temporary file of mode 600, `fsync`, `rename` over the name, then the
+    /// folder's `fsync`. At every point the name holds the record before or
+    /// the record after, each complete.
+    fn replace_root(&mut self, file: RootFile, bytes: &[u8]) -> Result<()>;
     /// One of root's files removed; one that is not there is no error.
     fn remove_root(&mut self, file: RootFile) -> Result<()>;
     /// The uid folders under [`RECORDS`].
@@ -2132,6 +2243,12 @@ pub trait Host: Send {
     /// FR-155 P2 — the splice's kill switch, `ROOMLERD_ONE_ROW_SPLICE`: on
     /// unless it is `0`, `false`, `no` or `off` ([`tunnel_core::env::flag`]).
     fn splice_on(&self) -> bool;
+    /// FR-155 P3-4 — the re-key's kill switch, `ROOMLERD_CREDENTIAL_ROTATION`,
+    /// by the name and default root's daemon reads it
+    /// ([`crate::credential_rotation::SWITCH`]): on unless it is `0`, `false`,
+    /// `no` or `off` ([`tunnel_core::env::flag`]). At 0 the conversion writes
+    /// no `rekey.json`.
+    fn rekey_on(&self) -> bool;
     /// FR-155 P3 — the one-row lock ([`ONE_ROW_LOCK`]), tried once without
     /// waiting: `Ok(true)` once this run holds it, `Ok(false)` while another
     /// process does. Held until [`Host::unlock_one_row`] or this process's
@@ -2155,6 +2272,8 @@ struct Done {
     /// keeps it instead of Read's, `convert` acts on it, and the undo puts it
     /// back.
     reread: Vec<(usize, crate::one_row_home::ReadAnswer)>,
+    /// FR-155 P3-4 — `rekey.json` was written: marked before the write.
+    wrote_rekey: bool,
     /// Root's file was written.
     wrote_root: bool,
     /// Indexes into [`Read::people`], each pushed before its `convert` is
@@ -2185,8 +2304,9 @@ fn json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
     serde_json::to_vec_pretty(value).context("writing a record")
 }
 
-/// The release and the time (UTC) a record carries.
-fn written_by() -> (String, String) {
+/// The release and the time (UTC) a record carries. FR-155 P3-2: root's
+/// daemon stamps each `rekey.json` entry it writes with them too.
+pub(crate) fn written_by() -> (String, String) {
     (
         crate::one_row_home::VERSION.to_string(),
         chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
@@ -2213,9 +2333,34 @@ fn person_record(
     }
 }
 
+/// FR-155 P3-4 — `rekey.json` as the conversion writes it: one `pending` entry
+/// per [`Plan::rekey`], in its order, with no rotation key, stamped as root's
+/// other records of the run are.
+fn rekey_record(plan: &Plan, release: &str, at: &str) -> RekeyRecord {
+    RekeyRecord {
+        v: RECORD_FORMAT,
+        entries: plan
+            .rekey
+            .iter()
+            .map(|r| RekeyEntry {
+                label: r.label.clone(),
+                server_url: r.server_url.clone(),
+                tenant_id: r.tenant_id.clone(),
+                agent_id: r.agent_id.clone(),
+                from_gen: r.from_gen,
+                state: RekeyState::Pending,
+                rotation_key: None,
+                release: release.to_string(),
+                at: at.to_string(),
+            })
+            .collect(),
+    }
+}
+
 /// The conversion as the command runs it: Read ([`read_mac`]), then
 /// [`migrate`]. FR-155 P3: a run that can change something holds the one-row
-/// lock from before its Read to its end ([`take_one_row_lock`]); a
+/// lock from before its Read ([`take_one_row_lock`]) to its report, where
+/// [`apply`] lets go of it (P3-4), or to its end where it ends sooner; a
 /// `--dry-run` takes none and never waits.
 pub async fn convert_main<H: Host>(
     host: &mut H,
@@ -2270,7 +2415,13 @@ pub async fn migrate<H: Host>(
     dry_run: bool,
     confirm: impl FnOnce(&Plan) -> Result<()>,
 ) -> Result<()> {
-    let plan = plan(&read.root, &read.people)?;
+    let mut plan = plan(&read.root, &read.people)?;
+    // FR-155 P3-4 — with the re-key's switch at 0 the conversion records no
+    // new credentials, and converts as before P3. Read once, here: what is
+    // said, confirmed and applied all follow it.
+    if !host.rekey_on() {
+        plan.rekey.clear();
+    }
     for line in describe(read, &plan) {
         host.say(&line);
     }
@@ -2358,6 +2509,9 @@ pub fn plan_digest(plan: &Plan) -> u64 {
             }
         }
     }
+    // FR-155 P3-4 — the new credentials `rekey.json` records: the copy
+    // records only those that were said.
+    plan.rekey.hash(&mut h);
     h.finish()
 }
 
@@ -2402,12 +2556,17 @@ pub fn revert_digest(r: &Revert) -> u64 {
 }
 
 /// From Keep to Report. Any step that fails puts back everything done before
-/// it, so the Mac is as it was.
+/// it, so the Mac is as it was. FR-155 P3-4: once the report is said, the
+/// one-row lock is let go, so root's daemon's looks can take it, and
+/// [`settle`] says where each moved enrollment's new credentials stand. The
+/// conversion has taken by then: whatever it reads, the apply succeeds.
 pub async fn apply<H: Host>(host: &mut H, read: &Read, plan: &Plan) -> Result<()> {
     let mut done = Done::default();
     match steps(host, read, plan, &mut done).await {
         Ok(after) => {
             report(host, read, plan, &after);
+            host.unlock_one_row();
+            settle(host, plan, &after).await;
             Ok(())
         }
         Err(e) => {
@@ -2532,6 +2691,19 @@ async fn steps<H: Host>(
             }
             Since::Changed(what) => return Err(changed(what)),
         }
+    }
+    // FR-155 P3-4 — `rekey.json`, before root's file, in one replace through
+    // P3-2's writer, under the one-row lock this run holds. A stop from here
+    // on leaves it with each entry `pending`, from which root's daemon gives
+    // the new credentials once root's file holds the moved enrollments.
+    if !plan.rekey.is_empty() {
+        done.wrote_rekey = true;
+        host.replace_root(RootFile::Rekey, &json(&rekey_record(plan, &release, &at))?)
+            .with_context(|| format!("writing {RECORDS}/{REKEY_NAME}"))?;
+        host.say(&format!(
+            "written: {RECORDS}/{REKEY_NAME}: new credentials pending for {}",
+            labels_words(&plan.rekey_labels())
+        ));
     }
     // Root's file.
     done.wrote_root = true;
@@ -2812,8 +2984,24 @@ pub fn before_any_change(exit: crate::one_row_home::Exit) -> bool {
 /// conversion gives no enrollment other credentials before it commits, so
 /// that splice is the kept bytes, and the undo's result does not rest on the
 /// order of its steps.
+///
+/// FR-155 P3-4 — `rekey.json`, where the run wrote it, is removed before all
+/// of that, so every road out of the undo leaves none. Where the Mac then
+/// stays converted, its moved enrollments keep the credentials they had.
 async fn undo<H: Host>(host: &mut H, read: &Read, done: &Done) -> Vec<String> {
     let mut problems = Vec::new();
+    // FR-155 P3-4 — `rekey.json` goes first, so no road out of the undo leaves
+    // it. The run holds the one-row lock through its undo, so root's daemon
+    // has written nothing to it: each entry is `pending`, as written.
+    if done.wrote_rekey {
+        match host.remove_root(RootFile::Rekey) {
+            Ok(()) => host.say(&format!(
+                "{RECORDS}/{REKEY_NAME} is gone: root's daemon asks no new credentials for what \
+                 this run moved"
+            )),
+            Err(e) => problems.push(format!("{RECORDS}/{REKEY_NAME}: {e:#}")),
+        }
+    }
     let mut root_back = true;
     // FR-155 P2 — root's file as the undo reads it, before it goes back: each
     // person put back gets the splice of it, as `--revert` gives. One that is
@@ -3193,6 +3381,15 @@ fn report<H: Host>(host: &mut H, read: &Read, plan: &Plan, after: &NodeStatus) {
             moved.join(", ")
         ));
     }
+    // FR-155 P3-4 — what `rekey.json` records, and the wait that follows.
+    if !plan.rekey.is_empty() {
+        host.say(&format!(
+            "new credentials pending for {}: root's daemon asks for them from here on, and this \
+             run waits {} s at most to say where they stand",
+            labels_words(&plan.rekey_labels()),
+            REKEY_WITHIN.as_secs()
+        ));
+    }
     let retired: Vec<&Item> = plan.retired().collect();
     if !retired.is_empty() {
         host.say("the rows this Mac no longer uses read offline until a person deletes them:");
@@ -3213,6 +3410,106 @@ fn report<H: Host>(host: &mut H, read: &Read, plan: &Plan, after: &NodeStatus) {
              `sudo roomlerd one-row --revert` puts the two rows back",
         );
     }
+}
+
+/// FR-155 P3-4 (D6) — after the report, with the one-row lock let go: where
+/// each re-key `rekey.json` records stands. `Status` every [`POLL`] on the
+/// host's clock, for [`REKEY_WITHIN`] at most, from the verify's own reading
+/// (`after`): no read starts with less of the wait left than its own bound
+/// ([`STATUS_WITHIN`]), so none carries the wait past [`REKEY_WITHIN`]. Each
+/// answer gives each label its last word, its `credentials`
+/// (none where the label or the field is missing, or the word is one this
+/// release does not know); an answer that does not come leaves them as they
+/// were. The wait ends once each label reads `current` or `rekey_refused`.
+/// Then `rekey.json` is read once, and one line per label says where it
+/// stands ([`standing`]). It changes nothing and fails nothing.
+async fn settle<H: Host>(host: &mut H, plan: &Plan, after: &NodeStatus) {
+    if plan.rekey.is_empty() {
+        return;
+    }
+    fn word_of(status: &NodeStatus, label: &str) -> Option<StatusCredentials> {
+        status
+            .orgs
+            .iter()
+            .find(|o| o.label == label)
+            .and_then(|o| o.credentials)
+            .filter(|c| *c != StatusCredentials::Unknown)
+    }
+    let mut words: Vec<Option<StatusCredentials>> = plan
+        .rekey
+        .iter()
+        .map(|r| word_of(after, &r.label))
+        .collect();
+    let start = host.now();
+    // What is left of the wait at `at`, on the host's clock.
+    let left = |at: Duration| REKEY_WITHIN.saturating_sub(at.saturating_sub(start));
+    loop {
+        if let Ok(status) = host.status().await {
+            for (word, r) in words.iter_mut().zip(&plan.rekey) {
+                *word = word_of(&status, &r.label);
+            }
+        }
+        let settled = words.iter().all(|w| {
+            matches!(
+                w,
+                Some(StatusCredentials::Current | StatusCredentials::RekeyRefused)
+            )
+        });
+        // The next read comes after a poll; and a sleep can take longer than
+        // it was asked to, so what is left is checked again after it.
+        if settled || left(host.now() + POLL) < STATUS_WITHIN {
+            break;
+        }
+        host.sleep(POLL).await;
+        if left(host.now()) < STATUS_WITHIN {
+            break;
+        }
+    }
+    // One complete record: root's daemon replaces it whole.
+    let record = host
+        .read_root(RootFile::Rekey)
+        .ok()
+        .flatten()
+        .and_then(|bytes| rekey_of(&bytes).ok());
+    for (r, word) in plan.rekey.iter().zip(&words) {
+        let state = record
+            .as_ref()
+            .and_then(|rec| rec.entries.iter().find(|e| e.label == r.label))
+            .map(|e| e.state);
+        host.say(&standing(&r.label, state, *word));
+    }
+}
+
+/// FR-155 P3-4 — the line that says where one recorded label's new
+/// credentials stand: `state` is its entry in `rekey.json` (`None`: no entry,
+/// or the record is gone or does not read), `word` the last `credentials`
+/// `Status` gave for it (`None`: not reported). In place only for `done`:
+/// `Status` reads `current` for `moot` too.
+fn standing(label: &str, state: Option<RekeyState>, word: Option<StatusCredentials>) -> String {
+    let what = match state {
+        Some(RekeyState::Done) => "new credentials, in place".to_string(),
+        Some(RekeyState::Refused) => "the server refused new credentials (`roomler status` \
+             reads `rekey_refused`); the remedy is an administrator's: remove the row and \
+             enroll root's half again"
+            .to_string(),
+        Some(RekeyState::Pending | RekeyState::Requested) => match word {
+            Some(StatusCredentials::RekeyPending) => {
+                "new credentials pending: root's daemon finishes them once the server gives \
+                 them, and where live work on this Mac holds them, once that work ends; the row \
+                 keeps working meanwhile"
+            }
+            _ => {
+                "new credentials pending: root's daemon has not reported on them, so `roomler \
+                 status` shows where they stand; the row keeps working meanwhile"
+            }
+        }
+        .to_string(),
+        Some(RekeyState::Moot) | None => format!(
+            "{RECORDS}/{REKEY_NAME} does not show new credentials for it; `roomler status` \
+             shows where they stand"
+        ),
+    };
+    format!("`{label}`: {what}")
 }
 
 /// FR-147 — how one person's files come back.
@@ -4095,6 +4392,12 @@ fn step_2_unfinished(what: &str, uid: u32, e: &anyhow::Error) -> anyhow::Error {
 /// with their plist or their keep unfinished (#4122), the records of those
 /// given back, and `root.json` and the kept copy if nobody failed.
 pub async fn revert<H: Host>(host: &mut H, r: &Revert) -> Result<()> {
+    // FR-155 P3-2 (R1) — the revert's first effect: each `pending` entry of
+    // `rekey.json` becomes `moot`, in one write made durable, so root's daemon
+    // makes no request for a conversion this revert begins to undo. The run
+    // holds the one-row lock, so the daemon's look waits for its end. A revert
+    // that cannot write it changes nothing. It reads no switch.
+    rekey_moot(host, r)?;
     // FR-155 P2 — step 2, before anything else changes: each half's kept
     // config with root's current credentials, made durable. P2b: first each
     // `next.json` an earlier run's step 2 left goes in place ([`put_next`]);
@@ -4436,6 +4739,50 @@ async fn revert_said<H: Host>(
     }
     confirm(&r)?;
     revert(host, &r).await
+}
+
+/// FR-155 P3-2 (R1) — `rekey.json` as the plan read it, with each `pending`
+/// entry `moot`, written over the record ([`Host::replace_root`]); nothing
+/// where no entry is `pending`. `Err`: nothing has changed.
+fn rekey_moot<H: Host>(host: &mut H, r: &Revert) -> Result<()> {
+    let Some(record) = &r.rekey else {
+        return Ok(());
+    };
+    if !record
+        .entries
+        .iter()
+        .any(|e| e.state == RekeyState::Pending)
+    {
+        return Ok(());
+    }
+    let (release, at) = written_by();
+    let mut moot = record.clone();
+    let mut labels = Vec::new();
+    for e in moot
+        .entries
+        .iter_mut()
+        .filter(|e| e.state == RekeyState::Pending)
+    {
+        e.state = RekeyState::Moot;
+        e.rotation_key = None;
+        e.release = release.clone();
+        e.at = at.clone();
+        labels.push(e.label.clone());
+    }
+    host.replace_root(RootFile::Rekey, &json(&moot)?)
+        .with_context(|| {
+            format!(
+                "writing {RECORDS}/{REKEY_NAME} with {} moot. Nothing has changed; \
+                 `sudo roomlerd one-row --revert` tries again",
+                labels_words(&labels)
+            )
+        })?;
+    host.say(&format!(
+        "{RECORDS}/{REKEY_NAME}: {} moot, so root's daemon asks no new credentials for {}",
+        labels_words(&labels),
+        if labels.len() == 1 { "it" } else { "them" }
+    ));
+    Ok(())
 }
 
 /// FR-155 P3 — the line that refuses `--revert` before anything changes
@@ -4936,53 +5283,15 @@ mod mac {
         }
 
         fn read_root(&self, file: RootFile) -> Result<Option<Vec<u8>>> {
-            let path = root_path(file);
-            match std::fs::read(&path) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => {
-                    Err(anyhow::Error::from(e).context(format!("reading {}", path.display())))
-                }
-            }
+            read_root_file(file)
         }
 
         fn write_root(&mut self, file: RootFile, bytes: &[u8]) -> Result<()> {
-            let path = root_path(file);
-            match file {
-                RootFile::RootRecord | RootFile::Rekey => private_dir(Path::new(RECORDS))?,
-                RootFile::Person { uid, .. } | RootFile::Next { uid } => {
-                    private_dir(Path::new(RECORDS))?;
-                    private_dir(&person_records(uid))?;
-                }
-                _ => {}
-            }
-            let dir = path.parent().context("a root file has a folder")?;
-            let name = path.file_name().context("a root file has a name")?;
-            let temp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
-            let write = || -> std::io::Result<()> {
-                // One a power loss left before: root's own, never a record.
-                match std::fs::remove_file(&temp) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&temp)?;
-                f.write_all(bytes)?;
-                f.sync_all()?;
-                if file == RootFile::Config {
-                    return std::fs::rename(&temp, &path);
-                }
-                // Never over a name that is there: a link to it fails.
-                let linked = std::fs::hard_link(&temp, &path);
-                std::fs::remove_file(&temp)?;
-                linked
-            };
-            write().with_context(|| format!("writing {}", path.display()))?;
-            sync_dir(dir)
+            put_root(file, bytes, file == RootFile::Config)
+        }
+
+        fn replace_root(&mut self, file: RootFile, bytes: &[u8]) -> Result<()> {
+            put_root(file, bytes, true)
         }
 
         fn remove_root(&mut self, file: RootFile) -> Result<()> {
@@ -5159,7 +5468,7 @@ mod mac {
                 .await?;
                 client.request(&Request::Status).await
             };
-            match tokio::time::timeout(Duration::from_secs(5), ask).await {
+            match tokio::time::timeout(STATUS_WITHIN, ask).await {
                 Ok(Ok(Response::Status(status))) => Ok(*status),
                 Ok(Ok(other)) => bail!("the daemon answered Status with {other:?}"),
                 Ok(Err(e)) => Err(e.into()),
@@ -5183,6 +5492,10 @@ mod mac {
             tunnel_core::env::flag("ONE_ROW_SPLICE", true)
         }
 
+        fn rekey_on(&self) -> bool {
+            tunnel_core::env::flag(crate::credential_rotation::SWITCH, true)
+        }
+
         /// `flock(LOCK_EX | LOCK_NB)` on [`ONE_ROW_LOCK`], made mode 600
         /// where nothing is there, so only root opens it, then taken through
         /// `instance_lock`'s hardened open: a regular file of root's with one
@@ -5193,51 +5506,140 @@ mod mac {
             if !self.applies || self.lock.is_some() {
                 return Ok(true);
             }
-            let path = Path::new(ONE_ROW_LOCK);
-            // `create_new` follows no link at the name: one that is there,
-            // of whatever kind, is left to `lock_at`'s checks.
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-            {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => {
-                    return Err(anyhow::Error::from(e).context(format!("making {ONE_ROW_LOCK}")));
-                }
-            }
-            match crate::instance_lock::lock_at(path, 0)? {
-                crate::instance_lock::AcquireOutcome::Acquired(lock) => {
-                    // Through the descriptor `lock_at` checked.
-                    lock.keep_mode(0o600)
-                        .with_context(|| format!("making {ONE_ROW_LOCK} mode 600"))?;
-                    self.lock = Some(lock);
-                    Ok(true)
-                }
-                crate::instance_lock::AcquireOutcome::AlreadyRunning => Ok(false),
-            }
+            self.lock = flock_one_row()?;
+            Ok(self.lock.is_some())
         }
 
         fn unlock_one_row(&mut self) {
             self.lock = None;
         }
     }
+
+    /// One of root's files; `None` when it is not there.
+    fn read_root_file(file: RootFile) -> Result<Option<Vec<u8>>> {
+        let path = root_path(file);
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(anyhow::Error::from(e).context(format!("reading {}", path.display()))),
+        }
+    }
+
+    /// One of root's files written: a temporary file of mode 600, `fsync`,
+    /// then with `over` a `rename` over the name, else a link that fails
+    /// where the name is there; then the folder's `fsync`. Its folders are
+    /// root:wheel 700. [`Host::write_root`] passes `over` for root's config
+    /// alone, [`Host::replace_root`] always.
+    fn put_root(file: RootFile, bytes: &[u8], over: bool) -> Result<()> {
+        let path = root_path(file);
+        match file {
+            RootFile::RootRecord | RootFile::Rekey => private_dir(Path::new(RECORDS))?,
+            RootFile::Person { uid, .. } | RootFile::Next { uid } => {
+                private_dir(Path::new(RECORDS))?;
+                private_dir(&person_records(uid))?;
+            }
+            _ => {}
+        }
+        let dir = path.parent().context("a root file has a folder")?;
+        let name = path.file_name().context("a root file has a name")?;
+        let temp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
+        let write = || -> std::io::Result<()> {
+            // One a power loss left before: root's own, never a record.
+            match std::fs::remove_file(&temp) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            if over {
+                return std::fs::rename(&temp, &path);
+            }
+            // Never over a name that is there: a link to it fails.
+            let linked = std::fs::hard_link(&temp, &path);
+            std::fs::remove_file(&temp)?;
+            linked
+        };
+        write().with_context(|| format!("writing {}", path.display()))?;
+        sync_dir(dir)
+    }
+
+    /// `flock(LOCK_EX | LOCK_NB)` on [`ONE_ROW_LOCK`], made mode 600 where
+    /// nothing is there, then taken through `instance_lock`'s hardened open:
+    /// a regular file of root's with one name; anything else is refused and
+    /// left as it is. A file found there with another mode is made 600 once
+    /// it is taken. `None` while another open of it holds it, in this
+    /// process or another.
+    fn flock_one_row() -> Result<Option<crate::instance_lock::InstanceLock>> {
+        let path = Path::new(ONE_ROW_LOCK);
+        // `create_new` follows no link at the name: one that is there, of
+        // whatever kind, is left to `lock_at`'s checks.
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(anyhow::Error::from(e).context(format!("making {ONE_ROW_LOCK}")));
+            }
+        }
+        match crate::instance_lock::lock_at(path, 0)? {
+            crate::instance_lock::AcquireOutcome::Acquired(lock) => {
+                // Through the descriptor `lock_at` checked.
+                lock.keep_mode(0o600)
+                    .with_context(|| format!("making {ONE_ROW_LOCK} mode 600"))?;
+                Ok(Some(lock))
+            }
+            crate::instance_lock::AcquireOutcome::AlreadyRunning => Ok(None),
+        }
+    }
+
+    /// FR-155 P3-2 — root's records as root's daemon's re-key reads and
+    /// writes them ([`crate::credential_rotation::Records`]): `rekey.json`,
+    /// read as `--revert` reads it and replaced in one step
+    /// ([`put_root`]), and the one-row lock, taken without waiting through
+    /// an open of its own at each take, so two loops of the daemon exclude
+    /// each other as they exclude a conversion or a revert. The lock is held
+    /// while the [`WritePermit`] the take gave is alive.
+    pub(crate) struct DaemonRecords;
+
+    impl crate::credential_rotation::Records for DaemonRecords {
+        fn read(&self) -> Result<Option<Vec<u8>>> {
+            read_root_file(RootFile::Rekey)
+        }
+
+        fn try_lock(&mut self) -> Result<Option<WritePermit>> {
+            Ok(flock_one_row()?.map(|lock| WritePermit {
+                _held: Box::new(lock),
+            }))
+        }
+
+        fn replace(&mut self, _permit: &WritePermit, bytes: &[u8]) -> Result<()> {
+            put_root(RootFile::Rekey, bytes, true)
+        }
+    }
 }
 
 /// FR-151 — the update helper starts the console person's `live-work` child
 /// with FR-147's own spawn and account lookup. #4379 — the root daemon starts
-/// its sweep.
+/// its sweep. FR-155 P3-2 — and its loops carry the re-key on root's records.
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{person_account, spawn_person, sweep_at_start};
+pub(crate) use mac::{DaemonRecords, person_account, spawn_person, sweep_at_start};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::one_row_home::Reply;
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-    use tunnel_core::localapi::{GuiWorkerStatus, OrgStatus};
+    use tunnel_core::localapi::{Credentials, GuiWorkerStatus, OrgStatus};
 
     const SERVER: &str = "https://roomler.example";
 
@@ -5625,6 +6027,7 @@ mod tests {
                 updates_ignored: 0,
                 overlay_mode: "off".to_string(),
                 token_expires_at: None,
+                credentials: None,
             })
             .collect();
         s
@@ -5789,6 +6192,36 @@ mod tests {
         /// FR-155 P3 — each take and let-go of the one-row lock, with how
         /// many `calls` were made by then and the clock.
         lock_log: Vec<(&'static str, usize, Duration)>,
+        /// FR-155 P3-2 — root's daemon's own open of the one-row lock: held
+        /// while a permit its look took is alive.
+        daemon_lock: crate::credential_rotation::testing::LockFlag,
+        /// FR-155 P3-4 — `ROOMLERD_CREDENTIAL_ROTATION` as [`Host::rekey_on`]
+        /// reads it: on unless a test turns it off.
+        rekey: bool,
+        /// FR-155 P3-4 — root's daemon reports each org's `credentials` in
+        /// `Status` from `rekey.json`, as P3-2's does; off, it reports none, as
+        /// a daemon before P3-2.
+        reports_credentials: bool,
+        /// FR-155 P3-4 — the orgs whose `credentials` it does not report: a
+        /// record their loop cannot read.
+        silent: Vec<&'static str>,
+        /// FR-155 P3-4 — root's daemon's looks, once the run has let go of the
+        /// one-row lock: after this many `Status` reads from then, each
+        /// `pending` entry of an org named here takes its state, written as
+        /// the daemon writes it. An entry not named stays as it is.
+        daemon_rekeys: Option<(u32, Vec<(&'static str, RekeyState)>)>,
+        /// FR-155 P3-4 — `Status` reads since the run let go of the lock.
+        unlocked_reads: u32,
+        /// FR-155 P3-4 — `Status` gives no answer once the run has let go of
+        /// the lock.
+        status_down_unlocked: bool,
+        /// FR-155 P3-4 — how long each `Status` read takes on the clock once
+        /// the run has let go of the lock, answered or not: on a Mac,
+        /// [`STATUS_WITHIN`] at most.
+        wait_read_takes: Duration,
+        /// FR-155 P3-4 — how many lines the run had said at each let-go of
+        /// the lock.
+        said_at_let_go: Vec<usize>,
     }
 
     /// FR-155 P2b — what the fault does to the effect it falls on.
@@ -5886,7 +6319,60 @@ mod tests {
                 lock_elsewhere_until: None,
                 locked: false,
                 lock_log: Vec::new(),
+                daemon_lock: Default::default(),
+                rekey: true,
+                reports_credentials: false,
+                silent: Vec::new(),
+                daemon_rekeys: None,
+                unlocked_reads: 0,
+                status_down_unlocked: false,
+                wait_read_takes: Duration::ZERO,
+                said_at_let_go: Vec::new(),
             }
+        }
+
+        /// FR-155 P3-4 — `uid`'s config is `cfg`'s bytes now.
+        fn with_config(mut self, uid: u32, cfg: &AgentConfig) -> Self {
+            self.homes.get_mut(&uid).unwrap().config = Some((toml_of(cfg), 0o600));
+            self
+        }
+
+        /// FR-155 P3-4 — `label`'s `credentials` as P3-2's daemon reports
+        /// them (`credential_rotation::status_of`): `current` with no
+        /// `rekey.json` or no entry of it, none while the record does not
+        /// parse.
+        fn credentials_of(&self, label: &str) -> Option<Credentials> {
+            let Some(bytes) = self.root.get(&RootFile::Rekey) else {
+                return Some(Credentials::Current);
+            };
+            let record = serde_json::from_slice::<RekeyRecord>(bytes).ok()?;
+            Some(match record.entries.iter().find(|e| e.label == label) {
+                None => Credentials::Current,
+                Some(e) => match e.state {
+                    RekeyState::Pending | RekeyState::Requested => Credentials::RekeyPending,
+                    RekeyState::Refused => Credentials::RekeyRefused,
+                    RekeyState::Done | RekeyState::Moot => Credentials::Current,
+                },
+            })
+        }
+
+        /// FR-155 P3-4 — root's daemon's looks write each `pending` entry of
+        /// the orgs named their state, in one replace of the record.
+        fn daemon_writes(&mut self, states: &[(&'static str, RekeyState)]) {
+            let Some(bytes) = self.root.get(&RootFile::Rekey) else {
+                return;
+            };
+            let mut record: RekeyRecord = serde_json::from_slice(bytes).expect("rekey.json parses");
+            for e in &mut record.entries {
+                if let Some((_, state)) = states.iter().find(|(label, _)| *label == e.label)
+                    && e.state == RekeyState::Pending
+                {
+                    e.state = *state;
+                    e.release = "root's daemon".to_string();
+                }
+            }
+            self.root
+                .insert(RootFile::Rekey, serde_json::to_vec_pretty(&record).unwrap());
         }
 
         /// #4184 — `uid`'s `convert` and `put-back` done by `one_row_home`
@@ -5978,6 +6464,15 @@ mod tests {
             let e = anyhow::anyhow!("{what} failed (the test said so)");
             self.faulted = Some(what);
             Err(e)
+        }
+
+        /// FR-155 P3-2 — one of root's records written over, as a whole: an
+        /// effect `fault_at` counts.
+        fn replace_record(&mut self, file: RootFile, bytes: &[u8]) -> Result<()> {
+            self.effect(|| format!("replace {file:?}"))?;
+            self.root.insert(file, bytes.to_vec());
+            self.calls.push(format!("replace {file:?}"));
+            Ok(())
         }
 
         /// Everything on the fake Mac: root's files and every home.
@@ -6166,6 +6661,9 @@ mod tests {
             self.root.insert(file, bytes.to_vec());
             self.calls.push(format!("write {file:?}"));
             Ok(())
+        }
+        fn replace_root(&mut self, file: RootFile, bytes: &[u8]) -> Result<()> {
+            self.replace_record(file, bytes)
         }
         fn remove_root(&mut self, file: RootFile) -> Result<()> {
             self.effect(|| format!("remove {file:?}"))?;
@@ -6398,6 +6896,15 @@ mod tests {
             }
         }
         async fn status(&mut self) -> Result<NodeStatus> {
+            // FR-155 P3-4 — the run has let go of the one-row lock.
+            let unlocked = !self.locked && !self.said_at_let_go.is_empty();
+            if unlocked {
+                self.clock += self.wait_read_takes;
+            }
+            if unlocked && self.status_down_unlocked {
+                self.calls.push("status: no answer".to_string());
+                bail!("the daemon did not answer within 5 s (the test said so)");
+            }
             self.polls_since_kick += 1;
             // The leaving daemon still answers for a moment after the ask.
             let kicks = if self.stuck {
@@ -6412,6 +6919,26 @@ mod tests {
             s.started_at_ms = Some(u64::from(kicks));
             // Which daemon answered: restarted `kicks` times.
             self.calls.push(format!("status: daemon {kicks}"));
+            // FR-155 P3-4 — root's daemon's looks take the lock once the run
+            // has let go of it.
+            if unlocked {
+                self.unlocked_reads += 1;
+                if let Some((after, states)) = self.daemon_rekeys.clone()
+                    && self.unlocked_reads > after
+                {
+                    self.daemon_rekeys = None;
+                    self.daemon_writes(&states);
+                }
+            }
+            if self.reports_credentials {
+                for org in &mut s.orgs {
+                    org.credentials = if self.silent.iter().any(|l| *l == org.label) {
+                        None
+                    } else {
+                        self.credentials_of(&org.label)
+                    };
+                }
+            }
             Ok(s)
         }
         fn kickstart(&mut self) -> Result<()> {
@@ -6434,10 +6961,14 @@ mod tests {
         fn splice_on(&self) -> bool {
             self.splice
         }
+        fn rekey_on(&self) -> bool {
+            self.rekey
+        }
         fn try_lock_one_row(&mut self) -> Result<bool> {
             if self
                 .lock_elsewhere_until
                 .is_some_and(|until| self.clock < until)
+                || self.daemon_lock.held()
             {
                 return Ok(false);
             }
@@ -6451,7 +6982,30 @@ mod tests {
             if self.locked {
                 self.locked = false;
                 self.lock_log.push(("let go", self.calls.len(), self.clock));
+                self.said_at_let_go.push(self.said.len());
             }
+        }
+    }
+
+    /// FR-155 P3-2 — root's daemon's look on the fake Mac: `rekey.json`, the
+    /// one-row lock through the daemon's own open of it, which a run's hold
+    /// or another process's keeps from it, and writes `fault_at` counts.
+    impl crate::credential_rotation::Records for Fake {
+        fn read(&self) -> Result<Option<Vec<u8>>> {
+            self.read_root(RootFile::Rekey)
+        }
+        fn try_lock(&mut self) -> Result<Option<WritePermit>> {
+            if self.locked
+                || self
+                    .lock_elsewhere_until
+                    .is_some_and(|until| self.clock < until)
+            {
+                return Ok(None);
+            }
+            Ok(self.daemon_lock.take())
+        }
+        fn replace(&mut self, _permit: &WritePermit, bytes: &[u8]) -> Result<()> {
+            self.replace_record(RootFile::Rekey, bytes)
         }
     }
 
@@ -10915,6 +11469,149 @@ mod tests {
         }
     }
 
+    /// FR-155 P3-2 — the states of `rekey.json`'s entries, in order; none
+    /// where it is not there.
+    fn rekey_states(mac: &Fake) -> Vec<String> {
+        mac.root
+            .get(&RootFile::Rekey)
+            .map(|bytes| {
+                serde_json::from_slice::<RekeyRecord>(bytes)
+                    .expect("rekey.json parses")
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        serde_json::to_value(e.state)
+                            .unwrap()
+                            .as_str()
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// FR-155 P3-2 — root's daemon's look before a connect attempt of
+    /// `contoso`'s loop, with no live work and the switch as `enabled` says:
+    /// how many requests it made. While root's file holds casey's `contoso`,
+    /// its token is of generation 0.
+    async fn rekey_look(mac: &mut Fake, enabled: bool) -> usize {
+        use crate::credential_rotation::{self as cr, testing};
+        let log = testing::Log::default();
+        let named = cr::Named {
+            label: "contoso".into(),
+            server_url: SERVER.into(),
+            tenant_id: "t2".into(),
+            agent_id: "user-2".into(),
+        };
+        let held = mac.load_root().unwrap().orgs.iter().any(|o| {
+            o.label == named.label
+                && o.server_url == named.server_url
+                && o.tenant_id == named.tenant_id
+                && o.agent_id == named.agent_id
+        });
+        let g0 = testing::fresh(Some(0), "g0");
+        let file = if held {
+            vec![(named, g0.clone())]
+        } else {
+            Vec::new()
+        };
+        let tokens = testing::Tokens::holding(file, log.clone());
+        let server = testing::Server::new(testing::fresh(Some(1), "g1"), Vec::new(), log);
+        let slot = crate::token_slot::TokenSlot::new(g0);
+        let mut carry = cr::Carry::new(cr::StatusCell::default());
+        let env = cr::Env {
+            records: mac,
+            tokens: &tokens,
+            server: &server,
+            busy: crate::busy::Busy::IDLE,
+            now_unix: testing::NOW,
+            horizon: None,
+            settings: cr::Settings {
+                enabled,
+                ..cr::Settings::default()
+            },
+        };
+        cr::before_connect(&mut carry, "contoso", &slot, env).await;
+        server.asked().len()
+    }
+
+    /// FR-155 P3-2 (M38, R1) — a revert begun is followed by no request: its
+    /// first effect makes every `pending` entry `moot`, so after a revert
+    /// stopped right after it, or at any later point, root's daemon's look
+    /// asks nothing, with the switch on or off. The control: a revert stopped
+    /// before that first effect changed nothing, and the look asks. The
+    /// revert reads no switch; with no `rekey.json`, as a conversion run with
+    /// the switch off leaves none, it writes none.
+    #[tokio::test]
+    async fn a_revert_begun_is_followed_by_no_request() {
+        async fn converted() -> Fake {
+            let mut mac = Fake::new(one_row_daemon);
+            convert_now(&mut mac).await.unwrap();
+            mac.root
+                .insert(RootFile::Rekey, rekey_json(&[("contoso", "pending")]));
+            mac.calls.clear();
+            mac
+        }
+
+        let mut mac = converted().await;
+        mac.fault_at(1, Fault::Stop);
+        let stopped = revert_now(&mut mac).await;
+        assert!(stopped.is_err(), "{stopped:?}");
+        assert_eq!(
+            mac.faulted.as_deref(),
+            Some("replace Rekey"),
+            "the revert's first effect: {:?}",
+            mac.calls
+        );
+        mac.clear_fault();
+        assert_eq!(rekey_states(&mac), ["pending"], "stopped before it");
+        assert_eq!(
+            rekey_look(&mut mac, true).await,
+            1,
+            "and root's daemon asks"
+        );
+
+        let mut stops = Vec::new();
+        for n in 2..=64 {
+            let mut mac = converted().await;
+            mac.fault_at(n, Fault::Stop);
+            let first = revert_now(&mut mac).await;
+            let Some(at) = mac.faulted.clone() else {
+                assert!(first.is_ok(), "the revert with no stop: {first:?}");
+                assert!(rekey_states(&mac).is_empty(), "rekey.json goes");
+                assert_eq!(rekey_look(&mut mac, true).await, 0);
+                break;
+            };
+            mac.clear_fault();
+            let states = rekey_states(&mac);
+            assert!(
+                !states.iter().any(|s| s == "pending"),
+                "stopped at {at}: an entry is pending: {states:?}"
+            );
+            for enabled in [false, true] {
+                assert_eq!(
+                    rekey_look(&mut mac, enabled).await,
+                    0,
+                    "stopped at {at}, the switch {}: a request",
+                    if enabled { "on" } else { "off" }
+                );
+            }
+            stops.push(at);
+        }
+        assert!(!stops.is_empty(), "the revert has effects after its first");
+
+        let mut mac = Fake::new(one_row_daemon);
+        convert_now(&mut mac).await.unwrap();
+        mac.calls.clear();
+        revert_now(&mut mac).await.unwrap();
+        assert!(
+            !mac.calls.iter().any(|c| c.contains("Rekey")),
+            "no rekey.json, none written: {:?}",
+            mac.calls
+        );
+    }
+
     /// FR-155 P3 — `rekey.json` is one of root's records: alone, or beside
     /// root's other records, a run again names it among the leftovers before
     /// anything changes, and `--revert` removes it.
@@ -11068,5 +11765,738 @@ mod tests {
                 "{shown}"
             );
         }
+    }
+
+    /// FR-155 P3-4 — a token as the server mints one: of generation `g`, far
+    /// from its renewal, named `name`.
+    fn minted(g: u32, name: &str) -> String {
+        crate::credential_rotation::testing::fresh(Some(g), name)
+    }
+
+    /// FR-155 P3-4 — casey's and dana's Mac, whose moved orgs carry tokens as
+    /// the server mints them: `contoso` of generation 0, `fabrikam` of 2.
+    /// Root's daemon reports `credentials` as P3-2's does.
+    fn rekey_mac() -> Fake {
+        let mut theirs = casey();
+        theirs.orgs[0].agent_token = minted(0, "contoso-g0");
+        let mut hers = dana();
+        hers.orgs[0].agent_token = minted(2, "fabrikam-g2");
+        let mut mac = Fake::new(two_moved_daemon)
+            .with_dana()
+            .with_config(501, &theirs)
+            .with_config(503, &hers);
+        mac.reports_credentials = true;
+        mac
+    }
+
+    /// FR-155 P3-4 — [`one_row_daemon`], with each person's primary and
+    /// `[[orgs]]` entry moved.
+    fn four_moved_daemon(kicks: u32) -> NodeStatus {
+        match kicks {
+            1 => status(
+                true,
+                Some(worker(true, true, Some(&["screen-capture", "input"]))),
+                &[
+                    ("third", true),
+                    ("roomler-example", true),
+                    ("contoso", true),
+                    ("roomler-example-2", true),
+                    ("fabrikam", true),
+                ],
+            ),
+            _ => one_row_daemon(kicks),
+        }
+    }
+
+    /// FR-155 P3-4 — the conversion as the command runs it, the one-row lock
+    /// included.
+    async fn convert_locked(mac: &mut Fake) -> Result<()> {
+        convert_main(mac, false, |_| Ok(())).await
+    }
+
+    /// FR-155 P3-4 — what the run said once it had let go of the one-row lock.
+    fn after_the_wait(mac: &Fake) -> Vec<String> {
+        let from = mac
+            .said_at_let_go
+            .first()
+            .copied()
+            .unwrap_or(mac.said.len());
+        mac.said[from..].to_vec()
+    }
+
+    /// FR-155 P3-4 — the line, once the run had let go of the lock, that
+    /// names `label`.
+    fn line_of(mac: &Fake, label: &str) -> String {
+        let named = format!("`{label}`: ");
+        let line = after_the_wait(mac)
+            .into_iter()
+            .find(|l| l.starts_with(&named));
+        assert!(
+            line.is_some(),
+            "no line after the wait names {label}: {:#?}",
+            mac.said
+        );
+        line.unwrap_or_default()
+    }
+
+    /// FR-155 P3-4 — `rekey.json` as root's tree holds it.
+    fn rekey_record_of(mac: &Fake) -> RekeyRecord {
+        serde_json::from_slice(mac.root.get(&RootFile::Rekey).expect("rekey.json is there"))
+            .expect("rekey.json parses as P3-2's record")
+    }
+
+    /// FR-155 P3-4 — the labels of `rekey.json`'s entries, in order; none
+    /// where it is not there.
+    fn rekey_labels(mac: &Fake) -> Vec<String> {
+        mac.root
+            .get(&RootFile::Rekey)
+            .map(|bytes| {
+                serde_json::from_slice::<RekeyRecord>(bytes)
+                    .expect("rekey.json parses")
+                    .entries
+                    .into_iter()
+                    .map(|e| e.label)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// FR-155 P3-4 — the clock from the let-go of the lock to the run's end.
+    fn waited(mac: &Fake) -> Duration {
+        let at = mac
+            .lock_log
+            .iter()
+            .find(|(what, _, _)| *what == "let go")
+            .map(|(_, _, at)| *at)
+            .expect("the lock is let go");
+        mac.clock - at
+    }
+
+    /// FR-155 P3-4 (M7) — two people, each with a primary and an `[[orgs]]`
+    /// entry that move: `rekey.json` lists every moved label as `pending`,
+    /// each named as root's file names it after the move, with its token's
+    /// generation and no rotation key, and it is written before root's file.
+    /// A moved primary is named after its server; root's own primary and orgs
+    /// are never in it.
+    #[tokio::test]
+    async fn a_conversion_records_each_moved_enrollment_before_roots_file() {
+        let mut theirs = cfg("t21", "user-21", &minted(0, "casey-g0"));
+        theirs
+            .orgs
+            .push(org("contoso", "t2", "user-2", &minted(1, "contoso-g1")));
+        let mut hers = cfg("t31", "user-31", &minted(3, "dana-g3"));
+        hers.orgs
+            .push(org("fabrikam", "t5", "user-5", &minted(0, "fabrikam-g0")));
+        let mut mac = Fake::new(four_moved_daemon)
+            .with_dana()
+            .with_config(501, &theirs)
+            .with_config(503, &hers);
+        mac.reports_credentials = true;
+        convert_locked(&mut mac).await.unwrap();
+
+        let written = mac.calls.iter().position(|c| c == "replace Rekey");
+        let saved = mac.calls.iter().position(|c| c == "save root");
+        assert!(
+            written.is_some() && written < saved,
+            "rekey.json, then root's file: {:?}",
+            mac.calls
+        );
+        let record = rekey_record_of(&mac);
+        assert_eq!(record.v, RECORD_FORMAT);
+        let named: Vec<(&str, u32)> = record
+            .entries
+            .iter()
+            .map(|e| (e.label.as_str(), e.from_gen))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("roomler-example", 0),
+                ("contoso", 1),
+                ("roomler-example-2", 3),
+                ("fabrikam", 0)
+            ],
+            "every moved label, a moved primary named after its server"
+        );
+        let root_now = mac.root_cfg();
+        for e in &record.entries {
+            assert_eq!(e.state, RekeyState::Pending, "{}", e.label);
+            assert!(
+                e.rotation_key.is_none(),
+                "{}: no key before root's daemon asks",
+                e.label
+            );
+            let held = root_now
+                .find_org(&e.label)
+                .unwrap_or_else(|| panic!("{} is one of root's [[orgs]]", e.label));
+            assert_eq!(
+                (&e.server_url, &e.tenant_id, &e.agent_id),
+                (&held.server_url, &held.tenant_id, &held.agent_id),
+                "{}: named as root's file names it",
+                e.label
+            );
+        }
+        assert!(
+            !record.entries.iter().any(|e| e.label == PRIMARY_ORG_LABEL
+                || e.label == "third"
+                || e.agent_id == root_now.agent_id),
+            "root's own enrollments are never in it: {record:?}"
+        );
+    }
+
+    /// FR-155 P3-4 (M8) — the verify fails and the undo runs: no `rekey.json`
+    /// remains, though the run wrote one.
+    #[tokio::test]
+    async fn an_undone_conversion_leaves_nothing_to_rekey() {
+        let mut mac = rekey_mac();
+        mac.daemon = no_grant_daemon;
+        let undone = convert_locked(&mut mac).await;
+        assert!(undone.is_err(), "the verify fails: {undone:?}");
+        assert!(
+            mac.calls.iter().any(|c| c == "replace Rekey"),
+            "the run wrote rekey.json: {:?}",
+            mac.calls
+        );
+        assert!(
+            !mac.root.contains_key(&RootFile::Rekey),
+            "no rekey.json remains: {}",
+            mac.said()
+        );
+    }
+
+    /// FR-155 P3-4 (M14) — the description before the confirm and the report
+    /// name new credentials for each moved label, and the line after the wait
+    /// names what is true: in place once root's daemon has them; where they
+    /// are pending (live work holds them, or the server has not given them,
+    /// a 404 among its answers), that they come once the server gives them
+    /// and once that work ends, and never that they are in place.
+    #[tokio::test]
+    async fn the_report_names_new_credentials() {
+        for finished in [true, false] {
+            let mut mac = rekey_mac();
+            if finished {
+                mac.daemon_rekeys = Some((
+                    1,
+                    vec![
+                        ("contoso", RekeyState::Done),
+                        ("fabrikam", RekeyState::Done),
+                    ],
+                ));
+            }
+            convert_locked(&mut mac).await.unwrap();
+            let kept = mac
+                .said
+                .iter()
+                .position(|l| l.starts_with("kept: "))
+                .expect("the apply's first line");
+            let described = &mac.said[..kept];
+            let connected = mac
+                .said
+                .iter()
+                .position(|l| l.starts_with("one row: the root half is connected"))
+                .expect("the report");
+            let reported = &mac.said[connected..mac.said_at_let_go[0]];
+            for label in ["contoso", "fabrikam"] {
+                assert!(
+                    described
+                        .windows(2)
+                        .any(|w| w[0].contains(&format!("as `{label}`"))
+                            && w[1].contains("new credentials")),
+                    "finished {finished}: the description names new credentials for {label}: \
+                     {described:#?}"
+                );
+                assert!(
+                    reported.iter().any(
+                        |l| l.contains("new credentials") && l.contains(&format!("`{label}`"))
+                    ),
+                    "finished {finished}: the report names new credentials for {label}: \
+                     {reported:#?}"
+                );
+                let line = line_of(&mac, label);
+                if finished {
+                    assert_eq!(line, format!("`{label}`: new credentials, in place"));
+                } else {
+                    assert!(
+                        line.contains("new credentials pending")
+                            && line.contains("once the server gives them")
+                            && line.contains("once that work ends")
+                            && !line.contains("in place"),
+                        "{line}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// FR-155 P3-4 (M39) — `ROOMLERD_CREDENTIAL_ROTATION=0`: the conversion
+    /// writes no `rekey.json`, and its effects are a conversion's before P3.
+    /// Against the same conversion with the switch on: the same calls less the
+    /// record's write and the wait's reads, the same files less the record, the
+    /// same lines less those of new credentials, and no wait. The control:
+    /// with the switch on, the record is written.
+    #[tokio::test]
+    async fn a_conversion_with_the_switch_off_writes_no_rekey_record() {
+        async fn converted(on: bool) -> Fake {
+            let mut mac = rekey_mac();
+            mac.rekey = on;
+            mac.daemon_rekeys = Some((
+                0,
+                vec![
+                    ("contoso", RekeyState::Done),
+                    ("fabrikam", RekeyState::Done),
+                ],
+            ));
+            convert_locked(&mut mac).await.unwrap();
+            mac
+        }
+        let on = converted(true).await;
+        let off = converted(false).await;
+        assert!(
+            on.root.contains_key(&RootFile::Rekey),
+            "the control: with the switch on, rekey.json is written"
+        );
+        assert!(!off.root.contains_key(&RootFile::Rekey));
+        assert!(
+            !off.calls.iter().any(|c| c.contains("Rekey")),
+            "{:?}",
+            off.calls
+        );
+        let let_go = |m: &Fake| {
+            m.lock_log
+                .iter()
+                .find(|(what, _, _)| *what == "let go")
+                .map(|(_, calls, _)| *calls)
+                .expect("the lock is let go")
+        };
+        let before_p3: Vec<&String> = on.calls[..let_go(&on)]
+            .iter()
+            .filter(|c| *c != "replace Rekey")
+            .collect();
+        assert_eq!(
+            off.calls.iter().collect::<Vec<_>>(),
+            before_p3,
+            "the same calls"
+        );
+        assert_eq!(let_go(&off), off.calls.len(), "no read after the let-go");
+        assert_eq!(off.homes, on.homes, "the same homes");
+        let records: Vec<&RootFile> = on.root.keys().filter(|f| **f != RootFile::Rekey).collect();
+        assert_eq!(off.root.keys().collect::<Vec<_>>(), records);
+        assert_eq!(
+            off.root[&RootFile::Config],
+            on.root[&RootFile::Config],
+            "root's file"
+        );
+        let words: Vec<&String> = on
+            .said
+            .iter()
+            .filter(|l| !l.contains("new credentials"))
+            .collect();
+        assert_eq!(
+            off.said.iter().collect::<Vec<_>>(),
+            words,
+            "the same lines, less those of new credentials"
+        );
+    }
+
+    /// FR-155 P3-4 (M50) — an error at each effect of a conversion that
+    /// re-keys: wherever the undo runs, no `rekey.json` remains, and such
+    /// errors fall at its write and past it.
+    #[tokio::test]
+    async fn an_undo_at_any_point_of_the_conversion_leaves_no_rekey_record() {
+        let mut past_the_write = Vec::new();
+        for n in 1..=48 {
+            let mut mac = rekey_mac();
+            mac.fault_at(n, Fault::Fail);
+            let run = convert_locked(&mut mac).await;
+            let Some(at) = mac.faulted.clone() else {
+                assert!(run.is_ok(), "no error fell: {run:?}");
+                break;
+            };
+            if run.is_err() {
+                assert!(
+                    !mac.root.contains_key(&RootFile::Rekey),
+                    "an error at {at}, then the undo: rekey.json remains: {}",
+                    mac.said()
+                );
+                if at == "replace Rekey" || mac.calls.iter().any(|c| c == "replace Rekey") {
+                    past_the_write.push(at);
+                }
+            }
+        }
+        for at in ["replace Rekey", "save root", "kickstart"] {
+            assert!(
+                past_the_write.iter().any(|p| p == at),
+                "an error at {at}: {past_the_write:?}"
+            );
+        }
+    }
+
+    /// FR-155 P3-4 (M51) — a stop at each effect of a conversion that
+    /// re-keys, as at a kill or a power loss: before the record's write no
+    /// `rekey.json`; past it, every planned label `pending` with no rotation
+    /// key, for root's daemon to re-key from; and `--revert` after the stop
+    /// runs to its end and leaves none.
+    #[tokio::test]
+    async fn a_conversion_stopped_at_any_point_leaves_the_rekey_record_only_past_its_write() {
+        let mut past = Vec::new();
+        for n in 1..=48 {
+            let mut mac = rekey_mac();
+            mac.fault_at(n, Fault::Stop);
+            let run = convert_locked(&mut mac).await;
+            let Some(at) = mac.faulted.clone() else {
+                assert!(run.is_ok(), "no stop fell: {run:?}");
+                break;
+            };
+            mac.clear_fault();
+            let written = mac.calls.iter().any(|c| c == "replace Rekey");
+            let Some(bytes) = mac.root.get(&RootFile::Rekey) else {
+                assert!(!written, "stopped at {at}: written, and not there");
+                continue;
+            };
+            let record: RekeyRecord = serde_json::from_slice(bytes).expect("rekey.json parses");
+            let entries: Vec<(&str, RekeyState, bool)> = record
+                .entries
+                .iter()
+                .map(|e| (e.label.as_str(), e.state, e.rotation_key.is_some()))
+                .collect();
+            assert_eq!(
+                entries,
+                [
+                    ("contoso", RekeyState::Pending, false),
+                    ("fabrikam", RekeyState::Pending, false)
+                ],
+                "stopped at {at}"
+            );
+            let again = revert_now(&mut mac).await;
+            assert!(
+                again.is_ok(),
+                "stopped at {at}: the revert after it: {again:?}\n{}",
+                mac.said()
+            );
+            assert!(
+                !mac.root.contains_key(&RootFile::Rekey),
+                "stopped at {at}: the revert leaves none"
+            );
+            past.push(at);
+        }
+        assert!(
+            past.iter().any(|at| at == "save root"),
+            "stops past the write: {past:?}"
+        );
+    }
+
+    /// FR-155 P3-4 (M52) — a re-key still pending never undoes a conversion:
+    /// with root's daemon not finishing it, and with `Status` not answering
+    /// once the report is said, the conversion succeeds, root's file and
+    /// records stay converted, `rekey.json` stays `pending`, and the line
+    /// after the wait says so.
+    #[tokio::test]
+    async fn a_pending_rekey_never_undoes_a_conversion() {
+        for down in [false, true] {
+            let mut mac = rekey_mac();
+            mac.status_down_unlocked = down;
+            let run = convert_locked(&mut mac).await;
+            assert!(run.is_ok(), "Status down {down}: {run:?}");
+            let root_now = mac.root_cfg();
+            assert!(
+                root_now.macos_one_row
+                    && root_now.find_org("contoso").is_some()
+                    && root_now.find_org("fabrikam").is_some(),
+                "Status down {down}: root's file stays converted"
+            );
+            for file in [RootFile::Kept, RootFile::RootRecord] {
+                assert!(
+                    mac.root.contains_key(&file),
+                    "Status down {down}: {file:?} stays"
+                );
+            }
+            assert_eq!(
+                rekey_states(&mac),
+                ["pending", "pending"],
+                "Status down {down}"
+            );
+            assert!(
+                !mac.said().contains("putting back"),
+                "Status down {down}: {}",
+                mac.said()
+            );
+            for label in ["contoso", "fabrikam"] {
+                let line = line_of(&mac, label);
+                assert!(
+                    line.contains("new credentials pending") && !line.contains("in place"),
+                    "Status down {down}: {line}"
+                );
+            }
+        }
+    }
+
+    /// FR-155 P3-4 (M53) — the conversion holds the one-row lock from before
+    /// its Read to its report, and lets go of it before the wait: after the
+    /// report's line of new credentials, with nothing but the wait's `Status`
+    /// reads after it, so root's daemon's look takes it during the wait.
+    #[tokio::test]
+    async fn the_one_row_lock_is_let_go_after_the_report_and_before_the_wait() {
+        let mut mac = rekey_mac();
+        mac.daemon_rekeys = Some((
+            0,
+            vec![
+                ("contoso", RekeyState::Done),
+                ("fabrikam", RekeyState::Done),
+            ],
+        ));
+        convert_locked(&mut mac).await.unwrap();
+        assert_eq!(
+            mac.lock_log.len(),
+            2,
+            "taken once, let go once: {:?}",
+            mac.lock_log
+        );
+        let ((taken, from, _), (let_go, calls_at, _)) = (mac.lock_log[0], mac.lock_log[1]);
+        assert_eq!((taken, from, let_go), ("taken", 0, "let go"));
+        let reported = mac
+            .said
+            .iter()
+            .position(|l| l.starts_with("new credentials pending for"));
+        assert!(
+            reported.is_some_and(|r| r < mac.said_at_let_go[0]),
+            "the report's line of new credentials, then the let-go: {:#?}",
+            mac.said
+        );
+        let lines = after_the_wait(&mac);
+        assert!(
+            !lines.is_empty() && lines.iter().all(|l| l.starts_with('`')),
+            "only the lines after the wait follow: {lines:#?}"
+        );
+        let reads = &mac.calls[calls_at..];
+        assert!(
+            !reads.is_empty() && reads.iter().all(|c| c.starts_with("status: ")),
+            "only the wait's reads after the let-go: {reads:?}"
+        );
+        assert_eq!(
+            rekey_states(&mac),
+            ["done", "done"],
+            "root's daemon took the lock during the wait"
+        );
+    }
+
+    /// FR-155 P3-4 (M54) — the wait reads `Status` every 500 ms from the
+    /// let-go of the lock, and ends at the read on which each label reads
+    /// `current` or `rekey_refused`. With one that stays `rekey_pending` it
+    /// lasts 90 s at most: no read starts that its own bound
+    /// ([`STATUS_WITHIN`], 5 s) could carry past the 90 s, and the wait ends
+    /// no sooner than that makes it, also where each read takes its full
+    /// bound.
+    #[tokio::test]
+    async fn the_wait_ends_once_each_label_reads_current_and_lasts_90_s_at_most() {
+        // Within the 90 s, and over only where the read after one more poll
+        // could carry the wait past them.
+        fn bounded(took: Duration) -> bool {
+            took <= REKEY_WITHIN && took + POLL + STATUS_WITHIN > REKEY_WITHIN
+        }
+        let mut mac = rekey_mac();
+        mac.daemon_rekeys = Some((
+            4,
+            vec![
+                ("contoso", RekeyState::Done),
+                ("fabrikam", RekeyState::Refused),
+            ],
+        ));
+        convert_locked(&mut mac).await.unwrap();
+        assert_eq!(
+            (waited(&mac), mac.unlocked_reads),
+            (POLL * 4, 5),
+            "it ends at the fifth read, the first with both settled"
+        );
+
+        let mut mac = rekey_mac();
+        mac.daemon_rekeys = Some((0, vec![("contoso", RekeyState::Done)]));
+        convert_locked(&mut mac).await.unwrap();
+        let took = waited(&mac);
+        assert!(bounded(took), "fabrikam stays pending: {took:?}");
+        assert_eq!(rekey_states(&mac), ["done", "pending"]);
+
+        // Each read of the wait takes its full bound, as one the daemon does
+        // not answer within it: the wait still ends within 90 s.
+        let mut mac = rekey_mac();
+        mac.wait_read_takes = STATUS_WITHIN;
+        mac.status_down_unlocked = true;
+        convert_locked(&mut mac).await.unwrap();
+        let took = waited(&mac);
+        assert!(bounded(took), "each read takes {STATUS_WITHIN:?}: {took:?}");
+    }
+
+    /// FR-155 P3-4 (M55) — the line after the wait names, for each label,
+    /// what `rekey.json` and the last word of `Status` say: in place only for
+    /// `done`; the server's refusal; pending, root's daemon carrying it;
+    /// pending and not reported (a record its loop cannot read, a daemon
+    /// before P3-2); `Status` not answering, whose last word is then the
+    /// verify's; and an entry made `moot` meanwhile, which is no new
+    /// credentials although `Status` reads `current` for it.
+    #[tokio::test]
+    async fn the_last_line_names_what_is_true_for_each_label() {
+        const IN_PLACE: &str = "new credentials, in place";
+        const REFUSED: &str = "the server refused new credentials";
+        const CARRIED: &str = "root's daemon finishes them once the server gives them";
+        const UNREPORTED: &str = "root's daemon has not reported on them";
+        const NOT_SHOWN: &str = "rekey.json does not show new credentials for it";
+        struct Case {
+            looks: Vec<(&'static str, RekeyState)>,
+            silent: Vec<&'static str>,
+            reports: bool,
+            down: bool,
+            want: [(&'static str, &'static str); 2],
+        }
+        let cases = [
+            Case {
+                looks: vec![
+                    ("contoso", RekeyState::Done),
+                    ("fabrikam", RekeyState::Refused),
+                ],
+                silent: Vec::new(),
+                reports: true,
+                down: false,
+                want: [("contoso", IN_PLACE), ("fabrikam", REFUSED)],
+            },
+            Case {
+                looks: Vec::new(),
+                silent: vec!["fabrikam"],
+                reports: true,
+                down: false,
+                want: [("contoso", CARRIED), ("fabrikam", UNREPORTED)],
+            },
+            Case {
+                looks: Vec::new(),
+                silent: Vec::new(),
+                reports: false,
+                down: false,
+                want: [("contoso", UNREPORTED), ("fabrikam", UNREPORTED)],
+            },
+            Case {
+                looks: Vec::new(),
+                silent: Vec::new(),
+                reports: true,
+                down: true,
+                want: [("contoso", CARRIED), ("fabrikam", CARRIED)],
+            },
+            Case {
+                looks: vec![
+                    ("contoso", RekeyState::Moot),
+                    ("fabrikam", RekeyState::Done),
+                ],
+                silent: Vec::new(),
+                reports: true,
+                down: false,
+                want: [("contoso", NOT_SHOWN), ("fabrikam", IN_PLACE)],
+            },
+        ];
+        for (i, case) in cases.into_iter().enumerate() {
+            let mut mac = rekey_mac();
+            mac.daemon_rekeys = Some((0, case.looks));
+            mac.silent = case.silent;
+            mac.reports_credentials = case.reports;
+            mac.status_down_unlocked = case.down;
+            convert_locked(&mut mac).await.unwrap();
+            for (label, want) in case.want {
+                let line = line_of(&mac, label);
+                assert!(line.contains(want), "case {i}: {label}: {line}");
+                assert_eq!(
+                    line.contains("in place"),
+                    want == IN_PLACE,
+                    "case {i}: {label}: {line}"
+                );
+            }
+        }
+    }
+
+    /// FR-155 P3-4 (M56) — the record the conversion wrote is the one root's
+    /// daemon carries: P3-2's own look before `contoso`'s next connect, with
+    /// no live work and a server that answers, asks once with the token
+    /// root's file holds, saves the next generation's and writes `done`;
+    /// `fabrikam`'s entry stays as it was.
+    #[tokio::test]
+    async fn root_daemons_look_finishes_what_the_conversion_recorded() {
+        use crate::credential_rotation::{self as cr, testing};
+        let mut mac = rekey_mac();
+        convert_locked(&mut mac).await.unwrap();
+        let held = mac
+            .root_cfg()
+            .find_org("contoso")
+            .cloned()
+            .expect("root's file holds contoso");
+        let named = cr::Named {
+            label: held.label.clone(),
+            server_url: held.server_url.clone(),
+            tenant_id: held.tenant_id.clone(),
+            agent_id: held.agent_id.clone(),
+        };
+        let log = testing::Log::default();
+        let tokens = testing::Tokens::holding(vec![(named, held.agent_token.clone())], log.clone());
+        let server = testing::Server::new(testing::fresh(Some(1), "contoso-g1"), Vec::new(), log);
+        let slot = crate::token_slot::TokenSlot::new(held.agent_token.clone());
+        let mut carry = cr::Carry::new(cr::StatusCell::default());
+        let env = cr::Env {
+            records: &mut mac,
+            tokens: &tokens,
+            server: &server,
+            busy: crate::busy::Busy::IDLE,
+            now_unix: testing::NOW,
+            horizon: None,
+            settings: cr::Settings::default(),
+        };
+        cr::before_connect(&mut carry, "contoso", &slot, env).await;
+        let asked: Vec<String> = server.asked().into_iter().map(|(t, _)| t).collect();
+        assert_eq!(
+            asked,
+            std::slice::from_ref(&held.agent_token),
+            "one request, with root's file's token"
+        );
+        assert_eq!(rekey_states(&mac), ["done", "pending"]);
+        assert_eq!(
+            tokens
+                .token_of("contoso")
+                .map(|t| testing::name_of(&t))
+                .as_deref(),
+            Some("contoso-g1")
+        );
+        assert_eq!(carry.status.get(), Some(Credentials::Current));
+    }
+
+    /// FR-155 P3-4 (M57) — of two moved labels, the one whose token carries
+    /// no generation this release reads, which no token the server mints
+    /// does, gets no entry and the words before P3; the other is recorded and
+    /// named.
+    #[tokio::test]
+    async fn a_moved_token_whose_generation_does_not_read_gets_no_entry() {
+        let mut theirs = casey();
+        theirs.orgs[0].agent_token = minted(0, "contoso-g0");
+        // dana's `fabrikam` keeps `dana-token-5`, which is no JWT.
+        let mut mac = Fake::new(two_moved_daemon)
+            .with_dana()
+            .with_config(501, &theirs);
+        mac.reports_credentials = true;
+        mac.daemon_rekeys = Some((0, vec![("contoso", RekeyState::Done)]));
+        convert_locked(&mut mac).await.unwrap();
+        assert_eq!(rekey_labels(&mac), ["contoso"]);
+        assert_eq!(
+            line_of(&mac, "contoso"),
+            "`contoso`: new credentials, in place"
+        );
+        let moved = mac
+            .said
+            .iter()
+            .position(|l| l.contains("as `fabrikam`"))
+            .expect("fabrikam's move is described");
+        assert_eq!(
+            mac.said[moved],
+            "    moved: into the root's [[orgs]] as `fabrikam`, its token and WireGuard key \
+             unchanged. It keeps its row"
+        );
+        assert!(
+            !mac.said
+                .iter()
+                .any(|l| l.contains("`fabrikam`") && l.contains("new credentials")),
+            "{:#?}",
+            mac.said
+        );
     }
 }

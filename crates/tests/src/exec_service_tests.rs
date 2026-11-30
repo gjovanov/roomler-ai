@@ -1300,3 +1300,116 @@ async fn an_anchoring_token_needs_manage_agents() {
         .unwrap();
     assert_eq!(resp.status(), 403);
 }
+
+// ---------------------------------------------------------------------------
+// #4676 — a command's result reaches its caller from its target: from the
+// target's own connection, and from its SYSTEM service's result route.
+// ---------------------------------------------------------------------------
+
+/// The device's `rc:rpc.result` for the command `request_id`: it ran, and
+/// printed `stdout`.
+async fn answer_with(ws: &mut AgentWs, request_id: &str, stdout: &str) {
+    ws.send(Message::Text(
+        json!({
+            "t": "rc:rpc.result", "request_id": request_id,
+            "exit_code": 0, "stdout": stdout, "duration_ms": 4,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+}
+
+/// Two devices of one org, with a command in flight to each. Each device
+/// answers its own command on its own connection, and each caller gets the
+/// output of the device its command went to. A caller whose device has not
+/// answered yet keeps waiting.
+#[tokio::test]
+async fn each_commands_result_reaches_its_caller_from_its_targets_connection() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("rpcconn").await;
+    set_org_exec(&app, &seeded, json!({ "remote_exec_enabled": true })).await;
+    let (a_id, a_token) = enroll_os(&app, &seeded, "m-rpc-conn-a", "HOST-A", "linux").await;
+    let (b_id, b_token) = enroll_os(&app, &seeded, "m-rpc-conn-b", "HOST-B", "linux").await;
+    let mut a_ws = connect_agent_os(&app, &a_token, "HOST-A", "linux", &["exec"]).await;
+    let mut b_ws = connect_agent_os(&app, &b_token, "HOST-B", "linux", &["exec"]).await;
+    wait_agent_online(&app, &seeded, &a_id).await;
+    wait_agent_online(&app, &seeded, &b_id).await;
+    set_device_policy(&app, &seeded, &a_id).await;
+    set_device_policy(&app, &seeded, &b_id).await;
+
+    let a_exec = spawn_exec(&app, &seeded, &a_id, "hostname");
+    let a_frame = read_until(&mut a_ws, "rc:rpc.exec")
+        .await
+        .expect("A is sent its command");
+    let a_request = a_frame["request_id"].as_str().unwrap().to_string();
+    let b_exec = spawn_exec(&app, &seeded, &b_id, "hostname");
+    let b_frame = read_until(&mut b_ws, "rc:rpc.exec")
+        .await
+        .expect("B is sent its command");
+    let b_request = b_frame["request_id"].as_str().unwrap().to_string();
+
+    answer_with(&mut b_ws, &b_request, "HOST-B\n").await;
+    let b_out = tokio::time::timeout(Duration::from_secs(10), b_exec)
+        .await
+        .expect("B's answer should resolve B's caller")
+        .unwrap();
+    assert_eq!(b_out["error"], Value::Null, "{b_out}");
+    assert_eq!(b_out["stdout"], json!("HOST-B\n"), "{b_out}");
+    assert!(!a_exec.is_finished(), "A's caller waits for A's answer");
+
+    answer_with(&mut a_ws, &a_request, "HOST-A\n").await;
+    let a_out = tokio::time::timeout(Duration::from_secs(10), a_exec)
+        .await
+        .expect("A's answer should resolve A's caller")
+        .unwrap();
+    assert_eq!(a_out["error"], Value::Null, "{a_out}");
+    assert_eq!(a_out["stdout"], json!("HOST-A\n"), "{a_out}");
+}
+
+/// The result route on the caller's pod hands the service's result straight
+/// to the caller, as the answer of the device the command went to
+/// (`delivered_here`), and the caller gets the service's output.
+#[tokio::test]
+async fn a_commands_result_reaches_its_caller_from_its_targets_service_route() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("rpcsvc").await;
+    let (agent_id, agent_token) = enroll_windows(&app, &seeded, "m-rpc-svc", "HOST-C").await;
+    let mut ws = connect_agent(&app, &agent_token, "HOST-C", &["exec", "exec-system"]).await;
+    wait_agent_online(&app, &seeded, &agent_id).await;
+    set_org_exec(&app, &seeded, json!({ "remote_exec_enabled": true })).await;
+    set_device_policy(&app, &seeded, &agent_id).await;
+    let service = anchor(&app, &seeded, &agent_id, "HOST-C").await;
+
+    let exec = spawn_exec(&app, &seeded, &agent_id, "hostname");
+    let frame = read_until(&mut ws, "rc:rpc.exec")
+        .await
+        .expect("the worker should be told to ring its service");
+    assert_eq!(frame["via_service"], json!(true), "{frame}");
+    let request_id = frame["request_id"].as_str().unwrap().to_string();
+    assert_eq!(claim(&app, &service, &request_id).await.status(), 200);
+
+    let posted = post_result(
+        &app,
+        &service,
+        &request_id,
+        json!({ "exit_code": 0, "stdout": "HOST-C\r\n", "ran_as": "system" }),
+    )
+    .await;
+    assert_eq!(posted.status(), 200);
+    let body: Value = posted.json().await.unwrap();
+    assert_eq!(
+        body["delivered_here"],
+        json!(true),
+        "the caller waits on this pod, for the device its command went to"
+    );
+
+    let out = tokio::time::timeout(Duration::from_secs(10), exec)
+        .await
+        .expect("the service's result should resolve the caller")
+        .unwrap();
+    assert_eq!(out["error"], Value::Null, "{out}");
+    assert_eq!(out["exit_code"], json!(0), "{out}");
+    assert!(out["stdout"].as_str().unwrap().contains("HOST-C"), "{out}");
+}

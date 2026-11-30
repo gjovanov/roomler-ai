@@ -45,8 +45,8 @@ indexed by `session_id`) — the only structured per-session record and the shad
    (`queue_max_age` 100 ms, `crates/tunnel-core/src/transport/derp.rs:64–77`). The rc.319
    interface filter (`peer.rs:348`, `is_overlay_iface` :9289) is a **no-op on Windows** — webrtc-util
    reports every adapter with name `""` (`webrtc-util-0.10.0/src/ifaces/ffi/windows/mod.rs:331–348`)
-   — and misses macOS `utunN`; srflx (`agent_gather.rs:828–862`) and remote candidates
-   (`peer.rs:1302–1351`) are never filtered; host↔host type-preference wins whenever it connects.
+   — and misses macOS `utunN`; srflx (`agent_gather.rs:826–860`) and remote candidates
+   (`peer.rs:1306–1355`) are never filtered; host↔host type-preference wins whenever it connects.
    #1237 is the same class: "any interface other than ours" (`tun.rs:2427–2472`).
 
 ## Goal
@@ -87,7 +87,7 @@ targets when `|Δ| ≥ 3 %` (a QSV Reset flushes the pipeline). Kill switch `enc
 (env `ROOMLERD_ENCODER_INPLACE_RATE`), **default OFF in the PR, ON after A0 passes on CORPLAP-1**
 (six places: `config_surface.rs` KEYS near :1547 / get :2177 / set :2769; `config.rs` field :1298,
 default :1996, `env_bridge_bools` :2122 array 72→73; `enrollment.rs:280`; parity test :1935).
-Counters `rate_moves, rebuilds, idr_count` on `FfmpegEncoder` → heartbeat (`peer.rs:10266–10469`) with
+Counters `rate_moves, rebuilds, idr_count` on `FfmpegEncoder` → heartbeat (`peer.rs:10270–10473`) with
 `rate_mode`; read `idr_count` against `keyframe_requests` (`session_telemetry.rs:30`). A startup
 `probe_and_cache_rate_reconfig` (like `VP9_QSV_IDR_VERDICT`, encoder.rs:73): open 640×480, change
 rate once, count key flags — per host, per codec, OnceLock; a driver table is not evidence.
@@ -104,7 +104,7 @@ Windows by injecting `PATCHES` into the copied portfile's `vcpkg_from_github(` (
 technique :84–146). Drift gate: each builder writes `ROOMLER-PATCHES.txt` (sha256 per patch) into
 the asset and `release-agent.yml`'s three fetch steps (:415–436, :1567–1569, :2821–2829) assert it
 matches `.github/ffmpeg-patches/*`. `const NVENC_RECONFIG_FORCES_IDR: bool` flips to false in the
-asset-bump PR; the pump's `held_increase` arm (`peer.rs:9610–9613`) keys on it.
+asset-bump PR; the pump's `held_increase` arm (`peer.rs:9614–9617`) keys on it.
 
 **A3 — VideoToolbox / AMF.** From A0 on a Mac: patch 0002 + `InPlace`, or keep `Rebuild` on a
 simple "rebuild at settle, ≥ 15 s apart" rule; AMF stays `Rebuild` on the same rule.
@@ -113,12 +113,12 @@ simple "rebuild at settle, ≥ 15 s apart" rule; AMF stays `Rebuild` on the same
 
 | PR | delete | anchors | precondition |
 |---|---|---|---|
-| A2 | motion-defer: `deferred_bps`, `DEFER_QUIET`, `last_motion_at`, `last_deferred_apply_at`, `held_increase`; `rebuild_apply_allowed` + `relay_deferred_apply_allowed` (+tests); `relay_idr_thrift` narrows to settle-KF suppression | `peer.rs:5194, 5137–5144, 6531–6578, 6589–6625, 6695–6700`; `encode/mod.rs:428–485` | A0 pass on QSV, switch ON one release |
-| A3 | background swap (`bg_rebuild`, `pending_swap`, `swap_wanted`, `SWAP_MIN_INTERVAL`, `last_swap_at`; `rebuild_spec`/`open_rebuilt`/`adopt_rebuilt`); **`coarsen_bitrate` + `BITRATE_LADDER_BPS`**; `bg_rebuild` key | `peer.rs:7369–7387, 7760–7860`; `encoder.rs:2561–2771`; `aimd.rs:495–544`; `encode/mod.rs:514–525` | VT measured or kept on the settle rule |
+| A2 | motion-defer: `deferred_bps`, `DEFER_QUIET`, `last_motion_at`, `last_deferred_apply_at`, `held_increase`; `rebuild_apply_allowed` + `relay_deferred_apply_allowed` (+tests); `relay_idr_thrift` narrows to settle-KF suppression | `peer.rs:5198, 5141–5148, 6535–6582, 6593–6629, 6699–6704`; `encode/mod.rs:428–485` | A0 pass on QSV, switch ON one release |
+| A3 | background swap (`bg_rebuild`, `pending_swap`, `swap_wanted`, `SWAP_MIN_INTERVAL`, `last_swap_at`; `rebuild_spec`/`open_rebuilt`/`adopt_rebuilt`); **`coarsen_bitrate` + `BITRATE_LADDER_BPS`**; `bg_rebuild` key | `peer.rs:7373–7391, 7764–7864`; `encoder.rs:2561–2771`; `aimd.rs:495–544`; `encode/mod.rs:514–525` | VT measured or kept on the settle rule |
 | A4 | unify `on_encoder_rebuilt_mirror_only` into `on_encoder_rebuilt` (VP9 divergence): **done in #4061** (2026-11-19), the mirror-only hook deleted | `governor.rs:1386–1390`; `peer.rs:4826` | — (#3472 measured the divergence as a defect) |
 
 Stays: dims/chroma/backend rebuilds (now the inline open that `encode::plan::frame_step` decides,
-`agents/roomlerd/src/peer.rs:8967–8978`, opened at `:9058`), FlipTracker rebuild (`:7827–7880`), error ladder,
+`agents/roomlerd/src/peer.rs:8971–8982`, opened at `:9062`), FlipTracker rebuild (`:7831–7884`), error ladder,
 `kf_gate` (kf_policy.rs), `send_epoch` for those rebuilds.
 
 **Acceptance:** encoder tracks the target within one frame of an apply (bytes-per-frame ratio ≈ 1.0
@@ -141,7 +141,7 @@ Inputs: per frame `SendSample { capacity, depth, bytes_inflight, queue_budget, n
 `pre_encode_tick`'s position; per 1 s `Window { fps, struggling, age (avg,min,rtt), rx_bps,
 queue_ms, goodput, sent_bps, frames_lost, delay_slope_ms_s }` at `tick_viewer_window`; events
 (full channel, overflow, blocked-send stall). **Viewer adds** (all optional; older viewers omit;
-`decodeStatWireMessage` `useRemoteControl.ts:2500–2613`, parser `peer.rs:11321–11394`): `frames_lost`
+`decodeStatWireMessage` `useRemoteControl.ts:2500–2613`, parser `peer.rs:11325–11398`): `frames_lost`
 (chunk gaps, already in `rc-dc-worker.ts:478`), `frames_rx`, `delay_slope_ms_s` (least-squares
 slope of the window's per-frame `arrival − wire` — `QueueDrift` in `rc-hop-stats.ts:106–145` already
 holds the pairs), `age_p95_ms`. **Bounds:** `RateDomain { floor, ceiling }` — the single source of
@@ -197,7 +197,7 @@ observe-only), fed at the live positions (`pre_encode_tick` entry :1090 → `obs
 floor/ceiling resolve :1359 → `set_domain`; `on_backpressure_skip` :1036, `on_send_overflow` :1383,
 `note_send_stall` :1412 → events; `tick_viewer_window` after the unpacks :1507/:1518/:1525 →
 `fold_window`); `pre_encode_tick` grows `bytes_inflight, queue_budget` at both pumps
-(`peer.rs:9581`, `:5090`). Heartbeat adds `shadow_target_bps, shadow_state, shadow_measured_bps,
+(`peer.rs:9585`, `:5094`). Heartbeat adds `shadow_target_bps, shadow_state, shadow_measured_bps,
 shadow_disagree_pct, shadow_pauses, shadow_reason`. `scripts/rc-shadow-report.py` reads a week of
 `agent_logs` by session and reports per `PathClass`: disagreement p50/p90 and its sign in
 elevated-age vs clean windows. **Flip criterion:** ≥ 20 constrained + 20 direct sessions, shadow
@@ -229,22 +229,22 @@ before B2: done in #4061).
 `overlay_ice_candidates` (env `ROOMLERD_ICE_OVERLAY_CANDIDATES`; ON restores today):
 
 1. **Own-adapter `ip_filter` at gather** — `SettingEngine::set_ip_filter` next to `peer.rs:348`
-   (`vendored/webrtc/src/api/setting_engine/mod.rs:198–200`, evaluated per address in
+   (`vendored/webrtc/src/api/setting_engine/mod.rs:202–204`, evaluated per address in
    `webrtc-ice/src/util/mod.rs:129–132`) with the addresses **on our own adapters**, not a CIDR:
    `if_addrs::get_if_addrs()` filtered by `is_overlay_iface(name)` on Windows/Linux, plus LocalAPI
    `status().overlay_ip/ip6` (`localapi/src/lib.rs:196–200`) for macOS `utunN`. An ISP CGNAT
    address lives on the physical NIC and is never dropped — this retires the objection at
    `peer.rs:344–347`.
-2. **srflx**: the mapped address bypasses every filter (`agent_gather.rs:828–862`) — a 3-line
+2. **srflx**: the mapped address bypasses every filter (`agent_gather.rs:826–860`) — a 3-line
    addition to the already-forked webrtc-ice (`webrtc-ice.patch`, `--regen`) applying `ip_filter`
-   to `xoraddr.ip` at :744, plus a belt at the signaling hop `peer.rs:740–756`.
-3. **Remote candidates** in `add_remote_candidate` (`peer.rs:1947–2017`), after mDNS resolution:
+   to `xoraddr.ip` at :744, plus a belt at the signaling hop `peer.rs:744–760`.
+3. **Remote candidates** in `add_remote_candidate` (`peer.rs:1951–2021`), after mDNS resolution:
    drop non-relay candidates whose address equals a LocalAPI `peers()` overlay IP or our own (same
    query as :2247–2254, 400 ms timeout, fail-open); relay-typed exempt (keeps the loopback TURN,
    `rc_local_turn.rs`, `relay_addr_is_fast_local` `encode/mod.rs:1009–1018`).
 
 Plus **PathClass-lite**: the class in the `per-session ICE path detected` line (`carrier_rank.rs:282`)
-and in the FR-35 memory key (`peer.rs:4864` → `"{ip}|{class}"`, which fixes "a fast day carried
+and in the FR-35 memory key (`peer.rs:4868` → `"{ip}|{class}"`, which fixes "a fast day carried
 onto a slow one"); an additive `carrier` field on the LocalAPI peer entry (`localapi/src/lib.rs:28–42`
 has only `Relay`) so DERP / TURN / org relay are distinguishable. Mitigation for the one path lost
 (proxy-only egress, 443 only): a `turns:` listener on 443 on coturn, or the loopback-TURN opt-in.
@@ -259,11 +259,13 @@ brings the old `100.65.0.5 ↔ 100.65.0.6` pair back.
 
 **C2 — #1237, the sibling route war (independent; do first).** Two facts from the design pass:
 each per-org adapter already holds a **narrowed** on-link `/(96+plen)` v6 address
-(`agents/roomlerd/src/overlay.rs:686–688` → `tun.rs:4143–4158`), but `defend_self_route` (`tun.rs:3136–3153`) evicts and
-asserts the **whole /96** on every adapter — the damage is the route-change notification storm, not
-a routing hole; and the same missing notion of "own adapters" makes `non_overlay_v4_addrs`
-(`tun.rs:2984–2999`) count the sibling's address as a foreign CGNAT address, so the primary's
-**block floor is silently withheld** on multi-org hosts.
+(`agents/roomlerd/src/overlay.rs:686–688` → `tun.rs:7948–7963`), but `defend_self_route` (`tun.rs:6447`) evicted and
+asserted the **whole /96** on every adapter — the damage was the route-change notification storm, not
+a routing hole; and the same missing notion of "own adapters" made `non_overlay_v4_addrs`
+(`tun.rs:6190`) count the sibling's address as a foreign CGNAT address, so the primary's
+**block floor was silently withheld** on multi-org hosts. Since #1246 `defend_self_route` defends only
+the adapter's narrowed prefix (`tun.rs:6465–6473`), and the whole /96 only with its switch off
+(`OVERLAY_V6_DEFEND_NARROW=0`, `tun.rs:4950`; the branch at `tun.rs:6468–6471`).
 - Own-adapter registry in tunnel-core (`tun.rs` `mod system`: `OWN_TUNS: Mutex<BTreeMap<luid,
   if_name>>`, registered at the end of `SystemTun::up_with`, deregistered in a new `Drop`;
   `is_own_luid`/`own_if_names`; alias belt `IF_NAME`, `IF_NAME-*` for a second process).

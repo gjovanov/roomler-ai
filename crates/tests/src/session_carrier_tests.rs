@@ -266,8 +266,8 @@ async fn a_session_whose_agent_recorded_no_carrier_has_none() {
 // ────────────────────────────────────────────────────────────────────────────
 
 use roomlerd::{config::AgentConfig, encode::EncoderPreference, enrollment, signaling};
-use std::net::IpAddr;
 use std::sync::Arc;
+use tunnel_core::transport::webrtc_dc::{Gather, confine_to_loopback};
 use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::setting_engine::SettingEngine;
@@ -294,9 +294,11 @@ pub(crate) fn spawn_real_agent(
         let exec_enabled = cfg.exec_enabled;
         let remote_config_enabled = cfg.remote_config_enabled;
         let _ = signaling::run(
+            // #4611 — every session peer this loop builds gathers on loopback.
             signaling::OrgCtx::primary(roomlerd::token_slot::TokenSlot::new(
                 cfg.agent_token.clone(),
-            )),
+            ))
+            .with_rc_gather(Gather::LoopbackOnly),
             roomlerd::delegate::Delegation::Off,
             cfg,
             EncoderPreference::Software,
@@ -305,7 +307,10 @@ pub(crate) fn spawn_real_agent(
             view_tx,
             Default::default(),
             broker,
-            roomlerd::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            roomlerd::tunnel::client_mgr::TunnelClientHub::new_with(
+                "test".into(),
+                Gather::LoopbackOnly,
+            ),
             roomlerd::remote_config::RemoteConfigServices::new(
                 std::path::PathBuf::from("unused-in-tests.toml"),
                 Arc::new(tokio::sync::Mutex::new(())),
@@ -366,22 +371,6 @@ pub(crate) async fn wait_online(app: &TestApp, seeded: &SeededTenant, cfg: &Agen
     panic!("the agent never came online");
 }
 
-/// The overlay's address ranges, as the agent's carrier observation reads them
-/// (`roomlerd::peer::addr_is_overlay_range`): the CGNAT `/10` the overlay
-/// lives in, and the derived-v6 ULA `fd72:6f6f:6d6c::/48`.
-pub(crate) fn is_overlay_range(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            o[0] == 100 && (o[1] & 0b1100_0000) == 0b0100_0000
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            s[0] == 0xfd72 && s[1] == 0x6f6f && s[2] == 0x6d6c
-        }
-    }
-}
-
 /// The stored `carrier`, or `None` if absent/null.
 async fn stored_carrier(app: &TestApp, sid: &ObjectId) -> Option<String> {
     app.db
@@ -405,13 +394,14 @@ async fn a_short_real_session_records_its_carrier() {
     // a peer and answers, and collect its ICE candidates to cross-feed.
     let mut me = MediaEngine::default();
     me.register_default_codecs().unwrap();
-    // No host candidate on an overlay address: on a box with an overlay
-    // interface, a pair on `100.64.0.0/10` (or the derived-v6 ULA) reads as an
-    // overlay carrier — `unknown` here, where no overlay runtime answers — not
-    // `direct`. CI's runner has no overlay; the filter makes a dev box read the
-    // same. (The agent keeps its own overlay addresses out by interface name.)
+    // #4500, #4611 — host candidates on loopback only, and no mDNS socket, as
+    // the agent's (its loop asks for `Gather::LoopbackOnly`). So no pair is on
+    // an overlay address: on a box with an overlay interface, a pair on
+    // `100.64.0.0/10` (or the derived-v6 ULA) would read as an overlay carrier
+    // — `unknown` here, where no overlay runtime answers — not `direct`, and a
+    // dev box reads as CI's runner does.
     let mut setting = SettingEngine::default();
-    setting.set_ip_filter(Box::new(|ip| !is_overlay_range(ip)));
+    confine_to_loopback(&mut setting);
     let api = APIBuilder::new()
         .with_media_engine(me)
         .with_setting_engine(setting)

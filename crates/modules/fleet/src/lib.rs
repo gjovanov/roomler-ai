@@ -24,11 +24,11 @@
 //!
 //! # First use of the hooks
 //!
-//! Removing an agent releases its overlay lease first — `network`'s, which
-//! fleet cannot call. [`removal::remove_agent_device`] runs the holders
-//! through [`roomler_core::hooks::HookRegistry`] in `HOOK_ORDER` and then
-//! deletes the row and kicks the socket; renaming an agent propagates the
-//! MagicDNS label the same way. The host registers its transitional
+//! Removing an agent releases its overlay lease first — `network`'s, which fleet cannot
+//! call. [`removal::remove_agent_device`] runs the holders through
+//! [`roomler_core::hooks::HookRegistry`] in `HOOK_ORDER`, deletes the row, tells the holders
+//! once more (`agent_row_removed`, #4674) and kicks the socket; renaming an agent
+//! propagates the MagicDNS label the same way. The host registers its transitional
 //! implementation of those hooks under the `network` id.
 
 use std::sync::Arc;
@@ -450,9 +450,9 @@ impl Module for FleetState {
         // scope is read again on the same cadence, so a change whose event
         // was lost still reaches this pod's devices. Not spawned at window 0.
         resume_scope::spawn_reconciler(state.clone());
-        // FR-155 P1c — on the same cadence, every pod ends an entry below its
-        // row's generation, also a pod that the rotation's control event does
-        // not reach. Not spawned while the rotation is off.
+        // FR-155 P1c, #4704 — on the same cadence, every pod ends the device
+        // sockets whose rows read removed or quarantined, and, while the
+        // rotation is on, an entry below its row's generation.
         generation_check::spawn(state.clone());
         // C-2/PR-1 — the owner-side idle-agent nudge handler (P7b, from the
         // host): cycles an agent's socket iff every holder reads it idle.

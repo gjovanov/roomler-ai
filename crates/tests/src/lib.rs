@@ -103,6 +103,10 @@ mod agent_presence_tests;
 /// real signaling loop and a scripted front.
 #[cfg(test)]
 mod agent_redial_tests;
+/// #4685 — a device's control socket registers only while its row is live:
+/// every registration reads the row on the primary after the Hub admits it.
+#[cfg(test)]
+mod agent_registration_tests;
 /// #2267 — a removal (or an archive) tells a connected device at once with
 /// `rc:goodbye AgentDeleted`, instead of leaving it its socket.
 #[cfg(test)]
@@ -112,6 +116,10 @@ mod agent_removal_tests;
 /// machine id.
 #[cfg(test)]
 mod agent_revive_tests;
+/// #4704 — each pod's round ends a device's control socket once its row is
+/// removed or quarantined, and the presence writes leave such a row's status.
+#[cfg(test)]
+mod agent_row_round_tests;
 /// FR-84 D5a — `/api/agent/self/{devices,mesh}`: a device's own view of its
 /// org is exactly its netmap ∪ itself (the negative control lives here).
 #[cfg(test)]
@@ -445,6 +453,10 @@ mod setup_features_tests;
 /// next hello, and only the connection that said hello can say so.
 #[cfg(test)]
 mod sleep_announce_tests;
+/// FR-162 P0 — the socket table on a real server: the pod's status shows
+/// what it holds, an hour reaches `stats_sockets`, and the two switches.
+#[cfg(test)]
+mod socket_budget_tests;
 #[cfg(test)]
 mod ssh_grant_ack_tests;
 #[cfg(test)]

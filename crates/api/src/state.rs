@@ -335,6 +335,7 @@ impl AppState {
             relay_floors: relay_floors.clone(),
             hooks: roomler_core::HookRegistry::default(),
             agent_socket: roomler_core::AgentSocketRegistry::default(),
+            socket_budget: socket_budget(&settings.ws.socket_budget),
             // FR-115 — plans bind only where they are sold (`saas` compiled
             // in and switched on); self-hosting stays free and unlimited.
             plans_sold: cfg!(feature = "saas") && settings.modules.saas,
@@ -480,6 +481,10 @@ impl AppState {
         // singleton per cycle via the same DB-name-scoped claim pattern.
         // No-op task when `stats.enabled=false`.
         crate::stats_rollup::spawn_stats_rollup(state.clone());
+        // FR-162 — this pod's socket hours, taken as the clock's hours end
+        // and written to `stats_sockets`. Nothing at `ws.socket_budget=off`;
+        // counted and not written at `stats.enabled=false`.
+        roomler_core::ws::budget_record::spawn_recorder(&state);
         // FR-102 P1d — the daily growth digest: once the clock passes
         // `growth.digest_hour_utc`, yesterday's digest is computed, stored
         // and mailed once (the `growth_digests._id` insert decides which pod).
@@ -510,6 +515,19 @@ impl AppState {
     }
 }
 
+/// FR-162 — the pod's socket table, at the level its setting asks, `act`
+/// included. P1: a device's waiting socket hears its end and closes. P2: a
+/// person's seat that carries a call or a remote-control session is never
+/// the one ended at the ceiling, as the modules that own them mark its
+/// connection (the conference module's `call_marks`, the remote module's
+/// `seat`).
+fn socket_budget(setting: &str) -> roomler_core::ws::budget::SocketBudget {
+    roomler_core::ws::budget::SocketBudget::from_setting(
+        setting,
+        roomler_core::ws::budget::Level::Act,
+    )
+}
+
 /// Phase A-1 graceful shutdown (SIGTERM/CTRL-C): make this pod's death
 /// honest BEFORE the process exits, so a roll never strands
 /// `agents.status = 'Online'` rows + stale presence claims (the
@@ -531,6 +549,9 @@ pub async fn shutdown_cleanup(state: &AppState) {
     // them Offline, compare-DEL their presence claims), then conference its
     // media claims. The host holds nothing of its own to release any more.
     state.modules.shutdown().await;
+    // FR-162 — the pod's last socket hour, a short one, goes on record: a
+    // roll would otherwise leave a gap in every pod's count. Bounded.
+    roomler_core::ws::budget_record::record_now(state).await;
 }
 
 #[cfg(test)]
@@ -583,5 +604,38 @@ mod notify_semantics_tests {
             woke.is_err(),
             "notify_waiters stores no permit — this is the bug"
         );
+    }
+}
+
+#[cfg(test)]
+mod socket_budget_tests {
+    use bson::oid::ObjectId;
+    use roomler_core::ws::budget::{Admit, Level, PersonPolicy};
+
+    /// FR-162 P2 — at `act` the pod's table ends a person's idle seat at the
+    /// ceiling, as it ends a device's waiting socket: a person's seats go as
+    /// far as the setting asks. At `shadow` the seat stays.
+    #[test]
+    fn at_act_the_pods_table_ends_a_persons_idle_seat_at_the_ceiling() {
+        for (setting, ends) in [("act", true), ("shadow", false)] {
+            let budget = super::socket_budget(setting);
+            let who = ObjectId::new();
+            let policy = || PersonPolicy {
+                seats_at_most: Some(1),
+            };
+            let Admit::In(Some(first)) = budget.admit_person(who, Some("a"), policy()) else {
+                panic!("{setting}: let in");
+            };
+            let Admit::In(Some(second)) = budget.admit_person(who, Some("b"), policy()) else {
+                panic!("{setting}: let in");
+            };
+            assert_eq!(
+                first.is_ended(),
+                ends,
+                "{setting}: the idle seat open longest"
+            );
+            assert!(!second.is_ended(), "{setting}: the newest page is let in");
+        }
+        assert_eq!(super::socket_budget("act").level(), Level::Act);
     }
 }

@@ -22,6 +22,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use roomler_core::cluster::session_slots::{Lease, SessionSlots};
+use roomler_core::ws::budget::Mark;
 
 use roomler_ai_remote_control::audit::AuditSink;
 use roomler_ai_remote_control::consent::{
@@ -165,7 +166,7 @@ fn rc_overlay_auto_wire(
 /// it" is several events with different fixes: a second install displacing
 /// the first, an idle nudge re-hashing through the LB, an overlay renumber, a
 /// pod going down, a token rotation (FR-155) ending an earlier generation, a
-/// device's removal ending its connection (#4670).
+/// device's removal ending its connection (#4670), or its quarantine (#4704).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CancelReason {
@@ -185,6 +186,9 @@ pub enum CancelReason {
     /// #4670 — the device was removed, and [`REMOVED_CLOSE_WITHIN`] passed
     /// since its kick ([`Hub::kick_removed_agent`]).
     Removed = 6,
+    /// #4704 — the device's row read quarantined in its pod's round, and
+    /// [`REMOVED_CLOSE_WITHIN`] passed since ([`Hub::end_for_its_row`]).
+    Quarantined = 7,
 }
 
 impl CancelReason {
@@ -197,19 +201,16 @@ impl CancelReason {
             CancelReason::Shutdown => "shutdown",
             CancelReason::Rotated => "rotated",
             CancelReason::Removed => "removed",
+            CancelReason::Quarantined => "quarantined",
         }
     }
 
+    /// The reason a trigger recorded, read back from the value it stored
+    /// ([`AgentCancel::set_reason`]): the reason of [`Self::ALL`] with that
+    /// discriminant, or `None` for 0, the value before any trigger records
+    /// one.
     fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            1 => Some(CancelReason::Replaced),
-            2 => Some(CancelReason::IdleNudge),
-            3 => Some(CancelReason::Renumber),
-            4 => Some(CancelReason::Shutdown),
-            5 => Some(CancelReason::Rotated),
-            6 => Some(CancelReason::Removed),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|reason| *reason as u8 == v)
     }
 }
 
@@ -228,8 +229,8 @@ impl CancelReason {
 pub struct AgentCancel {
     notify: Notify,
     reason: AtomicU8,
-    /// Set by [`Hub::kick_removed_agent`]; the connection's
-    /// [`roomler_core::AgentCtx::server_ended`].
+    /// Set by [`Hub::kick_removed_agent`] and [`Hub::end_for_its_row`]; the
+    /// connection's [`roomler_core::AgentCtx::server_ended`].
     server_ended: roomler_core::ServerEnded,
 }
 
@@ -866,11 +867,11 @@ pub struct HubInner {
     /// timeout.
     consent_tx: Option<mpsc::Sender<ConsentEvent>>,
 
-    /// Fleet RPC — callers parked on a `rc:rpc.result`, keyed by request id.
-    /// Same-pod only: the agent's WS receive path and the awaiting HTTP
-    /// handler live in one process; a pod without the device's socket answers
-    /// offline (`agent_exec.rs`), and FR-94's service path uses `exec_pending`.
-    exec_waiters: DashMap<String, oneshot::Sender<ExecOutcome>>,
+    /// Fleet RPC — callers parked on a `rc:rpc.result`, keyed by request id, each with its
+    /// command's target ([`ExecWaiters`], #4676). Same-pod only: the agent's WS receive path
+    /// and the awaiting HTTP handler live in one process; a pod without the device's socket
+    /// answers offline (`agent_exec.rs`), and FR-94's service path uses `exec_pending`.
+    exec_waiters: ExecWaiters,
 
     /// FR-115 P3b — the cluster-wide slot record, set once at startup when
     /// the deployment has Redis (`roomler_core::cluster::session_slots`).
@@ -879,6 +880,12 @@ pub struct HubInner {
     /// this pod renews (`slot_leases`) and gives back when the session ends
     /// (`terminate_with_limit`, the one place every session ends).
     slotted: DashMap<ObjectId, Lease>,
+    /// FR-162 P2 — the mark each session's viewer connection carries in the
+    /// pod's socket table, beside the sender of the connection it was set on.
+    /// While it is held that connection's seat is never the idle one the
+    /// budget ends. The remote module sets it and hands it over; the hub only
+    /// holds it ([`Hub::keep_mark`]).
+    marks: DashMap<ObjectId, (ClientTx, Mark)>,
 
     /// FR-155 P1b — per (tenant, agent), the generation a rotation named and
     /// how long this pod refuses a registration below it (`hub::rotation`).
@@ -917,9 +924,10 @@ impl Hub {
                 relay_load,
                 audit,
                 consent_tx,
-                exec_waiters: DashMap::new(),
+                exec_waiters: ExecWaiters::default(),
                 session_slots: std::sync::OnceLock::new(),
                 slotted: DashMap::new(),
+                marks: DashMap::new(),
                 floors: DashMap::new(),
                 token_rotation: AtomicBool::new(false),
             }),
@@ -1358,26 +1366,26 @@ impl Hub {
         info!("agent {} offline (removed)", agent_id);
         // Before anything else reaches the connection: what its arms send
         // from here on, and its teardown, carry an end the server decided.
-        entry.cancel.server_ended.set();
-        self.end_agent_sessions(agent_id);
-        // The bound starts here, and the goodbye below is queued in this same
-        // call. `notify_one` latches a permit for a loop that is mid-dispatch;
-        // on a connection that already ended, nobody reads it.
-        let cancel = entry.cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(REMOVED_CLOSE_WITHIN).await;
-            cancel.set_reason(CancelReason::Removed);
-            cancel.notify_one();
-        });
+        // Then the device's sessions end, and the bound starts: once
+        // `REMOVED_CLOSE_WITHIN` has passed, the connection's cancel fires
+        // with `CancelReason::Removed`. The goodbye below is queued in this
+        // same call. `notify_one` latches a permit for a loop that is
+        // mid-dispatch; on a connection that already ended, nobody reads it.
+        // #4704 — a pod's round shares the step ([`Self::end_for_its_row`]):
+        // it takes its entry by the connection's channel, and ends it with
+        // the reason the device's row reads. The kick takes the entry by the
+        // device's id alone, as `unregister_agent` with no tx identity does:
+        // the removal is the device's, whichever connection it holds.
+        self.end_within_the_bound(agent_id, &entry, CancelReason::Removed);
         if !goodbye {
             return KickOutcome::NotTold;
         }
+        // #4704 — the text is the one a pod's round queues too, on the
+        // connection of a device whose row reads removed, or that two of its
+        // reads in a row do not return ([`REMOVED_GOODBYE`]).
         let msg = ServerMsg::Goodbye {
             reason: AgentCloseReason::AgentDeleted,
-            message: "This device was removed from its organization. Re-enrol it with a \
-                      fresh enrollment token from the admin UI \
-                      (`roomlerd re-enroll --token <jwt>`)."
-                .into(),
+            message: REMOVED_GOODBYE.into(),
         };
         match entry.tx.try_send(msg) {
             Ok(()) => KickOutcome::Told,
@@ -1389,6 +1397,30 @@ impl Hub {
                 KickOutcome::GoodbyeLost
             }
         }
+    }
+
+    /// #4685 — the registration's read of the device's row, after its admit,
+    /// refused the connection whose channel is `tx`: the row is removed,
+    /// quarantined or gone (`crate::socket`). Only that connection's entry
+    /// leaves the hub, by its tx identity: a newer connection of the device
+    /// is never taken out by it. As at a kick, the end is the server's, and
+    /// the device's sessions end, none of them detached for a resume. The
+    /// socket answers the device itself and runs its teardown at once.
+    ///
+    /// Whether the entry was this connection's: `false` when a kick took it
+    /// first, or a newer connection holds the slot.
+    pub fn end_refused_registration(&self, agent_id: ObjectId, tx: &ClientTx) -> bool {
+        let Some((_, entry)) = self
+            .inner
+            .agents
+            .remove_if(&agent_id, |_, a| ptr_eq(&a.tx, tx))
+        else {
+            return false;
+        };
+        info!("agent {} offline (refused at its registration)", agent_id);
+        entry.cancel.server_ended.set();
+        self.end_agent_sessions(agent_id);
+        true
     }
 
     /// C-2 — the idle-agent nudge: close an agent's WS (via its
@@ -1522,6 +1554,74 @@ impl Hub {
         for session_id in orphaned {
             let _ = self.viewer_gone(session_id, tx);
         }
+        // FR-162 P2 — every mark this connection carried goes with it. A
+        // session held for its viewer carries one again at the rejoin, on the
+        // connection that rejoins.
+        let carried: Vec<ObjectId> = self
+            .inner
+            .marks
+            .iter()
+            .filter(|e| ptr_eq(&e.value().0, tx) || e.value().0.is_closed())
+            .map(|e| *e.key())
+            .collect();
+        for session_id in carried {
+            // Taken out first, so the mark drops with no guard of the map held.
+            let gone = self
+                .inner
+                .marks
+                .remove_if(&session_id, |_, (t, _)| ptr_eq(t, tx) || t.is_closed());
+            drop(gone);
+        }
+    }
+
+    /// FR-162 P2 — keep `mark` with `session_id` for as long as `tx`, the
+    /// sender of the connection the mark was set on, is that session's
+    /// controller. The remote module sets the mark before the session is made
+    /// or rejoined, and the hub only holds it. It goes when the session ends
+    /// (`end_removed`), when that connection goes
+    /// ([`Self::unregister_controller`]), and when a rejoin keeps the mark of
+    /// the connection that rejoined in its place. A session that leaves this
+    /// hub for its device's claim keeps it: its viewer's page still shows it,
+    /// until that connection ends or asks to replace it
+    /// ([`Self::end_replaced`]). `false`, the mark dropped, when the session
+    /// has ended or has another controller.
+    pub fn keep_mark(&self, session_id: ObjectId, tx: &ClientTx, mark: Mark) -> bool {
+        let mut mark = Some(mark);
+        // A mark not kept drops at the end of this function, with no lock held.
+        self.keep_marked(session_id, tx, &mut mark)
+    }
+
+    /// [`Self::keep_mark`], with the mark taken out of `mark` only when the
+    /// session keeps it: a mark it does not keep stays with the caller.
+    fn keep_marked(&self, session_id: ObjectId, tx: &ClientTx, mark: &mut Option<Mark>) -> bool {
+        if mark.is_none() {
+            return false;
+        }
+        let Some(arc) = self
+            .inner
+            .sessions
+            .get(&session_id)
+            .map(|e| e.value().clone())
+        else {
+            return false;
+        };
+        let replaced = {
+            let s = arc.lock();
+            let viewer = s.controller_tx.as_ref().is_some_and(|t| ptr_eq(t, tx));
+            if s.phase == SessionPhase::Closed || !viewer {
+                return false;
+            }
+            let Some(mark) = mark.take() else {
+                return false;
+            };
+            // Under the session's lock: an end reads the session closed under
+            // it before it takes the mark out, so a mark kept here is one that
+            // end finds.
+            self.inner.marks.insert(session_id, (tx.clone(), mark))
+        };
+        // The mark it replaced drops here, with no lock held.
+        drop(replaced);
+        true
     }
 
     /// P3 — a live session's `(tenant_id, controller_user_id)`, for
@@ -2724,6 +2824,10 @@ impl Hub {
                 s.attach_seq,
             )
         };
+        // FR-162 P2 — the viewer's seat carries this session no more. Taken
+        // out once the session reads closed, so a mark kept meanwhile
+        // ([`Self::keep_mark`]) is one this finds.
+        drop(self.inner.marks.remove(&session_id));
 
         // Decrement agent session counter.
         if let Some(mut a) = self.inner.agents.get_mut(&agent_id) {
@@ -3302,8 +3406,7 @@ impl Hub {
             }
         }
 
-        let (tx, rx) = oneshot::channel();
-        self.inner.exec_waiters.insert(request_id.clone(), tx);
+        let rx = self.inner.exec_waiters.park(request_id.clone(), agent_id);
         // Deregister on EVERY exit from here on, so an early error or an
         // expired deadline can't leave a slot a later id would deliver into.
         let _guard = ExecWaiterGuard {
@@ -3350,8 +3453,7 @@ impl Hub {
                 return Err(Error::ExecUnsupported(agent_id.to_hex()));
             }
         }
-        let (tx, rx) = oneshot::channel();
-        self.inner.exec_waiters.insert(request_id.clone(), tx);
+        let rx = self.inner.exec_waiters.park(request_id.clone(), agent_id);
         let guard = ExecWaiterGuard {
             hub: self.clone(),
             request_id,
@@ -3361,13 +3463,15 @@ impl Hub {
         Ok(StartedExec { rx, _guard: guard })
     }
 
-    /// Hand a `rc:rpc.result` to whoever is parked on it. `false` = nobody
-    /// was, which just means that caller already gave up.
-    pub fn deliver_exec_result(&self, request_id: &str, outcome: ExecOutcome) -> bool {
-        match self.inner.exec_waiters.remove(request_id) {
-            Some((_, tx)) => tx.send(outcome).is_ok(),
-            None => false,
-        }
+    /// Hand a `rc:rpc.result` that device `from` sent to the caller parked on
+    /// `request_id`: only its command's target resolves it (#4676).
+    pub fn deliver_exec_result(
+        &self,
+        from: ObjectId,
+        request_id: &str,
+        outcome: ExecOutcome,
+    ) -> ExecDelivery {
+        self.inner.exec_waiters.deliver(from, request_id, outcome)
     }
 
     /// Push `rc:rpc.cancel`. The device still answers with a `rc:rpc.result`
@@ -3559,6 +3663,21 @@ impl Hub {
     }
 
     pub fn dispatch(&self, ctx: &DispatchCtx, msg: ClientMsg) -> Result<()> {
+        self.dispatch_marked(ctx, msg, &mut None)
+    }
+
+    /// FR-162 P2 — [`Self::dispatch`], with the mark the remote module set
+    /// on the connection a controller's frame came on. The session a request
+    /// makes, or the live one it joins on the same connection, takes it out
+    /// of `mark` and keeps it ([`Self::keep_mark`]). Any other frame, and a
+    /// refused request, leave it with the caller, which holds it while it
+    /// asks another pod for the device.
+    pub fn dispatch_marked(
+        &self,
+        ctx: &DispatchCtx,
+        msg: ClientMsg,
+        mark: &mut Option<Mark>,
+    ) -> Result<()> {
         match (ctx.role, msg) {
             (
                 Role::Controller,
@@ -3652,11 +3771,11 @@ impl Hub {
                     }
                     (None, None) => (Vec::new(), None),
                 };
-                self.create_session_full(
+                let session_id = self.create_session_full(
                     agent_id,
                     user_id,
                     name,
-                    tx,
+                    tx.clone(),
                     permissions,
                     browser_caps,
                     preferred_transport,
@@ -3688,6 +3807,7 @@ impl Hub {
                     ctx.slot.clone(),
                     local_relay_answer,
                 )?;
+                self.keep_marked(session_id, &tx, mark);
                 Ok(())
             }
             (Role::Agent, ClientMsg::AgentLocalRelay { relay }) => {
@@ -3851,6 +3971,98 @@ pub use hold::HeldParties;
 // registration below it.
 mod rotation;
 pub use rotation::{BelowFloor, ROTATION_FLOOR_SECS};
+
+// #4676 — Fleet RPC's waiters, each holding the device its command went to,
+// and what a delivered answer did. At the end of the file so no anchor above
+// moves.
+
+/// The Fleet RPC callers parked on a `rc:rpc.result`, keyed by request id
+/// (`HubInner::exec_waiters`). Each waiter holds the device its command went
+/// to, and only that device's answer resolves it ([`Self::deliver`]). Its
+/// caller's [`ExecWaiterGuard`] removes it on every exit, answered or not.
+#[derive(Default)]
+struct ExecWaiters(DashMap<String, ExecWaiter>);
+
+/// A caller parked on its command's `rc:rpc.result`.
+struct ExecWaiter {
+    /// The device the command went to. An agent id is one device's row in one
+    /// org, so the id alone names the device.
+    agent_id: ObjectId,
+    tx: oneshot::Sender<ExecOutcome>,
+}
+
+/// #4676 — what [`Hub::deliver_exec_result`] did with a `rc:rpc.result`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecDelivery {
+    /// It came from the waiter's target, and the caller has its outcome.
+    Resolved,
+    /// No caller on this pod is parked on the request: it already gave up, or
+    /// it waits on another pod.
+    Unknown,
+    /// A caller is parked on the request, and the answer did not come from
+    /// its target. The waiter is left where it is, for its target's answer or
+    /// its caller's deadline.
+    NotTheTarget,
+}
+
+impl ExecWaiters {
+    /// Park the caller of the command `request_id` sent to `agent_id`: the
+    /// receiver resolves with that device's answer.
+    fn park(&self, request_id: String, agent_id: ObjectId) -> oneshot::Receiver<ExecOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.0.insert(request_id, ExecWaiter { agent_id, tx });
+        rx
+    }
+
+    /// Take the waiter out, whoever answered: its caller is leaving
+    /// ([`ExecWaiterGuard`]).
+    fn remove(&self, request_id: &str) {
+        self.0.remove(request_id);
+    }
+
+    /// Resolve the caller parked on `request_id` with `outcome` when `from` is
+    /// the device its command went to. The check and the removal are one step
+    /// (`remove_if`, under the map's shard lock): the target's answer resolves
+    /// the caller once, and every other answer leaves the waiter in place.
+    fn deliver(&self, from: ObjectId, request_id: &str, outcome: ExecOutcome) -> ExecDelivery {
+        let mut not_the_target = false;
+        let taken = self.0.remove_if(request_id, |_, waiter| {
+            not_the_target = waiter.agent_id != from;
+            !not_the_target
+        });
+        match taken {
+            Some((_, waiter)) => match waiter.tx.send(outcome) {
+                Ok(()) => ExecDelivery::Resolved,
+                // Its caller left between its deadline and its guard.
+                Err(_) => ExecDelivery::Unknown,
+            },
+            None if not_the_target => ExecDelivery::NotTheTarget,
+            None => ExecDelivery::Unknown,
+        }
+    }
+}
+
+// #4704 — a pod's round over the rows of the device sockets it holds: the
+// entries it reads, and the end of one whose row reads removed or
+// quarantined, or that two of its reads in a row do not return. At the end of
+// the file so no anchor above moves.
+mod row_check;
+pub use row_check::{HeldEntry, REMOVED_GOODBYE, removed_goodbye};
+
+impl CancelReason {
+    /// #4704 — every reason, in the order of its discriminant: what
+    /// [`Self::from_u8`] reads back. At the end of the file so no anchor above
+    /// moves.
+    const ALL: [CancelReason; 7] = [
+        CancelReason::Replaced,
+        CancelReason::IdleNudge,
+        CancelReason::Renumber,
+        CancelReason::Shutdown,
+        CancelReason::Rotated,
+        CancelReason::Removed,
+        CancelReason::Quarantined,
+    ];
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Tests
@@ -8042,6 +8254,79 @@ mod tests {
         }
     }
 
+    // ─── #4685: a registration its read of the row refuses ───────────────
+
+    /// A session on `agent_id`'s device, and its controller's queue.
+    fn session_on(hub: &Hub, agent_id: ObjectId) -> (ObjectId, mpsc::Receiver<ServerMsg>) {
+        let user = ObjectId::new();
+        let (tx, rx) = hub.register_controller(user);
+        let sid = hub
+            .create_session(
+                agent_id,
+                user,
+                "tab".into(),
+                tx,
+                Permissions::default(),
+                Vec::new(),
+                None,
+                None,
+                None, // chunk_framing
+                false,
+                ConsentMode::Prompt,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        (sid, rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_registration_takes_only_its_own_entry() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let (older_tx, _older, _older_rx) = connect(&hub, agent_id);
+        let (tx, cancel, _rx) = connect(&hub, agent_id);
+        let (sid, _controller) = session_on(&hub, agent_id);
+
+        assert!(
+            !hub.end_refused_registration(agent_id, &older_tx),
+            "a newer connection holds the slot"
+        );
+        assert!(hub.is_agent_online(agent_id), "it takes out no other entry");
+        assert!(hub.session_snapshot(sid).is_some(), "nor its session");
+        assert!(!cancel.server_ended().get());
+
+        assert!(hub.end_refused_registration(agent_id, &tx));
+        assert!(!hub.is_agent_online(agent_id));
+        assert!(cancel.server_ended().get(), "the end is the server's");
+        assert!(hub.session_snapshot(sid).is_none(), "the session ends");
+        assert!(
+            !hub.end_refused_registration(agent_id, &tx),
+            "the entry leaves once"
+        );
+        // The socket ends itself, at once: no timer is the refusal's.
+        tokio::time::sleep(REMOVED_CLOSE_WITHIN * 2).await;
+        assert!(!fired(&cancel));
+        assert_eq!(cancel.reason(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_registration_finds_nothing_once_the_kick_took_its_entry() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let (tx, cancel, _rx) = connect(&hub, agent_id);
+        assert_eq!(hub.kick_removed_agent(agent_id, true), KickOutcome::Told);
+        assert!(!hub.end_refused_registration(agent_id, &tx));
+        assert!(cancel.server_ended().get(), "the kick's end stands");
+        // A connection opened after a re-enrollment is not the refusal's to take.
+        let (_later_tx, later, _later_rx) = connect(&hub, agent_id);
+        assert!(!hub.end_refused_registration(agent_id, &tx));
+        assert!(hub.is_agent_online(agent_id));
+        assert!(!later.server_ended().get());
+    }
+
     /// FR-132 P1b — the document a test pushes: a managed key at `revision`,
     /// provenance included, because the ctrl lane carries it as JSON.
     fn desired_at(revision: u64, deny: &str) -> DesiredConfig {
@@ -8283,14 +8568,18 @@ mod tests {
             other => panic!("expected RpcExec, got {other:?}"),
         }
         // ...and the result must resolve the parked caller.
-        assert!(hub.deliver_exec_result(
-            "req-1",
-            ExecOutcome {
-                exit_code: Some(0),
-                stdout: "uid=0(root)".into(),
-                ..Default::default()
-            },
-        ));
+        assert_eq!(
+            hub.deliver_exec_result(
+                agent_id,
+                "req-1",
+                ExecOutcome {
+                    exit_code: Some(0),
+                    stdout: "uid=0(root)".into(),
+                    ..Default::default()
+                },
+            ),
+            ExecDelivery::Resolved
+        );
 
         let out = waiter.await.unwrap().expect("exec resolved");
         assert_eq!(out.exit_code, Some(0));
@@ -8392,7 +8681,10 @@ mod tests {
             }
             other => panic!("expected RpcExec, got {other:?}"),
         }
-        assert!(hub.deliver_exec_result("req-p2", ExecOutcome::default()));
+        assert_eq!(
+            hub.deliver_exec_result(agent_id, "req-p2", ExecOutcome::default()),
+            ExecDelivery::Resolved
+        );
         waiter.await.unwrap().expect("exec resolved");
     }
 
@@ -8452,9 +8744,275 @@ mod tests {
 
         // The slot must be gone — otherwise a late result (or a reused id)
         // would be delivered into an abandoned waiter.
-        assert!(
-            !hub.deliver_exec_result("req-4", ExecOutcome::default()),
+        assert_eq!(
+            hub.deliver_exec_result(agent_id, "req-4", ExecOutcome::default()),
+            ExecDelivery::Unknown,
             "waiter must have been deregistered"
+        );
+    }
+
+    /// #4676 — the outcome a device answers with, named by `text`.
+    fn said(text: &str) -> ExecOutcome {
+        ExecOutcome {
+            exit_code: Some(0),
+            stdout: text.into(),
+            ..Default::default()
+        }
+    }
+
+    /// #4676 — a command's waiter holds its target: only the device the
+    /// command went to resolves it, once, through either insert
+    /// (`exec_on_agent`, and FR-94's `start_exec`), and its caller gets that
+    /// device's outcome.
+    #[tokio::test]
+    async fn only_the_target_devices_answer_resolves_its_command() {
+        let hub = test_hub().await;
+        let tenant = ObjectId::new();
+        let (target, second) = (ObjectId::new(), ObjectId::new());
+        let (_tx, _cancel, mut target_rx) = hub.register_agent(
+            target,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+        let (_tx2, _cancel2, _rx2) = hub.register_agent(
+            second,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+
+        let h = hub.clone();
+        let waiter = tokio::spawn(async move {
+            let msg = exec_msg("req-t1");
+            h.exec_on_agent(target, tenant, "req-t1".into(), msg, Duration::from_secs(5))
+                .await
+        });
+        assert!(matches!(
+            target_rx.recv().await,
+            Some(ServerMsg::RpcExec { .. })
+        ));
+        assert_eq!(
+            hub.deliver_exec_result(second, "req-t1", said("second")),
+            ExecDelivery::NotTheTarget
+        );
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-t1", said("target")),
+            ExecDelivery::Resolved
+        );
+        let out = waiter.await.unwrap().expect("exec resolved");
+        assert_eq!(out.stdout, "target");
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-t1", said("again")),
+            ExecDelivery::Unknown,
+            "resolved once"
+        );
+
+        // FR-94's insert holds its target the same way.
+        let started = hub
+            .start_exec(target, tenant, "req-t2".into(), exec_msg("req-t2"))
+            .expect("pushed");
+        assert_eq!(
+            hub.deliver_exec_result(second, "req-t2", said("second")),
+            ExecDelivery::NotTheTarget
+        );
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-t2", said("target")),
+            ExecDelivery::Resolved
+        );
+        assert_eq!(started.rx.await.expect("resolved").stdout, "target");
+    }
+
+    /// #4676 — an answer that does not come from the target leaves the
+    /// command waiting: the waiter stays in place and its caller stays
+    /// parked, and the target's own answer then resolves it with the
+    /// target's outcome.
+    #[tokio::test]
+    async fn an_answer_not_from_the_target_leaves_the_command_waiting_for_its_target() {
+        let hub = test_hub().await;
+        let tenant = ObjectId::new();
+        let (target, second) = (ObjectId::new(), ObjectId::new());
+        let (_tx, _cancel, mut target_rx) = hub.register_agent(
+            target,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+        let (_tx2, _cancel2, _rx2) = hub.register_agent(
+            second,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+
+        let h = hub.clone();
+        let waiter = tokio::spawn(async move {
+            let msg = exec_msg("req-w1");
+            h.exec_on_agent(target, tenant, "req-w1".into(), msg, Duration::from_secs(5))
+                .await
+        });
+        assert!(matches!(
+            target_rx.recv().await,
+            Some(ServerMsg::RpcExec { .. })
+        ));
+        for _ in 0..2 {
+            assert_eq!(
+                hub.deliver_exec_result(second, "req-w1", said("second")),
+                ExecDelivery::NotTheTarget,
+                "the waiter stays in place"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "the caller is still parked");
+
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-w1", said("target")),
+            ExecDelivery::Resolved
+        );
+        let out = waiter.await.unwrap().expect("exec resolved");
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout, "target");
+    }
+
+    /// #4676 — an unknown request id changes nothing: whichever device sends
+    /// it, no caller resolves, and the command in flight still waits for its
+    /// target.
+    #[tokio::test]
+    async fn an_unknown_request_id_changes_nothing() {
+        let hub = test_hub().await;
+        let tenant = ObjectId::new();
+        let (target, second) = (ObjectId::new(), ObjectId::new());
+        let (_tx, _cancel, mut target_rx) = hub.register_agent(
+            target,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+        let (_tx2, _cancel2, _rx2) = hub.register_agent(
+            second,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+
+        let h = hub.clone();
+        let waiter = tokio::spawn(async move {
+            let msg = exec_msg("req-u1");
+            h.exec_on_agent(target, tenant, "req-u1".into(), msg, Duration::from_secs(5))
+                .await
+        });
+        assert!(matches!(
+            target_rx.recv().await,
+            Some(ServerMsg::RpcExec { .. })
+        ));
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-none", said("target")),
+            ExecDelivery::Unknown
+        );
+        assert_eq!(
+            hub.deliver_exec_result(second, "req-none", said("second")),
+            ExecDelivery::Unknown
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "the command in flight still waits");
+
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-u1", said("target")),
+            ExecDelivery::Resolved
+        );
+        assert_eq!(
+            waiter.await.unwrap().expect("exec resolved").stdout,
+            "target"
+        );
+    }
+
+    /// #4676 — the deadline still removes a waiter that no answer resolved:
+    /// an answer that does not come from the target leaves it in place, the
+    /// caller's deadline then ends the wait as it does with no answer at all,
+    /// and the guard takes the waiter out. A dropped [`StartedExec`] takes
+    /// FR-94's waiter out the same way.
+    #[tokio::test]
+    async fn the_deadline_still_removes_a_waiter_no_answer_resolved() {
+        let hub = test_hub().await;
+        let tenant = ObjectId::new();
+        let (target, second) = (ObjectId::new(), ObjectId::new());
+        let (_tx, _cancel, mut target_rx) = hub.register_agent(
+            target,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+        let (_tx2, _cancel2, _rx2) = hub.register_agent(
+            second,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+
+        let h = hub.clone();
+        let waiter = tokio::spawn(async move {
+            let msg = exec_msg("req-d1");
+            h.exec_on_agent(
+                target,
+                tenant,
+                "req-d1".into(),
+                msg,
+                Duration::from_millis(200),
+            )
+            .await
+        });
+        assert!(matches!(
+            target_rx.recv().await,
+            Some(ServerMsg::RpcExec { .. })
+        ));
+        assert_eq!(
+            hub.deliver_exec_result(second, "req-d1", said("second")),
+            ExecDelivery::NotTheTarget
+        );
+        let err = waiter.await.unwrap().expect_err("no answer resolved it");
+        assert!(matches!(err, Error::ExecTimeout(_)), "got {err:?}");
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-d1", said("target")),
+            ExecDelivery::Unknown,
+            "the guard removed the waiter"
+        );
+
+        let started = hub
+            .start_exec(target, tenant, "req-d2".into(), exec_msg("req-d2"))
+            .expect("pushed");
+        assert_eq!(
+            hub.deliver_exec_result(second, "req-d2", said("second")),
+            ExecDelivery::NotTheTarget
+        );
+        drop(started);
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-d2", said("target")),
+            ExecDelivery::Unknown,
+            "the guard removed the waiter"
         );
     }
 

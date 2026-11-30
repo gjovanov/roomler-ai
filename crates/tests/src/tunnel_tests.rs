@@ -128,6 +128,7 @@ use roomlerd::{enrollment, signaling};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tunnel_core::transport::webrtc_dc::Gather;
 
 #[tokio::test]
 async fn policy_crud_round_trips() {
@@ -1252,8 +1253,9 @@ async fn a_new_open_ends_the_session_it_replaces() {
 /// accepted, half-closed and closed (the flows' part of the burst the queue is
 /// sized for, `OUTBOUND_CAP`), reaches the client in the order the exit sent
 /// it; the socket is then still served, and its queue is still registered for
-/// the session and the overlay; and one frame of each kind the server relays
-/// reaches it too.
+/// the session; and one frame of each kind the server relays reaches it too.
+/// The socket never joined the overlay, so it holds no overlay entry
+/// (FR-162 P3: the entry is the socket's that joined).
 #[tokio::test]
 async fn a_tunnel_client_that_reads_stays_connected_while_the_exit_relays_to_it() {
     use bson::oid::ObjectId;
@@ -1358,8 +1360,8 @@ async fn a_tunnel_client_that_reads_stays_connected_while_the_exit_relays_to_it(
         "the client's queue is still registered for the session"
     );
     assert!(
-        network.overlay_nodes_by_id.contains_key(&client_oid),
-        "the client's queue is still registered for the overlay"
+        !network.overlay_nodes_by_id.contains_key(&client_oid),
+        "a socket that never joined the overlay holds no overlay entry"
     );
 
     exit_frames_reach_the_client(&mut exit, &mut client, &session, 1000).await;
@@ -2403,9 +2405,11 @@ pub(crate) fn spawn_origin_signaling(
         let exec_enabled = cfg.exec_enabled;
         let remote_config_enabled = cfg.remote_config_enabled;
         let _ = signaling::run(
+            // #4611 — every session peer this loop builds gathers on loopback.
             signaling::OrgCtx::primary(roomlerd::token_slot::TokenSlot::new(
                 cfg.agent_token.clone(),
-            )),
+            ))
+            .with_rc_gather(Gather::LoopbackOnly),
             // FR-43 P2b — no GUI-worker delegation in tests: `Off` is not a
             // stub but the real production value on every platform except a
             // macOS daemon supervising a worker, or the worker it supervises.
@@ -2499,7 +2503,7 @@ async fn agent_daemon_originated_forward_reaches_target() {
     // Origin A: its REAL signaling loop + the hub we drive.
     let a_cfg = enrol_agent_lib(&app, &seeded, "mach-p3b2c-A", "origin-A").await;
     let a_id = a_cfg.agent_id.clone();
-    let hub = TunnelClientHub::new("0.3.0-test".into());
+    let hub = TunnelClientHub::new_with("0.3.0-test".into(), Gather::LoopbackOnly);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let sig = spawn_origin_signaling(a_cfg, hub.clone(), stop_rx);
     wait_agent_online(&app, &seeded, &a_id).await;

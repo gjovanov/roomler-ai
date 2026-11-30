@@ -10,19 +10,27 @@
 //! through this module (docs/testing.md, "How tests bind"):
 //!
 //! * [`setting_engine`] and [`api`]: a webrtc-rs engine whose peers gather
-//!   host candidates on loopback and open no mDNS socket
+//!   host candidates on loopback, ask a STUN or TURN server from a socket on
+//!   loopback (#4549) and open no mDNS socket
 //!   (`tunnel_core::transport::webrtc_dc::confine_to_loopback`), and
 //!   [`vnet_setting_engine`] for a peer on a vnet;
 //! * the switches that production code passes its own values through where a
-//!   test reaches it: [`rc_engine`], [`GATHER`] and [`any_v4`]. Outside this
+//!   test reaches it: [`rc_engine`], [`gather`] and [`any_v4`]. Outside this
 //!   crate's own test build each is the identity, so a daemon on a real host
-//!   binds exactly as before.
+//!   binds exactly as before. A test in another crate reaches the first through
+//!   the session peer's `Gather` (#4611): `OrgCtx::with_rc_gather` for the
+//!   sessions a signalling loop builds, the last argument of `AgentPeer::new`
+//!   for one it builds itself. Production passes `Gather::AllInterfaces`,
+//!   which `rc_engine` returns the engine untouched for. It reaches the second
+//!   through the tunnel peers' `Gather` (#4631): the same
+//!   `OrgCtx::with_rc_gather` for the tunnel answerers a loop builds, and
+//!   `TunnelClientHub::new_with` for the offerers a hub's flows build.
+//!   Production's loops and hubs write `Gather::AllInterfaces`.
 //!
-//! A test that has to bind elsewhere (the socket webrtc-ice opens for a STUN
-//! or TURN server, quinn-udp's GSO probe, mDNS) says why in a
-//! `#[cfg_attr(windows, ignore = "...")]`: it runs on Linux CI and never in a
-//! plain local run on Windows. CI holds the rest to it: the Windows lib suite
-//! runs under scripts/test-binds-audit.ps1, which fails on any bind off
+//! A test that has to bind elsewhere (quinn-udp's GSO probe, mDNS) says why
+//! in a `#[cfg_attr(windows, ignore = "...")]`: it runs on Linux CI and never
+//! in a plain local run on Windows. CI holds the rest to it: the Windows lib
+//! suite runs under scripts/test-binds-audit.ps1, which fails on any bind off
 //! loopback.
 
 use std::net::Ipv4Addr;
@@ -31,29 +39,43 @@ use tunnel_core::transport::webrtc_dc::Gather;
 use webrtc::api::setting_engine::SettingEngine;
 
 /// The remote-desktop session's engine, after production has set its own
-/// filters on it: confined to loopback in this crate's tests, and returned
-/// as it came anywhere else. The one vnet a session's engine can carry, the
-/// L0 harness's hook (`peer::l0`), is installed by an integration test only,
-/// where this is the identity: a loopback filter would leave a vnet no
-/// address.
+/// filters on it, gathering where `gather` says: the session's loop passes
+/// its `OrgCtx`'s value, every interface outside a test, and the engine comes
+/// back as it came; a test in another crate passes `Gather::LoopbackOnly`
+/// (#4611), and the engine is confined to loopback, as it is in this crate's
+/// own tests whatever the caller passed. The one vnet a session's engine can
+/// carry, the L0 harness's hook (`peer::l0`), is installed by an integration
+/// test only, which passes `Gather::AllInterfaces` and turns the vnet's mDNS
+/// off itself: a loopback filter would leave a vnet no address.
 #[inline]
-pub(crate) fn rc_engine(setting: SettingEngine) -> SettingEngine {
-    #[cfg(test)]
-    let setting = {
-        let mut setting = setting;
-        tunnel_core::transport::webrtc_dc::confine_to_loopback(&mut setting);
-        setting
+pub(crate) fn rc_engine(mut setting: SettingEngine, gather: Gather) -> SettingEngine {
+    let gather = if cfg!(test) {
+        Gather::LoopbackOnly
+    } else {
+        gather
     };
-    setting
+    match gather {
+        Gather::AllInterfaces => setting,
+        Gather::LoopbackOnly => {
+            tunnel_core::transport::webrtc_dc::confine_to_loopback(&mut setting);
+            setting
+        }
+    }
 }
 
-/// Where a tunnel's peer gathers: every interface, and loopback in this
-/// crate's tests.
-pub(crate) const GATHER: Gather = if cfg!(test) {
-    Gather::LoopbackOnly
-} else {
-    Gather::AllInterfaces
-};
+/// Where a tunnel's peer gathers: where `asked` says, and loopback in this
+/// crate's own tests whatever the caller passed. The answerer passes its
+/// loop's `OrgCtx` value and a flow's offerer its hub's, both
+/// `Gather::AllInterfaces` outside a test; a test in another crate asks for
+/// `Gather::LoopbackOnly` (#4631).
+#[inline]
+pub(crate) const fn gather(asked: Gather) -> Gather {
+    if cfg!(test) {
+        Gather::LoopbackOnly
+    } else {
+        asked
+    }
+}
 
 /// The address production binds an IPv4 socket on when any interface will
 /// do, `0.0.0.0`: `127.0.0.1` in this crate's tests.
@@ -104,6 +126,7 @@ mod tests {
     #[test]
     fn in_a_test_every_switch_reads_loopback() {
         assert_eq!(any_v4(), Ipv4Addr::LOCALHOST);
-        assert_eq!(GATHER, Gather::LoopbackOnly);
+        assert_eq!(gather(Gather::AllInterfaces), Gather::LoopbackOnly);
+        assert_eq!(gather(Gather::LoopbackOnly), Gather::LoopbackOnly);
     }
 }

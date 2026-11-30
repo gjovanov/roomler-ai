@@ -44,7 +44,7 @@ use roomler_ai_remote_control::signaling::{ClientMsg, IceServer};
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, info, warn};
 use tunnel_core::forward::{FlowCancel, FlowCanceller, FlowDemux};
-use tunnel_core::transport::webrtc_dc::{PeerError, TunnelPeer};
+use tunnel_core::transport::webrtc_dc::{Gather, PeerError, TunnelPeer};
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
@@ -79,13 +79,17 @@ impl AgentTunnelPeer {
     /// `outbound_tx` is the agent's WS outbound channel — the peer
     /// uses it to trickle local ICE candidates back to the server.
     /// `reap_tx` is the org loop's [`super::reap`] channel — where the
-    /// peer reports that its client is gone (#1754).
+    /// peer reports that its client is gone (#1754). `gather` is where the
+    /// peer gathers its host candidates: the loop passes its `OrgCtx`'s
+    /// `rc_gather`, every interface in production, and a test in another
+    /// crate `Gather::LoopbackOnly` (#4631).
     pub async fn accept_offer(
         session_id: ObjectId,
         offer_sdp: &str,
         ice_servers: Vec<IceServer>,
         outbound_tx: mpsc::Sender<ClientMsg>,
         reap_tx: ReapSender,
+        gather: Gather,
     ) -> Result<(Self, String), PeerError> {
         let rtc_ice_servers: Vec<RTCIceServer> = ice_servers
             .into_iter()
@@ -95,8 +99,10 @@ impl AgentTunnelPeer {
                 credential: s.credential.unwrap_or_default(),
             })
             .collect();
-        // #4500 — every interface, and loopback in this crate's tests.
-        let peer = Arc::new(TunnelPeer::new_with(rtc_ice_servers, crate::test_net::GATHER).await?);
+        // #4500, #4631 — where the loop says, and loopback in this crate's
+        // tests whatever it says.
+        let peer =
+            Arc::new(TunnelPeer::new_with(rtc_ice_servers, crate::test_net::gather(gather)).await?);
 
         // Trickle local candidates → outbound channel as
         // `rc:tunnel.ice`. Drop is fine on a closed channel — means
@@ -384,7 +390,7 @@ mod tests {
         let session_id = ObjectId::new();
 
         // Build the offerer locally — same code path as the CLI.
-        let offerer = CoreTunnelPeer::new_with(vec![], crate::test_net::GATHER)
+        let offerer = CoreTunnelPeer::new_with(vec![], Gather::LoopbackOnly)
             .await
             .unwrap();
         let offer = offerer.create_offer().await.unwrap();
@@ -400,6 +406,7 @@ mod tests {
             vec![],
             outbound_tx.clone(),
             reap_tx,
+            Gather::LoopbackOnly,
         )
         .await
         .unwrap();
@@ -564,7 +571,7 @@ mod tests {
                     .build()
                     .expect("client runtime");
                 rt.block_on(async move {
-                    let offerer = CoreTunnelPeer::new_with(vec![], crate::test_net::GATHER)
+                    let offerer = CoreTunnelPeer::new_with(vec![], Gather::LoopbackOnly)
                         .await
                         .expect("offerer");
                     offerer.on_local_ice_candidate(move |c| {
@@ -610,10 +617,16 @@ mod tests {
             let offer_sdp = offer_rx.await.expect("offer");
             let (outbound_tx, mut outbound_rx) = mpsc::channel::<ClientMsg>(64);
             let (reap_tx, mut reap_rx) = mpsc::channel::<TunnelReap>(reap::TUNNEL_REAP_CAP);
-            let (answerer, answer_sdp) =
-                AgentTunnelPeer::accept_offer(session_id, &offer_sdp, vec![], outbound_tx, reap_tx)
-                    .await
-                    .expect("accept_offer");
+            let (answerer, answer_sdp) = AgentTunnelPeer::accept_offer(
+                session_id,
+                &offer_sdp,
+                vec![],
+                outbound_tx,
+                reap_tx,
+                Gather::LoopbackOnly,
+            )
+            .await
+            .expect("accept_offer");
             answer_tx.send(answer_sdp).expect("answer to the client");
 
             // client → agent candidates, on the agent's runtime.

@@ -63,6 +63,16 @@ pub(crate) enum SocketEnd {
     /// panicked. The agent socket's queue drops a message that does not fit,
     /// so a full queue does not end it.
     Writer(Option<WriteEnd>),
+    /// #4685 — the registration's read of the device's row, after its admit,
+    /// found the row removed, quarantined or gone. The connection's own entry
+    /// left the Hub, its writer was given the typed goodbye and the close
+    /// frame, and the read loop never ran.
+    Refused,
+    /// FR-162 P1 — the socket budget ended it: its device held more sockets
+    /// that had said no hello than its number, and this was the oldest of
+    /// them. Only a socket before its hello ends so, and nothing was
+    /// registered for it, so only the line before a hello ever says this.
+    Budget,
 }
 
 impl SocketEnd {
@@ -102,6 +112,8 @@ impl SocketEnd {
             SocketEnd::Writer(Some(WriteEnd::Ended)) => "writer_ended",
             SocketEnd::Writer(Some(WriteEnd::QueueClosed)) => "queue_closed",
             SocketEnd::Writer(None) => "writer_panicked",
+            SocketEnd::Refused => "refused",
+            SocketEnd::Budget => "budget",
         }
     }
 
@@ -170,7 +182,22 @@ impl SocketEnd {
     /// not need, which every device sends at a network change. It is written
     /// at debug. Every other end is the warning it has been, byte for byte,
     /// and a socket that ran out its time for a hello adds `elapsed_s` to it.
+    ///
+    /// FR-162 P1 — a socket the socket budget ended is at debug too. That end
+    /// is the server's own doing, and the table has said and counted it: its
+    /// line names the device at the 1st, 2nd, 4th, 8th... time in an hour, so
+    /// a device that stays over its number does not fill the log with
+    /// warnings. A warning here for each socket would undo that.
     pub(crate) fn log_before_hello(&self, agent_id: ObjectId) {
+        if matches!(self, SocketEnd::Budget) {
+            debug!(
+                target: BEFORE_HELLO_TARGET,
+                %agent_id,
+                cause = %self.cause(),
+                "agent WS closed before its hello: ended by the socket budget"
+            );
+            return;
+        }
         if self.is_unused_handover_probe() {
             debug!(
                 target: BEFORE_HELLO_TARGET,
@@ -267,6 +294,8 @@ mod tests {
             SocketEnd::Writer(Some(WriteEnd::Ended)),
             SocketEnd::Writer(Some(WriteEnd::QueueClosed)),
             SocketEnd::Writer(None),
+            SocketEnd::Refused,
+            SocketEnd::Budget,
         ];
         let rendered: Vec<String> = ends.iter().map(fields).collect();
         assert_eq!(
@@ -286,6 +315,8 @@ mod tests {
                 "cause=writer_ended",
                 "cause=queue_closed",
                 "cause=writer_panicked",
+                "cause=refused",
+                "cause=budget",
             ]
         );
     }
@@ -325,6 +356,7 @@ mod tests {
         assert_eq!(by(Some(CancelReason::Shutdown)), Some("shutdown"));
         assert_eq!(by(Some(CancelReason::Rotated)), Some("rotated"));
         assert_eq!(by(Some(CancelReason::Removed)), Some("removed"));
+        assert_eq!(by(Some(CancelReason::Quarantined)), Some("quarantined"));
         assert_eq!(by(None), Some("unknown"));
     }
 

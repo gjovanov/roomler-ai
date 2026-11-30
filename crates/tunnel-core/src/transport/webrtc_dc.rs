@@ -25,6 +25,7 @@ use webrtc::api::APIBuilder;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
+use webrtc::ice::agent::agent_config::ServerSocketBind;
 use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
 use webrtc::ice_transport::ice_server::RTCIceServer;
@@ -70,15 +71,17 @@ pub enum PeerError {
 /// (docs/testing.md, "How tests bind"). The one helper the workspace's tests
 /// build a webrtc-rs `SettingEngine` through. Production never calls it.
 ///
+/// The sockets of webrtc-ice's server-reflexive and relay gathers, the one it
+/// asks a STUN server from and its TURN client's, bind loopback too (#4549),
+/// so a test's STUN or TURN server is one on loopback.
+///
 /// Not for an engine on a vnet: its addresses are virtual, so the filter
-/// would leave it none. Turn the vnet's mDNS off instead. And it leaves the
-/// socket a STUN or TURN server is reached from as webrtc-ice binds it,
-/// unspecified: a test that gathers server-reflexive or relay candidates is
-/// ignored on Windows.
+/// would leave it none. Turn the vnet's mDNS off instead.
 pub fn confine_to_loopback(setting_engine: &mut SettingEngine) {
     setting_engine.set_ip_filter(Box::new(|ip| ip.is_loopback()));
     setting_engine.set_include_loopback_candidate(true);
     setting_engine.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+    setting_engine.set_ice_server_socket_bind(ServerSocketBind::Loopback);
 }
 
 /// Where a [`TunnelPeer`] gathers its host candidates (#4500).

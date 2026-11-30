@@ -4714,6 +4714,25 @@ async fn run_cmd(
     // primary) the uploaders all share the one slot, so a renewal reaches
     // every one of them. The renewal knobs are read from the environment once.
     let token_renewal = roomlerd::token_renewal::Settings::from_env();
+    // FR-155 P3-2 — root's daemon on a Mac (the gate of the one-row sweep
+    // below) carries the re-key of each `[[orgs]]` enrollment a conversion
+    // moved; every other loop's handle is inert. The switch is read once.
+    let rekey_settings = roomlerd::credential_rotation::Settings::from_env();
+    let carries_rekey = cfg!(target_os = "macos") && euid_is_root() && !supervised;
+    let rekey_for = move || {
+        if carries_rekey {
+            roomlerd::credential_rotation::Rekey::for_root_daemon(rekey_settings)
+        } else {
+            roomlerd::credential_rotation::Rekey::inert()
+        }
+    };
+    // FR-155 P3-3 — the same loops' key orders, on the same gate and the same
+    // switch: each waits while the entry's overlay is off and the host holds
+    // live work. `ROOMLERD_CREDENTIAL_ROTATION=0` runs every order at once.
+    // The primary keeps FR-40's path.
+    let key_orders_for = move || {
+        roomlerd::key_order::KeyOrders::for_orgs_entry(carries_rekey, rekey_settings.enabled)
+    };
     let primary_token = roomlerd::token_slot::TokenSlot::new(cfg.agent_token.clone());
     // #4352 — the row this run starts as, kept for its stop: an ephemeral run
     // removes this row and no other, whatever the file names by then.
@@ -4726,6 +4745,8 @@ async fn run_cmd(
                 roomlerd::token_slot::TokenSlot::new(org.agent_token.clone()),
             )
             .with_renewal(token_renewal)
+            .with_rekey(rekey_for())
+            .with_key_orders(key_orders_for())
         })
         .collect();
 
@@ -4978,6 +4999,7 @@ async fn run_cmd(
             overlay_mode: cfg.primary_overlay_mode().wire(),
             token: primary_ctx.token.clone(),
             control_lost_at_ms: primary_ctx.control_lost_at_ms.clone(),
+            credentials: primary_ctx.rekey.status(),
         }];
         for ((org, problem), org_ctx) in org_partition.iter().zip(org_ctxs.iter()) {
             let org_ctx = org_ctx.clone();
@@ -4996,6 +5018,7 @@ async fn run_cmd(
                 overlay_mode: org.overlay_mode.wire(),
                 token: org_ctx.token.clone(),
                 control_lost_at_ms: org_ctx.control_lost_at_ms.clone(),
+                credentials: org_ctx.rekey.status(),
             });
             if org.enabled && problem.is_none() {
                 org_spawns.push((org.clone(), org_ctx, connected, terminal));
@@ -5572,7 +5595,9 @@ async fn run_cmd(
                     &org.label,
                     roomlerd::token_slot::TokenSlot::new(org.agent_token.clone()),
                 )
-                .with_renewal(token_renewal);
+                .with_renewal(token_renewal)
+                .with_rekey(rekey_for())
+                .with_key_orders(key_orders_for());
                 let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let terminal = std::sync::Arc::new(std::sync::Mutex::new(None));
                 // Surface it in `roomler status` / the LocalAPI immediately,
@@ -5592,6 +5617,7 @@ async fn run_cmd(
                         overlay_mode: org.overlay_mode.wire(),
                         token: org_ctx.token.clone(),
                         control_lost_at_ms: org_ctx.control_lost_at_ms.clone(),
+                        credentials: org_ctx.rekey.status(),
                     });
                 }
                 // FR-84 D5b — and its HTTP identity, replacing any row for

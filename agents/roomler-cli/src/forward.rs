@@ -286,9 +286,12 @@ fn end_on_refusal(ended: Result<()>) -> Result<()> {
 }
 
 /// End the process on a refusal that cannot heal: [`refused_line`] on stderr,
-/// then [`REFUSED_EXIT_CODE`].
+/// then [`REFUSED_EXIT_CODE`]. A stderr whose reader has gone loses the line,
+/// never the status: this process keeps SIGPIPE ignored (`cli`'s
+/// `OnBrokenPipe::ReturnError`), where `eprintln!` would panic.
 pub(crate) fn exit_refused(e: &anyhow::Error, refused: tunnel_core::refusal::Refused) -> ! {
-    eprintln!("{}", refused_line(e, refused));
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{}", refused_line(e, refused));
     std::process::exit(REFUSED_EXIT_CODE)
 }
 
@@ -441,6 +444,9 @@ async fn run_session(
             // #1685: one forward per process and no liveness state to
             // publish — the daemon's route reconciler is the consumer.
             on_listening: None,
+            // #4631: the CLI is production, and its peer gathers on every
+            // interface. Written out, so no default can change it.
+            gather: tunnel_core::transport::webrtc_dc::Gather::AllInterfaces,
         },
         supported_transports,
         request_transport,

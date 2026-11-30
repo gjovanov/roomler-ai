@@ -30,7 +30,7 @@ Two properties, stated as the acceptance bar rather than as slogans:
 
 There is no `ROOMLER__OVERLAY__*` key in the prod configmap
 (`k8s/base/configmap-roomler2-config.yaml` in the deploy repo), so the shipped default
-`blocks_enabled: false` applies (`crates/config/src/settings.rs:158`, `:621`). Every
+`blocks_enabled: false` applies (`crates/config/src/settings.rs:162`, `:625`). Every
 organization created today lands on the shared `100.64.0.0/10` with its cursor seeded at 1.
 
 The two legacy rows above are therefore **not merely un-migrated — they overlap right now**.
@@ -43,12 +43,18 @@ because the mechanism that prevents it was left switched off.
 ### 1b. Address exhaustion is invisible
 
 `OverlayNetworkDao::allocate_host` refuses correctly and loudly at the DAO boundary. The
-join path then discards that (`crates/api/src/ws/overlay.rs:357-366`): on `Err` it logs
-`overlay.join: IPAM allocate failed` at WARN and returns, telling the agent nothing at all.
+join path then discards that (`crates/api/src/ws/overlay.rs:357-366` when this was
+written): on `Err` it logs `overlay.join: IPAM allocate failed` at WARN and returns,
+telling the agent nothing at all.
 
 There is no refusal frame in `ServerMsg`, so the agent waits for a netmap that will never
 arrive. **A device that cannot get an address is indistinguishable from one that is simply
 offline** — including to the operator looking at the dashboard.
+
+P2 (#1081) replaced that `Err` arm. The join now refuses with a reason
+(`AddressSpaceExhausted`, or `StoreUnavailable` for a store fault;
+`crates/modules/network/src/overlay.rs:561-573`), and `refuse` (`:302-319`) logs it at
+`error!` and sends `OverlayJoinRefused` to a node that can read one.
 
 ### 1c. Roughly half of the oldest org's issued ordinals belong to no document
 
@@ -136,7 +142,7 @@ is not an assumption: `pre_rc53_server_msg_rejects_goodbye_so_agent_err_arm_fire
 The trap that *does* need a forward-compat pre-roll is a new variant of a **nested** enum
 inside a frame the old agent already parses — the `RelayStrategyWire` case, where an unknown
 tag fails the *whole enclosing `ServerMsg`* and the agent silently drops entire netmaps
-(`crates/remote_control/src/signaling.rs:3967-4003`, `relay_strategy_lenient`). `OverlayJoinRefused` is not that shape.
+(`crates/remote_control/src/signaling.rs:3985-4021`, `relay_strategy_lenient`). `OverlayJoinRefused` is not that shape.
 
 ### 3c. Multi-block per org (P5) — the growth mechanism
 
@@ -219,12 +225,12 @@ and the operator's call: FR-68 P7 decides the flag.
       before the deploy, and it landed there
       ([#1071](https://github.com/gjovanov/roomler-ai/issues/1071#issuecomment-5486110349)).
       CI pins the default: `the_shipped_default_carves_a_block_for_a_new_org`
-      (`crates/tests/src/overlay_tests.rs:1866`).
+      (`crates/tests/src/overlay_tests.rs:2660`).
 - [x] **AC2** Two organizations can never be issued overlapping ranges — asserted by test, and by
       the absence of any `100.64.0.0/10` network in production.
-      Tests: `blocks_are_disjoint_across_tenants` (`crates/tests/src/overlay_tests.rs:1627`)
+      Tests: `blocks_are_disjoint_across_tenants` (`crates/tests/src/overlay_tests.rs:2421`)
       and `aligned_starts_are_never_partially_overlapping`
-      (`crates/remote_control/src/models.rs:10542`). Prod 2026-08-31: no network left on the
+      (`crates/remote_control/src/models.rs:10597`). Prod 2026-08-31: no network left on the
       `/10` ([#1071](https://github.com/gjovanov/roomler-ai/issues/1071#issuecomment-5486110349)),
       and the P3 dry run that listed every network found all four on `100.65.x`
       ([#1071](https://github.com/gjovanov/roomler-ai/issues/1071#issuecomment-5486189495)).

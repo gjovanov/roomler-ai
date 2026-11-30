@@ -55,6 +55,7 @@ pub mod agent_socket;
 pub mod credential_rotation;
 pub mod derp;
 pub mod derp_acl;
+mod derp_budget;
 pub mod derp_cluster;
 pub mod derp_rotation;
 pub mod derp_types;
@@ -64,6 +65,7 @@ pub mod membership;
 pub mod org_relay;
 pub mod overlay;
 pub mod relay_allowance;
+mod socket_wait;
 pub mod ssh_grant_acks;
 pub mod tunnel;
 pub mod tunnel_admission;
@@ -979,8 +981,8 @@ impl Module for NetworkState {
         ]
     }
 
-    /// The inverse edges: the agent cascade (the overlay lease release BEFORE
-    /// the row delete and the kick, the MagicDNS rename propagation, the
+    /// The inverse edges: the agent cascade (the overlay lease release BEFORE the row delete
+    /// and once more after it, before the kick, #4674; the MagicDNS rename propagation; the
     /// tunnel-busy answer to fleet's nudge), the tenant cascade (release
     /// every mesh node, quarantine the block) and the membership cascade (a
     /// person's tunnel clients end with their org membership) — registered

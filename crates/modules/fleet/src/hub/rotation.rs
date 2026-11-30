@@ -47,10 +47,10 @@
 //!
 //! P1c's three parts run only while the rotation is on
 //! ([`Hub::set_token_rotation`]): with it off, a registration reads nothing
-//! new and is admitted as before, and no check runs. P1b's sweep and floor
-//! run only when a rotation commits, and none commits while
-//! `rc.agent_token_rotation` is off: the floors stay empty, and a
-//! registration costs one lookup in that empty map.
+//! new and is admitted as before, and the check (whose row part runs anyway,
+//! #4704) ends no entry for its generation. P1b's sweep and floor run only
+//! when a rotation commits, and none commits while `rc.agent_token_rotation`
+//! is off: the floors stay empty, and a registration costs one lookup in them.
 //!
 //! ⚠️ **One lock orders the floor and the entries.** Both halves run inside
 //! the exclusive lock of the `agents` shard that holds the agent's key, which

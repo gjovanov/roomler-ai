@@ -114,10 +114,10 @@ working two-row.
 
 ### Who does what
 
-| Step | Root (`sudo roomlerd one-row`, `migrate`, `one_row.rs:2267`; `revert_main`, `:4378`) | The person's child (`roomlerd one-row-home <verb>`, one per uid) |
+| Step | Root (`sudo roomlerd one-row`, `migrate`, `one_row.rs:2412`; `revert_main`, `:4681`) | The person's child (`roomlerd one-row-home <verb>`, one per uid) |
 |---|---|---|
 | Read | lists `/Users` and `stat`s each entry for owner, device and inode (`scan_users`, `:4222`, with no `canonicalize`); reads the account, `appdirs::account_entry(uid)` (new beside `account_home`, `appdirs.rs:1072`: `pw_name`, `pw_gid`, `pw_dir`), and its UUID; reads its own file and status as today | `read`: its home's identity; the owner, mode and kind of `<H>`, `<H>/Library`, `<L>` and `<F>`; its config and plist bytes; the names of any copies an older release kept, and since FR-155 P2 the bytes of `config.toml.pre-one-row`, read as the config's are |
-| Plan, `--dry-run` | `plan` stays pure (`one_row.rs:944`), over configs parsed from the child's bytes. `Person` (`:425`) keeps the uid, the gid, the name and the home as display text, with no `dir` and no path method | nothing |
+| Plan, `--dry-run` | `plan` stays pure (`one_row.rs:1019`), over configs parsed from the child's bytes. `Person` (`:478`) keeps the uid, the gid, the name and the home as display text, with no `dir` and no path method | nothing |
 | Keep | writes root's records, in root's tree only | nothing: no `.pre-one-row` in a home |
 | LaunchAgent | `launchctl bootout gui/<uid>/com.roomler.agent`, by label, as before (`bootout_agent`, `:4779`) | the plist is removed by `convert` |
 | Root's file | `config::save` of `/etc/roomler/config.toml`, as today | nothing |
@@ -182,7 +182,7 @@ The child's first statements, before it reads its verb's arguments or any file:
 
 So the child can do in the home what the person's account can do as its owner, and nothing through another group.
 
-Not through `sudo -u`, the form the worker's start (`macos_supervisor.rs:1449-1488`) and the package's `as_person`
+Not through `sudo -u`, the form the worker's start (`macos_supervisor.rs:1469-1508`) and the package's `as_person`
 (`agents/roomlerd/packaging/macos/postinstall:262-264`) use: an enrollment's token and WireGuard key cross these
 pipes, `sudo` records a command's input and output where it is set to, and it can pass the caller's `HOME` on.
 
@@ -190,7 +190,7 @@ pipes, `sudo` records a command's input and output where it is set to, and it ca
 
 | Case | Before P1 (`one_row.rs` at `363d61a67`) | After P1 |
 |---|---|---|
-| Several homes | one person per canonical folder (`distinct_homes`, `one_row.rs:1363-1374`) | one child per distinct owner uid, in uid order (`accounts_to_ask`, `one_row.rs:497`; `find_people`, `:1892`); Read takes at most 30 s per person |
+| Several homes | one person per canonical folder (`distinct_homes`, `one_row.rs:1469-1480`) | one child per distinct owner uid, in uid order (`accounts_to_ask`, `one_row.rs:550`; `find_people`, `:1998`); Read takes at most 30 s per person |
 | An entry in `/Users` | its folder, `canonicalize`d (`:1039`) | converted only when it leads to its owner's own home: root's `stat` of the entry has the device and inode the child reports for its home. A link to a home on another volume converts |
 | Two entries of one uid | one person (`:1004-1009`) | one child; the plan shows the account's name, and an entry that does not match is listed as left alone |
 | Left alone, and said | uid 0 (`:1252`) | uid 0; no account for the uid; uid < 500 or primary gid 0; an entry that does not lead to its owner's home |
@@ -205,7 +205,7 @@ with "nothing has changed" (exit 1).
 | # | State, from the child's `read` | What is printed |
 |---|---|---|
 | R1 | `<L>` is not writable by the person, and the plan removes `<P>` (#3763) | the administrator's line where it fits (below), else the no-command text |
-| R2 | `<F>` is not the person's, and the plan blanks its config (#3802) | #3846's administrator's command where the package's rule fits (`move_aside`, `macos_supervisor.rs:741-866`: a `sudo mv` of `<F>` aside, then a restart), built from the child's report (`folder_not_theirs`, `:1164`), else its words without a command. No command the person runs can move `<F>`: macOS lets no account rename a directory another account owns. Whether anything replaces it is D8 |
+| R2 | `<F>` is not the person's, and the plan blanks its config (#3802) | #3846's administrator's command where the package's rule fits (`move_aside`, `macos_supervisor.rs:761-886`: a `sudo mv` of `<F>` aside, then a restart), built from the child's report (`folder_not_theirs`, `:1184`), else its words without a command. No command the person runs can move `<F>`: macOS lets no account rename a directory another account owns. Whether anything replaces it is D8 |
 | R3 | the config exists and the person cannot read it (a copy of root's, mode 600) | the administrator's line for that file where it fits, else the no-command text |
 | R4 | the console person's `<F>` exists and is not theirs, though no blank is planned (the #3802 state) | as R2: an administrator's command or words, never one for the person. Without R4 the worker's first save (`app.rs:4144`) fails after the restart, and the conversion undoes itself |
 | R5 | the console person has `com.roomler.agent` loaded but is not a person to convert | no command; it says why that person was left alone (the verify would fail after the restart) |
@@ -213,14 +213,14 @@ with "nothing has changed" (exit 1).
 **A command for an administrator is printed only for the console administrator's own home**, when all of these
 hold (the package's `sudo_line_fits`, `postinstall:285-291`, and its owner test, `:326`):
 
-1. The home is the console person's (`console_uid()`, `one_row.rs:5056`).
+1. The home is the console person's (`console_uid()`, `one_row.rs:5365`).
 2. That person is an administrator: `/usr/sbin/dseditgroup -o checkmember -m <name> admin` exits 0
    (`postinstall:286`), a question to the account database.
 3. The child reports that the home is an absolute path to a folder, not a link, and that `<H>/Library` is a folder
    of the person's, not a link.
 4. The child reports that the target is a folder (R1) or a regular file (R3) of uid 0, not a link.
 
-The line, each word quoted by `sh_quote` (`macos_supervisor.rs:1080-1082`):
+The line, each word quoted by `sh_quote` (`macos_supervisor.rs:1100-1102`):
 
     <name> is an administrator of this Mac and can run this, then run `sudo roomlerd one-row` again:
       sudo chown -h '<name>' '<path>'
@@ -231,25 +231,25 @@ The no-command text, for R1 and R3 when a condition fails:
       It has to be <name>'s own before `sudo roomlerd one-row` can make this Mac one row;
       see docs/installation.md, section "Which account each step of the package's script writes as".
 
-That section is `docs/installation.md:3329`; P1 adds one-row's row to it. The lines are `chown_words`
-(`one_row.rs:1377`) and `folder_words` (`:1510`), with `r5_words` (`:1556`); `refusals` (`:1999`) says them.
+That section is `docs/installation.md:3330`; P1 adds one-row's row to it. The lines are `chown_words`
+(`one_row.rs:1483`) and `folder_words` (`:1616`), with `r5_words` (`:1662`); `refusals` (`:2105`) says them.
 
 ### Refusals at Plan
 
 An ephemeral row ([FR-51](../ephemeral-nodes.md)) is refused before anything changes (#4312, ruled 2026-11-23).
 One-row stops the half that holds it, the root half at its restart and a person's at the bootout, and on such a
-stop an ephemeral row deletes itself (`agents/roomlerd/src/app.rs:5966-6033`, by
+stop an ephemeral row deletes itself (`agents/roomlerd/src/app.rs:5992-6059`, by
 `updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:458-464`). One-row does not mark its own stops,
 as the updater's `update-attempt` marker does (#1683): a retired row stays offline for as long as the Mac stays
 one row, and the server's reaper deletes an offline ephemeral row however it stopped.
 
 | Row | What one-row would do to it | Refused by |
 |---|---|---|
-| A person's primary that the root half holds | retire it. Its half deletes it when the bootout stops it, and the reaper, where it runs, while it sits offline, so `--revert` would give back a dead token. Before #4312 it was retired like any other | `plan` (`agents/roomlerd/src/one_row.rs:970-972`), with `ephemeral_person` (`:1103`) |
+| A person's primary that the root half holds | retire it. Its half deletes it when the bootout stops it, and the reaper, where it runs, while it sits offline, so `--revert` would give back a dead token. Before #4312 it was retired like any other | `plan` (`agents/roomlerd/src/one_row.rs:1045-1047`), with `ephemeral_person` (`:1199`) |
 | A person's primary that the root half does not hold | move it, though it lives only with the half that enrolled it. Refused before #4312 too | the same |
-| The root half's primary | stop the daemon that holds it, at the restart and again at the undo's | `migrate` (`one_row.rs:2308-2310`), with `ephemeral_root` (`:1089`), once the plan has something to do. A Mac that is one row already restarts nothing and still reads "nothing to do" (`:2296-2304`) |
-| Root's file that `--revert` restarts onto | stop the daemon at that restart, whose stop reads root's file as it is by then, the one put back | `revert_main` (`one_row.rs:4423-4425`), with `ephemeral_revert` (`:4342`): root's kept copy where there is one, since it goes back first, else root's own file |
-| An `[[orgs]]` entry, a person's or the root's | nothing new | not refused. An entry has no `ephemeral` (`OrgEntry`, `crates/agent-core/src/config.rs:1997-2055`), an enrollment appended as one is built without it (`crates/agent-core/src/enrollment.rs:959-989`), and the stop deletes only the primary's row (`agents/roomlerd/src/app.rs:6014`) |
+| The root half's primary | stop the daemon that holds it, at the restart and again at the undo's | `migrate` (`one_row.rs:2459-2461`), with `ephemeral_root` (`:1185`), once the plan has something to do. A Mac that is one row already restarts nothing and still reads "nothing to do" (`:2447-2455`) |
+| Root's file that `--revert` restarts onto | stop the daemon at that restart, whose stop reads root's file as it is by then, the one put back | `revert_main` (`one_row.rs:4726-4728`), with `ephemeral_revert` (`:4645`): root's kept copy where there is one, since it goes back first, else root's own file |
+| An `[[orgs]]` entry, a person's or the root's | nothing new | not refused. An entry has no `ephemeral` (`OrgEntry`, `crates/agent-core/src/config.rs:1997-2055`), an enrollment appended as one is built without it (`crates/agent-core/src/enrollment.rs:959-989`), and the stop deletes only the primary's row (`agents/roomlerd/src/app.rs:6040`) |
 
 Each comes before Keep, so no file is written and launchd is asked nothing, and `--dry-run` refuses the same way.
 A person's line comes from the pure `plan`, before the plan is said. The root half's comes after it, beside R1 to R5,
@@ -260,10 +260,10 @@ not ephemeral. The same file serves. Since #4331 an enrollment that folds into a
 takes `ephemeral` from the server's answer, which is the row's (`preserve_operator_config`,
 `crates/agent-core/src/enrollment.rs:1052-1065`; the answer, `crates/modules/fleet/src/agent.rs:497`). The row goes
 first because a live ephemeral row stays ephemeral when a standard token enrolls over it (`OVER_EPHEMERAL`,
-`one_row.rs:1085`; [`ephemeral-nodes.md`](../ephemeral-nodes.md#enrolling-again-over-an-existing-config-4331)). Until
+`one_row.rs:1181`; [`ephemeral-nodes.md`](../ephemeral-nodes.md#enrolling-again-over-an-existing-config-4331)). Until
 #4331 the way on was a new config, since a fold kept the old file's flag. The line before #4312 also offered
 "unenroll it first" and "enroll the root half there", and neither gets past it: no command takes an enrollment out
-of a file, the stop's self-unenroll leaves its file as it was (`agents/roomlerd/src/app.rs:6035-6038`), and an org
+of a file, the stop's self-unenroll leaves its file as it was (`agents/roomlerd/src/app.rs:6061-6064`), and an org
 the root half holds is refused too.
 
 | Case | The line, after `Error: ` (exit 1) |
@@ -292,7 +292,7 @@ written was a note on stderr, and the conversion went on.
 | A `.prev` it cannot replace | ``<F>/config.toml.prev could not be replaced (<the error>), so <F>/config.toml was not converted: what is at that name may hold the enrollments this conversion takes out, and a load of the config restores it. Remove what is there or free disk space, then run `sudo roomlerd one-row` again`` |
 
 The command then says `stopped: <name>'s files: it failed (exit 1)`, the undo's lines and `the Mac is as it was`,
-and fails with `one row did not take, and the Mac is as it was` (`one_row.rs:2414-2419`).
+and fails with `one row did not take, and the Mac is as it was` (`one_row.rs:2573-2578`).
 
 ### A `.prev` an older conversion left (#4379)
 
@@ -301,14 +301,14 @@ root, as their `config.toml.prev`, and a load of the person's config restores it
 not load. Two changes close that, both inside this FR's rule: root does nothing inside a home.
 
 **The sweep.** The root daemon (macOS, euid 0, not a `--supervised` worker) starts one task beside the
-supervisor's (`agents/roomlerd/src/app.rs:5375`, aborted at teardown with the others, `:5937`), `sweep_at_start`
-(`agents/roomlerd/src/one_row.rs:4902`). Once the daemon has run `CLEAN_RUN_THRESHOLD_SECS` (5 min, as
+supervisor's (`agents/roomlerd/src/app.rs:5398`, aborted at teardown with the others, `:5963`), `sweep_at_start`
+(`agents/roomlerd/src/one_row.rs:5249`). Once the daemon has run `CLEAN_RUN_THRESHOLD_SECS` (5 min, as
 the clean-run promotion does), it looks in its own tree: with no conversion's records (root's kept copy,
 `root.json`, a uid's folder) it stops there and says nothing. Otherwise it reads root's file, with no restore and
 nothing written (a read that fails is one line, and the sweep stops; a root file with no enrollment asks nobody),
-takes the server and tenant of each enrollment it holds (`held_orgs`, `one_row.rs:1792`),
+takes the server and tenant of each enrollment it holds (`held_orgs`, `one_row.rs:1898`),
 lists `/Users` as Read does (`accounts_to_ask`), and starts one `blank-prev` child per account, in uid order,
-console or not, through `spawn_person` (`sweep_plan`, `sweep_run`, `one_row.rs:1822`, `:1867`). Each child is one line
+console or not, through `spawn_person` (`sweep_plan`, `sweep_run`, `one_row.rs:1928`, `:1973`). Each child is one line
 in `/var/log/roomler/one-row.log`, `ask`'s, which quotes what the child said; a child that fails is its line, the
 next person goes on, and the next start asks again. Nothing is recorded. A daemon stop cancels the task, and a
 child it started ends by its own deadline, `CHILD_DEADLINE`, which every child arms as its first step (`end_by`,
@@ -337,7 +337,7 @@ load (`config_at_start::load`, `agents/roomlerd/src/app/config_at_start.rs:121`,
 (#4157). It ends with 78 and the line `the config at <path> does not load (<why>), and this worker does not restore
 its last good copy: …` (`ConfigDoesNotLoad`, `agents/roomlerd/src/daemon_error.rs:113`), both files as they
 were. The supervisor records no crash for it, and its give-up after exit 78 names both ends (`gave_up_reason`,
-`agents/roomlerd/src/macos_supervisor.rs:675-683`). Every other start restores as before, the unenrolled screen
+`agents/roomlerd/src/macos_supervisor.rs:695-703`). Every other start restores as before, the unenrolled screen
 worker's among them.
 
 ```mermaid
@@ -358,8 +358,8 @@ sequenceDiagram
 
 Each file is written as a temporary file in the same folder, then `fsync`. Root's file then takes its name by
 `rename`; every other file takes it by a link, which fails where that name is there, so none is written over. Then
-the temporary file goes, and the folder is `fsync`ed. The macOS host's `write_root` (`one_row.rs:4949`) does this
-for every `RootFile`, which `root_path` (`:201`) maps under `/etc/roomler` or `/var/log/roomler` only. Before P1
+the temporary file goes, and the folder is `fsync`ed. The macOS host's `write_root` (`one_row.rs:5289`) does this
+for every `RootFile`, which `root_path` (`:253`) maps under `/etc/roomler` or `/var/log/roomler` only. Before P1
 root's kept copy was written in place, at its final name.
 
 | Path | Owner, mode | Holds |
@@ -382,10 +382,10 @@ root's kept copy was written in place, at its final name.
   a stop inside it left one as well, which a run again removed; FR-155 P2b closed that before P3: `--revert` writes
   what it keeps of a person next in full, as `next.json`, before it changes their folder, and a folder that holds a
   complete `next.json` is that person's, never an unfinished Keep. Since #4122 `revert_plan` names the person of an
-  unfinished Keep's folder for `--revert` to load the agent again (`one_row.rs:3560-3572`): the
+  unfinished Keep's folder for `--revert` to load the agent again (`one_row.rs:3857-3869`): the
   console user, where root's file put back leaves that half to its LaunchAgent (`bootstrap_after_revert`), with
   their plist in their home as their own `read` finds it, and their job not loaded. The plan's line for the folder
-  says so in the words a person given back gets (`describe_revert`, `:3851`), `revert_digest` hashes it (`:2370-2371`),
+  says so in the words a person given back gets (`describe_revert`, `:4148`), `revert_digest` hashes it (`:2524-2525`),
   and the bootstrap comes where theirs does (step 6 below). A Keep that stopped before the bootout left the job
   loaded: it is not bootstrapped again.
 - **Keyed by uid, checked by UUID.** `--revert` compares the account's UUID now with the record's (D7). A mismatch
@@ -430,20 +430,20 @@ verb's own name (`"read": {…}`). It is parsed with unknown fields refused.
 - **Root's side.** Config bytes go through `config::parse_text(raw, origin)`, split out of `try_load`
   (`crates/agent-core/src/config.rs:4188-4204`): the same rules, no path, unknown keys noted from the text
   (`note_unknown_keys` reads by path, `:4608-4612`), and no `.prev` repair, which belongs to the person's own agent
-  (`:3751-3798`). A config that does not parse stops Read, as before (`find_people`, `one_row.rs:1929`). Root never parses the
+  (`:3751-3798`). A config that does not parse stops Read, as before (`find_people`, `one_row.rs:2035`). Root never parses the
   plist's bytes.
 - **Failure.** A non-zero exit, a death by signal, a reply that does not parse, exceeds its bound or carries another
   identity or version, or the deadline: at Read the command stops with nothing changed; during the conversion it is
   that step's error, and the undo runs. Exit 3 reads "this Mac changed after the plan was said". The child's stderr
   is quoted, trimmed and control-escaped into the command's output and `/var/log/roomler/one-row.log`, which also
   records each child's pid, uid, verb, exit and run time.
-- **The plan's digest** (`plan_digest`, `one_row.rs:2336`) also hashes each person's config and plist sha256, so the
-  detached copy (`go_ahead`, `:4576`; `hand_over`, `:4617`) applies only the bytes it showed.
+- **The plan's digest** (`plan_digest`, `one_row.rs:2487`) also hashes each person's config and plist sha256, so the
+  detached copy (`go_ahead`, `:4923`; `hand_over`, `:4964`) applies only the bytes it showed.
 
 ### Order, failure and undo
 
-The conversion keeps its shape from before P1: `apply` (`one_row.rs:2406`), then `steps` (`:2433`), then the verify,
-and any error runs `undo` (`:2815`), with `Done` (`:2146`) recording what to put back.
+The conversion keeps its shape from before P1: `apply` (`one_row.rs:2563`), then `steps` (`:2592`), then the verify,
+and any error runs `undo` (`:2991`), with `Done` (`:2263`) recording what to put back.
 
 | # | Step (who) | On disk if it stops there | Undo |
 |---|---|---|---|
@@ -451,7 +451,7 @@ and any error runs `undo` (`:2815`), with `Done` (`:2146`) recording what to put
 | K1 | root's kept copy, then `root.json` (root) | a temporary file at most | remove them |
 | K2 | `/etc/roomler/one-row/<uid>/` per person, `record.json` last (root) | the uids before it, and one unfinished folder | remove them |
 | L | bootout by label of each loaded agent (root, `:4779`) | the job may still drain | bootstrap it back (D6) for every uid booted out |
-| L2 | `read` again, for each person L booted out (child, `:2317-2354`, #4097). The agent's graceful stop saves its config (`mark_clean_shutdown`), and in its first five minutes that save moves `last_run_unhealthy`. A save that moved only the agent's own run state (`config::RUN_STATE_KEYS`, `crates/agent-core/src/config.rs:2810`) is kept again in K2's order, `record.json` removed, the config's copy replaced, `record.json` written again last (`rekeep`, `one_row.rs:2705`), and C converts from it. Anything else that moved stops here: "this Mac changed after the plan was said" (`since_read`, `:2633`) | that uid's folder unfinished, or kept again | remove them |
+| L2 | `read` again, for each person L booted out (child, `:2317-2354`, #4097). The agent's graceful stop saves its config (`mark_clean_shutdown`), and in its first five minutes that save moves `last_run_unhealthy`. A save that moved only the agent's own run state (`config::RUN_STATE_KEYS`, `crates/agent-core/src/config.rs:2810`) is kept again in K2's order, `record.json` removed, the config's copy replaced, `record.json` written again last (`rekeep`, `one_row.rs:2877`), and C converts from it. Anything else that moved stops here: "this Mac changed after the plan was said" (`since_read`, `:2805`) | that uid's folder unfinished, or kept again | remove them |
 | W | root's file (root; `config::save` is atomic) | root's file, old or new | root's file back as a copy of its kept copy; if that write fails, no agent starts, and after S nothing else goes back (below) |
 | C | `convert` per person (child), on the bytes root kept last | that person's plist gone or not, the config old or new, each atomically | `put-back` for every person `convert` was started for, answered or not, unless their child refused before any change: exit 2, 3 or 4 (`before_any_change`, `:2607`), whose files stay as they are |
 | S, V | restart, verify (root) | the new files and the restarted daemon | everything above, the bootstraps last: the restart onto it (`:2768-2769`), then, once it has answered, the bootstraps |
@@ -518,7 +518,7 @@ and any error runs `undo` (`:2815`), with `Done` (`:2146`) recording what to put
 
 1. **Plan**: `revert_plan`, as above. Unfinished uid folders are removed, and the console person whose agent a Keep
    again booted out is named for step 6 (#4122, above).
-2. **The switch** that `bootstrap_after_revert` reads (`one_row.rs:3832`), before P1 from root's kept copy
+2. **The switch** that `bootstrap_after_revert` reads (`one_row.rs:4129`), before P1 from root's kept copy
    alone, comes from `root.json` when present, else from root's kept copy, else from root's live file. The last
    case is an older revert that put root's file back and stopped, so the live file holds the kept bytes.
 3. **Root's file** goes back as a copy of its kept bytes (temporary file, `fsync`, `rename`), checked against
@@ -534,16 +534,16 @@ and any error runs `undo` (`:2815`), with `Done` (`:2146`) recording what to put
 6. **Only after the restart answered**: the console person's bootstrap where `bootstrap_after_revert` says so,
    once the one-row daemon's screen worker has stopped, then `kickstart` without `-k` (#4092, `start_agent`, as in
    the undo above). That person is one given back with their plist, or one whose unfinished folder the plan named
-   (#4122), and either way only once (`revert`, `one_row.rs:4259-4263`). For either, `start_agent` reads
-   `launchctl print` again right before the bootstrap (#4227, `:3108-3115`): a job still loaded, as a run that
+   (#4122), and either way only once (`revert`, `one_row.rs:4562-4566`). For either, `start_agent` reads
+   `launchctl print` again right before the bootstrap (#4227, `:3296-3303`): a job still loaded, as a run that
    stopped after that person's Keep and before its bootout leaves it, or loaded since the plan (a login meanwhile),
    is not bootstrapped again, and the command says so in one line, `gui/<uid>/com.roomler.agent: already loaded,
-   so it is not bootstrapped again`, then kickstarts it without `-k` (`:4288-4295`). Before #4227 a person given
+   so it is not bootstrapped again`, then kickstarts it without `-k` (`:4591-4598`). Before #4227 a person given
    back was bootstrapped whatever launchd had: it refused a loaded job, the Mac host tried five times, and the
    command ended on `did not start` while their agent ran. The plan says it beforehand for a person given back
    whose job it reads loaded, that their LaunchAgent, already loaded, is started after the restart if it is not
-   running (`revert_plan`, `:3573-3577`), and `revert_digest` holds that read (`:2372-2374`). A restart that does
-   not answer loads neither, and names it in the undo's two lines (`:4273-4276`), its job read as the line is said,
+   running (`revert_plan`, `:3870-3874`), and `revert_digest` holds that read (`:2526-2528`). A restart that does
+   not answer loads neither, and names it in the undo's two lines (`:4576-4579`), its job read as the line is said,
    not taken from the plan (#4287): one loaded by then, still or by a login since the plan, is said to be loaded and
    not started here, with the kickstart that starts it, and never to load at the next login. Then the
    records of the people who succeeded go, then, if nobody failed, `root.json` and root's kept copy. Exit 1 if
@@ -575,7 +575,7 @@ restarts nothing: a revert that changes nothing has nothing to restart onto (`re
 `only_unread` branch, ruled 2026-11-19). A temporary file a power loss left directly under `/etc/roomler/one-row/`
 refuses a new conversion as a leftover, and `--revert` removes it and says so, as it does an unfinished uid folder.
 
-**An ephemeral root file refuses `--revert`** (#4312, `revert_main`, `one_row.rs:4423-4425`): the file the restart
+**An ephemeral root file refuses `--revert`** (#4312, `revert_main`, `one_row.rs:4726-4728`): the file the restart
 stops on, root's kept copy where there is one, else root's own, read as bytes. Its restart is a stop, on which an
 ephemeral row deletes itself, so the root half would come back on a dead token. The refusal comes after the plan
 is said and the `only_unread` exit, and before `--dry-run`'s stop and the question, so nothing has changed. Its
@@ -600,7 +600,7 @@ Root copies back only its own kept copy, so a revert of an older Mac writes noth
 | Question | Answer |
 |---|---|
 | Who takes it away | root boots the job out by label; the person's child removes `<P>` in `convert`, after checking its bytes |
-| Where its bytes are kept | `/etc/roomler/one-row/<uid>/com.roomler.agent.plist`, root's, 600, written by root from the child's `read`. It no longer moves into the person's folder, and root writes it with `write_root` (`one_row.rs:4949`) |
+| Where its bytes are kept | `/etc/roomler/one-row/<uid>/com.roomler.agent.plist`, root's, 600, written by root from the child's `read`. It no longer moves into the person's folder, and root writes it with `write_root` (`one_row.rs:5289`) |
 | Who puts it back | the person's child, in `put-back`: a temporary file in `<L>`, `fsync`, `rename`, the mode as above. It makes `<L>` 0755 as the person when missing, and refuses (exit 4) where `<L>` is not writable |
 | What `launchctl bootstrap` loads | the file at `<P>`, which launchd opens by path in every form, the person's own login included. No process of ours running as root opens it: `<P>` is only an argument, built by one function, `bootstrap_argv`. Who sends it is D6 |
 | Precedent | the package's login-item file writes are the person's (`as_person`, `postinstall:262-264`, `:391`); its bootstrap is root's, by path (`replace_launchd_service`, `postinstall:145-163`, called at `:445` and `:530`) |
@@ -630,7 +630,7 @@ folder is not theirs: before it starts the screen worker, not after five fast ex
   rename `<F>` to `<F>.made-by-root-<stamp>`, rename `<F>.new-<stamp>` to `<F>`. The old copies' bytes go to root as
   records, so nothing of `one-row`'s stays in the home. The root-made folder stays beside it, as a named leftover
   that the person cannot delete.
-- The supervisor's own `lstat` of the folder (`person_folder_not_theirs`, `macos_supervisor.rs:1299-1306`) moves into
+- The supervisor's own `lstat` of the folder (`person_folder_not_theirs`, `macos_supervisor.rs:1319-1326`) moves into
   the verb's checks, so root reads nothing in the home.
 - P2 replaces the printed line, not the give-up's cause text, and it ships behind a switch whose off state is today's
   give-up with the printed line (since #3846, the administrator's command). It needs supervisor wiring and lab cells
@@ -651,11 +651,11 @@ or removal is its own issue and pull request, designed there; P1 does not touch 
 | `scripts/install.sh:1115` | `as_root grep` of the console person's `config.toml` | read |
 | `postinstall:145-163`, `:445`, `:530` | root's `launchctl bootstrap gui/<uid> <P>`: launchd opens a path in the home | read by launchd (D6) |
 | `postinstall:287-290`, `:326` | root's tests and `stat` of the console home, its `Library` and `<L>` (the writes are the person's) | read |
-| `macos_supervisor.rs:1299-1306` | root's `lstat` of the console person's folder | read; P2 moves it into the child |
+| `macos_supervisor.rs:1319-1326` | root's `lstat` of the console person's folder | read; P2 moves it into the child |
 | `agents/roomlerd/src/files.rs:220-235` (`process_home`) | `BaseDirs`, from `$HOME`: typed as `sudo roomlerd run`, the daemon's active home is the caller's, not root's `/var/root` | read |
 | `agents/roomlerd/src/files.rs:5492-5502` (`default_download_dir`) | `UserDirs`, from `$HOME`: typed as `sudo roomlerd run`, it names the caller's `~/Downloads` as the folder a received file goes to | write |
 | `agents/roomlerd/src/recording/folder.rs:160-179` (`default_choice`) | `BaseDirs` and `UserDirs`, from `$HOME`: typed as `sudo roomlerd record` (a hidden command, `app.rs:528-529`), it names the caller's Movies folder and makes it when missing (`create_dir_all`, `:265`) | write |
-| `agents/roomler-cli/src/config.rs:87-100` (`default_config_path`) | `ProjectDirs`, from `$HOME`: `sudo roomler enroll`, `forward` and `socks5` without `--config` (and without `--daemon`) run as root and read AND SAVE the caller's tunnel config, `config.toml` in the tunnel CLI's own config folder in the caller's home (the roomler CLI's `default_config_path` defines that path, `agents/roomler-cli/src/config.rs:87-100`; `enroll`: `cli.rs:1236`; `forward` and `socks5` renew a token that is due, `cli.rs:926-928`, `:944-946`, through `save_renewed_token`, `credential.rs:135`, `config.rs:208`). Not established: whether that save leaves the person's file owned by root | write |
+| `agents/roomler-cli/src/config.rs:87-100` (`default_config_path`) | `ProjectDirs`, from `$HOME`: `sudo roomler enroll`, `forward` and `socks5` without `--config` (and without `--daemon`) run as root and read AND SAVE the caller's tunnel config, `config.toml` in the tunnel CLI's own config folder in the caller's home (the roomler CLI's `default_config_path` defines that path, `agents/roomler-cli/src/config.rs:87-100`; `enroll`: `cli.rs:1402`; `forward` and `socks5` renew a token that is due, `cli.rs:1092-1094`, `:1110-1112`, through `save_renewed_token`, `credential.rs:135`, `config.rs:208`). Not established: whether that save leaves the person's file owned by root | write |
 
 The source gate (`crates/agent-core/src/folder_gate.rs:279-345`) holds six of these reads as tracked by this FR on
 macOS builds: `process_home`, `default_download_dir`, `unix_lock_path`, `plist_path`, the `roomler` CLI's
@@ -752,7 +752,7 @@ The docs:
   what D8 decides.
 - `docs/installation.md`, where the give-up's line is described (`:3377-3468`): what D8 decides, in its place.
 - `docs/fr/FR-43-macos-single-enrollment.md`: the P3c row (`:76`) points here.
-- The module docs: `one_row.rs:3-90` (the step table) and `one_row_home.rs:3-70`.
+- The module docs: `one_row.rs:3-105` (the step table) and `one_row_home.rs:3-70`.
 - `docs/README.md`: the `installation.md` row names the rule.
 
 ## Acceptance criteria
@@ -803,7 +803,7 @@ recommends below; D8 stays open, with no recommendation. P1's root side (#4050) 
 - **D6. Who sends the bootstrap.** Recommended: the person's `launchctl`, through
   `launchctl asuser <uid> /usr/bin/sudo -n -u '#<uid>' -- /bin/launchctl bootstrap gui/<uid> <P>` (no payload crosses
   `sudo`), once C13 shows it loads the job. Until then P1 sends today's root form, `launchctl bootstrap gui/<uid> <P>`
-  (`bootstrap_argv`, `one_row.rs:1569`, the package's form): `<P>` is only an argument, and launchd opens it in both forms.
+  (`bootstrap_argv`, `one_row.rs:1675`, the package's form): `<P>` is only an argument, and launchd opens it in both forms.
   Switching is one function, `bootstrap_argv`.
 - **D7. A uid given to a new account.** Recommended: the account's UUID decides, and the name is for display.
   Fallback: the uid alone.

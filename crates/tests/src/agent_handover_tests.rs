@@ -32,6 +32,7 @@ use roomlerd::{config::AgentConfig, encode::EncoderPreference, signaling};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
+use tunnel_core::transport::webrtc_dc::Gather;
 
 use crate::agent_presence_tests::{enroll, open_agent_socket};
 use crate::fixtures::seed::SeededTenant;
@@ -220,9 +221,11 @@ fn spawn_adopting(
         );
         remote_cfg.adopt_local(&cfg);
         let _ = signaling::run(
+            // #4611 — every session peer this loop builds gathers on loopback.
             signaling::OrgCtx::primary(roomlerd::token_slot::TokenSlot::new(
                 cfg.agent_token.clone(),
-            )),
+            ))
+            .with_rc_gather(Gather::LoopbackOnly),
             roomlerd::delegate::Delegation::Off,
             cfg,
             EncoderPreference::Software,
@@ -231,7 +234,10 @@ fn spawn_adopting(
             view_tx,
             Default::default(),
             broker,
-            roomlerd::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            roomlerd::tunnel::client_mgr::TunnelClientHub::new_with(
+                "test".into(),
+                Gather::LoopbackOnly,
+            ),
             remote_cfg,
             roomlerd::rc_sessions::RcSessionRegistry::new(),
         )

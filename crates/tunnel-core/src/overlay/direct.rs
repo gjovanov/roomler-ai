@@ -683,11 +683,11 @@ fn is_cgnat(ip: Ipv4Addr) -> bool {
 /// NAT-traversal Phase A — opt-in gate for the **direct-to-public** carrier
 /// tier (`ROOMLERD_OVERLAY_PUBLIC_DIRECT` — see [`crate::env::node_env`]).
 /// **Default OFF** until field-proven, mirroring the QUIC gate's arc (CC8 in
-/// the NAT-traversal plan). Gates the whole tier: dialing a peer's public
-/// endpoint, AND the accept side (the runtime only wires the inbound-handshake
-/// receiver when this is on). The accept path doubles as a roaming fix for
-/// restarted same-LAN peers, but it rides this flag too so the fleet default
-/// stays byte-identical until the tier is field-proven per-host.
+/// the NAT-traversal plan). It gates dialing a peer's public endpoint; the
+/// accept side is not its alone. The runtime wires the inbound-handshake
+/// receiver when this or [`srflx_enabled`] is on, and srflx defaults on, so
+/// the accept path (also a roaming fix for restarted same-LAN peers) runs
+/// with this flag off.
 pub fn public_direct_enabled() -> bool {
     match crate::env::node_env("OVERLAY_PUBLIC_DIRECT") {
         Some(v) => {
@@ -2125,6 +2125,10 @@ mod tests {
     /// The connect()-trick resolves a plausible source IP for a routable dst on
     /// any platform (no packet is sent; we only read the bound local address).
     #[tokio::test]
+    #[cfg_attr(
+        windows,
+        ignore = "its subject, os_src_ip_for, binds the socket of its connect() trick on 0.0.0.0, which raises a firewall prompt on Windows (#4500)"
+    )]
     async fn os_src_ip_for_returns_a_source_on_a_routable_dst() {
         // 8.8.8.8 resolves via the default route on any host with networking;
         // loopback is the fallback that always works in a sandbox.

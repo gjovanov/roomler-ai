@@ -203,9 +203,9 @@ sequenceDiagram
 `PowerBrief { policy, on_ac?, held }`
 ([`models.rs:2314`](../crates/remote_control/src/models.rs#L2314)) rides the
 heartbeat as an optional `power`
-([`signaling.rs:719`](../crates/remote_control/src/signaling.rs#L719)). It is a
+([`signaling.rs:727`](../crates/remote_control/src/signaling.rs#L727)). It is a
 claim by the device, shown and never enforced on. The keeper publishes it before
-anything connects ([`app.rs:5115`](../agents/roomlerd/src/app.rs#L5115)) and
+anything connects ([`app.rs:5138`](../agents/roomlerd/src/app.rs#L5138)) and
 after every pass, with what it actually holds, not what it wanted
 ([`power.rs:371`](../agents/roomlerd/src/power.rs#L371)). A request the OS has
 not answered yet holds nothing (§1.1).
@@ -237,9 +237,9 @@ every live control connection its goodbye
 
 The connection's own arm sends the frame, says it has gone out, closes every
 WebRTC peer and tunnel peer, and closes the socket
-([`signaling.rs:2502`](../agents/roomlerd/src/signaling.rs#L2502)). Then the run
+([`signaling.rs:2643`](../agents/roomlerd/src/signaling.rs#L2643)). Then the run
 loop holds every new dial until the wake
-([`signaling.rs:1351`](../agents/roomlerd/src/signaling.rs#L1351),
+([`signaling.rs:1460`](../agents/roomlerd/src/signaling.rs#L1460),
 [`sleep_notice.rs:329`](../agents/roomlerd/src/sleep_notice.rs#L329)
 `hold_while_asleep`). A dial inside the window the OS gave the computer to go to
 sleep would say hello again and erase the reason.
@@ -247,13 +247,13 @@ sleep would say hello again and erase the reason.
 ### 3.3 The server
 
 - The fleet socket treats `rc:agent.sleeping` as the goodbye
-  ([`socket.rs:813`](../crates/modules/fleet/src/socket.rs#L813)). It records the
+  ([`socket.rs:886`](../crates/modules/fleet/src/socket.rs#L886)). It records the
   notice first, then leaves its loop, so the ordinary teardown runs at once: the
   hub unregistration, the `Offline` write, and the offline transition. Without
   the goodbye the device would read online until the receive deadline reaped a
   socket nobody answers.
 - `AgentDao::record_sleep`
-  ([`agent.rs:680`](../crates/services/src/dao/agent.rs#L680)) is keyed by the
+  ([`agent.rs:692`](../crates/services/src/dao/agent.rs#L692)) is keyed by the
   connection's `conn_id`, like `mark_offline_if_conn`: a displaced connection's
   late notice matches nothing, so it can never mark a reconnected device asleep.
 - The offline `device:presence` row carries `sleep`
@@ -261,7 +261,7 @@ sleep would say hello again and erase the reason.
   without one is byte-for-byte the old shape
   ([`presence.rs:190`](../crates/modules/fleet/src/presence.rs#L190)).
 - The next hello `$unset`s `sleep`
-  ([`agent.rs:668`](../crates/services/src/dao/agent.rs#L668)), and every reader
+  ([`agent.rs:680`](../crates/services/src/dao/agent.rs#L680)), and every reader
   goes through `SleepView::of`, which shows a notice only on a device that is not
   online ([`models.rs:2364`](../crates/remote_control/src/models.rs#L2364)). A
   read between the reconnect and that write never shows a stale "asleep".
@@ -271,7 +271,7 @@ sleep would say hello again and erase the reason.
 | surface | field | reads |
 |---|---|---|
 | `roomler status` | `power` ([`lib.rs:221`](../crates/localapi/src/lib.rs#L221)) | `policy on-ac, on mains — held awake`, `policy never — held awake for a live session`, or `policy never — free to sleep (a sleep reads "asleep" in the device lists)`. On a Mac a held line adds `; a closed lid still sleeps a Mac with no external display` ([`localclient.rs:2490`](../agents/roomler-cli/src/localclient.rs#L2490)) |
-| `roomler devices` | `asleep_since` | `◌ … asleep` instead of `offline` ([`localclient.rs:3517`](../agents/roomler-cli/src/localclient.rs#L3517)) |
+| `roomler devices` | `asleep_since` | `◌ … asleep` instead of `offline` ([`localclient.rs:3535`](../agents/roomler-cli/src/localclient.rs#L3535)) |
 | the dashboard's devices grid | `sleep { since, power }` ([`device.rs:123`](../crates/api/src/routes/device.rs#L123)) | an `asleep` chip with `mdi-sleep`; its title says since when, the posture, and how to keep the device reachable ([`devicePresence.ts:97`](../ui/src/utils/devicePresence.ts#L97) `sleepTitle`) |
 | the sidebar's device list | `presence` | a grey dot and a disabled row, the same as offline. It has no words, and nothing can connect to a sleeping device anyway; the grid says which it is |
 | the admin agent API | `power`, `sleep` ([`agent.rs:1400`](../crates/modules/fleet/src/agent.rs#L1400)) | the posture as last reported, and the notice on a device that is not online. ⚠️ The grid's route has `sleep` and no `power`, so a read of `power` belongs here |
@@ -345,7 +345,7 @@ shipped in `0.4.190`: an older agent says no goodbye, and an older CLI has no
 | `devices_tests` (`roomler-cli`), `devicePresence.spec.ts` (UI) | what `roomler devices`, `roomler status` and the dashboard print |
 | [`sleep_announce_tests.rs:104`](../crates/tests/src/sleep_announce_tests.rs#L104) | the server's half through the real socket: the goodbye ends the connection at once, the agent row, the grid and the presence event carry the reason, the next hello erases it |
 | [`sleep_announce_tests.rs:213`](../crates/tests/src/sleep_announce_tests.rs#L213) | only the connection that said hello can mark the device asleep |
-| [`sleep_announce_agent.rs:162`](../crates/tests/tests/sleep_announce_agent.rs#L162) | the agent's half: the real signalling loop says goodbye, does not redial during the sleep, comes back at the wake, and then reads plain offline after a stop. Its own test binary, because the announcement is process-wide |
+| [`sleep_announce_agent.rs:168`](../crates/tests/tests/sleep_announce_agent.rs#L168) | the agent's half: the real signalling loop says goodbye, does not redial during the sleep, comes back at the wake, and then reads plain offline after a stop. Its own test binary, because the announcement is process-wide |
 
 ### 3.8 Seen in the field
 
