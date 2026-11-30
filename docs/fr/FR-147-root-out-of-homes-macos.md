@@ -238,7 +238,7 @@ That section is `docs/installation.md:3329`; P1 adds one-row's row to it. The li
 
 An ephemeral row ([FR-51](../ephemeral-nodes.md)) is refused before anything changes (#4312, ruled 2026-11-23).
 One-row stops the half that holds it, the root half at its restart and a person's at the bootout, and on such a
-stop an ephemeral row deletes itself (`agents/roomlerd/src/app.rs:5983-6050`, by
+stop an ephemeral row deletes itself (`agents/roomlerd/src/app.rs:5992-6059`, by
 `updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:458-464`). One-row does not mark its own stops,
 as the updater's `update-attempt` marker does (#1683): a retired row stays offline for as long as the Mac stays
 one row, and the server's reaper deletes an offline ephemeral row however it stopped.
@@ -249,7 +249,7 @@ one row, and the server's reaper deletes an offline ephemeral row however it sto
 | A person's primary that the root half does not hold | move it, though it lives only with the half that enrolled it. Refused before #4312 too | the same |
 | The root half's primary | stop the daemon that holds it, at the restart and again at the undo's | `migrate` (`one_row.rs:2344-2346`), with `ephemeral_root` (`:1119`), once the plan has something to do. A Mac that is one row already restarts nothing and still reads "nothing to do" (`:2332-2340`) |
 | Root's file that `--revert` restarts onto | stop the daemon at that restart, whose stop reads root's file as it is by then, the one put back | `revert_main` (`one_row.rs:4465-4467`), with `ephemeral_revert` (`:4384`): root's kept copy where there is one, since it goes back first, else root's own file |
-| An `[[orgs]]` entry, a person's or the root's | nothing new | not refused. An entry has no `ephemeral` (`OrgEntry`, `crates/agent-core/src/config.rs:1997-2055`), an enrollment appended as one is built without it (`crates/agent-core/src/enrollment.rs:959-989`), and the stop deletes only the primary's row (`agents/roomlerd/src/app.rs:6031`) |
+| An `[[orgs]]` entry, a person's or the root's | nothing new | not refused. An entry has no `ephemeral` (`OrgEntry`, `crates/agent-core/src/config.rs:1997-2055`), an enrollment appended as one is built without it (`crates/agent-core/src/enrollment.rs:959-989`), and the stop deletes only the primary's row (`agents/roomlerd/src/app.rs:6040`) |
 
 Each comes before Keep, so no file is written and launchd is asked nothing, and `--dry-run` refuses the same way.
 A person's line comes from the pure `plan`, before the plan is said. The root half's comes after it, beside R1 to R5,
@@ -263,7 +263,7 @@ first because a live ephemeral row stays ephemeral when a standard token enrolls
 `one_row.rs:1115`; [`ephemeral-nodes.md`](../ephemeral-nodes.md#enrolling-again-over-an-existing-config-4331)). Until
 #4331 the way on was a new config, since a fold kept the old file's flag. The line before #4312 also offered
 "unenroll it first" and "enroll the root half there", and neither gets past it: no command takes an enrollment out
-of a file, the stop's self-unenroll leaves its file as it was (`agents/roomlerd/src/app.rs:6052-6055`), and an org
+of a file, the stop's self-unenroll leaves its file as it was (`agents/roomlerd/src/app.rs:6061-6064`), and an org
 the root half holds is refused too.
 
 | Case | The line, after `Error: ` (exit 1) |
@@ -301,7 +301,7 @@ root, as their `config.toml.prev`, and a load of the person's config restores it
 not load. Two changes close that, both inside this FR's rule: root does nothing inside a home.
 
 **The sweep.** The root daemon (macOS, euid 0, not a `--supervised` worker) starts one task beside the
-supervisor's (`agents/roomlerd/src/app.rs:5390`, aborted at teardown with the others, `:5954`), `sweep_at_start`
+supervisor's (`agents/roomlerd/src/app.rs:5398`, aborted at teardown with the others, `:5963`), `sweep_at_start`
 (`agents/roomlerd/src/one_row.rs:4988`). Once the daemon has run `CLEAN_RUN_THRESHOLD_SECS` (5 min, as
 the clean-run promotion does), it looks in its own tree: with no conversion's records (root's kept copy,
 `root.json`, a uid's folder) it stops there and says nothing. Otherwise it reads root's file, with no restore and
