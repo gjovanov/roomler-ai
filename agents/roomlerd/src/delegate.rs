@@ -6820,7 +6820,7 @@ mod one_row_attach_tests {
         use super::*;
         use crate::signaling::{self, OrgCtx};
         use futures::{SinkExt, StreamExt};
-        use roomler_ai_remote_control::signaling::LIMIT_NO_COMMON_CODEC;
+        use roomler_ai_remote_control::signaling::{LIMIT_NO_COMMON_CODEC, LIMIT_NO_REQUEST};
         use std::sync::atomic::AtomicBool;
         use std::time::Duration;
         use tokio::sync::mpsc;
@@ -6898,6 +6898,18 @@ mod one_row_attach_tests {
                     patience,
                 )
                 .await
+            }
+
+            /// #4690 — the root's refusal of an offer for a session it holds no
+            /// setup for.
+            async fn root_refused_unrequested(
+                &mut self,
+                session: ObjectId,
+                patience: Duration,
+            ) -> bool {
+                let hex = session.to_hex();
+                self.says(&["rc:terminate", hex.as_str(), LIMIT_NO_REQUEST], patience)
+                    .await
             }
         }
 
@@ -7090,8 +7102,9 @@ mod one_row_attach_tests {
 
         /// (d) A session whose offer the root took stays there: a worker that
         /// attaches after it is handed nothing of it, neither what follows
-        /// nor a second offer, which the root answers again. Moving a live
-        /// peer is out of scope.
+        /// nor a second offer, which the root answers again: its refusal, the
+        /// first one's having ended the session (#4690). Moving a live peer is
+        /// out of scope.
         #[test]
         fn a_one_row_session_whose_offer_the_root_took_never_crosses_after() {
             let probe = crate::encode::caps::loop_fixture();
@@ -7110,7 +7123,7 @@ mod one_row_attach_tests {
                 plane.send(ice_line(session)).await;
                 plane.send(offer_line(session)).await;
                 assert!(
-                    plane.root_served(session, PATIENCE).await,
+                    plane.root_refused_unrequested(session, PATIENCE).await,
                     "the second offer: the root's too"
                 );
                 let crossed = drained(&mut worker);

@@ -203,7 +203,7 @@ sequenceDiagram
 `PowerBrief { policy, on_ac?, held }`
 ([`models.rs:2314`](../crates/remote_control/src/models.rs#L2314)) rides the
 heartbeat as an optional `power`
-([`signaling.rs:719`](../crates/remote_control/src/signaling.rs#L719)). It is a
+([`signaling.rs:727`](../crates/remote_control/src/signaling.rs#L727)). It is a
 claim by the device, shown and never enforced on. The keeper publishes it before
 anything connects ([`app.rs:5130`](../agents/roomlerd/src/app.rs#L5130)) and
 after every pass, with what it actually holds, not what it wanted
@@ -237,9 +237,9 @@ every live control connection its goodbye
 
 The connection's own arm sends the frame, says it has gone out, closes every
 WebRTC peer and tunnel peer, and closes the socket
-([`signaling.rs:2578`](../agents/roomlerd/src/signaling.rs#L2578)). Then the run
+([`signaling.rs:2614`](../agents/roomlerd/src/signaling.rs#L2614)). Then the run
 loop holds every new dial until the wake
-([`signaling.rs:1390`](../agents/roomlerd/src/signaling.rs#L1390),
+([`signaling.rs:1439`](../agents/roomlerd/src/signaling.rs#L1439),
 [`sleep_notice.rs:329`](../agents/roomlerd/src/sleep_notice.rs#L329)
 `hold_while_asleep`). A dial inside the window the OS gave the computer to go to
 sleep would say hello again and erase the reason.

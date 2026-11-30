@@ -3006,8 +3006,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:7862`](../agents/roomlerd/src/signaling.rs#L7862)), built
-into the caps by one function ([`:7922`](../agents/roomlerd/src/signaling.rs#L7922)).
+`rc_*` floor ([`signaling.rs:7910`](../agents/roomlerd/src/signaling.rs#L7910)), built
+into the caps by one function ([`:7970`](../agents/roomlerd/src/signaling.rs#L7970)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
@@ -3980,7 +3980,7 @@ flowchart TD
 - **The recheck after a long control-socket outage waits too (#4245).** A
   daemon whose control socket comes back after an hour or more down checks for
   an update at once, for a push it may have missed while the socket was down
-  (`UPDATE_RECHECK_AFTER_DOWN`, `agents/roomlerd/src/signaling.rs:676`). That
+  (`UPDATE_RECHECK_AFTER_DOWN`, `agents/roomlerd/src/signaling.rs:679`). That
   check is the periodic one run early: the same gate, the same cooldown, and
   the same seven defers, so a recheck that defers spends one, and one at the
   cap installs anyway as the timer's would. Until #4245 it took the push's way
