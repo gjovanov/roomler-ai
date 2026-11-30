@@ -2955,7 +2955,7 @@ crates/
 
 A session is the only thing that can hold a mediasoup transport open in this subsystem; closing it tears down the routers and frees worker slots.
 
-A session also marks its viewer's connection in the socket table of the pod that holds that connection, from the `rc:session.request` or rejoin that binds it until it reaches `Closed` or that connection ends, and until that connection ends for a session a hub on another pod holds (`Hub::keep_mark`, `crates/modules/fleet/src/hub.rs:1587`; `crates/modules/remote/src/seat.rs`), so at `act` the socket budget never ends the page that drives a session ([real-time.md](real-time.md#a-persons-sockets-are-the-seats-of-their-pages-fr-162-p2)).
+A session also marks its viewer's connection in the socket table of the pod that holds that connection, from the `rc:session.request` or rejoin that binds it until it reaches `Closed` or that connection ends, and until that connection ends for a session a hub on another pod holds and for one a rejoin is answered `rc:session.detached` for (`Hub::keep_mark`, `crates/modules/fleet/src/hub.rs:1588`; `crates/modules/remote/src/seat.rs`), so at `act` the socket budget never ends the page that drives a session ([real-time.md](real-time.md#a-persons-sockets-are-the-seats-of-their-pages-fr-162-p2)). A mark kept when a frame is forwarded to another pod stays when that pod refuses the frame. A session kept for its device's claim keeps its mark until its viewer's connection ends or asks to replace it (`Hub::end_replaced`, `crates/modules/fleet/src/hub/hold.rs:290`). When the viewer's connection ends and its page dials again, the new connection carries the mark from its rejoin frame on.
 
 ## 10. Frontend additions
 

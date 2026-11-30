@@ -1581,10 +1581,22 @@ impl Hub {
     /// (`end_removed`), when that connection goes
     /// ([`Self::unregister_controller`]), and when a rejoin keeps the mark of
     /// the connection that rejoined in its place. A session that leaves this
-    /// hub for its device's claim keeps it: its viewer's page still shows it.
-    /// `false`, the mark dropped, when the session has ended or has another
-    /// controller.
+    /// hub for its device's claim keeps it: its viewer's page still shows it,
+    /// until that connection ends or asks to replace it
+    /// ([`Self::end_replaced`]). `false`, the mark dropped, when the session
+    /// has ended or has another controller.
     pub fn keep_mark(&self, session_id: ObjectId, tx: &ClientTx, mark: Mark) -> bool {
+        let mut mark = Some(mark);
+        // A mark not kept drops at the end of this function, with no lock held.
+        self.keep_marked(session_id, tx, &mut mark)
+    }
+
+    /// [`Self::keep_mark`], with the mark taken out of `mark` only when the
+    /// session keeps it: a mark it does not keep stays with the caller.
+    fn keep_marked(&self, session_id: ObjectId, tx: &ClientTx, mark: &mut Option<Mark>) -> bool {
+        if mark.is_none() {
+            return false;
+        }
         let Some(arc) = self
             .inner
             .sessions
@@ -1599,6 +1611,9 @@ impl Hub {
             if s.phase == SessionPhase::Closed || !viewer {
                 return false;
             }
+            let Some(mark) = mark.take() else {
+                return false;
+            };
             // Under the session's lock: an end reads the session closed under
             // it before it takes the mark out, so a mark kept here is one that
             // end finds.
@@ -3648,19 +3663,20 @@ impl Hub {
     }
 
     pub fn dispatch(&self, ctx: &DispatchCtx, msg: ClientMsg) -> Result<()> {
-        self.dispatch_marked(ctx, msg, None)
+        self.dispatch_marked(ctx, msg, &mut None)
     }
 
     /// FR-162 P2 — [`Self::dispatch`], with the mark the remote module set
     /// on the connection a controller's frame came on. The session a request
-    /// makes, or the live one it joins on the same connection, keeps it
-    /// ([`Self::keep_mark`]); any other frame, and a refused request, drop
-    /// it.
+    /// makes, or the live one it joins on the same connection, takes it out
+    /// of `mark` and keeps it ([`Self::keep_mark`]). Any other frame, and a
+    /// refused request, leave it with the caller, which holds it while it
+    /// asks another pod for the device.
     pub fn dispatch_marked(
         &self,
         ctx: &DispatchCtx,
         msg: ClientMsg,
-        mark: Option<Mark>,
+        mark: &mut Option<Mark>,
     ) -> Result<()> {
         match (ctx.role, msg) {
             (
@@ -3791,9 +3807,7 @@ impl Hub {
                     ctx.slot.clone(),
                     local_relay_answer,
                 )?;
-                if let Some(mark) = mark {
-                    self.keep_mark(session_id, &tx, mark);
-                }
+                self.keep_marked(session_id, &tx, mark);
                 Ok(())
             }
             (Role::Agent, ClientMsg::AgentLocalRelay { relay }) => {

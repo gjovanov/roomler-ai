@@ -39,6 +39,7 @@
 use bson::{DateTime, oid::ObjectId};
 use roomler_ai_mod_fleet::hub::RowEnd;
 use roomler_ai_remote_control::models::{EndReason, EndSource, RemoteSession, SessionPhase};
+use roomler_ai_remote_control::session::ClientTx;
 use roomler_ai_services::dao::remote_session::EndScope;
 use roomler_core::cluster::session_slots::SlotScope;
 use tracing::{info, warn};
@@ -200,11 +201,16 @@ pub async fn controller_end(
 ///
 /// Each one's slot is given back, and waited for, before the caller claims
 /// one. Nothing runs at window 0.
+///
+/// `tx` is the sender of the connection the request came on: a mark kept on
+/// it for the session `replaces` names goes with that session
+/// (`Hub::end_replaced`).
 pub async fn before_request(
     state: &RemoteState,
     user_id: ObjectId,
     agent_id: ObjectId,
     replaces: Option<ObjectId>,
+    tx: &ClientTx,
 ) {
     if !enabled(state) {
         return;
@@ -212,7 +218,7 @@ pub async fn before_request(
     let hub = &state.fleet.rc_hub;
     let mut leases = Vec::new();
     if let Some(old) = replaces {
-        match hub.end_replaced(old, user_id, agent_id) {
+        match hub.end_replaced(old, user_id, agent_id, tx) {
             Some(lease) => leases.extend(lease),
             // Held here, but not this person's on this device: left alone.
             None if hub.session_snapshot(old).is_some() => {}

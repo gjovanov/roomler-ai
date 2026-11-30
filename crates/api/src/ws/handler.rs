@@ -10,7 +10,8 @@ use axum::{
 use bson::oid::ObjectId;
 use futures::{Stream, StreamExt};
 use roomler_core::ws::budget::{
-    Admit, Ended, Permit, PersonPolicy, SEAT_ENDED_CODE, SEAT_ENDED_REASON, SEAT_ENDED_TYPE,
+    Admit, Ended, Permit, PersonPolicy, ReplacedLong, SEAT_ENDED_CODE, SEAT_ENDED_REASON,
+    SEAT_ENDED_TYPE,
 };
 use roomler_core::ws::writer::{self, Queued, WriteEnd, WsSender};
 use std::time::Duration;
@@ -374,8 +375,10 @@ async fn handle_socket(
 /// the end asks of its task. At the ceiling its seat ends and its page is
 /// told ([`Ended::Told`]). As a socket its page replaced, it is left
 /// `replaced_for` from then, and dropped with nothing written if the budget
-/// ends it there ([`Ended::Dropped`]). Never, for a socket the budget does
-/// not end: with no permit, and wherever a person's seats are only counted.
+/// ends it there ([`Ended::Dropped`]). A call or a session on it keeps it
+/// past that time, and the budget is asked again once none runs on it.
+/// Never, for a socket the budget does not end: with no permit, and wherever
+/// a person's seats are only counted.
 async fn seat_end(permit: Option<&Permit>, replaced_for: Duration) -> Ended {
     let Some(permit) = permit else {
         return std::future::pending().await;
@@ -383,9 +386,15 @@ async fn seat_end(permit: Option<&Permit>, replaced_for: Duration) -> Ended {
     let replaced_long = async {
         permit.replaced().await;
         tokio::time::sleep(replaced_for).await;
-        if !permit.replaced_long() {
-            // Counted, and it stays.
-            std::future::pending::<()>().await;
+        loop {
+            match permit.replaced_long() {
+                ReplacedLong::Ends => break,
+                // Counted, and it stays.
+                ReplacedLong::Stays => std::future::pending::<()>().await,
+                // A call or a session runs on it. Its time is up already, so
+                // it is asked again as soon as none does.
+                ReplacedLong::Carries => permit.unmarked().await,
+            }
         }
     };
     tokio::select! {
@@ -1128,7 +1137,7 @@ mod tests {
 
     // ── FR-162 P2: the socket budget's end of a person's socket ─────────
 
-    use roomler_core::ws::budget::{Level, SocketBudget};
+    use roomler_core::ws::budget::{Level, Marked, SocketBudget};
 
     impl Served {
         /// A healthy connection whose socket the budget ends when `seat`
@@ -1346,6 +1355,35 @@ mod tests {
         assert_eq!(ended, Ended::Dropped);
         assert!(started.elapsed() >= BOUND, "it had its time");
         assert!(stays(&newer, BOUND).await, "the page's newest socket stays");
+    }
+
+    /// A socket its page replaced, with a call or a session on it, hears no
+    /// end at its time. Once nothing runs on it, it is asked again and hears
+    /// an end that writes nothing.
+    #[tokio::test]
+    async fn a_replaced_socket_with_a_call_on_it_stays_past_its_time_and_ends_once_the_call_goes() {
+        let budget = SocketBudget::new(Level::Act);
+        let who = ObjectId::new();
+        let older = let_in(&budget, who, "page", 4);
+        older.connection("older");
+        let Marked::Carries(call) = budget.mark(who, "older") else {
+            panic!("the connection is held here");
+        };
+        let _newer = let_in(&budget, who, "page", 4);
+
+        let end = seat_end(Some(&older), BOUND);
+        tokio::pin!(end);
+        assert!(
+            timeout(BOUND * 3, &mut end).await.is_err(),
+            "a replaced socket with a call on it stays past its time"
+        );
+        assert!(!older.is_ended());
+        drop(call);
+        let ended = timeout(SLACK, &mut end)
+            .await
+            .expect("asked again once the call is gone");
+        assert_eq!(ended, Ended::Dropped);
+        assert!(older.is_ended());
     }
 
     /// Where a person's seats are only counted, a replaced socket past its

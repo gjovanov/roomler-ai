@@ -1149,7 +1149,7 @@ async fn open_session(
     if !state.fleet.rc_hub.is_agent_online(device) {
         if gate.is_ok() && forward(state, &hop, device, principal, actor).await {
             if let (Some(mark), Hop::Origin { connection_id, .. }) = (mark, &hop) {
-                crate::seat::keep_relayed(&state.rc_relay_marks, connection_id, mark);
+                crate::seat::keep_relayed(&state.rc_relay_marks, connection_id, tx, mark);
             }
             return None;
         }

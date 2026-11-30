@@ -1050,6 +1050,69 @@ async fn at_act_the_seat_in_a_call_is_never_the_one_told() {
         .expect("idle again, the seat open longest");
 }
 
+/// FR-162 P2 — a page in a call dials again with its own name, and its older
+/// socket stays open: the call is on that socket until the page takes it
+/// over, so at `act` it is not dropped when its time is up. After that time
+/// the older socket still answers, and the call is still on it.
+#[tokio::test]
+async fn at_act_a_replaced_socket_in_a_call_stays_past_its_time() {
+    let (app, seeded, _person, _ceiling) = seeded_person_at_act("sockreplcall").await;
+    let budget = &app.state.socket_budget;
+    budget.set_replaced_for(Duration::from_millis(300));
+    let (tid, room) = (seeded.tenant_id.clone(), seeded.rooms[0].id.clone());
+    let token = seeded.member.access_token.clone();
+    let (mut older, older_id) = open_page(&app, &token, Some(&page(1))).await;
+
+    let call = |action: &str| format!("/api/tenant/{tid}/room/{room}/call/{action}");
+    let started = app
+        .auth_post(&call("start"), &seeded.admin.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status().as_u16(), 200);
+    let joined = app
+        .auth_post(&call("join"), &token)
+        .json(&serde_json::json!({ "connection_id": older_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(joined.status().as_u16(), 200);
+    let join = serde_json::json!({ "type": "media:join", "data": { "room_id": room } });
+    send_frame(&mut older, join).await;
+    frame_where(&mut older, |f| f["type"] == "media:transport_created").await;
+
+    let (mut newer, _) = open_page(&app, &token, Some(&page(1))).await;
+    assert_eq!(
+        budget.seat_gauges().replaced,
+        1,
+        "the older socket is replaced"
+    );
+    // Three times past the replaced socket's time.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    send_frame(
+        &mut older,
+        serde_json::json!({ "type": "ping", "data": null }),
+    )
+    .await;
+    frame_where(&mut older, |f| f["type"] == "pong").await;
+    assert!(is_not_told(&mut newer).await);
+    assert_eq!(
+        crate::cluster_tests::conf(&app)
+            .room_manager
+            .get_connection_room(&older_id),
+        Some(ObjectId::parse_str(&room).unwrap()),
+        "the call is still on the older socket"
+    );
+    let now = budget.gauges(Role::Person);
+    assert_eq!((now.sockets, now.ended_total), (2, 0), "{now:?}");
+    let seats = budget.seat_gauges();
+    assert_eq!(
+        (seats.seats, seats.replaced, seats.replaced_late_total),
+        (1, 1, 0),
+        "{seats:?}"
+    );
+}
+
 /// FR-162 AC6 — a real remote-control session: at `act`, a person at the
 /// ceiling whose page open longest has a session (`rc:session.request`)
 /// opens one page more, and the seat told is the idle one open longest

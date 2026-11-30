@@ -515,18 +515,6 @@ impl AppState {
     }
 }
 
-/// Phase A-1 graceful shutdown (SIGTERM/CTRL-C): make this pod's death
-/// honest BEFORE the process exits, so a roll never strands
-/// `agents.status = 'Online'` rows + stale presence claims (the
-/// green-but-dead badge class). Budget: well under the ~3 s drain window
-/// `main.rs` allows.
-///
-/// Mechanics: fire every registered agent's displacement-cancel notify —
-/// each read loop exits within milliseconds and runs its OWN teardown
-/// (identity-gated unregister, mark-offline, presence compare-DEL); the
-/// bulk writes below are belt-and-braces for sockets that don't finish
-/// in time. Agents see a plain socket close (never a Goodbye — those are
-/// fatal client-side) and reconnect with backoff through the LB.
 /// FR-162 — the pod's socket table, at the level its setting asks, `act`
 /// included. P1: a device's waiting socket hears its end and closes. P2: a
 /// person's seat that carries a call or a remote-control session is never
@@ -540,6 +528,18 @@ fn socket_budget(setting: &str) -> roomler_core::ws::budget::SocketBudget {
     )
 }
 
+/// Phase A-1 graceful shutdown (SIGTERM/CTRL-C): make this pod's death
+/// honest BEFORE the process exits, so a roll never strands
+/// `agents.status = 'Online'` rows + stale presence claims (the
+/// green-but-dead badge class). Budget: well under the ~3 s drain window
+/// `main.rs` allows.
+///
+/// Mechanics: fire every registered agent's displacement-cancel notify —
+/// each read loop exits within milliseconds and runs its OWN teardown
+/// (identity-gated unregister, mark-offline, presence compare-DEL); the
+/// bulk writes below are belt-and-braces for sockets that don't finish
+/// in time. Agents see a plain socket close (never a Goodbye — those are
+/// fatal client-side) and reconnect with backoff through the LB.
 pub async fn shutdown_cleanup(state: &AppState) {
     // FR-69 P4/P5a/P7b — the modules release what they own, in reverse
     // composition order: network its tunnel-session and derp-registration

@@ -235,7 +235,8 @@ pub fn wire_rc_relay(state: &RemoteState) {
                     agent_id, replaces, ..
                 } = &frame
                 {
-                    crate::row_end::before_request(&state, user_id, *agent_id, *replaces).await;
+                    crate::row_end::before_request(&state, user_id, *agent_id, *replaces, &tx)
+                        .await;
                 }
                 // FR-115 P3b — this pod owns the device, so the org's slot is
                 // claimed here, exactly as the local path claims it.
@@ -873,14 +874,15 @@ where
 /// costs the deadline once, and its route is forgotten.
 ///
 /// FR-162 P2 — `mark` is the one a request set on `conn`'s seat
-/// (`crate::seat`): the session the hub makes keeps it.
+/// (`crate::seat`): the session the hub makes takes it out and keeps it. A
+/// request the hub refuses leaves it with the caller.
 pub async fn dispatch(
     state: &RemoteState,
     ctx: &DispatchCtx,
     msg: ClientMsg,
     text: &str,
     conn: &str,
-    mark: Option<Mark>,
+    mark: &mut Option<Mark>,
 ) -> roomler_ai_remote_control::Result<()> {
     let hub = &state.fleet.rc_hub;
     let not_held_here = matches!(

@@ -34,6 +34,13 @@
 //!
 //! With the window at 0 the rejoin is dropped unanswered, as a server before
 //! FR-138 drops it. No page sends one then: none was told `resume_secs`.
+//!
+//! FR-162 P2 — the rejoin marks its connection's seat (`crate::seat`). A
+//! session bound here keeps the mark with it (`Hub::keep_mark`). A session
+//! relayed to another pod, and one the viewer is answered
+//! `rc:session.detached` for, leave it with the connection until its socket
+//! ends (`crate::seat::keep_relayed`). An answer that ends the session keeps
+//! none.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -47,6 +54,7 @@ use roomler_ai_remote_control::models::{
 use roomler_ai_remote_control::session::ClientTx;
 use roomler_ai_remote_control::signaling::{ClientMsg, ServerMsg};
 use roomler_ai_services::dao::base::DaoError;
+use roomler_core::ws::budget::Mark;
 use tracing::{debug, info, warn};
 
 use crate::RemoteState;
@@ -212,6 +220,25 @@ fn until(session_id: ObjectId, by: DateTime, now: DateTime) -> ServerMsg {
     }
 }
 
+/// FR-162 P2 — the rejoin's mark stays with the viewer's connection until
+/// its socket ends (`crate::seat::keep_relayed`): no hub here keeps it, as
+/// the session is bound on another pod or held for its device's claim.
+fn keep_held(state: &RemoteState, v: &Viewer<'_>, mark: Option<Mark>) {
+    if let Some(mark) = mark {
+        crate::seat::keep_relayed(&state.rc_relay_marks, v.connection_id, v.tx, mark);
+    }
+}
+
+/// Answer `msg` to the viewer, with the rejoin's mark kept while the answer
+/// says the session is held for it (`rc:session.detached`: ask again,
+/// [`keep_held`]). Any other answer drops the mark.
+fn answer_held(state: &RemoteState, v: &Viewer<'_>, mark: Option<Mark>, msg: ServerMsg) {
+    if matches!(msg, ServerMsg::SessionDetached { .. }) {
+        keep_held(state, v, mark);
+    }
+    let _ = v.tx.try_send(msg);
+}
+
 /// Answer one `rc:session.rejoin` (the table above).
 pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
     let window =
@@ -267,7 +294,7 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
                 let by = p
                     .held_until
                     .unwrap_or_else(|| after(DateTime::now(), window));
-                answer(detached(session_id, by));
+                answer_held(state, &v, mark, detached(session_id, by));
                 return;
             }
         }
@@ -286,6 +313,7 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
         }
         Err(e) => {
             warn!(session = %session_id.to_hex(), %e, "rc:session.rejoin: the row could not be read; ask again");
+            keep_held(state, &v, mark);
             answer(detached(session_id, after(DateTime::now(), window)));
             return;
         }
@@ -306,7 +334,7 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
         {
             return;
         }
-        answer(until(session_id, by, DateTime::now()));
+        answer_held(state, &v, mark, until(session_id, by, DateTime::now()));
         return;
     }
     // Live in the hub of the pod that holds the device's socket: bound there,
@@ -321,9 +349,7 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
             None => return,
             Some(true) => {
                 if relay(state, &v, &owner, session_id).await {
-                    if let Some(mark) = mark {
-                        crate::seat::keep_relayed(&state.rc_relay_marks, v.connection_id, mark);
-                    }
+                    keep_held(state, &v, mark);
                     state.rejoin_gates.forget(session_id, v.user_id);
                     return;
                 }
@@ -338,7 +364,7 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
     // In no hub yet: the device's claim is not answered, or the pod that held
     // it died without a word. The viewer may ask again until it would end.
     let by = wait_until(state, &row, window).await;
-    answer(until(session_id, by, DateTime::now()));
+    answer_held(state, &v, mark, until(session_id, by, DateTime::now()));
 }
 
 /// The gate a request runs, for the viewer of a session no hub on this pod

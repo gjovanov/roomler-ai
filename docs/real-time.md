@@ -1755,7 +1755,7 @@ table. It is not the seat a connection holds in a call's media
 stateDiagram-v2
     [*] --> seated: a page's dial, or a dial that names no page
     seated --> replaced: its page dials again
-    replaced --> [*]: its task ends, or at act it is dropped once its time is up
+    replaced --> [*]: its task ends, or at act it is dropped once its time is up and nothing runs on it
     seated --> carrying: a call or a remote-control session marks one of its connections
     carrying --> seated: its last mark drops
     carrying --> [*]: its task ends
@@ -1770,6 +1770,13 @@ stateDiagram-v2
   keeps sixteen of them (`REPLACED_KEPT`, `:172`). Past either, `act` drops the socket
   with nothing written, as it drops a device's (`seat_end`,
   `crates/api/src/ws/handler.rs:379`).
+  A replaced socket that carries a call or a session is not ended by its time or by the
+  count of kept sockets: a page that has dialed again has its call on the older socket
+  until it takes it over. Past its time, its task asks the table again as soon as nothing
+  runs on it, and `act` drops it then (`Permit::unmarked`,
+  `crates/core/src/ws/budget.rs:1399`). Past the count, the oldest replaced socket with
+  nothing on it is the one dropped, and none is while each carries one
+  (`admit_person`, `:824`).
 - **The ceiling is a number of seats** (`ROOMLER__WS__SOCKET_BUDGET_PERSON`, unset by
   default and never under 8: `person_seats_at_most`,
   `crates/config/src/settings.rs:1780`). With no number, nothing is held against one.
@@ -1809,14 +1816,22 @@ stateDiagram-v2
 | Work on the seat | Where its mark is set | Who keeps it | What drops it |
 |---|---|---|---|
 | a call | `media:join`, after `admit_join` and before placement (`crates/modules/conference/src/ws_media.rs:180`); kept once the join took (`:216`) | the conference module, one for each connection in a call (`call_marks`, `crates/modules/conference/src/lib.rs:96`) | the connection's `media:leave` of that room (`ws_media.rs:241`), its socket's close (`on_closed`, `:86`), a later join of it that took |
-| a remote-control session this pod's hub holds | `rc:session.request` (`crates/modules/remote/src/controller.rs:186`), `rc:session.rejoin` (`crates/modules/remote/src/rejoin.rs:231`), an external-access session (`crates/modules/remote/src/extauth.rs:1140`) | the hub, beside the session, while that connection is its viewer (`Hub::keep_mark`, `crates/modules/fleet/src/hub.rs:1587`, from `dispatch_marked`, `:3659`) | the session's end (`end_removed`, `:2815`), its viewer's socket's end (`unregister_controller`, `:1560`), a rejoin on another connection |
-| a remote-control session a hub on another pod holds | the same frames; a request's mark is taken again as it is relayed (`controller.rs:329`) | the remote module, one for each connection (`rc_relay_marks`, `crates/modules/remote/src/lib.rs:116`), kept once the frame was relayed (`controller.rs:356`, `rejoin.rs:325`, `extauth.rs:1152`, over `keep_relayed`, `crates/modules/remote/src/seat.rs:50`) | the connection's end (`forward_conn_closed`, `crates/modules/remote/src/relay.rs:537`) |
+| a remote-control session this pod's hub holds | `rc:session.request` (`crates/modules/remote/src/controller.rs:188`), `rc:session.rejoin` (`crates/modules/remote/src/rejoin.rs:258`), an external-access session (`crates/modules/remote/src/extauth.rs:1140`) | the hub, beside the session, while that connection is its viewer (`Hub::keep_mark`, `crates/modules/fleet/src/hub.rs:1588`, from `dispatch_marked`, `:3675`), also once the session leaves the hub for its device's claim | the session's end (`end_removed`, `:2830`), its viewer's socket's end (`unregister_controller`, `:1560`), a rejoin on another connection, a request on the same connection that replaces a session kept for its device's claim (`Hub::end_replaced`, `crates/modules/fleet/src/hub/hold.rs:290`) |
+| a remote-control session a hub on another pod holds | the same frames; a request holds its one mark through the probe and the relay (`controller.rs:289`, `relay::dispatch`, `crates/modules/remote/src/relay.rs:879`) | the remote module, one for each connection, beside its sender (`rc_relay_marks`, `crates/modules/remote/src/lib.rs:116`), kept once the frame was relayed, and when no answer came back from the owner (`controller.rs:355`, `:390`, `rejoin.rs:352`, `extauth.rs:1152`, over `keep_relayed`, `crates/modules/remote/src/seat.rs:55`) | the connection's end (`forward_conn_closed`, `crates/modules/remote/src/relay.rs:538`), or the next end of any connection once its sender has closed (`connection_closed`, `seat.rs:67`) |
+| a remote-control session held for its device's claim, while a rejoin is answered `rc:session.detached` | `rc:session.rejoin` (`rejoin.rs:258`) | the remote module, as above, for as long as the answer says the session is held (`answer_held`, `crates/modules/remote/src/rejoin.rs:235`) | as above |
 
 A session a hub on another pod holds keeps its page's seat marked until that page's
 connection ends, as the session's end is that pod's to see: the seat may stay busy after
-the session, and is never told while the session lives.
+the session, and is never told while the session lives. So does a rejoin answered
+`rc:session.detached`, while the session waits for its device's claim. A mark kept when a
+frame is forwarded stays when the owner refuses the frame, as that refusal comes back over
+the relay later. A request's mark is kept as well when no answer came back from the owner,
+or Redis failed the publish: the owner may have made the session for this connection. A
+session kept for its device's claim keeps its mark until its viewer's connection ends or
+asks to replace it. When a viewer's connection ends and its page dials again, the new
+connection carries the mark from its rejoin frame on, on whichever pod holds the session.
 
-Seventeen integration cells hold it against a real pod (`crates/tests/src/socket_budget_tests.rs`).
+Eighteen integration cells hold it against a real pod (`crates/tests/src/socket_budget_tests.rs`).
 Five of them open real sockets of the four roles:
 `a_devices_socket_waits_until_its_hello_and_leaves_the_table_with_its_task`,
 `a_persons_a_tunnel_clients_and_the_relays_sockets_are_counted_at_work`,
@@ -1828,21 +1843,24 @@ with nothing written to it, the newest stays, and a hello on it registers. The f
 upgrade in front of its database write (`rc.token_exp_stamp_pause`, which no deployment
 sets): the oldest is dropped, and its place given back, while that write is still out.
 
-Eight more go through a person's real upgrade (FR-162 P2).
+Nine more go through a person's real upgrade (FR-162 P2).
 `a_persons_sockets_are_counted_by_their_pages_seats` and
 `with_no_number_a_persons_seats_are_counted_at_act_and_none_ends` hold what a pod does
 with no number for a person, as a deployment runs by default: at `act` too, every seat
 is counted and none ends. Four hold `act` with a number: one page more than the ceiling
 is let in and the idle seat open longest reads the line and the close frame, a page at the
 ceiling dials again and no other page ends, a dial that names no page is answered 429 at
-the ceiling, and with a mark on every seat the newest page is the one told. The last two
-hold the modules' marks through their real frames:
+the ceiling, and with a mark on every seat the newest page is the one told. Two hold the
+modules' marks through their real frames:
 `at_act_the_seat_in_a_call_is_never_the_one_told` joins a call with `media:join` on the
 seat open longest, and
 `at_act_the_seat_with_a_remote_control_session_is_never_the_one_told` opens a session on
 an enrolled device with `rc:session.request` there. In each, one page more tells the idle
 seat after it and never that one, and once the call is left or the session is ended, that
-seat is the one told.
+seat is the one told. The ninth, `at_act_a_replaced_socket_in_a_call_stays_past_its_time`,
+joins a call on a page that then dials again with its own name while its older socket stays
+open: past the replaced socket's time, that socket still answers and the call is still on
+it.
 
 Six unit tests drive the hello wait under a budget on a loopback socket
 (`budgeted_hello_on_loopback`, `crates/modules/fleet/src/socket.rs:3048`): the oldest
@@ -1853,26 +1871,35 @@ budget's, and such a frame on a socket that is not ended is its caller's. Two mo
 the upgrade's wait: the end is heard while the work is out and the work goes on, and a
 socket that is already ended starts none.
 
-Eight unit tests hold the end of a person's socket by the budget (`serve`,
+Nine unit tests hold the end of a person's socket by the budget (`serve`,
 `crates/api/src/ws/handler.rs:447`, and `seat_end`, `:379`). A told page reads what its
 connection had queued, then the line and the close frame, and its own close ends the
 socket. A page that does not answer is dropped at the bound, the writer's end ends that
 wait at once, and a dropped socket is written nothing. The seat's end is heard as told at
 the ceiling and as dropped for a replaced socket past its time, and it is never heard
-where seats are only counted, or by a socket with no permit. A ninth test reads the page's
+where seats are only counted, or by a socket with no permit. A replaced socket with a call
+on it stays past its time, and is dropped once the call goes. A tenth test reads the page's
 store (`ui/src/stores/ws.ts:26`, `:27`) and holds its line and its close code to the
 constants this server writes.
 
-The owners of the marks hold them in unit tests. The hub's four
-(`crates/modules/fleet/src/hub/hold.rs:972`, `:1003`, `:1043`, `:1078`): a requested
-session keeps its viewer's mark until it ends; the session's end, its viewer's socket's
-end and its device's socket's end each take it, a duplicate request that joins the live
-session leaves one mark, and a refused request keeps none; a rejoin moves the mark to the
-connection that rejoined; and a session kept for its device's claim keeps it. The remote
-module's two (`crates/modules/remote/src/seat.rs:81`, `:103`): a seat the budget ended
-first takes no session and a live one is marked, and a relayed session's mark is kept
-until its connection ends. The pod's table ends a person's idle seat at `act` and none at
+The owners of the marks hold them in unit tests. The hub's six
+(`crates/modules/fleet/src/hub/hold.rs:990`, `:1021`, `:1061`, `:1096`, `:1123`, `:1162`):
+a requested session keeps its viewer's mark until it ends; the session's end, its viewer's
+socket's end and its device's socket's end each take it, a duplicate request that joins
+the live session leaves one mark, and a refused request keeps none; a rejoin moves the
+mark to the connection that rejoined; a session kept for its device's claim keeps it, a
+request on the same connection that replaces it takes it, and one on another connection
+leaves it; and a request the hub refuses leaves its mark with the caller, while a session
+that keeps it takes it out. The remote module's three
+(`crates/modules/remote/src/seat.rs:112`, `:134`, `:160`): a seat the budget ended first
+takes no session and a live one is marked, a relayed session's mark is kept until its
+connection ends, and a mark kept after its connection's close goes at the next close,
+while a keep for a connection whose sender has closed keeps nothing. The pod's table ends
+a person's idle seat at `act` and none at
 `shadow` (`at_act_the_pods_table_ends_a_persons_idle_seat_at_the_ceiling`,
 `crates/api/src/state.rs:619`), and the table's own test holds the same with the hour's
 `seats.level` (`a_persons_seats_go_as_far_as_the_tables_level_and_the_hour_says_it`,
 `crates/core/src/ws/budget.rs:2353`).
+The table keeps a replaced socket that carries a call past its time and past the count of
+kept sockets, wakes its task when its last mark drops, and ends it then
+(`crates/core/src/ws/budget.rs:2161`, `:2195`, `:2230`, `:2251`).

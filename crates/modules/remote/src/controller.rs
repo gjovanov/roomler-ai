@@ -180,7 +180,9 @@ pub async fn dispatch_controller_rc(
     // FR-162 P2 — a request marks its connection's seat before anything of it
     // is done, and the session it makes keeps the mark (`crate::seat`). On a
     // connection the budget ended first nothing is done and nothing answered:
-    // its socket is closing.
+    // its socket is closing. Until a session keeps it, the mark is held here,
+    // through the probe and the relay below, and a refusal drops it as this
+    // function returns.
     let mut mark = None;
     if is_session_request {
         match crate::seat::take(&state.core.socket_budget, user_id, connection_id) {
@@ -212,7 +214,8 @@ pub async fn dispatch_controller_rc(
         ClientMsg::SessionRequest {
             agent_id, replaces, ..
         } => {
-            crate::row_end::before_request(state, user_id, *agent_id, *replaces).await;
+            crate::row_end::before_request(state, user_id, *agent_id, *replaces, controller_tx)
+                .await;
         }
         ClientMsg::Terminate {
             session_id, reason, ..
@@ -282,7 +285,8 @@ pub async fn dispatch_controller_rc(
     };
     // …and so does the cross-pod relay, for the same reason.
     let relay_tenant_name = tenant_name;
-    let dispatched = crate::relay::dispatch(state, &ctx, parsed, text, connection_id, mark).await;
+    let dispatched =
+        crate::relay::dispatch(state, &ctx, parsed, text, connection_id, &mut mark).await;
     // FR-115 P3b — a slot the hub did not take (it refused, or coalesced the
     // request into a session that already exists) goes back now.
     if let Some(lease) = &slot {
@@ -322,14 +326,9 @@ pub async fn dispatch_controller_rc(
             // No nudge on the relay path - an idle-nudge racing the
             // relayed create would tear the session it just built.
             if let Ok(frame_val) = serde_json::from_str::<serde_json::Value>(text) {
-                // FR-162 P2 — the session is made on that pod: this
-                // connection's seat is marked first, and keeps the mark until
-                // its socket ends (`crate::seat`).
-                let mark =
-                    match crate::seat::take(&state.core.socket_budget, user_id, connection_id) {
-                        crate::seat::Seat::Busy(m) => m,
-                        crate::seat::Seat::Ended => return true,
-                    };
+                // FR-162 P2 — the session is made on that pod: the mark this
+                // request set is kept for the connection until its socket
+                // ends (`crate::seat`).
                 match crate::relay::relay_rc_frame(
                     state,
                     &owner_pod,
@@ -352,8 +351,13 @@ pub async fn dispatch_controller_rc(
                 .await
                 {
                     Ok(None) => {
-                        if let Some(mark) = mark {
-                            crate::seat::keep_relayed(&state.rc_relay_marks, connection_id, mark);
+                        if let Some(mark) = mark.take() {
+                            crate::seat::keep_relayed(
+                                &state.rc_relay_marks,
+                                connection_id,
+                                controller_tx,
+                                mark,
+                            );
                         }
                         info!(
                             %user_id,
@@ -375,7 +379,22 @@ pub async fn dispatch_controller_rc(
                         });
                         return true;
                     }
-                    Err(_) => { /* relay unavailable - PR-1 path below */ }
+                    Err(failed) => {
+                        // Relay unavailable - PR-1 path below. FR-162 P2 —
+                        // with no answer from the owner, or a publish Redis
+                        // failed, the owner may have made the session for
+                        // this connection: the mark stays with it.
+                        if failed != crate::relay::RelayFailed::NotSent
+                            && let Some(mark) = mark.take()
+                        {
+                            crate::seat::keep_relayed(
+                                &state.rc_relay_marks,
+                                connection_id,
+                                controller_tx,
+                                mark,
+                            );
+                        }
+                    }
                 }
             }
             // PR-1 direction rule: only a correctly-keyed conn that is
