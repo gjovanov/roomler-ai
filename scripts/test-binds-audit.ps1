@@ -18,9 +18,15 @@
             grows the Security log so a long run cannot overwrite its start,
             and notes the time. Then it binds two canaries of its own, UDP on
             0.0.0.0 and on 127.0.0.1, which the report must find.
-    report  Reads every bind (event 5158) and every listen (event 5154) since
-            `arm`. It first proves the audit saw the canaries; otherwise the
-            run measured nothing and the report fails. Then it lists, for each
+    report  Binds an end canary of its own, UDP on 127.0.0.1, after the tests.
+            Then it reads every bind (event 5158) and every listen (event
+            5154) since `arm`, again each second until the log holds the end
+            canary (60 s at most), and once more 2 s after that, and reports
+            from that last read. The log holds an event a moment after the
+            bind: #4550's first run read it a second after a test's two binds
+            on 0.0.0.0, and neither was in it. The report first proves the audit
+            saw all three canaries; otherwise the run measured nothing, or
+            nothing to its end, and the report fails. Then it lists, for each
             -Image pattern, what the matching processes bound, and fails on a
             UDP bind or a TCP listen whose address is not 127.0.0.0/8 or ::1.
 
@@ -50,8 +56,10 @@ param(
     [string[]]$Image = @(),
     [string]$State = '',
     # `report` only: read the events from this JSON file (the objects
-    # Read-Fields makes) instead of the Security log. How the report's own
-    # cases are tested, on any machine: scripts/test-binds-audit-test.ps1.
+    # Read-Fields makes) instead of the Security log, with the end canary
+    # that the state names (`end`, `endPid`) in place of one bound here. How
+    # the report's own cases are tested, on any machine, with no socket:
+    # scripts/test-binds-audit-test.ps1.
     [string]$Events = '',
     [switch]$OnThisMachine
 )
@@ -138,22 +146,60 @@ if ($Mode -eq 'arm') {
 if (-not (Test-Path $State)) { throw "no state at ${State}: run 'arm' first" }
 $canary = Get-Content -Raw -Path $State | ConvertFrom-Json
 $start = [DateTime]::new([long]$canary.ticks, [DateTimeKind]::Utc)
+
+# How many times the events read hold a canary's UDP bind.
+function Get-CanaryHits($Seen, [int]$ProcessId, [int]$Port, [string]$Address) {
+    return @($Seen | Where-Object { $_.Pid -eq $ProcessId -and $_.Id -eq 5158 -and $_.Protocol -eq 17 -and $_.Port -eq $Port -and $_.Address -eq $Address }).Count
+}
+
 if ($Events) {
     $seen = @(Get-Content -Raw -Path $Events | ConvertFrom-Json)
+    if (-not $canary.PSObject.Properties['end'] -or -not $canary.PSObject.Properties['endPid']) {
+        throw "the state at $State names no end canary: a made-up run gives its port as 'end' and its pid as 'endPid'"
+    }
+    $endPid = [int]$canary.endPid
+    $endPort = [int]$canary.end
+    $where = 'The events file'
 } else {
     $filter = @{ LogName = 'Security'; Id = @(5154, 5158); StartTime = $start.ToLocalTime() }
-    $seen = @(Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue | ForEach-Object { Read-Fields $_ })
+    # The end canary (#4550). The tests' last bind came before this one, so a
+    # log that holds this one holds theirs too, as long as the events reach it
+    # in order. The second read, 2 s later, is the margin for two writers
+    # that do not.
+    $endSock = [System.Net.Sockets.UdpClient]::new([System.Net.IPEndPoint]::new([System.Net.IPAddress]::Loopback, 0))
+    $endPid = $PID
+    $endPort = $endSock.Client.LocalEndPoint.Port
+    $endSock.Dispose()
+    $waitS = 60
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $seen = @(Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue | ForEach-Object { Read-Fields $_ })
+        if ((Get-CanaryHits $seen $endPid $endPort '127.0.0.1') -ge 1) {
+            Write-Host ("the end canary, UDP 127.0.0.1:{0}, was in the log after {1:N1} s; reading it once more in 2 s" -f $endPort, $clock.Elapsed.TotalSeconds)
+            Start-Sleep -Seconds 2
+            $seen = @(Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue | ForEach-Object { Read-Fields $_ })
+            break
+        }
+        if ($clock.Elapsed.TotalSeconds -ge $waitS) { break }
+        Start-Sleep -Seconds 1
+    }
+    $where = "After waiting {0:N0} s, the Security log" -f $clock.Elapsed.TotalSeconds
 }
 Write-Host "read $($seen.Count) bind and listen events since $($start.ToString('o'))"
 
-$sawAny = @($seen | Where-Object { $_.Pid -eq $canary.pid -and $_.Id -eq 5158 -and $_.Protocol -eq 17 -and $_.Port -eq $canary.any -and $_.Address -eq '0.0.0.0' }).Count
-$sawLoop = @($seen | Where-Object { $_.Pid -eq $canary.pid -and $_.Id -eq 5158 -and $_.Protocol -eq 17 -and $_.Port -eq $canary.loopback -and $_.Address -eq '127.0.0.1' }).Count
+$sawAny = Get-CanaryHits $seen $canary.pid $canary.any '0.0.0.0'
+$sawLoop = Get-CanaryHits $seen $canary.pid $canary.loopback '127.0.0.1'
 if ($sawAny -lt 1 -or $sawLoop -lt 1) {
     Write-Summary "### Bind audit (#4500): measured nothing"
     Write-Summary "The audit did not record its own canaries (0.0.0.0: $sawAny, 127.0.0.1: $sawLoop), so it cannot tell a clean run from a run it did not see."
     exit 2
 }
-Write-Host "canaries seen: UDP 0.0.0.0:$($canary.any) and 127.0.0.1:$($canary.loopback)"
+if ((Get-CanaryHits $seen $endPid $endPort '127.0.0.1') -lt 1) {
+    Write-Summary "### Bind audit (#4500): measured nothing to the end"
+    Write-Summary "$where did not hold the end canary, UDP 127.0.0.1:$endPort, bound after the tests, so the tests' last binds may be missing from it too."
+    exit 2
+}
+Write-Host "canaries seen: UDP 0.0.0.0:$($canary.any) and 127.0.0.1:$($canary.loopback), and the end canary 127.0.0.1:$endPort"
 
 $failed = $false
 foreach ($pattern in $Image) {
