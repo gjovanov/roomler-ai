@@ -617,6 +617,13 @@ impl AgentDao {
 
     /// #3565: the one writer of the row's `agent_version`, from the daemon's
     /// own hello. An enrollment never writes it.
+    ///
+    /// #4685 — written only on a row that is live and not quarantined: the
+    /// row a registration admits (the fleet module's `refusal_reason`). On a
+    /// removed or quarantined row a hello writes nothing, its `Online` and its
+    /// `conn_id` included, and answers `false`, as it does for a row that is
+    /// gone. So a registration writes nothing on a row that its own read of
+    /// the row, after the admit, then refuses.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_hello(
         &self,
@@ -664,8 +671,13 @@ impl AgentDao {
         }
         // FR-55 P4 — a hello is the device awake again: whatever it last
         // said about going to sleep is over ([`Self::record_sleep`]).
+        let admitted = doc! {
+            "_id": agent_id,
+            "deleted_at": null,
+            "status": { "$ne": bson::to_bson(&AgentStatus::Quarantined).unwrap() },
+        };
         self.base
-            .update_by_id(agent_id, doc! { "$set": set, "$unset": { "sleep": "" } })
+            .update_one(admitted, doc! { "$set": set, "$unset": { "sleep": "" } })
             .await
     }
 

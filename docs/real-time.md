@@ -1081,19 +1081,21 @@ A registration that a rotation ended closes with
   [tunnels.md](tunnels.md#every-push-returns-at-once-and-a-full-queue-ends-the-socket-4662)).
 - Each agent's control socket (`/ws?role=agent`) has its own writer on the server, with
   a bounded queue in front of it (#4675, core's writer with no Ping period,
-  `crates/modules/fleet/src/socket.rs:386-390`). The pump puts each of the Hub's
-  messages to the device on the queue and returns, and the writer sends it
-  (`pump_server_messages`, `:1537`). The queue holds 64 messages, as many as the Hub's
+  `crates/modules/fleet/src/socket.rs:292-295`, started once the Hub admits the
+  connection). The pump puts each of the Hub's messages to the device on the queue and
+  returns, and the writer sends it (`pump_server_messages`, `:1788`). The pump starts only
+  once the registration's read of the row admits the connection (`:479`,
+  [below](#how-an-agent-socket-ended-3517)). The queue holds 64 messages, as many as the Hub's
   channel to a device (`SERVER_TX_CAPACITY`, `crates/modules/fleet/src/hub.rs:46`), and
   16 MiB. A full queue drops the message, as a full channel to a device does, and the
   socket stays; one WARN a second at most counts the drops (`agent WS queue full:
   messages dropped`, with `dropped`). Each write has a send deadline of 30 s plus its
   size at 32 KiB/s (`AGENT_SOCKET_SEND_DEADLINE`, `AGENT_SOCKET_SEND_FLOOR`,
-  `socket.rs:1507`, `:1518`), so the netmap a large organisation sends at each join,
+  `socket.rs:1758`, `:1769`), so the netmap a large organisation sends at each join,
   several MB, gets the time a slow link needs. A write that misses it ends the socket as
   a lost link (`cause=send_deadline`, [below](#how-an-agent-socket-ended-3517)), and the
   device dials again. At the teardown the writer writes what is queued, within 1 s,
-  then ends; a device that does not read is cut at the bound (`socket.rs:1138-1152`).
+  then ends; a device that does not read is cut at the bound (`socket.rs:1267-1285`).
   The server sends no Ping on this socket: the device's own pings and heartbeats feed
   its receive deadline, and a socket silent past `rc.ws_rx_deadline_secs` is reaped.
 - `rc:goodbye` close reasons distinguish *replaced by newer connection* (benign
@@ -1115,7 +1117,7 @@ A registration that a rotation ended closes with
   end of the socket runs its cleanup once (`crates/api/src/ws/handler.rs:339`).
 - One rule holds on an agent's control socket and on a browser tab's socket: the
   WebSocket library answers a Ping with one Pong, with the Ping's payload, and neither
-  read loop sends a Pong (#4675, `crates/modules/fleet/src/socket.rs:1102`; #4692,
+  read loop sends a Pong (#4675, `crates/modules/fleet/src/socket.rs:1162`; #4692,
   `crates/api/src/ws/handler.rs:373`).
 - Every socket holds a place in its pod's table of sockets, under its identity, from
   its upgrade to the end of its task. The table is counted and recorded, and it
@@ -1333,16 +1335,18 @@ matter, is still proven on the fleet.
 ### How an agent socket ended (#3517)
 
 Every end of a registered agent socket leaves one line on the pod that held it, at the
-end of its teardown (`crates/modules/fleet/src/socket.rs:1212-1224`), and its `cause`
+end of its teardown (`crates/modules/fleet/src/socket.rs:1345-1357`), and its `cause`
 says how the socket ended:
 
 ```
 INFO roomler_ai_mod_fleet::socket: remote-control agent WS disconnected agent_id=… cause=error kind=eof error="…"
 ```
 
-Each exit of the read loop (`socket.rs:635`) breaks with a `SocketEnd`
+Each exit of the read loop (`socket.rs:695`) breaks with a `SocketEnd`
 (`crates/modules/fleet/src/socket_end.rs:34`), so an exit added later does not compile
-until it names its cause. `cause` is always on the line. Every other field appears only
+until it names its cause. A registration that its read of the row refuses ends with one
+too, `Refused`, and runs the same teardown with no read loop (#4685, `socket.rs:348-377`;
+**At the registration**, below). `cause` is always on the line. Every other field appears only
 with the cause it belongs to, so the line never carries a field that means nothing for
 its end. Before #3517 the line carried the agent id alone, and a close frame or a reset
 showed on no line at all.
@@ -1357,7 +1361,8 @@ flowchart LR
     RL -->|"a failed read"| E["error · kind · error"]
     RL -->|"the stream ended"| SE["stream_end"]
     RL -->|"the writer's end (#4675)"| W["send_deadline<br/>or write_error"]
-    C & L & S & CL & E & SE & W --> T["teardown:<br/>unregister, end the writer, Offline"]
+    RG["the registration's read of the row<br/>(#35;4685, before the read loop)"] -->|"removed, quarantined or gone"| R["refused"]
+    C & L & S & CL & E & SE & W & R --> T["teardown:<br/>unregister, end the writer, Offline"]
     T --> D["remote-control agent WS disconnected<br/>cause=…"]
 ```
 
@@ -1366,13 +1371,14 @@ flowchart LR
 | `close` | `code`, `reason` (quoted) | the device sent a close frame with a status code |
 | `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2569`) |
 | `error` | `kind`, `error` (quoted) | the read failed; `kind` below |
-| `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:669`). The check runs on a tick, so `elapsed_s` reads past the deadline |
-| `send_deadline` | — | a write to the device did not complete within its send deadline, 30 s plus the write's size at 32 KiB/s ([above](#connection-hygiene), #4675): a lost link. The loop sees the writer's end in the arm right after the cancel's (`socket.rs:654`), and the device dials again |
+| `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:729`). The check runs on a tick, so `elapsed_s` reads past the deadline |
+| `send_deadline` | — | a write to the device did not complete within its send deadline, 30 s plus the write's size at 32 KiB/s ([above](#connection-hygiene), #4675): a lost link. The loop sees the writer's end in the arm right after the cancel's (`socket.rs:714`), and the device dials again |
 | `write_error` | — | a write to the device failed: a lost link (#4675) |
 | `queue_full` · `writer_ended` · `queue_closed` · `writer_panicked` | — | the writer's other ends (`WriteEnd`, `crates/core/src/ws/writer.rs:209`), none expected here: the agent socket's queue drops a message that does not fit, the server ends the writer only in the teardown, and the loop holds a handle to the queue while it runs. `writer_panicked` is a panic in the writer's task |
 | `cancelled` | `by` | the Hub cancelled the loop; `by` below |
 | `sleep` | — | the device said it is going to sleep (FR-55 P4). Its daemon sends a close frame next, which the loop never reads |
 | `stream_end` | — | the stream ended with neither a frame nor an error. tokio-tungstenite ends it that way only after a close or an error, and the loop leaves on both first, so this is not expected |
+| `refused` | — | the registration's read of the device's row, on the primary right after the Hub admitted the connection, found the row removed, quarantined or gone (#4685). The device was sent `rc:goodbye AgentDeleted` and the close frame 4003 `agent_deleted`, and the read loop never ran (**At the registration**, below) |
 
 `by`, for `cause=cancelled`. Each trigger records itself just before its notify
 (`AgentCancel`, `crates/modules/fleet/src/hub.rs:228`), with the notify call itself
@@ -1382,14 +1388,14 @@ read-loop`, carries the same `by`.
 | `by` | the trigger |
 |---|---|
 | `replaced` | a newer connection for the same agent registered (`Hub::register_agent_resuming`, `hub.rs:1176`): a reconnect that beat the old socket's teardown, a hand-over, or two daemons on one identity. A hand-over (FR-22 P5b) is the device's hello on the replacement it dialled at a network change: it says no close on the old socket, so that socket's line reads `cause=cancelled by=replaced`, and the device's own record names its exit `handover` ([above](#the-control-socket-at-a-network-change-fr-22-part-5)) |
-| `idle_nudge` | the idle nudge cycled an idle agent, so its reconnect re-hashes through the LB (`Hub::nudge_agent_if_idle`, `hub.rs:1426`) |
-| `renumber` | an overlay renumber (`Hub::cycle_agent_ws`, `hub.rs:1454`) |
-| `shutdown` | this pod's graceful shutdown (`Hub::cancel_all_agents`, `hub.rs:1469`) |
+| `idle_nudge` | the idle nudge cycled an idle agent, so its reconnect re-hashes through the LB (`Hub::nudge_agent_if_idle`, `hub.rs:1450`) |
+| `renumber` | an overlay renumber (`Hub::cycle_agent_ws`, `hub.rs:1478`) |
+| `shutdown` | this pod's graceful shutdown (`Hub::cancel_all_agents`, `hub.rs:1493`) |
 | `rotated` | the device's token rotated (FR-155), and this connection was admitted below the new generation (`Hub::end_below_generation`, `crates/modules/fleet/src/hub/rotation.rs:244`): on the pod the rotation reached, on another through the control channel's `end_below_generation` (`ctrl.rs:284`), or, while the rotation is on, in any pod's own check of its entries against their rows' generations, once a period of `rc.presence_sweep_secs` (`generation_check::run`, `crates/modules/fleet/src/generation_check.rs:57`, FR-155 P1c). Nothing is sent to the device first |
 | `removed` | the device was removed, and 5 s (`REMOVED_CLOSE_WITHIN`, `hub.rs:430`) have passed since the kick took this connection out of the hub (`Hub::kick_removed_agent`, `hub.rs:1354`, #4670): on the pod the removal ran on, or on the one that holds the socket, through the control channel's `kick` (`ctrl.rs:75`). The device was told `rc:goodbye AgentDeleted` at the kick when its removal tells it ([`device-credentials.md`](device-credentials.md#a-connected-device-is-told-at-once-and-its-socket-ends-within-5-s-2267-4670)) |
 | `unknown` | a cancel with no trigger recorded. Nothing fires one today |
 
-`kind`, for `cause=error` (`error_kind`, `socket_end.rs:206`):
+`kind`, for `cause=error` (`error_kind`, `socket_end.rs:212`):
 
 | `kind` | what the transport under the socket said |
 |---|---|
@@ -1412,12 +1418,12 @@ pins. If axum moves to another one, every error reads `other`, and the loopback 
 `socket::tests::a_dropped_tcp_leg_reads_eof` fails first.
 
 **Before the hello.** A socket that ends before its `rc:agent.hello` registered nothing,
-so it gets no disconnect line. The hello wait (`read_hello`, `socket.rs:1898`,
-over `read_next_rc`, `:1484`) says how it ended on its own warn line,
+so it gets no disconnect line. The hello wait (`read_hello`, `socket.rs:2148`,
+over `read_next_rc`, `:1735`) says how it ended on its own warn line,
 `agent opened WS without rc:agent.hello — closing`, with the same `cause`, `code`,
 `reason`, `kind` and `error`. Before #3517 that line read `other=None` for every end.
 
-A control socket has 120 s to say its hello (`HELLO_WAIT`, `socket.rs:1894`,
+A control socket has 120 s to say its hello (`HELLO_WAIT`, `socket.rs:2144`,
 FR-22 P5a). One that says none and does not end either is closed then, with
 `cause=no_hello elapsed_s=120` on that warning. The time is the whole wait's: frames that
 are no hello do not start it again. A device says its hello right after the upgrade.
@@ -1433,7 +1439,7 @@ at `shadow` it never does, it closes it with the reason `handover-probe-unused`
 (`UNUSED_HANDOVER_PROBE`, `crates/remote_control/src/ws_close.rs:18`). That end is one
 debug line, `agent WS closed before its hello: an unused hand-over probe`, with `cause`,
 `code` and `reason`, under the same target as the warning
-(`SocketEnd::log_before_hello`, `crates/modules/fleet/src/socket_end.rs:173`). The reason
+(`SocketEnd::log_before_hello`, `crates/modules/fleet/src/socket_end.rs:179`). The reason
 is compared whole, so a text that only starts like it is still the warning. Only a daemon
 with the shadow race sends that reason
 ([the control socket at a network change](#the-control-socket-at-a-network-change-fr-22-part-5)).
@@ -1445,7 +1451,7 @@ socket only on a connection whose server said it accepts one. A device that can 
 says the `ws-handover` verb in its hello (`RpcCap::WsHandover`,
 `crates/remote_control/src/models.rs:1254`), and the server answers after the
 registration with `rc:agent.handover {level}` (`ServerMsg::AgentHandover`,
-`crates/remote_control/src/signaling.rs:2720`; the send, `socket.rs:310`). The level is
+`crates/remote_control/src/signaling.rs:2720`; the send, `socket.rs:407`). The level is
 the server's `rc.control_ws_handover` setting (`crates/config/src/settings.rs:1174`), one
 word of `Level` (`crates/remote_control/src/handover.rs:21`):
 
@@ -1473,15 +1479,48 @@ A setting that names no level is read as `off` and logged once, as a warning (`a
 `a_device_that_asks_is_told_the_servers_level_and_no_other_is`
 (`crates/tests/src/agent_handover_tests.rs`) hold it through the real socket.
 
-**At the registration (FR-155).** A socket refused at its registration registered nothing
-either, and gets no disconnect line; its own line says why. `refusing agent WS: below the
-generation this pod admits for the device`, with `floor`, is the Hub's refusal
-(`socket.rs:272`): a rotation's floor (P1b) or, while the rotation is on, the entry of a
-higher generation, which stays (P1c). While the rotation is on, the registration first
-reads the row after the hello (`registration_generation`, `socket.rs:1442`), and its
+**At the registration (FR-155).** A socket refused before the Hub admits it
+registered nothing either, and gets no disconnect line; its own line says why. `refusing
+agent WS: below the generation this pod admits for the device`, with `floor`, is the Hub's
+refusal (`socket.rs:279`): a rotation's floor (P1b) or, while the rotation is on, the entry
+of a higher generation, which stays (P1c). While the rotation is on, the registration first
+reads the row after the hello (`registration_generation`, `socket.rs:1575`), and its
 refusals carry `at=registration`: `refusing agent WS: token of another generation`, with
 the upgrade's `reason` and `row_gen`, and `refusing agent WS: row gone (a reaped ephemeral
-device?)`.
+device?)`. A row that is gone is answered there as the upgrade answers a removed one:
+`rc:goodbye AgentDeleted`, then the close frame 4003 `agent_deleted`, both within 1 s
+(`write_refusal`, `socket.rs:1713`).
+
+Then, whatever the rotation says, every registration runs in one order (#4685):
+
+1. **The admit.** The Hub takes the connection (`register_agent_resuming`, `socket.rs:260`),
+   and the connection's writer starts (`:292-295`).
+2. **The row, on the primary.** The registration reads the device's row
+   (`registration_row`, `socket.rs:1642`) and judges it as the upgrade does
+   (`refusal_reason`): a row that is removed or quarantined refuses, and so does a row that
+   is gone. A read that fails admits, as the rotation's read does, with the warning `agent row
+   unreadable after the admit: admitted, as at the upgrade`.
+3. **The announcement**, for a row the read admits: the sessions' and the tunnels' resume
+   announcements and the hand-over level, the ONLINE transition, the presence claim and the
+   holders' `hello`, then the pump and the read loop.
+
+A refused row ends the connection at step 2 (`socket.rs:348-377`), as a kicked connection
+ends. Its own entry leaves the Hub by its tx identity (`Hub::end_refused_registration`,
+`crates/modules/fleet/src/hub.rs:1404`), so a newer connection of the device is never taken
+out by it, and the device's sessions end. The goodbye and the close frame go on the writer's
+queue (`queue_refusal`, `socket.rs:1702`), and the teardown runs with `cause=refused`. The
+entry is gone by then, so the teardown writes no `Offline`, releases no presence and runs no
+overlay leave. The pump never starts, so nothing the Hub queued for the connection reaches
+the device. The line is `refusing agent WS with rc:goodbye`, with `at=registration`, the
+`reason` and `own_entry` (`false` when the removal's kick took the entry first). The removal
+writes the row before its kick, on every pod
+([`device-credentials.md`](device-credentials.md#a-registration-reads-the-row-after-its-admit-4685)),
+so in any order of a removal and a registration the device's connection ends the same way.
+
+The hello's write of the row comes before step 1 (`socket.rs:189-206`). It matches only a row
+that is live and not quarantined (`AgentDao::update_hello`,
+`crates/services/src/dao/agent.rs:628`), so on a removed or quarantined row it writes nothing,
+and step 2 reads such a row as it was.
 
 **The grep.** Since #4402 a pod's log is plain text; a log written before that roll carries
 ANSI colour codes, which the `sed` below strips (on plain text it changes nothing). Tenant affinity pins
@@ -1537,7 +1576,7 @@ records: **the table refuses no socket and ends none.**
 
 | Role | Its upgrade, and where the permit is taken | The identity | Let in | Carries work |
 |---|---|---|---|---|
-| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1710`, `:1810`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:307`) | once its hello registers (`crates/modules/fleet/src/socket.rs:282`) |
+| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1961`, `:2061`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:307`) | once its hello registers (`crates/modules/fleet/src/socket.rs:380`) |
 | `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:120`, `:190`) | the signed-in user | at work (`admit_working`, `crates/core/src/ws/budget.rs:318`) | from its first frame |
 | `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:2772`, `:2828`) | the tunnel client | at work | from its first frame |
 | `relay` | `admit` (`crates/modules/network/src/derp.rs:327`, `:444`) | the device, as a role of its own | at work | from its first frame |

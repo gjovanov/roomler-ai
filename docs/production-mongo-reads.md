@@ -611,7 +611,7 @@ inside 600 s hold that loop's hand-overs for an hour, in the daemon's memory onl
 forgets it), and the hold writes one WARN line. A held loop races as at `shadow`, and its records
 say `why=held`. The read never counts a hold as a race: `OUT holds …` counts every one in the
 window, and `OUT hold …` names the oldest 10 by device, version, class and org. For a host at
-`act` the acceptance read is `OUT holds 0` over a working week of that host's records
+`act` the acceptance read is `OUT holds 0` over at least 20 MAJOR changes in that host's records
 (`HANDOVER_TENANT` and `HANDOVER_AGENTS`, a window given both its ends), together with
 `OUT bar-1 …`.
 

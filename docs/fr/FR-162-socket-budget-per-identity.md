@@ -1,7 +1,7 @@
 # FR-162: An identity holds a bounded number of sockets on a pod, and its newest one is always let in
 
-**Issue:** [#4686](https://github.com/gjovanov/roomler-ai/issues/4686) · **Status:** claimed 2026-11-29. Nothing is
-built. P0 counts first, and no budget acts before its week of counts is read.
+**Issue:** [#4686](https://github.com/gjovanov/roomler-ai/issues/4686) · **Status:** P0 is built and on master (2026-11-29,
+#4693), at level `shadow`: it counts, and ends no socket. No budget acts on a role before that role's counts are read.
 **Builds on:** [FR-69](FR-69-modular-monolith.md) (one mechanism in the core, a policy with each role's owner)
 **Related:** [FR-22](FR-22-time-to-first-frame.md) Part 5 (a daemon's second socket at a network change),
 [FR-138](FR-138-the-session-outlives-its-control-socket.md) (what a device's hello claims back),
@@ -46,8 +46,8 @@ at `:63`). The wait is that long for a slow link, and it stays.
 - **How many sockets a person holds.** Tabs, a phone and a desktop together. A person's tabs are theirs to open.
 - **What a tunnel client and a device on the relay hold** when a connection is replaced.
 
-A budget chosen without these numbers can end a socket a real client needs. So P0 counts for a week, on production,
-before any budget acts.
+A budget chosen without these numbers can end a socket a real client needs. So P0 counts on production before any
+budget acts: a day for devices, and a week for the roles whose peaks follow what people do (AC1 says why).
 
 ### Why the key is the identity
 
@@ -166,7 +166,7 @@ names each item and its file, and the line numbers are in the docs that follow t
 - **Two counts say whether a number is safe before it acts.** `would_end_then_worked` counts the marked sockets
   that went on to carry work (`Permit::working`): at `act` each of them would have been a connection cut before
   its work. `youngest_ms` is the age of the youngest socket the rule reached. A number is safe for a role where
-  the first stays 0 through the week.
+  the first stays 0 through the role's read (AC1).
 - **A build never runs above what its sockets do** (`from_setting`). P0's sockets only count, so a deployment
   that names `act` early still counts, with one warning at boot. A level the sockets could not act on would record
   sockets as ended that nothing closes. P1 raises it for devices.
@@ -227,7 +227,7 @@ names each item and its file, and the line numbers are in the docs that follow t
 
 | Phase | What | Where | Back out |
 |---|---|---|---|
-| **P0** | The table and the permit, at level `shadow`. The gauges, the hourly record and its reader. A week's read on production | the core (`crates/core/src/ws/`), each role's upgrade, the settings, the reader beside the other production reads | level `off` |
+| **P0** | The table and the permit, at level `shadow`. The gauges, the hourly record and its reader. AC1's reads on production | the core (`crates/core/src/ws/`), each role's upgrade, the settings, the reader beside the other production reads | level `off` |
 | **P1** | Devices at `act`: the budget on `waiting` sockets | fleet's socket | level `shadow` |
 | **P2** | Persons: the budget, the close, and the page's part | the host's user socket, the page's socket client | the budget unset |
 | **P3** | Tunnel clients and the relay: the code read, then the budget | network | the budget unset |
@@ -235,10 +235,17 @@ names each item and its file, and the line numbers are in the docs that follow t
 
 ## Acceptance criteria
 
-- [ ] **AC1 (P0).** A week of production counts is in the field log. For each role: how many identities peaked at
-  each count, and the largest peak. For devices, the same for `waiting` sockets. The week spans at least one roll.
+- [ ] **AC1 (P0).** Production counts are in the field log. For each role: how many identities peaked at each
+  count, and the largest peak. For devices, the same for `waiting` sockets. How long a role is counted:
+  - **Devices: a day.** It holds a weekday's working hours, which is when the corporate laptops behind a
+    full-tunnel VPN are online, and at least one roll, and `would_end_then_worked` reads 0 in it. The field log
+    names the most device identities seen in one hour against the devices enrolled. A device's `waiting` sockets
+    come from what a daemon does (D1 names them), not from what a person does, and a roll is the moment every
+    device reconnects at once. So a day with a roll in it shows a device's peak.
+  - **Persons, tunnel clients and the relay: a week** that spans at least one roll. Their peaks follow what
+    people do in a week, and no budget acts on them before P2.
 - [ ] **AC2 (P0).** At `off` an upgrade takes no permit, and at `shadow` no socket is ended. Both hold in tests, and
-  the week of AC1 shows no socket ended by the budget.
+  AC1's reads show no socket ended by the budget.
 - [ ] **AC3 (P1).** Through the real server, a device identity over its budget holds the budget at most, its newest
   socket is one that stays, and a hello on it registers. The test is RED before P1.
 - [ ] **AC4 (P1).** The lab cell reads RED on the lab server before P1 and GREEN at `act`.
@@ -253,7 +260,7 @@ names each item and its file, and the line numbers are in the docs that follow t
 ## Open decisions
 
 - **D1: the budgets.** From P0's numbers. Recommended for devices: twice the largest peak of `waiting` sockets a
-  real device shows in the week, and never under 4. Four is one reconnect in flight, FR-22's replacement, and two
+  real device shows in AC1's day, and never under 4. Four is one reconnect in flight, FR-22's replacement, and two
   attempts the daemon gave up that the server still holds.
 - **D2: where P0's hourly record is kept.** Recommended: a small collection of its own with an expiry, written
   once an hour the way the relay's usage is flushed (`spawn_derp_usage_flush`,
