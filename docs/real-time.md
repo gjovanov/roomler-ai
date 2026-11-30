@@ -310,7 +310,7 @@ sequenceDiagram
   at count 0 until the next leave in it or the next pod start (`maintenance.rs:21`
   `stale_call_reset`), as before the check. An org removal's hook settles the call itself.
 - `room:call_ended` is what the web client already reads as "this call is over for you"
-  (`ui/src/stores/ws.ts:351`): it tears the call down, with no client change.
+  (`ui/src/stores/ws.ts:471`): it tears the call down, with no client change.
 - A join already on its way when the membership ends asks the gate again once its seat
   exists (`ws_media.rs:457`): either the withdrawal sees that seat, or the seat sees the
   membership gone and closes itself before the client hears anything.
@@ -668,7 +668,7 @@ sequenceDiagram
   is replaced. A request with no `reason`, as the previous image sends, closes the room as
   an ended call, as before.
 - The web client reads `room:call_ended` as "this call is over for you" whatever its reason
-  (`ui/src/stores/ws.ts:351`), so a deleted room needs no client change.
+  (`ui/src/stores/ws.ts:471`), so a deleted room needs no client change.
 
 **Tests.** `conference_gate_tests`: `deleting_a_room_mid_call_ends_its_call_for_everyone_in_it`,
 `deleting_a_room_leaves_a_call_in_another_room_alone` (the deleted room has no call, and
