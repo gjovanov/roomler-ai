@@ -28,9 +28,9 @@
 //! (#1754): the accept loop serves exactly ONE connection, so when it ends —
 //! the client closed, or quinn idle-timed the connection out 30 s after the
 //! client's 8 s keepalives stopped — the session is over, and the loop
-//! reports that on the org loop's [`super::reap`] channel so the signaling
-//! loop drops the peer, and with it the endpoint's socket and, on the
-//! relayed flavours, the TURN allocation.
+//! reports that on the org loop's [`super::reap`] channel: the signaling
+//! loop's reap arm takes the peer out of its map and ends it
+//! ([`AgentQuicPeer::reap`]), or the R3 reclaim does when the peer is parked.
 //!
 //! **Rendezvous** uses two maps so it's order-independent: a stream may
 //! arrive before OR after the acceptor registers interest (the client
@@ -699,7 +699,7 @@ impl AgentQuicPeer {
     /// the task reports on the reap channel as its last act, so this
     /// reads true a poll after the report lands. Read by the R3 reclaim —
     /// a whole reconnect later — so a peer whose client went away while
-    /// it was parked across a control-WS reattach is dropped rather than
+    /// it was parked across a control-WS reattach is ended rather than
     /// re-adopted; its report on the reap channel is answered by an
     /// empty map either way.
     pub fn accept_ended(&self) -> bool {
