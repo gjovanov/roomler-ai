@@ -2509,7 +2509,7 @@ mod tests {
     fn an_attempt_on_a_handed_over_socket_takes_no_look() {
         let code = signaling_code();
         let call = code
-            .find("ctx.rekey.before_connect()")
+            .find("ctx.rekey.before_connect(")
             .expect("step 1's call site");
         let condition = &code[code[..call]
             .rfind("ifctx.rekey.active()")
