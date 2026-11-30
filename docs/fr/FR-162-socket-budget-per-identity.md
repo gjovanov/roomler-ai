@@ -405,6 +405,69 @@ person has one case more, at the ceiling.
 - **The relay's own ends keep their meaning.** A move to another pod and the rotation of a device's credential end
   sockets through the relay's own record. The budget counts neither as its own and ends no socket they are moving.
 
+### What P2 built
+
+P2 went out in three parts: the page's part (#4716), the seats (#4717) and the marks. As above, this section names
+each item and its file, and the line numbers are in
+[real-time.md](../real-time.md#a-persons-sockets-are-the-seats-of-their-pages-fr-162-p2).
+
+- **A page names itself in every dial** (`PAGE_ID` and `connect`, `ui/src/stores/ws.ts`). The id is random, made
+  when the page loads and kept in memory, and it rides the dial as `page=`. The dial's address carries no
+  credential.
+- **A page whose seat ended waits for its person** (`park`, the same file). It reads the line `socket:seat_ended`
+  and the close code 4030, and from there no path of the page dials. It dials once when it comes into view again or
+  when its person presses the notice's button (`AppLayout.vue`). Every other end is answered by the page's own
+  redial, 3 s later. A test on the server holds the page's line and close code to the server's constants.
+- **A pod counts a person's sockets as the seats of their pages** (`admit_person`, `crates/core/src/ws/budget.rs`).
+  A page's newest socket takes the page's seat at any count. The sockets it replaced share the seat and are not
+  counted again. A socket that names no page is a seat of its own.
+- **The ceiling is `ROOMLER__WS__SOCKET_BUDGET_PERSON`**, unset by default and never under 8
+  (`person_seats_at_most`, `crates/config/src/settings.rs`). With no number a person's seats are counted at every
+  level and none ends.
+- **At the ceiling, at `act`,** one page more is let in, and the seat open longest that carries no mark is told:
+  the line, then the close frame. The pod closes the socket itself when the page has not within 5 s (`TOLD_WITHIN`,
+  `crates/api/src/ws/handler.rs`). When every seat carries a mark the newest page is told and no seat ends. A dial
+  that names no page is answered 429 at the ceiling, ahead of the upgrade.
+- **A replaced socket ends in two cases**, with nothing written to it: when 90 s have passed since it was replaced
+  (`REPLACED_FOR`), and as the oldest of its seat's replaced sockets when its page replaces one more than sixteen
+  (`REPLACED_KEPT`). Neither ends a socket that carries a mark, and neither counts it: its task asks again once the
+  mark has gone (`ReplacedLong`, `Permit::unmarked`).
+- **A seat that carries a call or a remote-control session carries a mark** (`SocketBudget::mark`, the same file).
+  The mark is taken under the table's lock, where `Permit::working` decides for a device, and the answer is one of
+  three. The connection carries the mark from there to the mark's drop. Or the table chose that connection to end
+  first: nothing the frame asks is done and nothing is answered, since its socket is closing. Or this pod's table
+  holds no such connection, as when the budget is off: the frame goes on with no mark.
+- **The module that owns the work sets the mark, and the core asks no module** ([FR-69](FR-69-modular-monolith.md)).
+
+  | Work on the seat | Its mark is set | Kept by | It goes |
+  |---|---|---|---|
+  | a call | at `media:join`, on the pod that holds the connection, ahead of the join's placement (`crates/modules/conference/src/ws_media.rs`) | the conference module, for the connection, once the join took | at that room's `media:leave`, at the socket's end, or when a later join's mark takes its place |
+  | a remote-control session this pod's hub holds | at `rc:session.request`, `rc:session.rejoin` and `rc:extauth.session`, ahead of anything the frame does (`crates/modules/remote/src/seat.rs`) | the hub, with the session (`Hub::keep_mark`, `crates/modules/fleet/src/hub.rs`) | at the session's end, at the connection's end, or when a rejoin keeps another connection's |
+  | a session a hub on another pod holds | at the same frames | the remote module, for the connection, beside the connection's sender (`RelayMarks`) | at the connection's end, and at any connection's end once that sender has closed |
+  | a session held for its viewer, whose rejoin is answered with a time to wait | at `rc:session.rejoin` | the remote module, for the connection | at the connection's end |
+
+- **Set early and cleared late.** A mark kept a little longer only keeps a seat busy, while a seat with live work
+  and no mark could be the one told. So where a choice was open the mark is kept. A relayed session's mark stays
+  with its connection until the connection ends, also once that session has ended on its owner's pod. So does the
+  mark of a rejoin that is answered with a time to wait. A session kept for its device's claim keeps its mark until
+  its viewer's connection ends or asks to replace it. A request holds one mark from its first step to its last,
+  through the probe for the device's pod and the relay to it, and keeps it for the connection when the relay got
+  no answer, since the owner may have made the session.
+- **One seat is unmarked for a moment.** When a viewer's connection ends and its page dials again, the new
+  connection carries the mark from its rejoin frame on. Until that frame it is its person's newest seat, and the
+  newest seat is told only when every other seat carries a mark.
+- **The table's own level decides what a person's seats do.** #4717's build held them at `shadow` whatever the
+  setting, until the marks were in. That hold is gone (`socket_budget`, `crates/api/src/state.rs`), and with it the
+  status's `person_level`: `level` says it for every role.
+- **Two sentences of the design above are inexact.** A call's mark is set on the pod that holds the connection, by
+  that pod's own handling of `media:join`, whichever pod answers the join: nothing is carried between pods. And a
+  frame on a connection the table ended first is not refused with a frame of its own: nothing it asks is done.
+- **The status and the hour's record carry the seats** (`local.sockets.person_seats`, `roles.person.seats`): the
+  most seats one person held, the replaced sockets, the sockets that named no page, and what was told and ended at
+  the ceiling. The record's version is unchanged, and a pod that counts no seats writes none.
+- **Production's level and number are not P2's to change.** The setting stays `shadow` and the number unset until
+  a week of a person's counts is read (AC1), and AC6's day at `act` follows that.
+
 ### What must not break
 
 | Case | Why it holds |
@@ -503,7 +566,8 @@ person has one case more, at the ceiling.
   `act`, on one pod: a page that dials again is let in at any count, and no other page's socket ends. The socket it
   replaced shares its seat and is not counted again. The budget ends it only when 90 s have passed since it was
   replaced, or when its seat keeps sixteen replaced sockets and its page replaces one more. A seat with a call or a
-  session on a socket it replaced is not the one ended at the ceiling. One page more than the ceiling is let in, and
+  session on a socket it replaced is not the one ended at the ceiling, and a replaced socket that carries one is not
+  ended by its time or by that count. One page more than the ceiling is let in, and
   the seat that ends is the one open longest that carries no call and no remote-control session. Its page reads the
   line and the close code, and makes no dial by any of its paths until it comes into view again or its person presses
   the notice's button, so two pages do not end each other in turn. When every seat carries a call or a session the
