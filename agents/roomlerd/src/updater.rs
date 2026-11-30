@@ -3831,15 +3831,15 @@ pub(crate) fn forced_update_warning(busy: &crate::busy::Busy) -> Option<String> 
 
 /// #4407 — how long an outage recheck that meets live work beside a network
 /// move is held, once and uncounted ([`CycleArm::Held`]): the move's own
-/// window, [`NET_TRANSITION_WINDOW`]. The move may have ended an SSH session on
-/// the mesh that the device still counts: it hears the end only once the mesh
-/// carries it, within about a minute of the mesh's return when the session has
-/// output in flight (lab: 19 s), and for a quiet session at the SSH server's
-/// own 10-minute inactivity timeout (`ssh.rs`), which has run since the move.
-/// The move came before the recheck, so the look after the hold comes after
-/// its window and after that timeout: a session the move ended is gone, and
-/// R5b has nothing left to wait for. A session still counted then is live, and
-/// takes the hour.
+/// window, [`NET_TRANSITION_WINDOW`]. FR-156's D4 keeps it. P1 counts an SSH
+/// connection or a tunnel flow until it goes 90 s unheard (D1), so one the
+/// move ended still counts at a recheck within those 90 s, as when the move
+/// brought the control socket back. P1 proves no other work: a remote-control
+/// session, a transfer, a Fleet RPC run, a recording. With the proof off
+/// (`ROOMLERD_LIVE_WORK_PROOF=0`), a quiet SSH session's end is heard only at
+/// its 10-minute inactivity timeout (`ssh.rs`), run since the move. The move
+/// came before the recheck, so the look after the hold is past its window and
+/// those timers: what the move ended is gone, and work still counted is live.
 pub const OUTAGE_RECHECK_HOLD: Duration = NET_TRANSITION_WINDOW;
 
 /// #4245 — the arm one cycle of [`run_periodic`] takes ([`cycle_arm`]).
@@ -3915,10 +3915,10 @@ pub(crate) fn cycle_arm(
             let (decision, recheck) = periodic_gate(busy, consecutive_defers);
             // #4407 — but a recheck the gate would defer for live work beside
             // a network move holds once instead, uncounted: the move may have
-            // ended that work, and the device hears the end only once the
-            // mesh carries it. The look after the hold is the timer's cycle,
-            // which never holds. Not right after a hold, and not at the cap,
-            // where the gate forces as before.
+            // ended that work, which counts until its end is heard or, under
+            // P1, for up to 90 s unheard (`OUTAGE_RECHECK_HOLD`). The look after
+            // the hold is the timer's cycle, which never holds. Not right after
+            // a hold, and not at the cap, where the gate forces as before.
             let hold = matches!(ask, Some(UpdateAsk::OutageRecheck))
                 && !after_hold
                 && decision == DeferDecision::DeferOnce
