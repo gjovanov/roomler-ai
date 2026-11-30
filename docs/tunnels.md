@@ -1895,7 +1895,7 @@ is theirs.
 
 | id | what it is | who sends it |
 |---|---|---|
-| `machine_id` | a hash of the client's name, the `HOSTNAME` variable (`COMPUTERNAME` on Windows, `unknown` when it is not set), the OS and the architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1244`) | every client; every server keys by it |
+| `machine_id` | a hash of the client's name, the `HOSTNAME` variable (`COMPUTERNAME` on Windows, `unknown` when it is not set), the OS and the architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1410`) | every client; every server keys by it |
 | `instance_id` | 32 lowercase hex characters the install made at random and keeps on its machine ([FR-159](fr/FR-159-tunnel-client-identity.md) D1) | an FR-159 client, beside `machine_id` (D2). No released client sends it yet: that is FR-159's P2 |
 
 The `machine_id` is a guess at the machine. Where `HOSTNAME` is not set, two machines
@@ -2186,12 +2186,19 @@ daemon cell pins the two together
 forward` names it the way the daemon's units do, `RestartPreventExitStatus=7`, and is
 not restarted against a server that already said no. Every other failure exits 1, and
 a forward that runs never ends by itself. The last line, on stderr, names the refusal
-and the way back (`refused_line`, `forward.rs:297`; the loop's refusal arm is `:253`,
+and the way back (`refused_line`, `forward.rs:300`; the loop's refusal arm is `:253`,
 the process ends in `end_on_refusal`, `:279`):
 
 ```text
 roomler: refused for good, not dialling again: tunnel revoked by server during open: tunnel-client row was deleted or quarantined; re-enrol to revive. The server no longer admits this tunnel client: re-enrol it (`roomler enroll`), or have an admin lift its quarantine, then run this command again.
 ```
+
+On Unix, `forward` and `socks5` without `--daemon` keep SIGPIPE ignored while they run
+(`Command::on_broken_pipe`, `agents/roomler-cli/src/cli.rs:904`). A write to a socket
+the server has closed returns an error, so the command still ends with the status and
+the line above, never by the signal (exit 141 through the `roomler` shim, #4639), and
+a log line whose reader has gone is dropped. Every other command, the `--daemon` forms
+included, ends quietly on a closed pipe, as a Unix tool does.
 
 The mesh (`roomler socks5` without `--agent`) runs one proxy per device it is asked
 for. A refusal of the client itself ends the process the same way; a refused device,
@@ -2256,7 +2263,7 @@ The cells: the classifier's in `crates/tunnel-core/src/refusal.rs` (among them
 `a_text_that_holds_revoked_is_not_a_refusal` and
 `a_code_that_only_starts_with_or_holds_a_permanent_code_is_retried`), the driver's
 `the_opens_refusals_leave_the_driver_typed` (`driver.rs:3516`), the reconnect loop's
-two in `forward.rs` (`:860`, `:908`), the re-arm's four beside `publish_sink`'s tests
+two in `forward.rs` (`:863`, `:911`), the re-arm's four beside `publish_sink`'s tests
 in `client_mgr.rs` (`:2971`, `:3011`, `:3036`, `:3066`), and a declared route's two in
 `route_reconciler.rs` (`:1634`, `:1679`).
 
@@ -2561,7 +2568,7 @@ client; a second use answers 401 `This enrollment token has already been used`, 
 a retryable 503 means the server could not check, with the token still good. The
 client's `machine_id` is a hash of `--name`, the `HOSTNAME` environment variable
 (`COMPUTERNAME` on Windows, `unknown` where it is not set), the OS and the
-architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1244`), so running
+architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1410`), so running
 `enroll` again with the same name, in the same environment, re-enrolls the same client.
 The variable is often not set on Linux and macOS, and two machines enrolled there under
 one name then send one id, so the server takes the second for the first (#4479);

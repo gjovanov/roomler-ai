@@ -448,6 +448,7 @@ It runs on Linux CI and in no plain run on Windows:
 |---|---|
 | `ice_lifetime_tests`' `an_unanswered_mdns_resolution_ends_with_the_agent` | its subject is mDNS, on port 5353 |
 | tunnel-core's `transport::quic::tests::the_production_socket_carries_a_stream_both_ways` | its subject is production's QUIC socket, quinn's own, and quinn-udp probes GSO on a socket it binds to `[::]:0` (on Windows once a process, at a connection's first send). Every other cell that gives QUIC a UDP socket, the agent's and tunnel-core's, builds its endpoints on `QuicSocket::Loopback` (#4548), except `quic_from_socket_loopback_roundtrips`, whose subject is the `*_from_socket` constructors, which hand the socket to quinn-udp |
+| `roomler-cli`'s `cli::tests::broken_pipe::a_deleted_tunnel_client_exits_7_after_one_dial` | it runs the CLI's `forward --transport quic` end to end, and that QUIC client is production's, bound on `0.0.0.0:0` ([`driver.rs:1748`](../crates/tunnel-core/src/driver.rs#L1748)); its server and the device it reaches are on loopback. Its subject is SIGPIPE, so its module is `#[cfg(unix)]` and no Windows build holds it (#4639) |
 | vendored webrtc: `test_ice_gather_mdns_candidate_gathering` | its subject is mDNS, on port 5353 |
 
 **How CI holds it.** `arm` in [`scripts/test-binds-audit.ps1`](../scripts/test-binds-audit.ps1)
