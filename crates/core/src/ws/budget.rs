@@ -36,6 +36,15 @@
 //! sockets count as working and how many an identity may hold are its role's
 //! owner's to decide. Nothing here knows what a socket carries.
 //!
+//! **A socket that waits for its work has a time for it** (FR-162 P3: a
+//! tunnel client's socket and a device's relay socket). Its task keeps the
+//! clock and asks [`Permit::waited_long`] once that time has passed. With
+//! its role's wait set, the socket is ended at `act`, and at `shadow` it is
+//! taken out of its number's count from there, as at `act`. Unset, the wait
+//! only counts. The wait's counts are its own (`waited_out` and the two
+//! counted from it), apart from the number's: a socket the number marked and
+//! the wait counted is counted once by each.
+//!
 //! **A person's sockets go by seats** ([`SocketBudget::admit_person`], FR-162
 //! P2). No page has an answer for a socket the budget ended: it dials again
 //! 3 s later whatever happened. So a number of sockets would end the socket
@@ -312,6 +321,13 @@ struct Slot {
     /// Told to end, and its hello had arrived by then: [`Permit::working`]
     /// answered `false`. Counted once.
     late: bool,
+    /// Its wait for work ran out while it waited ([`Permit::waited_long`]).
+    /// Counted once, in the wait's own counts (`waited_out`).
+    waited: bool,
+    /// Its wait ended it (`act`), or with its role's wait setting given
+    /// would have (`shadow`). It is not counted against its identity's
+    /// number again.
+    wait_ends: bool,
     end: Arc<End>,
     /// A person's socket: the page it names. `None` for a socket that names
     /// none, and for every other role.
@@ -346,6 +362,8 @@ impl Slot {
             ending: false,
             marked: false,
             late: false,
+            waited: false,
+            wait_ends: false,
             end,
             page: None,
             seat_since: now,
@@ -368,9 +386,10 @@ impl Slot {
         !self.ending && !self.marked
     }
 
-    /// Counts against its identity's number.
+    /// Counts against its identity's number: no work, not told to end, not
+    /// marked, and not taken out of the number by its wait.
     fn counts(&self) -> bool {
-        !self.working && !self.ending && !self.marked
+        !self.working && !self.ending && !self.marked && !self.wait_ends
     }
 
     /// Held with no work yet.
@@ -432,13 +451,18 @@ struct Peak {
     seats: u32,
 }
 
-/// What the budget did, or at `shadow` would have done, for one role.
+/// What the budget did, or at `shadow` would have done, for one role. The
+/// first four are the number's, and the last three the wait's (FR-162 P3):
+/// a socket the number marked and the wait counted is counted once in each.
 #[derive(Default, Clone, Copy)]
 struct Tally {
     would_end: u64,
     would_end_then_worked: u64,
     ended: u64,
     ended_then_worked: u64,
+    waited_out: u64,
+    waited_out_ended: u64,
+    waited_out_then_worked: u64,
 }
 
 /// What the seat rules did, or with nothing to act on would have done.
@@ -1029,6 +1053,9 @@ impl SocketBudget {
             of.would_end_then_worked_total = tally.would_end_then_worked;
             of.ended_total = tally.ended;
             of.ended_then_worked_total = tally.ended_then_worked;
+            of.waited_out_total = tally.waited_out;
+            of.waited_out_ended_total = tally.waited_out_ended;
+            of.waited_out_then_worked_total = tally.waited_out_then_worked;
         }
         roles
     }
@@ -1096,6 +1123,9 @@ impl SocketBudget {
                 roles[r].ended_then_worked = tally.ended_then_worked;
                 roles[r].youngest_ms = youngest_ms[r].take();
                 roles[r].number = numbers[r];
+                roles[r].waited_out = tally.waited_out;
+                roles[r].waited_out_ended = tally.waited_out_ended;
+                roles[r].waited_out_then_worked = tally.waited_out_then_worked;
             }
             for (key, slots) in held.iter() {
                 peaks.insert(
@@ -1191,6 +1221,15 @@ pub struct Gauges {
     /// Ended at act, and its hello had arrived by then: the socket closed
     /// all the same.
     pub ended_then_worked_total: u64,
+    /// Sockets still waiting when their wait for work ran out (FR-162 P3),
+    /// at every level. The four counts above are the number's alone.
+    pub waited_out_total: u64,
+    /// Of those, the ones the wait ended: at `act`, with the role's wait
+    /// setting given.
+    pub waited_out_ended_total: u64,
+    /// Of those whose wait ran out, the ones work reached after: the socket
+    /// went on to carry work, or its work frame reached it once ended.
+    pub waited_out_then_worked_total: u64,
 }
 
 /// The buckets an identity's peak falls in: how many sockets it held at most
@@ -1231,6 +1270,13 @@ pub struct HourOfRole {
     /// The number the role's owner last gave: what the four counts above
     /// were measured against. `None`: the role is counted only.
     pub number: Option<u32>,
+    /// The wait's own counts (FR-162 P3), apart from the number's: sockets
+    /// still waiting when their wait for work ran out, at every level; of
+    /// those, the ones the wait ended (`act`, with the role's wait setting
+    /// given); and of those whose wait ran out, the ones work reached after.
+    pub waited_out: u64,
+    pub waited_out_ended: u64,
+    pub waited_out_then_worked: u64,
 }
 
 /// One pod's hour: counts, and no identity.
@@ -1262,8 +1308,10 @@ impl Permit {
     ///
     /// `false` if the budget ended this socket first (`act`). Its end is
     /// already told, so its task closes it and takes the work up nowhere.
-    /// That socket is counted (`ended_then_worked`): a hello had reached a
-    /// socket the budget ended, from a daemon that may still hold it.
+    /// That socket is counted: a hello had reached a socket the budget
+    /// ended, from a daemon that may still hold it. It is the number's
+    /// (`ended_then_worked`) where the number ended it, and the wait's
+    /// (`waited_out_then_worked`) where its wait had run out.
     ///
     /// One step under the table's lock, so a socket is ended or at work and
     /// never both. Without it, a socket told to end between its task's last
@@ -1272,7 +1320,7 @@ impl Permit {
     #[must_use = "a socket the budget ended closes: it does not go on to carry work"]
     pub fn working(&self) -> bool {
         let r = self.role.at();
-        let (goes_on, late) = {
+        let (goes_on, by_number, by_wait) = {
             let mut table = self.shared.table();
             let Table {
                 held, boot, hour, ..
@@ -1286,26 +1334,42 @@ impl Permit {
             if slot.working {
                 return true;
             }
-            if slot.ending {
-                if slot.late {
-                    return false;
-                }
+            if slot.late {
+                return false;
+            }
+            // Work has reached the socket, once: it goes on to carry it, or
+            // it was told to end first. Each count that holds the socket
+            // counts it here.
+            let goes_on = !slot.ending;
+            if goes_on {
+                slot.working = true;
+            } else {
                 slot.late = true;
+            }
+            // The number's: a socket it marked, or one it ended. A socket
+            // told to end that the number did not end, its wait ended.
+            let by_number = if goes_on && slot.marked {
+                boot[r].would_end_then_worked += 1;
+                hour[r].would_end_then_worked += 1;
+                Some(hour[r].would_end_then_worked)
+            } else if !goes_on && !slot.wait_ends {
                 boot[r].ended_then_worked += 1;
                 hour[r].ended_then_worked += 1;
-                (false, Some(hour[r].ended_then_worked))
+                Some(hour[r].ended_then_worked)
             } else {
-                slot.working = true;
-                if slot.marked {
-                    boot[r].would_end_then_worked += 1;
-                    hour[r].would_end_then_worked += 1;
-                    (true, Some(hour[r].would_end_then_worked))
-                } else {
-                    (true, None)
-                }
-            }
+                None
+            };
+            // The wait's: a socket still waiting when its wait ran out.
+            let by_wait = if slot.waited {
+                boot[r].waited_out_then_worked += 1;
+                hour[r].waited_out_then_worked += 1;
+                Some(hour[r].waited_out_then_worked)
+            } else {
+                None
+            };
+            (goes_on, by_number, by_wait)
         };
-        if let Some(times) = late
+        if let Some(times) = by_number
             && times.is_power_of_two()
         {
             warn!(
@@ -1313,7 +1377,22 @@ impl Permit {
                 identity = %self.identity,
                 role_times_this_hour = times,
                 "socket budget: a socket had work to carry, and the budget {}",
-                if goes_on { "would have ended it at act" } else { "had ended it" }
+                if goes_on {
+                    "would have ended it at act"
+                } else {
+                    "had ended it"
+                }
+            );
+        }
+        if let Some(times) = by_wait
+            && times.is_power_of_two()
+        {
+            warn!(
+                role = self.role.word(),
+                identity = %self.identity,
+                ended = !goes_on,
+                role_times_this_hour = times,
+                "socket budget: a socket had work to carry after its wait for work ran out"
             );
         }
         goes_on
@@ -1423,6 +1502,73 @@ impl Permit {
             .get(&(self.role, self.identity))
             .and_then(|slots| slots.iter().find(|s| s.id == self.id))
             .is_some_and(|slot| slot.marks > 0)
+    }
+
+    /// A socket that carries no work has waited the time its role gives it
+    /// for its work (FR-162 P3: a tunnel client's socket for its session or
+    /// an admitted overlay join, a relay socket for its registration). `true`: the
+    /// budget ends it here, and its task drops it with nothing written.
+    /// `false`: it stays.
+    ///
+    /// `ends` is the role's wait setting. Set, the wait ends the socket at
+    /// `act`, and at `shadow` the socket is taken out of its identity's
+    /// number's count from there, as at `act`. Unset, the wait only counts,
+    /// at every level, and the socket is still held against its number.
+    /// The counts are the wait's own: `waited_out` at every level,
+    /// `waited_out_ended` where it ends the socket, and
+    /// `waited_out_then_worked` once work reaches the socket after. The
+    /// number's four counts and the youngest
+    /// are the number's alone. A socket at work, one already counted and one
+    /// the budget already ended are not counted again, and only the last
+    /// answers `true`.
+    ///
+    /// One step under the table's lock, so a socket is ended here or at work
+    /// and never both. The table keeps no clock for it: the socket's task
+    /// does, as for [`replaced_long`](Self::replaced_long).
+    #[must_use = "a socket whose wait the budget ended is dropped by its task"]
+    pub fn waited_long(&self, ends: bool) -> bool {
+        let level = self.shared.level;
+        let r = self.role.at();
+        let end = {
+            let mut table = self.shared.table();
+            let Table {
+                held, boot, hour, ..
+            } = &mut *table;
+            let Some(slot) = held
+                .get_mut(&(self.role, self.identity))
+                .and_then(|slots| slots.iter_mut().find(|s| s.id == self.id))
+            else {
+                return false;
+            };
+            if slot.ending {
+                return true;
+            }
+            // A socket the number marked still waits, and its wait counts
+            // it: once by each.
+            if slot.working || slot.waited {
+                return false;
+            }
+            slot.waited = true;
+            boot[r].waited_out += 1;
+            hour[r].waited_out += 1;
+            if !ends {
+                return false;
+            }
+            // Out of its identity's number from here, at `shadow` as at
+            // `act`.
+            slot.wait_ends = true;
+            if level != Level::Act {
+                return false;
+            }
+            slot.ending = true;
+            // The flag in the same step, as at an admit over the number.
+            slot.end.raised.store(true, Ordering::SeqCst);
+            boot[r].waited_out_ended += 1;
+            hour[r].waited_out_ended += 1;
+            slot.end.clone()
+        };
+        end.raise();
+        true
     }
 
     /// What this socket's connection goes by where a module names it, so
@@ -2630,5 +2776,225 @@ mod tests {
         assert_eq!(REPLACED_KEPT, 16);
         budget.set_replaced_for(Duration::from_millis(40));
         assert_eq!(budget.replaced_for(), Duration::from_millis(40));
+    }
+
+    // FR-162 P3: the wait of a socket that waits for its work. Its counts are
+    // its own, and the number's four are the number's alone.
+
+    /// The number's four counts for `role`, then the wait's three.
+    fn counted(budget: &SocketBudget, role: Role) -> ([u64; 4], [u64; 3]) {
+        let now = budget.gauges(role);
+        (
+            [
+                now.would_end_total,
+                now.would_end_then_worked_total,
+                now.ended_total,
+                now.ended_then_worked_total,
+            ],
+            [
+                now.waited_out_total,
+                now.waited_out_ended_total,
+                now.waited_out_then_worked_total,
+            ],
+        )
+    }
+
+    #[test]
+    fn a_socket_whose_wait_ran_out_is_ended_at_act_when_its_wait_ends_sockets() {
+        let budget = SocketBudget::starting_at(Level::Act, 0);
+        let held = let_in(&budget, Role::TunnelClient, who(), Policy::COUNTED, 2);
+        assert!(held[0].waited_long(true), "the wait ends it here");
+        assert_eq!(ended(&held), [true, false], "and no other socket");
+        assert!(held[0].waited_long(true), "asked again, it is still ended");
+        assert_eq!(counted(&budget, Role::TunnelClient), ([0; 4], [1, 1, 0]));
+        // Work that reaches it after its end is refused, and counted once, as
+        // the wait's.
+        assert!(!held[0].working());
+        assert!(!held[0].working());
+        assert_eq!(counted(&budget, Role::TunnelClient), ([0; 4], [1, 1, 1]));
+        assert_eq!(budget.gauges(Role::TunnelClient).ending, 1);
+        let hour = budget.take_hour(3_600_000);
+        let of = &hour.tunnel_client;
+        assert_eq!(
+            (
+                of.waited_out,
+                of.waited_out_ended,
+                of.waited_out_then_worked
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            (of.would_end, of.ended, of.ended_then_worked, of.number),
+            (0, 0, 0, None)
+        );
+        assert_eq!(of.youngest_ms, None, "the youngest is the number's");
+    }
+
+    #[test]
+    fn at_shadow_a_socket_whose_wait_ran_out_stays_and_work_that_reaches_it_is_counted() {
+        let budget = SocketBudget::new(Level::Shadow);
+        let held = let_in(&budget, Role::Relay, who(), Policy::COUNTED, 1);
+        assert!(!held[0].waited_long(true), "at shadow it stays");
+        assert!(!held[0].waited_long(true), "asked again, it stays");
+        assert!(!held[0].is_ended());
+        assert_eq!(
+            counted(&budget, Role::Relay),
+            ([0; 4], [1, 0, 0]),
+            "counted once"
+        );
+        // It goes on to carry work, which at act it would not have.
+        assert!(held[0].working());
+        assert_eq!(counted(&budget, Role::Relay), ([0; 4], [1, 0, 1]));
+    }
+
+    #[test]
+    fn a_wait_that_only_counts_ends_no_socket_at_any_level() {
+        for level in [Level::Shadow, Level::Act] {
+            let budget = SocketBudget::new(level);
+            let held = let_in(&budget, Role::TunnelClient, who(), Policy::COUNTED, 1);
+            assert!(!held[0].waited_long(false), "{level:?}");
+            assert!(!held[0].waited_long(false), "{level:?}: asked again");
+            assert!(!held[0].is_ended(), "{level:?}");
+            assert_eq!(
+                counted(&budget, Role::TunnelClient),
+                ([0; 4], [1, 0, 0]),
+                "{level:?}: counted once"
+            );
+            assert!(held[0].working(), "{level:?}");
+            assert_eq!(
+                counted(&budget, Role::TunnelClient),
+                ([0; 4], [1, 0, 1]),
+                "{level:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wait_never_ends_a_socket_that_carries_work() {
+        let budget = SocketBudget::new(Level::Act);
+        let id = who();
+        let held = let_in(&budget, Role::TunnelClient, id, Policy::COUNTED, 1);
+        assert!(held[0].working());
+        let at_work = budget.admit_working(Role::Relay, id).expect("a permit");
+        assert!(!held[0].waited_long(true));
+        assert!(!at_work.waited_long(true));
+        assert!(!held[0].is_ended() && !at_work.is_ended());
+        for role in [Role::TunnelClient, Role::Relay] {
+            assert_eq!(
+                counted(&budget, role),
+                ([0; 4], [0; 3]),
+                "{role:?}: nothing counted"
+            );
+        }
+    }
+
+    /// A socket its wait only counted is still held against its number. The
+    /// number's end of it is the number's, and work that then reaches it is
+    /// counted once by each.
+    #[test]
+    fn a_socket_its_wait_only_counted_is_still_held_against_its_number() {
+        let budget = SocketBudget::new(Level::Act);
+        let id = who();
+        let policy = Policy::waiting_at_most(1);
+        let first = budget
+            .admit(Role::TunnelClient, id, policy)
+            .expect("a permit");
+        assert!(!first.waited_long(false));
+        assert_eq!(counted(&budget, Role::TunnelClient), ([0; 4], [1, 0, 0]));
+        let second = budget
+            .admit(Role::TunnelClient, id, policy)
+            .expect("a permit");
+        assert!(
+            first.is_ended() && !second.is_ended(),
+            "over the number, the oldest that waits is ended"
+        );
+        assert_eq!(
+            counted(&budget, Role::TunnelClient),
+            ([0, 0, 1, 0], [1, 0, 0])
+        );
+        assert!(first.waited_long(false), "ended by the number");
+        assert!(!first.working());
+        assert_eq!(
+            counted(&budget, Role::TunnelClient),
+            ([0, 0, 1, 1], [1, 0, 1])
+        );
+    }
+
+    /// The number marks at `shadow` the sockets it ends at `act`, whatever
+    /// the wait counted, and the two count apart. With its wait set, a
+    /// socket whose wait ran out is out of the number at `shadow` as at
+    /// `act`. Unset, it is still held against the number at both.
+    #[test]
+    fn the_number_marks_at_shadow_what_it_ends_at_act_and_counts_apart_from_the_wait() {
+        for ends in [true, false] {
+            let (shadow, act) = (
+                SocketBudget::new(Level::Shadow),
+                SocketBudget::new(Level::Act),
+            );
+            let id = who();
+            let policy = Policy::waiting_at_most(1);
+            let mut held = Vec::new();
+            for budget in [&shadow, &act] {
+                let first = budget
+                    .admit(Role::TunnelClient, id, policy)
+                    .expect("a permit");
+                let _ = first.waited_long(ends);
+                held.push(first);
+                held.extend(let_in(budget, Role::TunnelClient, id, policy, 2));
+            }
+            let (s, a) = (
+                shadow.gauges(Role::TunnelClient),
+                act.gauges(Role::TunnelClient),
+            );
+            let over = if ends { 1 } else { 2 };
+            assert_eq!(
+                (s.would_end_total, s.ended_total),
+                (over, 0),
+                "ends {ends}: {s:?}"
+            );
+            assert_eq!(
+                (a.would_end_total, a.ended_total),
+                (0, over),
+                "ends {ends}: {a:?}"
+            );
+            assert_eq!(
+                (s.waited_out_total, s.waited_out_ended_total),
+                (1, 0),
+                "ends {ends}: {s:?}"
+            );
+            assert_eq!(
+                (a.waited_out_total, a.waited_out_ended_total),
+                (1, u64::from(ends)),
+                "ends {ends}: {a:?}"
+            );
+        }
+    }
+
+    /// A socket the number marked at `shadow` and whose wait then ran out is
+    /// counted once by each, and work that reaches it after once by each.
+    #[test]
+    fn a_socket_the_number_marked_and_its_wait_counted_is_counted_once_by_each() {
+        for ends in [true, false] {
+            let budget = SocketBudget::new(Level::Shadow);
+            let held = let_in(&budget, Role::Relay, who(), Policy::waiting_at_most(1), 2);
+            assert_eq!(
+                counted(&budget, Role::Relay),
+                ([1, 0, 0, 0], [0; 3]),
+                "ends {ends}: the number marks the oldest"
+            );
+            assert!(!held[0].waited_long(ends), "ends {ends}");
+            assert!(!held[0].waited_long(ends), "ends {ends}: asked again");
+            assert_eq!(
+                counted(&budget, Role::Relay),
+                ([1, 0, 0, 0], [1, 0, 0]),
+                "ends {ends}"
+            );
+            assert!(held[0].working(), "ends {ends}: at shadow it goes on");
+            assert_eq!(
+                counted(&budget, Role::Relay),
+                ([1, 1, 0, 0], [1, 0, 1]),
+                "ends {ends}"
+            );
+        }
     }
 }

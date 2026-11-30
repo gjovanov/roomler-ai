@@ -159,7 +159,7 @@ pub(crate) async fn join_admitted(ws: &mut Ws, seed: u8) {
     );
 }
 
-async fn set_mode(app: &TestApp, t: &SeededTenant, mode: &str) {
+pub(crate) async fn set_mode(app: &TestApp, t: &SeededTenant, mode: &str) {
     let resp = app
         .auth_put(
             &format!("/api/tenant/{}/overlay-retired-keys", t.tenant_id),

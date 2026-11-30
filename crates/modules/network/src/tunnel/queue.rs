@@ -296,6 +296,29 @@ impl OriginQueue {
     pub(crate) fn same_channel(&self, tx: &mpsc::Sender<ServerMsg>) -> bool {
         self.tx.same_channel(tx)
     }
+
+    /// FR-162 P3 — the connection this queue feeds has ended. A tunnel
+    /// client's own loop says so as it leaves, ahead of everything its end
+    /// gives back. From here no frame is queued for it, and
+    /// [`is_open`](Self::is_open) answers `false` whether or not its write
+    /// side has let the receiver go yet. Nothing for a device origin's
+    /// queue: that connection is the device's own.
+    pub(crate) fn close(&self) {
+        if let WhenFull::End(end) = &self.full {
+            end.ended.store(true, Ordering::Release);
+        }
+    }
+
+    /// FR-162 P3 — whether the connection this queue feeds still drains it.
+    /// A tunnel client's loop says its end itself ([`close`](Self::close)),
+    /// and the receiver goes with the connection's write side after it.
+    pub(crate) fn is_open(&self) -> bool {
+        let ended = match &self.full {
+            WhenFull::End(end) => end.ended.load(Ordering::Acquire),
+            WhenFull::Drop { .. } => false,
+        };
+        !ended && !self.tx.is_closed()
+    }
 }
 
 impl ClientEnd {

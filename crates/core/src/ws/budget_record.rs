@@ -81,6 +81,9 @@ fn role_document(of: &HourOfRole) -> Document {
         "ended": long(of.ended),
         "ended_then_worked": long(of.ended_then_worked),
         "youngest_ms": of.youngest_ms.map(long),
+        "waited_out": long(of.waited_out),
+        "waited_out_ended": long(of.waited_out_ended),
+        "waited_out_then_worked": long(of.waited_out_then_worked),
     }
 }
 
@@ -293,6 +296,9 @@ mod tests {
             ("would_end_then_worked", 1),
             ("ended", 0),
             ("ended_then_worked", 0),
+            ("waited_out", 0),
+            ("waited_out_ended", 0),
+            ("waited_out_then_worked", 0),
         ] {
             assert_eq!(of.get_i64(key).unwrap(), is, "{key}");
         }
@@ -315,6 +321,43 @@ mod tests {
         assert_eq!(relay.get_i64("identities").unwrap(), 0);
 
         assert!(!document.to_string().contains(&device.to_hex()));
+        drop(held);
+    }
+
+    /// The wait's counts (FR-162 P3) are fields of every role, apart from
+    /// the number's.
+    #[test]
+    fn a_record_holds_the_waits_counts_apart_from_the_numbers() {
+        let budget = SocketBudget::starting_at(Level::Act, 0);
+        let client = ObjectId::new();
+        let held: Vec<_> = (0..2)
+            .filter_map(|_| budget.admit(Role::TunnelClient, client, Policy::COUNTED))
+            .collect();
+        assert!(held[0].waited_long(true), "its wait ends it at act");
+        assert!(!held[1].waited_long(false), "its wait only counts");
+        assert!(held[1].working(), "and then it carries work");
+        let hour = budget.take_hour(HOUR_MS);
+        let (_, document) = hour_document(&pod(), Level::Act, &hour);
+        let roles = document.get_document("roles").unwrap();
+        let of = roles.get_document("tunnel_client").unwrap();
+        for (key, is) in [
+            ("waited_out", 2),
+            ("waited_out_ended", 1),
+            ("waited_out_then_worked", 1),
+            ("would_end", 0),
+            ("would_end_then_worked", 0),
+            ("ended", 0),
+            ("ended_then_worked", 0),
+        ] {
+            assert_eq!(of.get_i64(key).unwrap(), is, "{key}");
+        }
+        assert_eq!(of.get("youngest_ms"), Some(&Bson::Null));
+        for role in ["device", "person", "relay"] {
+            let of = roles.get_document(role).unwrap();
+            for key in ["waited_out", "waited_out_ended", "waited_out_then_worked"] {
+                assert_eq!(of.get_i64(key).unwrap(), 0, "{role}: {key}");
+            }
+        }
         drop(held);
     }
 
@@ -420,8 +463,8 @@ mod tests {
         assert_eq!(list("RECORD"), keys(&document));
         let roles = document.get_document("roles").unwrap();
         assert_eq!(list("ROLES"), keys(roles));
-        // A role's fields are the reader's three lists together.
-        let mut reads = [list("SUMS"), list("MOSTS"), list("OTHERS")].concat();
+        // A role's fields are the reader's four lists together.
+        let mut reads = [list("SUMS"), list("MOSTS"), list("OTHERS"), list("WAITS")].concat();
         reads.sort_unstable();
         let mut writes = keys(roles.get_document("device").unwrap());
         writes.sort_unstable();
