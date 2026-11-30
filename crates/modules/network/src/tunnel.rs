@@ -42,6 +42,7 @@ use roomler_ai_remote_control::{
         REJECT_REASON_SESSION_MISMATCH, RejectKind, ServerMsg,
     },
 };
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -60,6 +61,7 @@ use roomler_core::cluster::directory::{
     OwnershipDirectory, TUNNEL_CLIENT_CHECK_SECS, TUNNEL_CLIENT_TTL_SECS, tunnel_client_key,
 };
 use roomler_core::ws::upgrade::{MAX_WS_MESSAGE_BYTES, send_goodbye_and_close, tid_matches_claim};
+use roomler_core::ws::writer::SendDeadline;
 
 /// #4662 — a tunnel client's queue, as the server's other parts reach it.
 mod queue;
@@ -103,25 +105,46 @@ fn keepalive(rc: &roomler_ai_config::RcSettings) -> (Duration, Duration) {
 /// first ([`end_socket`]).
 const END_TOLD_WITHIN: Duration = Duration::from_secs(5);
 
-/// #4649 — how long one write to a tunnel client's socket may take. A write
-/// that has not completed by then ends the socket as a lost link, through the
-/// teardown the receive deadline's end takes ([`write_side`]).
+/// #4649 — the base of how long one write to a tunnel client's socket may
+/// take: 30 s. #4680 — each write also gets the time its bytes take at
+/// [`TUNNEL_SEND_FLOOR`]. A write that has not completed by then ends the
+/// socket as a lost link, through the teardown the receive deadline's end
+/// takes ([`write_side`]).
 ///
 /// A write waits only once the client has read nothing for as long as the
 /// buffers between the two sides take to fill, so a client that reads never
-/// meets the deadline. What the server writes here is small: its replies, what
-/// the session's exit relays, overlay pushes, a Ping each keepalive period. The
-/// one client of this socket, `roomler`, reads it for the socket's whole life
-/// (`agents/roomler-cli/src/forward.rs`); the daemon drives its own tunnel
-/// sessions over its agent socket. 30 s is the keepalive's period
-/// ([`TUNNEL_PING_EVERY`]) and a third of the receive deadline, where a
-/// client that reads takes each of these frames in milliseconds.
+/// meets the deadline. Most of what the server writes here is small: its
+/// replies, what the session's exit relays, overlay deltas, a Ping each
+/// keepalive period. One frame is not: the overlay netmap a tunnel-client
+/// node gets at each join grows with its organisation, and its write completes
+/// only as fast as the link carries it, so each write's deadline grows with
+/// its size. The one client of this socket, `roomler`, reads it for the
+/// socket's whole life (`agents/roomler-cli/src/forward.rs`); the daemon
+/// drives its own tunnel sessions over its agent socket. 30 s is the
+/// keepalive's period ([`TUNNEL_PING_EVERY`]) and a third of the receive
+/// deadline, where a client that reads takes each small frame in milliseconds.
 const TUNNEL_SEND_DEADLINE: Duration = Duration::from_secs(30);
 
+/// #4680 — the rate each write to a tunnel client's socket is given for its
+/// bytes, on top of [`TUNNEL_SEND_DEADLINE`]: 32 KiB/s, about 256 kbit/s, as
+/// on a device's control socket (fleet's `AGENT_SOCKET_SEND_FLOOR`). Most
+/// frames here are a few hundred bytes, which adds milliseconds. The largest
+/// is the overlay netmap, at about 0.3 to 0.75 KB a peer: 7.5 MB for 10,000
+/// peers, which gets 30 s + 229 s. A frame the session's exit relays comes
+/// from one message on the exit's own socket, at most the 8 MiB a socket
+/// takes in one message ([`MAX_WS_MESSAGE_BYTES`]), which gets 30 s + 256 s.
+/// A link that carries 256 kbit/s completes each.
+const TUNNEL_SEND_FLOOR: NonZeroU32 = NonZeroU32::new(32 * 1024).unwrap();
+
 /// The send deadline a tunnel client's socket runs: [`TUNNEL_SEND_DEADLINE`],
-/// or a test's (`rc.tunnel_send_deadline`, which no deployment can set).
-fn send_deadline(rc: &roomler_ai_config::RcSettings) -> Duration {
-    rc.tunnel_send_deadline.unwrap_or(TUNNEL_SEND_DEADLINE)
+/// or a test's (`rc.tunnel_send_deadline`, which no deployment can set), plus
+/// each write's bytes at [`TUNNEL_SEND_FLOOR`]. The test's replaces the base
+/// only.
+fn send_deadline(rc: &roomler_ai_config::RcSettings) -> SendDeadline {
+    SendDeadline::scaled(
+        rc.tunnel_send_deadline.unwrap_or(TUNNEL_SEND_DEADLINE),
+        TUNNEL_SEND_FLOOR,
+    )
 }
 
 /// How long the server's end gives a tunnel client's write side ([`WriteSide::end`]) to
@@ -260,8 +283,9 @@ pub async fn handle_tunnel_client_socket(
         dialed_tid,
         conn_established_ms,
         server_ended: roomler_core::ServerEnded::default(),
+        // #4680 — a reply's wait for room is not a write: it keeps the base.
         reply_deadline: Some(ReplyDeadline {
-            within: deadline,
+            within: deadline.for_len(0),
             write_side: write.abort.clone(),
         }),
         // FR-158 P2 keeps no tunnel client's session.
@@ -314,7 +338,7 @@ pub async fn handle_tunnel_client_socket(
             ended = &mut writer => {
                 match ended {
                     Ok(WriteEnd::Lost { timed_out }) => info!(
-                        %tunnel_client_id, timed_out, deadline_s = deadline.as_secs(),
+                        %tunnel_client_id, timed_out, base_s = deadline.for_len(0).as_secs(),
                         "a write to the tunnel-client WS failed or missed its send deadline; ending it as a lost link"
                     ),
                     ended => debug!(%tunnel_client_id, ?ended, "tunnel-client WS write side ended"),
@@ -744,8 +768,8 @@ pub struct Originator {
 }
 
 /// #4649 — the bound on a tunnel-client WS's replies: a reply that cannot be
-/// queued `within` the send deadline ends the socket's write side, and the
-/// socket ends as a lost link.
+/// queued `within` the send deadline's base (#4680) ends the socket's write
+/// side, and the socket ends as a lost link.
 #[derive(Clone)]
 pub struct ReplyDeadline {
     within: Duration,
@@ -756,8 +780,8 @@ impl Originator {
     /// Queue `msg` for the originator's socket. On a tunnel-client WS the
     /// wait for room is bounded ([`ReplyDeadline`]), so a handler of its
     /// connection loop always returns to the loop: a reply that finds no room
-    /// within the send deadline ends the socket's write side, and the loop
-    /// then ends the socket as a lost link.
+    /// within the send deadline's base ends the socket's write side, and the
+    /// loop then ends the socket as a lost link.
     async fn reply(&self, msg: ServerMsg) {
         let Some(bound) = &self.reply_deadline else {
             return send_msg(&self.outbound_tx, msg).await;
@@ -2033,7 +2057,8 @@ enum WriteEnd {
 /// writes the queue's frames in order; #4571's keepalive Ping every
 /// `ping_every`, as the DERP socket's write task sends its own (`derp.rs`);
 /// and, on the server's end ([`WriteSide::end`]), what is queued and then the
-/// close. Each write completes within `deadline`, or the writer ends with
+/// close. Each write completes within `deadline`'s time for its frame
+/// ([`write`]; the close within the base), or the writer ends with
 /// [`WriteEnd::Lost`] and the connection loop, which selects on this task,
 /// ends the socket as a lost link. A client answers each Ping while it reads
 /// (tungstenite does it), so every released `roomler` stays inside the
@@ -2045,7 +2070,7 @@ async fn write_side<S>(
     bytes: QueuedBytes,
     mut end: mpsc::Receiver<oneshot::Sender<()>>,
     ping_every: Duration,
-    deadline: Duration,
+    deadline: SendDeadline,
 ) -> WriteEnd
 where
     S: Sink<Message> + Unpin,
@@ -2070,7 +2095,7 @@ where
                     }
                 }
                 if written {
-                    let _ = tokio::time::timeout(deadline, sink.close()).await;
+                    let _ = tokio::time::timeout(deadline.for_len(0), sink.close()).await;
                 }
                 let _ = done.send(());
                 return WriteEnd::Closed;
@@ -2090,16 +2115,30 @@ where
     }
 }
 
-/// One frame onto the sink, within `deadline`: [`WriteEnd::Lost`] for a write
-/// that failed or did not complete in time.
-async fn write<S>(sink: &mut S, frame: Message, deadline: Duration) -> Result<(), WriteEnd>
+/// One frame onto the sink, within `deadline`'s time for it: the base, and
+/// #4680, its bytes at the floor ([`SendDeadline::for_len`], counted as
+/// [`weight`] counts them). [`WriteEnd::Lost`] for a write that failed or did
+/// not complete in time.
+async fn write<S>(sink: &mut S, frame: Message, deadline: SendDeadline) -> Result<(), WriteEnd>
 where
     S: Sink<Message> + Unpin,
 {
-    match tokio::time::timeout(deadline, sink.send(frame)).await {
+    let within = deadline.for_len(weight(&frame));
+    match tokio::time::timeout(within, sink.send(frame)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(_)) => Err(WriteEnd::Lost { timed_out: false }),
         Err(_) => Err(WriteEnd::Lost { timed_out: true }),
+    }
+}
+
+/// #4680 — what a frame counts toward its write's deadline: its payload, as
+/// core's writer counts it (`roomler_core::ws::writer`). A Ping's is empty, so
+/// a Ping gets the base.
+fn weight(frame: &Message) -> usize {
+    match frame {
+        Message::Text(text) => text.len(),
+        Message::Binary(data) | Message::Ping(data) | Message::Pong(data) => data.len(),
+        Message::Close(_) => 0,
     }
 }
 
@@ -3180,13 +3219,291 @@ mod tests {
         QueuedBytes::new(usize::MAX)
     }
 
-    /// A deployment gives each write 30 s; only a test's deadline replaces it.
+    /// The same deadline for every write, whatever its size: the cells of
+    /// the write side's ends, which #4680 does not change.
+    fn fixed(deadline: Duration) -> SendDeadline {
+        SendDeadline::fixed(deadline)
+    }
+
+    /// #4680 — a deployment gives each write 30 s plus its bytes at 32 KiB/s:
+    /// a Ping or the close 30 s, a frame of a few hundred bytes milliseconds
+    /// more, and the netmap of an organisation of 10,000 peers about 30 s +
+    /// 229 s. Only a test's deadline replaces the 30 s, and the bytes' time
+    /// stays.
     #[test]
-    fn a_deployment_gives_each_write_30_s() {
+    fn a_deployments_send_deadline_grows_with_the_size_of_the_write() {
+        let (secs, ms) = (Duration::from_secs, Duration::from_millis);
         let mut rc = roomler_ai_config::RcSettings::default();
-        assert_eq!(send_deadline(&rc), Duration::from_secs(30));
-        rc.tunnel_send_deadline = Some(Duration::from_millis(250));
-        assert_eq!(send_deadline(&rc), Duration::from_millis(250));
+        let deadline = send_deadline(&rc);
+        assert_eq!(deadline.for_len(0), secs(30), "a Ping, the close");
+        assert_eq!(deadline.for_len(670), secs(30) + ms(20), "an overlay delta");
+        assert_eq!(deadline.for_len(32 * 1024), secs(31));
+        assert_eq!(
+            deadline.for_len(7_500_000),
+            secs(30) + ms(228_881),
+            "the netmap of 10,000 peers"
+        );
+
+        rc.tunnel_send_deadline = Some(ms(250));
+        let deadline = send_deadline(&rc);
+        assert_eq!(deadline.for_len(0), ms(250));
+        assert_eq!(deadline.for_len(32 * 1024), ms(1250));
+        assert_eq!(deadline.for_len(7_500_000), ms(250 + 228_881));
+    }
+
+    /// A sink whose every write completes `after` it starts, as a link that
+    /// takes that long to carry each frame. Each frame it takes goes to
+    /// `written`; its close completes once its last write has.
+    struct WritesAfter {
+        after: Duration,
+        writing: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+        written: futures::channel::mpsc::UnboundedSender<Message>,
+    }
+
+    impl Sink<Message> for WritesAfter {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            self.poll_flush(cx)
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, frame: Message) -> Result<(), Self::Error> {
+            let this = self.get_mut();
+            this.writing = Some(Box::pin(tokio::time::sleep(this.after)));
+            let _ = this.written.unbounded_send(frame);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            let this = self.get_mut();
+            if let Some(writing) = this.writing.as_mut() {
+                std::task::ready!(std::future::Future::poll(writing.as_mut(), cx));
+                this.writing = None;
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    /// A sink that takes every text frame at once and never completes the
+    /// write of a Ping, or its close.
+    #[derive(Default)]
+    struct TakesTextOnly {
+        stalled: bool,
+    }
+
+    impl Sink<Message> for TakesTextOnly {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            self.poll_flush(cx)
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, frame: Message) -> Result<(), Self::Error> {
+            self.get_mut().stalled = matches!(frame, Message::Ping(_));
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            if self.stalled {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// A deployment's settings with a test's base, [`BOUND`]: each write gets
+    /// the base plus its bytes at the deployment's floor.
+    fn test_base() -> roomler_ai_config::RcSettings {
+        roomler_ai_config::RcSettings {
+            tunnel_send_deadline: Some(BOUND),
+            ..Default::default()
+        }
+    }
+
+    /// A frame of 32 KiB and a few bytes more: at the deployment's floor, the
+    /// base plus a second and a few milliseconds.
+    fn frame_of_32_kib() -> ServerMsg {
+        sized(32 * 1024)
+    }
+
+    /// A frame of 64 KiB and a few bytes more: the base plus two seconds.
+    fn frame_of_64_kib() -> ServerMsg {
+        sized(64 * 1024)
+    }
+
+    /// #4680 — a write that takes longer than the base but completes within
+    /// its frame's deadline does not end the socket: the frame is written, and
+    /// the write side ends only with its queue. On the real clock, with the
+    /// test's base and the deployment's floor: the frame's deadline is the
+    /// base plus a second, and the link carries it in two and a half bases.
+    #[tokio::test]
+    async fn a_write_that_completes_after_the_base_within_its_deadline_keeps_the_socket() {
+        let rc = test_base();
+        let after = 2 * BOUND + BOUND / 2;
+        let (written, read) = futures::channel::mpsc::unbounded();
+        let sink = WritesAfter {
+            after,
+            writing: None,
+            written,
+        };
+        let (queue_tx, queue) = mpsc::channel(4);
+        let (_end_tx, end) = mpsc::channel(1);
+        let started = tokio::time::Instant::now();
+        let writer = tokio::spawn(write_side(
+            sink,
+            queue,
+            any_bytes(),
+            end,
+            HOUR,
+            send_deadline(&rc),
+        ));
+        let frame = frame_of_32_kib();
+        let text = serde_json::to_string(&frame).unwrap();
+        queue_tx.try_send(frame).unwrap();
+        drop(queue_tx);
+
+        let ended = tokio::time::timeout(BOUND + Duration::from_secs(1) + SLACK, writer)
+            .await
+            .expect("the write side ends with its queue")
+            .unwrap();
+
+        assert_eq!(
+            ended,
+            WriteEnd::QueueClosed,
+            "the write had its frame's deadline, not the base"
+        );
+        assert!(
+            started.elapsed() >= after,
+            "the write took longer than the base: {:?}",
+            started.elapsed()
+        );
+        let written: Vec<Message> = read.collect().await;
+        assert_eq!(written, vec![Message::text(text)], "the frame is written");
+    }
+
+    /// #4680 — a write that does not complete within its frame's deadline
+    /// still ends the socket as a lost link: at the base plus its bytes at the
+    /// floor, no earlier.
+    #[tokio::test]
+    async fn a_write_that_misses_its_deadline_ends_the_socket_at_that_deadline() {
+        let rc = test_base();
+        let within = BOUND + Duration::from_secs(1);
+        let (queue_tx, queue) = mpsc::channel(4);
+        let (_end_tx, end) = mpsc::channel(1);
+        let started = tokio::time::Instant::now();
+        let writer = tokio::spawn(write_side(
+            NeverWrites,
+            queue,
+            any_bytes(),
+            end,
+            HOUR,
+            send_deadline(&rc),
+        ));
+        queue_tx.try_send(frame_of_32_kib()).unwrap();
+
+        let ended = tokio::time::timeout(within + SLACK, writer)
+            .await
+            .expect("the write side ends at the frame's deadline")
+            .unwrap();
+
+        assert_eq!(ended, WriteEnd::Lost { timed_out: true });
+        assert!(
+            started.elapsed() >= within,
+            "the write had the base and its bytes' time: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #4680 — a Ping's write gets the base, whatever frame went before it:
+    /// after a frame of 64 KiB is written, the next period's Ping, which never
+    /// completes, ends the socket one base after it went, not two seconds.
+    #[tokio::test]
+    async fn a_ping_gets_the_base_whatever_frame_went_before_it() {
+        let rc = test_base();
+        let (queue_tx, queue) = mpsc::channel(4);
+        let (_end_tx, end) = mpsc::channel(1);
+        queue_tx.try_send(frame_of_64_kib()).unwrap();
+        let started = tokio::time::Instant::now();
+
+        let ended = tokio::time::timeout(
+            2 * BOUND + SLACK,
+            write_side(
+                TakesTextOnly::default(),
+                queue,
+                any_bytes(),
+                end,
+                BOUND,
+                send_deadline(&rc),
+            ),
+        )
+        .await
+        .expect("the Ping's write ends one base after it went");
+
+        assert_eq!(ended, WriteEnd::Lost { timed_out: true });
+        assert!(
+            started.elapsed() >= 2 * BOUND,
+            "the Ping goes one period in and has the base"
+        );
+    }
+
+    /// #4680 — the server's end closes within the base, whatever frame went
+    /// before the close: the queue's frame of 64 KiB is written, and a close
+    /// that never completes ends the write side one base later, not two
+    /// seconds.
+    #[tokio::test]
+    async fn the_close_gets_the_base_whatever_frame_went_before_it() {
+        let rc = test_base();
+        let (queue_tx, queue) = mpsc::channel(4);
+        let (end_tx, end) = mpsc::channel(1);
+        let (done, closed) = oneshot::channel();
+        queue_tx.try_send(frame_of_64_kib()).unwrap();
+        end_tx.try_send(done).unwrap();
+        let started = tokio::time::Instant::now();
+
+        let ended = tokio::time::timeout(
+            BOUND + SLACK,
+            write_side(
+                TakesTextOnly::default(),
+                queue,
+                any_bytes(),
+                end,
+                HOUR,
+                send_deadline(&rc),
+            ),
+        )
+        .await
+        .expect("the close ends one base after the frame");
+
+        assert_eq!(ended, WriteEnd::Closed);
+        assert!(started.elapsed() >= BOUND, "the close had the base");
+        assert!(closed.await.is_ok(), "the end is answered");
     }
 
     #[tokio::test]
@@ -3200,7 +3517,7 @@ mod tests {
             any_bytes(),
             end,
             HOUR,
-            BOUND,
+            fixed(BOUND),
         ));
         queue_tx.try_send(reply_n(0)).unwrap();
 
@@ -3221,7 +3538,7 @@ mod tests {
 
         let ended = tokio::time::timeout(
             2 * BOUND + SLACK,
-            write_side(NeverWrites, queue, any_bytes(), end, BOUND, BOUND),
+            write_side(NeverWrites, queue, any_bytes(), end, BOUND, fixed(BOUND)),
         )
         .await
         .expect("the write side ends within the period and the deadline");
@@ -3245,7 +3562,7 @@ mod tests {
             any_bytes(),
             end,
             HOUR,
-            4 * WAIT,
+            fixed(4 * WAIT),
         ));
         queue_tx.try_send(reply_n(0)).unwrap();
         tokio::time::timeout(WAIT, async {
@@ -3292,7 +3609,14 @@ mod tests {
         let (sink, read) = futures::channel::mpsc::unbounded::<Message>();
         let (queue_tx, queue) = mpsc::channel(8);
         let (_end_tx, end) = mpsc::channel(1);
-        let writer = tokio::spawn(write_side(sink, queue, any_bytes(), end, BOUND / 2, BOUND));
+        let writer = tokio::spawn(write_side(
+            sink,
+            queue,
+            any_bytes(),
+            end,
+            BOUND / 2,
+            fixed(BOUND),
+        ));
         let mut sent = Vec::new();
         let started = tokio::time::Instant::now();
         while started.elapsed() < 6 * BOUND {
@@ -3344,7 +3668,7 @@ mod tests {
             any_bytes(),
             end_write,
             HOUR,
-            4 * WAIT,
+            fixed(4 * WAIT),
         ));
         let write = WriteSide {
             end: end_write_tx,
@@ -3404,7 +3728,14 @@ mod tests {
         let (sink, read) = futures::channel::mpsc::unbounded::<Message>();
         let (queue_tx, queue) = mpsc::channel(4);
         let (end_write_tx, end_write) = mpsc::channel(1);
-        let writer = tokio::spawn(write_side(sink, queue, any_bytes(), end_write, HOUR, BOUND));
+        let writer = tokio::spawn(write_side(
+            sink,
+            queue,
+            any_bytes(),
+            end_write,
+            HOUR,
+            fixed(BOUND),
+        ));
         let write = WriteSide {
             end: end_write_tx,
             abort: writer.abort_handle(),
@@ -3672,7 +4003,14 @@ mod tests {
         let (queue_tx, queue_rx) = mpsc::channel(4);
         let (_end_tx, end) = mpsc::channel(1);
         let bytes = QueuedBytes::new(2 * len);
-        let writer = tokio::spawn(write_side(sink, queue_rx, bytes.clone(), end, HOUR, WAIT));
+        let writer = tokio::spawn(write_side(
+            sink,
+            queue_rx,
+            bytes.clone(),
+            end,
+            HOUR,
+            fixed(WAIT),
+        ));
         let queue = OriginQueue::tunnel_client(
             ObjectId::new(),
             queue_tx,
