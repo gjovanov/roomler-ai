@@ -104,15 +104,18 @@ impl RTCIceGatherer {
             _ => CandidateType::Unspecified,
         };
 
-        // Roomler patch (#4500): this crate's own tests gather on loopback;
-        // see `confined_for_tests`. Any other build takes the engine's values.
+        // Roomler patch (#4500, #4549): this crate's own tests gather on
+        // loopback; see `confined_for_tests`. Any other build takes the
+        // engine's values.
         #[cfg(test)]
-        let (ip_filter, include_loopback, mdns_mode) = confined_for_tests(&self.setting_engine);
+        let (ip_filter, include_loopback, mdns_mode, server_socket_bind) =
+            confined_for_tests(&self.setting_engine);
         #[cfg(not(test))]
-        let (ip_filter, include_loopback, mdns_mode) = (
+        let (ip_filter, include_loopback, mdns_mode, server_socket_bind) = (
             self.setting_engine.candidates.ip_filter.clone(),
             self.setting_engine.candidates.include_loopback_candidate,
             self.setting_engine.candidates.multicast_dns_mode,
+            self.setting_engine.candidates.server_socket_bind,
         );
 
         let mut config = ice::agent::agent_config::AgentConfig {
@@ -131,6 +134,8 @@ impl RTCIceGatherer {
             ip_filter,
             // Roomler patch (FR-148 P4).
             carrier_rank: self.setting_engine.candidates.carrier_rank.clone(),
+            // Roomler patch (#4549).
+            server_socket_bind,
             nat_1to1_ips: self.setting_engine.candidates.nat_1to1_ips.clone(),
             nat_1to1_ip_candidate_type: nat_1to1_cand_type,
             include_loopback,
@@ -335,10 +340,11 @@ impl RTCIceGatherer {
 /// prompt. So the mDNS socket that the default `QueryOnly` mode opens on the
 /// multicast port stays closed, and unless a test chose its own filter or
 /// runs on a vnet (whose addresses are virtual), host candidates come from
-/// loopback alone. A test that asks for mDNS candidates (`QueryAndGather`)
-/// keeps the network it asked for and is kept off Windows instead, like the
-/// tests that bind a socket for a STUN server on the internet. `cfg(test)` is
-/// this crate's own test build: no dependent compiles this.
+/// loopback alone, and so do the sockets the server-reflexive and relay
+/// gathers bind (#4549). A test that asks for mDNS candidates
+/// (`QueryAndGather`) keeps the network it asked for and is kept off Windows
+/// instead. `cfg(test)` is this crate's own test build: no dependent compiles
+/// this.
 #[cfg(test)]
 fn confined_for_tests(
     setting_engine: &SettingEngine,
@@ -346,7 +352,9 @@ fn confined_for_tests(
     Arc<Option<ice::agent::agent_config::IpFilterFn>>,
     bool,
     ice::mdns::MulticastDnsMode,
+    ice::agent::agent_config::ServerSocketBind,
 ) {
+    use ice::agent::agent_config::ServerSocketBind;
     use ice::mdns::MulticastDnsMode;
     let c = &setting_engine.candidates;
     if c.multicast_dns_mode == MulticastDnsMode::QueryAndGather {
@@ -354,6 +362,7 @@ fn confined_for_tests(
             c.ip_filter.clone(),
             c.include_loopback_candidate,
             c.multicast_dns_mode,
+            c.server_socket_bind,
         );
     }
     let chosen = c.ip_filter.is_some() || c.interface_filter.is_some();
@@ -362,10 +371,16 @@ fn confined_for_tests(
             c.ip_filter.clone(),
             c.include_loopback_candidate,
             MulticastDnsMode::Disabled,
+            c.server_socket_bind,
         );
     }
     let loopback: ice::agent::agent_config::IpFilterFn = Box::new(|ip| ip.is_loopback());
-    (Arc::new(Some(loopback)), true, MulticastDnsMode::Disabled)
+    (
+        Arc::new(Some(loopback)),
+        true,
+        MulticastDnsMode::Disabled,
+        ServerSocketBind::Loopback,
+    )
 }
 
 #[cfg(test)]
@@ -378,11 +393,14 @@ mod test {
     use crate::ice_transport::ice_server::RTCIceServer;
 
     #[tokio::test]
-    #[cfg_attr(windows, ignore = "binds 0.0.0.0 for a STUN server on the internet: a firewall prompt on Windows (Roomler #4500)")]
     async fn test_new_ice_gatherer_success() -> Result<()> {
+        // Roomler patch (#4549): a STUN server on loopback, where upstream
+        // asks stun.l.google.com.
+        let (stun_url, stun_server) =
+            crate::peer_connection::peer_connection_test::loopback_stun().await;
         let opts = RTCIceGatherOptions {
             ice_servers: vec![RTCIceServer {
-                urls: vec!["stun:stun.l.google.com:19302".to_owned()],
+                urls: vec![stun_url],
                 ..Default::default()
             }],
             ..Default::default()
@@ -424,6 +442,15 @@ mod test {
         assert!(!candidates.is_empty(), "No candidates gathered");
 
         gatherer.close().await?;
+        stun_server.abort();
+
+        // Roomler patch (#4549): the STUN server answered a socket the
+        // confinement bound on loopback, the candidate's related address.
+        let srflx = candidates
+            .iter()
+            .find(|c| c.typ == RTCIceCandidateType::Srflx)
+            .expect("no server-reflexive candidate from the STUN server on loopback");
+        assert_eq!(srflx.related_address, "127.0.0.1", "{srflx:?}");
 
         Ok(())
     }

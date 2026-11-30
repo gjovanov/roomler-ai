@@ -50,6 +50,12 @@
 #     other candidate). Read only by the agent's carrier line. Cell:
 #     src/candidate/candidate_relay_test.rs
 #     (`a_relay_candidate_names_what_carries_its_allocation`).
+#   - src/agent/agent_config.rs, agent_internal.rs and agent_gather.rs
+#     (#4549): `AgentConfig::server_socket_bind`, where the server-reflexive
+#     gathers (STUN, and a 1:1 NAT mapping) and the TURN client over UDP bind
+#     their sockets. `ServerSocketBind::Unspecified`, the default, binds the
+#     `0.0.0.0` or `[::]` upstream binds; `Loopback` is set only by a test's
+#     confinement. Cells: `server_socket_bind_tests` in agent_gather.rs.
 #   - this Cargo.toml: the `tcp-turn-conn` path dependency below.
 
 [package]
