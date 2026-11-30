@@ -3409,3 +3409,30 @@ jobs:
         run: node scripts/test-peers-audit.cjs --selftest
       - name: Every peer a test builds, and every session peer it drives, is confined
         run: node scripts/test-peers-audit.cjs
+
+  scoped-default-audit:
+    # #4696 — a scoped tracing default is set in the capture helper and in the
+    # production callers the audit lists, and nowhere else:
+    # scripts/scoped-default-audit.cjs says what it reads. #3403's six entries
+    # in the root clippy.toml refuse those calls, but clippy reports every
+    # `disallowed-methods` entry under one lint, so an `#[expect]` written for
+    # another entry (#3938's `fmt` ones, which a hand-written capture needs)
+    # hides the six for its whole scope. The audit reads the calls by name, so
+    # no attribute hides one. The job takes seconds, so it runs on every pull
+    # request, docs-only ones too, with no `needs`, as a job of its own: a step
+    # in rust-lint would move every line below it that a doc anchors. The
+    # self-test runs first, so a green job means the audit caught every planted
+    # call.
+    #
+    # Appended after the last job.
+    name: A test sets a scoped default only through the capture helper (#4696)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prove the audit catches what it says (planted calls)
+        run: node scripts/scoped-default-audit.cjs --selftest
+      - name: No scoped default outside the capture helper and the listed callers
+        run: node scripts/scoped-default-audit.cjs
