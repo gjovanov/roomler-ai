@@ -689,7 +689,7 @@ consolidation they share **one implementation** —
 IPv4 → sort → dedup → FNV-1a 64 of the key `% len`; `pick_index_fnv1a` for
 fixed configured lists):
 
-- **overlay broker** (`crates/api/src/ws/overlay.rs`): computes the pick
+- **overlay broker** (`crates/modules/network/src/overlay.rs`): computes the pick
   authoritatively over a 300 s-cached resolve of the worker set, appends it
   as `&pin=<ip>` to the granted TURN URLs, and hands the *same* result to
   both ends of the pair (the `pair_key` is symmetric by construction);
