@@ -335,11 +335,11 @@ impl AppState {
             relay_floors: relay_floors.clone(),
             hooks: roomler_core::HookRegistry::default(),
             agent_socket: roomler_core::AgentSocketRegistry::default(),
-            // FR-162 P0 — this build's sockets count and never end one, so
-            // the level runs at `shadow` at most, whatever the setting asks.
+            // FR-162 P1 — a device's waiting socket hears its end and closes,
+            // so the level runs as high as the setting asks, `act` included.
             socket_budget: roomler_core::ws::budget::SocketBudget::from_setting(
                 &settings.ws.socket_budget,
-                roomler_core::ws::budget::Level::Shadow,
+                roomler_core::ws::budget::Level::Act,
             ),
             // FR-115 — plans bind only where they are sold (`saas` compiled
             // in and switched on); self-hosting stays free and unlimited.

@@ -70,7 +70,7 @@ pub async fn handle_agent_socket(
     let (socket_tx, mut socket_rx) = socket.split();
 
     // Wait for the agent's hello message — it announces OS + capabilities.
-    let hello = match read_hello(&mut socket_rx, HELLO_WAIT).await {
+    let hello = match hello_under_budget(&mut socket_rx, HELLO_WAIT, permit.as_ref()).await {
         Ok(ClientMsg::AgentHello {
             machine_name,
             os,
@@ -112,10 +112,10 @@ pub async fn handle_agent_socket(
         // device opens a replacement socket beside its control socket and
         // says no hello on it. When the old socket answers first, the
         // replacement closes with the probe's own reason, and nothing was
-        // ever registered for it. `log_before_hello` writes that end at
-        // debug and every other at warn.
+        // ever registered for it. `end_before_hello` writes that end at debug
+        // and every other at warn, and closes a socket the budget ended.
         Err(end) => {
-            end.log_before_hello(agent_id);
+            end_before_hello(end, socket_tx, agent_id).await;
             return;
         }
     };
@@ -375,11 +375,11 @@ pub async fn handle_agent_socket(
         .await;
         return;
     }
-    // FR-162 — the hello registered: from here the socket carries work, and
-    // the socket budget never ends it.
-    if let Some(permit) = &permit {
-        permit.working();
-    }
+    // FR-162 — the socket has carried work since its hello was read
+    // (`hello_under_budget`), and the socket budget never ends a socket at
+    // work. So no connection the Hub holds is one the budget ended: a socket
+    // it ended registered nothing.
+    debug_assert!(permit.as_ref().is_none_or(|permit| !permit.is_ended()));
     // FR-138 — the window goes out before anything answers a claim, and a
     // claim refused at once (no window, or past the device's capacity) is
     // answered now.
@@ -2053,7 +2053,7 @@ pub async fn ws_upgrade_agent(
     // FR-155 P1b — what the hub keeps for the rotation's sweep and floor.
     let generation = claims.generation;
     // FR-162 — counted from here to the end of the socket's task, and waiting
-    // until its hello registers. Taken after every refusal that answers
+    // until its hello is read. Taken after every refusal that answers
     // before the upgrade, so a credential turned away there takes no place
     // in the table; a device refused after it holds its place until its
     // goodbye is written. An upgrade that never completes drops the permit
@@ -2224,6 +2224,76 @@ fn close_queue(sender: WsSender, end: &SocketEnd) {
         SocketEnd::Cancelled(Some(crate::hub::CancelReason::Quarantined))
     ) {
         let _ = sender.send(refused_close());
+    }
+}
+
+/// FR-162 P1 — a control socket's hello ([`read_hello`]), unless the socket
+/// budget ends the socket first: its device holds more sockets that have said
+/// no hello than its number, and this one is the oldest of them. Such a
+/// socket is an attempt its daemon gave up when it dialed again.
+///
+/// A socket whose hello is read has work to carry from there, and the budget
+/// never ends it after. `Permit::working` decides which of the two came
+/// first, under the table's lock, so a socket the budget ended registers
+/// nothing, whatever it had sent. The hello is looked for first: a socket
+/// whose hello had arrived when its end was told is the one `working` counts
+/// (`ended_then_worked`), the case a number must not cause.
+///
+/// `None`: the budget is off, and this is `read_hello`. At the end of the
+/// file so no anchor above moves.
+async fn hello_under_budget(
+    socket_rx: &mut futures::stream::SplitStream<WebSocket>,
+    wait: std::time::Duration,
+    permit: Option<&roomler_core::ws::budget::Permit>,
+) -> Result<ClientMsg, SocketEnd> {
+    let Some(permit) = permit else {
+        return read_hello(socket_rx, wait).await;
+    };
+    let first = tokio::select! {
+        biased;
+        read = read_hello(socket_rx, wait) => read?,
+        () = permit.ended() => return Err(SocketEnd::Budget),
+    };
+    if matches!(first, ClientMsg::AgentHello { .. }) && !permit.working() {
+        return Err(SocketEnd::Budget);
+    }
+    Ok(first)
+}
+
+/// How a socket that ended before its hello leaves: for one the socket
+/// budget ended (FR-162 P1), first the close frame that tells its device why,
+/// and for every one the line that says how it ended
+/// ([`SocketEnd::log_before_hello`]). The write half is dropped here.
+async fn end_before_hello<S>(end: SocketEnd, sink: S, agent_id: ObjectId)
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    if end == SocketEnd::Budget {
+        write_budget_close(sink).await;
+    }
+    end.log_before_hello(agent_id);
+}
+
+/// FR-162 P1 — the close frame of a socket the budget ended, written straight
+/// onto its write half: no writer runs before a hello. No typed goodbye goes
+/// in front of it, so a daemon of any version reads it as one failed attempt,
+/// which is what it is. Within [`WRITER_ENDS_WITHIN`], and the socket is
+/// dropped after.
+async fn write_budget_close<S>(mut sink: S)
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    let close = Message::Close(Some(axum::extract::ws::CloseFrame {
+        code: roomler_ai_remote_control::ws_close::SOCKET_BUDGET_CODE,
+        reason: roomler_ai_remote_control::ws_close::SOCKET_BUDGET.into(),
+    }));
+    if tokio::time::timeout(WRITER_ENDS_WITHIN, sink.send(close))
+        .await
+        .is_err()
+    {
+        debug!(
+            "the socket budget's close frame did not go out within its bound; dropping the socket"
+        );
     }
 }
 
@@ -2916,5 +2986,233 @@ mod tests {
             Some(2),
             "after a quiet second, at once, with the one not said yet"
         );
+    }
+
+    // ─── FR-162 P1: a waiting socket the socket budget ended ─────────
+
+    /// Serve axum WebSockets on loopback, each one a socket of `device`
+    /// under `budget`, going the way `handle_agent_socket` goes before a
+    /// hello: the permit is taken before the upgrade answers, then the hello
+    /// or the socket's end, and for an end its close frame and its line. A
+    /// socket whose hello is read is held, permit and all, until its client
+    /// goes. A socket's task starts reading when `go` gives it a turn, so a
+    /// test decides what has happened by then.
+    async fn budgeted_hello_on_loopback(
+        budget: roomler_core::ws::budget::SocketBudget,
+        device: ObjectId,
+        at_most: usize,
+        go: std::sync::Arc<tokio::sync::Semaphore>,
+    ) -> (
+        std::net::SocketAddr,
+        mpsc::UnboundedReceiver<Result<ClientMsg, SocketEnd>>,
+    ) {
+        use roomler_core::ws::budget::{Policy, Role};
+        let (tx, rx) = mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/ws",
+            axum::routing::get(move |ws: WebSocketUpgrade| {
+                let (tx, go) = (tx.clone(), go.clone());
+                let permit = budget.admit(Role::Device, device, Policy::waiting_at_most(at_most));
+                async move {
+                    ws.on_upgrade(move |socket| async move {
+                        let (sink, mut stream) = socket.split();
+                        go.acquire().await.expect("the gate is open").forget();
+                        match hello_under_budget(&mut stream, HELLO_WAIT, permit.as_ref()).await {
+                            Err(end) => {
+                                let _ = tx.send(Err(end.clone()));
+                                end_before_hello(end, sink, device).await;
+                            }
+                            Ok(first) => {
+                                let _ = tx.send(Ok(first));
+                                let _held = sink;
+                                while stream.next().await.is_some() {}
+                            }
+                        }
+                        drop(permit);
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr, rx)
+    }
+
+    /// A client's text frame, masked with an all-zero key as `close_frame`
+    /// is, for a payload of up to 65 535 bytes.
+    fn text_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0x81];
+        match payload.len() {
+            n @ 0..=125 => frame.push(0x80 | n as u8),
+            n => {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&u16::try_from(n).expect("under 64 KiB").to_be_bytes());
+            }
+        }
+        frame.extend_from_slice(&[0, 0, 0, 0]);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// A hello a device says: the least the wire takes.
+    fn hello_frame() -> Vec<u8> {
+        let hello = serde_json::json!({
+            "t": "rc:agent.hello",
+            "machine_name": "budget test box",
+            "os": "linux",
+            "agent_version": "0.1.0",
+            "displays": [],
+            "caps": {
+                "hw_encoders": ["openh264"],
+                "codecs": ["h264"],
+                "has_input_permission": true,
+                "supports_clipboard": true,
+                "supports_file_transfer": true,
+                "max_simultaneous_sessions": 1,
+            }
+        });
+        text_frame(hello.to_string().as_bytes())
+    }
+
+    /// The server's side of a socket the budget ended, read off the wire:
+    /// its close frame, unmasked (FIN + opcode 8, the code, the reason), and
+    /// then the end of the stream with nothing after it.
+    async fn read_budget_close(tcp: &mut tokio::net::TcpStream) {
+        use roomler_ai_remote_control::ws_close::{SOCKET_BUDGET, SOCKET_BUDGET_CODE};
+        use tokio::io::AsyncReadExt;
+        let mut want = vec![0x88, 2 + SOCKET_BUDGET.len() as u8];
+        want.extend_from_slice(&SOCKET_BUDGET_CODE.to_be_bytes());
+        want.extend_from_slice(SOCKET_BUDGET.as_bytes());
+        let mut all = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tcp.read_to_end(&mut all))
+            .await
+            .expect("the server did not drop the socket within 5 s")
+            .unwrap();
+        assert_eq!(all, want, "the close frame, and nothing else");
+    }
+
+    /// Nothing reaches `tcp` for 200 ms: no frame, and no end of the stream.
+    async fn stays_open_and_quiet(tcp: &mut tokio::net::TcpStream) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut byte = [0u8; 1];
+        tokio::time::timeout(std::time::Duration::from_millis(200), tcp.read(&mut byte))
+            .await
+            .is_err()
+    }
+
+    /// Over its number, a device's oldest socket that has said no hello is
+    /// closed with the budget's own close frame, and the newest stays.
+    #[tokio::test]
+    async fn the_budget_closes_a_devices_oldest_waiting_socket_and_the_newest_stays() {
+        use roomler_core::ws::budget::{Level, Role, SocketBudget};
+        let budget = SocketBudget::new(Level::Act);
+        let go = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
+        let (addr, mut ends) =
+            budgeted_hello_on_loopback(budget.clone(), ObjectId::new(), 1, go).await;
+
+        let mut oldest = raw_upgrade(addr).await;
+        let mut newest = raw_upgrade(addr).await;
+        let end = next_end(&mut ends).await;
+        assert_eq!(end, SocketEnd::Budget);
+        assert_eq!(end.cause(), "budget");
+        read_budget_close(&mut oldest).await;
+        assert!(stays_open_and_quiet(&mut newest).await);
+
+        let now = budget.gauges(Role::Device);
+        assert_eq!(
+            (now.sockets, now.waiting, now.ending),
+            (1, 1, 0),
+            "the ended socket's task gave its place back: {now:?}"
+        );
+        assert_eq!((now.ended_total, now.ended_then_worked_total), (1, 0));
+    }
+
+    /// At `shadow` the same device holds every socket: the table marks the
+    /// one `act` would have ended, and nothing is written to it.
+    #[tokio::test]
+    async fn at_shadow_a_device_over_its_number_keeps_every_socket() {
+        use roomler_core::ws::budget::{Level, Role, SocketBudget};
+        let budget = SocketBudget::new(Level::Shadow);
+        let go = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
+        let (addr, _ends) =
+            budgeted_hello_on_loopback(budget.clone(), ObjectId::new(), 1, go).await;
+
+        let mut oldest = raw_upgrade(addr).await;
+        let mut newest = raw_upgrade(addr).await;
+        assert!(stays_open_and_quiet(&mut oldest).await);
+        assert!(stays_open_and_quiet(&mut newest).await);
+        let now = budget.gauges(Role::Device);
+        assert_eq!(
+            (now.sockets, now.would_end_total, now.ended_total),
+            (2, 1, 0),
+            "{now:?}"
+        );
+    }
+
+    /// A socket whose hello is read carries work. However many newer sockets
+    /// its device opens, the budget ends a waiting one and never it.
+    #[tokio::test]
+    async fn a_socket_whose_hello_is_read_is_never_the_one_the_budget_ends() {
+        use roomler_core::ws::budget::{Level, Role, SocketBudget};
+        use tokio::io::AsyncWriteExt;
+        let budget = SocketBudget::new(Level::Act);
+        let go = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
+        let (addr, mut ends) =
+            budgeted_hello_on_loopback(budget.clone(), ObjectId::new(), 1, go).await;
+
+        let mut first = raw_upgrade(addr).await;
+        first.write_all(&hello_frame()).await.unwrap();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), ends.recv())
+            .await
+            .expect("the server read nothing within 5 s")
+            .expect("the server task is gone");
+        assert!(matches!(read, Ok(ClientMsg::AgentHello { .. })), "{read:?}");
+
+        // Two more of the same device. The second is the oldest that waits.
+        let mut second = raw_upgrade(addr).await;
+        let mut third = raw_upgrade(addr).await;
+        assert_eq!(next_end(&mut ends).await, SocketEnd::Budget);
+        read_budget_close(&mut second).await;
+        assert!(stays_open_and_quiet(&mut first).await);
+        assert!(stays_open_and_quiet(&mut third).await);
+
+        let now = budget.gauges(Role::Device);
+        assert_eq!((now.sockets, now.waiting), (2, 1), "{now:?}");
+        assert_eq!((now.ended_total, now.ended_then_worked_total), (1, 0));
+    }
+
+    /// A socket the budget ended closes whatever it had sent. Here its hello
+    /// is already in the socket when its task first reads, and a newer socket
+    /// of its device was let in before that: it registers nothing, it is
+    /// closed with the budget's close frame, and the table counts it as a
+    /// socket that had work to carry when it was ended.
+    #[tokio::test]
+    async fn a_socket_told_to_end_closes_with_its_hello_already_sent_and_is_counted() {
+        use roomler_core::ws::budget::{Level, Role, SocketBudget};
+        use tokio::io::AsyncWriteExt;
+        let budget = SocketBudget::new(Level::Act);
+        let go = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let (addr, mut ends) =
+            budgeted_hello_on_loopback(budget.clone(), ObjectId::new(), 1, go.clone()).await;
+
+        let mut first = raw_upgrade(addr).await;
+        first.write_all(&hello_frame()).await.unwrap();
+        let mut second = raw_upgrade(addr).await;
+        assert_eq!(
+            budget.gauges(Role::Device).ended_total,
+            1,
+            "the newer socket's upgrade told the first to end"
+        );
+        // The hello has reached the server's socket before its task reads.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        go.add_permits(2);
+
+        assert_eq!(next_end(&mut ends).await, SocketEnd::Budget);
+        read_budget_close(&mut first).await;
+        assert!(stays_open_and_quiet(&mut second).await);
+        let now = budget.gauges(Role::Device);
+        assert_eq!((now.ended_total, now.ended_then_worked_total), (1, 1));
+        assert_eq!((now.sockets, now.waiting), (1, 1), "{now:?}");
     }
 }
