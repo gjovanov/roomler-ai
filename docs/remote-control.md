@@ -242,7 +242,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 | How the overlay gets in | Filter (off) | Where |
 |---|---|---|
 | A **host** candidate on the overlay interface. On macOS that is a kernel-named `utunN`, which the name rule cannot see | `SettingEngine` IP filter: `RcOverlay::keeps_local` | `agents/roomlerd/src/peer.rs:500` |
-| An **ICE server** on a mesh address: the loopback-TURN relay the Hub appends for a corp controller | Dropped from the session's servers (`RcOverlay::ice_servers`); the Hub also withholds it | `peer.rs:542`, `crates/modules/fleet/src/hub.rs:2501` |
+| An **ICE server** on a mesh address: the loopback-TURN relay the Hub appends for a corp controller | Dropped from the session's servers (`RcOverlay::ice_servers`); the Hub also withholds it | `peer.rs:542`, `crates/modules/fleet/src/hub.rs:2525` |
 | A **remote** candidate on a mesh address. The agent's srflx and relay sockets are bound to `0.0.0.0`, so a check to it routes into the TUN even though the agent offered no overlay candidate | Dropped when trickled, again after an mDNS name resolves, and from the offer SDP | `peer.rs:1905`, `peer.rs:1944`, `peer.rs:1870` |
 
 "Overlay address" is **exact**: every v4 block in the process's footprint registry (`crates/tunnel-core/src/overlay_footprint.rs`), plus the derived-v6 ULA `fd72:6f6f:6d6c::/96`. A daemon's own overlay records each org's `cidrs` there; a process that runs no overlay holds what one that does hands it: a supervised Mac's GUI worker its daemon's push, a two-row Mac's per-user half its root half's status (both below).
@@ -253,7 +253,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 
 > ⚠️ **Never the whole `100.64.0.0/10`.** That is real CGNAT space: an LTE modem, a cloud VPC's secondary range and Tailscale all hand out addresses in it, and a CIDR rule would silently strip their candidates. The footprint registry only ever grows, so a WS reconnect or runtime restart never opens a window in which an overlay address reads as foreign. On Windows the name rule can't stand in for the footprint, because webrtc-util names every adapter `""`.
 
-> ⚠️ **What a filter let through earlier stays.** webrtc-rs cannot take back a gathered local candidate or an added remote one, and a peer-reflexive remote candidate is learned from an incoming check, which no signalling filter sees. A **host** candidate on the adapter the runtime creates can no longer slip in, because the block is recorded before the TUN factory gives it the address. One window is left, on the **remote** side: a candidate on a mesh address accepted while the footprint was still empty, before the first netmap. If ICE is still checking that pair when the TUN's route comes up, a check from the agent's `0.0.0.0` socket routes into the mesh and can pair. It is narrow: the vendored webrtc-ice checks a pair every 200 ms (`crates/vendored/webrtc-ice/src/agent/agent_config.rs:15`) and fails it once its count passes `DEFAULT_MAX_BINDING_REQUESTS` = 7 (`agent_config.rs:39`, `agent_internal.rs:505`), after 8 unanswered checks. So the netmap, the adapter's address and the mesh link to the viewer's device all have to land within about 1.6 s of the pair's forming. The ICE servers are judged once, when the peer is built (the Hub withholds the loopback-TURN relay besides), and the offer's SDP once, when it arrives, so either judged before the first netmap is in the same window. Closing it means a check per ICE request or holding mesh-range remote candidates until the first netmap, which is a design change of its own.
+> ⚠️ **What a filter let through earlier stays.** webrtc-rs cannot take back a gathered local candidate or an added remote one, and a peer-reflexive remote candidate is learned from an incoming check, which no signalling filter sees. A **host** candidate on the adapter the runtime creates can no longer slip in, because the block is recorded before the TUN factory gives it the address. One window is left, on the **remote** side: a candidate on a mesh address accepted while the footprint was still empty, before the first netmap. If ICE is still checking that pair when the TUN's route comes up, a check from the agent's `0.0.0.0` socket routes into the mesh and can pair. It is narrow: the vendored webrtc-ice checks a pair every 200 ms (`crates/vendored/webrtc-ice/src/agent/agent_config.rs:15`) and fails it once its count passes `DEFAULT_MAX_BINDING_REQUESTS` = 7 (`agent_config.rs:39`, `agent_internal.rs:509`), after 8 unanswered checks. So the netmap, the adapter's address and the mesh link to the viewer's device all have to land within about 1.6 s of the pair's forming. The ICE servers are judged once, when the peer is built (the Hub withholds the loopback-TURN relay besides), and the offer's SDP once, when it arrives, so either judged before the first netmap is in the same window. Closing it means a check per ICE request or holding mesh-range remote candidates until the first netmap, which is a design change of its own.
 
 > ⚠️ **A supervised Mac's GUI worker runs no overlay** (FR-43: a GUI-session process cannot create a `utun`), yet it builds the peer for two kinds of session, and each needs the overlay's blocks by a different route:
 >
@@ -343,8 +343,8 @@ flowchart LR
   - The gate waits at most 500 ms, then sends no hint. A slow read costs the hint, never the session.
 - **Which devices are the browser's** follows the Hub's own precedence (`viewer_devices_of`, `controller.rs:696`). Probed descriptors win over named devices, and every one the Hub hands out counts, through the Hub's own `bounded_relays` and `named_devices` (`crates/modules/fleet/src/hub.rs:105`, `:126`). The browser sends them all: the first as `local_relay`, the rest as `local_relay_also` (`ui/src/composables/useRemoteControl.ts:4401`).
 - **The target folds in its own netcheck** at the offer (D8): one LocalAPI `status` call beside the `peers` call (`own_far_turn`, `agents/roomlerd/src/rc_overlay.rs:768`). If that netcheck found no UDP out, the far TURN is dead whatever the server saw (`with_own_reach`, `:787`). This is what measures a Mac: its RC target is the GUI worker's row, and that row has no overlay node for the hook to find (`find_live_by_agent`, `crates/services/src/dao/overlay_node.rs:537`). The per-user half answers `status` itself, so it lends the root daemon's netcheck along with the rest of the machine's network fields (`with_machine_network`, `agents/roomlerd/src/person_socket.rs:305`).
-- **The Hub** reads `auto` as `off` for an agent that does not advertise `rc-overlay-auto` (`effective_rc_overlay`, `crates/modules/fleet/src/hub.rs:3058`). It decides this once per request, for the relay and the session alike.
-- **Under `auto` the Hub hands out the browser's relays** to both ends, as under `on` (`resolve_local_relay`, `hub.rs:3216`; `forward_offer`, `:2501`). The agent may yet take them, and it filters out itself whichever it leaves off the mesh.
+- **The Hub** reads `auto` as `off` for an agent that does not advertise `rc-overlay-auto` (`effective_rc_overlay`, `crates/modules/fleet/src/hub.rs:3082`). It decides this once per request, for the relay and the session alike.
+- **Under `auto` the Hub hands out the browser's relays** to both ends, as under `on` (`resolve_local_relay`, `hub.rs:3240`; `forward_offer`, `:2525`). The agent may yet take them, and it filters out itself whichever it leaves off the mesh.
 - **Across pods** the relay envelope carries `rc_overlay_auto` and `rc_overlay_far_turn` beside the bool (`rc_overlay_to_relay`, `crates/modules/remote/src/relay.rs:591`; `rc_overlay_from_relay`, `:604`). An older pod reads only the bool, so `auto` reaches it as `off`.
 - **Status:** live since 2026-10-29, on agents from 0.4.185 and server images from `hosted-20261029-2ae4ffd`. P2b (the hint reads `stun_udp` alone) and P2c's server half (D8: the browser's best device) are live since `hosted-20261030-ff00741`; P2c's agent half (the target's own netcheck) since agent 0.4.189. The field record is FR-128 §8.
 
@@ -457,15 +457,15 @@ How to read them:
 |---|---|---|
 | **1. One predicate** | A pair rides the mesh when its local candidate is ranked last or sits on a mesh address, or its remote sits on one. "Mesh" is the carried v4 blocks and the derived-v6 ULA, the addresses the carrier order reads, never the whole `100.64.0.0/10`. A name (an mDNS `.local`) is not the mesh's | `rides_the_mesh`, `crates/vendored/webrtc-ice/src/agent/agent_config.rs:183`, with the addresses `RcOverlay::ice_rank` hands it (`agents/roomlerd/src/rc_overlay.rs:318`) |
 | **A2. Every reader reads it** | the follow gate, the checks above the selection, the opening and the carrier record. An address of the `/10` outside the blocks (a carrier's CGNAT, a corporate VPN) is a real path, and a pair whose local socket the mesh carries is not. Under `0`, `prio` and `1` each reads as built | `outranks_off_the_mesh`, `crates/vendored/webrtc-ice/src/agent/agent_selector.rs:106`, through `AgentInternal::outranks` and `follows_renomination` (`:152`, `:162`); `RTCIceTransport::route_read`, `crates/vendored/webrtc/src/ice_transport/mod.rs:106`, read by the opening (`agents/roomlerd/src/carrier_rank.rs:188`) and the carrier record (`agents/roomlerd/src/session_carrier.rs:559`) |
-| **2. No cross pair beside a sibling** | no pair from a local candidate off the mesh to a remote on it while the session has a local candidate on the mesh or a TURN URL on the mesh. That route is then also a pair of the agent's own mesh candidates, which the rank ranks | `add_pair`, `crates/vendored/webrtc-ice/src/agent/agent_internal.rs:534`; `refuses_pair`, `:575` |
-| **R1. No sibling** | a session with neither forms the cross pair: it is the route's only pair, and rule 3 holds it like any pair on the mesh. Such a session is a Linux agent (the name rule keeps `roomler0` out of its host candidates) given no relay of the viewer's | `settle_sibling`, `agent_internal.rs:589` |
-| **3. The silent hold** | the controlled agent neither checks nor answers its pairs on the mesh while all three hold: less than 2.5 s since its checks started, no pair off the mesh selected, and a relay off the mesh can still come (an allocation on a TURN server off the mesh is still running, or a pair off the mesh has not failed). Every candidate is still signalled, and nothing restarts ICE | `holds_mesh_route`, `agent_internal.rs:668`; its checks skipped, `:494`; an inbound check dropped unanswered, `agent_selector.rs:876` |
+| **2. No cross pair beside a sibling** | no pair from a local candidate off the mesh to a remote on it while the session has a local candidate on the mesh or a TURN URL on the mesh. That route is then also a pair of the agent's own mesh candidates, which the rank ranks | `add_pair`, `crates/vendored/webrtc-ice/src/agent/agent_internal.rs:538`; `refuses_pair`, `:579` |
+| **R1. No sibling** | a session with neither forms the cross pair: it is the route's only pair, and rule 3 holds it like any pair on the mesh. Such a session is a Linux agent (the name rule keeps `roomler0` out of its host candidates) given no relay of the viewer's | `settle_sibling`, `agent_internal.rs:593` |
+| **3. The silent hold** | the controlled agent neither checks nor answers its pairs on the mesh while all three hold: less than 2.5 s since its checks started, no pair off the mesh selected, and a relay off the mesh can still come (an allocation on a TURN server off the mesh is still running, or a pair off the mesh has not failed). Every candidate is still signalled, and nothing restarts ICE | `holds_mesh_route`, `agent_internal.rs:672`; its checks skipped, `:498`; an inbound check dropped unanswered, `agent_selector.rs:876` |
 | **4. The opening reads at once** | `opening=route`, `waited_ms=0`: ICE has held already, and a wait would only add to AC23 | `opening_pair`, `agents/roomlerd/src/carrier_rank.rs:183` |
 | **5. The path line names the route** | `route`, `hold_ms` and `hold_exit`, read from the agent once, at the opening (`Agent::route_read`, `crates/vendored/webrtc-ice/src/agent/mod.rs:409`) | `log_path`, `carrier_rank.rs:388` |
 
 **Where it acts.** The refusal and the hold need a mesh link that is not direct, the case in which the carrier order ranks the mesh last (`CarrierRank::route_engaged`, `agent_config.rs:215`). On a direct link `route` only keeps the follow gate and the checks above the selection off the mesh, and a session the mesh carries direct stays on it, as under `prio`.
 
-**The sibling is fixed before any candidate exists.** D49 assumed that the host candidates are gathered before any remote arrives. They are not: webrtc-rs adds the offer's own candidates when it sets the remote description, before its gather starts; a trickled remote races the host gather; and the host gather lists its interfaces in no fixed order. So both halves of the sibling are read before the gather starts (`Agent::new`, `crates/vendored/webrtc-ice/src/agent/mod.rs:202`; `AgentInternal::new`, `agent_internal.rs:239`): "a TURN URL on the mesh" from the config, and "a local candidate on the mesh" from the interface list the host gather itself reads, through the same filters. A half is dropped only when the gather that was to make it ends without it (`settle_sibling`, called at `crates/vendored/webrtc-ice/src/agent/agent_gather.rs:237` and `:299`): no host on the mesh (its bind failed), or, when the whole gather ends, no server-reflexive or relay candidate on the mesh (the viewer's TURN server never answered). With no half left, the pairs refused so far are formed then, as R1 forms them. Whether a pair is refused never depends on the order the candidates come in.
+**The sibling is fixed before any candidate exists.** D49 assumed that the host candidates are gathered before any remote arrives. They are not: webrtc-rs adds the offer's own candidates when it sets the remote description, before its gather starts; a trickled remote races the host gather; and the host gather lists its interfaces in no fixed order. So both halves of the sibling are read before the gather starts (`Agent::new`, `crates/vendored/webrtc-ice/src/agent/mod.rs:202`; `AgentInternal::new`, `agent_internal.rs:242`): "a TURN URL on the mesh" from the config, and "a local candidate on the mesh" from the interface list the host gather itself reads, through the same filters. A half is dropped only when the gather that was to make it ends without it (`settle_sibling`, called at `crates/vendored/webrtc-ice/src/agent/agent_gather.rs:237` and `:299`): no host on the mesh (its bind failed), or, when the whole gather ends, no server-reflexive or relay candidate on the mesh (the viewer's TURN server never answered). With no half left, the pairs refused so far are formed then, as R1 forms them. Whether a pair is refused never depends on the order the candidates come in.
 
 **How the hold ends.** It is read again at every check the agent sends or receives:
 
@@ -488,7 +488,7 @@ flowchart TD
     NR -->|"a selection, or the bound"| O
 ```
 
-A selection or the bound ends the hold for good (`hold_ends_at_selection`, `agent_internal.rs:725`), so a pair that carries the session is always answered.
+A selection or the bound ends the hold for good (`hold_ends_at_selection`, `agent_internal.rs:729`), so a pair that carries the session is always answered.
 
 **The path line under `route`.** The same line, with `opening=route` and three fields after it. The far TURN won (either shape, TURN reachable):
 
@@ -504,7 +504,7 @@ INFO per-session ICE path detected (adaptive bitrate) session_id=<id> relay=fals
 
 `route` is the agent's read of the pair and, on the mesh, the overlay's carrier to the remote's peer, in the carrier record's words (`path_route`, `carrier_rank.rs:324`): `native` (off the mesh, no relay), `turn` (off the mesh, a relay at either end), `mesh-direct`, `mesh-relayed` (TURN or DERP), `mesh-org`, and `mesh-unknown` when the overlay cannot say. Under every other value the line is the one above, byte for byte (the cell `the_path_line_names_the_route_under_route_only`). The readers match it by its message and read its fields by name (`scripts/rc-path-report.cjs:357`, `rc-path-timeline.cjs:341`, `rc-shadow-report.cjs:124`), so the added fields change nothing for them. The carrier line keeps its words (D21); under `route` it decides "rides the overlay" by the same predicate ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)).
 
-**The path line and the carrier record can name different pairs, as built.** The path line names the pair the pump opened on, which is the first selection (`path_detected`, `agents/roomlerd/src/carrier_rank.rs:264`). The carrier record reads the pair again after its 2 s settle (`observe`, `agents/roomlerd/src/session_carrier.rs:684`), because the controlling browser nominates each better pair as its check passes. In one lab session on 0.4.240 the agent selected four pairs in 520 ms, so its path line named the first and its carrier record the fourth. The agent's `selected pair changed: <from> -> <to>` lines, at WARN, name every move between the two (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:437`). For the pair the session settled on, read the carrier record. For the pair whose type fixed the pump's constrained flag at its opening, read the path line.
+**The path line and the carrier record can name different pairs, as built.** The path line names the pair the pump opened on, which is the first selection (`path_detected`, `agents/roomlerd/src/carrier_rank.rs:264`). The carrier record reads the pair again after its 2 s settle (`observe`, `agents/roomlerd/src/session_carrier.rs:684`), because the controlling browser nominates each better pair as its check passes. In one lab session on 0.4.240 the agent selected four pairs in 520 ms, so its path line named the first and its carrier record the fourth. The agent's `selected pair changed: <from> -> <to>` lines, at WARN, name every move between the two (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:441`). For the pair the session settled on, read the carrier record. For the pair whose type fixed the pump's constrained flag at its opening, read the path line.
 
 **The kill switch.** `rc_carrier_rank` back to `1`, `prio` or `0` (or `ROOMLERD_RC_CARRIER_RANK`), then a restart; it is read once per session. Under every value but `route` the agent gets no route rank, and every branch above is a no-op: the vnet cells `kill_switch_under_prio_and_1_every_pair_is_formed_and_nothing_is_held` and `kill_switch_under_prio_shapes_a_and_b_still_open_on_the_mesh` hold that.
 
@@ -539,7 +539,7 @@ Phase A opens a session on the mesh when no TURN pair connects inside the hold: 
 | **B2. Answer the nomination, move on the agent's own check** | a check of the browser's with USE-CANDIDATE on a pair the agent has not validated is answered with a success, and triggers the agent's own check (RFC 8445 §7.3.1.4), when the pair is off the mesh, its remote is an address, and the follow gate would follow it: one decision for the answer and for the move. The agent takes the nomination only when its own check of the pair succeeds (§7.3.1.5), so it never sends media on a pair it has not validated. Following nominations it had not validated is how Chrome steered the agent onto a half-blackholed pair on 2026-07-27, and SCTP died in every session. A later check of the browser's on the pair without USE-CANDIDATE withdraws the nomination. A pair on the mesh is never answered this way: during the hold, silence stays its only answer (rule 3) | `answers_before_validating`, `agent_selector.rs:221`; the answer, `:963`; the move, `:848`; the withdrawal, `:980`; `CandidatePair::nomination_pending`, `candidate/mod.rs:254` |
 | **B3. The move is named** | one `session carrier moved` line at each change of the agent's selection after the opening | `follow_moves`, `agents/roomlerd/src/session_carrier.rs:789`; the line, `emit_moved`, `:863` |
 
-**The checks already ran at 200 ms.** A connected agent does not wait for its 2 s keepalive to check: its loop starts each round at the check interval, 200 ms, and the keepalive interval can only shorten it (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:350`, `:352`). roomlerd sets no ICE interval of its own. So phase A's checks above the selection already ran every 200 ms. What they lacked was a budget: they spent the opening's, 8 checks (`max_binding_requests` is 7), and a pair whose far side had not answered by then failed until a check of the browser's reopened it. B1 adds the budget and no cadence code. As built, the cell `b1_a_dead_pair_above_a_selection_on_the_mesh_is_checked_at_the_check_cadence_within_the_budget` counted 8 checks about 215 ms apart; with B1 it counts 13, the last 2.6 s after the candidate arrived.
+**The checks already ran at 200 ms.** A connected agent does not wait for its 2 s keepalive to check: its loop starts each round at the check interval, 200 ms, and the keepalive interval can only shorten it (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:354`, `:356`). roomlerd sets no ICE interval of its own. So phase A's checks above the selection already ran every 200 ms. What they lacked was a budget: they spent the opening's, 8 checks (`max_binding_requests` is 7), and a pair whose far side had not answered by then failed until a check of the browser's reopened it. B1 adds the budget and no cadence code. As built, the cell `b1_a_dead_pair_above_a_selection_on_the_mesh_is_checked_at_the_check_cadence_within_the_budget` counted 8 checks about 215 ms apart; with B1 it counts 13, the last 2.6 s after the candidate arrived.
 
 A late TURN, as the cells play it:
 
@@ -639,8 +639,8 @@ Chrome gates only the second. A public page's WebRTC reaches a TURN server on 12
 same organization whose `rc_overlay` is on, or `auto` on an agent that decides it (FR-128), and otherwise answers
 `local_relay_refused`: `not_your_device`,
 `other_network`, `device_offline`, `rc_overlay_off` or `same_device` (`resolve_local_relay`,
-`crates/modules/fleet/src/hub.rs:3216`). The report lives in the Hub's memory with the agent's connection
-(`set_agent_local_relay`, `crates/modules/fleet/src/hub.rs:3196`) and is never stored. ⚠️ It carries a live
+`crates/modules/fleet/src/hub.rs:3240`). The report lives in the Hub's memory with the agent's connection
+(`set_agent_local_relay`, `crates/modules/fleet/src/hub.rs:3220`) and is never stored. ⚠️ It carries a live
 credential, minted by the device and re-minted every 30 minutes, so nothing logs it.
 
 > ⚠️ **On Chrome 156, a TURN server on 127.0.0.1 is no path from roomler.ai** (measured on neo16, 2026-10-29). There
@@ -654,8 +654,8 @@ loopback, each agent with its own relay on its own probe port, and their overlay
 completely: on neo16 the Windows agent is direct to every peer while the WSL one rides DERP, and a relay reached over
 DERP carries no media. So the viewer takes every answer, not the first: it names every own device, the Hub resolves
 each on its own (`named_devices`, `crates/modules/fleet/src/hub.rs:126`) and hands the target every `turn:` with the
-offer (`crates/modules/fleet/src/hub.rs:2500`), at most `LOCAL_RELAYS_MAX` (4), and ICE checks a pair through each. A
-target whose `rc_overlay` is off is refused that first (`crates/modules/fleet/src/hub.rs:3622`). Otherwise a refusal
+offer (`crates/modules/fleet/src/hub.rs:2524`), at most `LOCAL_RELAYS_MAX` (4), and ICE checks a pair through each. A
+target whose `rc_overlay` is off is refused that first (`crates/modules/fleet/src/hub.rs:3646`). Otherwise a refusal
 is told only when no named device got a relay, and then it is the first one's.
 
 > ⚠️ Chrome ranks its relay candidates by the order of its TURN servers, so among relays that all work, the first in
@@ -1087,7 +1087,7 @@ that does not know the map works exactly as before.
 ⚠️ **An absent key never means "unavailable".** Agents before P0c send no map
 at all; their lists say what they claim. The map is off the wire when empty,
 and the server stores caps whole
-([`agent.rs:621`](../crates/services/src/dao/agent.rs#L621)), so an older
+([`agent.rs:628`](../crates/services/src/dao/agent.rs#L628)), so an older
 server drops it and a newer one keeps it with no migration.
 
 ⚠️ **`not-applicable` is the only code that hides a control, and it is how
@@ -3067,8 +3067,8 @@ live viewer to the consent page, and the device hung its session up.
 
 The mapping is `ConsentMode::asks`
 ([`models.rs:1538`](../crates/remote_control/src/models.rs#L1538)), sent at
-[`hub.rs:2129`](../crates/modules/fleet/src/hub.rs#L2129). A duplicate request
-coalesced onto a live session gets the same value (`:1849`).
+[`hub.rs:2153`](../crates/modules/fleet/src/hub.rs#L2153). A duplicate request
+coalesced onto a live session gets the same value (`:1873`).
 
 The viewer words two things for the person actually asked:
 - its wait (`awaitingConsentLabel`,
@@ -3875,7 +3875,7 @@ machine is a new identity until a person says otherwise.
 **The other direction: the device judges the browser (P1c).** The daemon judges the browser behind every in-org
 offer as it notes it ([`judge_offer`, `peer_auth.rs:231`](../agents/roomlerd/src/peer_auth.rs#L231)),
 and the hub records the verdict on the session's `session_started` audit row
-([`forward_answer`, `hub.rs:2549`](../crates/modules/fleet/src/hub.rs#L2549)). Nothing is refused
+([`forward_answer`, `hub.rs:2573`](../crates/modules/fleet/src/hub.rs#L2573)). Nothing is refused
 before FR-100 P3; the record is what the fleet's audit week is counted over.
 
 | Verdict | Means | The device |
@@ -4208,7 +4208,7 @@ sequenceDiagram
 | Wire | the existing `error` plus `limit: "no_common_codec"` (`LIMIT_NO_COMMON_CODEC`, `crates/remote_control/src/signaling.rs:135`). No new `EndReason`: an older server drops a frame that carries one it does not know (the FR-27 P10 lesson) |
 | Hub | names it only from the agent and only with `error` (`device_end_limit`, `crates/modules/fleet/src/hub.rs:731`), on both ends' `rc:terminate` and in the `session_ended` audit row |
 | Viewer | never retries it (`isRetryableTerminateReason`, `ui/src/composables/useRemoteControl.ts:353`) and says: *"This browser can't decode the video this device sends. Try Chrome, Edge or Safari, or turn on the OpenH264 plugin in Firefox's add-ons."* (`friendlyEndReason`, `:944`). An `rc:error` that arrives later for the same, already-ended session, from candidates still in flight, is ignored, so it cannot replace that sentence (`isFalloutOfEndedSession`, `:483`, #2326) |
-| Tests | the predicate on recorded offers (`codec_cap_tests` in `peer.rs`); the field's own offer, which `create_answer` fails on, is the one it refuses (`agents/roomlerd/tests/dc_track_codec.rs`); who may name the code (`only_the_device_names_no_common_codec`, `hub.rs:4640`); the real agent through a real server, with an H.264 offer as the control (`crates/tests/src/rc_no_common_codec_tests.rs:155`) |
+| Tests | the predicate on recorded offers (`codec_cap_tests` in `peer.rs`); the field's own offer, which `create_answer` fails on, is the one it refuses (`agents/roomlerd/tests/dc_track_codec.rs`); who may name the code (`only_the_device_names_no_common_codec`, `hub.rs:4664`); the real agent through a real server, with an H.264 offer as the control (`crates/tests/src/rc_no_common_codec_tests.rs:155`) |
 
 ⚠️ **The consent prompt has already been answered** by the time the offer
 arrives, so the person at the device approved a session that then cannot start.
@@ -5289,7 +5289,7 @@ default.
 
 A device that advertises `rc-resume` and is in the scope is told `rc:agent.resume_window {secs}` right after its hello,
 and the viewer of every session created on it is told `resume_secs` on `rc:session.created` (`create_session_full`,
-`crates/modules/fleet/src/hub.rs:2080`). An external session (FR-52) is never told it: D3.
+`crates/modules/fleet/src/hub.rs:2104`). An external session (FR-52) is never told it: D3.
 
 ```mermaid
 sequenceDiagram
@@ -5442,7 +5442,7 @@ slot first (claimed before the hub's own dispatch), the pod that holds the devic
 claims one (`before_request`, `crates/modules/remote/src/row_end.rs:203`; `Hub::end_replaced`,
 `crates/modules/fleet/src/hub/hold.rs:284`; `Hub::reap_held_for`, `:323`). The hub's own orphan reap spares a held
 session against another person's request and never takes a session with no controller for an orphan
-(`crates/modules/fleet/src/hub.rs:1736`). When no pod holds the session the redial names, because its device's
+(`crates/modules/fleet/src/hub.rs:1760`). When no pod holds the session the redial names, because its device's
 socket went (the row is detached), it ends at its row instead, as `agent_disconnect`, inferred, and its slot is given
 back there, still before the gate (D5 = A; the end table below). A redial sends `replaces` again on every attempt until it is
 answered, so it may name a session that has already ended: that ends nothing and refuses nothing, and the request
@@ -5495,7 +5495,7 @@ design accepts:
 
 **The `external` marker** (review 1, L6). An external session (FR-52) requested while its device's connection holds a
 window is marked `external: true` on its row: the hub writes the marker into the `session_requested` audit event
-(`crates/modules/fleet/src/hub.rs:2166`), which projects it onto the row (`crates/remote_control/src/audit.rs:188`),
+(`crates/modules/fleet/src/hub.rs:2190`), which projects it onto the row (`crates/remote_control/src/audit.rs:188`),
 and a claim of a marked row is refused `agent_disconnect` and ended at the number read, whatever the gate says
 (`crates/modules/remote/src/resume.rs:241`; D3). It is written only under a window, so with none the event and the
 row are what they always were. One gap remains: an external session requested before its device was announced a
@@ -5608,7 +5608,7 @@ detached session's redial's or the one-time close's) was written because the ses
 already ended (a half-open socket kept it), whose reason and `now` would rewrite the row's end and leave the mark on
 it. An asked end still replaces an earlier SEEN end, as every end did before FR-138, and at window 0 that is
 load-bearing: FR-27 audits a device with no prompt surface as `consent_timeout` and then ends it `no_prompt_surface`
-on the same row (`crates/modules/fleet/src/hub.rs:2352`), and the growth digest's `by_end_reason` reads the second
+on the same row (`crates/modules/fleet/src/hub.rs:2376`), and the growth digest's `by_end_reason` reads the second
 (`crates/api/src/growth/digest.rs:2362`). A filter of `ended_at: null` (first end wins) would turn every such row into
 `consent_timeout`.
 
@@ -6469,7 +6469,7 @@ flowchart LR
 | `session_created` | **one server hop**: the request reached a live hub | `rc:session.created` | `remote_audit` `consent_prompted` | ✅ |
 | `ready` | a human, on a Prompt-mode device | `rc:ready` | `remote_audit` `consent_granted` | ✅ |
 | `offer_sent` | the browser building its offer | after `setLocalDescription` | — | ✅ |
-| `answer` | the agent receiving the offer and answering | `rc:sdp.answer` | `remote_audit` `session_started` (`crates/modules/fleet/src/hub.rs:2606`, `crates/remote_control/src/audit.rs:204`) | ✅ |
+| `answer` | the agent receiving the offer and answering | `rc:sdp.answer` | `remote_audit` `session_started` (`crates/modules/fleet/src/hub.rs:2630`, `crates/remote_control/src/audit.rs:204`) | ✅ |
 | `pc_connected` | ICE + DTLS | `RTCPeerConnection` `connected` | — | ✅ |
 | `dc_open` | SCTP — the `video-bytes` DataChannel | DC `open` | — | ✅ |
 | `first_frame` | the decode worker's first output frame | worker `first-frame` | — | ✅ |
@@ -6525,7 +6525,7 @@ sequenceDiagram
     participant R as Redis presence
     participant O as Owner pod
     V->>P: rc:session.request
-    P->>P: Hub::create_session (hub.rs:1588)
+    P->>P: Hub::create_session (hub.rs:1612)
     alt the agent is registered on this pod
         P-->>V: rc:session.created
     else AgentOffline here
@@ -6819,7 +6819,7 @@ default to `shadow`.
 | Side | Its switch | Default | Takes effect |
 |---|---|---|---|
 | the device | its own `control_ws_handover` key (`crates/agent-core/src/config_surface.rs:734`). A word that names no level is `off`, and `act` is the most this build does (`device_level`, `agents/roomlerd/src/handover.rs:85`; `DEVICE_CEILING`, `:80`). The server can never write it, and remote configuration has no field for it (`agents/roomlerd/src/remote_config.rs:212`) | `shadow`, when unset | live, with no restart: `act` after `shadow`, and `off`, at the next network change. Anything after `off` at the next connection, since a hello said with the key at `off` does not ask the server (`Handover::began`, `agents/roomlerd/src/handover.rs:907`) |
-| the server | `rc.control_ws_handover`, env `ROOMLER__RC__CONTROL_WS_HANDOVER` (`crates/config/src/settings.rs:1174`). It is told after the hello as `rc:agent.handover {level}`, only to a hello that says the `ws-handover` verb, and not at all at `off` (`announcement`, `crates/modules/fleet/src/handover.rs:48`). The device reads silence, and a word it does not know, as `off` (`Level::heard`, `crates/remote_control/src/handover.rs:56`) | `shadow` (`crates/config/src/settings.rs:1214`) | at each device's next connection |
+| the server | `rc.control_ws_handover`, env `ROOMLER__RC__CONTROL_WS_HANDOVER` (`crates/config/src/settings.rs:1174`). It is told after the hello as `rc:agent.handover {level}`, only to a hello that says the `ws-handover` verb, and not at all at `off` (`announcement`, `crates/modules/fleet/src/handover.rs:48`). The device reads silence, and a word it does not know, as `off` (`Level::heard`, `crates/remote_control/src/handover.rs:56`) | `shadow` (`crates/config/src/settings.rs:1222`) | at each device's next connection |
 
 A race at `act` that hands over, on a path whose way up is gone:
 

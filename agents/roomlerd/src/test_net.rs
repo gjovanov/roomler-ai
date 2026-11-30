@@ -10,7 +10,8 @@
 //! through this module (docs/testing.md, "How tests bind"):
 //!
 //! * [`setting_engine`] and [`api`]: a webrtc-rs engine whose peers gather
-//!   host candidates on loopback and open no mDNS socket
+//!   host candidates on loopback, ask a STUN or TURN server from a socket on
+//!   loopback (#4549) and open no mDNS socket
 //!   (`tunnel_core::transport::webrtc_dc::confine_to_loopback`), and
 //!   [`vnet_setting_engine`] for a peer on a vnet;
 //! * the switches that production code passes its own values through where a
@@ -26,11 +27,10 @@
 //!   `TunnelClientHub::new_with` for the offerers a hub's flows build.
 //!   Production's loops and hubs write `Gather::AllInterfaces`.
 //!
-//! A test that has to bind elsewhere (the socket webrtc-ice opens for a STUN
-//! or TURN server, quinn-udp's GSO probe, mDNS) says why in a
-//! `#[cfg_attr(windows, ignore = "...")]`: it runs on Linux CI and never in a
-//! plain local run on Windows. CI holds the rest to it: the Windows lib suite
-//! runs under scripts/test-binds-audit.ps1, which fails on any bind off
+//! A test that has to bind elsewhere (quinn-udp's GSO probe, mDNS) says why
+//! in a `#[cfg_attr(windows, ignore = "...")]`: it runs on Linux CI and never
+//! in a plain local run on Windows. CI holds the rest to it: the Windows lib
+//! suite runs under scripts/test-binds-audit.ps1, which fails on any bind off
 //! loopback.
 
 use std::net::Ipv4Addr;

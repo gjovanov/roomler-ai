@@ -437,7 +437,7 @@ can name a person.
   version's title and in a card's Details.
 - The server has no code of its own for either word: the hello and the
   heartbeat store the parsed caps (`update_hello`,
-  `crates/services/src/dao/agent.rs:621`), and the
+  `crates/services/src/dao/agent.rs:628`), and the
   device list serves them as stored (`caps_as_served`,
   `crates/modules/fleet/src/agent.rs:2966`, which takes out `gui_worker`
   alone). A word only reaches a row because `AgentCaps` declares it: the parse

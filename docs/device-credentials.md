@@ -91,14 +91,14 @@ Either earns one prompt retry. A refusal straight after a recovery waits out the
 
 Enrollment **revives** a removed row in place for the same `(tenant_id, machine_id)`, so a revived row used to accept every token it had ever issued (#2133's shape). A removed tunnel client is revived only by an enrollment token minted for a holder of `MANAGE_AGENTS` (#3328), and comes back as that holder's: its new token acts for them.
 
-- **`token_gen`** is the fix. Each token carries the row's generation (`gen`), and removing a device increments it in the same atomic update that tombstones the row (`soft_delete`, `crates/services/src/dao/agent.rs:1389`; tunnel clients `crates/services/src/dao/tunnel_client.rs:497`). From then on only tokens minted after the removal are accepted.
+- **`token_gen`** is the fix. Each token carries the row's generation (`gen`), and removing a device increments it in the same atomic update that tombstones the row (`soft_delete`, `crates/services/src/dao/agent.rs:1401`; tunnel clients `crates/services/src/dao/tunnel_client.rs:497`). From then on only tokens minted after the removal are accepted.
 - **Where it is checked**, at all five sites, each of which already loads the row, and at two more while the token rotation is on (the agent socket's registration, FR-155 P1c, and DERP's, P1d):
 
 | Site | Where |
 |---|---|
 | `AuthAgent` (every agent HTTP route) | `generation_refusal`, `crates/modules/fleet/src/auth_agent.rs:103` |
-| the agent socket, decided before the upgrade (answers 401) | `ws_upgrade_agent`, `crates/modules/fleet/src/socket.rs:1710` |
-| the agent socket's registration, after the hello, while the token rotation is on: a refusal registers and writes nothing, and a removed or quarantined row is the removal's to answer | `registration_generation`, on its own read of the row on the primary, `crates/modules/fleet/src/socket.rs:1442` |
+| the agent socket, decided before the upgrade (answers 401) | `ws_upgrade_agent`, `crates/modules/fleet/src/socket.rs:1961` |
+| the agent socket's registration, after the hello, while the token rotation is on: a refusal registers nothing and writes nothing on the row, a row that is gone hears `rc:goodbye AgentDeleted` and the close frame, and a removed or quarantined row is the removal's to answer. Every registration then reads the row once more after its admit ([below](#a-registration-reads-the-row-after-its-admit-4685)) | `registration_generation`, on its own read of the row on the primary, `crates/modules/fleet/src/socket.rs:1575` |
 | DERP, decided before the upgrade (answers 401) | `crates/modules/network/src/derp.rs:410` |
 | DERP's registration, after the registration frame, while the token rotation is on: a refusal writes nothing, and the row is judged in the upgrade's order (removed or quarantined first, then the generation), so a row that cannot be read refuses, as at the upgrade | `registration_generation`, on its own read of the row on the primary, `crates/modules/network/src/derp.rs:517` |
 | the tunnel-client socket: its upgrade, its 60 s check and each `rc:tunnel.open`, each asking the tunnel-client admission rule ([tunnels.md](tunnels.md#one-rule-admits-a-tunnel-client-4574)) | `tunnel_admission::refusal`, `crates/modules/network/src/tunnel_admission.rs:62`, asked at `crates/modules/network/src/tunnel.rs:2868` (the upgrade), `:2216` (the 60 s check) and `:1967` (`open_refusal`) |
@@ -183,7 +183,7 @@ sequenceDiagram
 
 Whichever the removal, the device's socket ends within 5 s of the kick.
 
-The cells. On paused time: `a_kick_ends_the_removed_connection_once_its_bound_passes` (`crates/modules/fleet/src/hub.rs:7946`, for each kick outcome that finds a connection), `a_kick_that_finds_no_connection_ends_nothing` (`:7970`), `the_goodbye_is_queued_before_the_removed_connection_ends` (`:7985`), `a_kick_ends_only_the_connection_it_removed` (`:8004`) and `the_kick_control_event_ends_the_removed_connection_once_its_bound_passes` (`:8022`). On real servers: one cell for each row of the table and for the switch, the goodbye heard first where the device is told and then the socket's end within the bound (`crates/tests/src/agent_removal_tests.rs:122`, `:150`, `:179`, `:212`, `:238`), and `a_re_enrolled_devices_new_connection_is_served_past_the_removals_bound` (`:284`). Then `a_removal_ends_the_devices_tunnel_sessions_within_its_bound` (`crates/tests/src/tunnel_tests.rs:1950`): the sessions the device opened end, and each exit is told to close its QUIC connection.
+The cells. On paused time: `a_kick_ends_the_removed_connection_once_its_bound_passes` (`crates/modules/fleet/src/hub.rs:7970`, for each kick outcome that finds a connection), `a_kick_that_finds_no_connection_ends_nothing` (`:7994`), `the_goodbye_is_queued_before_the_removed_connection_ends` (`:8009`), `a_kick_ends_only_the_connection_it_removed` (`:8028`) and `the_kick_control_event_ends_the_removed_connection_once_its_bound_passes` (`:8046`). On real servers: one cell for each row of the table and for the switch, the goodbye heard first where the device is told and then the socket's end within the bound (`crates/tests/src/agent_removal_tests.rs:122`, `:150`, `:179`, `:212`, `:238`), and `a_re_enrolled_devices_new_connection_is_served_past_the_removals_bound` (`:284`). Then `a_removal_ends_the_devices_tunnel_sessions_within_its_bound` (`crates/tests/src/tunnel_tests.rs:1950`): the sessions the device opened end, and each exit is told to close its QUIC connection.
 
 What happens after exit 7 depends on how the daemon is installed. The device stays down until it is re-enrolled, and on some installs it needs a hand to start again. `roomlerd re-enroll` ends by naming the right step for the install it runs on, and so does the removal's needs-attention sentinel (`Install`, `agents/roomlerd/src/service.rs`; #2293):
 
@@ -215,6 +215,33 @@ A first `roomlerd enroll` ends the same way, by naming the step that connects th
 > ⚠️ On Linux a remove → `re-enroll` sequence needs a start, as the table of what follows exit 7 says: the removal ends the daemon with exit 7, and neither unit starts it again.
 
 > ⚠️ A device is told only on a socket it holds. One that is offline at its removal hears it at its next connection, as before.
+
+### A registration reads the row after its admit (#4685)
+
+A registration after the kick reads the row and ends as a kicked connection does. In any order of a device's removal and the registration of one of its control sockets, the two end in the same state: the device holds no entry in the hub, and its socket hears `rc:goodbye AgentDeleted`, then the close frame 4003 `agent_deleted`, and closes. This holds for a permanent device, whose row is tombstoned, and for a temporary one, whose row is deleted, with the token rotation off and on.
+
+Two orders, each written once, make it so:
+
+| Sequence | Its order |
+|---|---|
+| the removal, `remove_agent_device` (`crates/modules/fleet/src/removal.rs:52`) | the holders (`agent_removed`, `:64-68`); the row (`hard_delete_ephemeral`, `:70-74`, or `soft_delete`, `:88`); the holders once more (`agent_row_removed`, `:96-105`); then the kick, on this pod and, through the control channel, on every pod (`:108-113`) |
+| the registration, `handle_agent_socket` (`crates/modules/fleet/src/socket.rs:48`) | the hub's admit (`register_agent_resuming`, `:260`); the row, read on the primary (`registration_row`, `:1642`, at `:348`); then the announcement: the ONLINE transition, the presence claim and the holders' `hello` ([real-time.md](real-time.md#how-an-agent-socket-ended-3517), **At the registration**) |
+
+So a registration is in the hub when its pod's kick runs, and the kick takes it ([above](#a-connected-device-is-told-at-once-and-its-socket-ends-within-5-s-2267-4670)), or it is admitted after that kick, hence after the row, and its read on the primary sees the row as the removal left it.
+
+**What the read decides.** It judges the row as the upgrade does (`refusal_reason`, `crates/modules/fleet/src/auth_agent.rs:60`): a removed row refuses whatever its status, a quarantined row refuses, and so does a row that is gone. A row the upgrade admits is admitted here too, and its connection goes on to the announcement. A read that fails admits, as the rotation's read does, so a database error never reads as a removed row.
+
+**What the hello writes.** The hello's write of the row comes before the admit (`crates/modules/fleet/src/socket.rs:189-206`), and it matches only a row that is live and not quarantined (`AgentDao::update_hello`, `crates/services/src/dao/agent.rs:628`, with its filter at `:674-678`). On a removed or quarantined row it writes nothing, its `Online` and its connection's id included, so the read finds such a row as it was.
+
+**A refused connection** ends as a kicked one does, through the socket's one teardown:
+
+1. Only its own entry leaves the hub, by its channel, and the device's sessions end, none detached for a resume (`Hub::end_refused_registration`, `crates/modules/fleet/src/hub.rs:1404`). A newer connection of the device is never taken out by it. An entry the kick took is not there to take, and the line `refusing agent WS with rc:goodbye` then says `own_entry=false`.
+2. The goodbye and the close frame go on the connection's writer: the upgrade's answer to a removed row (`queue_refusal`, `socket.rs:1702`). The pump never starts, so nothing the hub queued for the connection reaches the device, and the device hears the goodbye once.
+3. The teardown runs, with `cause=refused` on the disconnect line. It ends the device's tunnel sessions, and since the entry was not its own to remove, it writes no `Offline`, releases no presence and runs no overlay leave. Nothing on this path writes the row.
+
+With the token rotation on, the registration also reads the row before its admit (`registration_generation`, `socket.rs:1575`). A registration whose row is gone there is answered with the same goodbye and close frame, written straight onto the socket within 1 s, since no writer runs yet (`socket.rs:152`; `write_refusal`, `:1713`).
+
+The cells. Unit: `the_registrations_read_admits_only_a_row_the_upgrade_admits` (`crates/modules/fleet/src/socket.rs:2710`), `a_refused_registration_hears_the_goodbye_then_the_close_through_its_writer` (`:2778`), `a_refusal_before_the_writer_runs_writes_the_same_two_frames` (`:2795`), `a_refusal_before_the_writer_runs_gives_up_at_its_bound` (`:2806`, on paused time), `a_refused_registration_takes_only_its_own_entry` (`crates/modules/fleet/src/hub.rs:8098`) and `a_refused_registration_finds_nothing_once_the_kick_took_its_entry` (`:8128`). On real servers (`crates/tests/src/agent_registration_tests.rs`), each with the token rotation off and on: `a_registration_whose_row_is_removed_by_its_check_is_answered_with_the_goodbye` (`:162`, a tombstoned row and a deleted one), `a_registration_whose_row_is_quarantined_by_its_check_is_answered_with_the_goodbye` (`:217`), `a_registration_whose_row_is_live_registers_as_before` (`:261`) and `a_registered_connection_is_taken_by_its_devices_removal` (`:297`); and through the other pod, with the rotation off, `a_registered_connection_is_taken_by_its_devices_removal_on_another_pod` (`:326`). They change the row at a pause after the admit that only a test sets (`rc.registration_row_check_pause`, `crates/config/src/settings.rs:1215`): it is `serde(skip)`, so no environment variable or config file reaches it. A connection that the read admitted and that the removal kicks afterwards is `crates/tests/src/agent_removal_tests.rs:122`, and `:179` through another pod. The hello's write is `a_hello_writes_only_on_a_row_a_registration_admits` (`crates/tests/src/agent_registration_tests.rs:359`), at the DAO: on a live row, on a quarantined one, on a removed one and on a row that is gone.
 
 ## 5. Kill switches and knobs
 
