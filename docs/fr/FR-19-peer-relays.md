@@ -117,6 +117,8 @@ Ansible in `~/k8s-cluster-multi`. FR-4 (#776) is the cautionary tale, verbatim f
 `CLAUDE.md`: the playbook *"flushes and rebuilds the COTURN chains — never hand-fix a host
 without also fixing the vars, or the next playbook run reverts it."* Conference media was
 dead on zeus for **weeks**, silently, for a hash-determined subset of tenants.
+The quote is `CLAUDE.md` as it was then; the rule now lives, shorter, at
+`.claude/rules/deployment.md:46-48`.
 
 **Provisioning is therefore a phase (P5), not a manual prerequisite** — with the disruption
 that phase itself causes stated honestly in [§10c](#10c-e2e-on-the-real-fleet--mars-zeus-jupiter).
@@ -170,7 +172,7 @@ first draft's claim that demux is *"unambiguous without a magic number"*; it is 
 | `0x01`–`0x04` (Opt Len 1–4) | **WireGuard types 1–4, every one of them** |
 
 What actually keeps WireGuard disjoint on the existing plane is a **four**-byte test —
-`is_wg_shaped` (`crates/tunnel-core/src/overlay/wg.rs:2895`) requires `pkt[1..4] == 0`, and
+`is_wg_shaped` (`crates/tunnel-core/src/overlay/wg.rs:2903`) requires `pkt[1..4] == 0`, and
 Geneve's bytes 2–3 carry a nonzero Protocol Type. One byte is not enough, and
 `payload_is_wg_or_disco` (`crates/remote_control/src/derp_frame.rs:39`) classifies on the
 first byte alone.
@@ -200,13 +202,20 @@ two bound `addr:port`s selected by VNI.
 
 `RelayStrategyWire` (`crates/remote_control/src/signaling.rs:3967`) documents itself as safe
 to extend — *"an unknown/absent value ⇒ the client falls back to its local computation, so
-adding a variant later is forward-compatible"* (`:3951-3953`). **The comment is wrong about
-the "unknown" half and the code does not implement it.** The enum is a plain
-`#[derive(Deserialize)]` with `#[serde(rename_all = "kebab-case")]`, **no `#[serde(other)]`**
-and no custom decoder. `#[serde(default)]` on `NetmapPeer.relay_strategy` (`:4223`) handles a
-*missing* field, not an *unrecognised* one. An unknown tag is a hard serde error failing the
-**entire enclosing `ServerMsg`**, and the agent's parse arm swallows it at `debug!`
-(`agents/roomlerd/src/signaling.rs:3865`).
+adding a variant later is forward-compatible"* (`:3951-3953`). **When this was written, the
+comment was wrong about the "unknown" half and the code did not implement it.** The enum is a
+plain `#[derive(Deserialize)]` with `#[serde(rename_all = "kebab-case")]` and **no
+`#[serde(other)]`** (`:3965-3966`), and the field had no custom decoder. `#[serde(default)]` on
+`NetmapPeer.relay_strategy` (`:4223`) handles a *missing* field, not an *unrecognised* one. An
+unknown tag was a hard serde error failing the **entire enclosing `ServerMsg`**, and the
+agent's parse arm swallowed it at `debug!`.
+
+Both halves are fixed on master. #811 made the comment true: the field decodes through
+`relay_strategy_lenient` (`:4005`, wired at `:4220`), so an unknown tag reads as `None`. The
+enum's doc now says the derive alone does not deliver this, so any new field or message that
+carries the type must use the same shim (`:3955-3958`). #1129 made the agent's parse arm
+(`agents/roomlerd/src/signaling.rs:3866`) log a dropped `rc:` frame at `warn!` (`:3868-3873`).
+Only a frame that is not `rc:` stays at `debug!`.
 
 Add a variant carelessly and every pre-FR-19 agent **drops whole netmap frames** and stops
 installing peers — a fleet-wide outage delivered by the server, visible only at `debug!`.
@@ -215,14 +224,18 @@ Four requirements, all in P0:
 
 1. A **`supports_org_relay` hello bit** (`#[serde(default)] bool`, the shape of
    `supports_server_relay_strategy`, `crates/remote_control/src/signaling.rs:1685`), gated at the existing both-ends
-   gate in `server_relay_verdict` (`crates/modules/network/src/overlay.rs:2906-2908`). The gate is
+   gate in `server_relay_verdict` (`crates/modules/network/src/overlay.rs:2905-2908`). The gate is
    **permanent**, not "until everyone upgrades".
 2. `#[serde(other)] Unknown` (or a `deserialize_with` mapping unknown → `None`), making the
    documented behaviour real. **This is a bug fix worth landing even if FR-19 never ships.**
+   It landed in #811 as the `deserialize_with` form, `relay_strategy_lenient`
+   (`crates/remote_control/src/signaling.rs:4005`). Its doc says `#[serde(other)]` cannot
+   express this, because serde permits it only on internally or adjacently tagged enums
+   (`:3998-3999`).
 3. The variant stays a **unit variant**. The session is pushed **out-of-band** as its own
    `rc:overlay.relay_session` message keyed by node id. ⚠️ `RelayStrategyWire` derives
    **`Copy`** (`crates/remote_control/src/signaling.rs:3965`); a `session` payload would break that derive and ripple through
-   `netmap.rs:92`, `relay_link.rs:1312-1315` and three by-value returns at
+   `netmap.rs:94`, `relay_link.rs:1363-1386` and three by-value returns at
    `crates/modules/network/src/overlay.rs:2870/3003/3075` — and would also change the JSON from a string tag to a map.
 4. A test decoding `"org-relay"` against a **pre-FR-19 `NetmapPeer` shape**.
 
@@ -293,7 +306,7 @@ this, a customer's HQ box is a DDoS reflector at roughly 3×.
 
 Plus a **per-source bind-attempt limiter** modelled on `unknown_init_fresh`
 (`crates/tunnel-core/src/overlay/carrier_plane.rs:712`; `UNKNOWN_INIT_MIN_INTERVAL = 2 s`,
-`UNKNOWN_INIT_MAX_SOURCES = 64`, `wg.rs:1007`), with a counter and a reader.
+`UNKNOWN_INIT_MAX_SOURCES = 64`, `wg.rs:1009-1010`), with a counter and a reader.
 
 ### Construction details that are security-relevant
 
@@ -319,9 +332,9 @@ Plus a **per-source bind-attempt limiter** modelled on `unknown_init_fresh`
   serialise identically (IPv4 vs IPv6 forms; digits sliding into the adjacent field).
 - **Constant-time comparison, using `subtle`.** ⚠️ Every MAC compare in this tree today is a
   plain slice compare — `disco.rs:225` (whose comment says *"Constant-time-ish"* and is not),
-  `wg.rs:2934`, `derp.rs:351`. For WireGuard's `mac1` that is defensible; its own doc calls it
-  *"a ROUTER's pre-filter … not an authenticator"*. Here the MAC **is** the authenticator, so
-  "model it on the existing one" would propagate the defect.
+  `wg.rs:2942`, `crates/modules/network/src/derp.rs:603`. For WireGuard's `mac1` that is
+  defensible; its own doc calls it *"a ROUTER's pre-filter … not an authenticator"*. Here the
+  MAC **is** the authenticator, so "model it on the existing one" would propagate the defect.
 - **Membership.** A node may bind only into a session naming its own key in `members`.
 - **Re-bind is permitted only under a valid `tag₁`.** ⚠️ This is load-bearing in *both*
   directions: forbid it and a symmetric-NAT host that rebinds its mapping — the symmetric-NAT laptop,
@@ -345,6 +358,8 @@ timestamps may only *shorten*. This is the Roomler SSH rule (`CLAUDE.md` P5: *"A
 re-clamps the grant against its OWN clock"*), and it matters more here: the spec's own soak
 tooling records CORPLAP-1 running **21.4 s** behind the dev box, against a 30 s bind deadline
 compared across three hosts.
+P5 is `CLAUDE.md` as it was then. Today the device holds an SSH grant for its TTL from
+arrival, on its own clock (`docs/roomler-ssh.md:1437-1441`).
 
 ---
 
@@ -352,14 +367,15 @@ compared across three hosts.
 
 ### 1. The relay is a role of `roomlerd`, offered by the server, never assumed by a node
 
-`CLAUDE.md` commitment #1: *"Best carrier that works, always measured, never assumed…
-chosen by a **server verdict over measured `CapVector`s**. Heuristics may detect; they never
-decide."*
+`CLAUDE.md` commitment #1 (now `.claude/rules/networking.md:36-39`): *"Best carrier that
+works, always measured, never assumed… chosen by a **server verdict over measured
+`CapVector`s**. Heuristics may detect; they never decide."*
 
 1. A node opts in locally (`relay_server_enabled`, `relay_server_port`) and advertises the
    capability verb `relay-server` through `models::RpcCap` — variant → `wire()` arm → `ALL`
    entry. ⚠️ Equality matching only: `relay` is a prefix of `relay-server`, the
-   `ssh`/`ssh-consent` trap. (`RpcCap::ALL` is `[RpcCap; 6]` at `models.rs:444`, a
+   `ssh`/`ssh-consent` trap. (`RpcCap::ALL` is `[RpcCap; 26]` at
+   `crates/remote_control/src/models.rs:1305`, `[RpcCap; 6]` when this was written, a
    fixed-size array — the **compiler** forces the entry, not a test.)
 2. An admin approves the device — the offer is not the grant (§2, gate 3).
 3. The **server** mints the session and pushes it to both nodes plus the relay.
@@ -373,7 +389,7 @@ Verdict machinery to extend, verified against master:
 | …delegating to the pure decision | `crates/modules/network/src/overlay.rs:3075` `relay_verdict_core` |
 | Measured caps supersede presence | `crates/modules/network/src/overlay.rs:3020-3031` (in `verdict_from_nodes`, `:3003`) |
 | Wire verdict enum | `crates/remote_control/src/signaling.rs:3967` `RelayStrategyWire` |
-| Client-side cascade consuming it | `crates/tunnel-core/src/overlay/relay_link.rs:1289` `relay_strategy` |
+| Client-side cascade consuming it | `crates/tunnel-core/src/overlay/relay_link.rs:1324` `relay_strategy` |
 
 ### 2. Gates — and an honest account of which are actually armed
 
@@ -410,7 +426,7 @@ is 24 bits, so two `u32`s differing above bit 23 would alias to one session.
 
 ⚠️ **Gate 2's default is not "deny" — it is "off, and permits everything."** The first draft
 claimed four default-deny gates; there are three. `OverlayAclMode` derives `#[default] Off`
-(`crates/remote_control/src/models.rs:1963`), documented as *"every node sees every peer…
+(`crates/remote_control/src/models.rs:4324`), documented as *"every node sees every peer…
 The default, so enabling the feature never breaks a live mesh"*; `Warn` *"ship[s] the
 permissive netmap"*; and `CLAUDE.md`'s own open-issues list records that **nothing has ever
 run under `enforce` in the field**. Tailscale's `cap/relay` is an *affirmative grant*; a
@@ -469,10 +485,12 @@ The bullets below describe the design *once #888 lands*:
 - **The approval itself is audited** — it is the privilege-granting action, and the
   exit-node precedent auditing nothing is a gap to not copy.
 
-**Rate limiting.** ⚠️ `handle_overlay_relay_request` has **none** — `crates/api/src/ws/overlay.rs`
-contains zero `RateLimiter` references. Both precedents this FR claims equivalence with do
-enforce one, deliberately after the identity gates so refusals are attributable:
-`agent_exec.rs:332` (30/min) and `agent_ssh.rs:551` (20/min). `CLAUDE.md` records why:
+**Rate limiting.** ⚠️ `handle_overlay_relay_request` has **none** —
+`crates/modules/network/src/overlay.rs` contains zero `RateLimiter` references. Both
+precedents this FR claims equivalence with do enforce one, deliberately after the identity
+gates so refusals are attributable: `crates/modules/fleet/src/agent_exec.rs:383` (30/min)
+and `crates/modules/network/src/routes/agent_ssh.rs:422` (20/min). `CLAUDE.md` recorded why
+when this was written (the text is now `docs/security-baseline.md:533-535`):
 *"The HTTP `tower_governor` is per-IP and never saw the device-originated
 `rc:rpc.request` / `rc:ssh.request` WS legs, so those had no ceiling at all."* A mint is
 another device-originated WS leg and is **more** expensive, because it writes state onto a
@@ -480,7 +498,10 @@ another device-originated WS leg and is **more** expensive, because it writes st
 reason. **P3b:** `AppState::relay_rate_limiter` + `peer_relay_limits::MINT_RATE_LIMIT_PER_MINUTE`
 = 30 (the exec precedent, so a fleet boot — one requester asking for every unreachable peer
 through the same relay inside a minute — fits under it); the check site lands with the mint
-in P3c, after the identity gates, so a refusal is attributable and audited.
+in P3c, after the identity gates, so a refusal is attributable and audited. Since FR-69 the
+limiter is `NetworkState::relay_rate_limiter` (`crates/modules/network/src/lib.rs:186`), and
+the mint checks it as its gate 5 in `plan_mint`
+(`crates/modules/network/src/org_relay.rs:530-536`).
 
 **Multi-org: relay serving is PRIMARY-ORG ONLY, enforced.** ⚠️ The first draft said a device
 *"may serve N tenants"* and, two sentences later, that it *"should follow"* the primary-only
@@ -720,40 +741,42 @@ Verified against `origin/master`, 2026-08-28.
 
 | change | file:line |
 |---|---|
-| Relay sub-kind gains `Org` | `crates/tunnel-core/src/overlay/relay_link.rs:158` `RelayKind` |
+| Relay sub-kind gains `Org` | `crates/tunnel-core/src/overlay/relay_link.rs:165` `RelayKind` |
 | **Transport: a 4th `RelayConn` impl + `OrgRelayMux`** | model on `transport/derp.rs:281` (`impl RelayConn for DerpConn`) and `derp.rs:486` (`conn_for`). **P4a:** `crates/tunnel-core/src/overlay/orgrelay/client.rs` — `bind` / `bind_any` (the member's half of §4; a Challenge is the success signal, the wire has no ack) + `OrgRelayConn: RelayConn` (8-byte header on send, only this session's frames from the relay's address on recv, synthetic peer addr, `close()` → dead latch). One socket per session rather than a mux: the relay binds a member by observed source, so each session needs its own source anyway |
-| Client cascade branch | `relay_link.rs:1289` `relay_strategy` |
-| Server verdict | `crates/api/src/ws/overlay.rs:1851` / `:1944` |
-| Mint + ACL gate + rate limit | `overlay.rs:700` `handle_overlay_relay_request` (cross-tenant `:712-724`, ACL `:726-750`) — **P3c:** it now calls `crate::ws::org_relay::maybe_mint` beside the TURN grant |
-| **The mint itself (P3c)** | `crates/api/src/ws/org_relay.rs` — `maybe_mint` (gate 1 + idempotency + audit), `plan_mint` (gates 2–5, candidate ranking by probe reports), `revoke_where` + the four trigger wrappers, `reconcile_acl` (on every policy refan), `handle_relay_probe`; `OrgRelayState` holds sessions / per-relay VNI cursors / the Lamport clock / join extras / probes, pod-local |
-| Netmap shaping | `overlay.rs:2087` `shape_peer` |
+| Client cascade branch | `relay_link.rs:1324` `relay_strategy` |
+| Server verdict | `crates/modules/network/src/overlay.rs:2870` `server_relay_verdict` / `:3075` `relay_verdict_core` |
+| Mint + ACL gate + rate limit | `crates/modules/network/src/overlay.rs:1139` `handle_overlay_relay_request` (cross-tenant `:1151-1169`, ACL `:1171-1199`) — **P3c:** it now calls `crate::org_relay::maybe_mint` beside the TURN grant (`:1205`) |
+| **The mint itself (P3c)** | `crates/modules/network/src/org_relay.rs` — `maybe_mint` (gate 1 + idempotency + audit), `plan_mint` (gates 2–5, candidate ranking by probe reports), `revoke_where` + the four trigger wrappers, `reconcile_acl` (on every policy refan), `handle_relay_probe`; `OrgRelayState` holds sessions / per-relay VNI cursors / the Lamport clock / join extras / probes, pod-local |
+| Netmap shaping | `crates/modules/network/src/overlay.rs:3179` `shape_peer` |
 | Wire model | `crates/remote_control/src/signaling.rs:4094` `NetmapPeer`; `:3967` `RelayStrategyWire` |
-| Reachability report | new `rc:overlay.relay_probe`; **not** `CapVector` (`netcheck.rs:60`) |
+| Reachability report | new `rc:overlay.relay_probe`; **not** `CapVector` (`netcheck.rs:62`) |
 | Carrier health / demotion | `crates/tunnel-core/src/overlay/runtime/establish.rs:315` `sweep_carrier_health` |
-| Shape disjointness standard | `overlay/disco.rs:45-52`; `is_wg_shaped` `wg.rs:2895`; fix `payload_is_wg_or_disco` `remote_control/src/derp_frame.rs:39` |
-| Anti-amplification standard | `overlay/disco.rs:69-70` (`FRAME_LEN = 85`) |
-| Per-source limiter model | `overlay/carrier_plane.rs:705` `unknown_init_fresh`; `wg.rs:1007-1008` |
-| SSRF validator to reuse | `crates/api/src/routes/push.rs:20` `validate_push_endpoint` |
+| Shape disjointness standard | `overlay/disco.rs:47-54`; `is_wg_shaped` `wg.rs:2903`; fix `payload_is_wg_or_disco` `remote_control/src/derp_frame.rs:39` |
+| Anti-amplification standard | `overlay/disco.rs:71-72` (`FRAME_LEN = 85`) |
+| Per-source limiter model | `overlay/carrier_plane.rs:712` `unknown_init_fresh`; `wg.rs:1009-1010` |
+| SSRF validator to reuse | `crates/api/src/routes/push.rs:24` `validate_push_endpoint` |
 | Permission bits + `ALL` bump | `crates/db/src/models/role.rs:153`, `:183` |
-| CLI surfaces | `agents/roomler-cli/src/localclient.rs:1053` (`relay_qualified_label`), `:271` (`print_why`), `:160` (`netcheck`) |
+| CLI surfaces | `agents/roomler-cli/src/localclient.rs:2251` (`relay_qualified_label`), `:661` (`print_why`), `:167` (`netcheck`) |
 
 **Config keys** — four wiring points each, per the contract at
-`crates/agent-core/src/config_surface.rs:34-38`: field on `AgentConfig`; `const KEYS` entry
-(`config_surface.rs:40`); getter + setter arms; and `env_bridge_bools` (`config.rs:3362`),
-whose return type is `[(&'static str, Option<bool>); 54]` — **a fixed-size array whose
-length must be bumped** — with `env_bridge_pairs_have_surface_parity` enforcing the pairing.
+`crates/agent-core/src/config_surface.rs:294-299`: field on `AgentConfig`; `const KEYS` entry
+(`config_surface.rs:300`); getter + setter arms; and `env_bridge_bools` (`config.rs:3362`),
+whose return type is `[(&'static str, Option<bool>); 97]` (`54` when this was written) —
+**a fixed-size array whose length must be bumped** — with
+`env_bridge_pairs_have_surface_parity` enforcing the pairing.
 
 Keys: `relay_server_enabled`, `relay_server_port`, `relay_max_sessions`,
 `relay_max_bitrate_per_session`, `relay_static_endpoints`. ⚠️ `peer_relay_mode` is **not**
 one of them — it is gate 1, an `OverlayNetwork` field owned by the org. (The first draft
 listed it in both places.) Model the boolean readers on the **opt-in** idiom
-(`overlay/direct.rs:679`, `public_direct_enabled` — only `1|true|yes|on` enables), not the
+(`overlay/direct.rs:691`, `public_direct_enabled` — only `1|true|yes|on` enables), not the
 default-on `crate::env::flag("…", true)` idiom; getting this backwards ships a relay that is
 on by default.
 
 **Docs that must change with P4**, because each states the cascade as a closed list:
 `docs/overlay-communication.md`, `docs/overlay-nat-traversal.md`, `CLAUDE.md` (the cascade
-appears in **two** places), and the customer-facing install docs (§12).
+appeared in **two** places; it now lives once, with the org relay in it, at
+`.claude/rules/networking.md:36-38`), and the customer-facing install docs (§12).
 
 ---
 
@@ -955,7 +978,8 @@ content nor existence), `mint_refused_for_secondary_org`, `mint_requires_relay_s
 ⚠️ **The data-plane round trip does NOT go here.** The first draft proposed
 `three_node_relay_roundtrip` in this crate with "A and B forced off direct". That is not
 implementable: `crates/tests/Cargo.toml:44` depends on `roomlerd` with **default
-features**, and `overlay-l3`/`overlay-netstack` are opt-in — **the overlay data plane,
+features** (plus `external-access`, FR-52's crypto crates, `agents/roomlerd/Cargo.toml:869`),
+and `overlay-l3`/`overlay-netstack` are opt-in — **the overlay data plane,
 WireGuard, carriers and `CarrierPlane` are not compiled into the test binary at all**
 (`grep -l 'tunnel_core|overlay::' crates/tests/src/` returns nothing). `connect_agent`
 (`agent_presence_tests.rs:61`) is control-plane only, and no "force off direct" primitive
@@ -963,12 +987,14 @@ exists anywhere. Put the round trip in a **`tunnel-core` in-crate test over thre
 UDP sockets** — no TUN, no `CAP_NET_ADMIN`, which `ubuntu-latest` does not grant.
 
 ⚠️ CI: the lane's floor is `MIN=200` against ~294 (`integration-tests.yml:430`), so +11 tests
-changes nothing detectable. **The real gap is the `pull_request: paths:` filter**, which
-lists `crates/tests`, `crates/db`, `crates/services/src/dao`, `crates/api/src/routes`,
+changes nothing detectable. **The real gap was the `pull_request: paths:` filter**, which
+listed `crates/tests`, `crates/db`, `crates/services/src/dao`, `crates/api/src/routes`,
 `crates/api/src/ws` and **not** `crates/tunnel-core/**` or `crates/remote_control/**` — so
 every P2/P4 PR would skip this lane entirely. The workflow's own comment says to fix exactly
-this: *"If a new crate becomes part of what these tests drive, add it here."* Add both paths
-in the same PR as `peer_relay_tests.rs`.
+this: *"If a new crate becomes part of what these tests drive, add it here."* #823 added both
+paths, after P1a (#816) skipped the lane (`integration-tests.yml:51-58`). ⚠️ The filter still
+names `crates/api/src/ws/**`, which since FR-69 holds only `handler.rs` and `mod.rs`. The
+server's FR-19 code is in `crates/modules/network/src/`, which the filter does not list.
 ⚠️ Set `RUST_LOG` — the harness installs a subscriber only when it is set
 (`fixtures/test_app.rs:71`) — and use `--nocapture`.
 
@@ -1166,7 +1192,7 @@ property to test (E2E-2, E2E-4), not to assert.
   Geneve's 8 bytes is +4 over TURN's ChannelData and costs nothing against DERP (WS over
   TCP). Re-check only if the overlay MTU is ever raised. ⚠️ And do **not** cite
   `roomler diagnose` as the path-MTU instrument — it is
-  `bail!("T3: diagnose not yet wired")` (`agents/roomler-cli/src/cli.rs:576`); only its
+  `bail!("T3: diagnose not yet wired")` (`agents/roomler-cli/src/cli.rs:1168`); only its
   doc comment describes the probe.
 
 ---
