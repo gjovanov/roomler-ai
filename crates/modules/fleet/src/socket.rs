@@ -2112,10 +2112,10 @@ pub async fn ws_upgrade_agent(
             }
             // FR-103 — what the device list shows as "the credential expires".
             // Best-effort, like the hello write: a failure loses a date, never
-            // the connection. FR-162 P1 — the socket's end is heard beside it.
-            if stamp_or_budget_end(&state, agent_id, token_exp, permit.as_ref()).await {
-                return budget_ends_upgrade(socket, agent_id).await;
-            }
+            // the connection. FR-162 P1 — a socket the budget ended does not
+            // wait for it: its own task, below, hears that end at once and
+            // closes it.
+            stamp_unless_budget_ended(&state, agent_id, token_exp, permit.as_ref()).await;
             // FR-69 P5c — the socket is the fleet module's; the host keeps
             // the upgrade and the role gate (D7), the module runs the loop.
             handle_agent_socket(
@@ -2317,71 +2317,65 @@ where
     }
 }
 
-/// FR-162 P1 — `work`, with the socket's end heard beside it: `true` when the
-/// socket budget ended this socket before `work` was done.
+/// FR-162 P1 — `work`, unless the socket budget ended this socket, or ends it
+/// while `work` is out.
 ///
 /// The upgrade's task waits on the database before its socket's own task
 /// starts, for as long as the database takes. A socket the budget ended must
 /// not stay open for that long: while the database is slow is when a daemon
-/// gives an attempt up and dials again. `work` is not cut off. It goes on to
-/// its end on a task of its own, as it would have here, because a database
-/// write dropped in the middle costs the pool its connection. A socket that
-/// is already ended starts no work at all.
+/// gives an attempt up and dials again. So this returns at the socket's end,
+/// and the socket's own task then hears that end at once
+/// ([`hello_under_budget`]). That is the one place where a socket the budget
+/// ended before its hello is closed, and where a hello it had sent is
+/// counted. `work` is not cut off. It goes on to its end on a task of its
+/// own, as it would have here, because a database write dropped in the middle
+/// costs the pool its connection. A socket that is already ended starts no
+/// work at all.
 ///
 /// `None`: the budget is off, and this is `work`.
-async fn budget_ended_during<W>(work: W, permit: Option<&roomler_core::ws::budget::Permit>) -> bool
+async fn unless_budget_ended<W>(work: W, permit: Option<&roomler_core::ws::budget::Permit>)
 where
     W: std::future::Future<Output = ()> + Send + 'static,
 {
     let Some(permit) = permit else {
         work.await;
-        return false;
+        return;
     };
     if permit.is_ended() {
-        return true;
+        return;
     }
     let mut work = Box::pin(work);
     tokio::select! {
         biased;
-        () = &mut work => false,
+        () = &mut work => {}
         () = permit.ended() => {
             tokio::spawn(work);
-            true
         }
     }
 }
 
 /// FR-162 P1 — the upgrade's stamp of the credential's expiry (FR-103) under
-/// [`budget_ended_during`]: `true` when the budget ended this socket first,
-/// and its upgrade then closes it ([`budget_ends_upgrade`]). Best-effort as
-/// it was: a failed write loses a date, never the connection.
+/// [`unless_budget_ended`]. Best-effort as it was: a failed write loses a
+/// date, never the connection.
 ///
 /// The read of the device's row in front of it is not under the budget's
 /// end, by design. It decides a refusal, and a refused device must hear its
 /// typed goodbye: that frame is what stops its dialing, and a socket ended in
 /// front of it would only bring the next one. The upgrade reads the row
 /// itself only when the read before the upgrade failed.
-async fn stamp_or_budget_end(
+async fn stamp_unless_budget_ended(
     state: &FleetState,
     agent_id: ObjectId,
     token_exp: i64,
     permit: Option<&roomler_core::ws::budget::Permit>,
-) -> bool {
+) {
     let agents = state.agents.clone();
     let stamp = async move {
         if let Err(e) = agents.stamp_token_exp(agent_id, token_exp).await {
             warn!(%agent_id, %e, "agent token_exp stamp failed");
         }
     };
-    budget_ended_during(stamp, permit).await
-}
-
-/// FR-162 P1 — the upgrade closes a socket the budget ended before the
-/// socket's own task began: the close frame and the line, as a socket that
-/// ended before its hello gets them ([`end_before_hello`]).
-async fn budget_ends_upgrade(socket: WebSocket, agent_id: ObjectId) {
-    let (sink, mut stream) = socket.split();
-    end_before_hello(SocketEnd::Budget, sink, &mut stream, agent_id).await;
+    unless_budget_ended(stamp, permit).await;
 }
 
 #[cfg(test)]
@@ -3393,8 +3387,8 @@ mod tests {
     }
 
     /// The upgrade's wait on the database does not hold a socket the budget
-    /// ended: the end is heard while the work is out. The work is not cut
-    /// off, and goes on to its end when its answer comes.
+    /// ended: the wait is over at the socket's end, while the work is out.
+    /// The work is not cut off, and goes on to its end when its answer comes.
     #[tokio::test]
     async fn the_budgets_end_is_heard_while_the_upgrades_work_is_out_and_the_work_goes_on() {
         use roomler_core::ws::budget::{Level, Policy, Role, SocketBudget};
@@ -3409,15 +3403,21 @@ mod tests {
             let _ = answered.await;
             let _ = done.send(());
         };
-        let heard = tokio::spawn(async move { budget_ended_during(work, Some(&oldest)).await });
+        let waited = tokio::spawn(async move {
+            unless_budget_ended(work, Some(&oldest)).await;
+            oldest.is_ended()
+        });
         has_begun.await.expect("the work began");
 
         let _newest = budget.admit(Role::Device, device, policy).unwrap();
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), heard)
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), waited)
             .await
             .expect("the end was not heard within 5 s: the socket waits for its work")
             .unwrap();
-        assert!(ended);
+        assert!(
+            ended,
+            "the wait was over because the budget ended the socket"
+        );
         assert!(is_done.try_recv().is_err(), "the work is still out");
         answer.send(()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), is_done)
@@ -3444,11 +3444,12 @@ mod tests {
         let oldest = budget.admit(Role::Device, device, policy).unwrap();
         let newest = budget.admit(Role::Device, device, policy).unwrap();
 
-        assert!(budget_ended_during(work(&ran), Some(&oldest)).await);
+        assert!(oldest.is_ended() && !newest.is_ended());
+        unless_budget_ended(work(&ran), Some(&oldest)).await;
         assert_eq!(ran.load(Ordering::SeqCst), 0, "an ended socket starts none");
-        assert!(!budget_ended_during(work(&ran), Some(&newest)).await);
+        unless_budget_ended(work(&ran), Some(&newest)).await;
         assert_eq!(ran.load(Ordering::SeqCst), 1);
-        assert!(!budget_ended_during(work(&ran), None).await);
+        unless_budget_ended(work(&ran), None).await;
         assert_eq!(ran.load(Ordering::SeqCst), 2);
     }
 }

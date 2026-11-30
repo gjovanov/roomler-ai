@@ -1478,8 +1478,8 @@ A second end before the hello writes no warning either, and it is the server's o
 hello, once the device holds more of them than its number
 ([below](#the-sockets-an-identity-holds-on-a-pod-fr-162)). The hello wait hears that end
 beside its read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2246`), and
-so does the upgrade's wait on the database before it (`budget_ended_during`,
-`crates/modules/fleet/src/socket.rs:2332`). The
+the upgrade's wait on the database before it is over at that end (`unless_budget_ended`,
+`crates/modules/fleet/src/socket.rs:2336`). The
 server writes the close frame 4029 with the reason `socket-budget` (`SOCKET_BUDGET`,
 `crates/remote_control/src/ws_close.rs:31`; `write_budget_close`,
 `crates/modules/fleet/src/socket.rs:2296`), with no typed goodbye in front of it, reads
@@ -1673,13 +1673,15 @@ stateDiagram-v2
   keeps growing is the number.
 - **The end is heard at every wait between the refusal check and the hello.** That is
   the hello wait, and before it the upgrade's write of the credential's expiry
-  (`stamp_or_budget_end`, `crates/modules/fleet/src/socket.rs:2364`, over
-  `budget_ended_during`, `crates/modules/fleet/src/socket.rs:2332`). The upgrade's task
+  (`stamp_unless_budget_ended`, `crates/modules/fleet/src/socket.rs:2366`, over
+  `unless_budget_ended`, `crates/modules/fleet/src/socket.rs:2336`). The upgrade's task
   waits there for as long as the database takes, and a slow database is when a daemon
-  gives an attempt up and dials again. A socket the budget ended closes without that
-  wait. The write is not cut off: it goes on to its answer on a task of its own, because
-  a write dropped in the middle costs the pool its connection. A socket that is already
-  ended starts none. ⚠️ A new wait there needs the same.
+  gives an attempt up and dials again. For a socket the budget ended that wait is over at
+  once, and the socket's own task then hears the end in its hello wait: the one place
+  where such a socket is closed, and where a hello it had sent is counted. The write is
+  not cut off: it goes on to its answer on a task of its own, because a write dropped in
+  the middle costs the pool its connection. A socket that is already ended starts none.
+  ⚠️ A new wait there needs the same.
 - **A socket whose hello is read is at work from there, also while its registration
   waits on the database.** The budget does not take it back: a live daemon is never cut
   during a slow registration.
@@ -1696,7 +1698,8 @@ stateDiagram-v2
 - **After its close frame the server reads on.** That is the closing order of RFC 6455
   (7.1.1). A socket dropped with bytes unread is reset where it would have been closed,
   and a reset can cost the peer the frame just written. A daemon sends its hello right
-  after its upgrade, so those bytes can be on their way. What is read is dropped unseen.
+  after its upgrade, so those bytes can be on their way. What is read is dropped unseen,
+  and a hello among it is not counted.
 - **A device that is refused hears the refusal, whatever the budget did.** A socket
   whose row is removed or quarantined gets `rc:goodbye AgentDeleted` and the close frame
   4003 from its upgrade, which comes before every wait the budget's end is heard in. The
@@ -1731,7 +1734,7 @@ device opens one socket more than its number and says no hello, the oldest is cl
 with 4029 `socket-budget`, the newest stays, and a hello on it registers.
 
 Six unit tests drive the hello wait under a budget on a loopback socket
-(`budgeted_hello_on_loopback`, `crates/modules/fleet/src/socket.rs:3087`): the oldest
+(`budgeted_hello_on_loopback`, `crates/modules/fleet/src/socket.rs:3081`): the oldest
 waiting socket is closed and the newest stays, at `shadow` every socket stays, a socket
 whose hello is read is never the one ended, a socket told to end closes with its hello
 already sent, and is counted, one whose first frame is no hello ends as the budget's,

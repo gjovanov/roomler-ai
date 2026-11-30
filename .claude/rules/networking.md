@@ -167,12 +167,14 @@ identity, never the address: a whole office reconnects from one address after a 
 the registration, a socket the budget had ended could first replace the device's live
 connection in the Hub.
 ⚠️ **The budget's end is heard at every wait between a device's refusal check and its
-hello**: the upgrade's database write (`budget_ended_during`) and the hello wait. A new
+hello**: the upgrade's database write (`unless_budget_ended`) and the hello wait. A new
 wait there that does not hear it holds an ended socket open for as long as the wait
 takes, and a slow database is when a daemon gives an attempt up and dials again. The
-write itself is never dropped half done: it goes on to its answer on its own task. The
-row's read that decides a refusal comes first and does NOT hear the budget's end: the
-typed goodbye is what stops a refused device's dialing.
+write itself is never dropped half done: it goes on to its answer on its own task. Only
+the hello wait CLOSES such a socket (`hello_under_budget`): it reads a hello that is
+there first, so a socket ended with its hello sent is counted. The row's read that
+decides a refusal comes first and does NOT hear the budget's end: the typed goodbye is
+what stops a refused device's dialing.
 ⚠️ **A socket the budget ended gets a close frame ALONE** (4029 `socket-budget`), never
 a typed `rc:goodbye`. Every goodbye a daemon knows ends its sessions' peers, two of the
 three make it exit, and a goodbye of a new kind is a frame an older daemon cannot

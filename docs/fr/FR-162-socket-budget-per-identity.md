@@ -207,16 +207,18 @@ As above, this section names each item and its file, and the line numbers are in
   and closes. So no connection the Hub holds is one the budget ended, and every socket the table counts as ended
   does close. The hello wait hears the end beside its read.
 - **The end is heard at every wait between the refusal check and the hello.** Before the hello wait that is the
-  upgrade's write of the credential's expiry (`stamp_or_budget_end` over `budget_ended_during`,
+  upgrade's write of the credential's expiry (`stamp_unless_budget_ended` over `unless_budget_ended`,
   `crates/modules/fleet/src/socket.rs`). The upgrade's task waits there for as long as the database takes, and a
-  slow database is when a daemon gives an attempt up and dials again. A socket the budget ended closes without that
-  wait. The write is not cut off: it goes on to its answer on a task of its own, because a write dropped in the
-  middle costs the pool its connection. A new wait there needs the same.
-- **`ended_then_worked` counts a hello the server read after that socket's end was told.** The hello wait looks for
-  the hello first, so a hello that is there to read when the end is heard is read. The socket is counted, and it
-  closes all the same. The count says the budget ended a socket that had work to carry, which is what a number that
-  is too low does: it is `would_end_then_worked` at `act`. One stray count is the time between a hello's arrival
-  and its read on a busy pod. A count that keeps growing is the number.
+  slow database is when a daemon gives an attempt up and dials again. For a socket the budget ended that wait is
+  over at once, and the socket's own task then hears the end in its hello wait: the one place where such a socket
+  is closed, and where a hello it had sent is counted. The write is not cut off: it goes on to its answer on a task
+  of its own, because a write dropped in the middle costs the pool its connection. A new wait there needs the same.
+- **`ended_then_worked` counts a socket whose hello was there to read when its end was heard.** The hello wait
+  looks for the hello first, so that hello is read. The socket is counted, and it closes all the same. A hello that
+  comes after the close frame is read and dropped, and is not counted. The count says the budget ended a socket
+  that had work to carry, which is what a number that is too low does: it is `would_end_then_worked` at `act`. One
+  stray count is the time between a hello's arrival and its read on a busy pod. A count that keeps growing is the
+  number.
 - **A socket whose hello is read is at work from there, also while its registration waits on the database.** The
   budget does not take it back, so a live daemon is never cut during a slow registration.
 - **A socket the budget ended gets a close frame and no typed goodbye.** The frame is 4029 with the reason
