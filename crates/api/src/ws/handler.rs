@@ -1352,7 +1352,7 @@ mod tests {
     /// time hears no end, and the table counts it once.
     #[tokio::test]
     async fn where_seats_are_only_counted_a_replaced_socket_stays_and_is_counted() {
-        let budget = SocketBudget::new(Level::Act).persons_at_most(Level::Shadow);
+        let budget = SocketBudget::new(Level::Shadow);
         let who = ObjectId::new();
         let older = let_in(&budget, who, "page", 4);
         let _newer = let_in(&budget, who, "page", 4);

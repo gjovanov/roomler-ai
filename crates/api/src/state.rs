@@ -335,18 +335,7 @@ impl AppState {
             relay_floors: relay_floors.clone(),
             hooks: roomler_core::HookRegistry::default(),
             agent_socket: roomler_core::AgentSocketRegistry::default(),
-            // FR-162 P1 — a device's waiting socket hears its end and closes,
-            // so the level runs as high as the setting asks, `act` included.
-            // P2 — this build counts a person's seats and ends none, whatever
-            // the setting asks. A seat that carries a call or a
-            // remote-control session is never the one ended at the ceiling,
-            // and the marks that say so are set by the modules that own
-            // them: a ceiling is acted on only by a build that sets them.
-            socket_budget: roomler_core::ws::budget::SocketBudget::from_setting(
-                &settings.ws.socket_budget,
-                roomler_core::ws::budget::Level::Act,
-            )
-            .persons_at_most(roomler_core::ws::budget::Level::Shadow),
+            socket_budget: socket_budget(&settings.ws.socket_budget),
             // FR-115 — plans bind only where they are sold (`saas` compiled
             // in and switched on); self-hosting stays free and unlimited.
             plans_sold: cfg!(feature = "saas") && settings.modules.saas,
@@ -538,6 +527,19 @@ impl AppState {
 /// bulk writes below are belt-and-braces for sockets that don't finish
 /// in time. Agents see a plain socket close (never a Goodbye — those are
 /// fatal client-side) and reconnect with backoff through the LB.
+/// FR-162 — the pod's socket table, at the level its setting asks, `act`
+/// included. P1: a device's waiting socket hears its end and closes. P2: a
+/// person's seat that carries a call or a remote-control session is never
+/// the one ended at the ceiling, as the modules that own them mark its
+/// connection (the conference module's `call_marks`, the remote module's
+/// `seat`).
+fn socket_budget(setting: &str) -> roomler_core::ws::budget::SocketBudget {
+    roomler_core::ws::budget::SocketBudget::from_setting(
+        setting,
+        roomler_core::ws::budget::Level::Act,
+    )
+}
+
 pub async fn shutdown_cleanup(state: &AppState) {
     // FR-69 P4/P5a/P7b — the modules release what they own, in reverse
     // composition order: network its tunnel-session and derp-registration
@@ -602,5 +604,38 @@ mod notify_semantics_tests {
             woke.is_err(),
             "notify_waiters stores no permit — this is the bug"
         );
+    }
+}
+
+#[cfg(test)]
+mod socket_budget_tests {
+    use bson::oid::ObjectId;
+    use roomler_core::ws::budget::{Admit, Level, PersonPolicy};
+
+    /// FR-162 P2 — at `act` the pod's table ends a person's idle seat at the
+    /// ceiling, as it ends a device's waiting socket: a person's seats go as
+    /// far as the setting asks. At `shadow` the seat stays.
+    #[test]
+    fn at_act_the_pods_table_ends_a_persons_idle_seat_at_the_ceiling() {
+        for (setting, ends) in [("act", true), ("shadow", false)] {
+            let budget = super::socket_budget(setting);
+            let who = ObjectId::new();
+            let policy = || PersonPolicy {
+                seats_at_most: Some(1),
+            };
+            let Admit::In(Some(first)) = budget.admit_person(who, Some("a"), policy()) else {
+                panic!("{setting}: let in");
+            };
+            let Admit::In(Some(second)) = budget.admit_person(who, Some("b"), policy()) else {
+                panic!("{setting}: let in");
+            };
+            assert_eq!(
+                first.is_ended(),
+                ends,
+                "{setting}: the idle seat open longest"
+            );
+            assert!(!second.is_ended(), "{setting}: the newest page is let in");
+        }
+        assert_eq!(super::socket_budget("act").level(), Level::Act);
     }
 }

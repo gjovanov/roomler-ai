@@ -224,6 +224,17 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
     let answer = |msg: ServerMsg| {
         let _ = v.tx.try_send(msg);
     };
+    // FR-162 P2 — the rejoin marks its connection's seat before anything is
+    // bound or relayed, and the session keeps the mark where it is bound
+    // (`crate::seat`). On a connection the budget ended first nothing is done
+    // and nothing answered: its socket is closing.
+    let mark = match crate::seat::take(&state.core.socket_budget, v.user_id, v.connection_id) {
+        crate::seat::Seat::Busy(mark) => mark,
+        crate::seat::Seat::Ended => {
+            debug!(session = %session_id.to_hex(), "rc:session.rejoin not taken: the socket budget ended its connection");
+            return;
+        }
+    };
 
     // Held on this pod, for this person.
     if let Some(p) = hub
@@ -233,6 +244,9 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
         match resume_gate(state, v.user_id, p.tenant_id, p.agent_id).await {
             ResumeGate::Allow { .. } => match hub.rejoin(session_id, v.user_id, v.tx) {
                 Ok(()) => {
+                    if let Some(mark) = mark {
+                        hub.keep_mark(session_id, v.tx, mark);
+                    }
                     state.rejoin_gates.forget(session_id, v.user_id);
                     return;
                 }
@@ -307,6 +321,9 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
             None => return,
             Some(true) => {
                 if relay(state, &v, &owner, session_id).await {
+                    if let Some(mark) = mark {
+                        crate::seat::keep_relayed(&state.rc_relay_marks, v.connection_id, mark);
+                    }
                     state.rejoin_gates.forget(session_id, v.user_id);
                     return;
                 }

@@ -61,7 +61,7 @@
 //! With no number given for persons, all of this is counted and nothing ends.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -483,9 +483,6 @@ struct Table {
 
 struct Shared {
     level: Level,
-    /// How far a person's seats go: the table's level, or less where the
-    /// build does less for a person ([`SocketBudget::persons_at_most`]).
-    persons: AtomicU8,
     /// How long a socket its page replaced is left, in milliseconds.
     replaced_for_ms: AtomicU64,
     next: AtomicU64,
@@ -493,14 +490,6 @@ struct Shared {
 }
 
 impl Shared {
-    fn persons(&self) -> Level {
-        match self.persons.load(Ordering::Relaxed) {
-            0 => Level::Off,
-            1 => Level::Shadow,
-            _ => Level::Act,
-        }
-    }
-
     /// The table, also after a panic under the lock: every write to it is
     /// whole before the next statement, so a poisoned table is still right.
     fn table(&self) -> MutexGuard<'_, Table> {
@@ -537,7 +526,6 @@ impl SocketBudget {
     pub fn starting_at(level: Level, since_ms: i64) -> Self {
         Self(Arc::new(Shared {
             level,
-            persons: AtomicU8::new(level as u8),
             replaced_for_ms: AtomicU64::new(
                 u64::try_from(REPLACED_FOR.as_millis()).unwrap_or(u64::MAX),
             ),
@@ -573,39 +561,6 @@ impl SocketBudget {
 
     pub fn level(&self) -> Level {
         self.0.level
-    }
-
-    /// The same table, with a person's seats going no further than
-    /// `at_most` (FR-162 P2): the most this build does for a person, as
-    /// [`from_setting`](Self::from_setting)'s `at_most` is for every role.
-    /// Said once, here, where the table's level is above it: that is what
-    /// the build does, and no setting is wrong.
-    pub fn persons_at_most(self, at_most: Level) -> Self {
-        if self.0.level > at_most {
-            info!(
-                level = self.0.level.word(),
-                persons = at_most.word(),
-                "socket budget: this build takes a person's seats no further than this level"
-            );
-        }
-        self.set_persons_level(at_most);
-        self
-    }
-
-    /// A test's own level for a person's seats, on a table in use, never
-    /// above the table's. A deployment never calls it:
-    /// [`persons_at_most`](Self::persons_at_most) says what the build does,
-    /// once, where the table is made.
-    #[doc(hidden)]
-    pub fn set_persons_level(&self, level: Level) {
-        self.0
-            .persons
-            .store(self.0.level.min(level) as u8, Ordering::Relaxed);
-    }
-
-    /// How far a person's seats go on this pod.
-    pub fn persons_level(&self) -> Level {
-        self.0.persons()
     }
 
     /// How long a socket its page replaced is left before the budget ends
@@ -777,7 +732,7 @@ impl SocketBudget {
         if level == Level::Off {
             return Admit::In(None);
         }
-        let acts = self.0.persons() == Level::Act && policy.seats_at_most.is_some();
+        let acts = self.0.level == Level::Act && policy.seats_at_most.is_some();
         let id = self.0.next.fetch_add(1, Ordering::Relaxed);
         let end = Arc::new(End::default());
         let key = (Role::Person, identity);
@@ -989,7 +944,6 @@ impl SocketBudget {
         let [device, person, tunnel_client, relay] = self.all_gauges();
         serde_json::json!({
             "level": self.0.level.word(),
-            "person_level": self.0.persons().word(),
             "device": device,
             "person": person,
             "tunnel_client": tunnel_client,
@@ -1081,7 +1035,7 @@ impl SocketBudget {
                 ..
             } = &mut *table;
             let tally = std::mem::take(seat_hour);
-            of_seats.level = self.0.persons().word();
+            of_seats.level = self.0.level.word();
             of_seats.unnamed = tally.unnamed;
             of_seats.replaced_late = tally.replaced_late;
             of_seats.replaced_over = tally.replaced_over;
@@ -1372,7 +1326,7 @@ impl Permit {
     /// socket that ends by itself first costs nothing.
     #[must_use = "a replaced socket the budget ended is dropped by its task"]
     pub fn replaced_long(&self) -> bool {
-        let level = self.shared.persons();
+        let level = self.shared.level;
         let mut table = self.shared.table();
         let Table {
             held,
@@ -2396,40 +2350,31 @@ mod tests {
         assert_eq!((next.seats.unnamed, next.person.would_end), (0, 0));
     }
     #[test]
-    fn a_build_that_does_less_for_a_person_counts_seats_and_ends_none_at_act() {
-        let budget = SocketBudget::new(Level::Act).persons_at_most(Level::Shadow);
-        assert_eq!(
-            (budget.level(), budget.persons_level()),
-            (Level::Act, Level::Shadow)
-        );
-        let who = who();
-        let a = seat(&budget, who, Some("a"), Some(1));
-        let a2 = seat(&budget, who, Some("a"), Some(1));
-        assert!(
-            !a.replaced_long(),
-            "a replaced socket whose time is up stays"
-        );
-        let b = seat(&budget, who, Some("b"), Some(1));
-        assert!(matches!(
-            dial(&budget, who, None, Some(1)),
-            Admit::In(Some(_))
-        ));
-        assert_eq!(ended(&[a, a2, b]), [false, false, false]);
-        let person = budget.gauges(Role::Person);
-        assert_eq!((person.would_end_total, person.ended_total), (1, 0));
-        let seats = budget.seat_gauges();
-        assert_eq!((seats.answered_total, seats.replaced_late_total), (1, 1));
-        assert_eq!(budget.take_hour(wall_ms()).seats.level, "shadow");
-        // A device's sockets go as far as the table does.
-        let device = ObjectId::new();
-        let held: Vec<_> = (0..2)
-            .filter_map(|_| budget.admit(Role::Device, device, Policy::waiting_at_most(1)))
-            .collect();
-        assert_eq!(ended(&held), [true, false]);
-        // A cap above the table's level changes nothing.
-        let shadow = SocketBudget::new(Level::Shadow).persons_at_most(Level::Act);
-        assert_eq!(shadow.persons_level(), Level::Shadow);
-        assert_eq!(SocketBudget::new(Level::Act).persons_level(), Level::Act);
+    fn a_persons_seats_go_as_far_as_the_tables_level_and_the_hour_says_it() {
+        for (level, ends) in [(Level::Shadow, false), (Level::Act, true)] {
+            let budget = SocketBudget::new(level);
+            let who = who();
+            let a = seat(&budget, who, Some("a"), Some(1));
+            let a2 = seat(&budget, who, Some("a"), Some(1));
+            assert_eq!(
+                a.replaced_long(),
+                ends,
+                "{level:?}: a replaced socket whose time is up"
+            );
+            let b = seat(&budget, who, Some("b"), Some(1));
+            assert_eq!(
+                (a2.is_ended(), b.is_ended()),
+                (ends, false),
+                "{level:?}: the idle seat open longest"
+            );
+            let person = budget.gauges(Role::Person);
+            assert_eq!(
+                (person.would_end_total, person.ended_total),
+                if ends { (0, 1) } else { (1, 0) },
+                "{level:?}"
+            );
+            assert_eq!(budget.take_hour(wall_ms()).seats.level, level.word());
+        }
     }
 
     #[test]

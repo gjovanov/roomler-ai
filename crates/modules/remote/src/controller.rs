@@ -16,7 +16,7 @@ use roomler_ai_remote_control::{
     models::{ConsentMode, RcOverlayMode},
     signaling::{ClientMsg, LocalRelayDescriptor, Role, ServerMsg},
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::RemoteState;
 
@@ -177,6 +177,20 @@ pub async fn dispatch_controller_rc(
         return false;
     };
     let is_session_request = matches!(&parsed, ClientMsg::SessionRequest { .. });
+    // FR-162 P2 — a request marks its connection's seat before anything of it
+    // is done, and the session it makes keeps the mark (`crate::seat`). On a
+    // connection the budget ended first nothing is done and nothing answered:
+    // its socket is closing.
+    let mut mark = None;
+    if is_session_request {
+        match crate::seat::take(&state.core.socket_budget, user_id, connection_id) {
+            crate::seat::Seat::Busy(m) => mark = m,
+            crate::seat::Seat::Ended => {
+                debug!(%user_id, connection_id, "rc:session.request not taken: the socket budget ended its connection");
+                return true;
+            }
+        }
+    }
     // FR-138 P1b-2 — the viewer's half of a held session, all of it inert at
     // window 0. Its rejoin is answered here, on the pod its socket reached
     // (`crate::rejoin`). A request first ends what it `replaces` and what is
@@ -268,7 +282,7 @@ pub async fn dispatch_controller_rc(
     };
     // …and so does the cross-pod relay, for the same reason.
     let relay_tenant_name = tenant_name;
-    let dispatched = crate::relay::dispatch(state, &ctx, parsed, text, connection_id).await;
+    let dispatched = crate::relay::dispatch(state, &ctx, parsed, text, connection_id, mark).await;
     // FR-115 P3b — a slot the hub did not take (it refused, or coalesced the
     // request into a session that already exists) goes back now.
     if let Some(lease) = &slot {
@@ -308,6 +322,14 @@ pub async fn dispatch_controller_rc(
             // No nudge on the relay path - an idle-nudge racing the
             // relayed create would tear the session it just built.
             if let Ok(frame_val) = serde_json::from_str::<serde_json::Value>(text) {
+                // FR-162 P2 — the session is made on that pod: this
+                // connection's seat is marked first, and keeps the mark until
+                // its socket ends (`crate::seat`).
+                let mark =
+                    match crate::seat::take(&state.core.socket_budget, user_id, connection_id) {
+                        crate::seat::Seat::Busy(m) => m,
+                        crate::seat::Seat::Ended => return true,
+                    };
                 match crate::relay::relay_rc_frame(
                     state,
                     &owner_pod,
@@ -330,6 +352,9 @@ pub async fn dispatch_controller_rc(
                 .await
                 {
                     Ok(None) => {
+                        if let Some(mark) = mark {
+                            crate::seat::keep_relayed(&state.rc_relay_marks, connection_id, mark);
+                        }
                         info!(
                             %user_id,
                             agent = %agent_hex,
