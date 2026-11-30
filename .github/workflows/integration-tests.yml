@@ -45,9 +45,17 @@ on:
     paths:
       - 'crates/tests/**'
       - 'crates/db/**'
-      - 'crates/services/src/dao/**'
-      - 'crates/api/src/routes/**'
-      - 'crates/api/src/ws/**'
+      # Added 2026-11-30 (#4723, second PR): the suite builds the server
+      # from all of `crates/api`, `crates/services` and `crates/config`,
+      # not only from the routes, WS handlers and DAOs that the list named
+      # until then, so the three are named whole. Of master's 2,711 commits
+      # since 2026-09-01 (no merges), the list carries 582 (21.5%) without
+      # this change and 589 (21.7%) with it. The 7 in between, about one
+      # every two weeks, changed one of the three outside the old entries
+      # and nothing else on the list.
+      - 'crates/services/**'
+      - 'crates/api/**'
+      - 'crates/config/**'
       # Added 2026-08-28: these two carry the overlay/wire code the suite's
       # agent + DERP + relay-region tests actually drive, and their absence
       # was not theoretical — FR-19 P1a (#816) touched `crates/tunnel-core/**`
