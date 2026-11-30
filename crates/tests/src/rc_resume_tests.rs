@@ -583,3 +583,70 @@ async fn a_push_naming_the_resume_switch_is_refused_by_its_whole_name() {
         assert_eq!(resp.status().as_u16(), 200, "{near} is not the switch");
     }
 }
+
+/// FR-158 P3a — `tunnel_sessions_survive_reattach` is the device's switch as
+/// well: a desired-config push naming it is refused 403 by its whole name, in
+/// words that name it and no other switch, on the record under
+/// `device_owned_switch`, and it stores nothing, the push's other keys
+/// included. A key that only starts like it, or that it starts like, is not
+/// it, and neither is R3's `tunnel_peers_survive_reattach`.
+#[tokio::test]
+async fn a_push_naming_the_tunnel_resume_switch_is_refused_by_its_whole_name() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("fr158push").await;
+    let (aid, _) = crate::rc_resume_claim_tests::enroll(&app, &seeded, "mach-fr158-push").await;
+    let path = format!(
+        "/api/tenant/{}/agent/{}/desired-config",
+        seeded.tenant_id,
+        aid.to_hex()
+    );
+    let owner = &seeded.admin.access_token;
+    let put = |body: Value| app.auth_put(&path, owner).json(&body).send();
+
+    for value in [json!(true), json!(false), json!("on")] {
+        let resp = put(json!({ "fps_deny": "none", "tunnel_sessions_survive_reattach": value }))
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403, "{value}");
+        let body: Value = resp.json().await.unwrap();
+        let message = body["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("tunnel_sessions_survive_reattach")
+                && !message.contains("rc_sessions_survive_reattach")
+                && !message.contains("rc_media_canary"),
+            "the refusal names its own key: {body}"
+        );
+    }
+
+    let refused = app
+        .db
+        .collection::<Document>("config_audit")
+        .count_documents(doc! { "agent_id": aid, "denied": "device_owned_switch" })
+        .await
+        .unwrap();
+    assert_eq!(refused, 3, "every refusal is on the record, under one code");
+    let row = app
+        .db
+        .collection::<Document>("agents")
+        .find_one(doc! { "_id": aid })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        row.get_document("desired_config")
+            .map_or(true, |d| d.get_i64("revision").unwrap_or(0) == 0
+                && d.get_i32("revision").unwrap_or(0) == 0),
+        "a refused push stores nothing: {row:?}"
+    );
+
+    for near in [
+        "tunnel_sessions_survive_reattach_v2",
+        "tunnel_sessions_survive",
+        "tunnel_peers_survive_reattach",
+    ] {
+        let resp = put(json!({ "fps_deny": "none", near: true }))
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "{near} is not the switch");
+    }
+}
