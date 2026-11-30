@@ -43,12 +43,18 @@ because the mechanism that prevents it was left switched off.
 ### 1b. Address exhaustion is invisible
 
 `OverlayNetworkDao::allocate_host` refuses correctly and loudly at the DAO boundary. The
-join path then discards that (`crates/api/src/ws/overlay.rs:357-366`): on `Err` it logs
-`overlay.join: IPAM allocate failed` at WARN and returns, telling the agent nothing at all.
+join path then discards that (`crates/api/src/ws/overlay.rs:357-366` when this was
+written): on `Err` it logs `overlay.join: IPAM allocate failed` at WARN and returns,
+telling the agent nothing at all.
 
 There is no refusal frame in `ServerMsg`, so the agent waits for a netmap that will never
 arrive. **A device that cannot get an address is indistinguishable from one that is simply
 offline** — including to the operator looking at the dashboard.
+
+P2 (#1081) replaced that `Err` arm. The join now refuses with a reason
+(`AddressSpaceExhausted`, or `StoreUnavailable` for a store fault;
+`crates/modules/network/src/overlay.rs:543-555`), and `refuse` (`:284-301`) logs it at
+`error!` and sends `OverlayJoinRefused` to a node that can read one.
 
 ### 1c. Roughly half of the oldest org's issued ordinals belong to no document
 
