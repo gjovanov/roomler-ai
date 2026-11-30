@@ -214,7 +214,7 @@ Both halves are fixed on master. #811 made the comment true: the field decodes t
 `relay_strategy_lenient` (`:4005`, wired at `:4220`), so an unknown tag reads as `None`. The
 enum's doc now says the derive alone does not deliver this, so any new field or message that
 carries the type must use the same shim (`:3955-3958`). #1129 made the agent's parse arm
-(`agents/roomlerd/src/signaling.rs:3866`) log a dropped `rc:` frame at `warn!` (`:3868-3873`).
+(`agents/roomlerd/src/signaling.rs:3865`) log a dropped `rc:` frame at `warn!` (`:3867-3872`).
 Only a frame that is not `rc:` stays at `debug!`.
 
 Add a variant carelessly and every pre-FR-19 agent **drops whole netmap frames** and stops
