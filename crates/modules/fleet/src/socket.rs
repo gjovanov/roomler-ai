@@ -19,12 +19,13 @@
 
 use axum::extract::ws::{Message, WebSocket};
 use bson::oid::ObjectId;
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use roomler_ai_remote_control::{
     models::{ConsentMode, RpcCap},
     signaling::{AgentSysStats, ClientMsg, Owner, RelayRegionRtt, Role, ServerMsg},
     turn_creds::relay_regions_wire,
 };
+use roomler_ai_services::dao::base::{DaoError, DaoResult};
 use std::num::NonZeroU32;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -35,7 +36,8 @@ use crate::socket_end::SocketEnd;
 use axum::{extract::WebSocketUpgrade, response::Response};
 use roomler_core::ws::upgrade::{MAX_WS_MESSAGE_BYTES, send_goodbye_and_close, tid_matches_claim};
 use roomler_core::ws::writer::{
-    Queued, SendDeadline, USER_SOCKET_QUEUE_BYTES, WRITER_ENDS_WITHIN, WsSender, write_side,
+    Queued, SendDeadline, USER_SOCKET_QUEUE_BYTES, WRITER_ENDS_WITHIN, WriteEnd, WsSender,
+    write_side,
 };
 
 /// Handle a socket that authenticated as an agent.
@@ -143,6 +145,11 @@ pub async fn handle_agent_socket(
                     %agent_id, %tenant_id, at = "registration",
                     "refusing agent WS: row gone (a reaped ephemeral device?)"
                 );
+                // #4685 — answered as the registration answers a row that is
+                // gone after its admit: the typed goodbye, then the close
+                // frame. No writer runs yet, so both go straight onto the
+                // socket, within `WRITER_ENDS_WITHIN`.
+                write_refusal(socket_tx).await;
                 return;
             }
             RegistrationGeneration::Other { reason, row_gen } => {
@@ -177,8 +184,8 @@ pub async fn handle_agent_socket(
     // writes `Offline` only while no newer hello has replaced it.
     let conn_id = uuid::Uuid::new_v4().to_string();
 
-    // Persist: mark online, update hello fields on the Mongo row. Best-effort —
-    // signaling still works if Mongo lags.
+    // Persist: mark online, update hello fields on the Mongo row, while it is live
+    // and not quarantined (#4685). Best-effort: signaling still works if Mongo lags.
     if let Err(e) = state
         .agents
         .update_hello(
@@ -277,6 +284,97 @@ pub async fn handle_agent_socket(
             return;
         }
     };
+    // #4675 — the socket's one writer, which alone owns its write half, and
+    // the queue in front of it: as many messages as the Hub's channel to the
+    // device holds, and a full queue drops a message as that channel does.
+    // The pump (below) puts the Hub's messages on it; the loop's `sender`
+    // keeps it open until the teardown.
+    let (sender, queue) =
+        WsSender::dropping(crate::hub::SERVER_TX_CAPACITY, USER_SOCKET_QUEUE_BYTES);
+    let deadline = send_deadline(&state.settings.rc);
+    let mut writer = tokio::spawn(write_side(socket_tx, queue, None, deadline));
+    // The cell that holds this connection's tunnel resume, built here for
+    // `actx` and announced below.
+    let tunnel_cell = roomler_core::TunnelWindow::new(tunnel_window.unwrap_or(0));
+    let kept_tunnel_claims = kept_tunnels.len();
+    // FR-69 P5c — what the other modules' arms need about this connection,
+    // built once. `conn_id` is per CONNECTION (a displacing connection for
+    // the same agent gets its own), which is the key a module uses for the
+    // state it creates on `hello` and releases on `closing`: the tunnel
+    // originator with its sessions and transports, the probe-persist
+    // throttle. The lifecycles run in HOOK_ORDER.
+    let actx = roomler_core::AgentCtx {
+        conn_id: conn_id.clone(),
+        agent_id,
+        tenant_id,
+        owner_user_id,
+        agent_version: agent_version.clone(),
+        os,
+        dialed_tid,
+        conn_established_ms,
+        generation,
+        tx: registered_tx.clone(),
+        resume: roomler_core::AgentResume {
+            window_secs: resume_window.unwrap_or(0),
+            claims: resume_claims,
+            registered_at: resume_window.map(|_| registered_at),
+            reaped: reaped_at_registration,
+        },
+        tunnel: roomler_core::TunnelResume {
+            window: tunnel_cell.clone(),
+            claims: crate::resume_scope::tunnel_claims(kept_tunnels),
+            registered_at: tunnel_window.map(|_| registered_at),
+        },
+        server_ended: cancel.server_ended(),
+    };
+    let lifecycles = state.agent_socket.lifecycles();
+    // #4685 — every registration reads the device's row on the primary after
+    // its admit, whatever the token rotation says, and before the connection
+    // is announced: the ONLINE transition, the presence claim and the
+    // holders' `hello` all come after it. A row the upgrade refuses (removed
+    // or quarantined), or a row that is gone, ends this connection as a
+    // kicked one ends: its own entry leaves the Hub by its tx identity, so a
+    // newer connection of the device is never taken out by it; the typed
+    // goodbye and the close frame go out through the writer; and the teardown
+    // runs, which finds the entry gone and so writes no Offline. Its pump
+    // never starts, so nothing the Hub queued for this connection reaches the
+    // device. A read that fails admits, as the rotation's read does. The
+    // removal writes the row before its kick, on every pod
+    // (`removal::remove_agent_device`), so in any order of the two a removed
+    // device's connection is taken by the kick or ends here.
+    if let Some(pause) = state.settings.rc.registration_row_check_pause {
+        tokio::time::sleep(pause).await;
+    }
+    if let RowVerdict::Refuse(reason) = registration_row(&state, tenant_id, agent_id).await {
+        let own_entry = state
+            .rc_hub
+            .end_refused_registration(agent_id, &registered_tx);
+        info!(
+            %agent_id, %tenant_id, reason, own_entry, at = "registration",
+            "refusing agent WS with rc:goodbye"
+        );
+        queue_refusal(&sender);
+        teardown(
+            Teardown {
+                state: &state,
+                agent_id,
+                tenant_id,
+                machine_name: &machine_name,
+                conn_id: &conn_id,
+                actx: &actx,
+                lifecycles: &lifecycles,
+                registered_tx: &registered_tx,
+                sender,
+                writer,
+                pump: None,
+                presence_token: None,
+                announced_sleep: None,
+            },
+            SocketEnd::Refused,
+        )
+        .await;
+        return;
+    }
     // FR-162 — the hello registered: from here the socket carries work, and
     // the socket budget never ends it.
     if let Some(permit) = &permit {
@@ -287,7 +385,7 @@ pub async fn handle_agent_socket(
     // answered now.
     if let Some(secs) = resume_window {
         let _ = registered_tx.try_send(ServerMsg::AgentResumeWindow { secs });
-        info!(%agent_id, secs, claims = resume_claims.len(), "rc resume window announced");
+        info!(%agent_id, secs, claims = actx.resume.claims.len(), "rc resume window announced");
     }
     // FR-158 P2 — the tunnel window, right after FR-138's and before anything
     // answers a tunnel claim (the network module's `hello`, below). Only a
@@ -295,10 +393,9 @@ pub async fn handle_agent_socket(
     // goes on the hub's entry, so a scope change can set it: a re-announce
     // that finds the cell comes after this frame, and one that ran before
     // found none and the next reading corrects it.
-    let tunnel_cell = roomler_core::TunnelWindow::new(tunnel_window.unwrap_or(0));
     if let Some(secs) = tunnel_window {
         let _ = registered_tx.try_send(ServerMsg::AgentTunnelResumeWindow { secs });
-        info!(%agent_id, secs, claims = kept_tunnels.len(), "tunnel resume window announced");
+        info!(%agent_id, secs, claims = kept_tunnel_claims, "tunnel resume window announced");
     }
     if tunnel_advertised {
         state
@@ -378,15 +475,7 @@ pub async fn handle_agent_socket(
     state
         .rc_hub
         .set_agent_config_support(agent_id, caps.has_rpc(RpcCap::Config));
-    // #4675 — the socket's one writer, which alone owns its write half, and
-    // the queue in front of it: as many messages as the Hub's channel to the
-    // device holds, and a full queue drops a message as that channel does.
-    // The pump puts the Hub's messages on it; the loop's `sender` keeps it
-    // open until the teardown.
-    let (sender, queue) =
-        WsSender::dropping(crate::hub::SERVER_TX_CAPACITY, USER_SOCKET_QUEUE_BYTES);
-    let deadline = send_deadline(&state.settings.rc);
-    let mut writer = tokio::spawn(write_side(socket_tx, queue, None, deadline));
+    // The pump puts the Hub's messages on the writer's queue (above).
     let pump = tokio::spawn(pump_server_messages(rx, sender.clone(), agent_id));
 
     debug!(%agent_id, %machine_name, "agent registered in Hub");
@@ -535,37 +624,8 @@ pub async fn handle_agent_socket(
         state.agent_presence_tokens.insert(agent_id, token.clone());
     }
 
-    // FR-69 P5c — what the other modules' arms need about this connection,
-    // built once. `conn_id` is per CONNECTION (a displacing connection for
-    // the same agent gets its own), which is the key a module uses for the
-    // state it creates on `hello` and releases on `closing`: the tunnel
-    // originator with its sessions and transports, the probe-persist
-    // throttle. The lifecycles run in HOOK_ORDER.
-    let actx = roomler_core::AgentCtx {
-        conn_id: conn_id.clone(),
-        agent_id,
-        tenant_id,
-        owner_user_id,
-        agent_version: agent_version.clone(),
-        os,
-        dialed_tid,
-        conn_established_ms,
-        generation,
-        tx: registered_tx.clone(),
-        resume: roomler_core::AgentResume {
-            window_secs: resume_window.unwrap_or(0),
-            claims: resume_claims,
-            registered_at: resume_window.map(|_| registered_at),
-            reaped: reaped_at_registration,
-        },
-        tunnel: roomler_core::TunnelResume {
-            window: tunnel_cell,
-            claims: crate::resume_scope::tunnel_claims(kept_tunnels),
-            registered_at: tunnel_window.map(|_| registered_at),
-        },
-        server_ended: cancel.server_ended(),
-    };
-    let lifecycles = state.agent_socket.lifecycles();
+    // The holders learn of the connection (`actx`, above), in HOOK_ORDER,
+    // once the registration's read of the row has admitted it.
     for (_, lc) in &lifecycles {
         lc.hello(&actx).await;
     }
@@ -1108,6 +1168,75 @@ pub async fn handle_agent_socket(
         }
     };
 
+    teardown(
+        Teardown {
+            state: &state,
+            agent_id,
+            tenant_id,
+            machine_name: &machine_name,
+            conn_id: &conn_id,
+            actx: &actx,
+            lifecycles: &lifecycles,
+            registered_tx: &registered_tx,
+            sender,
+            writer,
+            pump: Some(pump),
+            presence_token,
+            announced_sleep,
+        },
+        end,
+    )
+    .await;
+}
+
+/// #4685 — what a registered connection's [`teardown`] needs. The read
+/// loop's ends and the registration's refusal end through the same one.
+struct Teardown<'a> {
+    state: &'a FleetState,
+    agent_id: ObjectId,
+    tenant_id: ObjectId,
+    machine_name: &'a str,
+    /// The connection's id, which its hello wrote on the row.
+    conn_id: &'a str,
+    actx: &'a roomler_core::AgentCtx,
+    lifecycles: &'a [(
+        &'static str,
+        std::sync::Arc<dyn roomler_core::AgentSocketLifecycle>,
+    )],
+    /// The Hub's channel to this connection: its tx identity.
+    registered_tx: &'a roomler_ai_remote_control::session::ClientTx,
+    sender: WsSender,
+    writer: tokio::task::JoinHandle<WriteEnd>,
+    /// `None` at a refused registration, whose pump never started.
+    pump: Option<tokio::task::JoinHandle<()>>,
+    /// The presence claim this connection made, if it made one.
+    presence_token: Option<String>,
+    /// The device's goodbye before a sleep, when it said one.
+    announced_sleep: Option<roomler_ai_remote_control::models::SleepView>,
+}
+
+/// The teardown of a registered connection, written once: the holders
+/// release, the Hub entry goes (only while it is this connection's), the
+/// writer writes what is queued, and while the removal was ours the row's
+/// Offline, the presence release and the offline event follow. Then the
+/// disconnect line says how the socket ended.
+async fn teardown(t: Teardown<'_>, end: SocketEnd) {
+    let Teardown {
+        state,
+        agent_id,
+        tenant_id,
+        machine_name,
+        conn_id,
+        actx,
+        lifecycles,
+        registered_tx,
+        sender,
+        mut writer,
+        pump,
+        presence_token,
+        announced_sleep,
+    } = t;
+    let agent_hex = agent_id.to_hex();
     // Teardown: unregister + mark offline. rc.53: thread `registered_tx`
     // into unregister_agent so a displaced-handler late unregister
     // doesn't evict the newer connection's registry entry
@@ -1124,24 +1253,28 @@ pub async fn handle_agent_socket(
     // sessions this connection originated (P3b-2 — they live on its peers)
     // and terminates every session targeting the agent (P7 flap resilience:
     // a reconnected instance rejects every forward on them forever).
-    for (_, lc) in &lifecycles {
-        lc.closing(&actx).await;
+    for (_, lc) in lifecycles {
+        lc.closing(actx).await;
     }
 
     // Phase A-1 — the Mongo Offline write + presence release are GATED on
     // the hub removal being OURS: a displaced handler's late teardown must
     // not clobber the displacing connection's Online status or its fresh
     // presence claim (the status-race twin of the rc.53 registry fix).
-    let removal_was_ours = state
-        .rc_hub
-        .unregister_agent(agent_id, Some(&registered_tx));
-    pump.abort();
+    // #4685 — a refused registration took its own entry out before this, so
+    // its removal here is never ours.
+    let removal_was_ours = state.rc_hub.unregister_agent(agent_id, Some(registered_tx));
+    if let Some(pump) = &pump {
+        pump.abort();
+    }
     if !matches!(end, SocketEnd::Writer(_)) {
         // The pump's clone and the loop's `sender` are the queue's only
         // senders, so dropping both closes the queue. The writer then writes
         // what is queued and ends with `QueueClosed`. A new holder of a sender
         // must drop before this point, or every teardown waits its full second.
-        let _ = pump.await;
+        if let Some(pump) = pump {
+            let _ = pump.await;
+        }
         drop(sender);
         if tokio::time::timeout(WRITER_ENDS_WITHIN, &mut writer)
             .await
@@ -1155,8 +1288,8 @@ pub async fn handle_agent_socket(
     // late teardown must not mark the overlay row Offline AFTER the replacing
     // connection's re-join set it Online; the fleet gate right below is the
     // same pattern for the Mongo status and the presence claim).
-    for (_, lc) in &lifecycles {
-        lc.closed(&actx, removal_was_ours).await;
+    for (_, lc) in lifecycles {
+        lc.closed(actx, removal_was_ours).await;
     }
     if removal_was_ours {
         // #2552 — and only while the row still names THIS connection. The
@@ -1164,7 +1297,7 @@ pub async fn handle_agent_socket(
         // `Online` write, so the gate above can answer "ours" between that
         // write and the new registration; a newer hello's `conn_id` makes
         // this write match nothing, in whichever order the two land.
-        match state.agents.mark_offline_if_conn(agent_id, &conn_id).await {
+        match state.agents.mark_offline_if_conn(agent_id, conn_id).await {
             Ok(true) => {}
             Ok(false) => {
                 debug!(%agent_id, "agent offline write skipped: a newer hello holds the row")
@@ -1197,17 +1330,17 @@ pub async fn handle_agent_socket(
         if !foreign_claim {
             // FR-55 P4 — with the reason, when the device gave one.
             crate::presence::note_transition_with(
-                &state,
+                state,
                 tenant_id,
                 agent_id,
-                &machine_name,
+                machine_name,
                 crate::presence::OFFLINE,
                 announced_sleep,
             )
             .await;
         }
     } else {
-        debug!(%agent_id, "teardown skipped Offline+presence (newer connection owns the slot)");
+        debug!(%agent_id, "teardown skipped Offline+presence (this connection did not hold the hub entry)");
     }
     // #3517 — how the socket ended (`socket_end`). A field that does not
     // apply to this end is left off the line.
@@ -1476,6 +1609,124 @@ async fn registration_generation(
             row_gen: row.token_gen,
         },
         None => RegistrationGeneration::Admit,
+    }
+}
+
+/// #4685 — what the registration's read of the device's row, after its
+/// admit, decides ([`handle_agent_socket`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowVerdict {
+    /// The row is one the upgrade admits, or the read failed.
+    Admit,
+    /// The row is removed or quarantined (`refusal_reason`'s words), or it is
+    /// gone: the connection is answered with the typed goodbye.
+    Refuse(&'static str),
+}
+
+/// #4685 — the verdict on the registration's read, from the read's result
+/// alone: `Ok` carries the row as `refusal_reason` judges it (`Some` refuses).
+/// A row it refuses and a row that is gone refuse; a row it admits admits,
+/// and so does a read that failed, as the rotation's read does, so a database
+/// error never reads as a removed row.
+fn row_verdict(read: DaoResult<Option<&'static str>>) -> RowVerdict {
+    match read {
+        Ok(None) => RowVerdict::Admit,
+        Ok(Some(reason)) => RowVerdict::Refuse(reason),
+        Err(DaoError::NotFound) => RowVerdict::Refuse("no such device"),
+        Err(_) => RowVerdict::Admit,
+    }
+}
+
+/// #4685 — the registration's read of the device's row, on the primary,
+/// after its admit, and its verdict ([`row_verdict`]).
+async fn registration_row(
+    state: &FleetState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+) -> RowVerdict {
+    let read = state
+        .agents
+        .find_any_in_tenant_on_the_primary(tenant_id, agent_id)
+        .await;
+    if let Err(e) = &read
+        && !matches!(e, DaoError::NotFound)
+    {
+        warn!(
+            %agent_id, %e, at = "registration",
+            "agent row unreadable after the admit: admitted, as at the upgrade"
+        );
+    }
+    row_verdict(read.map(|row| crate::auth_agent::refusal_reason(&row)))
+}
+
+/// The typed goodbye a device whose row the server refuses is answered with,
+/// at the upgrade and at the registration (#4685): `rc:goodbye AgentDeleted`,
+/// which its daemon stops on (exit 7).
+fn refused_goodbye() -> ServerMsg {
+    ServerMsg::Goodbye {
+        reason: roomler_ai_remote_control::signaling::AgentCloseReason::AgentDeleted,
+        message: "This device's server-side row was deleted (or quarantined). \
+              Re-enrol with a fresh enrollment token from the admin UI to \
+              revive (soft-deleted rows rehydrate by (tenant_id, machine_id))."
+            .into(),
+    }
+}
+
+/// The close frame that follows [`refused_goodbye`].
+const REFUSED_CLOSE_CODE: u16 = 4003;
+const REFUSED_CLOSE_REASON: &str = "agent_deleted";
+
+/// [`refused_goodbye`] as its text frame. A goodbye that does not serialise
+/// is left out, with a WARN, and the close frame still goes.
+fn refused_goodbye_text() -> Option<Message> {
+    match serde_json::to_string(&refused_goodbye()) {
+        Ok(json) => Some(Message::Text(json.into())),
+        Err(e) => {
+            warn!(%e, "failed to serialise Goodbye payload; closing without it");
+            None
+        }
+    }
+}
+
+fn refused_close() -> Message {
+    Message::Close(Some(axum::extract::ws::CloseFrame {
+        code: REFUSED_CLOSE_CODE,
+        reason: REFUSED_CLOSE_REASON.into(),
+    }))
+}
+
+/// #4685 — a refused registration's answer, on its writer's queue: the typed
+/// goodbye, then the close frame. The queue is empty, so both are taken, and
+/// the writer sends them in that order; the teardown gives it
+/// [`WRITER_ENDS_WITHIN`].
+fn queue_refusal(sender: &WsSender) {
+    if let Some(text) = refused_goodbye_text() {
+        let _ = sender.send(text);
+    }
+    let _ = sender.send(refused_close());
+}
+
+/// #4685 — [`queue_refusal`]'s two frames written straight onto the socket's
+/// write half, for a refusal before any writer runs (the rotation's read of
+/// a row that is gone, before the admit): both within
+/// [`WRITER_ENDS_WITHIN`], and the socket is dropped after.
+async fn write_refusal<S>(mut sink: S)
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    let frames = async {
+        if let Some(text) = refused_goodbye_text()
+            && sink.send(text).await.is_err()
+        {
+            return;
+        }
+        let _ = sink.send(refused_close()).await;
+    };
+    if tokio::time::timeout(WRITER_ENDS_WITHIN, frames)
+        .await
+        .is_err()
+    {
+        debug!("refusal frames did not go out within their bound; dropping the socket");
     }
 }
 
@@ -1850,14 +2101,13 @@ pub async fn ws_upgrade_agent(
                 // the SCM supervisor's rc.53 code-7 fast-alarm fires on the
                 // FIRST exit.
                 info!(%agent_id, reason, "refusing WS with rc:goodbye");
-                let goodbye = roomler_ai_remote_control::signaling::ServerMsg::Goodbye {
-                    reason: roomler_ai_remote_control::signaling::AgentCloseReason::AgentDeleted,
-                    message: "This device's server-side row was deleted (or quarantined). \
-                          Re-enrol with a fresh enrollment token from the admin UI to \
-                          revive (soft-deleted rows rehydrate by (tenant_id, machine_id))."
-                        .into(),
-                };
-                send_goodbye_and_close(socket, &goodbye, 4003, "agent_deleted").await;
+                send_goodbye_and_close(
+                    socket,
+                    &refused_goodbye(),
+                    REFUSED_CLOSE_CODE,
+                    REFUSED_CLOSE_REASON,
+                )
+                .await;
                 return;
             }
             // FR-103 — what the device list shows as "the credential expires".
@@ -2159,22 +2409,21 @@ mod tests {
 
     /// FR-133 P2b: a removed device's daemon quotes this goodbye to a person
     /// (its server-side-close notice), so the text names the device, never an
-    /// "agent". It sits inline in the WS upgrade path, which only a live
-    /// database row reaches, and docs anchor this file's lines, so the test
-    /// reads the literal from the source rather than moving it.
+    /// "agent". #4685 — the upgrade's refusal, the registration's read after
+    /// its admit and the rotation's check all send this one goodbye.
     #[test]
     fn device_deleted_goodbye_names_the_device_not_an_agent() {
-        let src = include_str!("socket.rs");
-        let code = &src[..src.find("#[cfg(test)]").expect("the tests module")];
-        let goodbye = code
-            .split_once("AgentCloseReason::AgentDeleted,")
-            .expect("the AgentDeleted goodbye")
-            .1;
-        let text = goodbye
-            .split_once("message: \"")
-            .and_then(|(_, rest)| rest.split_once('"'))
-            .expect("its message literal")
-            .0;
+        let ServerMsg::Goodbye {
+            reason,
+            message: text,
+        } = refused_goodbye()
+        else {
+            panic!("the refusal is a goodbye");
+        };
+        assert_eq!(
+            reason,
+            roomler_ai_remote_control::signaling::AgentCloseReason::AgentDeleted
+        );
         let says_agent = text
             .replace("agent_id", "")
             .split(|c: char| !c.is_alphanumeric())
@@ -2448,6 +2697,120 @@ mod tests {
         assert_eq!(
             deadline.for_len(32 * 1024),
             std::time::Duration::from_millis(1250)
+        );
+    }
+
+    // ─── #4685: the registration's read of the row after its admit ───────
+
+    /// The verdict is `refusal_reason`'s on the row: a live row admits, a
+    /// removed row refuses whatever its status reads (a removal leaves the
+    /// status as it was), and a quarantined row refuses. A row that
+    /// is gone refuses; a read that fails admits, as the rotation's read does.
+    #[test]
+    fn the_registrations_read_admits_only_a_row_the_upgrade_admits() {
+        use crate::auth_agent::refusal_reason_parts as rule;
+        use roomler_ai_remote_control::models::AgentStatus;
+        for status in [
+            AgentStatus::Online,
+            AgentStatus::Offline,
+            AgentStatus::Unenrolled,
+        ] {
+            assert_eq!(
+                row_verdict(Ok(rule(false, status))),
+                RowVerdict::Admit,
+                "a live row that reads {status:?}"
+            );
+        }
+        for status in [
+            AgentStatus::Online,
+            AgentStatus::Offline,
+            AgentStatus::Unenrolled,
+            AgentStatus::Quarantined,
+        ] {
+            assert_eq!(
+                row_verdict(Ok(rule(true, status))),
+                RowVerdict::Refuse("device has been deleted"),
+                "a removed row that reads {status:?}"
+            );
+        }
+        assert_eq!(
+            row_verdict(Ok(rule(false, AgentStatus::Quarantined))),
+            RowVerdict::Refuse("device is quarantined")
+        );
+        assert_eq!(
+            row_verdict(Err(DaoError::NotFound)),
+            RowVerdict::Refuse("no such device")
+        );
+        assert_eq!(
+            row_verdict(Err(DaoError::Validation("unreadable".into()))),
+            RowVerdict::Admit,
+            "a read that fails admits"
+        );
+    }
+
+    /// The refusal's two frames, in order: `rc:goodbye` with `agent_deleted`,
+    /// then the close frame 4003 `agent_deleted`, and nothing after them.
+    async fn the_refusal_is_written(
+        written: &mut futures::channel::mpsc::UnboundedReceiver<Message>,
+    ) {
+        let frame = next_written(written).await;
+        let Message::Text(text) = &frame else {
+            panic!("the goodbye first, not {frame:?}");
+        };
+        let goodbye: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+        assert_eq!(goodbye["t"], "rc:goodbye");
+        assert_eq!(goodbye["reason"], "agent_deleted");
+        let frame = next_written(written).await;
+        let Message::Close(Some(close)) = &frame else {
+            panic!("then the close frame, not {frame:?}");
+        };
+        assert_eq!(close.code, 4003);
+        assert_eq!(close.reason.as_str(), "agent_deleted");
+        let after = tokio::time::timeout(SLACK, written.next())
+            .await
+            .expect("the write half is dropped after the refusal");
+        assert!(after.is_none(), "nothing after the close frame: {after:?}");
+    }
+
+    /// A refused registration's answer goes through its writer, which sends
+    /// the two frames and ends once the teardown drops the sender.
+    #[tokio::test]
+    async fn a_refused_registration_hears_the_goodbye_then_the_close_through_its_writer() {
+        let (sender, queue) = agent_queue();
+        let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
+        let writer = tokio::spawn(write_side(sink, queue, None, SendDeadline::fixed(HOUR)));
+        queue_refusal(&sender);
+        drop(sender);
+        the_refusal_is_written(&mut written).await;
+        let ended = tokio::time::timeout(WRITER_ENDS_WITHIN, writer)
+            .await
+            .expect("the writer ends within its bound")
+            .expect("the writer runs");
+        assert_eq!(ended, WriteEnd::QueueClosed);
+    }
+
+    /// The rotation's read of a row that is gone answers before any writer
+    /// runs: the same two frames, straight on the socket's write half.
+    #[tokio::test]
+    async fn a_refusal_before_the_writer_runs_writes_the_same_two_frames() {
+        let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
+        tokio::time::timeout(WRITER_ENDS_WITHIN + SLACK, write_refusal(sink))
+            .await
+            .expect("the refusal is written within its bound");
+        the_refusal_is_written(&mut written).await;
+    }
+
+    /// A socket that takes no write holds that refusal for its bound, then
+    /// the socket is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_before_the_writer_runs_gives_up_at_its_bound() {
+        let started = tokio::time::Instant::now();
+        write_refusal(NeverWrites).await;
+        let took = started.elapsed();
+        assert!(
+            took >= WRITER_ENDS_WITHIN
+                && took < WRITER_ENDS_WITHIN + std::time::Duration::from_millis(10),
+            "gave up after {took:?}"
         );
     }
 }
