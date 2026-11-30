@@ -2513,7 +2513,9 @@ async fn connect_once(
     // The tunnel peers' two maps are `run`'s (#4592), empty at this point.
     // R3 — reclaim any QUIC peers stashed by a prior session's TRANSIENT exit
     // (empty unless `tunnel_peers_survive_reattach` is on ⇒ pre-R3 identical).
-    tunnel_quic_peers.extend(reclaim_survived_quic_peers(&cfg.tenant_id));
+    for (sid, peer) in reclaim_survived_quic_peers(&cfg.tenant_id) {
+        hold_tunnel_quic_peer(tunnel_quic_peers, sid, peer);
+    }
     // #1761 — the TURN-relayed QUIC setups this connection has in flight,
     // each on its own task, with the candidates that arrived meanwhile and
     // a cancel flag. Fresh per connection like the maps above: a setup
@@ -3591,7 +3593,7 @@ async fn connect_once(
                             addrs: peer.addrs(),
                             derp_pubkey: None,
                         };
-                        if let Some(displaced) = tunnel_quic_peers.insert(sid, peer) {
+                        if let Some(displaced) = hold_tunnel_quic_peer(tunnel_quic_peers, sid, peer) {
                             // Only an R3-reclaimed peer could already sit
                             // here. One peer per session: closed, so its
                             // accept task cannot later reap the new one.
@@ -6137,7 +6139,7 @@ async fn handle_server_msg(
                             addrs: peer.addrs(),
                             derp_pubkey: peer.derp_pubkey_hex().map(str::to_string),
                         };
-                        tunnel_quic_peers.insert(session_id, Arc::new(peer));
+                        hold_tunnel_quic_peer(tunnel_quic_peers, session_id, Arc::new(peer));
                         let _ = outbound_tx.send(ready).await;
                         info!(%session_id, "agent QUIC-over-DERP peer ready; rc:tunnel.quic.ready sent");
                     }
@@ -6239,7 +6241,7 @@ async fn handle_server_msg(
                         addrs: peer.addrs(),
                         derp_pubkey: None,
                     };
-                    tunnel_quic_peers.insert(session_id, Arc::new(peer));
+                    hold_tunnel_quic_peer(tunnel_quic_peers, session_id, Arc::new(peer));
                     let _ = outbound_tx.send(ready).await;
                     info!(%session_id, "agent QUIC peer ready; rc:tunnel.quic.ready sent");
                 }
@@ -7423,6 +7425,17 @@ fn take_reaped_tunnel_peer(
         (None, Some(peer)) => Some(ReapedTunnelPeer::Quic(peer)),
         (None, None) => None,
     }
+}
+
+/// #4721 — put `peer` in the org loop's map for `session_id`, as each
+/// flavour's ready does (relay, direct, quic-derp-v1) and the R3 reclaim.
+/// The map holds one peer a session; this returns the one it displaced.
+fn hold_tunnel_quic_peer(
+    map: &mut TunnelQuicPeers,
+    session_id: bson::oid::ObjectId,
+    peer: Arc<crate::tunnel::quic_peer::AgentQuicPeer>,
+) -> Option<Arc<crate::tunnel::quic_peer::AgentQuicPeer>> {
+    map.insert(session_id, peer)
 }
 
 /// Phase 1d (quic-v1): tear down every QUIC tunnel peer on WS
@@ -10523,8 +10536,10 @@ mod tests {
         }
     }
 
+    /// A control connection's end keeps the session in service where R3
+    /// parks its peer; with R3 off it ends the session (#4721, `org_map`).
     #[tokio::test(flavor = "multi_thread")]
-    async fn terminates_that_do_not_ask_and_a_control_socket_drop_keep_the_connection_open() {
+    async fn terminates_that_do_not_ask_and_a_drop_that_r3_parks_keep_the_connection_open() {
         for reason in ["server_terminated", "client_shutdown"] {
             for field in [None, Some(false)] {
                 let mut rig = exit_rig(false).await;
@@ -10532,16 +10547,12 @@ mod tests {
                 rig.flow_runs().await;
             }
         }
-        for survive in [false, true] {
-            let mut rig = exit_rig(false).await;
-            park_quic_peers(&mut rig.map, &rig.tenant, survive).await;
-            rig.flow_runs().await;
-            if survive {
-                rig.map = reclaim_quic_peers(&rig.tenant, true);
-                assert!(rig.map.contains_key(&rig.sid), "R3 re-adopts the peer");
-                rig.flow_runs().await;
-            }
-        }
+        let mut rig = exit_rig(false).await;
+        park_quic_peers(&mut rig.map, &rig.tenant, true).await;
+        rig.flow_runs().await;
+        rig.map = reclaim_quic_peers(&rig.tenant, true);
+        assert!(rig.map.contains_key(&rig.sid), "R3 re-adopts the peer");
+        rig.flow_runs().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -12266,6 +12277,241 @@ mod tests {
                     "and the stash keeps nothing for the tenant"
                 );
             });
+        }
+    }
+
+    // ─── #4721: every way out of the org loop's map ends the peer ───────
+
+    /// #4721 — the org loop's map of QUIC tunnel peers (`tunnel_quic_peers`,
+    /// owned by `run`): every way a peer leaves it ends the peer
+    /// ([`crate::tunnel::quic_peer::AgentQuicPeer::end`]). A cell reads the end
+    /// on the peer's own link, which only an end stops
+    /// ([`crate::tunnel::quic_peer::SessionLink::ended`]).
+    mod org_map {
+        use super::*;
+        use crate::tunnel::quic_peer::{AgentQuicPeer, SessionLink};
+        use bson::oid::ObjectId;
+
+        /// This file's code above its tests, without whitespace.
+        fn code() -> String {
+            include_str!("signaling.rs")
+                .split("\nmod tests {")
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .collect()
+        }
+
+        /// `n` peers on loopback, each for a session of its own, held as the
+        /// org loop holds them, and their links.
+        fn held_peers(
+            n: usize,
+            reap_tx: &crate::tunnel::reap::ReapSender,
+        ) -> (TunnelQuicPeers, Vec<SessionLink>) {
+            let mut map = TunnelQuicPeers::new();
+            let mut links = Vec::new();
+            for _ in 0..n {
+                let sid = ObjectId::new();
+                let peer = quic_peer_for(sid, reap_tx);
+                links.push(peer.link());
+                map.insert(sid, peer);
+            }
+            (map, links)
+        }
+
+        /// A peer for `sid` on loopback, as the ready of `flavour` builds it:
+        /// on a socket of its own, over a relay conn, or over DERP's conn.
+        async fn peer_of(
+            flavour: &str,
+            sid: ObjectId,
+            reap_tx: &crate::tunnel::reap::ReapSender,
+        ) -> Arc<AgentQuicPeer> {
+            if flavour == "direct" {
+                return quic_peer_for(sid, reap_tx);
+            }
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let conn: Arc<dyn relay::RelayConn> = Arc::new(relay::UdpRelayConn(sock));
+            let peer = if flavour == "relay" {
+                AgentQuicPeer::setup_over_relay(sid, "tok".into(), conn, reap_tx.clone())
+            } else {
+                AgentQuicPeer::setup_over_derp(
+                    sid,
+                    "tok".into(),
+                    conn,
+                    "00".repeat(32),
+                    reap_tx.clone(),
+                )
+            };
+            Arc::new(peer.expect("a peer on loopback"))
+        }
+
+        /// A shutdown, a goodbye and a key rotation each take the peers out
+        /// of the map with its sweep ([`close_all_tunnel_quic_peers`]), and
+        /// the sweep ends every peer it takes.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_shutdown_a_goodbye_and_a_key_rotation_end_every_peer() {
+            let code = code();
+            for (exit, teardown, until) in [
+                (
+                    "a shutdown",
+                    "peers.end_connection(ConnExit::Shutdown).await;",
+                    "returnOk(());",
+                ),
+                (
+                    "a goodbye",
+                    "peers.end_connection(ConnExit::Goodbye).await;",
+                    "returnmatchreason{",
+                ),
+                (
+                    "a key rotation",
+                    "peers.end_connection(ConnExit::KeyRotated).await;",
+                    "returnErr(ConnectError::KeyRotated{",
+                ),
+            ] {
+                let arm = code
+                    .split(teardown)
+                    .nth(1)
+                    .unwrap_or_else(|| panic!("{exit}: its teardown"))
+                    .split(until)
+                    .next()
+                    .unwrap();
+                assert!(
+                    arm.contains("close_all_tunnel_quic_peers(tunnel_quic_peers).await;"),
+                    "{exit} sweeps the map"
+                );
+            }
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let (mut map, links) = held_peers(3, &reap_tx);
+            close_all_tunnel_quic_peers(&mut map).await;
+            assert!(map.is_empty(), "the sweep takes every peer");
+            for link in &links {
+                assert!(link.ended(), "a peer the sweep takes is ended");
+            }
+        }
+
+        /// A control connection's end with R3's switch off, its default (a
+        /// transient exit, a sleep, a hand-over, and a connection that ended
+        /// without its exit arm, each through the park): the peer leaves the
+        /// map ended, R3's stash keeps nothing, and the session in service
+        /// ends as a terminate that asks to close ends it.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_control_connection_end_with_r3_off_ends_its_peers() {
+            let mut rig = exit_rig(false).await;
+            let link = rig.map[&rig.sid].link();
+            park_quic_peers(&mut rig.map, &rig.tenant, false).await;
+            assert!(rig.map.is_empty(), "the park takes every peer");
+            assert!(link.ended(), "a peer the park takes with R3 off is ended");
+            assert!(
+                TUNNEL_QUIC_SURVIVAL
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&rig.tenant)
+                    .is_none(),
+                "R3's stash keeps nothing"
+            );
+            rig.closed_by_session_end().await;
+        }
+
+        /// A new ready for a session the map holds, on each flavour: the map
+        /// holds one peer a session, and the one the new peer displaced is
+        /// ended. Each flavour's ready and the R3 reclaim put their peers in
+        /// the map this way ([`hold_tunnel_quic_peer`]), and nothing else puts
+        /// one there.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_peer_a_new_ready_displaces_is_ended_on_each_flavour() {
+            let code = code();
+            assert_eq!(
+                code.matches("hold_tunnel_quic_peer(tunnel_quic_peers,")
+                    .count(),
+                4,
+                "three readies and the reclaim hold their peers"
+            );
+            for put in ["tunnel_quic_peers.insert(", "tunnel_quic_peers.extend("] {
+                assert!(
+                    !code.contains(put),
+                    "nothing else puts a peer in the map: {put}"
+                );
+            }
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            for flavour in ["direct", "relay", "quic-derp-v1"] {
+                let sid = ObjectId::new();
+                let mut map = TunnelQuicPeers::new();
+                let first = peer_of(flavour, sid, &reap_tx).await;
+                let first_link = first.link();
+                hold_tunnel_quic_peer(&mut map, sid, first);
+                let second = peer_of(flavour, sid, &reap_tx).await;
+                let second_link = second.link();
+                hold_tunnel_quic_peer(&mut map, sid, second);
+                assert!(
+                    first_link.ended(),
+                    "{flavour}: the peer a new ready displaced is ended"
+                );
+                assert!(!second_link.ended(), "{flavour}: the one held now is not");
+                close_all_tunnel_quic_peers(&mut map).await;
+            }
+        }
+
+        /// The same peer held again stays the one the map holds for its
+        /// session, and it is not ended.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_peer_held_again_is_not_ended() {
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let sid = ObjectId::new();
+            let peer = quic_peer_for(sid, &reap_tx);
+            let link = peer.link();
+            let mut map = TunnelQuicPeers::new();
+            hold_tunnel_quic_peer(&mut map, sid, Arc::clone(&peer));
+            hold_tunnel_quic_peer(&mut map, sid, peer);
+            assert!(!link.ended(), "a peer held again is not ended");
+            assert_eq!(map.len(), 1, "and the map still holds it");
+            close_all_tunnel_quic_peers(&mut map).await;
+        }
+
+        /// A reaped session that both data planes' maps held: the reap takes
+        /// it out of both and hands back the WebRTC peer, and the QUIC peer
+        /// held beside it is ended.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_reaped_session_both_maps_held_ends_its_quic_peer() {
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let sid = ObjectId::new();
+            let offerer = tunnel_core::transport::webrtc_dc::TunnelPeer::new_with(
+                vec![],
+                crate::test_net::GATHER,
+            )
+            .await
+            .unwrap();
+            let offer = offerer.create_offer().await.unwrap();
+            let (outbound_tx, _outbound_rx) = mpsc::channel(64);
+            let (webrtc, _answer) = crate::tunnel::peer::AgentTunnelPeer::accept_offer(
+                sid,
+                &offer.sdp,
+                vec![],
+                outbound_tx,
+                reap_tx.clone(),
+            )
+            .await
+            .unwrap();
+            let quic = quic_peer_for(sid, &reap_tx);
+            let link = quic.link();
+            let mut tunnel_peers = HashMap::from([(sid, Arc::new(webrtc))]);
+            let mut quic_peers = TunnelQuicPeers::from([(sid, quic)]);
+            let held = take_reaped_tunnel_peer(sid, &mut tunnel_peers, &mut quic_peers)
+                .expect("the held session is taken");
+            assert_eq!(
+                held.transport(),
+                "webrtc-dc",
+                "the WebRTC peer is handed back"
+            );
+            assert!(
+                tunnel_peers.is_empty() && quic_peers.is_empty(),
+                "taken out of both maps"
+            );
+            let ended = link.ended();
+            if let ReapedTunnelPeer::WebRtc(peer) = held {
+                peer.close().await;
+            }
+            offerer.close().await;
+            assert!(ended, "the QUIC peer held beside it is ended");
         }
     }
 }
