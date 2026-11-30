@@ -2957,6 +2957,19 @@ fn credential_expiry(expires_at: i64, now_unix: i64) -> String {
     }
 }
 
+/// FR-155 P3-2 — an enrollment's `credentials` as `roomler status` says it:
+/// the word `Status` carries, which P3-1's `--revert` refusal names. A word
+/// this build does not know (a newer daemon's) is `?`.
+fn credentials_word(state: tunnel_core::localapi::Credentials) -> &'static str {
+    use tunnel_core::localapi::Credentials;
+    match state {
+        Credentials::Current => "current",
+        Credentials::RekeyPending => "rekey_pending",
+        Credentials::RekeyRefused => "rekey_refused",
+        Credentials::Unknown => "?",
+    }
+}
+
 /// FR-67 P3 — the `last update` line of `roomler status`: one sentence per
 /// word of [`tunnel_core::localapi::LastInstallStatus`], the verdict first and
 /// in capitals when it wants a look.
@@ -3298,6 +3311,11 @@ fn print_orgs(
                 "                   credential {}",
                 credential_expiry(exp, unix_now())
             );
+        }
+        // FR-155 P3-2 — where the re-key root's daemon carries stands, in
+        // the words `Status` carries. Printed only when the daemon reports it.
+        if let Some(state) = o.credentials {
+            println!("                   credentials {}", credentials_word(state));
         }
     }
     // The line that closes the gap this FR is about: enabled + connected +
@@ -3999,7 +4017,24 @@ mod tests {
             updates_ignored: 0,
             overlay_mode: overlay_mode.into(),
             token_expires_at: None,
+            credentials: None,
         }
+    }
+
+    /// FR-155 P3-2 — `roomler status` says each enrollment's `credentials` in
+    /// the words `Status` carries, which `--revert`'s refusal names.
+    #[test]
+    fn credentials_are_said_in_the_words_status_carries() {
+        use tunnel_core::localapi::Credentials;
+        for state in [
+            Credentials::Current,
+            Credentials::RekeyPending,
+            Credentials::RekeyRefused,
+        ] {
+            let wire = serde_json::to_value(state).unwrap();
+            assert_eq!(wire.as_str(), Some(credentials_word(state)), "{state:?}");
+        }
+        assert_eq!(credentials_word(Credentials::Unknown), "?");
     }
 
     /// FR-49 — an org with no mesh and an org with no peers must not render

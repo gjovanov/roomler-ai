@@ -53,6 +53,9 @@ pub mod consent;
 /// while that road is open.
 pub mod consent_relay;
 pub mod crash_uploader;
+/// FR-155 P3-2 — root's daemon carries the re-key of each enrollment a
+/// one-row conversion moved.
+pub mod credential_rotation;
 pub mod delegate;
 #[cfg(unix)]
 pub mod delegate_worker;
