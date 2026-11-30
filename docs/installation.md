@@ -3006,8 +3006,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:7862`](../agents/roomlerd/src/signaling.rs#L7862)), built
-into the caps by one function ([`:7922`](../agents/roomlerd/src/signaling.rs#L7922)).
+`rc_*` floor ([`signaling.rs:7910`](../agents/roomlerd/src/signaling.rs#L7910)), built
+into the caps by one function ([`:7970`](../agents/roomlerd/src/signaling.rs#L7970)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
@@ -3980,7 +3980,7 @@ flowchart TD
 - **The recheck after a long control-socket outage waits too (#4245).** A
   daemon whose control socket comes back after an hour or more down checks for
   an update at once, for a push it may have missed while the socket was down
-  (`UPDATE_RECHECK_AFTER_DOWN`, `agents/roomlerd/src/signaling.rs:676`). That
+  (`UPDATE_RECHECK_AFTER_DOWN`, `agents/roomlerd/src/signaling.rs:679`). That
   check is the periodic one run early: the same gate, the same cooldown, and
   the same seven defers, so a recheck that defers spends one, and one at the
   cap installs anyway as the timer's would. Until #4245 it took the push's way
@@ -4551,7 +4551,7 @@ follows the same rule: its note is in
 | `roomlerd`, every verb | stdout | `crates/agent-core/src/logging.rs:224`, given to the console layer in both branches of `init` (`console_layer`, `:1331`) | `roomler_node_core::logging::colour` (`crates/agent-core/src/logging.rs:1310`) |
 | the companion | stderr | `agents/roomler-desktop/src/desktop_log.rs:143` | the same function |
 | the Setup wizard | stderr | `agents/roomler-setup/src/main.rs:77` | the same function, as `roomlerd::logging::colour` |
-| the CLI: `roomler`, and `roomlerd cli` behind the `roomler` shim | stdout | `agents/roomler-cli/src/cli.rs:890` | a copy (`agents/roomler-cli/src/cli.rs:1288`) |
+| the CLI: `roomler`, and `roomlerd cli` behind the `roomler` shim | stdout | `agents/roomler-cli/src/cli.rs:1054` | a copy (`agents/roomler-cli/src/cli.rs:1454`) |
 | the DERP relay | stdout | `crates/derp-relay/src/main.rs:921` | a copy (`crates/derp-relay/src/main.rs:1563`) |
 | the server | stdout | `crates/api/src/main.rs:27` | `crates/api/src/logging.rs:58` |
 
@@ -4620,6 +4620,6 @@ start-up uses, into a buffer, under a scoped subscriber, and finds no ESC with c
 and the codes with colour on: the daemon's compact layer on stdout and through the
 log-file branch's filtered writer, #3230 (`crates/agent-core/src/logging.rs:2706`,
 `:2711`, `:2717`), the companion (`agents/roomler-desktop/src/desktop_log.rs:333`), the
-CLI (`agents/roomler-cli/src/cli.rs:1864`) and the relay
+CLI (`agents/roomler-cli/src/cli.rs:2148`) and the relay
 (`crates/derp-relay/src/main.rs:2645`). The wizard's binary has no tests (`test = false`,
 the UAC naming rule), so its chain is read, not run.

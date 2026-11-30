@@ -803,7 +803,7 @@ flowchart LR
   (`recording/launch.rs:1468`).
 - **An attended recording is never asked.** The watch over a remote recording
   asks who is signed in only while the recording is unattended: `follow`
-  (`recording/remote.rs:2141`), and `grace_watch` for a detached recording
+  (`recording/remote.rs:2142`), and `grace_watch` for a detached recording
   (`recording/remote.rs:430`). A local recording has no watch at all. So a
   person's own recording, or a recording of their screen with the banner up,
   runs on through a hung logind. logind cannot switch sessions while it hangs.
@@ -1427,9 +1427,10 @@ sequenceDiagram
   restarted.
 - **A re-offer on the same session** (its old peer replaced; the session
   goes on) comes only from a server that forwards a second offer. The hub
-  forwards one per session (`admit_offer`), and a peer the agent builds from
-  a second offer gets the default grant, without RECORD, and no record
-  context, so nothing on it can pick a recording up (#3468, from review).
+  forwards one per session (`admit_offer`). A peer the agent builds from a
+  second offer is built from the session's own setup, the one its request
+  left (#4690), so it carries RECORD and a record context exactly when the
+  session does (#3468, from review).
   The handler is ready for a replacement that carries the recording: it is
   picked up like any other, but the banner is left alone, because "the old
   banner" is this one. Only for such a replacement does the loop say so
@@ -1462,10 +1463,11 @@ sequenceDiagram
   so a start launching there still hears its session's end, or its peer's
   replacement. An end something else asked for first (the controller's Stop,
   the host's Disconnect) stands: the start stops nothing more.
-- ⚠️⚠️ **Today every channel end during the launch is the session's end**
-  (#3468, from review). The loop says `peer_replaced` only when the new peer
-  carries RECORD and a record context (`signaling::reoffer_carries_record`),
-  and a second offer, the only re-offer there is, carries neither. #3451 had
+- ⚠️⚠️ **A channel end during the launch is the session's end, but for a
+  re-offer whose new peer carries the recording** (#3468, from review). The
+  loop says `peer_replaced` only when the new peer carries RECORD and a record
+  context (`signaling::reoffer_carries_record`), both read from the session's
+  setup, which a re-offer is built from (#4690). #3451 had
   it said for any re-offer: a recording launching under the old peer then
   waited in the grace, the host's Disconnect reached only the old, ended
   handler, and the controller's next session picked it up. The early exits of
@@ -1515,9 +1517,9 @@ sequenceDiagram
 
 | Piece | Where | What it guarantees |
 |---|---|---|
-| The record context crosses | `delegate.rs:747` (`SessionParams::record`), `agents/roomlerd/src/signaling.rs:4644` (sent AFTER the consent mode is resolved), `agents/roomlerd/src/signaling.rs:3550` (the worker stores it) | the worker's `SdpOffer` builds the channel's `SessionCtx` with its own consent broker, indicator and companion (`agents/roomlerd/src/signaling.rs:5202`). A daemon older than P1e-mac sends none, and the channel refuses `unavailable`, as before (`agents/roomlerd/src/peer.rs:1355`) |
-| The row says what the worker can do | `delegate_worker.rs:106` (`own_caps`: `record` = `remote::advertised()` in the worker), `delegate.rs:2242` (`effective_record`), `agents/roomlerd/src/signaling.rs:7883` (`Announcer::now`, which the hello and every heartbeat announce, on a loop that holds the host: the primary, and on a one-row Mac every org, FR-43 P3b) | the hub keeps `RECORD` only when the PERSON's gate is on. An older worker sends an empty list, so the device never advertises what it cannot serve |
-| An OFF is live | `remote.rs:600` (`subscribe_gates`), `delegate_worker.rs:625-644` (re-sends its caps on a change) | the person switching remote recording off reaches the hub within a heartbeat, not at the next attach; the worker's own loop also stops a remote recording in progress |
+| The record context crosses | `delegate.rs:747` (`SessionParams::record`), `agents/roomlerd/src/signaling.rs:4677` (sent AFTER the consent mode is resolved), `agents/roomlerd/src/signaling.rs:3584` (the worker stores it) | the worker's `SdpOffer` builds the channel's `SessionCtx` with its own consent broker, indicator and companion (`agents/roomlerd/src/signaling.rs:5250`). A daemon older than P1e-mac sends none, and the channel refuses `unavailable`, as before (`agents/roomlerd/src/peer.rs:1355`) |
+| The row says what the worker can do | `delegate_worker.rs:106` (`own_caps`: `record` = `remote::advertised()` in the worker), `delegate.rs:2242` (`effective_record`), `agents/roomlerd/src/signaling.rs:7931` (`Announcer::now`, which the hello and every heartbeat announce, on a loop that holds the host: the primary, and on a one-row Mac every org, FR-43 P3b) | the hub keeps `RECORD` only when the PERSON's gate is on. An older worker sends an empty list, so the device never advertises what it cannot serve |
+| An OFF is live | `remote.rs:601` (`subscribe_gates`), `delegate_worker.rs:625-644` (re-sends its caps on a change) | the person switching remote recording off reaches the hub within a heartbeat, not at the next attach; the worker's own loop also stops a remote recording in progress |
 | The worker's account of a recording | `delegate.rs:1962` (noted where the grant crosses), `delegate.rs:2952` (`records_session_of`) | `RecordingActivity` is the ONE message outside the delegation whitelist the worker may send, and only about a session handed over with `RECORD` (bounded memory, `delegate.rs:805`). The server bounds it again to a live session of this agent |
 
 - **Whose gates:** the worker's, which are the person's own config: the

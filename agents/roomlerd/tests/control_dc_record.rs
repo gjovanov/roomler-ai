@@ -532,11 +532,11 @@ impl Rig {
     /// re-offer for a session it has a peer for does (`ServerMsg::SdpOffer`),
     /// then closes the old peer, and the session goes on, so nothing hides it
     /// from the banner. `carries`: the new peer carries the recording (RECORD
-    /// and a record context), and the loop says so first (#3451). Today it
-    /// never does: the hub forwards one offer per session, and a peer built
-    /// from a second one has neither (#3468). A cell that passes `true` tests
-    /// the handler for a hub that would send both again: it gives the new
-    /// channel a full record context itself.
+    /// and a record context), and the loop says so first (#3451). A re-offer
+    /// is built from the session's own setup (#4690), so it carries both
+    /// exactly when the session does (#3468); the hub forwards one offer per
+    /// session. A cell that passes `true` gives the new channel a full record
+    /// context itself.
     async fn reoffer(&self, carries: bool) {
         if carries {
             remote::peer_replaced(self.session_id);

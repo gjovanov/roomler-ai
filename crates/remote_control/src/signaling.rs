@@ -134,6 +134,14 @@ pub const NET_GRANT_REFUSED: &str = "net_grant_refused";
 /// reword.
 pub const LIMIT_NO_COMMON_CODEC: &str = "no_common_codec";
 
+/// #4690 — the `limit` an agent's `rc:terminate` names, with `reason`
+/// `Error`, when an offer reaches it for a session it holds no request for:
+/// a session's peer is built only from the setup its `rc:request` resolved.
+/// The hub keeps only the limits it knows (`device_end_limit`) and drops this
+/// one, so the session ends as the plain `Error`, which a viewer reads as a
+/// reason to ask again with a fresh request. Wire-stable, do not reword.
+pub const LIMIT_NO_REQUEST: &str = "no_request";
+
 /// FR-100 P1a — the length of a device key on the wire: the standard, padded
 /// base64 of a 65-byte uncompressed P-256 point.
 pub const PEER_AUTH_KEY_B64_LEN: usize = 88;
