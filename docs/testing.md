@@ -413,7 +413,7 @@ that a test builds gathers loopback candidates only.
 | tunnel-core's `TunnelPeer` | `TunnelPeer::new` reads `cfg!(test)`, which holds only in tunnel-core's own tests; a test in another crate calls `new_with(.., Gather::LoopbackOnly)` | [`webrtc_dc.rs:112`](../crates/tunnel-core/src/transport/webrtc_dc.rs#L112) |
 | a QUIC endpoint: tunnel-core's `QuicPeer`, the agent's `AgentQuicPeer` (#4548) | the test passes `QuicSocket::Loopback` to `server_with`, `client_with` or `setup_with`, in either crate (no `cfg!(test)`). quinn then gets a loopback socket as an `AsyncUdpSocket` of tunnel-core's own, which quinn-udp never sees, so its GSO probe never binds `[::]:0`. A bind off loopback is refused. Production's `server`, `client` and `setup` pass `QuicSocket::Quinn`, quinn's own socket | [`quic.rs:392`](../crates/tunnel-core/src/transport/quic.rs#L392), [`quic_peer.rs:412`](../agents/roomlerd/src/tunnel/quic_peer.rs#L412) |
 | a peer in the vendored webrtc crate's own tests | under `cfg(test)`, `create_agent` confines an engine the test left at its defaults (no filter, no vnet), its STUN and TURN client sockets too | [`ice_gatherer.rs:349`](../crates/vendored/webrtc/src/ice_transport/ice_gatherer.rs#L349) |
-| a peer, an agent loop or a session peer in an integration test, left without its switch | no switch at run time: [`scripts/test-peers-audit.cjs`](../scripts/test-peers-audit.cjs) reads the test sources and fails the PR, naming the file, the line and the fix (#4611, below) | [`ci.yml:3346`](../.github/workflows/ci.yml#L3346) |
+| a peer, an agent loop or a session peer in an integration test, left without its switch | no switch at run time: [`scripts/test-peers-audit.cjs`](../scripts/test-peers-audit.cjs) reads the test sources and fails the PR, naming the file, the line and the fix (#4611, below) | [`ci.yml:3384`](../.github/workflows/ci.yml#L3384) |
 
 `cfg!(test)` is true only in the build of the crate whose tests run. That is why each switch
 lives in the crate that binds, and why a caller in another crate passes `Gather`. Outside a test
@@ -508,7 +508,7 @@ never `crates/vendored/`, with comments and string literals blanked, and fails:
 It cannot follow an alias or an engine made in another file, so a test writes its peers in these
 forms. `--selftest` plants each fault and each sound form, 17 cells. The `ci.yml` job
 `test-peers-audit` runs the self-test, then the audit, on every PR and master push, docs-only ones
-too ([`ci.yml:3346`](../.github/workflows/ci.yml#L3346)). On master's tree before #4611 the audit
+too ([`ci.yml:3384`](../.github/workflows/ci.yml#L3384)). On master's tree before #4611 the audit
 found 23 faults.
 
 A new test that needs a socket binds `127.0.0.1:0` or `[::1]:0` and builds its peers through
