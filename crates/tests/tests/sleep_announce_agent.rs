@@ -57,7 +57,10 @@ fn spawn_agent_signaling(
             view_tx,
             Default::default(),
             broker,
-            roomlerd::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            roomlerd::tunnel::client_mgr::TunnelClientHub::new_with(
+                "test".into(),
+                Gather::LoopbackOnly,
+            ),
             roomlerd::remote_config::RemoteConfigServices::new(
                 std::path::PathBuf::from("unused-in-tests.toml"),
                 Arc::new(tokio::sync::Mutex::new(())),
