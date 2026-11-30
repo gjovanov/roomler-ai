@@ -430,3 +430,24 @@ async fn an_in_flight_tunnel_connection_survives_its_exits_control_socket_cyclin
          plane still carries: {outcome:?}"
     );
 }
+
+/// Cell C, the client's control socket cycles: its path to the server drops
+/// with no close and it redials the same pod, while it and the QUIC path stay
+/// up. FR-158 P3b: with both switches on, the client keeps the session through
+/// its redial and claims it back, and what it sends for the session waits for
+/// the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "FR-158 P3b RED: the client's half is not built yet; P3b removes this"]
+async fn an_in_flight_tunnel_connection_survives_its_clients_control_socket_cycling() {
+    let mut rig = live_quic_forward("survive-client-ws", true).await;
+
+    rig.client_front.cut();
+
+    let outcome = after_the_event(&mut rig).await;
+    rig.stop().await;
+    assert!(
+        outcome.kept(),
+        "a client's control socket cycling must not end a tunnel session its data \
+         plane still carries: {outcome:?}"
+    );
+}

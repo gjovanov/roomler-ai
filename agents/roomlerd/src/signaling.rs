@@ -1578,14 +1578,19 @@ pub async fn run(
         // FR-22 P5a — a race this connection started learns how it ended and
         // when, before anything here takes time. An exit that skipped its arm
         // names none. The next connection's server has said nothing yet.
+        let conn_end = table.take_end();
         ctx.handover
-            .ended(table.take_end().map(|(exit, at)| (exit.label(), at)));
+            .ended(conn_end.map(|(exit, at)| (exit.label(), at)));
         // FR-138 — an exit that skipped its arm (a `?`) strands no session.
         table.close_stranded().await;
         // FR-158 P3a — nor a kept one: what it claimed and had not seen
         // answered waits again with its own deadline, and with a window every
         // peer it left ends here. With none, R3's park below runs as before.
         kept_quic_peers.detach(&mut tunnel_quic_peers, None);
+        // FR-158 P3b — and the client's half: a terminal exit ends every
+        // session the flows kept, and an exit that skipped its arm ends what
+        // its socket's loss kept.
+        tunnel_hub.connection_ended(conn_end.map(|(exit, _)| exit));
         // #4592 — nor a tunnel peer: what it left in the maps closes here, and
         // this dial does not wait for it.
         close_stranded_tunnel_peers(&mut tunnel_peers, &mut tunnel_quic_peers, &cfg.tenant_id)
@@ -2309,6 +2314,12 @@ async fn connect_once(
         .tunnel_keep
         .unwrap_or_else(tunnel_sessions_survive_enabled);
     let kept_tunnel_ids = kept_quic_peers.begin_connection(keep_tunnels);
+    // FR-158 P3b — and the sessions this device's flows kept as their client,
+    // claimed after the exit's, so the hello claims 256 at most.
+    let kept_client_tunnels = tunnel_hub.begin_connection(
+        keep_tunnels,
+        crate::tunnel::kept::MAX_CLAIMS.saturating_sub(kept_tunnel_ids.len()),
+    );
     // FR-22 Part 5 — this connection's server has said nothing about a
     // hand-over yet, which reads `off`. The hello says the verb where the
     // device's own key allows one (`control_ws_handover`), read once here
@@ -2379,7 +2390,8 @@ async fn connect_once(
         kept_sessions,
         // FR-158 P3a — the tunnel sessions this device kept as their exit
         // through the last socket's loss, claimed back: each once, oldest
-        // first, at most 256. Empty unless the switch is on.
+        // first, at most 256. Empty unless the switch is on. P3b: then the
+        // ones it kept as their client.
         kept_tunnels: kept_tunnel_ids
             .into_iter()
             .map(
@@ -2388,6 +2400,7 @@ async fn connect_once(
                     role: roomler_ai_remote_control::signaling::KeptRole::Exit,
                 },
             )
+            .chain(kept_client_tunnels)
             .collect(),
     };
     // FR-138 P2a-2 (L8) — the send can take `WS_SEND_TIMEOUT`, and what the

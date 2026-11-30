@@ -45,14 +45,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use bson::oid::ObjectId;
-use roomler_ai_remote_control::signaling::{ClientMsg, CloseReason, ServerMsg};
+use roomler_ai_remote_control::signaling::{ClientMsg, CloseReason, KeptTunnel, ServerMsg};
 use tokio::sync::{mpsc, watch};
+
+use crate::session_table::ConnExit;
 use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, info, warn};
 use tunnel_core::driver::{
@@ -344,6 +347,43 @@ impl TunnelClientHub {
     /// the operator that beats blocking until it reconnects.
     pub fn sink_now(&self) -> Option<mpsc::Sender<ClientMsg>> {
         self.inner.sink_tx.borrow().clone()
+    }
+
+    // ---- FR-158 P3b: the sessions this hub's flows keep as their client ----
+
+    /// A connection is up, its switch (`tunnel_sessions_survive_reattach`)
+    /// read once, before its hello. Returns the hello's claim for the
+    /// sessions this hub keeps as their client, each once, oldest first, at
+    /// most `room`.
+    pub(crate) fn begin_connection(&self, _survive: bool, _room: usize) -> Vec<KeptTunnel> {
+        Vec::new()
+    }
+
+    /// `rc:agent.tunnel_resume_window`, as the connection's read loop passes
+    /// it on ([`Self::intercept`]).
+    fn set_window(&self, _secs: u32) {}
+
+    /// `rc:tunnel.resumed` for `session_id`: whether it answers a claim this
+    /// hub made, so the frame is the hub's.
+    fn resumed(&self, _session_id: ObjectId) -> bool {
+        false
+    }
+
+    /// The connection ended by `exit`, as the org loop read it right after
+    /// the connection returned (`None`: one that skipped its arm).
+    pub(crate) fn connection_ended(&self, _exit: Option<ConnExit>) {}
+
+    /// The control socket dropped ([`SinkGuard`]): the quic-v1 session each
+    /// flow runs ends (FR-158 P1b). Returns how many ended, and how many the
+    /// hub keeps.
+    fn detach(&self) -> (usize, usize) {
+        (end_quic_v1_sessions(self), 0)
+    }
+
+    /// The number a kept session's sink reads as its epoch
+    /// ([`TunnelSignalingSink::epoch`]); 0 for a session the hub never kept.
+    fn kept_epoch(&self, _session_id: ObjectId) -> u64 {
+        0
     }
 
     /// Snapshot the registry as LocalAPI [`FlowInfo`]. Live throughput
@@ -747,6 +787,24 @@ impl TunnelClientHub {
                 // No matching nonce → fall through to the session_id routing
                 // (an `Error` can also carry a live `session_id`).
             }
+            // FR-158 P3b — the connection's window decides what this hub keeps
+            // at the next loss of its socket, as it decides what the exit's
+            // table keeps: both read it, so it passes on to the exit's arm.
+            ServerMsg::AgentTunnelResumeWindow { secs } => {
+                self.set_window(*secs);
+                return Some(msg);
+            }
+            // FR-158 P3b — the answer to a claim this hub made is the hub's.
+            // Any other passes on to the exit's arm, which answers for the
+            // sessions it holds and with `rc:tunnel.terminate` for one no
+            // half of this device holds.
+            ServerMsg::TunnelResumed { session_id } => {
+                return if self.resumed(*session_id) {
+                    None
+                } else {
+                    Some(msg)
+                };
+            }
             _ => {}
         }
 
@@ -797,14 +855,20 @@ impl Drop for SinkGuard {
         // FR-158 P1b (#4501): a quic-v1 session ends with the control socket it
         // runs on. Its demux entry goes, so its Source ends and its carrier
         // reads dead; the flow's next cycle waits for the new socket and opens
-        // its session there. A session kept would send its requests for new
-        // connections to no one. A session on another transport is outside
-        // FR-158 (its §8) and is left as it was.
-        let ended = end_quic_v1_sessions(&self.hub);
+        // its session there. A session on another transport is outside
+        // FR-158 (its §8) and is left as it was. P3b: one the hub keeps
+        // instead waits for its claim's answer, for the window at most.
+        let (ended, kept) = self.hub.detach();
         if ended > 0 {
             info!(
                 ended,
                 "control socket dropped: its quic-v1 tunnel sessions ended; their flows open new ones on the next socket"
+            );
+        }
+        if kept > 0 {
+            info!(
+                kept,
+                "control socket dropped: its quic-v1 tunnel sessions are kept until the server answers their claim, for the window at most (FR-158)"
             );
         }
     }
@@ -869,6 +933,11 @@ pub fn intercept_server_msg(hub: &TunnelClientHub, msg: ServerMsg) -> Option<Ser
 struct DaemonSink {
     tx: mpsc::Sender<ClientMsg>,
     nonce: String,
+    /// FR-158 P3b — the hub, which routes the sends of a session it keeps.
+    hub: TunnelClientHub,
+    /// The session this attempt opened, once `rc:tunnel.opened` names it: set
+    /// by the attempt's [`ChannelSource`].
+    session: Arc<OnceLock<ObjectId>>,
 }
 
 #[async_trait]
@@ -897,6 +966,14 @@ impl TunnelSignalingSink for DaemonSink {
             .await
             .map_err(|e| anyhow::anyhow!("daemon WS egress closed: {e}"))
     }
+
+    /// FR-158 P3b — moves each time the hub keeps this session through the
+    /// loss of its control socket; 0 while it never has.
+    fn epoch(&self) -> u64 {
+        self.session
+            .get()
+            .map_or(0, |session_id| self.hub.kept_epoch(*session_id))
+    }
 }
 
 /// The daemon's [`TunnelSignalingSource`]: a per-session mpsc fed by the hub's
@@ -914,6 +991,8 @@ impl TunnelSignalingSink for DaemonSink {
 struct ChannelSource {
     rx: mpsc::Receiver<ServerMsg>,
     live: Arc<FlowLive>,
+    /// FR-158 P3b — the attempt's session, shared with its [`DaemonSink`].
+    session: Arc<OnceLock<ObjectId>>,
 }
 
 #[async_trait]
@@ -928,6 +1007,7 @@ impl TunnelSignalingSource for ChannelSource {
         {
             *self.live.transport.lock().unwrap() = Some(transport.clone());
             *self.live.session_id.lock().unwrap() = Some(*session_id);
+            let _ = self.session.set(*session_id);
         }
         Some(msg)
     }
@@ -2133,13 +2213,18 @@ async fn drive_attempt(
         .insert(nonce.clone(), src_tx);
     *live.nonce.lock().unwrap() = Some(nonce.clone());
 
+    // FR-158 P3b — the sink names the session the source learns it opened.
+    let session = Arc::new(OnceLock::new());
     let sink: Arc<dyn TunnelSignalingSink> = Arc::new(DaemonSink {
         tx: sink_tx.clone(),
         nonce: nonce.clone(),
+        hub: hub.clone(),
+        session: Arc::clone(&session),
     });
     let source: Box<dyn TunnelSignalingSource> = Box::new(ChannelSource {
         rx: src_rx,
         live: live.clone(),
+        session,
     });
 
     info!(flow = %flow_id, %nonce, request, "flow: driving establish_tunnel_session (hello+open)");
@@ -2305,7 +2390,9 @@ pub(super) async fn probe_local_port(local: u16) -> std::result::Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_table::ExitKind;
     use roomler_ai_remote_control::signaling::CloseReason;
+    use roomler_ai_remote_control::signaling::KeptRole;
     use serde_json::json;
 
     fn oid(byte: u8) -> ObjectId {
@@ -2558,6 +2645,7 @@ mod tests {
         let mut source = ChannelSource {
             rx,
             live: live.clone(),
+            session: Arc::new(OnceLock::new()),
         };
         tx.send(ServerMsg::TunnelOpened {
             session_id: oid(9),
@@ -2844,7 +2932,11 @@ mod tests {
         );
         let (tx, rx) = mpsc::channel::<ServerMsg>(4);
         hub.inner.client_sessions.lock().unwrap().insert(oid(n), tx);
-        ChannelSource { rx, live }
+        ChannelSource {
+            rx,
+            live,
+            session: Arc::new(OnceLock::from(oid(n))),
+        }
     }
 
     /// FR-158 P1b (#4501): a quic-v1 session ends when the control socket it
@@ -2933,6 +3025,686 @@ mod tests {
             let open = tokio::time::timeout(Duration::from_millis(100), source.recv()).await;
             assert!(open.is_err(), "session {n}: its source stays open");
         }
+    }
+
+    // ---- FR-158 P3b: the client keeps its quic-v1 session --------------------
+
+    /// The window the cells' server announces.
+    const WINDOW: Duration = Duration::from_secs(60);
+
+    /// A connection: the hello's client claim (the switch read as `survive`),
+    /// its socket, and with `window` the server's 60 s window on it.
+    fn a_connection(
+        hub: &TunnelClientHub,
+        survive: bool,
+        window: bool,
+    ) -> (Vec<KeptTunnel>, Socket) {
+        let claim = hub.begin_connection(survive, crate::tunnel::kept::MAX_CLAIMS);
+        let socket = a_socket(hub);
+        if window {
+            announce(hub, 60);
+        }
+        (claim, socket)
+    }
+
+    /// The server announces a window of `secs` on the connection up now.
+    fn announce(hub: &TunnelClientHub, secs: u32) {
+        assert!(
+            hub.intercept(ServerMsg::AgentTunnelResumeWindow { secs })
+                .is_some(),
+            "the window passes on to the exit's arm"
+        );
+    }
+
+    /// A flow `fl-<n>` serving its quic-v1 session `oid(n)` over the socket up
+    /// now: its carrier is installed behind its listener. Its sink and source.
+    fn a_flow_serving(hub: &TunnelClientHub, n: u8) -> (Arc<DaemonSink>, ChannelSource) {
+        let source = a_flow_running(hub, n, TRANSPORT_QUIC_V1);
+        source.live.mark_listening();
+        let sink = Arc::new(DaemonSink {
+            tx: hub.sink_now().expect("a control socket is up"),
+            nonce: format!("fl-{n}.1"),
+            hub: hub.clone(),
+            session: Arc::clone(&source.session),
+        });
+        (sink, source)
+    }
+
+    /// Session `oid(n)` on quic-v1 becomes the flow's, as the re-upgrade arm of
+    /// `run_flow_cycle` leaves it: the candidate's demux entry, and the flow's
+    /// cells naming it. The candidate's source.
+    fn promote(hub: &TunnelClientHub, live: &FlowLive, n: u8) -> ChannelSource {
+        let (tx, rx) = mpsc::channel::<ServerMsg>(4);
+        hub.inner.client_sessions.lock().unwrap().insert(oid(n), tx);
+        *live.transport.lock().unwrap() = Some(TRANSPORT_QUIC_V1.to_string());
+        *live.session_id.lock().unwrap() = Some(oid(n));
+        ChannelSource {
+            rx,
+            live: Arc::new(FlowLive::default()),
+            session: Arc::new(OnceLock::from(oid(n))),
+        }
+    }
+
+    /// The hub routes the server's frames for session `oid(n)`: its demux
+    /// entry is in place.
+    fn routed(hub: &TunnelClientHub, n: u8) -> bool {
+        hub.inner
+            .client_sessions
+            .lock()
+            .unwrap()
+            .contains_key(&oid(n))
+    }
+
+    /// The session's source ends within 100 ms (its demux entry went),
+    /// whatever it still held.
+    async fn ended(source: &mut ChannelSource) -> bool {
+        let until = tokio::time::Instant::now() + Duration::from_millis(100);
+        loop {
+            match tokio::time::timeout_at(until, source.recv()).await {
+                Ok(None) => return true,
+                Ok(Some(_)) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// A forward request of session `oid(n)` for a new connection.
+    fn request(n: u8, flow_id: u32) -> ClientMsg {
+        ClientMsg::TcpForwardRequest {
+            session_id: oid(n),
+            flow_id,
+            dst_host: "db".into(),
+            dst_port: 5432,
+        }
+    }
+
+    /// The flow id of a forward request the daemon sent, which must be one.
+    fn flow_of(msg: Option<ClientMsg>) -> u32 {
+        match msg {
+            Some(ClientMsg::TcpForwardRequest { flow_id, .. }) => flow_id,
+            other => panic!("expected a forward request, got {other:?}"),
+        }
+    }
+
+    /// Session `oid(n)` claimed as its client.
+    fn client(n: u8) -> KeptTunnel {
+        KeptTunnel {
+            session_id: oid(n),
+            role: KeptRole::Client,
+        }
+    }
+
+    fn resumed(n: u8) -> ServerMsg {
+        ServerMsg::TunnelResumed { session_id: oid(n) }
+    }
+
+    /// The timers' turn: the clock is paused, so time moves only when told.
+    async fn timers() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A send of `sink`'s session, in a task of its own: it may wait.
+    fn sending(
+        sink: &Arc<DaemonSink>,
+        msg: ClientMsg,
+    ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+        let sink = Arc::clone(sink);
+        tokio::spawn(async move { sink.send(msg).await })
+    }
+
+    /// Session 1 kept through its socket's loss on a hub whose connection
+    /// read the switch on and holds the 60 s window. Its sink and source; no
+    /// socket is up.
+    fn one_kept(hub: &TunnelClientHub) -> (Arc<DaemonSink>, ChannelSource) {
+        let (_, socket) = a_connection(hub, true, true);
+        let kept = a_flow_serving(hub, 1);
+        drop(socket);
+        kept
+    }
+
+    /// FR-158 P3b (AC1, C1) — with the switch on and a window, the socket's
+    /// loss keeps the quic-v1 session a flow serves: its demux entry stays,
+    /// so its source stays open, and the next hello claims it. A session
+    /// still in setup ends as P1b ends it, and one on quic-derp-v1 is left as
+    /// it was and not claimed.
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_quic_session_keeps_its_demux_entry_when_its_socket_drops() {
+        let hub = TunnelClientHub::new("t".into());
+        let (_, socket) = a_connection(&hub, true, true);
+        let (_sink, mut serving) = a_flow_serving(&hub, 1);
+        let mut in_setup = a_flow_running(&hub, 2, TRANSPORT_QUIC_V1);
+        let mut derp = a_flow_running(&hub, 3, TRANSPORT_QUIC_DERP_V1);
+        derp.live.mark_listening();
+        drop(socket);
+        assert!(routed(&hub, 1), "the kept session keeps its demux entry");
+        assert!(!ended(&mut serving).await, "its source stays open");
+        assert!(
+            ended(&mut in_setup).await,
+            "a session still in setup ends as before"
+        );
+        assert!(
+            routed(&hub, 3) && !ended(&mut derp).await,
+            "a quic-derp-v1 session is left as it was"
+        );
+        let (claim, _socket) = a_connection(&hub, true, false);
+        assert_eq!(claim, vec![client(1)], "the kept session alone is claimed");
+    }
+
+    /// FR-158 P3b (AC1, C2) — a session that became its flow's as its socket
+    /// dropped is not kept: one still in setup at the loss ends with it, and
+    /// one whose open finished after the loss ends as it becomes the flow's
+    /// ([`end_if_its_socket_dropped`]), as P1b ends them both. In the same
+    /// loss the session a flow served is kept, and it alone is claimed.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_opened_as_its_socket_dropped_is_not_kept() {
+        let hub = TunnelClientHub::new("t".into());
+        let (_, socket) = a_connection(&hub, true, true);
+        let dropped = hub.sink_now().expect("the socket is up");
+        let (_sink, _serving) = a_flow_serving(&hub, 1);
+        let mut opening = a_flow_running(&hub, 2, TRANSPORT_QUIC_V1);
+        drop(socket);
+        assert!(
+            ended(&mut opening).await,
+            "a session in setup at the loss ends with it"
+        );
+        let mut late = a_flow_running(&hub, 3, TRANSPORT_QUIC_V1);
+        assert!(end_if_its_socket_dropped(&hub, &late.live, &dropped));
+        assert!(
+            ended(&mut late).await,
+            "an open that finished after the loss ends as it becomes the flow's"
+        );
+        let (claim, _socket) = a_connection(&hub, true, true);
+        assert_eq!(
+            claim,
+            vec![client(1)],
+            "the session that served alone is claimed"
+        );
+    }
+
+    /// FR-158 P3b (AC1, C3) — a re-upgrade promoted before the socket's loss
+    /// is the session its flow serves, so it is kept. One promoted after the
+    /// loss, from a candidate opened over the socket that dropped, ends as it
+    /// is promoted, as P1b ends it. The carriers they replaced drain as before,
+    /// neither kept nor ended by the loss.
+    #[tokio::test(start_paused = true)]
+    async fn a_promoted_session_on_a_kept_route_is_kept_or_ended_as_it_was_live() {
+        let hub = TunnelClientHub::new("t".into());
+        let (_, socket) = a_connection(&hub, true, true);
+        let dropped = hub.sink_now().expect("the socket is up");
+        let first = a_flow_running(&hub, 1, TRANSPORT_WEBRTC_DC_V1);
+        first.live.mark_listening();
+        let mut promoted = promote(&hub, &first.live, 5);
+        let second = a_flow_running(&hub, 2, TRANSPORT_WEBRTC_DC_V1);
+        second.live.mark_listening();
+        drop(socket);
+        assert!(
+            routed(&hub, 5) && !ended(&mut promoted).await,
+            "promoted before the loss: kept"
+        );
+        let mut late = promote(&hub, &second.live, 6);
+        assert!(
+            end_if_its_socket_dropped(&hub, &second.live, &dropped),
+            "promoted after the loss: it ends"
+        );
+        assert!(ended(&mut late).await);
+        assert!(
+            routed(&hub, 1) && routed(&hub, 2),
+            "the carriers they replaced drain as before"
+        );
+        let (claim, _socket) = a_connection(&hub, true, true);
+        assert_eq!(claim, vec![client(5)]);
+    }
+
+    /// FR-158 P3b (AC1, C4) — a kept session's sends follow the hub's socket.
+    /// A send waits while the session is away and while its claim is
+    /// unanswered, and goes out on the socket whose server answered the claim;
+    /// so does every send after the answer. The session's sink reads an epoch
+    /// that moves with each socket the session loses, and not with an answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_sessions_egress_follows_the_next_socket() {
+        let hub = TunnelClientHub::new("t".into());
+        let (_, first) = a_connection(&hub, true, true);
+        let (sink, _source) = a_flow_serving(&hub, 1);
+        assert_eq!(sink.epoch(), 0, "a session the hub never kept");
+        drop(first);
+        assert_eq!(sink.epoch(), 1, "kept through the loss of its socket");
+        let waited = sending(&sink, request(1, 1));
+        let (claim, mut second) = a_connection(&hub, true, true);
+        assert_eq!(claim, vec![client(1)]);
+        timers().await;
+        assert!(
+            second.rx.try_recv().is_err(),
+            "nothing goes out ahead of the claim's answer"
+        );
+        assert!(
+            hub.intercept(resumed(1)).is_none(),
+            "the answer is the hub's"
+        );
+        waited
+            .await
+            .unwrap()
+            .expect("the waiting send goes out once resumed");
+        sink.send(request(1, 2))
+            .await
+            .expect("a send after the answer goes out");
+        assert_eq!(flow_of(second.rx.try_recv().ok()), 1);
+        assert_eq!(flow_of(second.rx.try_recv().ok()), 2);
+        assert_eq!(sink.epoch(), 1, "the answer does not move it");
+
+        drop(second);
+        assert_eq!(sink.epoch(), 2, "a second loss moves it again");
+        let (claim, mut third) = a_connection(&hub, true, false);
+        assert_eq!(claim, vec![client(1)]);
+        assert!(hub.intercept(resumed(1)).is_none());
+        sink.send(request(1, 3)).await.expect("sent");
+        assert_eq!(flow_of(third.rx.try_recv().ok()), 3);
+    }
+
+    /// FR-158 P3b (AC3, C4) — a kept session's send waits while the session
+    /// is away and while its claim is unanswered, and nothing of it goes out
+    /// ahead of the answer. With no answer by the deadline its first loss set,
+    /// each waiting send fails and the session ends, with no socket up.
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_sessions_send_waits_until_resumed_and_fails_at_its_deadline() {
+        let hub = TunnelClientHub::new("t".into());
+        let (sink, mut source) = one_kept(&hub);
+        let away = sending(&sink, request(1, 1));
+        timers().await;
+        assert!(
+            !away.is_finished(),
+            "a send waits while its session is away"
+        );
+        let (_, mut second) = a_connection(&hub, true, true);
+        let claimed = sending(&sink, request(1, 2));
+        tokio::time::advance(WINDOW / 2).await;
+        timers().await;
+        assert!(
+            !away.is_finished() && !claimed.is_finished(),
+            "sends wait while the claim is unanswered"
+        );
+        assert!(
+            second.rx.try_recv().is_err(),
+            "nothing goes out ahead of the answer"
+        );
+        drop(second);
+        tokio::time::advance(WINDOW / 2).await;
+        timers().await;
+        for send in [away, claimed] {
+            assert!(
+                send.await.unwrap().is_err(),
+                "a waiting send fails at the session's deadline"
+            );
+        }
+        assert!(ended(&mut source).await, "the session ends at its deadline");
+    }
+
+    /// FR-158 P3b (AC3, C5) — a kept session whose claim no answer reaches
+    /// ends at its deadline with no control socket up: its demux entry goes,
+    /// so its source ends and its carrier reads dead, and the flow's next
+    /// cycle opens a new session on the next socket. The next hello does not
+    /// claim it.
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_session_ends_at_its_deadline_and_its_flow_reopens() {
+        let hub = TunnelClientHub::new("t".into());
+        let (_sink, mut source) = one_kept(&hub);
+        tokio::time::advance(WINDOW - Duration::from_secs(1)).await;
+        timers().await;
+        assert!(routed(&hub, 1), "kept until its deadline");
+        assert!(!ended(&mut source).await);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        timers().await;
+        assert!(!routed(&hub, 1), "its demux entry goes at its deadline");
+        assert!(
+            ended(&mut source).await,
+            "its source ends, so its carrier reads dead"
+        );
+        let (claim, _socket) = a_connection(&hub, true, true);
+        assert!(claim.is_empty(), "the next hello does not claim it");
+    }
+
+    /// FR-158 P3b (AC1) — every way the control socket ends
+    /// (`ConnExit::ALL`), as the org loop reads it once the connection
+    /// returns: a terminal exit ends every session the hub keeps, one an
+    /// earlier loss kept and this connection claimed included, and a
+    /// transient or net-change exit keeps them for their claim.
+    #[tokio::test(start_paused = true)]
+    async fn a_terminal_exit_ends_the_kept_client_sessions() {
+        for exit in ConnExit::ALL {
+            let hub = TunnelClientHub::new("t".into());
+            let (_earlier_sink, mut earlier) = one_kept(&hub);
+            hub.connection_ended(Some(ConnExit::ReadError));
+            let (_, socket) = a_connection(&hub, true, true);
+            let (_serving_sink, mut serving) = a_flow_serving(&hub, 2);
+            drop(socket);
+            hub.connection_ended(Some(exit));
+            let terminal = exit.kind() == ExitKind::Terminal;
+            for (n, source) in [(1u8, &mut earlier), (2u8, &mut serving)] {
+                assert_eq!(ended(source).await, terminal, "{exit:?}: session {n}");
+            }
+            let (claim, _socket) = a_connection(&hub, true, true);
+            let left = if terminal {
+                vec![]
+            } else {
+                vec![client(1), client(2)]
+            };
+            assert_eq!(claim, left, "{exit:?}");
+        }
+    }
+
+    /// FR-158 P3b (AC1) — a connection that returned without naming its exit
+    /// ends what its socket's loss kept, while a claim it made and saw
+    /// unanswered waits again with the deadline its first loss set (FR-138's
+    /// M3). A dial that never came up names none either, and ends nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_stranded_exit_ends_the_client_sessions_its_loss_kept() {
+        let hub = TunnelClientHub::new("t".into());
+        let (_earlier_sink, mut earlier) = one_kept(&hub);
+        hub.connection_ended(Some(ConnExit::ReadError));
+        let (claim, socket) = a_connection(&hub, true, true);
+        assert_eq!(claim, vec![client(1)]);
+        let (_serving_sink, mut serving) = a_flow_serving(&hub, 2);
+        drop(socket);
+        hub.connection_ended(None);
+        assert!(ended(&mut serving).await, "what its loss kept ends");
+        assert!(
+            !ended(&mut earlier).await,
+            "an unanswered claim waits again"
+        );
+        hub.connection_ended(None);
+        assert!(
+            !ended(&mut earlier).await,
+            "a dial that never came up ends nothing"
+        );
+        let (claim, _socket) = a_connection(&hub, true, false);
+        assert_eq!(claim, vec![client(1)]);
+        tokio::time::advance(WINDOW).await;
+        timers().await;
+        assert!(
+            ended(&mut earlier).await,
+            "it ends at the deadline its first loss set"
+        );
+    }
+
+    /// FR-158 P3b (AC2) — the hello claims every session the hub keeps, each
+    /// once, with role `client`, oldest first, after the exit's claim and
+    /// within 256 with it: the hub ends each session past its room itself.
+    #[tokio::test(start_paused = true)]
+    async fn the_hub_claims_its_kept_sessions_with_role_client() {
+        let hub = TunnelClientHub::new("t".into());
+        let (_, socket) = a_connection(&hub, true, true);
+        let mut kept: Vec<(u8, ChannelSource)> = [3u8, 1, 2]
+            .into_iter()
+            .map(|n| (n, a_flow_serving(&hub, n).1))
+            .collect();
+        drop(socket);
+        let claim = hub.begin_connection(true, 2);
+        assert_eq!(
+            claim,
+            vec![client(1), client(2)],
+            "each once, oldest first, as many as the room"
+        );
+        for (n, source) in &mut kept {
+            assert_eq!(
+                ended(source).await,
+                *n == 3,
+                "session {n}: past the room it ends"
+            );
+        }
+    }
+
+    /// FR-158 P3b (AC2) — `rc:tunnel.resumed` is the hub's for a session it
+    /// holds, whether it comes before the window or after it, and so is a
+    /// repeat of it. One for a session the hub does not hold, or holds no
+    /// longer, passes on to the exit's arm, which answers for the sessions it
+    /// holds and with `rc:tunnel.terminate` for one no half of the device
+    /// holds. A session resumed before the window is kept at the next loss
+    /// once the window came.
+    #[tokio::test(start_paused = true)]
+    async fn resumed_is_consumed_by_the_hub_only_for_a_session_it_holds() {
+        let hub = TunnelClientHub::new("t".into());
+        let (_, first) = a_connection(&hub, true, true);
+        let (_s1, _src1) = a_flow_serving(&hub, 1);
+        let (_s2, _src2) = a_flow_serving(&hub, 2);
+        drop(first);
+        let (claim, second) = a_connection(&hub, true, false);
+        assert_eq!(claim, vec![client(1), client(2)]);
+        assert!(
+            hub.intercept(resumed(1)).is_none(),
+            "before the window: the hub's"
+        );
+        announce(&hub, 60);
+        assert!(
+            hub.intercept(resumed(2)).is_none(),
+            "after the window: the hub's"
+        );
+        assert!(
+            hub.intercept(resumed(1)).is_none(),
+            "a repeat is the hub's too"
+        );
+        assert!(
+            hub.intercept(resumed(9)).is_some(),
+            "a session the hub does not hold passes on"
+        );
+        drop(second);
+        let (claim, _third) = a_connection(&hub, true, true);
+        assert_eq!(
+            claim,
+            vec![client(1), client(2)],
+            "resumed, then kept again at the next loss"
+        );
+        tokio::time::advance(WINDOW).await;
+        timers().await;
+        assert!(
+            hub.intercept(resumed(1)).is_some(),
+            "past its deadline the hub holds it no longer"
+        );
+    }
+
+    /// FR-158 P3b (D3) — at most 64 sends of a kept session wait for its
+    /// answer, as the server holds at most 64 forward requests a session:
+    /// past the cap a new open fails at once. Once the session is resumed the
+    /// 64 go out.
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_sessions_waiting_opens_are_capped() {
+        let hub = TunnelClientHub::new("t".into());
+        let (sink, _source) = one_kept(&hub);
+        let waiting: Vec<_> = (1..=64u32)
+            .map(|flow| sending(&sink, request(1, flow)))
+            .collect();
+        timers().await;
+        assert!(
+            waiting.iter().all(|w| !w.is_finished()),
+            "64 sends wait for the answer"
+        );
+        let past = tokio::time::timeout(Duration::from_secs(1), sink.send(request(1, 65))).await;
+        assert!(
+            matches!(past, Ok(Err(_))),
+            "past the cap a new open fails at once"
+        );
+        let (_, mut second) = a_connection(&hub, true, true);
+        assert!(hub.intercept(resumed(1)).is_none());
+        let mut flows = Vec::new();
+        for _ in 0..64 {
+            flows.push(flow_of(second.rx.recv().await));
+        }
+        for w in waiting {
+            w.await.unwrap().expect("sent once resumed");
+        }
+        flows.sort_unstable();
+        assert_eq!(flows, (1..=64).collect::<Vec<u32>>());
+    }
+
+    /// FR-158 P3b (AC6) — the hub keeps a session through its socket's loss
+    /// only when the connection read the switch on and its server announced a
+    /// window. With the switch off a window is ignored. With either missing,
+    /// or the window withdrawn (0), the loss ends the session as P1b ends it,
+    /// and the next hello claims nothing.
+    #[tokio::test(start_paused = true)]
+    async fn the_client_keeps_only_with_the_switch_on_and_a_window() {
+        let rows: [(bool, Vec<u32>); 5] = [
+            (true, vec![60]),
+            (true, vec![]),
+            (true, vec![60, 0]),
+            (false, vec![60]),
+            (false, vec![]),
+        ];
+        for (survive, windows) in rows {
+            let hub = TunnelClientHub::new("t".into());
+            let (_, socket) = a_connection(&hub, survive, false);
+            for secs in &windows {
+                announce(&hub, *secs);
+            }
+            let (_sink, mut source) = a_flow_serving(&hub, 1);
+            drop(socket);
+            let keeps = survive && windows.last().is_some_and(|secs| *secs > 0);
+            let row = format!("switch {survive}, windows {windows:?}");
+            assert_eq!(!ended(&mut source).await, keeps, "{row}");
+            let (claim, _socket) = a_connection(&hub, survive, false);
+            assert_eq!(claim.len(), usize::from(keeps), "{row}");
+        }
+    }
+
+    /// FR-158 P3b (M3) — a kept session's deadline is set once, at its loss:
+    /// a reconnect whose claim goes unanswered, with a window or without one,
+    /// and that reconnect's own loss do not move it.
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_sessions_deadline_is_set_once_and_survives_a_reconnect_without_a_window() {
+        for window in [false, true] {
+            let hub = TunnelClientHub::new("t".into());
+            let (_sink, mut source) = one_kept(&hub);
+            tokio::time::advance(Duration::from_secs(40)).await;
+            let (claim, second) = a_connection(&hub, true, window);
+            assert_eq!(claim, vec![client(1)], "window {window}");
+            tokio::time::advance(Duration::from_secs(10)).await;
+            drop(second);
+            tokio::time::advance(Duration::from_secs(9)).await;
+            timers().await;
+            assert!(routed(&hub, 1), "window {window}: kept until its deadline");
+            tokio::time::advance(Duration::from_secs(1)).await;
+            timers().await;
+            assert!(
+                ended(&mut source).await,
+                "window {window}: it ends at the deadline its first loss set"
+            );
+        }
+    }
+
+    /// FR-158 P3b (AC3) — every way out of the hub's kept sessions ends the
+    /// session (its demux entry goes, so its source ends and its carrier
+    /// reads dead), and none of them sends anything for it ahead of an
+    /// answer: its deadline, a terminal exit, a refused claim, an exit that
+    /// skipped its arm, a session whose source is gone, the claim past its
+    /// room, the switch read off, its flow's end, its flow removed, and its
+    /// carrier's own terminate while it is away.
+    #[tokio::test(start_paused = true)]
+    async fn every_way_out_of_the_clients_kept_table_ends_its_session() {
+        // Its deadline.
+        let hub = TunnelClientHub::new("t".into());
+        let (_sink, mut source) = one_kept(&hub);
+        assert!(routed(&hub, 1), "deadline: kept first");
+        tokio::time::advance(WINDOW).await;
+        timers().await;
+        assert!(ended(&mut source).await, "deadline");
+
+        // A terminal exit.
+        let hub = TunnelClientHub::new("t".into());
+        let (_sink, mut source) = one_kept(&hub);
+        assert!(routed(&hub, 1), "terminal: kept first");
+        hub.connection_ended(Some(ConnExit::Goodbye));
+        assert!(ended(&mut source).await, "terminal");
+
+        // A refused claim: the server's terminate reaches the session, whose
+        // dispatcher answers it; the answer goes out ahead of nothing.
+        let hub = TunnelClientHub::new("t".into());
+        let (sink, mut source) = one_kept(&hub);
+        let (_, mut socket) = a_connection(&hub, true, true);
+        let refusal = ServerMsg::TunnelTerminate {
+            session_id: oid(1),
+            reason: CloseReason::ServerTerminated,
+            close_connection: false,
+        };
+        assert!(
+            hub.intercept(refusal).is_none(),
+            "refused claim: the refusal reaches its session"
+        );
+        sink.send(ClientMsg::TunnelTerminate {
+            session_id: oid(1),
+            reason: CloseReason::ServerTerminated,
+        })
+        .await
+        .expect("refused claim: the dispatcher's answer is taken");
+        assert!(ended(&mut source).await, "refused claim");
+        assert!(socket.rx.try_recv().is_err(), "refused claim: nothing sent");
+
+        // An exit that skipped its arm.
+        let hub = TunnelClientHub::new("t".into());
+        let (_sink, mut source) = one_kept(&hub);
+        assert!(routed(&hub, 1), "stranded: kept first");
+        hub.connection_ended(None);
+        assert!(ended(&mut source).await, "stranded");
+
+        // A session whose source is gone: not claimed, and its entry goes.
+        let hub = TunnelClientHub::new("t".into());
+        let (_sink, source) = one_kept(&hub);
+        assert!(routed(&hub, 1), "corpse: kept first");
+        drop(source);
+        let (claim, _socket) = a_connection(&hub, true, true);
+        assert!(claim.is_empty() && !routed(&hub, 1), "corpse");
+
+        // The claim past its room.
+        let hub = TunnelClientHub::new("t".into());
+        let (_sink, mut source) = one_kept(&hub);
+        assert!(routed(&hub, 1), "room: kept first");
+        assert!(hub.begin_connection(true, 0).is_empty());
+        assert!(ended(&mut source).await, "room");
+
+        // The switch read off at the next connection.
+        let hub = TunnelClientHub::new("t".into());
+        let (_sink, mut source) = one_kept(&hub);
+        assert!(routed(&hub, 1), "switch off: kept first");
+        assert!(hub.begin_connection(false, 256).is_empty());
+        assert!(ended(&mut source).await, "switch off");
+
+        // Its flow's end: its carrier died.
+        let hub = TunnelClientHub::new("t".into());
+        let (_sink, mut source) = one_kept(&hub);
+        assert!(routed(&hub, 1), "flow's end: kept first");
+        end_session(&hub, &source.live);
+        assert!(ended(&mut source).await, "flow's end");
+        let (claim, _socket) = a_connection(&hub, true, true);
+        assert!(claim.is_empty(), "flow's end: not claimed");
+
+        // Its flow removed while the claim is unanswered: no terminate goes
+        // out ahead of the answer.
+        let hub = TunnelClientHub::new("t".into());
+        let (_sink, mut source) = one_kept(&hub);
+        let (_, mut socket) = a_connection(&hub, true, true);
+        assert!(routed(&hub, 1), "flow removed: kept first");
+        assert!(hub.kill_flow("fl-1"));
+        assert!(ended(&mut source).await, "flow removed");
+        assert!(
+            socket.rx.try_recv().is_err(),
+            "flow removed: nothing sent ahead of the answer"
+        );
+        drop(socket);
+        let (claim, _socket) = a_connection(&hub, true, true);
+        assert!(claim.is_empty(), "flow removed: not claimed");
+
+        // Its carrier's own terminate while it is away.
+        let hub = TunnelClientHub::new("t".into());
+        let (sink, mut source) = one_kept(&hub);
+        assert!(routed(&hub, 1), "carrier's terminate: kept first");
+        sink.send(ClientMsg::TunnelTerminate {
+            session_id: oid(1),
+            reason: CloseReason::IoError,
+        })
+        .await
+        .expect("carrier's terminate: taken");
+        assert!(ended(&mut source).await, "carrier's terminate");
+        let (claim, _socket) = a_connection(&hub, true, true);
+        assert!(claim.is_empty(), "carrier's terminate: not claimed");
     }
 
     // ---- #4639: a refusal that cannot heal, and the re-arm ------------------
