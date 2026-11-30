@@ -764,11 +764,28 @@ fn end_client_entry(
 /// today's path, R3's grace included. Nothing changes while this pod keeps no
 /// session.
 pub fn on_exit_teardown(state: &NetworkState, ctx: &AgentCtx) {
-    if state.tunnel_kept.is_empty() {
+    exit_teardown(
+        &state.tunnel_kept,
+        &state.tunnel_sessions_by_target_agent,
+        state,
+        ctx,
+    );
+}
+
+/// [`on_exit_teardown`] on the pod's kept entries and the devices' by-target
+/// sets, starting what it never waits for through `spawns`: the pod's state,
+/// or a unit cell's record of it.
+fn exit_teardown(
+    kept: &dashmap::DashMap<ObjectId, Kept>,
+    by_target: &dashmap::DashMap<ObjectId, HashSet<ObjectId>>,
+    spawns: &impl Spawns,
+    ctx: &AgentCtx,
+) {
+    if kept.is_empty() {
         return;
     }
     let agent = ctx.agent_id;
-    let Some((_, ids)) = state.tunnel_sessions_by_target_agent.remove(&agent) else {
+    let Some((_, ids)) = by_target.remove(&agent) else {
         return;
     };
     let now = now_ms();
@@ -779,7 +796,7 @@ pub fn on_exit_teardown(state: &NetworkState, ctx: &AgentCtx) {
     let mut detached = Vec::new();
     let mut today = Vec::new();
     for session_id in ids {
-        let Some(mut k) = state.tunnel_kept.get_mut(&session_id) else {
+        let Some(mut k) = kept.get_mut(&session_id) else {
             back.insert(session_id);
             continue;
         };
@@ -787,7 +804,7 @@ pub fn on_exit_teardown(state: &NetworkState, ctx: &AgentCtx) {
             let candidate = !k.live;
             drop(k);
             if candidate {
-                state.tunnel_kept.remove_if(&session_id, |_, k| !k.live);
+                kept.remove_if(&session_id, |_, k| !k.live);
             }
             back.insert(session_id);
             continue;
@@ -811,12 +828,9 @@ pub fn on_exit_teardown(state: &NetworkState, ctx: &AgentCtx) {
     // The entries go before the ids go back: today's path keeps an id whose
     // entry is still there.
     for (session_id, seq, expired) in today {
-        let removed = state
-            .tunnel_kept
-            .remove_if(&session_id, |_, k| k.exit.conn.as_deref() == Some(conn));
+        let removed = kept.remove_if(&session_id, |_, k| k.exit.conn.as_deref() == Some(conn));
         if removed.is_some() && !expired {
-            spawn_end(
-                state,
+            spawns.end(
                 session_id,
                 Fence::Decided {
                     seq,
@@ -832,24 +846,12 @@ pub fn on_exit_teardown(state: &NetworkState, ctx: &AgentCtx) {
         }
     }
     if !back.is_empty() {
-        state
-            .tunnel_sessions_by_target_agent
-            .entry(agent)
-            .or_default()
-            .extend(back);
+        by_target.entry(agent).or_default().extend(back);
     }
     for (session_id, seq, by, resume_by) in detached {
         info!(session = %session_id, resume_by_ms = resume_by, "tunnel session kept: its exit's control socket dropped");
-        spawn_detach(
-            state,
-            session_id,
-            HalfKey::Exit,
-            seq,
-            conn.to_string(),
-            now,
-            by,
-        );
-        arm_timer(state, session_id, seq, resume_by);
+        spawns.detach(session_id, HalfKey::Exit, seq, conn.to_string(), now, by);
+        spawns.timer(session_id, seq, resume_by);
     }
 }
 
@@ -1223,19 +1225,16 @@ pub fn hold_forward(
 
 /// The `PeerClose` audit of a kept session that ended while its client half
 /// was away.
-fn spawn_close_audit(state: &NetworkState, session_id: ObjectId, k: &Kept) {
-    spawn_audit(
-        state,
-        peer_close_event(
-            k.tenant_id,
-            session_id,
-            k.client.agent_id,
-            k.exit.agent_id,
-            k.owner_user_id,
-            k.client_version.clone(),
-            k.client_os,
-        ),
-    );
+fn spawn_close_audit(spawns: &impl Spawns, session_id: ObjectId, k: &Kept) {
+    spawns.audit(peer_close_event(
+        k.tenant_id,
+        session_id,
+        k.client.agent_id,
+        k.exit.agent_id,
+        k.owner_user_id,
+        k.client_version.clone(),
+        k.client_os,
+    ));
 }
 
 /// The `PeerClose` audit of a claimed client half that no connection's map
@@ -1323,6 +1322,66 @@ fn spawn_detach(
             }
         }
     });
+}
+
+/// What a teardown or an end starts and never waits for, each in a task of
+/// its own: a record's end or detach, an audit, and the timer for
+/// `resume_by`. The pod's state starts them; a unit cell records them.
+trait Spawns {
+    /// The record's end ([`spawn_end`]).
+    fn end(
+        &self,
+        session_id: ObjectId,
+        fence: Fence,
+        reason: Option<CloseReason>,
+        source: TunnelEndSource,
+    );
+    /// An audit event ([`spawn_audit`]).
+    fn audit(&self, event: TunnelAuditEvent);
+    /// The record's detach ([`spawn_detach`]).
+    fn detach(
+        &self,
+        session_id: ObjectId,
+        half: HalfKey,
+        seq: i64,
+        conn: String,
+        at_ms: i64,
+        by_ms: i64,
+    );
+    /// The pod's timer for `resume_by` ([`arm_timer`]).
+    fn timer(&self, session_id: ObjectId, seq: i64, resume_by_ms: i64);
+}
+
+impl Spawns for NetworkState {
+    fn end(
+        &self,
+        session_id: ObjectId,
+        fence: Fence,
+        reason: Option<CloseReason>,
+        source: TunnelEndSource,
+    ) {
+        spawn_end(self, session_id, fence, reason, source);
+    }
+
+    fn audit(&self, event: TunnelAuditEvent) {
+        spawn_audit(self, event);
+    }
+
+    fn detach(
+        &self,
+        session_id: ObjectId,
+        half: HalfKey,
+        seq: i64,
+        conn: String,
+        at_ms: i64,
+        by_ms: i64,
+    ) {
+        spawn_detach(self, session_id, half, seq, conn, at_ms, by_ms);
+    }
+
+    fn timer(&self, session_id: ObjectId, seq: i64, resume_by_ms: i64) {
+        arm_timer(self, session_id, seq, resume_by_ms);
+    }
 }
 
 /// A detach that matched nothing (§1.7's table): the session is over, or
@@ -3422,5 +3481,244 @@ mod tests {
         let made = claimed_entry(&kept, sid, true, || entry(None, None, true, 5)).map(|k| k.seq);
         assert_eq!(made, None, "gone after a whole commit: not made again");
         assert!(!kept.contains_key(&sid), "and the map is left as it is");
+    }
+
+    type KeptMap = dashmap::DashMap<ObjectId, Kept>;
+    type TargetSets = dashmap::DashMap<ObjectId, HashSet<ObjectId>>;
+
+    /// What a teardown started, in order, as a unit cell records it.
+    #[derive(Debug)]
+    enum Started {
+        End {
+            session_id: ObjectId,
+            fence: Fence,
+            source: TunnelEndSource,
+        },
+        Audit(Box<TunnelAuditEvent>),
+        Detach(ObjectId),
+        Timer(ObjectId),
+    }
+
+    /// A unit cell's record of what a teardown starts ([`Spawns`]).
+    #[derive(Default)]
+    struct Recorded(std::cell::RefCell<Vec<Started>>);
+
+    impl Spawns for Recorded {
+        fn end(
+            &self,
+            session_id: ObjectId,
+            fence: Fence,
+            _: Option<CloseReason>,
+            source: TunnelEndSource,
+        ) {
+            self.0.borrow_mut().push(Started::End {
+                session_id,
+                fence,
+                source,
+            });
+        }
+
+        fn audit(&self, event: TunnelAuditEvent) {
+            self.0.borrow_mut().push(Started::Audit(Box::new(event)));
+        }
+
+        fn detach(&self, session_id: ObjectId, _: HalfKey, _: i64, _: String, _: i64, _: i64) {
+            self.0.borrow_mut().push(Started::Detach(session_id));
+        }
+
+        fn timer(&self, session_id: ObjectId, _: i64, _: i64) {
+            self.0.borrow_mut().push(Started::Timer(session_id));
+        }
+    }
+
+    /// The ends a teardown started, each as (session, source).
+    fn ends_of(started: &[Started]) -> Vec<(ObjectId, TunnelEndSource)> {
+        started
+            .iter()
+            .filter_map(|s| match s {
+                Started::End {
+                    session_id, source, ..
+                } => Some((*session_id, *source)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The audits a teardown started.
+    fn audits_of(started: &[Started]) -> Vec<&TunnelAuditEvent> {
+        started
+            .iter()
+            .filter_map(|s| match s {
+                Started::Audit(a) => Some(a.as_ref()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The connection `conn-1` of an exit device at its teardown, as the
+    /// agent socket builds its context: no window, not ended by the server.
+    fn exit_conn() -> AgentCtx {
+        let (tx, _) = mpsc::channel(1);
+        ctx(tx, &roomler_core::ws::writer::WsSender::dropping(1, 1).0)
+    }
+
+    /// A live kept entry whose exit half `ctx`'s connection holds, at `seq`,
+    /// and whose client half is on `client` (none: away).
+    fn held_by(ctx: &AgentCtx, client: Option<&str>, seq: i64) -> Kept {
+        let mut k = entry(client, Some(ctx.conn_id.as_str()), true, seq);
+        k.exit.agent_id = ctx.agent_id;
+        k
+    }
+
+    /// The teardown of `ctx`'s connection on a pod that keeps `entries`, each
+    /// in its exit's by-target set: what it started, in order, and the ids
+    /// the exit's set holds after it.
+    fn teardown_of(
+        ctx: &AgentCtx,
+        entries: Vec<(ObjectId, Kept)>,
+    ) -> (Vec<Started>, HashSet<ObjectId>) {
+        let (kept, by_target) = (KeptMap::new(), TargetSets::new());
+        for (sid, k) in entries {
+            by_target.entry(k.exit.agent_id).or_default().insert(sid);
+            kept.insert(sid, k);
+        }
+        let spawns = Recorded::default();
+        exit_teardown(&kept, &by_target, &spawns, ctx);
+        let set = by_target
+            .get(&ctx.agent_id)
+            .map(|s| s.value().clone())
+            .unwrap_or_default();
+        (spawns.0.into_inner(), set)
+    }
+
+    /// #4706 — an exit's teardown with no window takes a kept session whose
+    /// client half is away out for today's path, which tells only an attached
+    /// client: the record ends (`drop`), and the close is audited here, once,
+    /// named as the session's other ends name it ([`finish_entry`]).
+    #[test]
+    fn an_exits_teardown_with_no_window_audits_the_close_of_a_session_whose_client_is_away() {
+        let ctx = exit_conn();
+        let sid = ObjectId::new();
+        let k = held_by(&ctx, None, 3);
+        let (client, tenant, owner) = (k.client.agent_id, k.tenant_id, k.owner_user_id);
+        let (started, set) = teardown_of(&ctx, vec![(sid, k)]);
+        assert!(set.contains(&sid), "its id goes back for today's path");
+        assert!(
+            matches!(
+                started.first(),
+                Some(Started::End {
+                    session_id,
+                    fence: Fence::Decided {
+                        seq: 3,
+                        half: Some((HalfKey::Exit, c)),
+                    },
+                    source: TunnelEndSource::Drop,
+                }) if *session_id == sid && c == "conn-1"
+            ),
+            "its record ends first, at the entry's number, on the exit half's connection: {started:?}"
+        );
+        let audits = audits_of(&started);
+        assert_eq!(audits.len(), 1, "the close is audited once: {started:?}");
+        let a = audits[0];
+        assert_eq!(a.kind, TunnelAuditKind::PeerClose, "{a:?}");
+        assert_eq!(
+            (a.tunnel_session_id, a.tenant_id, a.user_id),
+            (sid, tenant, owner),
+            "{a:?}"
+        );
+        assert_eq!(
+            (a.origin_agent_id, a.agent_id),
+            (Some(client), ctx.agent_id),
+            "the opener and the exit: {a:?}"
+        );
+    }
+
+    /// #4706 — after the server's end of an exit's connection, its teardown
+    /// ends a kept session whose client is away (`removed`) and audits its
+    /// close. A removal takes each entry it ends before the kick, out of the
+    /// exit's set, and audits that close there (`end_removed`, through
+    /// [`finish_entry`]), so the kick's teardown meets only what the removal
+    /// left: an entry past its budget or its read, or any entry of a
+    /// connection the server ended for another reason. Whichever takes the
+    /// entry audits the close, so each is audited once.
+    #[test]
+    fn after_the_servers_end_each_close_an_exits_teardown_meets_is_audited_once() {
+        let ctx = exit_conn();
+        ctx.server_ended.set();
+        let (kept, by_target) = (KeptMap::new(), TargetSets::new());
+        let (taken, left) = (ObjectId::new(), ObjectId::new());
+        for sid in [taken, left] {
+            kept.insert(sid, held_by(&ctx, None, 2));
+            by_target.entry(ctx.agent_id).or_default().insert(sid);
+        }
+        let spawns = Recorded::default();
+        // The removal takes `taken` and finishes it as `finish_entry` finishes
+        // an entry whose exit is attached and whose client is away: out of
+        // the exit's set, its close audited.
+        let (_, k) = kept.remove(&taken).expect("the removal's take");
+        unindex_session_target(&by_target, k.exit.agent_id, taken);
+        spawn_close_audit(&spawns, taken, &k);
+        // The kick's teardown.
+        exit_teardown(&kept, &by_target, &spawns, &ctx);
+        let started = spawns.0.into_inner();
+        assert_eq!(
+            ends_of(&started),
+            vec![(left, TunnelEndSource::Removed)],
+            "only what the removal left ends here: {started:?}"
+        );
+        for (sid, which) in [(taken, "the removal's"), (left, "the teardown's")] {
+            let closes = audits_of(&started)
+                .iter()
+                .filter(|a| a.tunnel_session_id == sid && a.kind == TunnelAuditKind::PeerClose)
+                .count();
+            assert_eq!(closes, 1, "{which} close is audited once: {started:?}");
+        }
+    }
+
+    /// #4706 — what an exit's teardown never audits: a session whose client
+    /// is attached (today's path tells it, and its own terminate audits the
+    /// close), one whose record's retention ran out while whole (nothing is
+    /// written: the record may be gone), and one it detaches for its window
+    /// (the session goes on).
+    #[test]
+    fn an_exits_teardown_audits_no_close_that_a_client_answers_or_that_does_not_end() {
+        let ctx = exit_conn();
+        let attached = ObjectId::new();
+        let (started, set) = teardown_of(
+            &ctx,
+            vec![(attached, held_by(&ctx, Some("client-conn"), 1))],
+        );
+        assert_eq!(
+            ends_of(&started),
+            vec![(attached, TunnelEndSource::Drop)],
+            "its client attached: the record ends: {started:?}"
+        );
+        assert!(
+            audits_of(&started).is_empty(),
+            "and its client's own terminate audits the close: {started:?}"
+        );
+        assert!(set.contains(&attached), "its id goes back for today's path");
+
+        let retained = ObjectId::new();
+        let mut k = held_by(&ctx, None, 1);
+        k.whole_until_ms = 0;
+        let (started, set) = teardown_of(&ctx, vec![(retained, k)]);
+        assert!(
+            started.is_empty(),
+            "past the record's retention, its client away: nothing is written: {started:?}"
+        );
+        assert!(set.contains(&retained), "its id goes back for today's path");
+
+        ctx.tunnel.window.set(60);
+        let waiting = ObjectId::new();
+        let (started, set) = teardown_of(&ctx, vec![(waiting, held_by(&ctx, None, 1))]);
+        assert!(
+            matches!(
+                started.as_slice(),
+                [Started::Detach(d), Started::Timer(t)] if *d == waiting && *t == waiting
+            ),
+            "with a window: detached and timed, nothing ended or audited: {started:?}"
+        );
+        assert!(!set.contains(&waiting), "its id stays out of the set");
     }
 }
