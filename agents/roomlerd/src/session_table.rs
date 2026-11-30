@@ -13,7 +13,8 @@
 //! with `rc:session.resumed` or `rc:terminate`.
 //!
 //! Which way a connection ends decides ([`ConnExit::kind`], spec §2.2): the
-//! thirteen exits that lost only the path keep what can be kept, and the five that
+//! thirteen exits that lost only the path, and the re-key's (FR-155 P3-2), keep
+//! what can be kept, and the five that
 //! ended the process, the machine or the device's standing close every peer,
 //! kept ones included. A refused token closes them too (`run`'s `AuthRejected`
 //! arm).
@@ -135,8 +136,9 @@ pub(crate) fn apply_resume_word(rpc: &mut Vec<String>, on: bool) {
     }
 }
 
-/// The eighteen ways a connection ends, one per arm of `connect_once` and
-/// `handle_server_msg` that used to call `close_all_peers` (spec §2.2).
+/// The nineteen ways a connection ends, one per arm of `connect_once` and
+/// `handle_server_msg`: the seventeen that used to call `close_all_peers`
+/// (spec §2.2), FR-22 P5b's hand-over, and FR-155 P3-2's re-key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ConnExit {
     /// A stop, an update, a restart.
@@ -178,6 +180,10 @@ pub(crate) enum ConnExit {
     /// FR-22 P5b's hand-over: the socket was silent after a network change,
     /// and a replacement that was already open took its place.
     Handover,
+    /// FR-155 P3-2 — the re-key's step 2: the look before the next
+    /// connection asks for new credentials. Q1 waited for no live work, and
+    /// what the connection held is kept as at a lost path.
+    Rekey,
 }
 
 /// What an exit means for the sessions the connection held.
@@ -194,7 +200,7 @@ pub(crate) enum ExitKind {
 }
 
 impl ConnExit {
-    pub(crate) const ALL: [ConnExit; 18] = [
+    pub(crate) const ALL: [ConnExit; 19] = [
         ConnExit::Shutdown,
         ConnExit::Sleep,
         ConnExit::ResumeFromSuspend,
@@ -213,6 +219,7 @@ impl ConnExit {
         ConnExit::Goodbye,
         ConnExit::KeyRotated,
         ConnExit::Handover,
+        ConnExit::Rekey,
     ];
 
     /// Spec §2.2 and §4.1. A resume from suspend stays terminal: after a nap
@@ -236,7 +243,8 @@ impl ConnExit {
             | ConnExit::PongReplyFailed
             | ConnExit::ServerClosed
             | ConnExit::ReadError
-            | ConnExit::PongRttDegraded => ExitKind::Transient,
+            | ConnExit::PongRttDegraded
+            | ConnExit::Rekey => ExitKind::Transient,
         }
     }
 
@@ -261,6 +269,7 @@ impl ConnExit {
             ConnExit::Goodbye => "goodbye",
             ConnExit::KeyRotated => "key_rotated",
             ConnExit::Handover => "handover",
+            ConnExit::Rekey => "rekey",
         }
     }
 
@@ -2354,7 +2363,7 @@ mod tests {
             .expect("connect_once and the end of its setup")
     }
 
-    // ─── The eighteen arms (spec §2.2) ─────────────────────────────────────
+    // ─── The nineteen arms (spec §2.2, FR-22 P5b's hand-over, FR-155 P3-2's re-key) ─
     //
     // Each runs the arm with the switch on and a 60 s window announced, two
     // live sessions in the table. Written first: at the pin every arm closes
@@ -2420,10 +2429,11 @@ mod tests {
         arm_goodbye_closes_every_peer: Goodbye => the_arm_closes_every_peer,
         arm_key_rotated_closes_every_peer: KeyRotated => the_arm_closes_every_peer,
         arm_handover_keeps_its_sessions: Handover => the_arm_keeps_every_session,
+        arm_rekey_keeps_its_sessions: Rekey => the_arm_keeps_every_session,
     }
 
     #[test]
-    fn thirteen_arms_keep_and_five_close() {
+    fn fourteen_arms_keep_and_five_close() {
         let terminal: Vec<ConnExit> = ConnExit::ALL
             .into_iter()
             .filter(|e| e.kind() == ExitKind::Terminal)
@@ -2453,7 +2463,7 @@ mod tests {
         );
         let labels: std::collections::HashSet<&str> =
             ConnExit::ALL.iter().map(|e| e.label()).collect();
-        assert_eq!(labels.len(), 18, "every exit has its own label");
+        assert_eq!(labels.len(), 19, "every exit has its own label");
     }
 
     /// Every arm of the connection ends through the table, under its own name,
@@ -2488,6 +2498,25 @@ mod tests {
             code.matches("close_all(\"token_refused\")").count(),
             1,
             "a refused token closes every peer, kept ones included"
+        );
+    }
+
+    /// FR-155 P3-2 — step 1 of the re-key runs only on an attempt that dials:
+    /// its condition names `handed`, so an attempt that starts on a hand-over's
+    /// socket (FR-22 P5b) takes no look, and starts at once on the token its
+    /// upgrade carried.
+    #[test]
+    fn an_attempt_on_a_handed_over_socket_takes_no_look() {
+        let code = signaling_code();
+        let call = code
+            .find("ctx.rekey.before_connect()")
+            .expect("step 1's call site");
+        let condition = &code[code[..call]
+            .rfind("ifctx.rekey.active()")
+            .expect("step 1's condition")..call];
+        assert!(
+            condition.starts_with("ifctx.rekey.active()&&handed.is_none(){"),
+            "step 1's condition names `handed`: {condition}"
         );
     }
 
@@ -3670,7 +3699,7 @@ mod tests {
     }
 
     /// FR-138 P2b (R3, A4, A5) — a delegated session the daemon will claim is
-    /// kept at each of the thirteen exits that keep, with a window, claimed by the
+    /// kept at each of the fourteen exits that keep, with a window, claimed by the
     /// next hello, and the worker is told once, with the window.
     #[tokio::test]
     async fn p2b_a_record_is_kept_at_every_transient_exit_and_the_worker_told_once() {
@@ -4604,7 +4633,7 @@ mod tests {
         }
     }
 
-    /// The daemon's own table at each of the eighteen arms: the switch on
+    /// The daemon's own table at each of the nineteen arms: the switch on
     /// with no window ends a connection exactly as the switch off does, the
     /// same closes, hook calls, lines (`torn down peers`, and no detach line),
     /// nothing kept and nothing queued for the server.
@@ -4832,7 +4861,7 @@ mod tests {
         }
     }
 
-    /// The delegation host (a supervised Mac), at each of the eighteen arms:
+    /// The delegation host (a supervised Mac), at each of the nineteen arms:
     /// with no window at the offer the daemon makes no record, so a server's
     /// end orders the worker nothing and the connection's end sends it no
     /// `Close`, as with the switch off.

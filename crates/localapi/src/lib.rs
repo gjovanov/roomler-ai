@@ -800,6 +800,31 @@ pub struct OrgStatus {
     /// readable expiry: "not reported", never "does not expire".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_expires_at: Option<i64>,
+    /// FR-155 P3 — where this enrollment's credentials stand against the
+    /// re-key root's daemon carries after a one-row conversion. Absent = "not
+    /// reported": a daemon older than P3-2, one that carries no re-key (any
+    /// daemon but a Mac's root daemon), or one that has not looked yet or
+    /// cannot read its record. Never read as `current`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<Credentials>,
+}
+
+/// FR-155 P3 — where one enrollment's credentials stand against the re-key
+/// root's daemon carries after a one-row conversion.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Credentials {
+    /// Nothing is left to do: no re-key is recorded for the enrollment, or
+    /// its new credentials are in root's file.
+    Current,
+    /// Recorded, or asked for, and not in root's file yet.
+    RekeyPending,
+    /// The server answered the request 401.
+    RekeyRefused,
+    /// A word this reader does not know: a newer daemon's. A daemon never
+    /// produces it.
+    #[serde(other)]
+    Unknown,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -8953,6 +8978,7 @@ mod tests {
             updates_ignored: 0,
             overlay_mode: String::new(),
             token_expires_at: None,
+            credentials: None,
         };
         assert_eq!(
             serde_json::to_string(&row).unwrap(),
@@ -8978,6 +9004,60 @@ mod tests {
         assert_eq!(serde_json::from_str::<NodeStatus>(&s).unwrap(), with);
         // Empty orgs is omitted entirely (old-CLI-identical wire).
         assert!(!serde_json::to_string(&st).unwrap().contains("orgs"));
+    }
+
+    /// FR-155 P3-2 (M15) — `OrgStatus.credentials` round-trips each word a
+    /// daemon sends; an older daemon's row, with no such key, reads as "not
+    /// reported", and "not reported" is never written.
+    #[test]
+    fn status_carries_each_enrollments_credentials_state() {
+        let row = OrgStatus {
+            label: "contoso".into(),
+            server_url: "https://contoso.invalid".into(),
+            tenant_id: None,
+            agent_id: None,
+            primary: false,
+            enabled: true,
+            connected: true,
+            terminal_error: None,
+            updates_ignored: 0,
+            overlay_mode: "off".into(),
+            token_expires_at: None,
+            credentials: None,
+        };
+        let text = serde_json::to_string(&row).unwrap();
+        assert!(!text.contains("credentials"), "never written: {text}");
+        let older = serde_json::from_str::<OrgStatus>(&text).unwrap();
+        assert_eq!(older.credentials, None, "an older daemon's row");
+        assert_eq!(older, row);
+        for (state, word) in [
+            (Credentials::Current, "current"),
+            (Credentials::RekeyPending, "rekey_pending"),
+            (Credentials::RekeyRefused, "rekey_refused"),
+        ] {
+            let with = OrgStatus {
+                credentials: Some(state),
+                ..row.clone()
+            };
+            let text = serde_json::to_string(&with).unwrap();
+            assert!(
+                text.contains(&format!(r#""credentials":"{word}""#)),
+                "{text}"
+            );
+            assert_eq!(serde_json::from_str::<OrgStatus>(&text).unwrap(), with);
+        }
+    }
+
+    /// FR-155 P3-2 — a `credentials` word a newer daemon sends, which this
+    /// reader does not know, reads as `Unknown`, and the rest of its row
+    /// still parses.
+    #[test]
+    fn a_credentials_word_this_release_does_not_know_reads_as_unknown() {
+        let newer = r#"{"label":"contoso","server_url":"https://contoso.invalid","primary":false,"enabled":true,"connected":true,"credentials":"rekey_later"}"#;
+        let row: OrgStatus = serde_json::from_str(newer).unwrap();
+        assert_eq!(row.credentials, Some(Credentials::Unknown));
+        assert_eq!(row.label, "contoso");
+        assert!(row.connected);
     }
 
     /// `privileged` is additive both ways, and independent of `mode`. An older

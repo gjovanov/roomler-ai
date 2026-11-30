@@ -765,6 +765,10 @@ pub struct OrgCtx {
     /// docs/testing.md, "How tests bind"). Nothing reads it from the
     /// environment, the config or the wire.
     rc_gather: Gather,
+    /// FR-155 P3-2 — this loop's re-key ([`crate::credential_rotation`]):
+    /// inert unless `run_cmd` gave it one ([`Self::with_rekey`]), which root's
+    /// daemon on a Mac does for each `[[orgs]]` loop.
+    pub rekey: crate::credential_rotation::Rekey,
 }
 
 impl OrgCtx {
@@ -783,6 +787,7 @@ impl OrgCtx {
             renewal_connected: Arc::new(tokio::sync::Notify::new()),
             flat_redial: crate::ws_connect::FlatRedial::from_config(),
             rc_gather: Gather::AllInterfaces,
+            rekey: Default::default(),
         }
     }
 
@@ -803,6 +808,7 @@ impl OrgCtx {
             renewal_connected: Arc::new(tokio::sync::Notify::new()),
             flat_redial: crate::ws_connect::FlatRedial::from_config(),
             rc_gather: Gather::AllInterfaces,
+            rekey: Default::default(),
         }
     }
 
@@ -834,6 +840,13 @@ impl OrgCtx {
     /// never calls it, so a daemon's sessions gather on every interface.
     pub fn with_rc_gather(mut self, gather: Gather) -> Self {
         self.rc_gather = gather;
+        self
+    }
+
+    /// FR-155 P3-2 — the re-key this loop carries (`run_cmd` passes root's
+    /// daemon's on a Mac; every other loop keeps the inert default).
+    pub fn with_rekey(mut self, rekey: crate::credential_rotation::Rekey) -> Self {
+        self.rekey = rekey;
         self
     }
 
@@ -1396,6 +1409,14 @@ pub async fn run(
         ctx.renewal,
         ctx.renewal_connected.clone(),
     )));
+    // FR-155 P3-2 — what this loop's re-key reads, where it carries one.
+    ctx.rekey.bind(crate::credential_rotation::Bound {
+        label: ctx.label.clone(),
+        slot: ctx.token.clone(),
+        tokens: remote_cfg.clone(),
+        rc_sessions,
+        horizon: ctx.renewal.horizon,
+    });
     // FR-103 — the previous attempt was a recovery's prompt retry (see the
     // `AuthRejected` arm): a second refusal in a row waits out the ladder.
     let mut recovered_last = false;
@@ -1437,6 +1458,28 @@ pub async fn run(
                 _ = serving_delegated(&mut hold, &mut side) => {},
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
+                        close_side(&mut side, ConnExit::Shutdown.label()).await;
+                        return Ok(());
+                    }
+                },
+            }
+        }
+
+        // FR-155 P3-2 — step 1 of the re-key, where this loop carries one: the
+        // look before each connect attempt that dials, with what the last
+        // connection kept served meanwhile. An attempt that starts on a
+        // hand-over's socket (FR-22 P5b) takes no look, so it keeps both of
+        // that socket's properties: it starts at once, and on the token its
+        // upgrade carried, which the offer checked against this loop's. Step 2
+        // ends that connection for the re-key once the look may ask. A permit
+        // that step 2 carries follows only a `Rekey` exit, after which
+        // `handed` is None, so no permit waits on an attempt with no look.
+        if ctx.rekey.active() && handed.is_none() {
+            tokio::select! {
+                () = serving_kept(ctx.rekey.before_connect(), &mut table, &mut side, &mut kill_rx, &mut idle_rx, &indicator) => {},
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        table.close_all(ConnExit::Shutdown.label()).await;
                         close_side(&mut side, ConnExit::Shutdown.label()).await;
                         return Ok(());
                     }
@@ -1673,6 +1716,11 @@ pub async fn run(
                         }
                     },
                 }
+            }
+            Err(ConnectError::Rekey) => {
+                // FR-155 P3-2 — the look at the loop's top runs next, then the
+                // dial: no ladder.
+                backoff = Duration::from_secs(1);
             }
             Err(ConnectError::ReplacedByNewer { message }) => {
                 let now = std::time::Instant::now();
@@ -1997,6 +2045,12 @@ enum ConnectError {
     /// takes the old socket's place.
     #[error("handed over to the replacement socket")]
     HandedOver(Box<crate::handover::Replacement>),
+    /// FR-155 P3-2 — step 2 of the re-key ended this connection, so that the
+    /// look before the next one asks for new credentials. The outer loop
+    /// dials again at once; what the connection held is kept as at a lost
+    /// path.
+    #[error("ended for the re-key; the look before the next connection asks")]
+    Rekey,
     #[error(transparent)]
     Transient(#[from] anyhow::Error),
 }
@@ -2463,6 +2517,10 @@ async fn connect_once(
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await; // Swallow the immediate first tick.
+    // FR-155 P3-2 — step 2 of the re-key, where this loop carries one: a poll
+    // while connected.
+    let rekey_poll = tokio::time::sleep(ctx.rekey.poll_every());
+    tokio::pin!(rekey_poll);
     let mut sys_sampler = crate::telemetry::SysSampler::new();
     // #3439 — session requests that came before the probe's first answer.
     let mut held = crate::held_requests::HeldRequests::default();
@@ -2975,6 +3033,28 @@ async fn connect_once(
                 let _stage = watchdog::enter(ctx.pump, "worker.news");
                 debug!("the worker said a word after the hello; the heartbeat announces it now");
                 heartbeat.reset_immediately();
+                watchdog::tick(ctx.pump);
+            }
+            // FR-155 P3-2 — step 2 of the re-key: once the loop's entry may ask
+            // and the one-row lock is free, this connection ends as at a lost
+            // path, and the look before the next one asks. This socket is
+            // closed before the request.
+            () = &mut rekey_poll, if ctx.rekey.active() => {
+                let _stage = watchdog::enter(ctx.pump, "rekey");
+                if ctx.rekey.reconnect_due().await {
+                    info!(
+                        org = %ctx.label,
+                        "re-key: ending this connection; the look before the next one asks for new credentials (FR-155 P3-2)"
+                    );
+                    peers.end_connection(ConnExit::Rekey).await;
+                    close_all_tunnel_peers(tunnel_peers, ConnExit::Rekey).await;
+                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                    let _ = send_frame(&mut ws, Message::Close(None)).await;
+                    return Err(ConnectError::Rekey);
+                }
+                rekey_poll
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + ctx.rekey.poll_every());
                 watchdog::tick(ctx.pump);
             }
             _ = heartbeat.tick() => {
@@ -7011,7 +7091,8 @@ fn tunnel_sweep_at(exit: ConnExit) -> TunnelSweep {
         | ConnExit::ReadError
         | ConnExit::PongRttDegraded
         | ConnExit::KeyRotated
-        | ConnExit::Handover => TunnelSweep::Together,
+        | ConnExit::Handover
+        | ConnExit::Rekey => TunnelSweep::Together,
     }
 }
 
