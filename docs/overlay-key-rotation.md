@@ -183,7 +183,7 @@ the grid can always show the device's current key.
 |---|---|---|---|
 | the **order** | `agents.key_rotation` (`KeyRotationRequest`, `models.rs:3496`) | the route, or the server itself for a retired key (P2: `trigger: key_retired`, the zero `requested_by`) or after an agent-token rotation (FR-155 P1d: `trigger: credential_rotation`) | what was asked, when, by whom — and `public_key_before`, the key held at that moment |
 | the **decision** | `key_rotation_audit` (`KeyRotationAuditEvent`, `models.rs:6090`; DAO `crates/services/src/dao/key_rotation_audit.rs`) | `place_order`, one call site, both arms, whoever placed the order (`trigger` names the server's) | `pushed` / `queued` / `denied: <reason>`. Records what the **server** decided — never what the device did. 90 d TTL, `(tenant_id, at)`, `(agent_id, at)` (`network/src/lib.rs:901-909`) |
-| the **claim** | `agents.key_rotation_report` (`KeyRotationReport`, `models.rs:3555`) | `rc:agent.key_rotated` ingest (`agent_socket.rs:188` → `agent_arms.rs:81-125`) | the device's account; `reported_at` is server-stamped, `detail` re-clamped on receipt |
+| the **claim** | `agents.key_rotation_report` (`KeyRotationReport`, `models.rs:3555`) | `rc:agent.key_rotated` ingest (`agent_socket.rs:245` → `agent_arms.rs:81-125`) | the device's account; `reported_at` is server-stamped, `detail` re-clamped on receipt |
 | the **proof** | `agents.overlay_identity` (`OverlayIdentity`, `models.rs:3586`) | the overlay join | the public key and epoch the device actually presented, and when |
 
 ⚠️ **Never fold them.** A later **refusal** for the same `request_id` is withheld
@@ -239,13 +239,13 @@ device never gets an order recorded — the route refuses it 409 up front. The s
 appears when a device was ordered while offline and then connected without the verb
 (or whose build lost its overlay surface); the socket logs *"overlay-key rotation not
 ordered — this device's agent predates rc:agent.key_rotate"* and leaves the order
-standing (`fleet/src/socket.rs:599-603`).
+standing (`fleet/src/socket.rs:603-607`).
 
 ## Reconcile on connect — and the three races it must not re-run
 
 At agent register, where `ConfigPush` reconciles, a standing order is pushed again
-if the hello advertises `key-rotate` (`crates/modules/fleet/src/socket.rs:500-516`,
-`:545-553`) — the offline case, through the same path as the online one, so it runs
+if the hello advertises `key-rotate` (`crates/modules/fleet/src/socket.rs:504-520`,
+`:549-557`) — the offline case, through the same path as the online one, so it runs
 on every connect rather than only when nobody is watching. Three field cycles on
 2026-08-30 each found a way for that to go wrong; each left a rule:
 
@@ -437,11 +437,11 @@ The server cannot see the device switch, so a switched-off device is still order
 | piece | where |
 |---|---|
 | capability verb `key-rotate` (equality match, `ALL` entry, wire string locked) | `crates/remote_control/src/models.rs:1070`, `:1282`, `:1313`, test `:9108`; advertised by any build with an overlay surface, `agents/roomlerd/src/encode/caps.rs:4969-4973` |
-| wire: `rc:agent.key_rotate` (order), `rc:agent.key_rotated` (report) | `crates/remote_control/src/signaling.rs:2885`, `:1061`; owner `network` (`:2045`, `modular-monolith.md`) |
+| wire: `rc:agent.key_rotate` (order), `rc:agent.key_rotated` (report) | `crates/remote_control/src/signaling.rs:2895`, `:1061`; owner `network` (`:2045`, `modular-monolith.md`) |
 | models: request · outcome · report · identity · audit event · `order_is_satisfied` · `should_redeliver` | `models.rs:3496`, `:3530`, `:3555`, `:3586`, `:6090`, `:11476`, `:11491` |
 | route, `decide()`, the 409 bodies, the audit call site | `crates/modules/network/src/routes/overlay_key.rs` |
-| reconcile-on-connect | `crates/modules/fleet/src/socket.rs:500-516`, `:581-602` |
-| report ingest | `crates/modules/network/src/agent_socket.rs:188` → `agent_arms.rs:81-125` |
+| reconcile-on-connect | `crates/modules/fleet/src/socket.rs:504-520`, `:585-606` |
+| report ingest | `crates/modules/network/src/agent_socket.rs:245` → `agent_arms.rs:81-125` |
 | identity stamp at the join | `crates/modules/network/src/overlay.rs:676-699`; `crates/services/src/dao/agent.rs:1281` |
 | the conditional report write | `crates/services/src/dao/agent.rs:1246-1276` |
 | state resolver + grid view | `crates/modules/fleet/src/agent.rs:1581-1742`, `:2898-2906` |
@@ -451,7 +451,7 @@ The server cannot see the device switch, so a switched-off device is still order
 | kill switch · epoch | `crates/agent-core/src/config.rs:1105-1110`, `:1903-1908`, `:2033-2035`; `config_surface.rs:1275-1282` |
 | UI: action, dialog, chip, store | `ui/src/components/admin/AgentsSection.vue:178`, `:1354-1381`, `:2197-2298`; `ui/src/stores/agents.ts:1350-1364` |
 | P2 models: ledger entry · reason · the switch · `trigger` · `order_in_flight` · their tests | `crates/remote_control/src/models.rs:3614`, `:3632`, `:4364`, `:3597`, `:11511`, `:11793`; the node and network fields `:7615`, `:7862` |
-| P2 wire: `key_retired` | `crates/remote_control/src/signaling.rs:496`, `:511`, test `:7572` |
+| P2 wire: `key_retired` | `crates/remote_control/src/signaling.rs:496`, `:511`, test `:7582` |
 | P2 join: the check · the refusal · the ledger write · detail · reason · the self-heal | `crates/modules/network/src/overlay.rs:381-423`, `:454-485`, `:835`, `:856`, `:905` |
 | P2 order path: `OrderedBy` · `place_order` · the switch route | `crates/modules/network/src/routes/overlay_key.rs:114`, `:156`, `:353`, `:383`; nest `crates/modules/network/src/lib.rs:590`, `:648` |
 | P2 DERP | `crates/modules/network/src/derp.rs:462`, `:603-639` |
