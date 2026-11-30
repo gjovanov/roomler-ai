@@ -98,6 +98,16 @@
 //! per person in [`LOG`]; a child that fails is its line, and the next person
 //! goes on. No record of it is kept: the next start of the daemon asks again.
 //!
+//! FR-155 P4 — at the same start, past the same gate and before that sweep
+//! ([`existing`]): on a converted Mac with no `rekey.json`, root's daemon
+//! writes one, once and under the one-row lock, with a `pending` entry for each
+//! moved enrollment root's records name: by a person's kept config, else by
+//! what root's kept file does not hold. Never root's primary enrollment, nor
+//! one root's kept file held. With neither kept file, a `--revert` begun, a
+//! file it cannot read or `ROOMLERD_CREDENTIAL_ROTATION=0`, it records
+//! nothing, and the next start looks again; with
+//! `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` it reads nothing.
+//!
 //! The planner, the refusals' lines and the spawn and bootstrap plans are pure,
 //! and every effect goes through [`Host`], whose effects name no path in a home:
 //! a person's take `(account, verb, stdin)`, root's a [`RootFile`]. So the
@@ -3008,7 +3018,10 @@ pub fn before_any_change(exit: crate::one_row_home::Exit) -> bool {
 ///
 /// FR-155 P3-4 — `rekey.json`, where the run wrote it, is removed before all
 /// of that, so every road out of the undo leaves none. Where the Mac then
-/// stays converted, its moved enrollments keep the credentials they had.
+/// stays converted, root's daemon records its moved enrollments again
+/// `CLEAN_RUN_THRESHOLD_SECS` after it starts on the one-row file (P4,
+/// [`existing`]), and `--revert` splices root's current credentials into each
+/// person's half (P2).
 async fn undo<H: Host>(host: &mut H, read: &Read, done: &Done) -> Vec<String> {
     let mut problems = Vec::new();
     // FR-155 P3-4 — `rekey.json` goes first, so no road out of the undo leaves
@@ -3017,8 +3030,10 @@ async fn undo<H: Host>(host: &mut H, read: &Read, done: &Done) -> Vec<String> {
     if done.wrote_rekey {
         match host.remove_root(RootFile::Rekey) {
             Ok(()) => host.say(&format!(
-                "{RECORDS}/{REKEY_NAME} is gone: root's daemon asks no new credentials for what \
-                 this run moved"
+                "{RECORDS}/{REKEY_NAME} is gone: where {ROOT_CONFIG} goes back, root's daemon \
+                 asks no new credentials for what this run moved; where the Mac stays one row, it \
+                 records them again {} s after it starts on the one-row file",
+                crate::config::CLEAN_RUN_THRESHOLD_SECS
             )),
             Err(e) => problems.push(format!("{RECORDS}/{REKEY_NAME}: {e:#}")),
         }
@@ -5277,12 +5292,33 @@ mod mac {
     /// supervisor by a root daemon that is not a worker: once it has run
     /// [`crate::config::CLEAN_RUN_THRESHOLD_SECS`], its reads on the blocking
     /// pool (an account lookup can be held up, #3853), then one child per
-    /// person. A stop of the daemon ends it at once, at any point; a child it
-    /// was waiting for ends by its own deadline ([`CHILD_DEADLINE`]).
-    pub(crate) async fn sweep_at_start(mut shutdown: tokio::sync::watch::Receiver<bool>) {
-        let after = Duration::from_secs(crate::config::CLEAN_RUN_THRESHOLD_SECS);
+    /// person. FR-155 P4 — past the same gate and before the sweep, one after
+    /// the other so their lines do not mix, the start's look for a Mac
+    /// converted by an earlier release ([`existing::at_start`]). It reads only
+    /// root's own tree and asks the account database nothing, so a sweep that
+    /// waits for that database never holds it up. `rotation` is
+    /// `ROOMLERD_CREDENTIAL_ROTATION` as root's daemon's loops read it, and
+    /// `ROOMLERD_ONE_ROW_REKEY_EXISTING` is read once, here. A stop of the
+    /// daemon ends both at once, at any point; a child it was waiting for ends
+    /// by its own deadline ([`CHILD_DEADLINE`]).
+    pub(crate) async fn sweep_at_start(
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        rotation: bool,
+    ) {
+        let gate = existing::gate();
+        let on = existing::Switches {
+            existing: tunnel_core::env::flag(existing::SWITCH, true),
+            rotation,
+        };
+        if !on.existing {
+            tracing::info!(
+                "ROOMLERD_ONE_ROW_REKEY_EXISTING is 0: root's daemon's start records no new \
+                 credentials for a Mac converted by an earlier release"
+            );
+        }
         let work = async {
-            tokio::time::sleep(after).await;
+            tokio::time::sleep_until(gate).await;
+            existing::at_start(&mut MacHost::for_daemon(), &OneRowFlock, on, gate).await;
             let read = tokio::task::spawn_blocking(|| {
                 let mut host = MacHost::for_daemon();
                 let planned = sweep_plan(&mut host);
