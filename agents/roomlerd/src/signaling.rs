@@ -769,7 +769,6 @@ pub struct OrgCtx {
     /// through [`Self::with_tunnel_keep`]. `None`, production's value, reads
     /// `tunnel_sessions_survive_reattach` from the environment once per
     /// connection: an in-process test cannot set the environment for one loop.
-    #[cfg_attr(not(test), allow(dead_code))]
     tunnel_keep: Option<bool>,
     /// FR-155 P3-2 — this loop's re-key ([`crate::credential_rotation`]):
     /// inert unless `run_cmd` gave it one ([`Self::with_rekey`]), which root's
@@ -1356,6 +1355,11 @@ pub async fn run(
     // #4719 — what this org parked in R3's stash ends with this loop, however
     // the loop ends: no connection of it comes back to reclaim it.
     let _parked = EndParkedQuicPeers(cfg.tenant_id.clone());
+    // FR-158 P3a — the quic-v1 sessions this org serves as their exit, kept
+    // through a control socket's loss for the server's window and claimed
+    // back by the next hello ([`crate::tunnel::kept`]). Lent to each
+    // connection like the maps above; what it holds ends with this loop.
+    let mut kept_quic_peers = KeptQuicPeers::new(tunnel_reap_tx.clone());
     // FR-138 P2a — this org's remote-control sessions, owned here and lent to
     // each connection, so a live one can outlive the socket it was built on.
     // Every return below closes it first.
@@ -1560,6 +1564,7 @@ pub async fn run(
             &mut setups,
             &mut tunnel_peers,
             &mut tunnel_quic_peers,
+            &mut kept_quic_peers,
             handed.take(),
         )
         .await;
@@ -1570,6 +1575,10 @@ pub async fn run(
             .ended(table.take_end().map(|(exit, at)| (exit.label(), at)));
         // FR-138 — an exit that skipped its arm (a `?`) strands no session.
         table.close_stranded().await;
+        // FR-158 P3a — nor a kept one: what it claimed and had not seen
+        // answered waits again with its own deadline, and with a window every
+        // peer it left ends here. With none, R3's park below runs as before.
+        kept_quic_peers.detach(&mut tunnel_quic_peers, None);
         // #4592 — nor a tunnel peer: what it left in the maps closes here, and
         // this dial does not wait for it.
         close_stranded_tunnel_peers(&mut tunnel_peers, &mut tunnel_quic_peers, &cfg.tenant_id)
@@ -2170,6 +2179,9 @@ async fn connect_once(
     // the WebRTC `tunnel_peers` map. Same lifecycle: live until
     // `TunnelTerminate` / WS disconnect.
     tunnel_quic_peers: &mut TunnelQuicPeers,
+    // FR-158 P3a — `run`'s kept table: this connection claims what it holds
+    // and hands it what it keeps.
+    kept_quic_peers: &mut KeptQuicPeers,
     // FR-22 P5b — the socket the last connection's hand-over left: this
     // connection starts on it. Its upgrade answered and the server accepted
     // the token it carried, so there is no dial, and what follows is the
@@ -2283,6 +2295,13 @@ async fn connect_once(
         delegation.host().is_some(),
     );
     let kept_sessions = peers.begin_connection(survive).await;
+    // FR-158 P3a — the tunnel switch, read once for this connection like the
+    // one above: with it on, the hello says `tunnel-resume` and claims the
+    // tunnel sessions this device kept as their exit.
+    let keep_tunnels = ctx
+        .tunnel_keep
+        .unwrap_or_else(tunnel_sessions_survive_enabled);
+    let kept_tunnel_ids = kept_quic_peers.begin_connection(keep_tunnels);
     // FR-22 Part 5 — this connection's server has said nothing about a
     // hand-over yet, which reads `off`. The hello says the verb where the
     // device's own key allows one (`control_ws_handover`), read once here
@@ -2303,8 +2322,8 @@ async fn connect_once(
         multi_org_tun: cfg.overlay_multi_org,
         is_primary: ctx.is_primary,
         survive,
-        // FR-158 P3a — the tunnel switch (read in the next commit).
-        tunnel_resume: false,
+        // FR-158 P3a — `tunnel-resume`, exactly while the switch is on.
+        tunnel_resume: keep_tunnels,
         handover: handover_word,
         // FR-157 P1 (D1) — a Mac's daemon says the screen-worker word on every
         // loop, the worker none, and no other platform one.
@@ -2351,9 +2370,18 @@ async fn connect_once(
         // FR-138 — the sessions kept through the last socket's loss, claimed
         // back. Empty unless the switch is on and a window was announced.
         kept_sessions,
-        // FR-158 P2: this build keeps no tunnel session across a socket's
-        // loss (that is P3), so it claims none.
-        kept_tunnels: Vec::new(),
+        // FR-158 P3a — the tunnel sessions this device kept as their exit
+        // through the last socket's loss, claimed back: each once, oldest
+        // first, at most 256. Empty unless the switch is on.
+        kept_tunnels: kept_tunnel_ids
+            .into_iter()
+            .map(
+                |session_id| roomler_ai_remote_control::signaling::KeptTunnel {
+                    session_id,
+                    role: roomler_ai_remote_control::signaling::KeptRole::Exit,
+                },
+            )
+            .collect(),
     };
     // FR-138 P2a-2 (L8) — the send can take `WS_SEND_TIMEOUT`, and what the
     // last connection kept is served meanwhile: its deadlines, its ends.
@@ -2531,7 +2559,14 @@ async fn connect_once(
     // The tunnel peers' two maps are `run`'s (#4592), empty at this point.
     // R3 — reclaim any QUIC peers stashed by a prior session's TRANSIENT exit
     // (empty unless `tunnel_peers_survive_reattach` is on ⇒ pre-R3 identical).
-    for (sid, peer) in reclaim_survived_quic_peers(&cfg.tenant_id) {
+    // FR-158 P3a — and what the hello claimed from the kept table, in the map
+    // before the first frame, so a forward for a claimed session finds its
+    // peer before the server's answer as after it (empty unless the switch
+    // is on).
+    for (sid, peer) in reclaim_survived_quic_peers(&cfg.tenant_id)
+        .into_iter()
+        .chain(kept_quic_peers.adopt())
+    {
         hold_tunnel_quic_peer(tunnel_quic_peers, sid, peer);
     }
     // #1761 — the TURN-relayed QUIC setups this connection has in flight,
@@ -2646,6 +2681,9 @@ async fn connect_once(
                     peers.end_connection(ConnExit::Shutdown).await;
                     close_side(side, ConnExit::Shutdown.label()).await;
                     close_all_tunnel_peers(tunnel_peers, ConnExit::Shutdown).await;
+                    // FR-158 P3a — and never keep them: what the kept table
+                    // holds ends, its claims out of the map first.
+                    kept_quic_peers.end_all(tunnel_quic_peers, ConnExit::Shutdown);
                     // Terminal: a daemon shutdown must tear peers down, never
                     // stash them (the process is going away).
                     close_all_tunnel_quic_peers(tunnel_quic_peers).await;
@@ -2682,7 +2720,13 @@ async fn connect_once(
                 // shortest sleeps.
                 setups.clear();
                 close_all_tunnel_peers(tunnel_peers, ConnExit::Sleep).await;
-                park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                park_survived_quic_peers(
+                    tunnel_quic_peers,
+                    kept_quic_peers,
+                    &cfg.tenant_id,
+                    ConnExit::Sleep,
+                )
+                .await;
                 let _ = send_frame(&mut ws, Message::Close(None)).await;
                 return Ok(());
             }
@@ -2744,7 +2788,13 @@ async fn connect_once(
                     // whose consent came in the nap's last 30 s.
                     setups.clear();
                     close_all_tunnel_peers(tunnel_peers, ConnExit::ResumeFromSuspend).await;
-                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                    park_survived_quic_peers(
+                        tunnel_quic_peers,
+                        kept_quic_peers,
+                        &cfg.tenant_id,
+                        ConnExit::ResumeFromSuspend,
+                    )
+                    .await;
                     return Err(ConnectError::Transient(anyhow::Error::new(AgentDidNotRun(
                         format!(
                             "resume-from-suspend (napped ~{} s)",
@@ -2792,7 +2842,13 @@ async fn connect_once(
                     }
                     close_all_tunnel_peers(tunnel_peers, ConnExit::after_rx_deadline(paused))
                         .await;
-                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                    park_survived_quic_peers(
+                        tunnel_quic_peers,
+                        kept_quic_peers,
+                        &cfg.tenant_id,
+                        ConnExit::after_rx_deadline(paused),
+                    )
+                    .await;
                     let why = format!("ws rx deadline: no inbound frames for {} s", silent.as_secs());
                     return Err(ConnectError::Transient(match paused {
                         Some(paused) => anyhow::Error::new(AgentDidNotRun(format!(
@@ -2826,7 +2882,13 @@ async fn connect_once(
                             peers.end_connection(ConnExit::NetChangeProbe).await;
                             close_all_tunnel_peers(tunnel_peers, ConnExit::NetChangeProbe)
                                 .await;
-                            park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                            park_survived_quic_peers(
+                                tunnel_quic_peers,
+                                kept_quic_peers,
+                                &cfg.tenant_id,
+                                ConnExit::NetChangeProbe,
+                            )
+                            .await;
                             return Err(ConnectError::Transient(anyhow::anyhow!(
                                 "net-change probe: {} windows of {} s unanswered after a \
                                  Major network change",
@@ -2847,7 +2909,13 @@ async fn connect_once(
                             peers.end_connection(ConnExit::NetChangeReprobe).await;
                             close_all_tunnel_peers(tunnel_peers, ConnExit::NetChangeReprobe)
                                 .await;
-                            park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                            park_survived_quic_peers(
+                                tunnel_quic_peers,
+                                kept_quic_peers,
+                                &cfg.tenant_id,
+                                ConnExit::NetChangeReprobe,
+                            )
+                            .await;
                             return Err(ConnectError::Transient(e.context("net-change re-probe")));
                         }
                         netchange_probe = Some((std::time::Instant::now(), misses));
@@ -2885,7 +2953,13 @@ async fn connect_once(
                                     ConnExit::KeepaliveUnanswered,
                                 )
                                 .await;
-                                park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                                park_survived_quic_peers(
+                                    tunnel_quic_peers,
+                                    kept_quic_peers,
+                                    &cfg.tenant_id,
+                                    ConnExit::KeepaliveUnanswered,
+                                )
+                                .await;
                                 return Err(ConnectError::Transient(anyhow::anyhow!(
                                     "control WS degraded: keepalive ping unanswered for {} s \
                                      ({} strikes) — cycling to a fresh connection",
@@ -2907,7 +2981,13 @@ async fn connect_once(
                         peers.end_connection(ConnExit::KeepaliveSendFailed).await;
                         close_all_tunnel_peers(tunnel_peers, ConnExit::KeepaliveSendFailed)
                             .await;
-                        park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                        park_survived_quic_peers(
+                            tunnel_quic_peers,
+                            kept_quic_peers,
+                            &cfg.tenant_id,
+                            ConnExit::KeepaliveSendFailed,
+                        )
+                        .await;
                         return Err(ConnectError::Transient(e.context("ws ping")));
                     }
                     outstanding_ping = Some(std::time::Instant::now());
@@ -2951,7 +3031,13 @@ async fn connect_once(
                         peers.end_connection(ConnExit::NetChangePingFailed).await;
                         close_all_tunnel_peers(tunnel_peers, ConnExit::NetChangePingFailed)
                             .await;
-                        park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                        park_survived_quic_peers(
+                            tunnel_quic_peers,
+                            kept_quic_peers,
+                            &cfg.tenant_id,
+                            ConnExit::NetChangePingFailed,
+                        )
+                        .await;
                         return Err(ConnectError::Transient(e.context("net-change probe ping")));
                     }
                     if outstanding_ping.is_none() {
@@ -3024,7 +3110,13 @@ async fn connect_once(
                 let next = ctx.handover.took(offer, ws);
                 peers.end_connection(ConnExit::Handover).await;
                 close_all_tunnel_peers(tunnel_peers, ConnExit::Handover).await;
-                park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                park_survived_quic_peers(
+                    tunnel_quic_peers,
+                    kept_quic_peers,
+                    &cfg.tenant_id,
+                    ConnExit::Handover,
+                )
+                .await;
                 return Err(ConnectError::HandedOver(Box::new(next)));
             }
             // #3439 — the answer in force moved: the probe's first answer, which
@@ -3046,6 +3138,7 @@ async fn connect_once(
                             setups,
                             tunnel_peers,
                             tunnel_quic_peers,
+                            kept_quic_peers,
                             &outbound_tx,
                             tunnel_reap_tx,
                             &mut pending_quic_setups,
@@ -3085,6 +3178,7 @@ async fn connect_once(
                         setups,
                         tunnel_peers,
                         tunnel_quic_peers,
+                        kept_quic_peers,
                         &outbound_tx,
                         tunnel_reap_tx,
                         &mut pending_quic_setups,
@@ -3134,7 +3228,13 @@ async fn connect_once(
                     );
                     peers.end_connection(ConnExit::Rekey).await;
                     close_all_tunnel_peers(tunnel_peers, ConnExit::Rekey).await;
-                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                    park_survived_quic_peers(
+                        tunnel_quic_peers,
+                        kept_quic_peers,
+                        &cfg.tenant_id,
+                        ConnExit::Rekey,
+                    )
+                    .await;
                     let _ = send_frame(&mut ws, Message::Close(None)).await;
                     return Err(ConnectError::Rekey);
                 }
@@ -3239,7 +3339,13 @@ async fn connect_once(
                     warn!(%e, "heartbeat send failed — will reconnect");
                     peers.end_connection(ConnExit::HeartbeatSendFailed).await;
                     close_all_tunnel_peers(tunnel_peers, ConnExit::HeartbeatSendFailed).await;
-                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                    park_survived_quic_peers(
+                        tunnel_quic_peers,
+                        kept_quic_peers,
+                        &cfg.tenant_id,
+                        ConnExit::HeartbeatSendFailed,
+                    )
+                    .await;
                     return Err(ConnectError::Transient(session_ended(
                         "heartbeat send",
                         e,
@@ -3312,7 +3418,13 @@ async fn connect_once(
                     warn!(%e, "failed to flush peer-originated message — will reconnect");
                     peers.end_connection(ConnExit::OutboundFlushFailed).await;
                     close_all_tunnel_peers(tunnel_peers, ConnExit::OutboundFlushFailed).await;
-                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                    park_survived_quic_peers(
+                        tunnel_quic_peers,
+                        kept_quic_peers,
+                        &cfg.tenant_id,
+                        ConnExit::OutboundFlushFailed,
+                    )
+                    .await;
                     return Err(ConnectError::Transient(e.context("outbound flush")));
                 }
                 watchdog::tick(ctx.pump);
@@ -3556,6 +3668,17 @@ async fn connect_once(
                 // DCs' EOF, then `Closed`), and a parked QUIC peer's report
                 // can arrive after the reclaim already ended it.
                 let sid = reap.session_id;
+                // FR-158 P3a — a claim still waiting for its answer leaves
+                // the kept table with its peer. A kept deadline's report for
+                // a claim settled, ended or replaced meanwhile is stale.
+                if !kept_quic_peers.reaped(
+                    sid,
+                    reap.signal == crate::tunnel::reap::ReapSignal::KeptDeadline,
+                    tunnel_quic_peers,
+                ) {
+                    debug!(session_id = %sid, signal = %reap.signal, "tunnel reap: a kept deadline for a session no longer kept (FR-158)");
+                    continue;
+                }
                 let Some(held) = take_reaped_tunnel_peer(sid, tunnel_peers, tunnel_quic_peers) else {
                     debug!(session_id = %sid, signal = %reap.signal, "tunnel reap for a session no map holds — already gone");
                     continue;
@@ -3746,6 +3869,7 @@ async fn connect_once(
                     setups,
                     tunnel_peers,
                     tunnel_quic_peers,
+                    kept_quic_peers,
                     &outbound_tx,
                     tunnel_reap_tx,
                     &mut pending_quic_setups,
@@ -3838,6 +3962,7 @@ async fn connect_once(
                                 setups,
                                 tunnel_peers,
                                 tunnel_quic_peers,
+                                kept_quic_peers,
                                 &outbound_tx,
                                 tunnel_reap_tx,
                                 &mut pending_quic_setups,
@@ -3901,7 +4026,13 @@ async fn connect_once(
                         warn!(%e, "pong reply failed — will reconnect");
                         peers.end_connection(ConnExit::PongReplyFailed).await;
                         close_all_tunnel_peers(tunnel_peers, ConnExit::PongReplyFailed).await;
-                        park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                        park_survived_quic_peers(
+                            tunnel_quic_peers,
+                            kept_quic_peers,
+                            &cfg.tenant_id,
+                            ConnExit::PongReplyFailed,
+                        )
+                        .await;
                         return Err(ConnectError::Transient(e.context("ws pong")));
                     }
                     watchdog::tick(ctx.pump);
@@ -3911,7 +4042,13 @@ async fn connect_once(
                     info!("ws closed by peer");
                     peers.end_connection(ConnExit::ServerClosed).await;
                     close_all_tunnel_peers(tunnel_peers, ConnExit::ServerClosed).await;
-                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                    park_survived_quic_peers(
+                        tunnel_quic_peers,
+                        kept_quic_peers,
+                        &cfg.tenant_id,
+                        ConnExit::ServerClosed,
+                    )
+                    .await;
                     return Ok(());
                 }
                 Some(Err(e)) => {
@@ -3920,7 +4057,13 @@ async fn connect_once(
                     let _stage = watchdog::enter(ctx.pump, "ws.error");
                     peers.end_connection(ConnExit::ReadError).await;
                     close_all_tunnel_peers(tunnel_peers, ConnExit::ReadError).await;
-                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                    park_survived_quic_peers(
+                        tunnel_quic_peers,
+                        kept_quic_peers,
+                        &cfg.tenant_id,
+                        ConnExit::ReadError,
+                    )
+                    .await;
                     return Err(ConnectError::Transient(session_ended(
                         "ws read",
                         anyhow::Error::new(e),
@@ -3964,7 +4107,13 @@ async fn connect_once(
                                         ConnExit::PongRttDegraded,
                                     )
                                     .await;
-                                    park_survived_quic_peers(tunnel_quic_peers, &cfg.tenant_id).await;
+                                    park_survived_quic_peers(
+                                        tunnel_quic_peers,
+                                        kept_quic_peers,
+                                        &cfg.tenant_id,
+                                        ConnExit::PongRttDegraded,
+                                    )
+                                    .await;
                                     return Err(ConnectError::Transient(anyhow::anyhow!(
                                         "control WS degraded: pong rtt {} s ({} consecutive over \
                                          the {} s bound) — cycling to a fresh connection",
@@ -4354,6 +4503,9 @@ async fn handle_server_msg(
         bson::oid::ObjectId,
         Arc<crate::tunnel::quic_peer::AgentQuicPeer>,
     >,
+    // FR-158 P3a — `run`'s kept table: the window and the answer to a claim
+    // land here, and a terminal arm ends what it holds.
+    kept_quic_peers: &mut KeptQuicPeers,
     outbound_tx: &mpsc::Sender<ClientMsg>,
     // #1754 — handed (cloned) to every tunnel peer built here, so it can
     // report its client gone to the reap arm.
@@ -5841,6 +5993,8 @@ async fn handle_server_msg(
             }
             peers.end_connection(ConnExit::Goodbye).await;
             close_all_tunnel_peers(tunnel_peers, ConnExit::Goodbye).await;
+            // FR-158 P3a — a goodbye keeps no tunnel session either.
+            kept_quic_peers.end_all(tunnel_quic_peers, ConnExit::Goodbye);
             close_all_tunnel_quic_peers(tunnel_quic_peers).await;
             // #4690 — a goodbye that removes this device ends its standing:
             // every session ends, and every setup goes with it. A connection
@@ -5873,6 +6027,23 @@ async fn handle_server_msg(
         // to; 0 withdraws it. The table caps it at two minutes.
         ServerMsg::AgentResumeWindow { secs } => {
             peers.set_window(secs);
+        }
+        // FR-158 P3a — how long this device may keep the quic-v1 tunnel
+        // sessions it serves as their exit through the loss of its control
+        // socket; 0 withdraws it. Ignored with the switch off; the table caps
+        // it at two minutes.
+        ServerMsg::AgentTunnelResumeWindow { secs } => {
+            kept_quic_peers.set_window(secs);
+        }
+        // FR-158 P3a — the server accepted a tunnel claim: the session goes
+        // on under its own id. One this device no longer holds is answered
+        // with `rc:tunnel.terminate`.
+        ServerMsg::TunnelResumed { session_id } => {
+            if let Some(answer) =
+                answer_tunnel_resumed(kept_quic_peers, tunnel_quic_peers, session_id)
+            {
+                let _ = outbound_tx.send(answer).await;
+            }
         }
         // FR-22 Part 5 — how far this connection's server accepts a hand-over
         // of the control socket. A server that says nothing reads `off`, and
@@ -6320,8 +6491,15 @@ async fn handle_server_msg(
             if let Some(peer) = tunnel_peers.remove(&session_id) {
                 close_within_budget(peer.close(), session_id, "tunnel_terminate").await;
             }
-            // The session may instead be on the QUIC data plane.
-            terminate_quic_session(tunnel_quic_peers, tenant_id, session_id, close_connection);
+            // The session may instead be on the QUIC data plane, a claimed
+            // one among them (FR-158 P3a).
+            terminate_tunnel_quic_session(
+                tunnel_quic_peers,
+                kept_quic_peers,
+                tenant_id,
+                session_id,
+                close_connection,
+            );
         }
 
         // S1a — operator-triggered forced self-update from the web UI.
@@ -7069,6 +7247,8 @@ async fn handle_server_msg(
             // silence-detect instead of a clean close.
             peers.end_connection(ConnExit::KeyRotated).await;
             close_all_tunnel_peers(tunnel_peers, ConnExit::KeyRotated).await;
+            // FR-158 P3a — nor does a key rotation.
+            kept_quic_peers.end_all(tunnel_quic_peers, ConnExit::KeyRotated);
             close_all_tunnel_quic_peers(tunnel_quic_peers).await;
             // #4690 — the setups are left to the sweep after this
             // connection (`run`). This teardown closes every remote-control
@@ -7335,7 +7515,7 @@ async fn close_stranded_tunnel_peers<P: TunnelPeerClose>(
         "a connection ended without its exit arm; closing the tunnel peers it left"
     );
     sweep_tunnel_peers(tunnel_peers, TunnelSweep::Together, STRANDED_SWEEP).await;
-    park_survived_quic_peers(tunnel_quic_peers, tenant).await;
+    park_quic_peers(tunnel_quic_peers, tenant, tunnel_peers_survive_enabled()).await;
 }
 
 /// [`close_all_tunnel_peers`], with the sweep and the word its line says read
@@ -7448,7 +7628,8 @@ fn take_reaped_tunnel_peer(
 }
 
 /// #4721 — put `peer` in the org loop's map for `session_id`, as each
-/// flavour's ready does (relay, direct, quic-derp-v1) and the R3 reclaim.
+/// flavour's ready does (relay, direct, quic-derp-v1) and the R3 reclaim,
+/// FR-158's claim with it.
 /// The map holds one peer a session, and the same peer held again stays. A
 /// peer that a new one displaces leaves the map ended
 /// ([`crate::tunnel::quic_peer::AgentQuicPeer::end`]), its accept loop
@@ -7571,7 +7752,6 @@ type KeptQuicPeers = crate::tunnel::kept::KeptTunnels<crate::tunnel::quic_peer::
 /// first: a terminate for a session whose claim the table holds, a refused
 /// claim among them, ends the session with its deadline. Then
 /// [`terminate_quic_session`], as before.
-#[cfg_attr(not(test), allow(dead_code))]
 fn terminate_tunnel_quic_session(
     tunnel_quic_peers: &mut TunnelQuicPeers,
     kept_quic_peers: &mut KeptQuicPeers,
@@ -7579,16 +7759,20 @@ fn terminate_tunnel_quic_session(
     session_id: bson::oid::ObjectId,
     close_connection: bool,
 ) -> bool {
-    let close_connection =
-        close_connection || kept_quic_peers.settle(session_id, tunnel_quic_peers);
-    terminate_quic_session(tunnel_quic_peers, tenant, session_id, close_connection)
+    // The claim leaves the table whatever the terminate asks.
+    let claimed = kept_quic_peers.settle(session_id, tunnel_quic_peers);
+    terminate_quic_session(
+        tunnel_quic_peers,
+        tenant,
+        session_id,
+        close_connection || claimed,
+    )
 }
 
 /// FR-158 P3a — what the exit answers to `rc:tunnel.resumed`: nothing for a
 /// claim it settles, or for a repeated answer, and `rc:tunnel.terminate` for a
 /// session it no longer holds. With the switch off the frame is not this
 /// connection's, and it answers nothing.
-#[cfg_attr(not(test), allow(dead_code))]
 fn answer_tunnel_resumed(
     kept_quic_peers: &mut KeptQuicPeers,
     tunnel_quic_peers: &mut TunnelQuicPeers,
@@ -7632,6 +7816,14 @@ const TUNNEL_QUIC_SURVIVAL_CAP: usize = 32;
 /// off). Read per exit so a live `roomler config set` + restart flips it.
 fn tunnel_peers_survive_enabled() -> bool {
     tunnel_core::env::flag("TUNNEL_PEERS_SURVIVE_REATTACH", false)
+}
+
+/// FR-158 P3a — the exit's switch (`ROOMLERD_TUNNEL_SESSIONS_SURVIVE_REATTACH`,
+/// default off), read once a connection, at its hello: with it on the hello
+/// says `tunnel-resume`, and a window the server announces lets the kept
+/// table keep this device's live quic-v1 exit sessions.
+fn tunnel_sessions_survive_enabled() -> bool {
+    tunnel_core::env::flag("TUNNEL_SESSIONS_SURVIVE_REATTACH", false)
 }
 
 /// Reclaim the tenant's stashed QUIC peers at the start of a control-WS
@@ -7688,7 +7880,19 @@ fn end_parked_quic_corpses(map: &mut TunnelQuicPeers) -> usize {
 /// exits — shutdown, `Goodbye` and a key rotation — call
 /// [`close_all_tunnel_quic_peers`] directly instead (a re-registration or a
 /// delete must not keep peers).
-async fn park_survived_quic_peers(tunnel_quic_peers: &mut TunnelQuicPeers, tenant: &str) {
+///
+/// FR-158 P3a — the kept table looks first, at `exit`: while the connection
+/// keeps (its switch on and a window), it takes the map and R3 parks
+/// nothing; otherwise R3's park runs exactly as before.
+async fn park_survived_quic_peers(
+    tunnel_quic_peers: &mut TunnelQuicPeers,
+    kept_quic_peers: &mut KeptQuicPeers,
+    tenant: &str,
+    exit: ConnExit,
+) {
+    if kept_quic_peers.detach(tunnel_quic_peers, Some(exit)) {
+        return;
+    }
     park_quic_peers(tunnel_quic_peers, tenant, tunnel_peers_survive_enabled()).await;
 }
 

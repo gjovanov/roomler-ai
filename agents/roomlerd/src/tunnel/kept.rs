@@ -37,18 +37,18 @@
 //! the table takes nothing: R3's park (`signaling::park_survived_quic_peers`)
 //! runs exactly as before.
 
-// The loop takes the table up in the next commit.
-#![allow(dead_code)]
-
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bson::oid::ObjectId;
+use roomler_ai_remote_control::models::RpcCap;
 use tokio::time::Instant;
+use tracing::{debug, info};
 
-use crate::session_table::ConnExit;
-use crate::tunnel::reap::ReapSender;
+use crate::session_table::{ConnExit, ExitKind, WINDOW_CAP};
+use crate::tunnel::reap::{ReapSender, ReapSignal, TunnelReap};
 
 /// The most sessions one hello claims, the server's read included (fleet's
 /// `resume_scope::MAX_TUNNEL_CLAIMS`): past it, the device ends a session
@@ -85,14 +85,21 @@ impl KeptPeer for crate::tunnel::quic_peer::AgentQuicPeer {
 /// `tunnel-resume` in the hello's `AgentCaps.rpc`, and in every heartbeat that
 /// re-announces the caps, exactly while the switch is on. Matched by equality
 /// on both sides, as `rc-resume` is.
-pub(crate) fn apply_tunnel_resume_word(_rpc: &mut Vec<String>, _on: bool) {}
+pub(crate) fn apply_tunnel_resume_word(rpc: &mut Vec<String>, on: bool) {
+    let word = RpcCap::TunnelResume.wire();
+    if !on {
+        rpc.retain(|w| w != word);
+    } else if !rpc.iter().any(|w| w == word) {
+        rpc.push(word.to_string());
+    }
+}
 
 /// What `rc:tunnel.resumed` found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Resumed {
     /// The switch is off: the frame is not this connection's to take.
     Ignored,
-    /// The claim is settled: the session goes on serving, with no deadline.
+    /// The claim is settled: the session goes on, with no deadline.
     Settled,
     /// A live session the table does not hold as a claim: a repeated answer.
     Duplicate,
@@ -101,12 +108,114 @@ pub(crate) enum Resumed {
     NotHeld,
 }
 
+/// One session's peer, kept or claimed, with its deadline and the timer that
+/// ends it there.
+struct Kept<P: KeptPeer> {
+    peer: Arc<P>,
+    deadline: Instant,
+    /// Ends the peer at the deadline, then reports `KeptDeadline` on the org
+    /// loop's reap channel. Aborted when the entry goes.
+    timer: tokio::task::JoinHandle<()>,
+    /// Set by the timer once it has ended the peer.
+    fired: Arc<AtomicBool>,
+}
+
+impl<P: KeptPeer> Kept<P> {
+    fn new(session_id: ObjectId, peer: Arc<P>, deadline: Instant, reap: &ReapSender) -> Self {
+        let fired = Arc::new(AtomicBool::new(false));
+        let timer = tokio::spawn({
+            let (peer, fired, reap) = (Arc::clone(&peer), Arc::clone(&fired), reap.clone());
+            async move {
+                tokio::time::sleep_until(deadline).await;
+                // No answer to its claim by its deadline: the session ends
+                // here, whether or not a control socket is up, and only then
+                // does the org loop hear of it.
+                peer.end();
+                fired.store(true, Ordering::Release);
+                info!(%session_id, "tunnel session kept to its deadline with no answer to its claim: ended (FR-158)");
+                let _ = reap
+                    .send(TunnelReap {
+                        session_id,
+                        signal: ReapSignal::KeptDeadline,
+                    })
+                    .await;
+            }
+        });
+        Self {
+            peer,
+            deadline,
+            timer,
+            fired,
+        }
+    }
+
+    /// Past its deadline, or its connection gone: it cannot be claimed.
+    fn lapsed(&self, now: Instant) -> Option<&'static str> {
+        if self.deadline <= now || self.fired.load(Ordering::Acquire) {
+            Some("deadline")
+        } else if self.peer.ended() {
+            Some("connection_ended")
+        } else {
+            None
+        }
+    }
+
+    /// The entry leaves the table: its peer ends, unless its timer already
+    /// ended it. The timer stops first, so the two never both end it.
+    fn end(self) {
+        self.timer.abort();
+        if !self.fired.load(Ordering::Acquire) {
+            self.peer.end();
+        }
+    }
+}
+
+impl<P: KeptPeer> Drop for Kept<P> {
+    fn drop(&mut self) {
+        self.timer.abort();
+    }
+}
+
+/// `live`'s entry for `session_id`, taken out when it is `peer` itself.
+fn take_held<P: KeptPeer>(
+    live: &mut HashMap<ObjectId, Arc<P>>,
+    session_id: ObjectId,
+    peer: &Arc<P>,
+) {
+    if held(live, session_id, peer) {
+        live.remove(&session_id);
+    }
+}
+
+/// `live` holds `peer` itself for `session_id`.
+fn held<P: KeptPeer>(
+    live: &HashMap<ObjectId, Arc<P>>,
+    session_id: ObjectId,
+    peer: &Arc<P>,
+) -> bool {
+    live.get(&session_id).is_some_and(|h| Arc::ptr_eq(h, peer))
+}
+
 /// The exit's kept table, one per org loop (`signaling::run` owns it and
 /// lends it to each connection).
+///
+/// Between connections every session it holds waits in `away`. A connection
+/// claims them in its hello and moves them into its map before its first
+/// frame, each into `claimed` with its deadline, until `rc:tunnel.resumed`
+/// settles it. No lock: the org loop owns the table, and each timer holds
+/// only its own peer.
 pub(crate) struct KeptTunnels<P: KeptPeer> {
+    /// The switch as this connection read it.
     survive: bool,
+    /// This connection's window: `None` until the server announces one.
+    window: Option<Duration>,
+    /// Kept, and not claimed by a connection that is up. Oldest session id
+    /// first, the claim's order.
+    away: BTreeMap<ObjectId, Kept<P>>,
+    /// Claimed on this connection, in its map, waiting for the answer.
+    claimed: HashMap<ObjectId, Kept<P>>,
+    /// Where a deadline reports: the org loop's reap channel.
     reap: ReapSender,
-    _peer: std::marker::PhantomData<P>,
 }
 
 impl<P: KeptPeer> KeptTunnels<P> {
@@ -115,96 +224,308 @@ impl<P: KeptPeer> KeptTunnels<P> {
     pub(crate) fn new(reap: ReapSender) -> Self {
         Self {
             survive: false,
+            window: None,
+            away: BTreeMap::new(),
+            claimed: HashMap::new(),
             reap,
-            _peer: std::marker::PhantomData,
         }
     }
 
-    /// A connection is up, with its switch read once. Returns the hello's
-    /// claim.
+    /// A connection is up, with its switch read once. Its window starts
+    /// unannounced. What can no longer be claimed ends here: everything with
+    /// the switch off, and else each session past its deadline or whose
+    /// connection ended, and each past the first [`MAX_CLAIMS`]. Returns the
+    /// hello's claim: every session left, each once, oldest first.
     pub(crate) fn begin_connection(&mut self, survive: bool) -> Vec<ObjectId> {
         self.survive = survive;
-        Vec::new()
+        self.window = None;
+        // A claim the last connection left (none: each exit puts its claims
+        // back or ends them) waits again.
+        for (sid, kept) in self.claimed.drain() {
+            self.away.insert(sid, kept);
+        }
+        let now = Instant::now();
+        let ending: Vec<(ObjectId, &'static str)> = self
+            .away
+            .iter()
+            .filter_map(|(sid, kept)| {
+                let why = if survive {
+                    kept.lapsed(now)
+                } else {
+                    Some("switch_off")
+                };
+                why.map(|why| (*sid, why))
+            })
+            .collect();
+        for (sid, why) in ending {
+            if let Some(kept) = self.away.remove(&sid) {
+                info!(session_id = %sid, why, "kept tunnel session ended before its claim (FR-158)");
+                kept.end();
+            }
+        }
+        while self.away.len() > MAX_CLAIMS {
+            let Some((sid, kept)) = self.away.pop_last() else {
+                break;
+            };
+            info!(session_id = %sid, cap = MAX_CLAIMS, "kept tunnel session past the claim's cap: ended (FR-158)");
+            kept.end();
+        }
+        self.away.keys().copied().collect()
     }
 
-    /// `rc:agent.tunnel_resume_window`: this connection's window.
-    pub(crate) fn set_window(&mut self, _secs: u32) -> Option<Duration> {
-        None
+    /// `rc:agent.tunnel_resume_window`: this connection's window, capped at
+    /// two minutes, or `None` when withdrawn (0). Ignored with the switch off.
+    /// It decides only what the next detach keeps.
+    pub(crate) fn set_window(&mut self, secs: u32) -> Option<Duration> {
+        if !self.survive {
+            debug!(
+                secs,
+                "tunnel: a resume window for a device whose switch is off; ignored (FR-158)"
+            );
+            return None;
+        }
+        self.window = (secs > 0).then(|| Duration::from_secs(u64::from(secs)).min(WINDOW_CAP));
+        info!(
+            secs,
+            kept_s = self.window.map(|w| w.as_secs()),
+            "tunnel: the server announced a resume window (FR-158)"
+        );
+        self.window
     }
 
-    /// This connection keeps what its next detach finds.
+    /// This connection keeps what its next detach finds: the switch is on and
+    /// a window is announced.
     pub(crate) fn keeps(&self) -> bool {
-        false
+        self.survive && self.window.is_some()
     }
 
-    /// What the hello claimed, for the connection's map.
+    /// What the hello claimed, for the connection's map: each session moves
+    /// to `claimed` with its own deadline. One that lapsed since the hello
+    /// ends instead.
     pub(crate) fn adopt(&mut self) -> Vec<(ObjectId, Arc<P>)> {
-        Vec::new()
+        let now = Instant::now();
+        let mut adopted = Vec::with_capacity(self.away.len());
+        while let Some((sid, kept)) = self.away.pop_first() {
+            if let Some(why) = kept.lapsed(now) {
+                info!(session_id = %sid, why, "kept tunnel session ended before its claim (FR-158)");
+                kept.end();
+                continue;
+            }
+            adopted.push((sid, Arc::clone(&kept.peer)));
+            self.claimed.insert(sid, kept);
+        }
+        if !adopted.is_empty() {
+            info!(
+                count = adopted.len(),
+                "tunnel: claimed sessions back in the connection's map, waiting for their answer (FR-158)"
+            );
+        }
+        adopted
     }
 
-    /// `rc:tunnel.resumed` for `session_id`.
+    /// `rc:tunnel.resumed` for `session_id`, taken while the switch is on
+    /// whether or not the window has arrived. A claim in time is settled: its
+    /// timer stops and the session goes on. A claim whose deadline came
+    /// first leaves `live` and ends, and is no longer held.
     pub(crate) fn resumed(
         &mut self,
-        _session_id: ObjectId,
-        _live: &mut HashMap<ObjectId, Arc<P>>,
+        session_id: ObjectId,
+        live: &mut HashMap<ObjectId, Arc<P>>,
     ) -> Resumed {
-        Resumed::Ignored
+        if !self.survive {
+            debug!(%session_id, "rc:tunnel.resumed with the switch off; ignored (FR-158)");
+            return Resumed::Ignored;
+        }
+        match self.claimed.remove(&session_id) {
+            Some(kept) if kept.lapsed(Instant::now()).is_none() => {
+                info!(%session_id, "tunnel session resumed (FR-158)");
+                Resumed::Settled
+            }
+            Some(kept) => {
+                info!(%session_id, "rc:tunnel.resumed after the session's deadline: ended (FR-158)");
+                take_held(live, session_id, &kept.peer);
+                kept.end();
+                Resumed::NotHeld
+            }
+            None if live.contains_key(&session_id) => {
+                debug!(%session_id, "rc:tunnel.resumed for a live session again (FR-158)");
+                Resumed::Duplicate
+            }
+            None => {
+                info!(%session_id, "rc:tunnel.resumed for a session this device no longer holds (FR-158)");
+                Resumed::NotHeld
+            }
+        }
     }
 
-    /// A terminate for `session_id`: whether the table held its claim.
+    /// A terminate for `session_id`: its claim, if the table holds one,
+    /// leaves the table, and the caller's terminate ends the session. Returns
+    /// whether it held one. A claim whose peer `live` no longer holds ends
+    /// here.
     pub(crate) fn settle(
         &mut self,
-        _session_id: ObjectId,
-        _live: &HashMap<ObjectId, Arc<P>>,
+        session_id: ObjectId,
+        live: &HashMap<ObjectId, Arc<P>>,
     ) -> bool {
-        false
-    }
-
-    /// The reap arm's look at `session_id`: whether to act on the report.
-    pub(crate) fn reaped(
-        &mut self,
-        _session_id: ObjectId,
-        _deadline: bool,
-        _live: &HashMap<ObjectId, Arc<P>>,
-    ) -> bool {
+        let Some(kept) = self.claimed.remove(&session_id) else {
+            return false;
+        };
+        if !held(live, session_id, &kept.peer) {
+            kept.end();
+        }
         true
     }
 
-    /// The connection ended by `exit` (`None`: it skipped its arm). Whether
-    /// the table took `live`; `false` leaves it to R3's park.
-    pub(crate) fn detach(
+    /// The reap arm's look at `session_id`, before it takes the session from
+    /// `live`: its claim, if any, leaves the table, the arm reaping its peer.
+    /// Returns whether the arm acts on the report: every report but a
+    /// deadline's whose claim was settled, ended or replaced meanwhile.
+    pub(crate) fn reaped(
         &mut self,
-        _live: &mut HashMap<ObjectId, Arc<P>>,
-        _exit: Option<ConnExit>,
+        session_id: ObjectId,
+        deadline: bool,
+        live: &HashMap<ObjectId, Arc<P>>,
     ) -> bool {
-        false
+        let Some(kept) = self.claimed.remove(&session_id) else {
+            return !deadline;
+        };
+        if held(live, session_id, &kept.peer) {
+            return true;
+        }
+        kept.end();
+        !deadline
     }
 
-    /// A terminal arm ends every peer the table holds.
-    pub(crate) fn end_all(&mut self, _live: &mut HashMap<ObjectId, Arc<P>>, _exit: ConnExit) {}
+    /// The connection ended by `exit` (`None`: one that skipped its arm).
+    ///
+    /// What it claimed leaves `live` and waits again with its own deadline,
+    /// window or not (FR-138's M3), unless the exit is terminal or the
+    /// session's connection ended: then it ends, and a terminal exit ends
+    /// whatever else the table holds too. While this connection keeps (the
+    /// switch on and a window), the table then takes the rest of `live`: a
+    /// transient or net-change exit keeps each live quic-v1 peer until now
+    /// plus the window and ends every other, and a terminal exit, or one that
+    /// skipped its arm, ends them all. Returns whether it took `live`;
+    /// `false` leaves the rest to R3's park, as before.
+    pub(crate) fn detach(
+        &mut self,
+        live: &mut HashMap<ObjectId, Arc<P>>,
+        exit: Option<ConnExit>,
+    ) -> bool {
+        let terminal = exit.is_some_and(|e| e.kind() == ExitKind::Terminal);
+        let label = exit.map_or("connection_ended", ConnExit::label);
+        for (sid, kept) in self.claimed.drain() {
+            take_held(live, sid, &kept.peer);
+            if terminal || kept.peer.ended() {
+                info!(session_id = %sid, exit = label, "claimed tunnel session ended at the control socket's loss (FR-158)");
+                kept.end();
+            } else {
+                self.away.insert(sid, kept);
+            }
+        }
+        if terminal {
+            for (sid, kept) in std::mem::take(&mut self.away) {
+                info!(session_id = %sid, exit = label, "kept tunnel session ended at a terminal exit (FR-158)");
+                kept.end();
+            }
+        }
+        let Some(window) = self.window.filter(|_| self.survive) else {
+            return false;
+        };
+        let keep = exit.is_some() && !terminal;
+        let deadline = Instant::now() + window;
+        for (sid, peer) in live.drain() {
+            if keep && peer.is_quic_v1() && !peer.ended() {
+                info!(
+                    session_id = %sid,
+                    exit = label,
+                    window_s = window.as_secs(),
+                    "tunnel session detached: kept until the server answers its claim, for the window at most (FR-158)"
+                );
+                let kept = Kept::new(sid, peer, deadline, &self.reap);
+                self.away.insert(sid, kept);
+            } else {
+                let why = if exit.is_none() {
+                    "no_exit_arm"
+                } else if terminal {
+                    "terminal"
+                } else if !peer.is_quic_v1() {
+                    "not_quic_v1"
+                } else {
+                    "connection_ended"
+                };
+                info!(session_id = %sid, exit = label, why, "tunnel session ended at the control socket's loss: not kept (FR-158)");
+                peer.end();
+            }
+        }
+        true
+    }
+
+    /// A terminal arm (a shutdown, a goodbye, a key rotation): every peer the
+    /// table holds ends. Each claimed one leaves `live` first, so the arm's own
+    /// end of `live` ends each other peer once.
+    pub(crate) fn end_all(&mut self, live: &mut HashMap<ObjectId, Arc<P>>, exit: ConnExit) {
+        let count = self.claimed.len() + self.away.len();
+        for (sid, kept) in self.claimed.drain() {
+            take_held(live, sid, &kept.peer);
+            kept.end();
+        }
+        for (_, kept) in std::mem::take(&mut self.away) {
+            kept.end();
+        }
+        if count > 0 {
+            info!(
+                count,
+                exit = exit.label(),
+                "kept tunnel sessions ended at a terminal exit (FR-158)"
+            );
+        }
+    }
 
     /// `session_id` is kept, with no connection's claim on it yet.
-    pub(crate) fn is_kept(&self, _session_id: ObjectId) -> bool {
-        false
+    pub(crate) fn is_kept(&self, session_id: ObjectId) -> bool {
+        self.away.contains_key(&session_id)
     }
 
     /// `session_id` is claimed on this connection and not yet answered.
-    pub(crate) fn is_claimed(&self, _session_id: ObjectId) -> bool {
-        false
+    pub(crate) fn is_claimed(&self, session_id: ObjectId) -> bool {
+        self.claimed.contains_key(&session_id)
     }
 
     /// The deadline of a session the table holds.
-    pub(crate) fn deadline(&self, _session_id: ObjectId) -> Option<Instant> {
-        None
+    pub(crate) fn deadline(&self, session_id: ObjectId) -> Option<Instant> {
+        self.away
+            .get(&session_id)
+            .or_else(|| self.claimed.get(&session_id))
+            .map(|kept| kept.deadline)
+    }
+}
+
+/// What the table holds ends with the org loop, however the loop ends: a
+/// return, a `?`, or its task dropped. No connection comes back to claim it.
+impl<P: KeptPeer> Drop for KeptTunnels<P> {
+    fn drop(&mut self) {
+        let count = self.claimed.len() + self.away.len();
+        for (_, kept) in self.claimed.drain() {
+            kept.end();
+        }
+        for (_, kept) in std::mem::take(&mut self.away) {
+            kept.end();
+        }
+        if count > 0 {
+            info!(
+                count,
+                "kept tunnel sessions ended with their org loop (FR-158)"
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_table::{ExitKind, WINDOW_CAP};
-    use crate::tunnel::reap::{ReapSignal, TUNNEL_REAP_CAP, TunnelReap};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use crate::tunnel::reap::TUNNEL_REAP_CAP;
+    use std::sync::atomic::AtomicUsize;
     use tokio::sync::mpsc;
 
     /// A peer the table can keep, which counts its ends.
@@ -530,6 +851,60 @@ mod tests {
             assert_eq!(ends(peer), usize::from(!claimed), "{sid}");
             assert_eq!(t.is_kept(*sid), claimed, "{sid}");
         }
+    }
+
+    /// FR-158 P3a — a hand-over (FR-22 P5b) is a net-change exit: with a
+    /// window, every session the old socket held is kept, a claim it had not
+    /// seen answered included, and the new socket's hello claims each of them,
+    /// so the server's registration read ends none.
+    #[tokio::test(start_paused = true)]
+    async fn a_hand_over_claims_what_the_old_socket_held() {
+        let (mut t, _rx) = table();
+        let (old, old_peer) = (ObjectId::new(), quic());
+        kept(&mut t, old, &old_peer);
+        let (claim, mut live) = reconnect(&mut t, true);
+        assert_eq!(claim, vec![old], "claimed once already");
+        let (new, new_peer) = (ObjectId::new(), quic());
+        live.insert(new, Arc::clone(&new_peer));
+
+        assert!(t.detach(&mut live, Some(ConnExit::Handover)));
+
+        assert!(live.is_empty(), "the old socket's map is left empty");
+        let mut held = vec![old, new];
+        held.sort();
+        assert_eq!(
+            t.begin_connection(true),
+            held,
+            "the new socket's hello claims every session the old one held"
+        );
+        let live: Live = t.adopt().into_iter().collect();
+        assert!(live.contains_key(&old) && live.contains_key(&new));
+        assert_eq!(ends(&old_peer) + ends(&new_peer), 0, "none ended");
+    }
+
+    /// FR-158 P3a — each org loop owns its table: one org's window keeps that
+    /// org's sessions only, and another org's hello claims none of them.
+    #[tokio::test(start_paused = true)]
+    async fn each_org_loops_table_keeps_and_claims_only_its_own_sessions() {
+        let ((mut a, _ra), (mut b, _rb)) = (table(), table());
+        keeping(&mut a);
+        // Org B's switch is on, and its server announced no window.
+        b.begin_connection(true);
+        let (sa, pa) = (ObjectId::new(), quic());
+        let (sb, pb) = (ObjectId::new(), quic());
+        let mut live_a = Live::from([(sa, Arc::clone(&pa))]);
+        let mut live_b = Live::from([(sb, Arc::clone(&pb))]);
+
+        assert!(a.detach(&mut live_a, Some(ConnExit::ReadError)), "A keeps");
+        assert!(
+            !b.detach(&mut live_b, Some(ConnExit::ReadError)),
+            "B takes nothing, for R3's park"
+        );
+        assert!(live_b.contains_key(&sb));
+
+        assert!(b.begin_connection(true).is_empty(), "B claims none of A's");
+        assert_eq!(a.begin_connection(true), vec![sa], "A claims its own");
+        assert_eq!(ends(&pa) + ends(&pb), 0, "none ended");
     }
 
     /// FR-158 P3a — what the hello claimed is in the connection's map before
