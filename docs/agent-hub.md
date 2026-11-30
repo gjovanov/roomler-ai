@@ -993,11 +993,30 @@ In four rotations (a tick; a worker's message, kept word for word and answered f
 context; a tick with two running background tasks named in `tasks.md`; a task notification) the old
 context made no model request, and each fresh context's first request was about 73k tokens against a
 212k re-read. Each condition and kill switch, failing alone, let its prompt in with no `/clear`. The
-part went live on every hub on 2026-11-23 at 18:17:35Z, and AC8 reads the live hubs' `events.log`
-for seven days from there. The cells are in the spec's
+part went live on every hub on 2026-11-23 at 18:17:35Z. The cells are in the spec's
 [field log](fr/FR-152-cold-hub-continues-from-handoff.md#field-log).
 
-**Known limits.** The lab found five, none of them a defect in hub-guard or the skill:
+**The seven days on the live hubs** (2026-11-23 18:17:35Z to 11-30 18:17:35Z, AC8). An audit read
+the coordinators' own transcripts against `cold.log` and `events.log`. Every prompt nobody typed that
+met a cold cache with a re-read of 150k or more had its line:
+
+- eight rotations, at re-reads of 171k to 338k, each with no model request in the old context after
+  the drop, and each fresh context's first request under 120k;
+- seven let-throughs, each naming its condition: five at condition 5, one at condition 3 and one at
+  condition 6.
+
+Five resumes were refused at a usage limit, and none led to a second rotation. The one exception to
+the rule was a tick that the clock called warm and that re-read in full after a login change. It is
+the sixth known limit below. Before FR-152, bl1's coordinator alone re-read a cold context of 150k
+or more 90 times in 11-04 → 11-19. In these seven days, all three coordinators together did so three
+times:
+
+- once by condition 6's design;
+- once after the login change;
+- once from hub-guard's own idle handoff, which FR-154 follows up.
+
+**Known limits.** The lab found five and the live hubs one more, none of them a defect in hub-guard or
+the skill:
 
 | Limit | What happens |
 |---|---|
@@ -1006,6 +1025,7 @@ for seven days from there. The cells are in the spec's
 | A cut `/exit` leaves a handoff pending | handoff-guard holds the first `/exit` to write a before-exit handoff, and a second `/exit` cuts that off. A later `--resume` finishes the handoff at its next prompt and can append a second dated block to `hub-handoff.md`. Ctrl+C twice exits without that turn. |
 | Condition 6 rests on the person-turn line | If the model skips the line, the turn's last other write, a Bash call for instance, becomes its end, and the handoff is older than it. A restart likewise counts the last person turn as ending at the load. Either way rotations stay off for that hub until the handoff is written again: the safe direction, a re-read as before. |
 | A tick can land in a resume | A resume took 7 to 8.5 minutes in the lab. A tick that arrives while it runs meets a busy context, is let through, and runs after the resume's own closing tick: one extra turn. |
+| A login change empties the cache, and the clock does not know | The prompt cache belongs to the login. After a login change, a tick that comes inside the old login's hour finds the clock warm. It is let in with no line, and it re-reads the whole context. That costs at most one re-read per hub per login change. It happened once in the seven days, to bl1 on 2026-11-28, 6 minutes after a login change, with a 249k re-read. [FR-161](fr/FR-161-no-reread-a-pack-would-replace.md) gives the warmth rule the login. |
 
 ## 13. Field log
 
