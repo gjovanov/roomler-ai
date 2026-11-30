@@ -1482,9 +1482,9 @@ A second end before the hello writes no warning either, and it is the server's o
 (FR-162 P1). At `act` the socket budget ends a device's oldest socket that has said no
 hello, once the device holds more of them than its number
 ([below](#the-sockets-an-identity-holds-on-a-pod-fr-162)). The hello wait hears that end
-beside its read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2253`), and
+beside its read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2257`), and
 the upgrade's wait on the database before it is over at that end (`unless_budget_ended`,
-`crates/modules/fleet/src/socket.rs:2292`). The
+`crates/modules/fleet/src/socket.rs:2296`). The
 server drops the socket and writes nothing to it: no close frame, and no typed goodbye.
 Its line is one debug line,
 `agent WS closed before its hello: ended by the socket budget`, with `cause=budget`
@@ -1655,7 +1655,7 @@ stateDiagram-v2
   `crates/core/src/ws/budget.rs:717`), so every end of a socket's task gives the place
   back, and none has a line of its own to forget.
 - **A device's socket stops waiting when its hello is read** (`hello_under_budget`,
-  `crates/modules/fleet/src/socket.rs:2253`, over `Permit::working`,
+  `crates/modules/fleet/src/socket.rs:2257`, over `Permit::working`,
   `crates/core/src/ws/budget.rs:657`). From there the table never chooses it. The step
   comes before anything registers, so no connection the Hub holds is one the budget
   ended.
@@ -1679,8 +1679,8 @@ stateDiagram-v2
   against the `shadow` hours of the same fleet.
 - **The end is heard at every wait between the refusal check and the hello.** That is
   the hello wait, and before it the upgrade's write of the credential's expiry
-  (`stamp_unless_budget_ended`, `crates/modules/fleet/src/socket.rs:2322`, over
-  `unless_budget_ended`, `crates/modules/fleet/src/socket.rs:2292`). The upgrade's task
+  (`stamp_unless_budget_ended`, `crates/modules/fleet/src/socket.rs:2326`, over
+  `unless_budget_ended`, `crates/modules/fleet/src/socket.rs:2296`). The upgrade's task
   waits there for as long as the database takes, and a slow database is when a daemon
   gives an attempt up and dials again. For a socket the budget ended that wait is over at
   once, and the socket's own task then hears the end in its hello wait. No other place
@@ -1738,7 +1738,7 @@ upgrade in front of its database write (`rc.token_exp_stamp_pause`, which no dep
 sets): the oldest is dropped, and its place given back, while that write is still out.
 
 Six unit tests drive the hello wait under a budget on a loopback socket
-(`budgeted_hello_on_loopback`, `crates/modules/fleet/src/socket.rs:3044`): the oldest
+(`budgeted_hello_on_loopback`, `crates/modules/fleet/src/socket.rs:3048`): the oldest
 waiting socket is dropped and the newest stays, at `shadow` every socket stays, a socket
 whose hello is read is never the one ended, a socket told to end is dropped with its
 hello already sent, and is counted, one whose first frame is no hello ends as the
