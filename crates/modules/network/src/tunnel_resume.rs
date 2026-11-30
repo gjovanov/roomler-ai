@@ -759,8 +759,10 @@ fn end_client_entry(
 /// claim puts it back); one another connection holds goes back; one already
 /// away stays out. One this connection holds without a window, or that the
 /// server ended, loses its entry, its record ends fenced (`drop` or
-/// `removed`), and it goes back; so does one whose record's retention ran
-/// out while whole (O7 b), writing nothing. Every id that goes back takes
+/// `removed`), and it goes back. Today's path tells only an attached client,
+/// so when the session's client half is away its close is audited here, once
+/// the ids are back (#4706). One whose record's retention ran out while whole
+/// (O7 b) goes back too, writing nothing. Every id that goes back takes
 /// today's path, R3's grace included. Nothing changes while this pod keeps no
 /// session.
 pub fn on_exit_teardown(state: &NetworkState, ctx: &AgentCtx) {
@@ -827,9 +829,12 @@ fn exit_teardown(
     }
     // The entries go before the ids go back: today's path keeps an id whose
     // entry is still there.
+    let mut away = Vec::new();
     for (session_id, seq, expired) in today {
         let removed = kept.remove_if(&session_id, |_, k| k.exit.conn.as_deref() == Some(conn));
-        if removed.is_some() && !expired {
+        if let Some((_, k)) = removed
+            && !expired
+        {
             spawns.end(
                 session_id,
                 Fence::Decided {
@@ -843,10 +848,21 @@ fn exit_teardown(
                     TunnelEndSource::Drop
                 },
             );
+            // Today's path tells only an attached client, whose own terminate
+            // audits the close: with the client half away, the close is
+            // audited here (#4706).
+            if k.live && k.client.conn.is_none() {
+                away.push((session_id, k));
+            }
         }
     }
     if !back.is_empty() {
         by_target.entry(agent).or_default().extend(back);
+    }
+    // The closes are audited once the ids are back, as the detaches below
+    // are started.
+    for (session_id, k) in away {
+        spawn_close_audit(spawns, session_id, &k);
     }
     for (session_id, seq, by, resume_by) in detached {
         info!(session = %session_id, resume_by_ms = resume_by, "tunnel session kept: its exit's control socket dropped");
