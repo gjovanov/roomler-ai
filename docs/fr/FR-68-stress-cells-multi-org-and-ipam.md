@@ -85,7 +85,7 @@ to **approved subnet routes**.
 - **The one-way door.** `ensure_indexes(db, false)` after a network holds two assigned
   blocks must fail loudly (`crates/db/src/indexes.rs:17-21`). Untested.
 - **Grow-while-live.** `OverlayNetmapDelta` carries no network info
-  (`crates/modules/network/src/overlay.rs:781-807`), so a live subnet router never learns the space
+  (`crates/modules/network/src/overlay.rs:799-825`), so a live subnet router never learns the space
   grew; its NAT scope stays block-0-only until the runtime restarts. Assert the bound.
 
 **L2 — two VM cells** (FR-61 matrix, dedicated vmtest orgs, destructive).
@@ -106,7 +106,7 @@ nothing on prod cluster nodes.
 ### What actually breaks on a pre-P5d agent (narrower than assumed)
 
 A pinned old agent receives its **own** block in the per-recipient `cidr`
-(`crates/modules/network/src/overlay.rs:750-753`), so netmask, per-peer `/32` routes and
+(`crates/modules/network/src/overlay.rs:768-771`), so netmask, per-peer `/32` routes and
 `set_local_scope` are all **correct**. Unknown *fields* are silently ignored — there is no
 `deny_unknown_fields` anywhere in `crates/remote_control` or `crates/tunnel-core`. Unknown
 *variants* are fatal to the whole `ServerMsg` parse, but `agent-v0.4.42` already carries
@@ -316,7 +316,7 @@ proves nothing that `a35720b6`/`182a4121` do not already prove.
 ### ⚠️⚠️ The IPAM cell CANNOT run against production — verified, not assumed
 
 Growth is gated server-side on `overlay.multi_block_enabled`
-(`crates/modules/network/src/overlay.rs:530`). The prod configmap
+(`crates/modules/network/src/overlay.rs:548`). The prod configmap
 (`k8s/base/configmap-roomler2-config.yaml:62`) sets
 `ROOMLER__OVERLAY__BLOCKS_ENABLED: "true"` and **sets `MULTI_BLOCK` nowhere**, so
 production runs the code default `false`. Turning it on is a **one-way door for

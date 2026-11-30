@@ -61,6 +61,7 @@ jobs:
       pull-requests: read
     outputs:
       heavy: ${{ steps.files.outputs.heavy }}
+      binds: ${{ steps.files.outputs.binds }}
     steps:
       - name: Docs only, or not
         id: files
@@ -72,7 +73,14 @@ jobs:
           set +e
           set -uo pipefail
           heavy=true
+          binds=true
           docs='^(docs/|\.claude/)|^[^/]+\.md$'
+          # #4550 — what tunnel-core's and the CLI's tests are built from, where a bind
+          # can change: the two crates, the TURN-over-TCP crate, the vendored forks
+          # (webrtc-rs gathers), the workspace's dependency versions, the bind audit's
+          # scripts and this file. windows-agent-sessions runs those suites under the
+          # bind audit only when one of these changed, and on every master push.
+          bindsrc='^(crates/(tunnel-core|tcp-turn-conn|vendored)/|agents/roomler-cli/|scripts/test-binds-|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
           if files=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files?per_page=100" \
                        --jq '.[] | .filename, (.previous_filename // empty)'); then
             n=$(printf '%s\n' "$files" | grep -c .)
@@ -80,10 +88,14 @@ jobs:
             echo "${n} paths changed; outside the docs:"
             printf '%s\n' "$other" | head -20
             if [ "$n" -gt 0 ] && [ "$n" -lt 3000 ] && [ -z "$other" ]; then heavy=false; fi
+            mine=$(printf '%s\n' "$files" | grep -cE "$bindsrc")
+            echo "${mine} of them are what tunnel-core's and the CLI's tests are built from (#4550)"
+            if [ "$n" -gt 0 ] && [ "$n" -lt 3000 ] && [ "$mine" -eq 0 ]; then binds=false; fi
           else
             echo "::warning::the PR's file list did not load, so every job runs"
           fi
           echo "heavy=${heavy}" >> "$GITHUB_OUTPUT"
+          echo "binds=${binds}" >> "$GITHUB_OUTPUT"
           if [ "$heavy" = false ]; then
             echo "::notice title=Docs-only change::the Rust, macOS, Windows, FFmpeg and profiles jobs skip on this PR (FR-6 wave 35)"
           fi
@@ -2093,7 +2105,10 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
     runs-on: windows-latest
-    timeout-minutes: 40
+    # #4550 — 50, not 40: the agent's steps took 16 min warm on master
+    # (2026-11-28), and tunnel-core's and the CLI's audited runs below may take
+    # up to 10 and 5 more, past their build.
+    timeout-minutes: 50
     # #3352 — the first failing command fails the step; see windows-overlay-clippy.
     defaults:
       run:
@@ -2202,6 +2217,29 @@ jobs:
           grep -q "ROOMLERD_TEST_REAL_CLIPBOARD unset: skipping write_then_read_round_trip_and_survives_clone_drop" "$RUNNER_TEMP/clip-plain.log"
           ROOMLERD_TEST_REAL_CLIPBOARD=1 cargo test -p roomlerd --lib --features "$F" -- clipboard::tests::write_then_read_round_trip_and_survives_clone_drop --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/clip-real.log"
           grep -q "real-clipboard: the round trip ran and outlived a clone's drop" "$RUNNER_TEMP/clip-real.log"
+
+      # #4550 — tunnel-core's lib tests and the CLI's tests on Windows, under the
+      # bind audit, as the agent's suite above runs (docs/testing.md, "How tests
+      # bind"). No other lane runs them on Windows: windows-overlay-clippy only
+      # lints tunnel-core's tests, and rust-agent runs both suites on Linux, with
+      # these same commands. On a master push, and on a PR that changes what they
+      # are built from (the changes job's `binds`). After the agent's steps, with
+      # `!cancelled()`, so a red in one suite never hides another's report. Built
+      # first, outside the audit; each run is cut off by GNU `timeout`, by path
+      # (Windows has a timeout.exe that only waits), so the report still runs
+      # after a test that hangs on Windows.
+      - name: Build tunnel-core's and the CLI's tests (#4550)
+        id: binds-build
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.binds == 'true') }}
+        run: |
+          cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib --no-run
+          cargo test -p roomler-cli --lib --no-run
+      - name: tunnel-core's tests on Windows, every bind on loopback (#4550)
+        if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
+        run: bash scripts/test-binds-run.sh 'tunnel_core-*.exe' /usr/bin/timeout 600 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
+      - name: The CLI's tests on Windows, every bind on loopback (#4550)
+        if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
+        run: bash scripts/test-binds-run.sh 'roomler_cli-*.exe' /usr/bin/timeout 300 cargo test -p roomler-cli --lib
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.

@@ -17,9 +17,17 @@
 //! page is answered at the ceiling, and a seat with a call or a remote-control
 //! session on it stays: a real `media:join` and a real `rc:session.request`
 //! mark it until the call or the session ends.
+//! P3's cells do it for a tunnel client's sockets: over its number the oldest
+//! socket that carries no work is dropped with nothing written, the newest
+//! opens its session, and a socket that holds a session or whose join the
+//! overlay admitted stays, with its node in its peers' maps. A socket whose
+//! join the overlay refused still waits, and the number ends it as it ends
+//! any other. On the relay the registration in place stays while sockets of
+//! its device that send no registration frame come and go.
 
 use std::time::Duration;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bson::{Document, doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
 use roomler_core::ws::budget::{
@@ -27,13 +35,17 @@ use roomler_core::ws::budget::{
     SocketBudget, wall_ms,
 };
 use roomler_core::ws::budget_record::{HOUR_MS, RECORD_VERSION, record_now};
+use serde_json::{Value, json};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::agent_presence_tests::{connect_agent, enroll, open_agent_socket, say_hello, urlencode};
 use crate::fixtures::seed::SeededTenant;
 use crate::fixtures::test_app::TestApp;
-use crate::tunnel_tests::{enroll_tunnel_client_with_token, wait_agent_online};
+use crate::tunnel_policy_permission_tests::{Ws, connect_tunnel_client, send};
+use crate::tunnel_tests::{
+    connect_agent_ws, enroll_agent, enroll_tunnel_client_with_token, wait_agent_online,
+};
 
 const SOCKETS: &str = "stats_sockets";
 
@@ -297,8 +309,12 @@ async fn a_devices_socket_waits_until_its_hello_and_leaves_the_table_with_its_ta
     );
 }
 
+/// Each role's socket is counted under its identity. A person's socket is at
+/// work from its first frame. A tunnel client's waits until it holds a session
+/// or the overlay admits its client's join over it, and a relay socket until
+/// its registration (P3).
 #[tokio::test]
-async fn a_persons_a_tunnel_clients_and_the_relays_sockets_are_counted_at_work() {
+async fn every_roles_sockets_are_counted_under_their_identity() {
     clear_of_the_hours_end().await;
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("sockroles").await;
@@ -328,13 +344,14 @@ async fn a_persons_a_tunnel_clients_and_the_relays_sockets_are_counted_at_work()
     let now = budget.gauges(Role::TunnelClient);
     assert_eq!(
         (now.sockets, now.identities, now.waiting),
-        (1, 1, 0),
-        "{now:?}"
+        (1, 1, 1),
+        "a socket with no session and no overlay join waits: {now:?}"
     );
 
     // The relay's, under the device's id and as a role of its own. This
     // device has joined no network, so its relay task may end at once: the
-    // hour below is what says it was counted.
+    // hour below is what says it was counted, waiting, as a relay socket is
+    // from its upgrade to its registration.
     let (_agent_id, agent_token) = enroll(&app, &seeded, "sockroles-machine").await;
     let relay_url = format!("ws://{}/derp?token={}", app.addr, urlencode(&agent_token));
     let (relay, _) = connect_async(&relay_url).await.expect("the relay's socket");
@@ -351,14 +368,14 @@ async fn a_persons_a_tunnel_clients_and_the_relays_sockets_are_counted_at_work()
     }
 
     let hour = budget.take_hour(wall_ms());
-    for (role, of, most) in [
-        ("person", &hour.person, 2),
-        ("tunnel_client", &hour.tunnel_client, 1),
-        ("relay", &hour.relay, 1),
+    for (role, of, most, most_waiting) in [
+        ("person", &hour.person, 2, 0),
+        ("tunnel_client", &hour.tunnel_client, 1, 1),
+        ("relay", &hour.relay, 1, 1),
     ] {
         assert_eq!(
             (of.identities, of.most, of.most_waiting, of.number),
-            (1, most, 0, None),
+            (1, most, most_waiting, None),
             "{role}"
         );
     }
@@ -389,12 +406,27 @@ async fn with_the_budget_off_a_real_socket_takes_no_permit() {
 }
 
 /// Nothing reaches `socket` for 200 ms: no frame, and no end of the stream.
-async fn stays_open_and_quiet(
-    socket: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) -> bool {
+/// Any stream: the released client's own dial is another version's socket.
+async fn stays_open_and_quiet<S: futures::Stream + Unpin>(socket: &mut S) -> bool {
     tokio::time::timeout(Duration::from_millis(200), socket.next())
+        .await
+        .is_err()
+}
+
+/// A relay socket whose registration is in place: nothing but the relay's
+/// keepalive reaches it for 200 ms in all. Its write task pings as the
+/// registration lands, so a Ping or a Pong is read past, and a close, an
+/// error, the end of the stream or any other frame is an answer.
+async fn relay_stays_open_and_quiet(socket: &mut Ws) -> bool {
+    let answered = async move {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                other => return other,
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_millis(200), answered)
         .await
         .is_err()
 }
@@ -1168,4 +1200,458 @@ async fn at_act_the_seat_with_a_remote_control_session_is_never_the_one_told() {
     told(&mut viewing, false)
         .await
         .expect("idle again, the seat open longest");
+}
+
+// FR-162 P3 — a tunnel client's sockets.
+
+/// The answer an `rc:tunnel.open` gets within 5 s: `rc:tunnel.opened` or
+/// `rc:error`, or `null` when neither comes.
+async fn open_answer(ws: &mut Ws) -> Value {
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout_at(until, ws.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+                if v["t"] == "rc:tunnel.opened" || v["t"] == "rc:error" {
+                    return v;
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            _ => return Value::Null,
+        }
+    }
+}
+
+fn open_to(exit_id: &str) -> Value {
+    json!({ "t": "rc:tunnel.open", "agent_id": exit_id, "transport": "webrtc-dc-v1" })
+}
+
+/// A socket the budget ended, as a WebSocket client reads it: the stream
+/// ends with no close frame, which reads as an error. The released client
+/// answers that as a failed attempt, by its growing wait. Any stream: the
+/// released client's own dial is another version's socket.
+async fn dropped_with_nothing_written<S, M, E>(ws: &mut S)
+where
+    S: futures::Stream<Item = Result<M, E>> + Unpin,
+    M: std::fmt::Debug,
+    E: std::fmt::Debug,
+{
+    let ended = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .expect("the socket was not dropped within 10 s");
+    assert!(
+        matches!(ended, Some(Err(_))),
+        "the server wrote to the socket: {ended:?}"
+    );
+}
+
+/// AC7 — at `act`, a tunnel client over its number has its oldest socket
+/// that holds no session dropped with nothing written. The socket that holds
+/// a session stays, and the newest socket opens its own. Before P3 every
+/// socket stays.
+#[tokio::test]
+async fn at_act_a_tunnel_client_over_its_number_has_its_oldest_waiting_socket_dropped_and_its_newest_opens()
+ {
+    clear_of_the_hours_end().await;
+    let app = TestApp::spawn_with_settings(|s| {
+        s.ws.socket_budget = "act".to_string();
+        s.ws.socket_budget_tunnel_client = Some(1);
+    })
+    .await;
+    let seeded = app.seed_tenant("sockcli").await;
+    let budget = &app.state.socket_budget;
+    let number = app.state.settings.ws.tunnel_client_waiting_at_most();
+    assert_eq!(
+        number,
+        Some(8),
+        "a number under the floor is read as the floor"
+    );
+    let number = 8;
+    let (exit_id, exit_token) = enroll_agent(&app, &seeded, "sockcli-exit", "exit").await;
+    let _exit = connect_agent_ws(&app, &exit_token, "exit").await;
+    wait_agent_online(&app, &seeded, &exit_id).await;
+    let (_client, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "sockcli-client", "sockcli").await;
+
+    let mut working = connect_tunnel_client(&app, &token).await;
+    send(&mut working, open_to(&exit_id)).await;
+    let opened = open_answer(&mut working).await;
+    assert_eq!(opened["t"], "rc:tunnel.opened", "{opened}");
+
+    let mut waiting = Vec::new();
+    for _ in 0..number {
+        waiting.push(connect_tunnel_client(&app, &token).await);
+    }
+    let now = budget.gauges(Role::TunnelClient);
+    assert_eq!(
+        (now.sockets, now.waiting, now.ended_total),
+        (number + 1, number, 0),
+        "as many as the number wait, and none is ended: {now:?}"
+    );
+
+    let mut newest = connect_tunnel_client(&app, &token).await;
+    dropped_with_nothing_written(&mut waiting.remove(0)).await;
+    assert!(
+        stays_open_and_quiet(&mut working).await,
+        "the socket that holds a session stays"
+    );
+    for socket in &mut waiting {
+        assert!(
+            stays_open_and_quiet(socket).await,
+            "only the oldest is ended"
+        );
+    }
+    send(&mut newest, open_to(&exit_id)).await;
+    let opened = open_answer(&mut newest).await;
+    assert_eq!(
+        opened["t"], "rc:tunnel.opened",
+        "the newest opens: {opened}"
+    );
+    let now = eventually(budget, Role::TunnelClient, |g| g.ending == 0).await;
+    assert_eq!(
+        (now.sockets, now.ended_total, now.ended_then_worked_total),
+        (number + 1, 1, 0),
+        "{now:?}"
+    );
+}
+
+/// AC7 — the released client's own dial (`roomler_cli::forward::dial`, the
+/// token in a header): its sockets are counted under the client's identity,
+/// and over the number the oldest one with no session is dropped with
+/// nothing written. That is the error its reconnect loop answers by its
+/// growing wait.
+#[tokio::test]
+async fn the_released_clients_dial_is_dropped_over_its_number_with_nothing_written() {
+    let app = TestApp::spawn_with_settings(|s| {
+        s.ws.socket_budget = "act".to_string();
+        s.ws.socket_budget_tunnel_client = Some(8);
+    })
+    .await;
+    let seeded = app.seed_tenant("sockdial").await;
+    let (_client, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "sockdial-client", "sockdial").await;
+    let url = format!(
+        "ws://{}/ws?role=tunnel-client&tid={}",
+        app.addr, seeded.tenant_id
+    );
+    let mut held = Vec::new();
+    for _ in 0..9 {
+        let (ws, _) = roomler_cli::forward::dial(&url, &token)
+            .await
+            .expect("the dial answered in time")
+            .expect("the dial upgraded");
+        held.push(ws);
+    }
+    dropped_with_nothing_written(&mut held.remove(0)).await;
+    for ws in &mut held {
+        assert!(stays_open_and_quiet(ws).await);
+    }
+    let now = eventually(&app.state.socket_budget, Role::TunnelClient, |g| {
+        g.ending == 0
+    })
+    .await;
+    assert_eq!(
+        (now.sockets, now.waiting, now.ended_total),
+        (8, 8, 1),
+        "{now:?}"
+    );
+}
+
+fn join_over(seed: u8) -> Value {
+    json!({
+        "t": "rc:overlay.join",
+        "wg_public_key": BASE64.encode([seed; 32]),
+        "mtu": 1280,
+        "endpoints": [format!("203.0.113.{seed}:51820")],
+        "advertised_routes": [],
+    })
+}
+
+/// The first frame of type `want` within `wait` whose text holds `holds`.
+async fn frame_holding(ws: &mut Ws, want: &str, holds: &str, wait: Duration) -> Option<Value> {
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        match tokio::time::timeout_at(until, ws.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+                if v["t"] == want && t.contains(holds) {
+                    return Some(v);
+                }
+            }
+            Ok(Some(Ok(_))) => {}
+            _ => return None,
+        }
+    }
+}
+
+/// AC7 — a socket that joined the overlay carries work. However many newer
+/// sockets its client opens it stays, and when one of them ends, its
+/// client's node stays as it is in its peers' maps: no delta names it, and
+/// the client's overlay entry is the joined socket's still.
+#[tokio::test]
+async fn a_clients_node_stays_in_its_peers_maps_when_another_socket_of_its_client_ends() {
+    let app = TestApp::spawn_with_settings(|s| {
+        s.ws.socket_budget = "act".to_string();
+        s.ws.socket_budget_tunnel_client = Some(8);
+    })
+    .await;
+    let seeded = app.seed_tenant("sockmesh").await;
+    let (mine, mine_token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "sockmesh-mine", "mine").await;
+    let (_, theirs_token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "sockmesh-theirs", "theirs").await;
+    let mut mine_ws = connect_tunnel_client(&app, &mine_token).await;
+    send(&mut mine_ws, join_over(41)).await;
+    assert!(
+        frame_holding(
+            &mut mine_ws,
+            "rc:overlay.netmap",
+            "",
+            Duration::from_secs(10)
+        )
+        .await
+        .is_some()
+    );
+    let mut theirs_ws = connect_tunnel_client(&app, &theirs_token).await;
+    send(&mut theirs_ws, join_over(42)).await;
+    assert!(
+        frame_holding(
+            &mut theirs_ws,
+            "rc:overlay.netmap",
+            "",
+            Duration::from_secs(10)
+        )
+        .await
+        .is_some()
+    );
+    // An admitted join turns its socket to carrying work once the join has
+    // run, which ends after its netmap: both sockets carry work before a
+    // newer socket comes.
+    let now = eventually(&app.state.socket_budget, Role::TunnelClient, |g| {
+        g.waiting == 0
+    })
+    .await;
+    assert_eq!((now.sockets, now.waiting), (2, 0), "{now:?}");
+    let node = app
+        .db
+        .collection::<Document>("overlay_nodes")
+        .find_one(doc! { "node_ref.kind": "tunnel_client", "node_ref.id": ObjectId::parse_str(&mine).unwrap() })
+        .await
+        .unwrap()
+        .expect("the joined client's node")
+        .get_object_id("_id")
+        .unwrap()
+        .to_hex();
+
+    let mut newer = Vec::new();
+    for _ in 0..9 {
+        newer.push(connect_tunnel_client(&app, &mine_token).await);
+    }
+    dropped_with_nothing_written(&mut newer.remove(0)).await;
+    drop(newer);
+    assert_eq!(
+        frame_holding(
+            &mut theirs_ws,
+            "rc:overlay.netmap_delta",
+            &node,
+            Duration::from_secs(3)
+        )
+        .await,
+        None,
+        "no delta names the node: it stays as it is in its peers' maps"
+    );
+    let entries = &app.state.network().overlay_nodes_by_id;
+    assert!(
+        entries.contains_key(&ObjectId::parse_str(&mine).unwrap()),
+        "the joined socket's entry stays"
+    );
+    let now = eventually(&app.state.socket_budget, Role::TunnelClient, |g| {
+        g.sockets == 2
+    })
+    .await;
+    assert_eq!(
+        (now.sockets, now.waiting, now.ended_total),
+        (2, 0, 1),
+        "{now:?}"
+    );
+
+    drop(mine_ws);
+    assert!(
+        frame_holding(
+            &mut theirs_ws,
+            "rc:overlay.netmap_delta",
+            &node,
+            Duration::from_secs(10)
+        )
+        .await
+        .is_some(),
+        "the joined socket's own end is its node's leave"
+    );
+}
+
+/// AC7 — a join the overlay refuses is no work. At `act` with the number
+/// set, a tunnel client's socket whose join was refused `key_retired` (under
+/// `enforce`, a key a device of its org rotated away from) still waits, and
+/// the entry its join took goes back. It is its client's oldest waiting
+/// socket, so the newest that comes over the number ends it: it is dropped
+/// with nothing written after the refusal, and the newest stays.
+#[tokio::test]
+async fn at_act_a_socket_whose_join_was_refused_is_the_oldest_waiting_one_and_the_newest_ends_it() {
+    let app = TestApp::spawn_with_settings(|s| {
+        s.ws.socket_budget = "act".to_string();
+        s.ws.socket_budget_tunnel_client = Some(8);
+    })
+    .await;
+    let seeded = app.seed_tenant("sockrefused").await;
+    let budget = &app.state.socket_budget;
+    assert_eq!(
+        app.state.settings.ws.tunnel_client_waiting_at_most(),
+        Some(8)
+    );
+    let number = 8;
+    let (_agent_id, agent_token) = enroll(&app, &seeded, "sockrefused-machine").await;
+    let mut device = crate::retired_key_tests::connect(&app, &agent_token, &[]).await;
+    crate::retired_key_tests::join_admitted(&mut device, 73).await;
+    crate::retired_key_tests::join_admitted(&mut device, 74).await; // retires 73
+    crate::retired_key_tests::set_mode(&app, &seeded, "enforce").await;
+
+    let (client, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "sockrefused-client", "refused").await;
+    let client = ObjectId::parse_str(&client).unwrap();
+    let mut refused = connect_tunnel_client(&app, &token).await;
+    let mut join = join_over(73);
+    join["supports_join_refusal"] = json!(true);
+    send(&mut refused, join).await;
+    let answer = frame_holding(
+        &mut refused,
+        "rc:overlay.join_refused",
+        "",
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("the overlay refuses the join");
+    assert_eq!(answer["reason"], "key_retired", "{answer}");
+    let entries = &app.state.network().overlay_nodes_by_id;
+    let mut given_back = !entries.contains_key(&client);
+    for _ in 0..400 {
+        if given_back {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        given_back = !entries.contains_key(&client);
+    }
+    assert!(given_back, "the entry its join took went back");
+    let now = budget.gauges(Role::TunnelClient);
+    assert_eq!(
+        (now.sockets, now.waiting),
+        (1, 1),
+        "a refused join is no work: {now:?}"
+    );
+
+    let mut newer = Vec::new();
+    for _ in 1..number {
+        newer.push(connect_tunnel_client(&app, &token).await);
+    }
+    let now = budget.gauges(Role::TunnelClient);
+    assert_eq!(
+        (now.sockets, now.waiting, now.ended_total),
+        (number, number, 0),
+        "as many as the number wait, the refused socket among them: {now:?}"
+    );
+
+    let mut newest = connect_tunnel_client(&app, &token).await;
+    dropped_with_nothing_written(&mut refused).await;
+    assert!(stays_open_and_quiet(&mut newest).await);
+    for socket in &mut newer {
+        assert!(
+            stays_open_and_quiet(socket).await,
+            "only the refused socket is ended"
+        );
+    }
+    let now = eventually(budget, Role::TunnelClient, |g| g.sockets == number).await;
+    assert_eq!(
+        (
+            now.sockets,
+            now.waiting,
+            now.ended_total,
+            now.ended_then_worked_total
+        ),
+        (number, number, 1, 0),
+        "{now:?}"
+    );
+}
+
+// FR-162 P3 — a device's relay sockets.
+
+/// AC7 — on the relay at `act`: the registration in place carries work and
+/// stays, while other relay sockets of the same device that send no
+/// registration frame come and go. Over the number the oldest of those is
+/// dropped with nothing written, and the registration is still the first
+/// socket's.
+#[tokio::test]
+async fn at_act_the_relays_registration_in_place_stays_while_sockets_with_no_frame_come_and_go() {
+    let app = TestApp::spawn_with_settings(|s| {
+        s.ws.socket_budget = "act".to_string();
+        s.ws.socket_budget_relay = Some(4);
+    })
+    .await;
+    let seeded = app.seed_tenant("sockrelay").await;
+    let budget = &app.state.socket_budget;
+    let number = app.state.settings.ws.relay_waiting_at_most();
+    assert_eq!(number, Some(4));
+    let (_agent_id, token) = enroll(&app, &seeded, "sockrelay-machine").await;
+    let mut control = crate::retired_key_tests::connect(&app, &token, &[]).await;
+    crate::retired_key_tests::join_admitted(&mut control, 71).await;
+    let url = format!("ws://{}/derp?token={}", app.addr, urlencode(&token));
+    let (mut registered, _) = connect_async(&url).await.expect("the relay socket");
+    registered
+        .send(Message::Binary([71u8; 32].to_vec().into()))
+        .await
+        .unwrap();
+    let now = eventually(budget, Role::Relay, |g| g.sockets == 1 && g.waiting == 0).await;
+    assert_eq!(
+        (now.sockets, now.waiting),
+        (1, 0),
+        "the registration carries work: {now:?}"
+    );
+    let held_key = |app: &TestApp| {
+        app.state
+            .network()
+            .derp_registry
+            .iter()
+            .any(|entry| entry.key().1 == [71u8; 32])
+    };
+    assert!(held_key(&app), "the registration is in place");
+
+    let mut silent = Vec::new();
+    for _ in 0..5 {
+        silent.push(connect_async(&url).await.expect("a relay socket").0);
+    }
+    dropped_with_nothing_written(&mut silent.remove(0)).await;
+    for socket in &mut silent {
+        assert!(
+            stays_open_and_quiet(socket).await,
+            "only the oldest is ended"
+        );
+    }
+    assert!(
+        relay_stays_open_and_quiet(&mut registered).await,
+        "the registration in place stays"
+    );
+    drop(silent);
+    let now = eventually(budget, Role::Relay, |g| g.sockets == 1).await;
+    assert_eq!(
+        (
+            now.sockets,
+            now.waiting,
+            now.ended_total,
+            now.ended_then_worked_total
+        ),
+        (1, 0, 1, 0),
+        "{now:?}"
+    );
+    assert!(
+        held_key(&app),
+        "the registration is still the first socket's"
+    );
 }
