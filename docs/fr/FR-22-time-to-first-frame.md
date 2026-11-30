@@ -270,9 +270,12 @@ leaves a warning with no ending.
       **< 3 s**, a live session whose own connection survived the change is still live after it,
       and over at least 20 MAJOR changes on that host, with a night's idle and a resume after
       sleep among them, its wrong hand-overs never reach the hold.
-- [ ] **Part 5, docs.** `docs/remote-control.md` says how a control socket is replaced after a
+- [x] **Part 5, docs.** `docs/remote-control.md` says how a control socket is replaced after a
       network change: the race, its diagram, the config key, the shadow record's fields and the
       hold, in house style with `file:line` anchors, and `docs/README.md`'s row names it.
+      *(Read on master on 2026-11-30: `docs/remote-control.md` §12.1.8, the record's full field
+      list in `docs/real-time.md` "The control socket at a network change", and the
+      `docs/README.md` row for `remote-control.md`, which names §12.1.8.)*
 
 ## Open decisions
 
