@@ -30,8 +30,8 @@ Suites, harnesses and the nightly lane: **`docs/testing.md`**.
   green suite looks like. Set `RUST_LOG` and `--nocapture`; without a subscriber
   every `info!`/`warn!` explaining a refusal is discarded.
 - **CI runs this lane** — `.github/workflows/integration-tests.yml`, on master
-  pushes touching `crates/**` or `agents/roomlerd/**`, on PRs touching
-  `crates/tests/**`, and on dispatch (optional `filter`). Deliberately **not** on
+  pushes touching `crates/**` or `agents/roomlerd/**`, on PRs touching its
+  `pull_request.paths`, and on dispatch (optional `filter`). Deliberately **not** on
   every PR: a ~20 min job on every push trains people to ignore it.
   ⚠️ The lane asserts a **minimum test count** and a **leaked-database ceiling**,
   because a job that silently runs nothing is indistinguishable from a passing one
