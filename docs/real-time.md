@@ -173,10 +173,10 @@ sequenceDiagram
 |---|---|---|
 | Join | `ConferenceView.vue:613`, `stores/rooms.ts:273` `callConnectionId`, `:279` `joinCall`; server `call.rs:152`, `dao/room.rs:749` `join_participant` | The page waits up to `CALL_SOCKET_WAIT_MS` (`rooms.ts:263`, 10 s) for its socket's id (`stores/ws.ts:536` `waitForConnectionId`; the id comes with the `connected` frame, `ws.ts:222`), then starts the call and joins naming it. Past the bound it starts and joins nothing, and says why: "Failed to join call: Not connected to the server…" (`ConferenceView.vue:644`). A join on a connection that already holds a session closes that one first |
 | Leave | `rooms.ts:288` `leaveCall`, `call.rs:225`, `finalize_call_leave_db` (`call.rs:302`), `leave_participant` (`dao/room.rs:951`) | Names the socket's id at leave time and closes that connection's open session. With no body (older clients) it closes every open session of the person in the room |
-| Socket close | `ws_media.rs:83` `on_closed` | The leave the page never sent. The room comes from the socket's media (`media:join`), else from Mongo by the connection id (`:134`), and the same leave runs naming the socket (`:141`) |
+| Socket close | `ws_media.rs:84` `on_closed` | The leave the page never sent. The room comes from the socket's media (`media:join`), else from Mongo by the connection id (`:137`), and the same leave runs naming the socket (`:144`) |
 | A miss | `dao/room.rs:960`, the close itself `close_sessions` (`:1028`) | A leave or a socket close whose connection **never held** a session in that room closes the person's open sessions there that have no connection id: a page whose join went out before its socket had an id, or an older client's. A connection that holds its own session never touches them. Nor does one that held a session and closed it, because it is leaving twice: a repeated leave, a leave racing its socket's close, a leave after the call ended. A closed session keeps its `connection_id`, so the filter can tell (`$ne` on `sessions.connection_id`) |
 | Sweep | `maintenance.rs:63` `close_orphaned_call_state`, every rollup cycle | Closes the open sessions in rooms that are **not** `in_progress`. A room in progress is skipped, so the sweep never reaches a session that keeps its call's count above 0 |
-| Boot | `maintenance.rs:21` `stale_call_reset`, at startup under the lease (`crates/modules/conference/src/lib.rs:290`) | No call outlives a server start: every `in_progress` room is ended, then the sweep runs |
+| Boot | `maintenance.rs:21` `stale_call_reset`, at startup under the lease (`crates/modules/conference/src/lib.rs:298`) | No call outlives a server start: every `in_progress` room is ended, then the sweep runs |
 | Room deleted | `crates/modules/chat/src/room.rs:373`, `dao/room.rs:348` `cascade_delete` | The room's `room_members` rows go with its document, and their sessions with them. The call ends for everyone in it, on the pod serving it ([below](#a-room-deleted-mid-call-ends-its-call)) |
 
 What a leave naming connection C may close:
@@ -317,7 +317,7 @@ sequenceDiagram
 - `room:call_ended` is what the web client already reads as "this call is over for you"
   (`ui/src/stores/ws.ts:471`): it tears the call down, with no client change.
 - A join already on its way when the membership ends asks the gate again once its seat
-  exists (`ws_media.rs:457`): either the withdrawal sees that seat, or the seat sees the
+  exists (`ws_media.rs:491`): either the withdrawal sees that seat, or the seat sees the
   membership gone and closes itself before the client hears anything.
 - The routes answer the membership change whatever the hook says, since it has happened; a
   hook that fails (a database read or write of the call's books) is logged as an error with
@@ -376,7 +376,7 @@ sequenceDiagram
 ```
 
 - **The loop.** Every pod runs it in a task of its own (`seat_check::spawn`,
-  `seat_check.rs:280`, started at `crates/modules/conference/src/lib.rs:194`), every
+  `seat_check.rs:280`, started at `crates/modules/conference/src/lib.rs:202`), every
   `SEAT_CHECK_SECS` = 10 s (`seat_check.rs:109`), the room reconcile's cadence. A pass is a
   read half and an end half, in that order (`check_seats_once`, `:341`). The read half
   (`read_seats`, `:370`) first reads the pod's seats out of the room manager into owned
@@ -499,7 +499,7 @@ sequenceDiagram
   close loses the seat they held, and is admitted again on their next join. Before the guard
   decided, the same read-then-act window ran from the deciding read to the close, wider.
 - **Who holds a seat.** Every participant entry is made by `RoomManager::create_transports`
-  (`media/room_manager.rs:333`), whose one caller, `handle_media_join` (`ws_media.rs:442`),
+  (`media/room_manager.rs:333`), whose one caller, `handle_media_join` (`ws_media.rs:476`),
   takes a `JoinPass` that only `admit_join` mints (`media_gate.rs:138`). A recording is no
   seat (a member uploads it over REST), and the room manager's RTP taps are kept apart from
   its participants. ⚠️ A seat made any other way (a recorder, a bot, a pipe between pods or
@@ -615,7 +615,7 @@ sequenceDiagram
 - **The order: the delete first, then the hook.** Every admission reads the room's document
   (`media_gate.rs:127`), so once it is gone nothing new is admitted while the call ends. A
   join or a start already on its way when the room went looks again once it has built its
-  seat or its router (`ws_media.rs:466`, `call.rs:62`), and a room that is gone takes an
+  seat or its router (`ws_media.rs:500`, `call.rs:62`), and a room that is gone takes an
   empty router with it.
 - **One teardown.** Whatever finds a deleted room's call ends it in `close_room_here`
   (`media_cluster.rs:475`), the way `call/end` ends a call: every seat's transports,
@@ -705,7 +705,7 @@ Each socket has a token bucket for its `media:*` frames: `[meetings] media_frame
 frames at once (400), refilled at `media_frame_rate` a second (20)
 (`crates/config/src/settings.rs:323`, `:328`; env `ROOMLER__MEETINGS__MEDIA_FRAME_BURST` and
 `…_RATE`; `0` turns the limit off). A frame is counted on the pod that holds the socket, as it
-arrives and before anything is looked up for it (`ws_media.rs:56`), so a frame forwarded to
+arrives and before anything is looked up for it (`ws_media.rs:57`), so a frame forwarded to
 the call's owner pod is counted once, where it came in.
 
 | A frame over the limit | Where |
@@ -764,9 +764,9 @@ sequenceDiagram
 
 | Message | Change | Where |
 |---|---|---|
-| `media:join` | `caps: ["view"]` declares a client that will report its view. Read only while the lever is on | `crates/modules/conference/src/ws_media.rs:434` |
-| `media:transport_created` | `meeting: { view, audio_dtx, simulcast: null }` — the levers this server runs, so a behaviour the client carries (DTX now, simulcast in P2) keeps a server-side switch | `ws_media.rs:604`, `meeting_levers` at `:813` |
-| `media:view` | `{ room_id, seq, video: [{ producer_id, w, h }] }`, the WHOLE rendered set, never a delta: idempotent, self-healing after a lost message. `seq` only grows, and the server drops a report older than the one it holds. `w`/`h` are device pixels, kept for P2's layer map | the arm at `ws_media.rs:287`, the handler at `:830`, applied by `RoomManager::apply_view` (`media/room_manager.rs:654`) |
+| `media:join` | `caps: ["view"]` declares a client that will report its view. Read only while the lever is on | `crates/modules/conference/src/ws_media.rs:468` |
+| `media:transport_created` | `meeting: { view, audio_dtx, simulcast: null }` — the levers this server runs, so a behaviour the client carries (DTX now, simulcast in P2) keeps a server-side switch | `ws_media.rs:638`, `meeting_levers` at `:847` |
+| `media:view` | `{ room_id, seq, video: [{ producer_id, w, h }] }`, the WHOLE rendered set, never a delta: idempotent, self-healing after a lost message. `seq` only grows, and the server drops a report older than the one it holds. `w`/`h` are device pixels, kept for P2's layer map | the arm at `ws_media.rs:321`, the handler at `:864`, applied by `RoomManager::apply_view` (`media/room_manager.rs:654`) |
 
 It is dispatched where `media:consume` is — through the C-4 placement gate — so a viewer
 whose socket is on the other pod reaches the owner's participant state over `media.cmd`
@@ -896,7 +896,7 @@ more packets than one worker carries without it.
 **Reading it.** `GET /api/cluster/status` gains `local.media_video_paused` — the video
 consumers held back by their viewers' views, never the owner's FR-30 pause
 (`crates/api/src/cluster/metrics.rs:100`, from `MediaGauges::video_paused_total`,
-`crates/modules/conference/src/lib.rs:128`) — and each row of `media_rooms_detail` its
+`crates/modules/conference/src/lib.rs:135`) — and each row of `media_rooms_detail` its
 `video_paused`. With `RUST_LOG=roomler_ai_mod_conference=debug` every applied report logs
 `view applied` with `resumed` and `paused` counts. What this lever buys in packets, and the
 two that follow it (simulcast, a room piped across workers), are in the FR's §3.0.
@@ -1091,7 +1091,7 @@ A registration that a rotation ended closes with
   returns, and the writer sends it (`pump_server_messages`, `:1792`). The pump starts only
   once the registration's read of the row admits the connection (`:483`,
   [below](#how-an-agent-socket-ended-3517)). The queue holds 64 messages, as many as the Hub's
-  channel to a device (`SERVER_TX_CAPACITY`, `crates/modules/fleet/src/hub.rs:46`), and
+  channel to a device (`SERVER_TX_CAPACITY`, `crates/modules/fleet/src/hub.rs:47`), and
   16 MiB. A full queue drops the message, as a full channel to a device does, and the
   socket stays; one WARN a second at most counts the drops (`agent WS queue full:
   messages dropped`, with `dropped`). The one sender that waits instead is a hello's
@@ -1152,11 +1152,11 @@ A registration that a rotation ended closes with
   `socket:seat_ended`, or a close with code 4030, arms no redial (FR-162 P2, `:311`
   `park`): it dials once when it comes into view again, or when its person presses
   Reconnect on its notice (`:339` `resume`). Every dial names its page (`:142`). Every
-  end of the socket runs its cleanup once (`crates/api/src/ws/handler.rs:447`).
+  end of the socket runs its cleanup once (`crates/api/src/ws/handler.rs:456`).
 - One rule holds on an agent's control socket and on a browser tab's socket: the
   WebSocket library answers a Ping with one Pong, with the Ping's payload, and neither
   read loop sends a Pong (#4675, `crates/modules/fleet/src/socket.rs:1166`; #4692,
-  `crates/api/src/ws/handler.rs:488`).
+  `crates/api/src/ws/handler.rs:497`).
 - Every socket holds a place in its pod's table of sockets, under its identity, from
   its upgrade to the end of its task. The table is counted and recorded, and it
   refuses no socket. At `act` it ends one kind: a device's oldest socket that has said
@@ -1421,18 +1421,18 @@ flowchart LR
 | `budget` | — | the socket budget ended the socket before its hello (FR-162 P1): its device held more sockets that had said no hello than its number, and this was the oldest of them. Nothing was registered for it, so the disconnect line never says this. Only the line before a hello does, at debug (**Before the hello**, below) |
 
 `by`, for `cause=cancelled`. Each trigger records itself just before its notify
-(`AgentCancel`, `crates/modules/fleet/src/hub.rs:228`), with the notify call itself
+(`AgentCancel`, `crates/modules/fleet/src/hub.rs:229`), with the notify call itself
 unchanged. The cancel arm's own line, `agent connection cancelled by Hub; exiting
 read-loop`, carries the same `by`.
 
 | `by` | the trigger |
 |---|---|
-| `replaced` | a newer connection for the same agent registered (`Hub::register_agent_resuming`, `hub.rs:1176`): a reconnect that beat the old socket's teardown, a hand-over, or two daemons on one identity. A hand-over (FR-22 P5b) is the device's hello on the replacement it dialled at a network change: it says no close on the old socket, so that socket's line reads `cause=cancelled by=replaced`, and the device's own record names its exit `handover` ([above](#the-control-socket-at-a-network-change-fr-22-part-5)) |
-| `idle_nudge` | the idle nudge cycled an idle agent, so its reconnect re-hashes through the LB (`Hub::nudge_agent_if_idle`, `hub.rs:1450`) |
-| `renumber` | an overlay renumber (`Hub::cycle_agent_ws`, `hub.rs:1478`) |
-| `shutdown` | this pod's graceful shutdown (`Hub::cancel_all_agents`, `hub.rs:1493`) |
+| `replaced` | a newer connection for the same agent registered (`Hub::register_agent_resuming`, `hub.rs:1184`): a reconnect that beat the old socket's teardown, a hand-over, or two daemons on one identity. A hand-over (FR-22 P5b) is the device's hello on the replacement it dialled at a network change: it says no close on the old socket, so that socket's line reads `cause=cancelled by=replaced`, and the device's own record names its exit `handover` ([above](#the-control-socket-at-a-network-change-fr-22-part-5)) |
+| `idle_nudge` | the idle nudge cycled an idle agent, so its reconnect re-hashes through the LB (`Hub::nudge_agent_if_idle`, `hub.rs:1458`) |
+| `renumber` | an overlay renumber (`Hub::cycle_agent_ws`, `hub.rs:1486`) |
+| `shutdown` | this pod's graceful shutdown (`Hub::cancel_all_agents`, `hub.rs:1501`) |
 | `rotated` | the device's token rotated (FR-155), and this connection was admitted below the new generation (`Hub::end_below_generation`, `crates/modules/fleet/src/hub/rotation.rs:244`): on the pod the rotation reached, on another through the control channel's `end_below_generation` (`ctrl.rs:284`), or, while the rotation is on, in any pod's own check of its entries against their rows' generations, once a period of `rc.presence_sweep_secs` (FR-155 P1c: `generation_check::run`, `crates/modules/fleet/src/generation_check.rs:105`, with `rc.row_liveness_check` off, and the round's `after_read`, `:277`, with it on, #4704). Nothing is sent to the device first |
-| `removed` | the device was removed, and 5 s (`REMOVED_CLOSE_WITHIN`, `hub.rs:430`) have passed since the kick took this connection out of the hub (`Hub::kick_removed_agent`, `hub.rs:1354`, #4670): on the pod the removal ran on, or on the one that holds the socket, through the control channel's `kick` (`ctrl.rs:75`). The device was told `rc:goodbye AgentDeleted` at the kick when its removal tells it ([`device-credentials.md`](device-credentials.md#a-connected-device-is-told-at-once-and-its-socket-ends-within-5-s-2267-4670)). A pod's round ends a connection the same way, told unless `rc.removal_goodbye` is off, once it reads the device's row removed, or once two of its reads in a row miss the row (`Hub::end_for_its_row`, `crates/modules/fleet/src/hub/row_check.rs:81`, #4704, [above](#connection-hygiene)) |
+| `removed` | the device was removed, and 5 s (`REMOVED_CLOSE_WITHIN`, `hub.rs:431`) have passed since the kick took this connection out of the hub (`Hub::kick_removed_agent`, `hub.rs:1362`, #4670): on the pod the removal ran on, or on the one that holds the socket, through the control channel's `kick` (`ctrl.rs:75`). The device was told `rc:goodbye AgentDeleted` at the kick when its removal tells it ([`device-credentials.md`](device-credentials.md#a-connected-device-is-told-at-once-and-its-socket-ends-within-5-s-2267-4670)). A pod's round ends a connection the same way, told unless `rc.removal_goodbye` is off, once it reads the device's row removed, or once two of its reads in a row miss the row (`Hub::end_for_its_row`, `crates/modules/fleet/src/hub/row_check.rs:81`, #4704, [above](#connection-hygiene)) |
 | `quarantined` | a pod's round read the device's row quarantined, and 5 s (`REMOVED_CLOSE_WITHIN`) have passed since it took this connection out of the hub (`Hub::end_for_its_row`, `crates/modules/fleet/src/hub/row_check.rs:81`, #4704). The device was told the upgrade's `rc:goodbye AgentDeleted`, and the teardown closes the socket with the upgrade's close frame 4003 `agent_deleted` (`close_queue`, `crates/modules/fleet/src/socket.rs:2225`) |
 | `unknown` | a cancel with no trigger recorded. Nothing fires one today |
 
@@ -1562,7 +1562,7 @@ Then, whatever the rotation says, every registration runs in one order (#4685):
 
 A refused row ends the connection at step 2 (`socket.rs:352-381`), as a kicked connection
 ends. Its own entry leaves the Hub by its tx identity (`Hub::end_refused_registration`,
-`crates/modules/fleet/src/hub.rs:1404`), so a newer connection of the device is never taken
+`crates/modules/fleet/src/hub.rs:1412`), so a newer connection of the device is never taken
 out by it, and the device's sessions end. The goodbye and the close frame go on the writer's
 queue (`queue_refusal`, `socket.rs:1706`), and the teardown runs with `cause=refused`. The
 entry is gone by then, so the teardown writes no `Offline`, releases no presence and runs no
@@ -1664,11 +1664,11 @@ stateDiagram-v2
   names the permit (`let _permit = permit;`), because a capture the body never names is
   not moved in at all.
 - **Dropping the permit is the one way out of the table** (`impl Drop for Permit`,
-  `crates/core/src/ws/budget.rs:1517`), so every end of a socket's task gives the place
+  `crates/core/src/ws/budget.rs:1539`), so every end of a socket's task gives the place
   back, and none has a line of its own to forget.
 - **A device's socket stops waiting when its hello is read** (`hello_under_budget`,
   `crates/modules/fleet/src/socket.rs:2257`, over `Permit::working`,
-  `crates/core/src/ws/budget.rs:1288`). From there the table never chooses it. The step
+  `crates/core/src/ws/budget.rs:1266`). From there the table never chooses it. The step
   comes before anything registers, so no connection the Hub holds is one the budget
   ended.
 - **Only a device's waiting sockets are held against a number**
@@ -1747,7 +1747,7 @@ A page names itself on every dial with `page=<id>`, an id it makes once per load
 alphabet as a page's name and anything else as no name, and refuses no dial for the word
 (`page_named`, `crates/core/src/ws/upgrade.rs:89`). A person's sockets are counted by
 **seats**: one for each page, and one for each socket that names no page (`admit_person`,
-`crates/core/src/ws/budget.rs:770`). ⚠️ This seat is a page's place in the pod's socket
+`crates/core/src/ws/budget.rs:744`). ⚠️ This seat is a page's place in the pod's socket
 table. It is not the seat a connection holds in a call's media
 ([above](#a-seat-ends-with-the-membership-that-admitted-it)).
 
@@ -1766,10 +1766,10 @@ stateDiagram-v2
 
 - **A page that dials again takes its own seat, at any count.** Its newest socket holds
   the seat, and the socket it replaced shares it until that socket's task ends. A replaced
-  socket is left 90 s (`REPLACED_FOR`, `crates/core/src/ws/budget.rs:176`), and a seat
-  keeps sixteen of them (`REPLACED_KEPT`, `:172`). Past either, `act` drops the socket
+  socket is left 90 s (`REPLACED_FOR`, `crates/core/src/ws/budget.rs:178`), and a seat
+  keeps sixteen of them (`REPLACED_KEPT`, `:174`). Past either, `act` drops the socket
   with nothing written, as it drops a device's (`seat_end`,
-  `crates/api/src/ws/handler.rs:379`).
+  `crates/api/src/ws/handler.rs:382`).
   A replaced socket that carries a call or a session is not ended by its time or by the
   count of kept sockets: a page that has dialed again has its call on the older socket
   until it takes it over. Past its time, its task asks the table again as soon as nothing
@@ -1782,16 +1782,16 @@ stateDiagram-v2
   `crates/config/src/settings.rs:1780`). With no number, nothing is held against one.
 - **At `act`, one page more than the ceiling is let in**, and the seat open longest that
   carries no call and no session ends for it (`idle_seat`,
-  `crates/core/src/ws/budget.rs:367`). Its page reads the line
+  `crates/core/src/ws/budget.rs:384`). Its page reads the line
   `{"type":"socket:seat_ended"}` and then a close frame with the code 4030 and the reason
   `seat-ended`, on its connection's queue behind what that holds (`tell_page`,
-  `crates/api/src/ws/handler.rs:512`). The page answers with its own close, within 5 s or
+  `crates/api/src/ws/handler.rs:521`). The page answers with its own close, within 5 s or
   the socket is dropped, and waits for its person (`park`, `ui/src/stores/ws.ts:311`).
 - **When every seat carries a call or a session, the newest page is the one told**, as
   its socket's first frames and with no `connected` frame ahead of them, and nothing live
   is cut.
 - **A dial that names no page is a seat of its own.** At the ceiling `act` answers it 429
-  ahead of its upgrade (`at_the_ceiling`, `crates/api/src/ws/handler.rs:105`), and no seat
+  ahead of its upgrade (`at_the_ceiling`, `crates/api/src/ws/handler.rs:106`), and no seat
   ends for it.
 - **A seat carries work while a module holds a mark on one of its connections**
   (`SocketBudget::mark`, `crates/core/src/ws/budget.rs:1488`). The module names the
@@ -1872,7 +1872,7 @@ the upgrade's wait: the end is heard while the work is out and the work goes on,
 socket that is already ended starts none.
 
 Nine unit tests hold the end of a person's socket by the budget (`serve`,
-`crates/api/src/ws/handler.rs:447`, and `seat_end`, `:379`). A told page reads what its
+`crates/api/src/ws/handler.rs:456`, and `seat_end`, `:382`). A told page reads what its
 connection had queued, then the line and the close frame, and its own close ends the
 socket. A page that does not answer is dropped at the bound, the writer's end ends that
 wait at once, and a dropped socket is written nothing. The seat's end is heard as told at
