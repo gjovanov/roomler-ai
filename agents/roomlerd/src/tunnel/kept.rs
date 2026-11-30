@@ -293,12 +293,6 @@ impl<P: KeptPeer> KeptTunnels<P> {
         self.window
     }
 
-    /// This connection keeps what its next detach finds: the switch is on and
-    /// a window is announced.
-    pub(crate) fn keeps(&self) -> bool {
-        self.survive && self.window.is_some()
-    }
-
     /// What the hello claimed, for the connection's map: each session moves
     /// to `claimed` with its own deadline. One that lapsed since the hello
     /// ends instead.
@@ -482,17 +476,21 @@ impl<P: KeptPeer> KeptTunnels<P> {
         }
     }
 
-    /// `session_id` is kept, with no connection's claim on it yet.
+    /// `session_id` is kept, with no connection's claim on it yet. The cells'.
+    #[cfg(test)]
     pub(crate) fn is_kept(&self, session_id: ObjectId) -> bool {
         self.away.contains_key(&session_id)
     }
 
-    /// `session_id` is claimed on this connection and not yet answered.
+    /// `session_id` is claimed on this connection and not yet answered. The
+    /// cells'.
+    #[cfg(test)]
     pub(crate) fn is_claimed(&self, session_id: ObjectId) -> bool {
         self.claimed.contains_key(&session_id)
     }
 
-    /// The deadline of a session the table holds.
+    /// The deadline of a session the table holds. The cells'.
+    #[cfg(test)]
     pub(crate) fn deadline(&self, session_id: ObjectId) -> Option<Instant> {
         self.away
             .get(&session_id)
@@ -527,6 +525,14 @@ mod tests {
     use crate::tunnel::reap::TUNNEL_REAP_CAP;
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::mpsc;
+
+    impl<P: KeptPeer> KeptTunnels<P> {
+        /// This connection keeps what its next detach finds: the switch is on
+        /// and a window is announced.
+        fn keeps(&self) -> bool {
+            self.survive && self.window.is_some()
+        }
+    }
 
     /// A peer the table can keep, which counts its ends.
     #[derive(Default)]
