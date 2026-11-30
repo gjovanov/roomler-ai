@@ -2,8 +2,10 @@
 
 **Issue:** [#4686](https://github.com/gjovanov/roomler-ai/issues/4686) · **Status:** P0 is built and on master (2026-11-29,
 #4693), at level `shadow`: it counts, and ends no socket. P1 is built (2026-11-30): a build can run at `act`, where a
-device's oldest waiting socket over its number is ended. Production stays at `shadow` until AC1's day is read. No budget
-acts on a role before that role's counts are read.
+device's oldest waiting socket over its number is ended (#4713). Production stays at `shadow` until AC1's day is read.
+No budget acts on a role before that role's counts are read. The code reads for P2 and P3 are done (2026-11-30), and
+nothing of either is built. Both are built ahead of P0's week (decided 2026-11-30), and the budget of each of their
+roles stays unset until that week is read.
 **Builds on:** [FR-69](FR-69-modular-monolith.md) (one mechanism in the core, a policy with each role's owner)
 **Related:** [FR-22](FR-22-time-to-first-frame.md) Part 5 (a daemon's second socket at a network change),
 [FR-138](FR-138-the-session-outlives-its-control-socket.md) (what a device's hello claims back),
@@ -21,6 +23,12 @@ the server's ping)
 3. A socket that carries work is never ended by the budget.
 4. The numbers come from the field before any budget acts. The first phase only counts.
 
+Goals 2 and 3 hold as written for a device, a tunnel client and the relay. For a person, work is a call or a
+remote-control session on a page, and the two goals meet at the ceiling of pages: when every page that person has
+open carries one, either the newest is answered and stays out, or a page that carries work ends. D3 says which. A
+socket that names no page is answered at the ceiling too, so that a page which cannot be told is never the reason
+another page ends.
+
 A pod is shared by every organization on it, and each socket costs it a task, a descriptor and memory. What one
 identity holds there should be what a real client needs. Nothing here puts the server in a data path: the budget
 counts sockets and reads no frame.
@@ -34,7 +42,7 @@ counts sockets and reads no frame.
 | A device | One registered control connection. A newer registration replaces the older one. A machine enrolled in several organizations is one identity in each | `Hub::admit_agent`, called at `crates/modules/fleet/src/hub.rs:1127` |
 | A device, for seconds | A second socket that has not said hello: a reconnect that overlaps the old socket's end, or the replacement a daemon dials at a network change | [real-time.md](../real-time.md#the-control-socket-at-a-network-change-fr-22-part-5) |
 | A person | One socket for each tab and each app that is signed in | `ws_upgrade_user`, `crates/api/src/ws/handler.rs:120` |
-| A tunnel client | One | `ws_upgrade_tunnel_client`, `crates/modules/network/src/tunnel.rs:2753` |
+| A tunnel client | One for each `roomler forward` or `roomler socks5` process, and one for each device a mesh process reaches. This row read "One" until the code read of 2026-11-30 | `ws_upgrade_tunnel_client`, `crates/modules/network/src/tunnel.rs:2753` |
 | A device, on the relay | One for each network key | `derp_upgrade`, `crates/modules/network/src/derp.rs:939` |
 
 A device's socket waits for its hello for up to 120 s (`HELLO_WAIT`, `crates/modules/fleet/src/socket.rs:1735`, read
@@ -114,9 +122,13 @@ new one is let in.
   reason of its own. P1's second review read the daemon and found that it takes a close frame for a clean end and
   dials again with no wait, so the frame was taken out before P1 merged (What P1 built, below).
 
-**A person, a tunnel client, the relay.** P2 and P3 decide, with P0's numbers. One rule is fixed now: a socket the
-budget ends is told why with a close its client does not dial again on by itself. Without that rule two tabs over a
-budget would end each other for as long as both stay open.
+**A person, a tunnel client, the relay.** This spec first fixed one rule for them: a socket the budget ends is told
+why with a close its client does not dial again on by itself. The code reads of 2026-11-30 found that no released
+client of these three roles has an answer for such a close: none reads a close code, and each dials again by itself.
+So none can keep that rule. It is replaced by the rule a device's sockets already follow: **the budget ends a socket
+that nobody is using.** For a tunnel client and the relay that is the whole rule. A person has one case more, a page
+over the ceiling, and D3 rules it. What nobody is using is for each role, and what P2 and P3 build, is in
+[What the code reads found](#what-the-code-reads-found-and-what-p2-and-p3-build).
 
 ### The three levels
 
@@ -254,6 +266,145 @@ As above, this section names each item and its file, and the line numbers are in
 - **Production's level is not P1's to change.** A build that can act runs at the setting, and the setting stays
   `shadow` until AC1's day is read and D1 gives the number.
 
+### What the code reads found, and what P2 and P3 build
+
+Read on 2026-11-30 at master `4bba0bf74`, before any of P2 or P3 is built, and then checked against the code by a
+second reader. As above, this section names each item and its file, with no line numbers.
+
+**No released client of these roles has an answer for a socket the budget ended.** None reads a close code, and each
+one dials again by itself.
+
+| Client | After its socket ends | Where |
+|---|---|---|
+| The page | It dials again 3 s later, each time, whatever ended the socket. Its close handler takes no event, so it reads no close code. A line sent ahead of the close reaches its message handler, which has no case for one | `socket.onclose` and `socket.onmessage`, `ui/src/stores/ws.ts` |
+| `roomler`, the tunnel client | It dials again 1 s later when its data plane had come up. In every other case its wait doubles from 1 s to 30 s. It reads the server's typed answers ahead of a close: the ones that cannot heal end the process, and every other one leaves it dialing | `reconnect`, `agents/roomler-cli/src/forward.rs`; `refused_for_good`, `crates/tunnel-core/src/refusal.rs` |
+| A daemon, on the relay | It dials again about 1 s after any socket that was accepted. Its wait grows only while dials fail, to 10 s. It reads no text on this socket | `DERP_BACKOFF_MAX` and `run`, `agents/roomlerd/src/derp.rs` |
+
+So a close that tells a client to stay away reaches no client that would. The rule for these roles is the one a
+device's sockets follow: the budget ends a socket that nobody is using. What that is differs for each role, and a
+person has one case more, at the ceiling.
+
+**A person (P2).**
+
+- **What a person holds.** One socket for each page, and for a moment two. The page's store holds one socket at a
+  time (`connect`, `ui/src/stores/ws.ts`). When a page dials again, after a network change or when it moves its
+  socket for a remote-control session (`forceRedial`, the same file), the pod still holds the older socket until it
+  reads that one's end. A call, the remote-control viewer and the notifications all ride the page's one socket. The
+  companion shows the same page, which is one more. Pages do not know of each other.
+- **What rides on it.** When a person's socket ends, the server ends the remote-control sessions that page controls
+  and closes that page's place in a call (`unregister_controller` and `ws_closed`, both called in
+  `crates/api/src/ws/handler.rs`). A session that FR-138's hold keeps for its viewer is the exception
+  (`viewer_gone`, `crates/modules/fleet/src/hub/hold.rs`): its page takes it back on its next socket (`rejoin`, the
+  same file).
+- **A call is tied to the connection that joined it.** When a place in a call closes and it was that person's last
+  one, the call is settled, and it ends when nobody is left in it (`finalize_call_leave_db`,
+  `crates/modules/conference/src/call.rs`). A page whose join went into a dead socket joins again on its next one
+  (`joinRoom`, `ui/src/stores/conference.ts`), and it counts on the older socket's place still being open until
+  then. A call its person started alone would end otherwise.
+- **What nobody is using.** A socket its page replaced 90 s ago, or the oldest of seventeen it has replaced. Its page
+  gave it up, as a daemon gives up an attempt, and by then the page has taken over what it carried, or that has ended
+  with it. The pod cannot tell such a socket from any other, because nothing says which page a socket belongs to.
+- **Silence is no sign.** The server pings a person's socket every 30 s, and a ping that falls due during a write
+  goes out after it. A healthy socket can be quiet for a period and a write, which is 60 s
+  (`USER_SOCKET_PING_EVERY`, `USER_SOCKET_SEND_DEADLINE`, `crates/core/src/ws/writer.rs`). That is why the pod ends
+  a socket only at 90 s of silence (`USER_SOCKET_SILENT_PERIODS`). The budget adds no rule about silence.
+- **What P2 builds: a seat for each page.**
+  - **A page names itself.** It makes a random id when it loads, long enough that no two pages share one, keeps it
+    in memory, and sends it with every dial. The pod matches it within one person. Storage is the wrong place for
+    it: a duplicated tab copies the page's session storage.
+  - **A page has one seat.** Its newest socket takes the seat, at any count, so a page's own replacement is always
+    let in. The sockets it replaced share the seat and are not counted again. Each is left to end as it does today:
+    its page may be taking a call or a session over from it, and the pod that holds it cannot always know, since a
+    call's join can be answered by another pod. The budget ends a replaced socket in two cases only, with nothing
+    written to it: when 90 s have passed since it was replaced, and when its seat keeps sixteen replaced sockets
+    and its page replaces one more, which ends the oldest of them. Sixteen is past what a page does in the time a
+    join needs. A join that went into a dead socket is made again about 18 s later, after 10 s for its answer and
+    8 s for the new socket. In that time a page dials six or seven times at 3 s apart, and it dials at once only to
+    move its socket for a remote-control session, seven times in a row at most: once at the session's start and
+    six times when the server moves it (`RC_REHOME_MAX_REDIALS`, `ui/src/composables/useRemoteControl.ts`).
+  - **The seat is a pod's own.** A dial that lands on another pod is a new seat there. A page that moves its socket
+    to a device's organization for a remote-control session can land on another pod.
+  - **A person's number counts seats.** It is a ceiling, set well above the largest count a real person shows in
+    P0's week.
+  - **One page more than the ceiling is let in, and one seat is ended** (D3, answered): the seat open longest
+    that carries no call and no remote-control session. Its page is told, with a line and a close code of its own,
+    and waits for its person. When every seat carries one, the newest page is told instead, and nothing live is cut.
+  - **A socket that names no page is a seat of its own.** It is a page loaded earlier than the page's part, or a
+    client that is no page. It can be the seat ended at the ceiling, and it is never the reason another seat ends:
+    at the ceiling its dial is answered before the upgrade completes.
+- **How the pod knows what a seat carries.** P0 counts a person's socket as carrying work from its first frame.
+  Under P2 a seat carries work while a call or a remote-control session runs on its page, and that is read only
+  when a seat has to end at the ceiling. The module that owns the call or session marks the connection through the
+  core while it runs, and the core asks no module, as [FR-69](FR-69-modular-monolith.md) has it. A seat carries
+  work while any of its sockets carries a mark, the replaced ones included: a page that has dialed again has its
+  call or session on the older socket until it takes it over. A call's join can be answered by another pod, so the
+  conference module carries the mark to the pod that holds the connection, and the join is answered only once the
+  mark is set there. The mark is set under the table's lock, where `Permit::working` decides: a seat the table has
+  already chosen to end takes no mark, and the call or session that asked for it is refused on that socket.
+- **The page's part.** It names itself. It takes itself for connected at the server's `connected` frame, where today
+  it does at the socket's open, so a dial that is told sets nothing off on the page. It reads the line and the close
+  code, and for that code alone no path of the page dials by itself: it says that the account has more pages open
+  than a pod keeps connected, and it dials when the page comes into view again or its person presses the notice's
+  button. Every other end is answered as today. This part ships ahead of the server's.
+- **A page loaded earlier** cannot read the line. Ended at the ceiling, it dials again every 3 s, and while its
+  person stays at the ceiling each dial is answered before the upgrade completes. The page takes no such dial for a
+  connection, so it refetches nothing, and no seat ends for it. Its own banner says that it is reconnecting. It is
+  let in when a seat is free, and a reload by its person gives it the page's part. The same holds for such a page
+  whose own socket drops while its person is at the ceiling: it is out at least until the pod reads the older
+  socket's end, which takes up to 90 s, and a call it was joining fails.
+
+**A tunnel client (P3).**
+
+- **What it holds.** One socket for each `roomler forward` or `roomler socks5` process, and one for each device a
+  mesh process reaches (`get_or_spawn_proxy`, `agents/roomler-cli/src/mesh.rs`). The server seats them side by
+  side (the seats a client's presence takes, `crates/modules/fleet/src/agent.rs`).
+- **When it carries work.** From the moment its session is in the pod's table (`tunnel_clients_by_session`,
+  `crates/modules/network/src/tunnel.rs`), or from the moment its client joins the overlay over it. The server
+  takes an overlay join on this socket (`relay_overlay_msg_from_node`, `crates/modules/network/src/overlay.rs`),
+  and no client in today's tree sends one there. A released client asks for its session as soon as it is connected,
+  and gives the attempt up after 15 s with no answer (`TUNNEL_OPEN_TIMEOUT`, `crates/tunnel-core/src/driver.rs`).
+- **What rides on it.** Its session, and with it every forward of that process. A tunnel client's session ends with
+  its socket.
+- **What a socket holds ahead of its session.** A presence seat for its client, and the entry that routes overlay
+  messages to its client (`PresenceRecord::open` and `overlay_nodes_by_id`, in the server's file). That entry is
+  keyed by the client, and the end of any of its sockets removes it.
+- **What nobody is using.** A socket with no session and no overlay join: an attempt in flight, or one its client
+  gave up.
+- **What P3 builds.** The device's shape. A tunnel client's socket waits until it carries work, and only a waiting
+  one can be ended. One that holds a session never is. The step that turns a socket to carrying work is the one that
+  decides, so a socket the budget ended opens no session. It is dropped, and a released client answers that by its
+  growing wait, because its data plane had not come up. It is never sent one of the answers that end a client for
+  good (`refused_for_good`). An ended socket gives back its own presence seat. P3 also makes the overlay entry, its
+  removal and the overlay leave (`handle_overlay_leave`) act for their own socket alone, so an ended socket takes
+  nothing of another socket of its client with it.
+- **The number.** After a roll every process of one client dials in the same second, so the number is at least the
+  largest count of sockets one client shows in P0's week. A wait for the session bounds a waiting socket in time, as
+  `HELLO_WAIT` does for a device. D6 asks whether that wait is enough by itself.
+
+**A device on the relay (P3).**
+
+- **What it holds.** One socket for each organization's network. A daemon dials one and holds one at a time (`run`,
+  `agents/roomlerd/src/derp.rs`).
+- **When it carries work.** Once its registration frame is read and admitted
+  (`handle_derp_socket`, `crates/modules/network/src/derp.rs`). A daemon sends that frame as soon as it is connected.
+- **What a newer socket does to an older one.** The newer registration takes the inbound routing, since the older
+  socket may be one a middlebox holds open with nothing behind it (the note on a re-registration, in the same
+  function). The older socket is not closed by that. It goes on as a sender until its own end is read, and a move to
+  another pod reaches the newer one alone, whose cancel took the older one's place.
+- **What rides on it.** The relayed path of every pair that cannot reach each other directly, and the tunnel legs
+  that run over the relay. The budget never ends the registration in place: its daemon would dial again about 1 s
+  later, each time.
+- **What nobody is using.** A socket that has sent no registration frame.
+- **What P3 builds.** A relay socket waits until its registration is admitted, and over the number the oldest waiting
+  one is dropped. The step that turns it to carrying work comes ahead of the write of its registration, so a socket
+  the budget ended writes none and replaces none. A wait for the registration frame bounds a waiting socket in time
+  (D7).
+- **A socket whose registration a newer one replaced** is left to D7. One daemon never drives two sockets, so the
+  replaced one is usually dead. Two live copies of one identity are the other case: each holds its socket today,
+  and if the replaced one were ended they would take the registration from each other about once a second.
+- **The relay's own ends keep their meaning.** A move to another pod and the rotation of a device's credential end
+  sockets through the relay's own record. The budget counts neither as its own and ends no socket they are moving.
+
 ### What must not break
 
 | Case | Why it holds |
@@ -267,6 +418,21 @@ As above, this section names each item and its file, and the line numbers are in
 | Two pods | Each counts its own sockets. An identity can hold its budget on each, which is still a bound |
 | A stalled pod | A plain mutex, never held across an await |
 | A count that never comes down | The permit's drop is the only thing that lowers a count, and the socket's task owns the permit |
+| A person with many pages open | Each page has a seat, and the ceiling is set well above the largest real count |
+| A page that dials again after a network change | Its newest socket takes its seat at any count on the pod that holds its older socket, and no other page ends for it there |
+| A page that moves its socket to a device's organization for a remote-control session | On the same pod its seat moves with it. On another pod it is a new seat, by that pod's count |
+| A call or a remote-control session on a page | A seat that carries one is never the seat ended at the ceiling. When every seat carries one, the newest page is told and nothing is cut |
+| A call whose page changed sockets while it was joining | The socket it replaced shares its seat and is left to end as today, so the page's new join comes first |
+| A remote-control session whose page changed sockets | The socket it replaced is left to end as today. One its viewer may hold comes back by FR-138's hold and the page's rejoin |
+| A page loaded earlier than P2's page part | It is a seat of its own. Ended at the ceiling, it dials every 3 s and is answered before the upgrade completes, so it refetches nothing and no seat ends for it. A reload by its person brings it back |
+| A page loaded earlier whose own socket drops while its person is at the ceiling | It is out at least until the pod reads its older socket's end, which takes up to 90 s, and a call it was joining fails. A page with the page's part is let in at once |
+| An office behind one address with one person at the ceiling | A dial answered before the upgrade completes sets off none of the page's requests, so it spends none of that address's request limit |
+| A tunnel client with many forwards | A socket that holds a session is never ended. The number is at least the count that dials at once after a roll |
+| A tunnel client's socket that joined the overlay | It carries work from that join, with a session or with none |
+| The other sockets of one tunnel client | An ended socket gives back its own presence seat and takes nothing of theirs |
+| A daemon's relay socket in use | The registration in place is never ended by the budget, and a socket the budget ended writes no registration |
+| FR-155's rule that nothing is awaited between the read of a device's generation and the write of its registration | The step that decides is no await |
+| Two live copies of one identity on the relay | Each holds its socket as today (D7) |
 
 ### Kill switches
 
@@ -288,6 +454,21 @@ As above, this section names each item and its file, and the line numbers are in
 - **In the lab.** One lab device identity holds eight sockets with no hello for under two minutes, on the lab server
   only, and the lab pod's snapshot counts them. RED before P1: eight of eight are held. GREEN at `act`: the budget at
   most. This cell never runs against production.
+- **P2, through the real server and in the page's unit tests.** A page at the ceiling dials again with its own id: it
+  is let in, and no other page's socket ends. The socket it replaced stays, and the budget ends it when 90 s have
+  passed, or when its seat keeps sixteen and its page replaces one more. One page more than the ceiling: it is let
+  in, and the seat open longest with no call and no session reads the line and the close code. A socket that names no
+  page, at the ceiling: its upgrade is answered, and no seat ends. A page that reads the line and the code makes no
+  dial, by any of its paths, until it comes into view again or its person presses the notice's button. RED before P2:
+  no socket names a page, and no socket is told anything.
+- **P3, through the real server.** A tunnel client over its number with no session on any socket: the oldest is
+  dropped, and the newest gets its session. One that holds a session stays, however many newer sockets its client
+  opens, and the node of one that joined the overlay stays in its peers' maps when another socket of its client
+  ends. A test that holds a socket's task between its frame's read and the deciding step, as P1's does for a hello,
+  shows the order: a socket the budget ended opens no session, and on the relay it writes no registration. Through
+  the released client: the process whose socket was dropped dials again by its growing wait, gets its session and
+  does not exit. On the relay, a socket that has sent no registration frame ends at its wait, and the registration
+  in place stays.
 
 ## Phases
 
@@ -295,8 +476,8 @@ As above, this section names each item and its file, and the line numbers are in
 |---|---|---|---|
 | **P0** | The table and the permit, at level `shadow`. The gauges, the hourly record and its reader. AC1's reads on production | the core (`crates/core/src/ws/`), each role's upgrade, the settings, the reader beside the other production reads | level `off` |
 | **P1** | Devices at `act`: the budget on `waiting` sockets | fleet's socket | level `shadow` |
-| **P2** | Persons: the budget, the close, and the page's part | the host's user socket, the page's socket client | the budget unset |
-| **P3** | Tunnel clients and the relay: the code read, then the budget | network | the budget unset |
+| **P2** | Persons: a seat for each page, and a ceiling of seats. A page's newest socket takes its seat, and D3 rules the page over the ceiling. The page's part ships first | the page's socket store, the host's user socket, the core's table with its hourly record and the record's reader, and a mark each module sets for a call or a session | the budget unset |
+| **P3** | Tunnel clients and the relay: a waiting step for each, as a device has, and a wait that bounds it. The code read is done (2026-11-30) | network | the budget unset |
 | **P4** | Docs: the budget in `docs/real-time.md`, the setting in `docs/deployment.md`, the record's read in `docs/production-mongo-reads.md`, a row in `docs/README.md` | docs | |
 
 ## Acceptance criteria
@@ -318,9 +499,34 @@ As above, this section names each item and its file, and the line numbers are in
 - [ ] **AC5 (P1).** After a roll of production at `act`, every device that was online before it is online again,
   with the denominator taken from the server. Every socket the budget ended was older than a newer socket of the same
   device. FR-22's hand-over cells still pass at `act` in the lab.
-- [ ] **AC6 (P2).** Written with P0's numbers. It will hold this: two tabs over the budget do not end each other in
-  turn.
-- [ ] **AC7 (P3).** Written after the code read of the tunnel client's socket and the relay's.
+- [ ] **AC6 (P2).** Written for D3's answer, (a). Its number is written with P0's numbers. Through the real server at
+  `act`, on one pod: a page that dials again is let in at any count, and no other page's socket ends. The socket it
+  replaced shares its seat and is not counted again. The budget ends it only when 90 s have passed since it was
+  replaced, or when its seat keeps sixteen replaced sockets and its page replaces one more. A seat with a call or a
+  session on a socket it replaced is not the one ended at the ceiling. One page more than the ceiling is let in, and
+  the seat that ends is the one open longest that carries no call and no remote-control session. Its page reads the
+  line and the close code, and makes no dial by any of its paths until it comes into view again or its person presses
+  the notice's button, so two pages do not end each other in turn. When every seat carries a call or a session the
+  newest page is told and no seat ends, and a socket that names no page is answered at the ceiling and ends none.
+  With two servers, a dial that lands on the other pod is a new seat there. At `shadow` nothing is ended, and the
+  hour's record counts each of these cases. Then production runs at `act` for a day that spans a roll. The field log
+  has, by count alone, the largest number of seats one person held, the seats ended at the ceiling and the newest
+  sockets answered there. A count above zero in the last two is read before P2 is called done: the number is raised
+  and the day is run again, or the field log says why the ceiling was right.
+- [ ] **AC7 (P3).** Written after the code read of 2026-11-30. Through the real server at `act`: a tunnel client's
+  socket that holds a session is never ended, however many newer sockets its client opens. Neither is one that joined
+  the overlay, and its node stays in its peers' maps when another socket of its client ends. Over the number the
+  oldest socket that carries no work is dropped, and the newest gets its session. The released client whose socket
+  was dropped dials again by its growing wait, gets its session and does not exit. On the relay the registration in
+  place is never ended, and it stays in place while a second socket of the same identity that sends no registration
+  frame comes and goes. Over the number the oldest relay socket that has sent no registration frame is dropped. A
+  test that holds a socket's task between its frame's read and the deciding step shows that a socket the budget ended
+  opens no session and writes no registration. The cells of the relay's move to another pod and of the rotation of a
+  device's credential pass at `act`. Then production runs at `act` for a day that spans a roll. Every device that is
+  online after the roll and was registered on the relay ahead of it is registered again. For each of the two roles
+  the hours' records show how many sockets the budget ended, and how many of those had sent their open or their
+  registration. The second count is a sign that the number is too low: it reads 0, or the number is raised and the
+  day is run again.
 - [ ] **AC8 (P4). Docs.** The docs of P4 are in, in house style, with a `docs/README.md` row.
 
 ## Open decisions
@@ -335,12 +541,38 @@ As above, this section names each item and its file, and the line numbers are in
   and before every roll. **P0 built the recommended choice, and the decision stays open.** One thing differs from
   the first draft: the records are kept 90 days, the term of the other hourly stats, where the draft said 30. A
   ruling for the logs alone takes the collection, the write and the reader out again, and the count itself stays.
-- **D3: a person over the budget.** Which socket ends (the oldest, or the one hidden longest) and what its page
-  shows. After P0.
+- **D3: a person over the ceiling. Answered 2026-11-30: (a)**, the recommended choice, on the operator's go. The
+  base is the same under every choice: a page names itself and has one seat, so its own replacement is always let
+  in. The choice was what happens when one page more than the ceiling dials.
+  - **(a) Chosen. Recommended on 2026-11-30, after the code read and its reviews: the newest page is let in, and
+    the seat open longest that carries no call and no remote-control session is told and waits for its person.** The
+    title's rule then holds for a person in every case but two: every seat carries a call or a session, or the
+    newest socket names no page. In both the newest is the one answered, and no seat ends. It costs an idle page
+    its live updates until its person comes back to it. Its events still reach that person's other pages, and most
+    do not come as a push, since the server holds a push back from a person who has a page connected. A page
+    between two sessions carries no mark, so it can be the one told.
+  - **(b) The newest page is told and stays out, and it offers to take a seat.** Nothing ends until the person
+    asks. It costs a step on the page the person has just opened, and it builds all of (a) and that step.
+  - **(c) The oldest seat ends, whatever it carries.** It is the simplest rule in the server, and it can end a call
+    or a remote-control session.
+
+  Ending the page that has been out of view the longest needs every page to tell the server what is in view. It
+  can be added to (a) if the field shows a page in view being the one told. The ceiling's number waits for P0's
+  week.
 - **D4: who builds it. Answered 2026-11-29** by the lane whose queue holds the sockets' files: the lane that claimed
   this FR builds P0 and P1. P0 merges after #4672 and the fix for #4675 are on master, and P1 after the fix for
   #4685 is. Each of those changes the socket code a permit goes into, so one hand works there at a time.
 - **D5: the level's default after P0.** Recommended: `shadow`.
+- **D6: a tunnel client's number, or its wait alone.** A wait for the session ends a waiting socket in time. A number
+  ends the oldest waiting one sooner, and it must be at least the count of one client's processes, which only P0's
+  week can say. Recommended: build both, and leave the number unset until that count is read. The wait ends no
+  socket that joined the overlay, which carries work with no session.
+- **D7: the relay's waiting socket, and its replaced one.** Recommended: a wait for the registration frame, as a
+  device's hello has one, and the budget on waiting sockets only. A released daemon sends its registration at once,
+  so its socket waits only for the pod's own reads: the wait does most of the work, and the number bounds what is
+  left. A socket whose registration was replaced is not ended by the budget. Whether the relay ends one that has
+  also stopped answering is a rule of the relay's own. It has to hold for a daemon older than
+  `agent-v0.3.0-rc.293` (2026-08-02), which sends the relay no ping of its own and only answers the relay's.
 
 ## Out of scope
 
