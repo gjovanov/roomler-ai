@@ -1422,7 +1422,7 @@ read-loop`, carries the same `by`.
 | `quarantined` | a pod's round read the device's row quarantined, and 5 s (`REMOVED_CLOSE_WITHIN`) have passed since it took this connection out of the hub (`Hub::end_for_its_row`, `crates/modules/fleet/src/hub/row_check.rs:81`, #4704). The device was told the upgrade's `rc:goodbye AgentDeleted`, and the teardown closes the socket with the upgrade's close frame 4003 `agent_deleted` (`close_queue`, `crates/modules/fleet/src/socket.rs:2221`) |
 | `unknown` | a cancel with no trigger recorded. Nothing fires one today |
 
-`kind`, for `cause=error` (`error_kind`, `socket_end.rs:212`):
+`kind`, for `cause=error` (`error_kind`, `socket_end.rs:233`):
 
 | `kind` | what the transport under the socket said |
 |---|---|
@@ -1466,7 +1466,7 @@ at `shadow` it never does, it closes it with the reason `handover-probe-unused`
 (`UNUSED_HANDOVER_PROBE`, `crates/remote_control/src/ws_close.rs:18`). That end is one
 debug line, `agent WS closed before its hello: an unused hand-over probe`, with `cause`,
 `code` and `reason`, under the same target as the warning
-(`SocketEnd::log_before_hello`, `crates/modules/fleet/src/socket_end.rs:179`). The reason
+(`SocketEnd::log_before_hello`, `crates/modules/fleet/src/socket_end.rs:191`). The reason
 is compared whole, so a text that only starts like it is still the warning. Only a daemon
 with the shadow race sends that reason
 ([the control socket at a network change](#the-control-socket-at-a-network-change-fr-22-part-5)).
@@ -1621,7 +1621,7 @@ ends a device's oldest waiting socket, once the device holds more of them than i
 | Role | Its upgrade, and where the permit is taken | The identity | Let in | Carries work |
 |---|---|---|---|---|
 | `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1961`, `:2061`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:316`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2244`) |
-| `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:120`, `:190`) | the signed-in user | at work (`admit_working`, `crates/core/src/ws/budget.rs:318`) | from its first frame |
+| `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:120`, `:190`) | the signed-in user | at work (`admit_working`, `crates/core/src/ws/budget.rs:327`) | from its first frame |
 | `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:2772`, `:2828`) | the tunnel client | at work | from its first frame |
 | `relay` | `admit` (`crates/modules/network/src/derp.rs:327`, `:444`) | the device, as a role of its own | at work | from its first frame |
 
@@ -1647,7 +1647,7 @@ stateDiagram-v2
   names the permit (`let _permit = permit;`), because a capture the body never names is
   not moved in at all.
 - **Dropping the permit is the one way out of the table** (`impl Drop for Permit`,
-  `crates/core/src/ws/budget.rs:684`), so every end of a socket's task gives the place
+  `crates/core/src/ws/budget.rs:714`), so every end of a socket's task gives the place
   back, and none has a line of its own to forget.
 - **A device's socket stops waiting when its hello is read** (`hello_under_budget`,
   `crates/modules/fleet/src/socket.rs:2244`, over `Permit::working`,
