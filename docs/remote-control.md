@@ -7056,8 +7056,8 @@ and a dial. Beyond that:
   a control connection: together, off the loop (`TunnelSweep::Together`,
   `agents/roomlerd/src/signaling.rs:7260-7261`; [tunnels.md](tunnels.md#a-control-connections-end-closes-its-tunnel-peers-off-the-loop-and-waits-only-where-the-process-may-end-fr-22-p5-0)).
   Its QUIC tunnel peers are parked for the next connection where R3's switch is
-  on, and closed where it is off, its default (`park_survived_quic_peers`,
-  `:7632`).
+  on, and ended where it is off, its default: `park_survived_quic_peers` (`:7632`)
+  runs `close_all_tunnel_quic_peers` (`:7459`) through `park_quic_peers`.
 - What the server sent on the old socket after the take is read by the look
   after only, and dropped. A request still waiting for consent is pushed again
   at the new registration (`crates/modules/fleet/src/hub.rs:1219`).
