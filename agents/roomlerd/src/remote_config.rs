@@ -172,6 +172,9 @@ impl RunningKeys {
 pub struct RemoteConfigServices {
     path: PathBuf,
     lock: crate::config::WriteLock,
+    /// FR-155 P3b — the run's one-row gate: each writer below is handed a
+    /// permit from it by its entry point, taken before `lock`.
+    write_gate: crate::one_row::write::Gate,
     /// FR-132 P1c — what this process started on ([`Self::running_on`]).
     running: Option<Arc<RunningKeys>>,
     /// #3353 — this run's start could not mint the SSH host key
@@ -269,6 +272,7 @@ impl RemoteConfigServices {
         Self {
             path,
             lock,
+            write_gate: crate::one_row::write::Gate::off(),
             running: None,
             ssh_off_this_run: false,
             exec_enabled: Arc::new(AtomicBool::new(exec_enabled)),
@@ -284,6 +288,17 @@ impl RemoteConfigServices {
             ))),
             media_keys: Arc::new(std::sync::RwLock::new(MediaKeys::default())),
         }
+    }
+
+    /// FR-155 P3b — the run's one-row gate (`app.rs` makes one a run).
+    pub fn with_write_gate(mut self, gate: crate::one_row::write::Gate) -> Self {
+        self.write_gate = gate;
+        self
+    }
+
+    /// FR-155 P3b — the gate the writers' entry points take a permit from.
+    pub fn write_gate(&self) -> &crate::one_row::write::Gate {
+        &self.write_gate
     }
 
     /// FR-135 §7.1 — what the session opening now runs, path by path. The ONE
@@ -1815,6 +1830,147 @@ mod tests {
         assert!(!applied.is_noop());
         assert!(!applied.live.contains(&"ssh_enabled"));
         assert!(!applied.needs_restart.contains(&"exec_enabled"));
+    }
+    /// M68, the daemon's part — the token reads (the recovery's, the re-key
+    /// look's) of a file that is unreadable answer from its copy, and write
+    /// neither file.
+    #[tokio::test]
+    async fn a_read_of_roots_file_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.orgs.push(crate::config::OrgEntry {
+            label: "acme".into(),
+            server_url: cfg.server_url.clone(),
+            ws_url: None,
+            agent_token: "acme-token".into(),
+            agent_id: "aid-acme".into(),
+            tenant_id: "tid-acme".into(),
+            enabled: true,
+            overlay_mode: crate::config::OrgOverlayMode::Off,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: None,
+        });
+        crate::config::save(&path, &cfg).unwrap();
+        crate::config::save(&path, &cfg).unwrap();
+        std::fs::write(&path, vec![0u8; 64]).unwrap();
+        let prev = crate::config::prev_path(&path);
+        let (live, copy) = (std::fs::read(&path).unwrap(), std::fs::read(&prev).unwrap());
+        let svc = RemoteConfigServices::new(
+            path.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            true,
+        );
+
+        assert_eq!(
+            svc.stored_agent_token(&cfg.server_url, &cfg.tenant_id, &cfg.agent_id)
+                .await,
+            Some(cfg.agent_token.clone()),
+            "answered from the copy, which holds the token in use"
+        );
+        assert_eq!(
+            svc.held_agent_token("acme", &cfg.server_url, "tid-acme", "aid-acme")
+                .await,
+            Ok(Some("acme-token".to_string())),
+            "the re-key look's read, answered from the copy"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            live,
+            "the live file as it was"
+        );
+        assert_eq!(std::fs::read(&prev).unwrap(), copy, "the copy as it was");
+    }
+
+    /// M60, the remote config's part — each writer here takes the one-row
+    /// lock before the daemon's config write lock, and lets go of it after:
+    /// with the write lock held elsewhere, a writer waiting for it already
+    /// holds the one-row lock.
+    #[tokio::test]
+    async fn the_one_row_lock_comes_before_the_config_lock() {
+        use crate::one_row::write::testing::{FakeLock, gate};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let cfg = crate::config::test_fixture();
+        crate::config::save(&path, &cfg).unwrap();
+        let l2 = Arc::new(tokio::sync::Mutex::new(()));
+        let lock = FakeLock::new();
+        let svc = RemoteConfigServices::new(path.clone(), l2.clone(), false, true)
+            .with_write_gate(gate(&lock));
+        let push = DesiredConfig {
+            exec_enabled: Some(!cfg.exec_enabled),
+            ..DesiredConfig::default()
+        };
+
+        let held = l2.lock().await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let svc2 = svc.clone();
+        let writing = tokio::spawn(async move {
+            crate::signaling::answer_config_push(&svc2, 1, &push, &tx).await;
+        });
+        for _ in 0..200 {
+            if lock.alive.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            lock.events(),
+            ["take"],
+            "the one-row lock is held while the writer waits for the config lock"
+        );
+        drop(held);
+        writing.await.unwrap();
+        assert_eq!(lock.events(), ["take", "let go"], "let go after the save");
+        assert_eq!(
+            crate::config::load(&path).unwrap().exec_enabled,
+            !cfg.exec_enabled
+        );
+    }
+    /// M42 — the look's save inside its own hold of the one-row lock opens
+    /// the lock no second time and lands: it is handed the look's permit and
+    /// writes under the config write lock alone. (A second take in the same
+    /// process would be refused, as a second open's `flock` is.)
+    #[tokio::test]
+    async fn a_save_inside_the_look_takes_no_second_lock() {
+        use crate::one_row::write::testing::{FakeLock, gate};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let cfg = crate::config::test_fixture();
+        crate::config::save(&path, &cfg).unwrap();
+        let lock = FakeLock::new();
+        let gate = gate(&lock);
+        let svc = RemoteConfigServices::new(
+            path.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            true,
+        )
+        .with_write_gate(gate.clone());
+        let looks = gate.try_take().expect("the look's take");
+        let opened = lock.opens();
+        let saved = svc
+            .persist_rotated_token(
+                &looks,
+                &cfg.server_url,
+                &cfg.tenant_id,
+                &cfg.agent_id,
+                "rotated-token-0123456789".into(),
+            )
+            .await;
+        assert!(saved.is_ok(), "{saved:?}");
+        assert_eq!(lock.opens(), opened, "no second open of the lock");
+        assert_eq!(
+            crate::config::load(&path).unwrap().agent_token,
+            "rotated-token-0123456789"
+        );
+        drop(looks);
+        assert_eq!(lock.events(), ["take", "let go"]);
     }
 }
 

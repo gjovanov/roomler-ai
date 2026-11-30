@@ -226,6 +226,13 @@ pub struct DaemonState {
     /// the `SetDeviceName` verb. `None` in unit tests / states built without a
     /// persist target — the verb then reports unsupported.
     config_persist: Option<(std::path::PathBuf, crate::config::WriteLock)>,
+    /// FR-155 P3b (D2) — the one-row lock each local change to the config
+    /// takes before the write lock: waited for [`INTERACTIVE_WITHIN`], then the
+    /// change is refused with nothing changed. Off unless the run's gate is
+    /// attached ([`Self::with_write_gate`]).
+    ///
+    /// [`INTERACTIVE_WITHIN`]: crate::one_row::write::INTERACTIVE_WITHIN
+    write_gate: crate::one_row::write::Gate,
     /// Multi-org P1: live per-enrollment rows surfaced as `NodeStatus.orgs`.
     /// `None` in unit tests / states built without one → the field is empty
     /// (old-daemon shape).
@@ -629,6 +636,7 @@ impl DaemonState {
             rtt_cache,
             routes: None,
             config_persist: None,
+            write_gate: crate::one_row::write::Gate::off(),
             orgs: None,
             org_views: None,
             remote_config: None,
@@ -854,6 +862,14 @@ impl DaemonState {
         lock: crate::config::WriteLock,
     ) -> Self {
         self.config_persist = Some((path, lock));
+        self
+    }
+
+    /// FR-155 P3b (D2) — attach the run's one-row gate: each local change to
+    /// the config (the device's name, `ConfigSet`, the external password)
+    /// takes it before the write lock. The routes take it in the reconciler.
+    pub fn with_write_gate(mut self, gate: crate::one_row::write::Gate) -> Self {
+        self.write_gate = gate;
         self
     }
 
@@ -4236,6 +4252,108 @@ pub(crate) mod tests {
         let elsewhere: Arc<dyn LocalApiState> = Arc::new(half(consent_broker("refuses")));
         let answer = round_trip(elsewhere, person, scope, &say).await;
         assert!(matches!(answer, Some(Response::Error { .. })), "{answer:?}");
+    }
+
+    /// FR-155 P3b, M66 (the LocalAPI writers) — the device's name,
+    /// `ConfigSet`, the external password's set and clear, with the one-row
+    /// lock held by another run past their 10 s: each is refused with a line
+    /// that names the lock and says what did not happen; root's file and the
+    /// daemon's name are as before. Free, each lands. The routes' part is the
+    /// reconciler's cell of the same name.
+    #[tokio::test(start_paused = true)]
+    async fn a_local_change_with_the_lock_held_is_refused_and_changes_nothing() {
+        use crate::one_row::write::INTERACTIVE_WITHIN;
+        use crate::one_row::write::testing::{FakeLock, gate};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.machine_name = "old-name".into();
+        crate::config::save(&path, &cfg).unwrap();
+        let lock = FakeLock::new();
+        let (_tx, rx) = watch::channel(view());
+        let st = DaemonState::new(
+            "aid".into(),
+            "old-name".into(),
+            DaemonMode::Service,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            rx,
+            consent_broker("p3b-m66"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        )
+        .with_config_persist(path.clone(), Arc::new(tokio::sync::Mutex::new(())))
+        .with_write_gate(gate(&lock));
+        let bytes = std::fs::read(&path).unwrap();
+        lock.hold_elsewhere(true);
+
+        let start = tokio::time::Instant::now();
+        #[cfg_attr(not(feature = "external-access"), allow(unused_mut))]
+        let mut answers = vec![
+            (
+                "the device's name was not changed",
+                st.set_device_name("new-name").await,
+            ),
+            (
+                "local_restart_enabled was not changed",
+                st.config_set("local_restart_enabled", Some("true")).await,
+            ),
+            (
+                "the external-access password was not cleared",
+                st.external_password_clear().await,
+            ),
+        ];
+        #[cfg(feature = "external-access")]
+        answers.push((
+            "the external-access password was not set",
+            st.external_password_set(&Secret("a long enough passphrase".into()))
+                .await,
+        ));
+        let verbs = answers.len() as u32;
+        for (said, answer) in answers {
+            match answer {
+                Response::Error { message } => {
+                    assert!(message.starts_with(said), "{message}");
+                    assert!(
+                        message.contains(crate::one_row::ONE_ROW_LOCK)
+                            && message.contains("Nothing has changed"),
+                        "{message}"
+                    );
+                }
+                other => panic!("{said}: went through with the lock held: {other:?}"),
+            }
+        }
+        assert!(
+            start.elapsed() >= INTERACTIVE_WITHIN * verbs,
+            "each waited its 10 s"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "root's file as before"
+        );
+        assert_eq!(st.status().name, "old-name", "the daemon's name as before");
+
+        lock.hold_elsewhere(false);
+        assert!(matches!(
+            st.set_device_name("new-name").await,
+            Response::DeviceNameSet { .. }
+        ));
+        assert!(matches!(
+            st.config_set("local_restart_enabled", Some("true")).await,
+            Response::ConfigUpdated { .. }
+        ));
+        assert!(matches!(
+            st.external_password_clear().await,
+            Response::ExternalPassword(_)
+        ));
+        assert_eq!(crate::config::load(&path).unwrap().machine_name, "new-name");
+        assert_eq!(
+            lock.alive.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "let go after each change"
+        );
     }
 
     #[tokio::test]

@@ -195,7 +195,24 @@ impl WritePermit {
             _held: Box::new(held),
         }
     }
+
+    /// FR-155 P3b — a permit that holds no lock: what [`write::Gate`] gives
+    /// where no write takes the one-row lock (off a Mac's root daemon, the
+    /// switch at 0) and where the lock file cannot be used. Private to this
+    /// module's tree, so only a take makes a permit.
+    fn unlocked() -> Self {
+        Self {
+            _held: Box::new(()),
+        }
+    }
 }
+
+/// FR-155 P3b (D2) — root's daemon's config writes take the one-row lock.
+pub mod write;
+
+/// FR-155 P3b — the root verbs that write root's file take it too, and mark
+/// the `rekey.json` entries their write takes.
+pub mod root_verb;
 
 /// FR-147 — a file of root's own that the command reads or writes. No
 /// variant leads into a home: [`root_path`] maps each one under
@@ -5576,7 +5593,13 @@ mod mac {
     /// it is taken. `None` while another open of it holds it, in this
     /// process or another.
     fn flock_one_row() -> Result<Option<crate::instance_lock::InstanceLock>> {
-        let path = Path::new(ONE_ROW_LOCK);
+        flock_at(Path::new(ONE_ROW_LOCK), 0)
+    }
+
+    /// [`flock_one_row`] on the file at `path`, which must be `euid`'s:
+    /// root's (0) for the one-row lock, a test's own for the cells that take
+    /// the real lock.
+    fn flock_at(path: &Path, euid: u32) -> Result<Option<crate::instance_lock::InstanceLock>> {
         // `create_new` follows no link at the name: one that is there, of
         // whatever kind, is left to `lock_at`'s checks.
         match std::fs::OpenOptions::new()
@@ -5588,14 +5611,14 @@ mod mac {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => {
-                return Err(anyhow::Error::from(e).context(format!("making {ONE_ROW_LOCK}")));
+                return Err(anyhow::Error::from(e).context(format!("making {}", path.display())));
             }
         }
-        match crate::instance_lock::lock_at(path, 0)? {
+        match crate::instance_lock::lock_at(path, euid)? {
             crate::instance_lock::AcquireOutcome::Acquired(lock) => {
                 // Through the descriptor `lock_at` checked.
                 lock.keep_mode(0o600)
-                    .with_context(|| format!("making {ONE_ROW_LOCK} mode 600"))?;
+                    .with_context(|| format!("making {} mode 600", path.display()))?;
                 Ok(Some(lock))
             }
             crate::instance_lock::AcquireOutcome::AlreadyRunning => Ok(None),
@@ -5626,13 +5649,57 @@ mod mac {
             put_root(RootFile::Rekey, bytes, true)
         }
     }
+
+    /// FR-155 P3b — the one-row lock as root's daemon's config writes take
+    /// it ([`super::write::Gate`]): one `flock` try through an open of its
+    /// own, as each look's take is.
+    pub(crate) struct OneRowFlock;
+
+    impl super::write::Lock for OneRowFlock {
+        fn try_once(&self) -> super::write::Tried {
+            tried(flock_one_row())
+        }
+    }
+
+    fn tried(taken: Result<Option<crate::instance_lock::InstanceLock>>) -> super::write::Tried {
+        match taken {
+            Ok(Some(lock)) => super::write::Tried::Taken(Box::new(lock)),
+            Ok(None) => super::write::Tried::Held,
+            Err(e) => super::write::Tried::Unusable(format!("{e:#}")),
+        }
+    }
+
+    /// The one-row lock's `flock` on a file of a test's own: the cells
+    /// that take the real lock on a Mac.
+    #[cfg(test)]
+    pub(crate) struct FlockAt {
+        path: PathBuf,
+        euid: u32,
+    }
+
+    #[cfg(test)]
+    impl FlockAt {
+        pub(crate) fn new(path: PathBuf, euid: u32) -> Self {
+            Self { path, euid }
+        }
+    }
+
+    #[cfg(test)]
+    impl super::write::Lock for FlockAt {
+        fn try_once(&self) -> super::write::Tried {
+            tried(flock_at(&self.path, self.euid))
+        }
+    }
 }
 
+#[cfg(all(target_os = "macos", test))]
+pub(crate) use mac::FlockAt;
 /// FR-151 — the update helper starts the console person's `live-work` child
 /// with FR-147's own spawn and account lookup. #4379 — the root daemon starts
 /// its sweep. FR-155 P3-2 — and its loops carry the re-key on root's records.
+/// FR-155 P3b — and its config writes take the one-row lock.
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{DaemonRecords, person_account, spawn_person, sweep_at_start};
+pub(crate) use mac::{DaemonRecords, OneRowFlock, person_account, spawn_person, sweep_at_start};
 
 #[cfg(test)]
 mod tests {
@@ -11359,6 +11426,26 @@ mod tests {
         }
     }
 
+    /// FR-155 P3b (M79) — a `requested` entry whose enrollment root's file
+    /// holds nowhere (a root verb took it, and stopped before its
+    /// `rekey.json` write) holds no revert back: nothing can finish it. M19
+    /// keeps the one root's file still holds.
+    #[tokio::test]
+    async fn a_requested_entry_root_holds_nowhere_does_not_hold_the_revert() {
+        let mut mac = Fake::new(one_row_daemon);
+        convert_now(&mut mac).await.unwrap();
+        mac.root
+            .insert(RootFile::Rekey, rekey_json(&[("contoso", "requested")]));
+        let mut root = mac.root_cfg();
+        root.orgs.retain(|o| o.label != "contoso");
+        mac.root.insert(
+            RootFile::Config,
+            toml::to_string(&root).unwrap().into_bytes(),
+        );
+        let ran = revert_now(&mut mac).await;
+        assert!(ran.is_ok(), "the revert runs: {ran:?}");
+    }
+
     /// FR-155 P3 — a `rekey.json` the revert cannot read refuses it before
     /// anything changes, and the line names the file: one that does not
     /// parse, one of another format, one with a field or a state this release
@@ -11733,6 +11820,42 @@ mod tests {
         assert!(mac.said().contains("--dry-run: nothing has changed"));
         assert!(!mac.wrote(), "{:?}", mac.calls);
         assert!(mac.lock_log.is_empty(), "{:?}", mac.lock_log);
+    }
+
+    /// FR-155 P3b, M82 — a conversion or a `--revert` refused for the
+    /// one-row lock names every kind of run that takes it: another
+    /// `roomlerd one-row` run or its `--revert`, a root `roomlerd` verb, and
+    /// a write of root's daemon. It says that nothing has changed, and to run
+    /// it again once the lock is free.
+    #[tokio::test]
+    async fn a_run_refused_for_the_lock_names_every_kind_of_run_that_takes_it() {
+        for revert in [false, true] {
+            let mut mac = Fake::new(one_row_daemon);
+            if revert {
+                convert_now(&mut mac).await.unwrap();
+                mac.calls.clear();
+            }
+            mac.lock_elsewhere_until = Some(Duration::MAX);
+            let run = if revert {
+                revert_main(&mut mac, false, |_| Ok(())).await
+            } else {
+                convert_main(&mut mac, false, |_| Ok(())).await
+            };
+            let refused = run.err().map(|e| format!("{e:#}")).unwrap_or_default();
+            for words in [
+                "another `roomlerd one-row` run or its `--revert`",
+                "a root `roomlerd` verb",
+                "a write of root's daemon",
+                ONE_ROW_LOCK,
+                "Nothing has changed",
+                "run this again once it is free",
+            ] {
+                assert!(
+                    refused.contains(words),
+                    "revert {revert}: {words:?} in {refused:?}"
+                );
+            }
+        }
     }
 
     /// FR-155 P3 — `rekey.json` is one of root's records, never a stray the

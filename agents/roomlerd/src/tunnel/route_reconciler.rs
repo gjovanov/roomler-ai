@@ -182,6 +182,10 @@ struct Inner {
     config_path: PathBuf,
     /// Daemon-wide config write lock (shared with app.rs's writers).
     cfg_lock: crate::config::WriteLock,
+    /// FR-155 P3b (D2) — the run's one-row gate, set once
+    /// ([`RouteReconciler::with_write_gate`]); none is the gate off. Each
+    /// verb takes it before it changes the routes in memory.
+    write_gate: OnceLock<crate::one_row::write::Gate>,
     /// #1035 — the declared routes and their generations: what the verbs
     /// write.
     declared: StdMutex<Declared>,
@@ -258,6 +262,7 @@ impl RouteReconciler {
                 hub,
                 config_path,
                 cfg_lock,
+                write_gate: OnceLock::new(),
                 declared: StdMutex::new(Declared::new(declared)),
                 runtime: StdMutex::new(HashMap::new()),
                 kick: Notify::new(),
@@ -271,6 +276,15 @@ impl RouteReconciler {
                 creates: std::sync::atomic::AtomicU32::new(0),
             }),
         }
+    }
+
+    /// FR-155 P3b (D2) — attach the run's one-row gate: each route verb takes
+    /// it before it changes the routes in memory, waits
+    /// [`crate::one_row::write::INTERACTIVE_WITHIN`] for it, and is refused
+    /// with nothing changed past that. Set once; a second gate is ignored.
+    pub fn with_write_gate(self, gate: crate::one_row::write::Gate) -> Self {
+        let _ = self.inner.write_gate.set(gate);
+        self
     }
 
     /// Spawn the reconcile task: a pass on every tick / kick, until
@@ -1130,6 +1144,91 @@ mod tests {
             declared,
         );
         (r, dir)
+    }
+
+    /// The declared routes in memory, in id order.
+    fn declared_now(r: &RouteReconciler) -> Vec<RouteDescriptor> {
+        let mut routes: Vec<RouteDescriptor> = r.list().into_iter().map(|i| i.route).collect();
+        routes.sort_by(|a, b| a.id.cmp(&b.id));
+        routes
+    }
+
+    /// FR-155 P3b, M66 (the routes) — each route verb, the one-row lock held
+    /// by another run past its 10 s, is refused with a line that names the
+    /// lock: the routes in memory and root's file as before. Free, each lands.
+    #[tokio::test(start_paused = true)]
+    async fn a_local_change_with_the_lock_held_is_refused_and_changes_nothing() {
+        use crate::one_row::write::INTERACTIVE_WITHIN;
+        use crate::one_row::write::testing::{FakeLock, gate};
+        let (r, dir) = reconciler(vec![desc("a", 41061, true), desc("b", 41062, false)]);
+        let lock = FakeLock::new();
+        let r = r.with_write_gate(gate(&lock));
+        let path = dir.path().join("config.toml");
+        let bytes = std::fs::read(&path).unwrap();
+        let routes = declared_now(&r);
+        lock.hold_elsewhere(true);
+        let start = tokio::time::Instant::now();
+        let answers = [
+            r.add(desc("c", 41063, true)).await.err(),
+            r.replace(desc("a", 41064, true)).await.err(),
+            r.remove("a").await.err(),
+            r.set_enabled("b", true).await.err(),
+        ];
+        for (verb, answer) in ["add", "replace", "remove", "set_enabled"]
+            .iter()
+            .zip(answers)
+        {
+            assert!(answer.is_some(), "{verb} went through with the lock held");
+            let line = answer.unwrap_or_default();
+            assert!(
+                line.contains(crate::one_row::ONE_ROW_LOCK) && line.contains("Nothing has changed"),
+                "{verb}: {line}"
+            );
+        }
+        assert!(
+            start.elapsed() >= INTERACTIVE_WITHIN * 4,
+            "each waited its 10 s"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "root's file as before"
+        );
+        assert_eq!(declared_now(&r), routes, "the routes in memory as before");
+
+        lock.hold_elsewhere(false);
+        r.add(desc("c", 41063, true))
+            .await
+            .expect("free: the add lands");
+        assert!(
+            r.set_enabled("b", true)
+                .await
+                .expect("free: the enable lands")
+        );
+        let on_disk = crate::config::load(&path).unwrap().tunnel_routes;
+        assert_eq!(on_disk.len(), 3);
+        assert!(on_disk.iter().any(|d| d.id == "b" && d.enabled));
+        assert_eq!(
+            lock.alive.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "let go after each verb"
+        );
+    }
+
+    /// FR-155 P3b, F2 — a removal or an enable whose save fails is undone in
+    /// memory, as an add and a replace are, so memory and root's file stay
+    /// equal.
+    #[tokio::test]
+    async fn a_route_change_whose_save_fails_leaves_the_routes_as_they_were() {
+        let (r, dir) = reconciler(vec![desc("a", 41071, true), desc("b", 41072, false)]);
+        let routes = declared_now(&r);
+        let path = dir.path().join("config.toml");
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(crate::config::prev_path(&path));
+        std::fs::create_dir(&path).unwrap();
+        assert!(r.remove("a").await.is_err(), "the save fails");
+        assert!(r.set_enabled("b", true).await.is_err(), "the save fails");
+        assert_eq!(declared_now(&r), routes, "both undone in memory");
     }
 
     #[test]

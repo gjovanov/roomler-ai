@@ -4149,7 +4149,16 @@ async fn run_cmd(
             )
         })?;
     }
-    let mut cfg = config_at_start::load(config_path, unenrolled, supervision)?;
+    // FR-155 P3b (D2) — root's daemon on a Mac (the gate of the re-key
+    // below) takes the one-row lock before the write lock for every write it
+    // makes to root's file, its start's restore included, so nothing it
+    // writes lands while a conversion or a `--revert` holds that lock. Off
+    // everywhere else. One gate a run, its switch
+    // `ROOMLERD_ONE_ROW_WRITE_LOCK` read once, here.
+    let write_gate = roomlerd::one_row::write::Gate::for_root_daemon(
+        cfg!(target_os = "macos") && euid_is_root() && !supervised,
+    );
+    let mut cfg = config_at_start::load(config_path, unenrolled, supervision, &write_gate)?;
     // #3116 — every save below, up to the LocalAPI coming up, writes THIS
     // copy, so each goes through `startup_writes`: it refuses to write over a
     // file another process wrote after this load (the setup wizard's folded
@@ -4947,6 +4956,8 @@ async fn run_cmd(
     // load→mutate→save, so one writer's full-struct save can't drop another's just-written field.
     let cfg_write_lock: config::WriteLock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     roomlerd::run_end::share_write_lock(&cfg_write_lock);
+    // FR-155 P3b — a deliberate end takes the run's one-row gate first.
+    roomlerd::run_end::share_write_gate(&write_gate);
     // Remote config (docs/remote-config.md) — machine-wide, so ONE instance
     // shared by every org loop. Seeds the live `exec_enabled` from the config
     // this daemon actually loaded.
@@ -4957,7 +4968,8 @@ async fn run_cmd(
         cfg.remote_config_enabled,
     )
     // FR-132 P1c — what this process runs, for the `needs_restart` it reports.
-    .running_on(&cfg);
+    .running_on(&cfg)
+    .with_write_gate(write_gate.clone());
     // FR-100 P1c — and every other live key it holds (`peer_auth`), from the
     // same config: a fresh `new` judges offers under `audit` until told.
     remote_cfg.adopt_local(&cfg);
@@ -4969,7 +4981,8 @@ async fn run_cmd(
         config_path.clone(),
         cfg_write_lock.clone(),
         cfg.tunnel_routes.clone(),
-    );
+    )
+    .with_write_gate(write_gate.clone());
     route_reconciler.spawn(shutdown_rx.clone());
     // Multi-org P1 — the primary loop's context + the per-enrollment status
     // registry `NodeStatus.orgs` reads. Secondary handles (connected flag /
@@ -5237,6 +5250,8 @@ async fn run_cmd(
     // The rename verb persists through the daemon's own resolved
     // config path + the P6 write lock (profile-correct under SYSTEM).
     .with_config_persist(config_path.clone(), cfg_write_lock.clone())
+    // FR-155 P3b — and the one-row gate, taken before that lock.
+    .with_write_gate(write_gate.clone())
     // FR-84 D3 — the restart verb (reads `local_restart_enabled` through the
     // config path above, fresh on every request).
     .with_restart(restart.clone())
@@ -5555,6 +5570,7 @@ async fn run_cmd(
         roomlerd::org_join::install(roomlerd::org_join::JoinRuntime {
             config_path: config_path.clone(),
             write_lock: cfg_write_lock.clone(),
+            gate: write_gate.clone(),
             spawn_org: Box::new(move |org: config::OrgEntry| {
                 // A re-spawn for a label that is already running must STOP the
                 // old loop first: two loops on one enrollment would open two
@@ -9713,8 +9729,13 @@ mod no_enrollment_exit_tests {
         for live in [b"agent_token = \"broken\n".to_vec(), vec![0u8; 64]] {
             let (dir, path) = files(&live);
             let before = names(dir.path());
-            let res = super::config_at_start::load(&path, false, Supervision::MacosSupervisor)
-                .map(|_| ());
+            let res = super::config_at_start::load(
+                &path,
+                false,
+                Supervision::MacosSupervisor,
+                &roomlerd::one_row::write::Gate::off(),
+            )
+            .map(|_| ());
             let (words, code) = step_outcome(&res);
             assert_eq!(code, NO_ENROLLMENT_EXIT_CODE);
             let said = words.unwrap_or_default();
@@ -9741,8 +9762,13 @@ mod no_enrollment_exit_tests {
             (Supervision::None, false),
         ] {
             let (_dir, path) = files(b"agent_token = \"broken\n");
-            let cfg = super::config_at_start::load(&path, unenrolled, supervision)
-                .unwrap_or_else(|e| panic!("{supervision:?} {unenrolled}: {e:#}"));
+            let cfg = super::config_at_start::load(
+                &path,
+                unenrolled,
+                supervision,
+                &roomlerd::one_row::write::Gate::off(),
+            )
+            .unwrap_or_else(|e| panic!("{supervision:?} {unenrolled}: {e:#}"));
             assert_eq!(
                 cfg.agent_token,
                 config::test_fixture().agent_token,

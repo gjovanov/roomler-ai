@@ -215,6 +215,37 @@ pub struct Enrollment {
     pub tenant_id: String,
     pub agent_id: String,
     pub token: TokenSlot,
+    /// FR-155 P3b — a renewed token whose save waits for the one-row lock,
+    /// shared by the loop's renewal task and its recovery.
+    pub save_waits: SaveWaits,
+}
+
+/// FR-155 P3b — a renewed token not saved yet: while another run holds the
+/// one-row lock, the save waits, and [`run`] tries it again every
+/// [`crate::one_row::write::RETRY_EVERY`] without asking the server again.
+#[derive(Clone, Default)]
+pub struct SaveWaits(Arc<std::sync::Mutex<Option<Unsaved>>>);
+
+/// Hand-written: whether a save waits, and no token.
+impl std::fmt::Debug for SaveWaits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SaveWaits").field(&self.waiting()).finish()
+    }
+}
+
+struct Unsaved {
+    /// The token the renewal was asked with: the file's, for the save's
+    /// compare.
+    renewed_from: String,
+    /// The renewed token.
+    renewed: String,
+}
+
+impl SaveWaits {
+    /// Whether a renewed token waits for its save.
+    pub fn waiting(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
 }
 
 /// What one renewal attempt came to.
@@ -232,6 +263,9 @@ pub enum Outcome {
     Refused,
     /// May pass: look again after [`Settings::retry`].
     Failed,
+    /// FR-155 P3b — renewed, and its save waits for the one-row lock: the
+    /// token in use stays until the save lands ([`save_waiting`]).
+    SaveWaits,
 }
 
 /// Ask for a renewal of the token in use; on success save it, then use it.
@@ -352,8 +386,19 @@ pub async fn recover(
     }
     matches!(
         renew(enrollment, remote_cfg).await,
-        Outcome::Renewed | Outcome::RenewedUnsaved | Outcome::AdoptedFromFile
+        Outcome::Renewed | Outcome::RenewedUnsaved | Outcome::AdoptedFromFile | Outcome::SaveWaits
     )
+}
+
+/// FR-155 P3b — the waiting save, tried once: `None` while it still waits
+/// (or none waits), else what it came to, with the slot set as
+/// [`renew`] sets it.
+pub async fn save_waiting(
+    enrollment: &Enrollment,
+    remote_cfg: &RemoteConfigServices,
+) -> Option<Outcome> {
+    let _ = (enrollment, remote_cfg);
+    None
 }
 
 /// What one look decided.
@@ -391,7 +436,10 @@ pub async fn check_once(
                     failed: true,
                 };
             }
-            Outcome::Renewed | Outcome::RenewedUnsaved | Outcome::AdoptedFromFile => {
+            Outcome::Renewed
+            | Outcome::RenewedUnsaved
+            | Outcome::AdoptedFromFile
+            | Outcome::SaveWaits => {
                 // Schedule by the token now in use.
                 match due(&enrollment.token.get(), now_unix, settings.horizon) {
                     Due::Later { in_secs, .. } => in_secs,
@@ -562,8 +610,81 @@ mod tests {
             tenant_id: cfg.tenant_id.clone(),
             agent_id: cfg.agent_id.clone(),
             token: TokenSlot::new(cfg.agent_token.clone()),
+            save_waits: SaveWaits::default(),
         };
         (e, svc)
+    }
+
+    /// The token `path`'s file holds for the fixture's enrollment.
+    fn token_on_disk(path: &std::path::Path) -> String {
+        crate::config::load(&path.to_path_buf())
+            .unwrap()
+            .agent_token
+    }
+
+    /// M61 — a renewal while another run holds the one-row lock: the server's
+    /// renewed token waits unsaved and the token in use stays; once the lock
+    /// is free the save lands and the slot takes the renewed token, asking
+    /// the server nothing more. A file re-enrolled meanwhile wins. A refused
+    /// token (the recovery) uses the renewed one at once, and saves it later.
+    #[tokio::test]
+    async fn a_renewed_token_is_saved_once_the_lock_is_free() {
+        use crate::one_row::write::testing::{FakeLock, gate};
+        use roomler_node_core::pairing::test_http::scripted_server;
+        let renewed = r#"{"agent_token":"renewed-token-0123456789"}"#;
+        let lock = FakeLock::new();
+        let on_a_mac = |dir: &std::path::Path, server: &str| {
+            let (mut e, svc) = enrollment(dir);
+            e.server_url = server.to_string();
+            let path = dir.join("config.toml");
+            let mut cfg = crate::config::load(&path).unwrap();
+            cfg.server_url = server.to_string();
+            crate::config::save(&path, &cfg).unwrap();
+            (e, svc.with_write_gate(gate(&lock)), path)
+        };
+
+        // The scheduled renewal.
+        let (server, seen) = scripted_server(vec![("200 OK", renewed)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (e, svc, path) = on_a_mac(dir.path(), &server);
+        let in_use = e.token.get();
+        lock.hold_elsewhere(true);
+        assert_eq!(renew(&e, &svc).await, Outcome::SaveWaits);
+        assert_eq!(e.token.get(), in_use, "the token in use stays");
+        assert_eq!(token_on_disk(&path), in_use, "nothing saved");
+        assert_eq!(save_waiting(&e, &svc).await, None, "still held");
+        lock.hold_elsewhere(false);
+        assert_eq!(save_waiting(&e, &svc).await, Some(Outcome::Renewed));
+        assert_eq!(e.token.get(), "renewed-token-0123456789");
+        assert_eq!(token_on_disk(&path), "renewed-token-0123456789");
+        assert_eq!(seen.lock().unwrap().len(), 1, "asked once");
+        assert_eq!(save_waiting(&e, &svc).await, None, "nothing waits");
+
+        // Re-enrolled while the save waited: the file's token wins.
+        let (server, _) = scripted_server(vec![("200 OK", renewed)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (e, svc, path) = on_a_mac(dir.path(), &server);
+        lock.hold_elsewhere(true);
+        assert_eq!(renew(&e, &svc).await, Outcome::SaveWaits);
+        let mut cfg = crate::config::load(&path).unwrap();
+        cfg.agent_token = "re-enrolled-token-0123456789".into();
+        crate::config::save(&path, &cfg).unwrap();
+        lock.hold_elsewhere(false);
+        assert_eq!(save_waiting(&e, &svc).await, Some(Outcome::AdoptedFromFile));
+        assert_eq!(e.token.get(), "re-enrolled-token-0123456789");
+
+        // The recovery: the renewed token is used at once.
+        let (server, _) = scripted_server(vec![("200 OK", renewed)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (e, svc, path) = on_a_mac(dir.path(), &server);
+        let in_file = token_on_disk(&path);
+        lock.hold_elsewhere(true);
+        assert!(recover(&e, &svc, Settings::default()).await);
+        assert_eq!(e.token.get(), "renewed-token-0123456789", "in use at once");
+        assert_eq!(token_on_disk(&path), in_file, "not saved while held");
+        lock.hold_elsewhere(false);
+        assert_eq!(save_waiting(&e, &svc).await, Some(Outcome::Renewed));
+        assert_eq!(token_on_disk(&path), "renewed-token-0123456789");
     }
 
     /// A 401 with a newer token on disk (`roomlerd re-enroll` ran while the

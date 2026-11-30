@@ -975,6 +975,7 @@ async fn join_org_pushes_a_live_device_into_a_second_organization() {
     roomlerd::org_join::install(roomlerd::org_join::JoinRuntime {
         config_path: cfg_path.clone(),
         write_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        gate: roomlerd::one_row::write::Gate::off(),
         spawn_org: Box::new(move |org| {
             let base = roomlerd::config::load(&spawn_path).expect("reload");
             spawn_agent_signaling_as(

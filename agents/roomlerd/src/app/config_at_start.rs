@@ -122,8 +122,10 @@ pub(super) fn load(
     path: &Path,
     unenrolled: bool,
     supervision: Supervision,
+    gate: &roomlerd::one_row::write::Gate,
 ) -> anyhow::Result<config::AgentConfig> {
     use anyhow::Context as _;
+    let _ = gate;
     let path = path.to_path_buf();
     if restores_a_config_that_does_not_load(unenrolled, supervision) {
         return config::load(&path).context("loading config");
@@ -602,5 +604,41 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    /// M64, the restore's part (W1) — a start whose file does not load, while
+    /// another run holds the one-row lock, runs on its copy's values with
+    /// their run marks cleared and restores nothing: both files as they were.
+    /// With the lock free, it restores, as before.
+    #[test]
+    fn a_start_with_the_lock_held_restores_nothing() {
+        use roomlerd::one_row::write::testing::{FakeLock, gate};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = config::test_fixture();
+        cfg.machine_name = "host".into();
+        config::save(&path, &cfg).unwrap();
+        config::save(&path, &cfg).unwrap();
+        std::fs::write(&path, vec![0u8; 64]).unwrap();
+        let prev = config::prev_path(&path);
+        let (live, copy) = (std::fs::read(&path).unwrap(), std::fs::read(&prev).unwrap());
+        let lock = FakeLock::new();
+        let gate = gate(&lock);
+        lock.hold_elsewhere(true);
+        let ran = load(&path, false, Supervision::Launchd, &gate).expect("the copy's values");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            live,
+            "the live file as it was"
+        );
+        assert_eq!(std::fs::read(&prev).unwrap(), copy, "the copy as it was");
+        assert_eq!(ran.machine_name, "host");
+
+        lock.hold_elsewhere(false);
+        load(&path, false, Supervision::Launchd, &gate).expect("restored");
+        assert!(
+            config::load_without_restore(&path).is_ok(),
+            "free: restored, as before"
+        );
     }
 }
