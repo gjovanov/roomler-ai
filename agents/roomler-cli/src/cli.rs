@@ -850,6 +850,169 @@ where
         ))
 }
 
+/// #4639 — what a write to a closed pipe or socket does to this process:
+/// SIGPIPE's disposition, which is the whole process's. [`run_from`] sets it
+/// for the command it runs ([`Command::on_broken_pipe`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnBrokenPipe {
+    /// SIGPIPE at its default: the write ends the process, quietly, as a Unix
+    /// CLI ends. Rust starts with it ignored, and then `roomler peers | head`
+    /// panics with "failed printing to stdout: Broken pipe" the moment `head`
+    /// closes the pipe (field-hit at rc.368, through `roomlerd cli`).
+    EndQuietly,
+    /// SIGPIPE ignored, as Rust starts: the write hands EPIPE back, and the
+    /// command ends by its own path. A command that holds a tunnel for the
+    /// process's life needs it: rustls writes every TLS record with `writev`,
+    /// which takes no `MSG_NOSIGNAL`, so under the default a write to a socket
+    /// the server had already closed ended `roomler forward` by the signal
+    /// (141 through the shim) before it read the refusal that ends it with 7.
+    ReturnError,
+}
+
+impl OnBrokenPipe {
+    /// Make this the process's SIGPIPE disposition. Nothing off Unix, which
+    /// has no SIGPIPE.
+    fn apply(self) {
+        #[cfg(unix)]
+        {
+            let disposition = match self {
+                OnBrokenPipe::EndQuietly => libc::SIG_DFL,
+                OnBrokenPipe::ReturnError => libc::SIG_IGN,
+            };
+            // SAFETY: SIG_DFL and SIG_IGN install no handler, so no code of
+            // ours ever runs in a signal's context.
+            unsafe {
+                libc::signal(libc::SIGPIPE, disposition);
+            }
+        }
+    }
+}
+
+impl Command {
+    /// #4639 — what a write to a closed peer does while this command runs
+    /// ([`OnBrokenPipe`]). Every command and subcommand is named, with no
+    /// wildcard, so a new one says which it is.
+    ///
+    /// `forward` and `socks5` run their tunnel in this process: the control
+    /// socket, the data plane and the local listener live as long as it does,
+    /// and the command ends by its own path (a refusal that cannot heal exits
+    /// 7, [`forward::REFUSED_EXIT_CODE`]). With `--daemon` each is one LocalAPI
+    /// request. Every other command prints and exits. `proxy` holds a TCP
+    /// socket, but writes it with `send(MSG_NOSIGNAL)` (tokio's `copy`), and
+    /// its stdout is `ssh`'s pipe, whose close is the end it should have; each
+    /// of `restart`'s polls across the daemon's restart is one request.
+    fn on_broken_pipe(&self) -> OnBrokenPipe {
+        use OnBrokenPipe::{EndQuietly, ReturnError};
+        match self {
+            Command::Forward { daemon, .. } | Command::Socks5 { daemon, .. } => {
+                if *daemon {
+                    EndQuietly
+                } else {
+                    ReturnError
+                }
+            }
+            Command::Enroll { .. }
+            | Command::Kill { .. }
+            | Command::Route {
+                action:
+                    RouteAction::Add { .. }
+                    | RouteAction::Rm { .. }
+                    | RouteAction::Ls { .. }
+                    | RouteAction::Enable { .. }
+                    | RouteAction::Disable { .. }
+                    | RouteAction::Edit { .. },
+            }
+            | Command::Run {}
+            | Command::Diagnose { .. }
+            | Command::SelfUpdate { .. }
+            | Command::Status { .. }
+            | Command::Logs { .. }
+            | Command::Peers { .. }
+            | Command::Devices { .. }
+            | Command::Why { .. }
+            | Command::Netcheck { .. }
+            | Command::Flows { .. }
+            | Command::Rename { .. }
+            | Command::Config {
+                action:
+                    ConfigAction::Ls { .. } | ConfigAction::Set { .. } | ConfigAction::Clear { .. },
+            }
+            | Command::Record {
+                action:
+                    RecordAction::Start { .. }
+                    | RecordAction::Stop { .. }
+                    | RecordAction::Status { .. }
+                    | RecordAction::Ls { .. }
+                    | RecordAction::Rm { .. },
+            }
+            | Command::KeepBusy {
+                action:
+                    KeepBusyAction::Status { .. }
+                    | KeepBusyAction::Off { .. }
+                    | KeepBusyAction::On { .. },
+            }
+            | Command::Hive {
+                action: HiveAction::Hook,
+            }
+            | Command::Restart { .. }
+            | Command::Rc {
+                action:
+                    RcAction::Password {
+                        action:
+                            RcPasswordAction::Set { .. }
+                            | RcPasswordAction::Clear
+                            | RcPasswordAction::Status { .. },
+                    },
+            }
+            | Command::Ping { .. }
+            | Command::Exec { .. }
+            | Command::Ssh { .. }
+            | Command::Proxy { .. }
+            | Command::Diag {
+                action: DiagAction::Host { .. } | DiagAction::Pair { .. },
+            } => EndQuietly,
+        }
+    }
+}
+
+/// #4639 — the CLI's log on Unix: this process's stdout, where a line that
+/// meets a reader who has gone (EPIPE) is dropped. Under
+/// [`OnBrokenPipe::ReturnError`] the write hands EPIPE back, and
+/// tracing-subscriber reports a failed write with `eprintln!`, which panics
+/// when stderr is the same closed pipe (`roomler forward … 2>&1 | head`).
+/// Dropped, the line costs a forward nothing, and it serves on. Under
+/// [`OnBrokenPipe::EndQuietly`] the write ends the process before it returns,
+/// as before.
+#[cfg(unix)]
+struct LogStdout;
+
+#[cfg(unix)]
+impl std::io::Write for LogStdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        unless_epipe(
+            std::io::Write::write(&mut std::io::stdout(), buf),
+            buf.len(),
+        )
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        unless_epipe(std::io::Write::write_all(&mut std::io::stdout(), buf), ())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        unless_epipe(std::io::Write::flush(&mut std::io::stdout()), ())
+    }
+}
+
+/// `written`, or `dropped` when the write met a reader who has gone.
+#[cfg(unix)]
+fn unless_epipe<T>(written: std::io::Result<T>, dropped: T) -> std::io::Result<T> {
+    match written {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(dropped),
+        written => written,
+    }
+}
+
 /// Entry point for the standalone `roomler` binary — parses the process's
 /// own argv.
 pub async fn run() -> Result<()> {
@@ -871,26 +1034,29 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    // Rust starts with SIGPIPE ignored, so `roomler peers | head` PANICS with
-    // "failed printing to stdout: Broken pipe" the moment `head` closes the
-    // pipe (field-hit on buildhost, rc.368, via `roomlerd cli`). Restore the
-    // normal Unix CLI contract — die quietly on EPIPE — for BOTH callers:
-    // this entry is only ever a CLI invocation (the daemon's `run` path never
-    // comes through here), so the process-wide reset is exactly scoped.
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
+    // The normal Unix CLI contract until the command says otherwise below: a
+    // write to a closed pipe ends the process quietly
+    // ([`OnBrokenPipe::EndQuietly`]), parsing included (clap's help and usage).
+    // For BOTH callers: this entry is only ever a CLI invocation (the daemon's
+    // `run` path never comes through here), so the process-wide disposition is
+    // exactly scoped.
+    OnBrokenPipe::EndQuietly.apply();
 
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    #[cfg(unix)]
+    let log_writer = || LogStdout;
+    #[cfg(not(unix))]
+    let log_writer = std::io::stdout;
     let _ = tracing_subscriber::util::SubscriberInitExt::try_init(log_subscriber(
         env_filter,
-        std::io::stdout,
+        log_writer,
         stdout_colour(), // #3938: a terminal, and NO_COLOR unset or empty
     ));
 
     let cli = Cli::parse_from(args);
+    // #4639 — the command's own: `forward` and `socks5` keep SIGPIPE ignored.
+    cli.command.on_broken_pipe().apply();
     match cli.command {
         Command::Enroll {
             server,
@@ -1818,6 +1984,124 @@ mod tests {
         assert!(r.is_err(), "--json must not be accepted on `forward`");
     }
 
+    /// #4639 — what a write to a closed peer does while each command runs
+    /// ([`Command::on_broken_pipe`]). Only `forward` and `socks5` that run
+    /// their tunnel in this process keep SIGPIPE ignored; with `--daemon` each
+    /// is one LocalAPI request, which prints and exits as every other command
+    /// does. Every command the parser knows has a row, and every subcommand.
+    #[test]
+    fn only_a_command_that_runs_a_tunnel_keeps_sigpipe_ignored() {
+        use OnBrokenPipe::{EndQuietly, ReturnError};
+        const A: &str = "507f1f77bcf86cd799439011";
+        let forward = ["forward", "--agent", A, "--local", "1", "--remote", "h:1"];
+        let forward_quic = [&forward[..], &["--transport", "quic"]].concat();
+        let forward_daemon = [&forward[..], &["--daemon"]].concat();
+        let cells: &[(&[&str], OnBrokenPipe)] = &[
+            (&forward, ReturnError),
+            (&forward_quic, ReturnError),
+            (&forward_daemon, EndQuietly),
+            (&["socks5", "--agent", A, "--local", "1"], ReturnError),
+            (&["socks5", "--local", "1"], ReturnError),
+            (
+                &["socks5", "--agent", A, "--local", "1", "--daemon"],
+                EndQuietly,
+            ),
+            (
+                &[
+                    "enroll",
+                    "--server",
+                    "https://roomler.invalid",
+                    "--token",
+                    "t",
+                    "--name",
+                    "n",
+                ],
+                EndQuietly,
+            ),
+            (&["kill", "f"], EndQuietly),
+            (&["route", "add", "--agent", A, "--local", "1"], EndQuietly),
+            (&["route", "rm", "r"], EndQuietly),
+            (&["route", "ls"], EndQuietly),
+            (&["route", "enable", "r"], EndQuietly),
+            (&["route", "disable", "r"], EndQuietly),
+            (&["route", "edit", "r"], EndQuietly),
+            (&["run"], EndQuietly),
+            (&["diagnose"], EndQuietly),
+            (&["self-update"], EndQuietly),
+            (&["status"], EndQuietly),
+            (&["logs"], EndQuietly),
+            (&["peers"], EndQuietly),
+            (&["devices"], EndQuietly),
+            (&["why", "p"], EndQuietly),
+            (&["netcheck"], EndQuietly),
+            (&["flows"], EndQuietly),
+            (&["rename", "n"], EndQuietly),
+            (&["config", "ls"], EndQuietly),
+            (&["config", "set", "k", "v"], EndQuietly),
+            (&["config", "clear", "k"], EndQuietly),
+            (&["record", "start"], EndQuietly),
+            (&["record", "stop"], EndQuietly),
+            (&["record", "status"], EndQuietly),
+            (&["record", "ls"], EndQuietly),
+            (&["record", "rm", "f"], EndQuietly),
+            (&["keep-busy", "status"], EndQuietly),
+            (&["keep-busy", "off"], EndQuietly),
+            (&["keep-busy", "on"], EndQuietly),
+            (&["hive", "hook"], EndQuietly),
+            (&["restart"], EndQuietly),
+            (&["rc", "password", "set"], EndQuietly),
+            (&["rc", "password", "clear"], EndQuietly),
+            (&["rc", "password", "status"], EndQuietly),
+            (&["ping", "p"], EndQuietly),
+            (&["exec", "d", "--", "uptime"], EndQuietly),
+            (&["ssh", "d"], EndQuietly),
+            (&["proxy", "h", "22"], EndQuietly),
+            (&["diag", "host", "d"], EndQuietly),
+            (&["diag", "pair", "a", "b"], EndQuietly),
+        ];
+        for (argv, want) in cells {
+            let cli = Cli::try_parse_from(std::iter::once("roomler").chain(argv.iter().copied()))
+                .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(cli.command.on_broken_pipe(), *want, "{argv:?}");
+        }
+        // Every command the parser knows, down to its last subcommand, has a
+        // row above.
+        fn leaves(command: &clap::Command, path: Vec<String>, out: &mut Vec<Vec<String>>) {
+            let subs: Vec<&clap::Command> = command
+                .get_subcommands()
+                .filter(|c| c.get_name() != "help")
+                .collect();
+            if subs.is_empty() {
+                out.push(path);
+                return;
+            }
+            for sub in subs {
+                let mut deeper = path.clone();
+                deeper.push(sub.get_name().to_string());
+                leaves(sub, deeper, out);
+            }
+        }
+        let mut known = Vec::new();
+        leaves(
+            &<Cli as clap::CommandFactory>::command(),
+            Vec::new(),
+            &mut known,
+        );
+        assert!(
+            known.iter().any(|path| path.join(" ") == "rc password set"),
+            "the walk reaches the deepest subcommand: {known:?}"
+        );
+        for path in &known {
+            assert!(
+                cells.iter().any(|(argv, _)| {
+                    argv.len() >= path.len() && argv.iter().zip(path).all(|(a, p)| *a == p.as_str())
+                }),
+                "`{}` has no row",
+                path.join(" ")
+            );
+        }
+    }
+
     /// #3938 — the CLI's log colour. Each test writes one event with a field
     /// through [`log_subscriber`], the subscriber `run_from` installs, into a
     /// buffer and under a scoped subscriber: the test binary shares its process.
@@ -1917,6 +2201,445 @@ mod tests {
                     "terminal={terminal} NO_COLOR={no_color:?}"
                 );
             }
+        }
+    }
+
+    /// #4639 — what a write to a closed peer does to the CLI. SIGPIPE's
+    /// disposition is the whole process's, so each cell runs its subject in a
+    /// process of its own: this test binary again, on that cell alone, with
+    /// `ROOMLER_CLI_TEST_CHILD` naming the cell, and reads how the process
+    /// ended. Unix only: Windows has no SIGPIPE.
+    #[cfg(unix)]
+    mod broken_pipe {
+        use super::super::*;
+        use bson::oid::ObjectId;
+        use roomler_ai_remote_control::signaling::{ClientMsg, ServerMsg};
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tunnel_core::refusal::{OpenRefusal, Refused};
+        use tunnel_core::transport::TRANSPORT_QUIC_V1;
+        use tunnel_core::transport::quic::{self, QuicPeer, QuicSocket};
+
+        /// Set in a cell's child, to the cell's name.
+        const CHILD: &str = "ROOMLER_CLI_TEST_CHILD";
+
+        /// The device a test forward names.
+        const AGENT: &str = "507f1f77bcf86cd799439011";
+
+        /// `forward`, which holds its sockets for the process's life, ending in
+        /// its own arm before it reads a config or dials: `--start-transport`
+        /// asks for `--daemon`.
+        const A_FORWARD_THAT_ENDS_IN_ITS_ARM: [&str; 10] = [
+            "roomler",
+            "forward",
+            "--agent",
+            AGENT,
+            "--local",
+            "0",
+            "--remote",
+            "127.0.0.1:9",
+            "--start-transport",
+            "webrtc",
+        ];
+
+        /// What the upgrade tells a client whose row is gone
+        /// (`crates/modules/network/src/tunnel.rs`, its goodbye).
+        const UPGRADE_REFUSAL: &str =
+            "tunnel-client row was deleted or quarantined; re-enrol to revive";
+
+        /// The token the server hands the client for its QUIC session, which
+        /// the device checks.
+        const SESSION_TOKEN: &str = "the-sessions-quic-token";
+
+        /// What the cell's child prints when the write handed EPIPE back.
+        const THE_WRITE_RETURNED_EPIPE: &str = "the write to the closed peer returned EPIPE";
+
+        /// Whether this process is `cell`'s child.
+        fn child_of(cell: &str) -> bool {
+            std::env::var(CHILD).is_ok_and(|v| v == cell)
+        }
+
+        /// This test binary again, on `cell` alone, as its child, with `envs`
+        /// over a log at `info`: how it ended, and what it wrote.
+        fn run_child(cell: &str, envs: &[(&str, &str)]) -> std::process::Output {
+            let (_, module) = module_path!()
+                .split_once("::")
+                .expect("a module of the crate");
+            let test = format!("{module}::{cell}");
+            std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, cell)
+                .env("RUST_LOG", "info")
+                .env_remove("NO_COLOR")
+                .env_remove("ROOMLER_TUNNEL_SERVER")
+                .env_remove("ROOMLER_TUNNEL_TOKEN")
+                .envs(envs.iter().copied())
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("the child runs")
+        }
+
+        /// How a child ended and what it wrote, for an assertion's message.
+        fn told(out: &std::process::Output) -> String {
+            format!(
+                "exit code {:?}, signal {:?}\n--- stdout\n{}\n--- stderr\n{}",
+                out.status.code(),
+                out.status.signal(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        }
+
+        /// The CLI's entry as `roomler` runs it, on a runtime of its own.
+        fn run_cli(argv: &[&str]) -> Result<()> {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime")
+                .block_on(run_from(argv.iter().copied(), Origin::Standalone))
+        }
+
+        /// Point each of `fds` at a pipe whose reader is gone, as `| head`
+        /// leaves its writer once it has read its lines.
+        fn close_the_reader_of(fds: &[std::os::fd::RawFd]) {
+            use std::os::fd::AsRawFd as _;
+            let (reader, writer) = std::io::pipe().expect("a pipe");
+            drop(reader);
+            for &fd in fds {
+                // SAFETY: `writer` is an open descriptor, and `fd` is one of
+                // this process's standard streams, which dup2 replaces.
+                let into = unsafe { libc::dup2(writer.as_raw_fd(), fd) };
+                assert_eq!(into, fd, "dup2 onto fd {fd}");
+            }
+        }
+
+        /// End this process with 98 once `after` has passed: a child that
+        /// hangs must not hold its cell.
+        fn watchdog(after: Duration) {
+            std::thread::spawn(move || {
+                std::thread::sleep(after);
+                eprintln!("the child ran past {after:?}");
+                std::process::exit(98);
+            });
+        }
+
+        /// #4639's field run: a forward whose session met a socket the server
+        /// had closed died of SIGPIPE (141 through the shim) before it read the
+        /// refusal that ends it with 7. The child runs the CLI's entry for
+        /// `forward`, then writes to a TCP peer that has closed with `writev`,
+        /// the call rustls makes for every TLS record a `wss://` socket sends
+        /// (`ChunkVecBuffer::write_to`). std's plain `write` passes
+        /// `MSG_NOSIGNAL` and never raises the signal; `writev` takes no flags.
+        /// A command that holds a socket gets EPIPE back, for its own end path.
+        #[test]
+        fn a_command_that_holds_a_socket_lives_through_a_write_to_a_closed_peer() {
+            const CELL: &str =
+                "a_command_that_holds_a_socket_lives_through_a_write_to_a_closed_peer";
+            if child_of(CELL) {
+                write_to_a_closed_peer();
+                return;
+            }
+            let out = run_child(CELL, &[]);
+            let seen = told(&out);
+            assert_eq!(
+                out.status.signal(),
+                None,
+                "a write to a closed peer ended `forward` by a signal: {seen}"
+            );
+            assert!(out.status.success(), "{seen}");
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains(THE_WRITE_RETURNED_EPIPE),
+                "{seen}"
+            );
+        }
+
+        /// The child's half: `forward`'s entry, then `writev` to a TCP peer
+        /// that has closed until the kernel answers EPIPE. The first write
+        /// after the peer's FIN goes out and draws its RST; a later one meets
+        /// EPIPE (ECONNRESET first, when the RST lands before the FIN is read).
+        fn write_to_a_closed_peer() {
+            use std::io::Write as _;
+            let ended = run_cli(&A_FORWARD_THAT_ENDS_IN_ITS_ARM);
+            assert!(ended.is_err(), "the forward ends in its arm: {ended:?}");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+            let mut ours =
+                std::net::TcpStream::connect(listener.local_addr().expect("its address"))
+                    .expect("a connection");
+            let (theirs, _) = listener.accept().expect("the peer's end");
+            drop(theirs);
+            for _ in 0..250 {
+                match ours.write_vectored(&[std::io::IoSlice::new(b"after the peer closed")]) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                        println!("{THE_WRITE_RETURNED_EPIPE}");
+                        return;
+                    }
+                    Err(e) => panic!("an unexpected write error: {e}"),
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("no write met EPIPE within 5 s");
+        }
+
+        /// `roomler peers | head`: a command that prints and exits still ends
+        /// quietly when its reader goes, by SIGPIPE, as a Unix CLI does: no
+        /// panic, and no "failed printing to stdout". `run` stands for them: it
+        /// ends at once, in its arm.
+        #[test]
+        fn a_command_that_prints_and_exits_ends_quietly_when_its_reader_goes() {
+            const CELL: &str = "a_command_that_prints_and_exits_ends_quietly_when_its_reader_goes";
+            if child_of(CELL) {
+                let ended = run_cli(&["roomler", "run"]);
+                assert!(ended.is_err(), "`run` ends in its arm: {ended:?}");
+                close_the_reader_of(&[libc::STDOUT_FILENO]);
+                println!("a line nobody reads");
+                return;
+            }
+            let out = run_child(CELL, &[]);
+            let seen = told(&out);
+            assert_eq!(out.status.signal(), Some(libc::SIGPIPE), "{seen}");
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains("failed printing"),
+                "{seen}"
+            );
+        }
+
+        /// `roomler forward … 2>&1 | head`: a command that holds a socket ends
+        /// by its own path when its pipes close under it. A log line that
+        /// meets the closed pipe is dropped, never a panic (tracing-subscriber
+        /// reports a failed write on stderr, the same closed pipe), and a
+        /// refusal that cannot heal still ends it with 7, its last line gone
+        /// with the pipe.
+        #[test]
+        fn a_command_that_holds_a_socket_ends_by_its_own_path_when_its_pipes_close() {
+            const CELL: &str =
+                "a_command_that_holds_a_socket_ends_by_its_own_path_when_its_pipes_close";
+            if child_of(CELL) {
+                let ended = run_cli(&A_FORWARD_THAT_ENDS_IN_ITS_ARM);
+                assert!(ended.is_err(), "the forward ends in its arm: {ended:?}");
+                close_the_reader_of(&[libc::STDOUT_FILENO, libc::STDERR_FILENO]);
+                tracing::info!("a log line nobody reads");
+                let refused: anyhow::Error = OpenRefusal::Revoked {
+                    reason: UPGRADE_REFUSAL.to_string(),
+                }
+                .into();
+                crate::forward::exit_refused(&refused, Refused::Origin);
+            }
+            let out = run_child(CELL, &[]);
+            let seen = told(&out);
+            assert_eq!(out.status.signal(), None, "{seen}");
+            assert_eq!(
+                out.status.code(),
+                Some(crate::forward::REFUSED_EXIT_CODE),
+                "{seen}"
+            );
+        }
+
+        /// #4639, end to end: a `forward` whose tunnel client is deleted while
+        /// it forwards logs the revoke, dials once more, ends with the
+        /// upgrade's refusal as its last line, and exits 7. The server is
+        /// [`a_server_that_deletes_its_client`], over plain `ws://`; the device
+        /// is a QUIC endpoint of tunnel-core's own. Nothing here raises SIGPIPE
+        /// whatever the disposition: tungstenite over plain TCP writes with
+        /// `send(MSG_NOSIGNAL)`. What raised it in the field is rustls's
+        /// `writev` under `wss://`, which the first cell stands for. The CLI's
+        /// own QUIC client binds `0.0.0.0:0` (production's), which no Windows
+        /// run of this unix-only cell asks about.
+        #[test]
+        fn a_deleted_tunnel_client_exits_7_after_one_dial() {
+            const CELL: &str = "a_deleted_tunnel_client_exits_7_after_one_dial";
+            if child_of(CELL) {
+                watchdog(Duration::from_secs(60));
+                let ended = run_cli(&[
+                    "roomler",
+                    "forward",
+                    "--agent",
+                    AGENT,
+                    "--local",
+                    "0",
+                    "--remote",
+                    "127.0.0.1:9",
+                    "--transport",
+                    "quic",
+                ]);
+                panic!("the forward returned instead of exiting 7: {ended:?}");
+            }
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            let (server, upgrades) = runtime.block_on(a_server_that_deletes_its_client());
+            let out = run_child(
+                CELL,
+                &[
+                    ("ROOMLER_TUNNEL_SERVER", server.as_str()),
+                    ("ROOMLER_TUNNEL_TOKEN", "a-deleted-clients-token"),
+                    ("ROOMLER_TUNNEL_ALLOW_PLAINTEXT", "1"),
+                ],
+            );
+            let seen = told(&out);
+            assert_eq!(out.status.signal(), None, "{seen}");
+            assert_eq!(
+                out.status.code(),
+                Some(crate::forward::REFUSED_EXIT_CODE),
+                "{seen}"
+            );
+            assert_eq!(
+                upgrades.load(Ordering::SeqCst),
+                2,
+                "one dial after the revoke: {seen}"
+            );
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(log.matches("connecting websocket").count(), 2, "{seen}");
+            let mut from = 0;
+            for line in [
+                "tunnel established",
+                "rc:tunnel.revoked",
+                "control channel closed",
+                "tunnel session ended; reconnecting",
+                "connecting websocket",
+                "tunnel session refused for good",
+            ] {
+                let at = log[from..].find(line).unwrap_or_else(|| {
+                    panic!("{line:?} is not in the log after byte {from}: {seen}")
+                });
+                from += at + line.len();
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let last = stderr
+                .lines()
+                .rfind(|l| !l.trim().is_empty())
+                .unwrap_or_default();
+            let refused = format!(
+                "roomler: refused for good, not dialling again: tunnel revoked by server during \
+                 open: {UPGRADE_REFUSAL}."
+            );
+            assert!(last.starts_with(&refused), "{seen}");
+        }
+
+        /// The server's side of a socket, as the fake server below holds it.
+        type ServerWs = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+        /// A loopback `ws://` server for a tunnel client that is deleted while
+        /// it forwards, with the device its session reaches: a QUIC endpoint
+        /// of tunnel-core's own, on loopback. The first upgrade opens a
+        /// `quic-v1` session onto the device and, once the device has taken
+        /// the client's token, ends the socket as the 60 s check does
+        /// (`end_socket`): `rc:tunnel.revoked`, then the close. Every later
+        /// upgrade hears the goodbye the upgrade gives a deleted client
+        /// (`send_goodbye_and_close`): `rc:tunnel.revoked`, then close 4003.
+        /// The server's URL, and the count of the upgrades it took.
+        async fn a_server_that_deletes_its_client() -> (String, Arc<AtomicUsize>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a loopback listener");
+            let url = format!("http://{}", listener.local_addr().expect("its address"));
+            let upgrades = Arc::new(AtomicUsize::new(0));
+            let counted = upgrades.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                        continue;
+                    };
+                    if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                        tokio::spawn(revoke_the_session(ws));
+                    } else {
+                        tokio::spawn(refuse_the_upgrade(ws));
+                    }
+                }
+            });
+            (url, upgrades)
+        }
+
+        /// One server message, as a text frame.
+        async fn send(ws: &mut ServerWs, msg: &ServerMsg) {
+            use futures::SinkExt as _;
+            let json = serde_json::to_string(msg).expect("a server message serialises");
+            let _ = ws.send(Message::text(json)).await;
+        }
+
+        /// The first upgrade: the session opens onto the device, and is
+        /// revoked once the device has taken the client's token.
+        async fn revoke_the_session(mut ws: ServerWs) {
+            use futures::StreamExt as _;
+            let (device, fingerprint) = QuicPeer::server_with(
+                "127.0.0.1:0".parse().expect("a loopback address"),
+                QuicSocket::Loopback,
+            )
+            .expect("the device's endpoint");
+            let device_at = device.local_addr().expect("the device's address");
+            let (authenticated, client_is_in) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let Some(Ok(conn)) = device.accept().await else {
+                    return;
+                };
+                if quic::server_authenticate(&conn, SESSION_TOKEN)
+                    .await
+                    .is_ok()
+                {
+                    let _ = authenticated.send(());
+                }
+                // Held until the client closes it, as a device holds its end.
+                let _ = conn.closed().await;
+                drop(device);
+            });
+            loop {
+                let Some(Ok(frame)) = ws.next().await else {
+                    return;
+                };
+                if let Message::Text(text) = frame
+                    && let Ok(ClientMsg::TunnelOpen { .. }) =
+                        serde_json::from_str::<ClientMsg>(text.as_str())
+                {
+                    break;
+                }
+            }
+            let session_id = ObjectId::new();
+            let opened = ServerMsg::TunnelOpened {
+                session_id,
+                transport: TRANSPORT_QUIC_V1.to_string(),
+                dc_pool_size: 0,
+                sctp_rwnd_bytes: 0,
+                ice_servers: Vec::new(),
+                quic_auth_token: Some(SESSION_TOKEN.to_string()),
+                open_nonce: None,
+            };
+            send(&mut ws, &opened).await;
+            let ready = ServerMsg::TunnelQuicReady {
+                session_id,
+                cert_fingerprint: fingerprint,
+                addrs: vec![device_at.to_string()],
+                derp_pubkey: None,
+            };
+            send(&mut ws, &ready).await;
+            // The session carries; then the 60 s check reads the row deleted.
+            let _ = tokio::time::timeout(Duration::from_secs(30), client_is_in).await;
+            let revoked = ServerMsg::TunnelRevoked {
+                reason: "tunnel client has been deleted".to_string(),
+            };
+            send(&mut ws, &revoked).await;
+            let _ = ws.close(None).await;
+        }
+
+        /// Every later upgrade: the goodbye the upgrade gives a deleted client.
+        async fn refuse_the_upgrade(mut ws: ServerWs) {
+            use futures::SinkExt as _;
+            let revoked = ServerMsg::TunnelRevoked {
+                reason: UPGRADE_REFUSAL.to_string(),
+            };
+            send(&mut ws, &revoked).await;
+            let close = CloseFrame {
+                code: CloseCode::from(4003),
+                reason: "tunnel_client_deleted".into(),
+            };
+            let _ = ws.send(Message::Close(Some(close))).await;
         }
     }
 }

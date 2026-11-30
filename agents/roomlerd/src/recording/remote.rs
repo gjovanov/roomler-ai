@@ -501,13 +501,14 @@ pub fn session_ended(session_id: ObjectId) {
 /// the new peer, and a recorder launching for it carries on, for the new
 /// peer's channel to pick up.
 ///
-/// ⚠️ Never for a peer without the recording (#3468, from review). The hub
-/// forwards one offer per session, and a peer built from a second one gets
-/// the default grant and no record context: nothing on it picks the recording
-/// up, so the old channel's end IS the recording's end. Said for it, a
-/// recording launching there waited in the grace past the host's Disconnect.
-/// The loop's check is `signaling::reoffer_carries_record`, always `false`
-/// today.
+/// ⚠️ Never for a peer without the recording (#3468, from review): nothing on
+/// such a peer picks the recording up, so the old channel's end IS the
+/// recording's end, and said for it, a recording launching there waited in
+/// the grace past the host's Disconnect. A re-offer is built from the
+/// session's own setup (#4690), so the new peer carries the recording exactly
+/// when the session's grant holds RECORD and its record context is set: the
+/// loop's check, `signaling::reoffer_carries_record`. The hub forwards one
+/// offer per session (`admit_offer`).
 pub fn peer_replaced(session_id: ObjectId) {
     for h in handlers_of(session_id) {
         h.replaced.store(true, Ordering::Release);
@@ -1420,9 +1421,9 @@ impl Handler {
                 // a re-offer whose new peer carries the recording replaces the
                 // channel (`peer_replaced`): the recording then carries on under
                 // the new one, its follower handing it on as for any drop. The
-                // hub forwards one offer per session, and a peer built from a
-                // second one carries no RECORD, so today every channel end here
-                // is the session's end (#3468, from review).
+                // hub forwards one offer per session (`admit_offer`), so a
+                // channel end here is the session's end but for such a re-offer
+                // (#3468, from review).
                 //
                 // `ending` is set before the mark comes off, and a detach reads
                 // both under the slot's lock: it came before and was refused,
