@@ -1,7 +1,9 @@
 # FR-162: An identity holds a bounded number of sockets on a pod, and its newest one is always let in
 
 **Issue:** [#4686](https://github.com/gjovanov/roomler-ai/issues/4686) · **Status:** P0 is built and on master (2026-11-29,
-#4693), at level `shadow`: it counts, and ends no socket. No budget acts on a role before that role's counts are read.
+#4693), at level `shadow`: it counts, and ends no socket. P1 is built (2026-11-30): a build can run at `act`, where a
+device's oldest waiting socket over its number is ended. Production stays at `shadow` until AC1's day is read. No budget
+acts on a role before that role's counts are read.
 **Builds on:** [FR-69](FR-69-modular-monolith.md) (one mechanism in the core, a policy with each role's owner)
 **Related:** [FR-22](FR-22-time-to-first-frame.md) Part 5 (a daemon's second socket at a network change),
 [FR-138](FR-138-the-session-outlives-its-control-socket.md) (what a device's hello claims back),
@@ -154,8 +156,8 @@ names each item and its file, and the line numbers are in the docs that follow t
   their first frame lets them in at work (`admit_working`): they are counted, they never wait, and no number is
   held against them.
 - **Each socket role takes its permit in its own upgrade function.** A device's in `ws_upgrade_agent`
-  (`crates/modules/fleet/src/socket.rs`), waiting until its hello registers: `handle_agent_socket` calls
-  `Permit::working` there. A person's in `ws_upgrade_user` (`crates/api/src/ws/handler.rs`), a tunnel client's in
+  (`crates/modules/fleet/src/socket.rs`), waiting until its hello is read: the hello wait calls
+  `Permit::working` there, before anything registers (`hello_under_budget`). A person's in `ws_upgrade_user` (`crates/api/src/ws/handler.rs`), a tunnel client's in
   `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs`) and a relay socket's in `admit`
   (`crates/modules/network/src/derp.rs`), each at work from its first frame. A permit is taken after the refusals
   that answer before the upgrade, and it moves into the upgrade's closure, so an upgrade that never completes gives
@@ -166,10 +168,22 @@ names each item and its file, and the line numbers are in the docs that follow t
 - **Two counts say whether a number is safe before it acts.** `would_end_then_worked` counts the marked sockets
   that went on to carry work (`Permit::working`): at `act` each of them would have been a connection cut before
   its work. `youngest_ms` is the age of the youngest socket the rule reached. A number is safe for a role where
-  the first stays 0 through the role's read (AC1).
-- **A build never runs above what its sockets do** (`from_setting`). P0's sockets only count, so a deployment
-  that names `act` early still counts, with one warning at boot. A level the sockets could not act on would record
-  sockets as ended that nothing closes. P1 raises it for devices.
+  the first stays 0 through the role's read (AC1). At `act` the same case is `ended_then_worked`: a socket whose
+  hello had arrived when the budget had ended it. It closes all the same, and the count should read 0.
+- **A build never runs above what its sockets do** (`from_setting`). P0's sockets only counted, so a P0 build
+  that was told `act` still counted, with one warning at boot. A level the sockets could not act on would record
+  sockets as ended that nothing closes. Since P1 a device's waiting socket hears its end and closes, so the build's
+  ceiling is `act`. The other roles have no number yet, and at `act` they are counted as before.
+- **At `act` a device's socket is ended or it carries work, and never both (P1).** A device's socket stops
+  waiting when its hello is read, and `Permit::working` decides it there in one step under the table's lock: a
+  socket the budget ended first hears `false`, registers nothing and closes. So no connection the Hub holds is
+  one the budget ended, and every socket the table counts as ended does close. The hello wait hears the end
+  beside its read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs`).
+- **A socket the budget ended gets a close frame and no typed goodbye (P1).** The frame is 4029 with the reason
+  `socket-budget` (`crates/remote_control/src/ws_close.rs`). A daemon of any version reads a close frame as the
+  end of that one connection and dials again, so no daemon changes, and none is told to stop. The socket's own
+  line is at debug (`cause=budget`): the table's line, at a device's 1st, 2nd, 4th, 8th… time in an hour, is the
+  one that says it.
 - **The table's lock is never held across a wake or a log line.** `admit` collects what to end and what to say
   under the lock, and does both after it.
 - **The hour is the clock's**, so the pods' records line up (`hour_is_over` in

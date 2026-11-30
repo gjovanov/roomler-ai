@@ -1145,7 +1145,8 @@ A registration that a rotation ended closes with
   `crates/api/src/ws/handler.rs:373`).
 - Every socket holds a place in its pod's table of sockets, under its identity, from
   its upgrade to the end of its task. The table is counted and recorded, and it
-  refuses no socket and ends none
+  refuses no socket. At `act` it ends one kind: a device's oldest socket that has said
+  no hello, when the device holds more of them than its number
   ([below](#the-sockets-an-identity-holds-on-a-pod-fr-162)).
 
 ### The control socket at a network change (FR-22 Part 5)
@@ -1403,6 +1404,7 @@ flowchart LR
 | `sleep` | — | the device said it is going to sleep (FR-55 P4). Its daemon sends a close frame next, which the loop never reads |
 | `stream_end` | — | the stream ended with neither a frame nor an error. tokio-tungstenite ends it that way only after a close or an error, and the loop leaves on both first, so this is not expected |
 | `refused` | — | the registration's read of the device's row, on the primary right after the Hub admitted the connection, found the row removed, quarantined or gone (#4685). The device was sent `rc:goodbye AgentDeleted` and the close frame 4003 `agent_deleted`, and the read loop never ran (**At the registration**, below) |
+| `budget` | — | the socket budget ended the socket before its hello (FR-162 P1): its device held more sockets that had said no hello than its number, and this was the oldest of them. Nothing was registered for it, so the disconnect line never says this. Only the line before a hello does, at debug (**Before the hello**, below) |
 
 `by`, for `cause=cancelled`. Each trigger records itself just before its notify
 (`AgentCancel`, `crates/modules/fleet/src/hub.rs:228`), with the notify call itself
@@ -1470,6 +1472,21 @@ with the shadow race sends that reason
 ([the control socket at a network change](#the-control-socket-at-a-network-change-fr-22-part-5)).
 An older one never closes a socket before its hello on purpose, so from it the warning
 means what it always did.
+
+A second end before the hello writes no warning either, and it is the server's own
+(FR-162 P1). At `act` the socket budget ends a device's oldest socket that has said no
+hello, once the device holds more of them than its number
+([below](#the-sockets-an-identity-holds-on-a-pod-fr-162)). The hello wait hears that end
+beside its read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2244`). The
+server writes the close frame 4029 with the reason `socket-budget` (`SOCKET_BUDGET`,
+`crates/remote_control/src/ws_close.rs:31`; `write_budget_close`,
+`crates/modules/fleet/src/socket.rs:2282`), with no typed goodbye in front of it, and
+drops the socket. Its line is one debug line,
+`agent WS closed before its hello: ended by the socket budget`, with `cause=budget`
+(`SocketEnd::log_before_hello`, `crates/modules/fleet/src/socket_end.rs:191`). It is at
+debug because the table has said it already, at info and by device: at a device's 1st,
+2nd, 4th, 8th… time in an hour, so a device that stays over its number does not fill the
+log, and a line for each socket would undo that.
 
 **What a device is told about the hand-over (FR-22 P5a).** A device opens that replacement
 socket only on a connection whose server said it accepts one. A device that can open it
@@ -1594,14 +1611,16 @@ kubectl get --raw "$D/0.log.<ts>" | sed -E 's/\x1b\[[0-9;]*m//g' | grep 'remote-
 ### The sockets an identity holds on a pod (FR-162)
 
 A pod keeps one table of the sockets it holds, by identity, for every socket role
-(`SocketBudget`, `crates/core/src/ws/budget.rs:255`). A socket takes its place in the
+(`SocketBudget`, `crates/core/src/ws/budget.rs:264`). A socket takes its place in the
 table as a **permit** in its upgrade function, and gives the place back when its task
-ends. The first phase of [FR-162](fr/FR-162-socket-budget-per-identity.md) counts and
-records: **the table refuses no socket and ends none.**
+ends. [FR-162](fr/FR-162-socket-budget-per-identity.md) counts and records every role's
+sockets, and **the table refuses no socket.** How far it goes is its level
+(`ROOMLER__WS__SOCKET_BUDGET`). At `shadow`, the default, it ends no socket. At `act` it
+ends a device's oldest waiting socket, once the device holds more of them than its number.
 
 | Role | Its upgrade, and where the permit is taken | The identity | Let in | Carries work |
 |---|---|---|---|---|
-| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1961`, `:2061`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:307`) | once its hello registers (`crates/modules/fleet/src/socket.rs:380`) |
+| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1961`, `:2061`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:316`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2244`) |
 | `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:120`, `:190`) | the signed-in user | at work (`admit_working`, `crates/core/src/ws/budget.rs:318`) | from its first frame |
 | `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:2772`, `:2828`) | the tunnel client | at work | from its first frame |
 | `relay` | `admit` (`crates/modules/network/src/derp.rs:327`, `:444`) | the device, as a role of its own | at work | from its first frame |
@@ -1610,7 +1629,9 @@ records: **the table refuses no socket and ends none.**
 stateDiagram-v2
     [*] --> waiting: a device's upgrade
     [*] --> working: a person's, a tunnel client's or a relay socket's upgrade
-    waiting --> working: its hello registers
+    waiting --> working: its hello is read
+    waiting --> ending: at act, its device is over its number and this is the oldest that waits
+    ending --> [*]: the close frame 4029, and its task ends
     waiting --> [*]: its task ends
     working --> [*]: its task ends
 ```
@@ -1628,23 +1649,60 @@ stateDiagram-v2
 - **Dropping the permit is the one way out of the table** (`impl Drop for Permit`,
   `crates/core/src/ws/budget.rs:684`), so every end of a socket's task gives the place
   back, and none has a line of its own to forget.
-- **A device's socket stops waiting when its hello registers** (`Permit::working`,
-  `crates/core/src/ws/budget.rs:631`). From there the table never chooses it.
+- **A device's socket stops waiting when its hello is read** (`hello_under_budget`,
+  `crates/modules/fleet/src/socket.rs:2244`, over `Permit::working`,
+  `crates/core/src/ws/budget.rs:654`). From there the table never chooses it. The step
+  comes before anything registers, so no connection the Hub holds is one the budget
+  ended.
 - **Only a device's waiting sockets are held against a number**
-  (`ROOMLER__WS__SOCKET_BUDGET_DEVICE`, 4 by default). In this build the number
-  decides which sockets the record marks, and nothing more: the level never runs above
-  `shadow` (`from_setting`, `crates/core/src/ws/budget.rs:278`, read at
-  `crates/api/src/state.rs:340`).
+  (`ROOMLER__WS__SOCKET_BUDGET_DEVICE`, 4 by default and never under 4). At `shadow` the
+  number decides which sockets the record marks. At `act` it decides which are ended:
+  for each socket over the number, the oldest that still waits, and never the one just
+  let in.
+- **At `act` a socket is ended or it carries work, and never both.** `Permit::working`
+  decides in one step under the table's lock, and a socket told to end first hears
+  `false` there and closes. The hello wait looks for the hello first and for the end
+  second, so a socket whose hello had arrived when its end was told is the one that step
+  counts (`ended_then_worked`). That count should read 0: it is a connection cut before
+  its work, the case `would_end_then_worked` foretells at `shadow`, and a number is
+  turned on only where that one stayed 0 through the role's read.
+- **A socket the budget ended is told why, in a close frame alone.** The server writes
+  the close frame 4029 with the reason `socket-budget` (`SOCKET_BUDGET`,
+  `crates/remote_control/src/ws_close.rs:31`; `write_budget_close`,
+  `crates/modules/fleet/src/socket.rs:2282`), within 1 s, and drops the socket. No typed
+  goodbye goes in front of it. A daemon of any version reads a close frame as the end of
+  that connection (`agents/roomlerd/src/signaling.rs:3829`), so on a socket it still
+  holds it counts one failed attempt and dials again. Most such sockets are attempts the
+  daemon gave up, and nothing reads the frame.
+- **The level a pod runs at is the setting's** (`from_setting`,
+  `crates/core/src/ws/budget.rs:287`, read at `crates/api/src/state.rs:340`). The build's
+  ceiling is `act` since P1, because a device's waiting socket hears its end and closes.
+  A person's, a tunnel client's and the relay's sockets are let in at work and have no
+  number, so at `act` they are counted as before.
 - **At `ROOMLER__WS__SOCKET_BUDGET=off` no permit exists.** `admit` answers `None`, and
   every site carries an `Option`.
 - **Where it shows.** Live, to a platform admin, as `local.sockets` of
-  `GET /api/cluster/status` (`snapshot`, `crates/core/src/ws/budget.rs:439`). Kept, as
+  `GET /api/cluster/status` (`snapshot`, `crates/core/src/ws/budget.rs:449`). Kept, as
   one `stats_sockets` document per pod and hour
   ([production-mongo-reads.md](production-mongo-reads.md#11-the-socket-hours-what-each-identity-held)).
-  Both carry counts, and no identity.
+  Both carry counts, and no identity: `ended` and `ended_then_worked` are what the
+  budget did at `act`, `would_end` and `would_end_then_worked` what it would have done
+  at `shadow`. On the pod, the table says a device over its number at info
+  (`socket budget: an identity is over its number of waiting sockets`), at the device's
+  1st, 2nd, 4th, 8th… time in an hour, and each ended socket has one debug line
+  ([above](#how-an-agent-socket-ended-3517)).
 
-Seven integration cells hold it against a real pod (`crates/tests/src/socket_budget_tests.rs`).
-Three of them open real sockets:
+Eight integration cells hold it against a real pod (`crates/tests/src/socket_budget_tests.rs`).
+Four of them open real sockets:
 `a_devices_socket_waits_until_its_hello_and_leaves_the_table_with_its_task`,
-`a_persons_a_tunnel_clients_and_the_relays_sockets_are_counted_at_work` and
-`with_the_budget_off_a_real_socket_takes_no_permit`.
+`a_persons_a_tunnel_clients_and_the_relays_sockets_are_counted_at_work`,
+`with_the_budget_off_a_real_socket_takes_no_permit` and, at `act`,
+`at_act_a_device_over_its_number_holds_the_number_and_its_newest_socket_registers`: a
+device opens one socket more than its number and says no hello, the oldest is closed
+with 4029 `socket-budget`, the newest stays, and a hello on it registers.
+
+Four unit tests drive the hello wait under a budget on a loopback socket
+(`budgeted_hello_on_loopback`, `crates/modules/fleet/src/socket.rs:3000`): the oldest
+waiting socket is closed and the newest stays, at `shadow` every socket stays, a socket
+whose hello is read is never the one ended, and a socket told to end closes with its
+hello already sent, and is counted.
