@@ -455,6 +455,25 @@ The fleet is staged server-side instead, through the resume scope, which a platf
 admin keeps
 ([deployment.md](deployment.md#a-roll-and-a-live-remote-session-fr-138)).
 
+⚠️ **`tunnel_sessions_survive_reattach`, FR-158's switch that keeps a device's live
+tunnel sessions through the loss of its control socket, is not pushable either.**
+It is the device's decision, or a release's, as FR-138's is: `DesiredConfig` has no
+such field, and the daemon reads the key when it starts
+(`crates/agent-core/src/config_surface.rs:670`). A body that names it is refused the
+same way: a 403 whose message names this key, audited as `device_owned_switch`, by
+whole name, so neither a key that only starts like it nor R3's
+`tunnel_peers_survive_reattach` is it (`DeviceSwitch::TunnelSessionsSurviveReattach`,
+`crates/modules/fleet/src/remote_config.rs:111`;
+`a_device_switch_is_refused_by_its_whole_name`, `:801`;
+`a_push_naming_the_tunnel_resume_switch_is_refused_by_its_whole_name`,
+`crates/tests/src/rc_resume_tests.rs:594`). It is off by default, and on it changes
+nothing until the server announces a window. Turn it on or off on the device
+(`roomler config set tunnel_sessions_survive_reattach on`, then `roomler restart`);
+`roomler config clear` returns it to the default, off. The fleet is staged
+server-side through the same resume scope
+([deployment.md](deployment.md#a-roll-and-a-live-tunnel-session-fr-158),
+[tunnels.md](tunnels.md#the-exit-keeps-its-sessions-for-the-window-p3a)).
+
 ⚠️ **The reach is the opt-in's.** A device that has not set
 `remote_config_enabled` refuses every push, this one included (§2), and most
 devices have not ([FR-135](fr/FR-135-one-rc-media-pipeline.md) §7.1 measured 4

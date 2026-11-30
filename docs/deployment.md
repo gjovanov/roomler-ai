@@ -255,12 +255,14 @@ remote session, and nothing is kept unless all three are on:
 |---|---|---|---|
 | **The tunnel window**, `rc.tunnel_resume_secs` (`ROOMLER__RC__TUNNEL_RESUME_SECS`), in seconds | the server's config, read once at boot (`crates/config/src/settings.rs:1142`); at most 120 s is announced, as for FR-138's | 0: off. Nothing is announced or recorded, the sweep does not run, a socket loss ends a session as before, and a device's removal reads nothing | 0, with the roll that restarts the pods |
 | **The resume scope**, FR-138's list (`/api/admin/rc-resume-scope`) | the `rc_resume_scope` collection | empty | a `PUT` without the entry: each device it covered is told a tunnel window of 0 on its live connection, with no roll |
-| **The verb** `tunnel-resume`, said by the device in its hello | the agent release | not said by any release before FR-158 P3 | — |
+| **The device's switch**, `tunnel_sessions_survive_reattach` (`ROOMLERD_TUNNEL_SESSIONS_SURVIVE_REATTACH`), which the hello says as the verb `tunnel-resume` | the device's config, read when the daemon starts (`crates/agent-core/src/config_surface.rs:670`); no release before FR-158 P3a has it | off. Not pushable ([remote-config.md](remote-config.md#6-shape)) | off on the device, then a restart |
 
-So until an agent release says the verb, no tunnel session is kept, whatever the window. The window
-stays 0 in production until FR-158's field flip (P4). P2a, the server's half, never resumes a kept
-session: each claim is refused, so a session kept with P2a alone ends at `resume_by`, or at its
-device's next hello, with its exit asked to close the session's connection.
+So until both devices of a session say the verb, no tunnel session is kept, whatever the window. The
+window stays 0 in production until FR-158's field flip (P4). From P2b the server resumes a session its
+device claims ([tunnels.md](tunnels.md#the-claim-p2b)). From P3a an exit keeps the sessions it serves
+through its own control socket's loss and claims them in its next hello
+([tunnels.md](tunnels.md#the-exit-keeps-its-sessions-for-the-window-p3a)); the client's half is P3b,
+so until it ships a roll still ends a session at its client.
 
 ## The country database the image carries (#1896)
 

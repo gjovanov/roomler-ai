@@ -7059,7 +7059,11 @@ and a dial. Beyond that:
   `agents/roomlerd/src/signaling.rs:7458-7459`; [tunnels.md](tunnels.md#a-control-connections-end-closes-its-tunnel-peers-off-the-loop-and-waits-only-where-the-process-may-end-fr-22-p5-0)).
   Its QUIC tunnel peers are parked for the next connection where R3's switch is
   on, and ended where it is off, its default: `park_survived_quic_peers` (`:7887`)
-  runs `close_all_tunnel_quic_peers` (`:7658`) through `park_quic_peers`.
+  runs `close_all_tunnel_quic_peers` (`:7658`) through `park_quic_peers`. Where
+  FR-158's switch, `tunnel_sessions_survive_reattach`, is on and the connection
+  holds a window, the exit's kept table takes its quic-v1 sessions first, and
+  the next connection's hello claims them
+  ([tunnels.md](tunnels.md#the-exit-keeps-its-sessions-for-the-window-p3a)).
 - What the server sent on the old socket after the take is read by the look
   after only, and dropped. A request still waiting for consent is pushed again
   at the new registration (`crates/modules/fleet/src/hub.rs:1227`).
