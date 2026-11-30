@@ -1213,6 +1213,23 @@ pub struct RcSettings {
     /// integration tests set it to change the row during the pause.
     #[serde(skip)]
     pub registration_row_check_pause: Option<std::time::Duration>,
+    /// FR-162 P1 — a test's pause in the upgrade of a device's control
+    /// socket: in front of the write of the credential's expiry, which the
+    /// upgrade waits for unless the socket budget ended the socket. `None`
+    /// everywhere else: a deployment never pauses there, and `serde(skip)`
+    /// keeps this out of the environment and every config file. The
+    /// integration tests set it to end a socket during the pause.
+    #[serde(skip)]
+    pub token_exp_stamp_pause: Option<std::time::Duration>,
+    /// #4704 — each pod's round, once a period of `presence_sweep_secs`,
+    /// reads the rows of the device control sockets it holds, whatever the
+    /// token rotation says, and ends a socket whose row is removed or
+    /// quarantined, or that two rounds in a row do not read. Default
+    /// **true**. `false` is the kill switch: the round is the token
+    /// rotation's alone, runs only while the rotation is on, and reads only
+    /// live rows. Env: `ROOMLER__RC__ROW_LIVENESS_CHECK`.
+    #[serde(default = "default_true")]
+    pub row_liveness_check: bool,
 }
 
 fn default_agent_token_ttl_secs() -> u64 {
@@ -1259,6 +1276,8 @@ impl Default for RcSettings {
             user_socket_send_deadline: None,
             agent_socket_send_deadline: None,
             registration_row_check_pause: None,
+            token_exp_stamp_pause: None,
+            row_liveness_check: true,
         }
     }
 }
@@ -1713,7 +1732,19 @@ pub struct WsSettings {
     /// Env: `ROOMLER__WS__SOCKET_BUDGET_DEVICE`.
     #[serde(default = "ws_default_socket_budget_device")]
     pub socket_budget_device: usize,
+    /// A person's number: how many seats one person holds on a pod, one for
+    /// each page and one for each socket that names no page (FR-162 P2).
+    /// **Unset by default**: a person's seats are counted and none is ended.
+    /// A number under [`WS_SOCKET_BUDGET_PERSON_FLOOR`] is read as the floor.
+    /// Env: `ROOMLER__WS__SOCKET_BUDGET_PERSON`.
+    #[serde(default)]
+    pub socket_budget_person: Option<usize>,
 }
+
+/// The least a person's number can be. A person's ordinary use is a few
+/// pages in a browser, the companion, a phone and a second machine, and a
+/// number that ordinary use reaches would end that person's own pages.
+pub const WS_SOCKET_BUDGET_PERSON_FLOOR: usize = 8;
 
 /// The least a device's number can be: one reconnect in flight, the
 /// replacement a daemon dials at a network change (FR-22 Part 5), and two
@@ -1733,6 +1764,7 @@ impl Default for WsSettings {
         Self {
             socket_budget: ws_default_socket_budget(),
             socket_budget_device: ws_default_socket_budget_device(),
+            socket_budget_person: None,
         }
     }
 }
@@ -1741,6 +1773,13 @@ impl WsSettings {
     /// A device's number, never under the floor.
     pub fn device_waiting_at_most(&self) -> usize {
         self.socket_budget_device.max(WS_SOCKET_BUDGET_DEVICE_FLOOR)
+    }
+
+    /// A person's number, never under the floor, or `None` where a person's
+    /// seats are only counted.
+    pub fn person_seats_at_most(&self) -> Option<usize> {
+        self.socket_budget_person
+            .map(|n| n.max(WS_SOCKET_BUDGET_PERSON_FLOOR))
     }
 }
 
@@ -1826,6 +1865,7 @@ impl Settings {
             .set_default("rc.gui_worker_read", false)?
             .set_default("rc.tunnel_instance_id", true)?
             .set_default("rc.control_ws_handover", "shadow")?
+            .set_default("rc.row_liveness_check", true)?
             .set_default("s3.enabled", false)?
             .set_default("s3.endpoint", "http://localhost:9000")?
             .set_default("s3.access_key", "minioadmin")?
@@ -2355,7 +2395,28 @@ mod tunnel_resume_tests {
 
 #[cfg(test)]
 mod ws_socket_budget_tests {
-    use super::{WS_SOCKET_BUDGET_DEVICE_FLOOR, WsSettings};
+    use super::{WS_SOCKET_BUDGET_DEVICE_FLOOR, WS_SOCKET_BUDGET_PERSON_FLOOR, WsSettings};
+
+    /// FR-162 P2: with no number a person's seats are only counted, and a
+    /// number is never under its floor.
+    #[test]
+    fn a_persons_number_is_unset_by_default_and_keeps_its_floor() {
+        assert_eq!(WsSettings::default().person_seats_at_most(), None);
+        assert_eq!(WS_SOCKET_BUDGET_PERSON_FLOOR, 8);
+        let level_only: WsSettings =
+            serde_json::from_value(serde_json::json!({ "socket_budget": "act" })).unwrap();
+        assert_eq!(level_only.person_seats_at_most(), None);
+        let null: WsSettings =
+            serde_json::from_value(serde_json::json!({ "socket_budget_person": null })).unwrap();
+        assert_eq!(null.person_seats_at_most(), None);
+        for (given, read_as) in [(0usize, 8usize), (1, 8), (8, 8), (9, 9), (64, 64)] {
+            let s: WsSettings =
+                serde_json::from_value(serde_json::json!({ "socket_budget_person": given }))
+                    .unwrap();
+            assert_eq!(s.person_seats_at_most(), Some(read_as), "given {given}");
+            assert_eq!(s.device_waiting_at_most(), 4);
+        }
+    }
 
     /// FR-162: a deployment that names nothing counts sockets and ends none,
     /// and a device's number is never under its floor.

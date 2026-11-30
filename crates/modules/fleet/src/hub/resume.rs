@@ -478,6 +478,19 @@ impl Hub {
         Some(a.tenant_id)
     }
 
+    /// FR-158 P2b — this hub holds `conn` as the device's connection: no
+    /// later connection of the device displaced it here. The twin of
+    /// [`Self::claim_pending`], keyed on the connection alone, for the tunnel
+    /// sessions a hello claims back; half of "this is the device's newest
+    /// connection", whose other half (the device's presence) the network
+    /// module reads.
+    pub fn is_current_connection(&self, agent_id: ObjectId, conn: &ClientTx) -> bool {
+        self.inner
+            .agents
+            .get(&agent_id)
+            .is_some_and(|a| ptr_eq(&a.tx, conn))
+    }
+
     /// FR-138 (P1b-1's review, M4) — `session_id` is still one of `conn`'s
     /// unanswered claims: this hub holds `conn` as the device's connection
     /// (no later one displaced it) and nothing has answered the claim. Half

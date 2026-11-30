@@ -797,7 +797,7 @@ show the products: 34.56 M for AV1 at 1920×1200 @ 60, 43.2 M for HEVC and
 target**: the encoders run constant quality under `maxrate`, so a settled
 desktop spends almost nothing and only motion approaches the bound.
 
-`policy::rate_plan` (`encode/policy.rs:241`) finishes the chain: × the dial
+`policy::rate_plan` (`encode/policy.rs:237`) finishes the chain: × the dial
 (`dial_rate_factor_pct` — 70 / 85 / 100, clamped to [30, 100]) × the
 encode-pressure factor (`governor.encode_factor()`, `governor.rs:2202`),
 floored at `MIN_BITRATE_BPS` (1.5 M, `encode/mod.rs:277`). On a direct
@@ -839,7 +839,7 @@ flowchart TB
     subgraph ceiling["the ceiling — a bound, never an operating point"]
         G["w × h × fps × 0.25 bpp/s<br/>(0.07 on a constrained path)"] --> C["clamp [3, 48] M × codec/chroma factor<br/>rate_profile.rs:219"]
         C --> D["× dial 70 / 85 / 100 %"]
-        D --> E["× encode-pressure factor,<br/>floor 1.5 M — policy.rs:241"]
+        D --> E["× encode-pressure factor,<br/>floor 1.5 M — policy.rs:263"]
         E --> S["÷ followers (shared split)"]
         S --> CEIL["ceiling_bps<br/>= the AIMD's ceiling = the gate's reference"]
     end
@@ -4212,7 +4212,7 @@ pump's 4 s wait), `carrier_unknown`, `no_user`, or `learner_off` (`relay_max_hi_
 
 **Where the viewer's facts come from.** `PairFacts` (`media_pair_memory.rs:61`) is
 registered by session id in `AgentPeer::new`, before the pump starts. The user comes from
-the `rc:request`'s record (`agents/roomlerd/src/signaling.rs:5246`). The srflx addresses
+the `rc:request`'s record (`agents/roomlerd/src/signaling.rs:5509`). The srflx addresses
 are taken from the candidates the viewer trickles (`AgentPeer::add_remote_candidate`), at
 most 16. They are not read through `get_stats`: the vendored ICE agent's accessor is
 crate-private, and a stats read takes the ICE and SCTP locks. **Limit**: a candidate

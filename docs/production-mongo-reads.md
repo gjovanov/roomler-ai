@@ -358,7 +358,7 @@ printed `undefined` and NaN for it.
 | Time | `maxTimeMS` 240,000, each read | `scripts/rc-path-timeline.cjs:1527` |
 | Rows | `$limit` of 60,000 + 1 by default (`--limit` up to 200,000, one bound in the wrapper and the read). A read that reaches it prints `TRUNCATED` at the top and bottom of the report, and in `--rows`. Rows come in the order their batches were stored, so the cut misses every batch stored after the last one read, and some of their lines can be older than the last time printed: narrow the window or raise `--limit`. The viewer node's read has the same `$limit` of its own, and its own `TRUNCATED` | `scripts/rc-path-timeline.cjs:1523`, `:1329`, `:1593` |
 | What leaves | a line's own kind's named fields only (`FIELDS`, by the row that prints them: a field added to a line kind is one entry there; `fieldsOf` adds the session's id). The read picks a line's fields by its message, as the fold picks its kind, so a field named for one kind never leaves from another kind's line. The /derp lines' `relay` (the drop line's, the shed line's and the lifecycle lines') names the relay node, a host, and a failed connect's `e` is an error text that can name the relay's address: both stay in the database (`KEPT`). The read is not built if either is named, every /derp field leaves only as a number, `--rows` keeps a line to its kind's fields again, and the self-test fails on each of these, and on a /derp line the agent writes with a field the reader neither names nor keeps. The viewer node's read takes its /derp lines only (`DERP_KINDS`), through the same projection, and `--rows` keeps its rows to those kinds again. The ICE line's `relay` leaves: it is a yes or no. The two path-memory lines leave their fields minus every key that could name an address, a host or a person. `viewers` leaves only as a number: the rank line's count, never the overlay-auto line's list of viewer addresses. `why` and `target_moves` leave as written: the agent builds both from fixed words and counts only (`agents/roomlerd/src/encode/aimd.rs:211`, `agents/roomlerd/src/encode/governor.rs:94`, `:141`), never an id, an address or free text, and the self-test fails when a line the timeline reads writes any other `why`. Ids and the memory's `key_id` print as their last 4 hex, in the report and in `--rows` alike; an id whose last 4 hex another id took earlier in the same read prints with `~2` after them, so two sessions never merge. Every printed line, and every string `--rows` prints, is scrubbed of addresses and 24-hex ids. So `--rows` carries the named fields masked and scrubbed, plus the window, the agent's last 4 hex, the limit and the server's carrier record, and its offline re-read renders byte for byte as the direct read | `scripts/rc-path-timeline.cjs:414`, `:493`, `:395`, `:1449`, `:1451`, `:1561`, `:1514`, `:636`, `:1556`, `:653`, `:2092`, `:327` |
-| Carrier record | one `$group` by `carrier` over this agent's `remote_sessions` created in the window, on `agent_id_1_created_at_-1` (`crates/modules/remote/src/lib.rs:291`), `maxTimeMS` 30,000. That is tens of rows a day | `scripts/rc-path-timeline.cjs:1537`, `:1544` |
+| Carrier record | one `$group` by `carrier` over this agent's `remote_sessions` created in the window, on `agent_id_1_created_at_-1` (`crates/modules/remote/src/lib.rs:299`), `maxTimeMS` 30,000. That is tens of rows a day | `scripts/rc-path-timeline.cjs:1537`, `:1544` |
 
 The estimate is for a ten-hour window with eight hours of FFmpeg sessions. That is about 14,400
 heartbeats (one every 2 s), 2,880 delivery and 2,880 model lines (one each every 10 s), 960
@@ -768,11 +768,11 @@ its queue, is missing altogether. So every count is a floor.
 **Held to the daemon by three tests.** The census finds a line by the start of its message,
 reads a sweep by its fields' names, and tells a wait by design by the `exit` its line names. A
 change in the daemon alone would leave it counting nothing, or counting on the wrong side.
-Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:11650`):
+Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:11905`):
 
 | Test | It fails unless |
 |---|---|
-| `the_census_names_the_exits_whose_sweep_waits_by_design` | the census's waits by design are the exits whose closes `tunnel_sweep_at` (`agents/roomlerd/src/signaling.rs:7076`) does not send off together, and the word of the net's own sweep (`connection_ended`) is none of them |
+| `the_census_names_the_exits_whose_sweep_waits_by_design` | the census's waits by design are the exits whose closes `tunnel_sweep_at` (`agents/roomlerd/src/signaling.rs:7242`) does not send off together, and the word of the net's own sweep (`connection_ended`) is none of them |
 | `the_census_looks_for_lines_the_daemon_writes` | each of its ten phrases starts a message the daemon writes |
 | `the_census_reads_a_sweep_by_the_fields_its_lines_carry` | a sweep that met a slow close writes both of its lines with the reason and the fields the census reads them by, and the net's line carries its two counts |
 
@@ -822,14 +822,25 @@ A pod counts the sockets each identity holds
 ([FR-162](fr/FR-162-socket-budget-per-identity.md)). As each hour of the clock ends it writes
 one document of `stats_sockets`: for each socket role, how many identities peaked at how many
 sockets, and what the socket budget did or, at `shadow`, would have done (`hour_document`,
-`crates/core/src/ws/budget_record.rs:90`). A record holds counts and no identity.
+`crates/core/src/ws/budget_record.rs:108`). A record holds counts and no identity.
 `scripts/socket-budget-read.cjs` reads a window of those records and folds it into what a
 role's number is chosen from.
+
+⚠️ **A read that spans the roll to a build with FR-162 P1 holds two measures of a device's
+sockets with no work yet, and the record does not say which.** Before P1 such a socket waited
+until it had registered. From P1 on it waits until its hello is read, so the same traffic
+reads lower peaks, and a number chosen from the earlier hours is the larger one: the careful
+side. The count of marked sockets that went on to carry work is not the same on both sides
+either. From P1 on it also holds one whose registration was then refused, and it does not
+hold one marked while it registered, which is at work by then. So the two kinds of hours are
+read apart. The measure changes at the roll's hour, and a pod's line says how many processes
+it had: read the hours before the roll and those after it in two reads (`SOCKETS_SINCE`,
+`SOCKETS_UNTIL`). The roll's own hour holds both measures, so it belongs in neither read.
 
 ```bash
 scripts/prod-mongo-read.sh --mars --yes scripts/socket-budget-read.cjs | grep -o 'OUT .*'                        # the last 7 days
 scripts/prod-mongo-read.sh --mars --yes --env SOCKETS_HOURS=1 scripts/socket-budget-read.cjs | grep -o 'OUT .*'    # and one line per hour, pod and role
-node scripts/socket-budget-read.cjs --self-test    # the fold, the stops and the window, on invented records (45 checks)
+node scripts/socket-budget-read.cjs --self-test    # the fold, the stops and the bounds, on invented records (54 checks)
 node scripts/socket-budget-read.cjs --fixtures     # those records as `stats_sockets` documents, stamped into the last hours: a rehearsal's seed
 node scripts/socket-budget-read.cjs --want         # the lines a read of that seed prints, the window's own line aside (`--want-hours`: with `SOCKETS_HOURS=1`)
 ```
@@ -837,15 +848,15 @@ node scripts/socket-budget-read.cjs --want         # the lines a read of that se
 **What bounds it.** The collection is small by construction: one document per pod, process and
 hour, kept 90 days. Two pods write 48 a day, and a restarted pod adds one short record. The
 reader sizes the collection first (`estimatedDocumentCount`), then runs one `find` on the `ts`
-index, sorted by it (`mongoMain`, `scripts/socket-budget-read.cjs:216`).
+index, sorted by it (`mongoMain`, `scripts/socket-budget-read.cjs:268`).
 
 | Bound | Value | Where |
 |---|---|---|
-| the window | 31 days. Over it the read is refused before any query | `MAX_WINDOW_DAYS`, `scripts/socket-budget-read.cjs:54` |
-| the records of a window | 10 000. Over it the read ends with `OUT STOPPED the window holds over 10000 records` and folds nothing, because a window folded in part would read as a quiet one | `MAX_RECORDS`, `scripts/socket-budget-read.cjs:55` |
-| the query | 30 s (`maxTimeMS`), on the `ts` index by hint | `mongoMain`, `scripts/socket-budget-read.cjs:216` |
+| the window | 31 days. Over it the read is refused before any query | `MAX_WINDOW_DAYS`, `scripts/socket-budget-read.cjs:61` |
+| the records of a window | 10 000. Over it the read ends with `OUT STOPPED the window holds over 10000 records` and folds nothing, because a window folded in part would read as a quiet one | `MAX_RECORDS`, `scripts/socket-budget-read.cjs:62` |
+| the query | 30 s (`maxTimeMS`), on the `ts` index by hint | `mongoMain`, `scripts/socket-budget-read.cjs:268` |
 
-**What it prints**, each line behind `OUT ` (`fold`, `scripts/socket-budget-read.cjs:115`):
+**What it prints**, each line behind `OUT ` (`fold`, `scripts/socket-budget-read.cjs:165`):
 
 | Line | What it says |
 |---|---|
@@ -859,20 +870,31 @@ index, sorted by it (`mongoMain`, `scripts/socket-budget-read.cjs:216`).
 | `<role>: no socket was held with no work yet` | the role's sockets carry work from their first frame (a person's, a tunnel client's, the relay's), so the three lines above have nothing to say |
 | `<role>: number in force …` | the number the role's owner gave the budget, by records, and what the budget counted under it: the sockets it would have ended, how many of those went on to carry work, the sockets it ended, and the youngest socket it ended or marked |
 | `NOTE … at act` | some hours in the window were written at `act`. There the budget ends the socket over the number, so no peak passes the number in force by more than one, and a larger number reads as never passed. A number is read from `shadow` hours |
+| `person: seats counted in … of … record(s) with a person; peak …; most …` | person-hours by the most seats held at once, in the same buckets, and the most one person held: one seat for each page, and one for each socket that names no page. Only the records of a pod that counts seats carry them (FR-162 P2), and the line says how many do |
+| `person: person-hours over a ceiling of … (seats)` | in how many person-hours a ceiling of 1, 2, 4, 8 or 16 seats would have been passed. A person's ceiling is read from this line |
+| `person: sockets that named no page …` | what the seat rules counted: sockets that named no page, replaced sockets still held when their 90 s had passed (each counted once no call and no session runs on it) or that a seat held beyond the sixteen it keeps, newest pages told because every seat carried work, and dials answered at the ceiling. With no ceiling in force the last two stay 0 |
+| `NOTE person: … at act` | some records carry a ceiling that was acted on. There a peak of seats is at most the ceiling, so a ceiling is read from the other hours |
 | `STOPPED … another shape` | a record of another version is in the window, and nothing is folded |
 | `NO RECORD` | the window holds none: the budget is off, stats are off, or no hour has ended since the pods started |
 
 An identity-hour is one identity on one pod in one record. An identity on both pods in one
 hour is two, because each pod's budget is its own.
 
+⚠️ **The seats a pod counts while it ends none are not the seats `act` would show.** A page
+`act` would have told waits for its person. Where seats are only counted that page stays
+connected and dials again by itself, so with a ceiling given the counts under it
+(`would_end` under `person`, and the seat rules' line) run higher than `act`'s would. A
+ceiling is chosen from the peaks. They hold what each person held, whatever number was in
+force, and they are the same with a ceiling given and with none.
+
 | Setting (`--env NAME=VALUE`) | What it does |
 |---|---|
-| `SOCKETS_SINCE`, `SOCKETS_UNTIL` | the window, by the records' hour (ISO 8601). Default: the last 7 days. Over 31 days is refused (`windowOf`, `scripts/socket-budget-read.cjs:200`) |
+| `SOCKETS_SINCE`, `SOCKETS_UNTIL` | the window, by the records' hour (ISO 8601). Default: the last 7 days. Over 31 days is refused (`windowOf`, `scripts/socket-budget-read.cjs:252`) |
 | `SOCKETS_HOURS=1` | also one line per hour, pod and role |
 | `SOCKETS_URI`, `SOCKETS_DB` | another server and database: a rehearsal's |
 
 **One test holds the reader to the writer.** `the_reader_reads_the_record_the_pod_writes`
-(`crates/core/src/ws/budget_record.rs:303`) reads this script's collection, version, hour,
+(`crates/core/src/ws/budget_record.rs:377`) reads this script's collection, version, hour,
 roles, buckets and field lists and compares them with the document a pod writes. A field
 renamed on one side alone fails it, and so does a bucket whose top moved.
 

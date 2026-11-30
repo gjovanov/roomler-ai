@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
+use axum::extract::ws::Message;
 use bson::oid::ObjectId;
 use roomler_ai_remote_control::{
     models::OsKind,
@@ -37,6 +38,7 @@ use roomler_ai_remote_control::{
 use tokio::sync::mpsc;
 
 use crate::hooks::HOOK_ORDER;
+use crate::ws::writer::{Queued, WeakWsSender, WsSender};
 
 /// What every arm of the agent socket needs about the connection it serves.
 /// One value per CONNECTION (a displacing connection for the same agent gets
@@ -66,6 +68,10 @@ pub struct AgentCtx {
     /// the device (a reply routed through the Hub's pump, never a second
     /// writer on the socket).
     pub tx: mpsc::Sender<ServerMsg>,
+    /// FR-158 P2b — the socket's own queue, which its one writer reads: an
+    /// answer that waits for room rather than be dropped goes here
+    /// ([`SocketQueue::send_when_room`]).
+    pub socket: SocketQueue,
     /// FR-138 — the window this connection was announced and what its hello
     /// claims back. Empty for every connection announced none.
     pub resume: AgentResume,
@@ -77,6 +83,37 @@ pub struct AgentCtx {
     /// it acts, and [`AgentSocketLifecycle::closing`] reads how the socket
     /// ended.
     pub server_ended: ServerEnded,
+}
+
+/// FR-158 P2b — the agent socket's own queue, which its one writer reads
+/// (fleet's `socket.rs`, #4675), as a handle that does not hold the queue
+/// open: the socket's teardown closes it as before. The Hub's pump puts what
+/// [`AgentCtx::tx`] carries on the same queue, and drops a message that finds
+/// it full; a message sent here waits for room instead.
+#[derive(Clone)]
+pub struct SocketQueue(WeakWsSender);
+
+impl SocketQueue {
+    /// The queue `sender` puts messages on.
+    pub fn new(sender: &WsSender) -> Self {
+        Self(sender.downgrade())
+    }
+
+    /// Queue `msg` on the socket once its queue has room, behind what the
+    /// queue holds ([`WsSender::send_when_room`]); a message the Hub's
+    /// channel holds and its pump has not moved yet goes after it. Whether
+    /// it was queued: not when the socket has ended or ends meanwhile, or
+    /// when `msg` does not serialise. The caller bounds the wait, during
+    /// which the queue is held open.
+    pub async fn send_when_room(&self, msg: &ServerMsg) -> bool {
+        let Some(sender) = self.0.upgrade() else {
+            return false;
+        };
+        let Ok(json) = serde_json::to_string(msg) else {
+            return false;
+        };
+        sender.send_when_room(Message::text(json)).await == Queued::Yes
+    }
 }
 
 /// Whether the server ended a connection itself: one flag per connection,
@@ -128,10 +165,11 @@ impl TunnelWindow {
 pub struct TunnelResume {
     /// The window this connection holds ([`TunnelWindow`]).
     pub window: TunnelWindow,
-    /// The tunnel sessions the hello claims back, whatever the window:
-    /// deduplicated, in the hello's order. Each is answered once: the first
-    /// 256 from their records, the rest refused at once. A connection
-    /// announced none still has its claims answered.
+    /// The tunnel sessions the hello claims back, whatever the window: its
+    /// first 256 ids (fleet's `MAX_TUNNEL_CLAIMS`), each once, in the hello's
+    /// order; the ids past them are treated as absent. Each is answered
+    /// once, from its record. A connection announced none still has its
+    /// claims answered.
     pub claims: Vec<KeptTunnel>,
     /// The Hub's clock when it registered this connection, set when a tunnel
     /// window was announced: a record created before it belongs to an earlier
@@ -293,6 +331,7 @@ mod tests {
             conn_established_ms: 0,
             generation: 0,
             tx,
+            socket: SocketQueue::new(&WsSender::dropping(1, 1).0),
             resume: AgentResume::default(),
             tunnel: TunnelResume::default(),
             server_ended: ServerEnded::default(),

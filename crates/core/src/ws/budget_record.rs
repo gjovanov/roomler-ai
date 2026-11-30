@@ -28,7 +28,9 @@ use tracing::{debug, warn};
 
 use crate::cluster::identity::PodIdentity;
 use crate::state::Core;
-use crate::ws::budget::{Hour, HourOfRole, Level, PEAK_BUCKETS, Role, SocketBudget, wall_ms};
+use crate::ws::budget::{
+    Hour, HourOfRole, HourOfSeats, Level, PEAK_BUCKETS, Role, SocketBudget, wall_ms,
+};
 use roomler_ai_services::dao::stats::StatsDao;
 
 /// An hour, in milliseconds.
@@ -82,6 +84,22 @@ fn role_document(of: &HourOfRole) -> Document {
     }
 }
 
+/// Persons' seats in the hour (FR-162 P2), inside the person's role. The
+/// record's version is the same with it: a pod that counts no seats writes
+/// none, the reader says so, and a read that spans both folds both.
+fn seats_document(of: &HourOfSeats) -> Document {
+    doc! {
+        "level": of.level,
+        "peaks": buckets(&of.peaks),
+        "most": i64::from(of.most),
+        "unnamed": long(of.unnamed),
+        "replaced_late": long(of.replaced_late),
+        "replaced_over": long(of.replaced_over),
+        "newest_told": long(of.newest_told),
+        "answered": long(of.answered),
+    }
+}
+
 /// One pod's hour as its `stats_sockets` document, and the document's `_id`.
 ///
 /// `ts` is the start of the clock's hour the record began in, which the
@@ -97,7 +115,11 @@ pub fn hour_document(pod: &PodIdentity, level: Level, hour: &Hour) -> (String, D
         (Role::TunnelClient, &hour.tunnel_client),
         (Role::Relay, &hour.relay),
     ] {
-        roles.insert(role.word(), role_document(of));
+        let mut document = role_document(of);
+        if role == Role::Person {
+            document.insert("seats", seats_document(&hour.seats));
+        }
+        roles.insert(role.word(), document);
     }
     let document = doc! {
         "v": RECORD_VERSION,
@@ -188,7 +210,7 @@ mod tests {
     use bson::oid::ObjectId;
 
     use super::*;
-    use crate::ws::budget::{Policy, bucket};
+    use crate::ws::budget::{Admit, PersonPolicy, Policy, bucket};
     use roomler_ai_services::dao::stats::STATS_SOCKETS;
 
     fn keys(of: &Document) -> Vec<&str> {
@@ -252,7 +274,7 @@ mod tests {
             .filter_map(|_| budget.admit(Role::Device, device, Policy::waiting_at_most(4)))
             .collect();
         // The oldest was marked at the fifth, and then carries work.
-        held[0].working();
+        assert!(held[0].working());
         let hour = budget.take_hour(HOUR_MS);
         let (_, document) = hour_document(&pod(), Level::Shadow, &hour);
 
@@ -294,6 +316,58 @@ mod tests {
 
         assert!(!document.to_string().contains(&device.to_hex()));
         drop(held);
+    }
+
+    /// A person's role carries the seats, by name, and no page's id.
+    #[test]
+    fn a_persons_record_holds_the_seats_and_no_page() {
+        let budget = SocketBudget::starting_at(Level::Shadow, 0);
+        let person = ObjectId::new();
+        let ceiling = PersonPolicy::seats_at_most(2);
+        let held: Vec<_> = [Some("page-one"), Some("page-two"), Some("page-three"), None]
+            .into_iter()
+            .map(|page| budget.admit_person(person, page, ceiling))
+            .collect();
+        assert!(held.iter().all(|admit| matches!(admit, Admit::In(Some(_)))));
+        let hour = budget.take_hour(HOUR_MS);
+        let (_, document) = hour_document(&pod(), Level::Shadow, &hour);
+
+        let roles = document.get_document("roles").unwrap();
+        let of = roles.get_document("person").unwrap();
+        assert_eq!(of.get_i64("number").unwrap(), 2);
+        assert_eq!(of.get_i64("would_end").unwrap(), 1);
+        let seats = of.get_document("seats").unwrap();
+        assert_eq!(
+            seats.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "level",
+                "peaks",
+                "most",
+                "unnamed",
+                "replaced_late",
+                "replaced_over",
+                "newest_told",
+                "answered"
+            ]
+        );
+        for (key, is) in [
+            ("most", 4),
+            ("unnamed", 1),
+            ("answered", 1),
+            ("newest_told", 0),
+        ] {
+            assert_eq!(seats.get_i64(key).unwrap(), is, "{key}");
+        }
+        assert_eq!(seats.get_str("level").unwrap(), "shadow");
+        assert_eq!(
+            seats.get_document("peaks").unwrap().get_i64("3-4").unwrap(),
+            1
+        );
+        for role in ["device", "tunnel_client", "relay"] {
+            assert!(roles.get_document(role).unwrap().get("seats").is_none());
+        }
+        assert!(!document.to_string().contains("page-one"));
+        assert!(!document.to_string().contains(&person.to_hex()));
     }
 
     /// The fleet read (`scripts/socket-budget-read.cjs`) finds a record by
@@ -352,6 +426,14 @@ mod tests {
         let mut writes = keys(roles.get_document("device").unwrap());
         writes.sort_unstable();
         assert_eq!(reads, writes);
+        // A person's role holds the same fields and its seats, which are the
+        // reader's list in the record's order.
+        let person = roles.get_document("person").unwrap();
+        let mut writes = keys(person);
+        writes.retain(|key| *key != "seats");
+        writes.sort_unstable();
+        assert_eq!(reads, writes);
+        assert_eq!(list("SEATS"), keys(person.get_document("seats").unwrap()));
     }
 
     #[test]

@@ -3,13 +3,17 @@
 use axum::{
     extract::{
         Query, State, WebSocketUpgrade,
-        ws::{Message, WebSocket},
+        ws::{CloseFrame, Message, WebSocket},
     },
     response::Response,
 };
 use bson::oid::ObjectId;
 use futures::{Stream, StreamExt};
-use roomler_core::ws::writer::{self, WriteEnd, WsSender};
+use roomler_core::ws::budget::{
+    Admit, Ended, Permit, PersonPolicy, ReplacedLong, SEAT_ENDED_CODE, SEAT_ENDED_REASON,
+    SEAT_ENDED_TYPE,
+};
+use roomler_core::ws::writer::{self, Queued, WriteEnd, WsSender};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -20,7 +24,7 @@ use crate::state::AppState;
 // FR-69 P7b — what every upgrade shares moved to core: the query shape, the affinity
 // check and the "say why, then close" refusal, re-exported so paths here read as before.
 pub use roomler_core::ws::upgrade::{WsParams, send_goodbye_and_close, tid_matches_claim};
-use roomler_core::ws::upgrade::{native_credential, with_challenge};
+use roomler_core::ws::upgrade::{native_credential, page_named, with_challenge};
 
 pub async fn ws_upgrade(
     State(state): State<AppState>,
@@ -52,7 +56,7 @@ pub async fn ws_upgrade(
             // Browser. Prefer the query token while older bundles are still
             // cached and still sending it; otherwise the session cookie.
             match params.token {
-                Some(t) => ws_upgrade_user(state, t, params.tid, headers, ws).await,
+                Some(t) => ws_upgrade_user(state, t, params.tid, params.page, headers, ws).await,
                 None => {
                     let Some(t) = session_cookie(&headers) else {
                         return unauthorized("no session");
@@ -72,7 +76,7 @@ pub async fn ws_upgrade(
                     if !origin_is_ours(&state, &headers) {
                         return forbidden("origin not permitted for cookie auth");
                     }
-                    ws_upgrade_user(state, t, params.tid, headers, ws).await
+                    ws_upgrade_user(state, t, params.tid, params.page, headers, ws).await
                 }
             }
         }
@@ -95,6 +99,28 @@ fn forbidden(why: &str) -> Response {
         .body("Forbidden".into())
         .unwrap()
 }
+
+/// FR-162 P2 — the answer to a dial that names no page while its person is
+/// at the ceiling of pages: no upgrade, and nothing held for it. A page that
+/// names itself is never answered so.
+fn at_the_ceiling() -> Response {
+    debug!(
+        "ws upgrade answered: its person is at the ceiling of pages, and the dial names no page"
+    );
+    Response::builder()
+        .status(429)
+        .body("Too many pages".into())
+        .unwrap()
+}
+
+/// FR-162 P2 — the line a page reads when its seat is ended at the ceiling.
+fn seat_ended_line() -> serde_json::Value {
+    serde_json::json!({ "type": SEAT_ENDED_TYPE })
+}
+
+/// How long a page that is told has to answer the close frame with its own
+/// ([`tell_page`]): what a goodbye's two frames have to go out, in core.
+const TOLD_WITHIN: Duration = Duration::from_secs(5);
 
 /// The `access_token` session cookie, if the browser sent one.
 fn session_cookie(headers: &axum::http::HeaderMap) -> Option<String> {
@@ -121,6 +147,7 @@ async fn ws_upgrade_user(
     state: AppState,
     token: String,
     tid: Option<String>,
+    page: Option<String>,
     headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -187,20 +214,50 @@ async fn ws_upgrade_user(
     // socket has no hello to wait for: it carries work from its first frame.
     // Taken after every refusal above, and dropped with the closure below by
     // an upgrade that never completes.
-    let permit = state
-        .socket_budget
-        .admit_working(roomler_core::ws::budget::Role::Person, user_id);
+    // P2 — it is counted by its page's seat. A page's own next socket is let
+    // in at any count, and at the ceiling only a dial that names no page is
+    // answered here, with no upgrade.
+    let policy = PersonPolicy {
+        seats_at_most: state.settings.ws.person_seats_at_most(),
+    };
+    let permit =
+        match state
+            .socket_budget
+            .admit_person(user_id, page_named(page.as_deref()), policy)
+        {
+            Admit::In(permit) => permit,
+            Admit::Answered => return at_the_ceiling(),
+        };
 
     ws.max_message_size(crate::ws::MAX_WS_MESSAGE_BYTES)
         .max_frame_size(crate::ws::MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             // Named, so the task owns it to its end: a capture the body never
             // names is not moved in at all.
-            let _permit = permit;
+            let permit = permit;
+            // FR-162 P2 — a socket the budget ended ahead of its task. A page
+            // that is told reads the line and the close code as its socket's
+            // first frames, with no `connected` ahead of them, so the dial
+            // sets nothing off on the page. Nothing is registered for either.
+            match permit.as_ref().and_then(Permit::end) {
+                Some(Ended::Told) => {
+                    debug!(?user_id, "a page is told ahead of its connection: its person is at the ceiling of pages");
+                    send_goodbye_and_close(
+                        socket,
+                        &seat_ended_line(),
+                        SEAT_ENDED_CODE,
+                        SEAT_ENDED_REASON,
+                    )
+                    .await;
+                    return;
+                }
+                Some(Ended::Dropped) => return,
+                None => {}
+            }
             let session =
                 crate::user_analytics::open_session(&state, user_id, analytics_tenant, &ua, ip)
                     .await;
-            handle_socket(socket, state.clone(), user_id, username, tid).await;
+            handle_socket(socket, state.clone(), user_id, username, tid, permit.as_ref()).await;
             if let Some(id) = session {
                 crate::user_analytics::close_session(&state, id).await;
             }
@@ -216,8 +273,17 @@ async fn handle_socket(
     // kept for the cross-pod direction rule. None = key-less dial that
     // hashed on client IP.
     dialed_tid: Option<String>,
+    // FR-162 — the socket's place in the pod's table, which its task owns.
+    permit: Option<&Permit>,
 ) {
     let connection_id = Uuid::new_v4().to_string();
+    // FR-162 P2 — named in the table ahead of the `connected` frame that
+    // tells the page its id, so a call or a session the page starts on this
+    // connection finds it there.
+    if let Some(permit) = permit {
+        permit.connection(&connection_id);
+    }
+    let seat = seat_end(permit, state.socket_budget.replaced_for());
     let conn_established_ms = bson::DateTime::now().timestamp_millis();
     info!(?user_id, %connection_id, "WebSocket connected");
 
@@ -293,7 +359,49 @@ async fn handle_socket(
         send_deadline,
         rx_deadline,
     };
-    serve(frames, writer, &sender, rx_deadline, conn).await;
+    serve(
+        frames,
+        writer,
+        &sender,
+        rx_deadline,
+        seat,
+        TOLD_WITHIN,
+        conn,
+    )
+    .await;
+}
+
+/// FR-162 P2 — resolves when the socket budget ends this socket, with what
+/// the end asks of its task. At the ceiling its seat ends and its page is
+/// told ([`Ended::Told`]). As a socket its page replaced, it is left
+/// `replaced_for` from then, and dropped with nothing written if the budget
+/// ends it there ([`Ended::Dropped`]). A call or a session on it keeps it
+/// past that time, and the budget is asked again once none runs on it.
+/// Never, for a socket the budget does not end: with no permit, and wherever
+/// a person's seats are only counted.
+async fn seat_end(permit: Option<&Permit>, replaced_for: Duration) -> Ended {
+    let Some(permit) = permit else {
+        return std::future::pending().await;
+    };
+    let replaced_long = async {
+        permit.replaced().await;
+        tokio::time::sleep(replaced_for).await;
+        loop {
+            match permit.replaced_long() {
+                ReplacedLong::Ends => break,
+                // Counted, and it stays.
+                ReplacedLong::Stays => std::future::pending::<()>().await,
+                // A call or a session runs on it. Its time is up already, so
+                // it is asked again as soon as none does.
+                ReplacedLong::Carries => permit.unmarked().await,
+            }
+        }
+    };
+    tokio::select! {
+        () = permit.ended() => {}
+        () = replaced_long => {}
+    }
+    permit.end().unwrap_or(Ended::Dropped)
 }
 
 /// Why a user connection ended.
@@ -310,6 +418,10 @@ enum End {
     /// complete within the send deadline, or a delivery found the queue full
     /// (each a lost link), or the server ended it. `None` if it panicked.
     Writer(Option<WriteEnd>),
+    /// FR-162 P2 — the socket budget ended it: its seat at the ceiling, with
+    /// its page told, or a socket its page had replaced, with nothing
+    /// written.
+    Budget(Ended),
 }
 
 /// What [`serve`] drives: a connection's handling of the client's text
@@ -336,26 +448,38 @@ trait Conn {
 /// handling; a write that does not complete, within the send deadline (30 s)
 /// of its start and one frame's handling; a client that has gone, within the
 /// receive deadline (90 s) of its last frame, one frame's handling and 1 s.
-async fn serve<F, C>(
+///
+/// FR-162 P2 — it ends too when `seat` resolves: the socket budget ended
+/// this socket ([`seat_end`]). A page that is told gets its line and its
+/// close frame first, and `told_within` to answer ([`tell_page`]). A socket
+/// its page replaced is dropped with nothing written.
+async fn serve<F, S, C>(
     mut frames: F,
     mut writer: JoinHandle<WriteEnd>,
     sender: &WsSender,
     rx_deadline: Duration,
+    seat: S,
+    told_within: Duration,
     conn: C,
 ) where
     F: Stream<Item = Result<Message, axum::Error>> + Unpin,
+    S: Future<Output = Ended>,
     C: Conn,
 {
     let silence = tokio::time::sleep(rx_deadline);
     tokio::pin!(silence);
+    tokio::pin!(seat);
     let end = loop {
         let frame = tokio::select! {
             // The writer's end first: a write that failed or did not complete
             // within the send deadline, a full queue, the server's end. Then
-            // the frames; the receive deadline last, as a frame that has
-            // arrived proves the client however late the loop reads it.
+            // the budget's end, ahead of the frames: a socket it ended
+            // handles nothing more. Then the frames; the receive deadline
+            // last, as a frame that has arrived proves the client however
+            // late the loop reads it.
             biased;
             ended = &mut writer => break End::Writer(ended.ok()),
+            ended = &mut seat => break End::Budget(ended),
             frame = frames.next() => {
                 // Every frame resets the deadline before it is matched: a
                 // message, the client's own Ping, its Pong to the server's.
@@ -376,11 +500,60 @@ async fn serve<F, C>(
             Some(Ok(_)) => {}
         }
     };
-    if !matches!(end, End::Writer(_)) {
+    let mut writer_ended = matches!(end, End::Writer(_));
+    if end == End::Budget(Ended::Told) {
+        writer_ended = tell_page(&mut frames, &mut writer, sender, told_within).await;
+    }
+    if !writer_ended {
         writer::end_writer(sender, writer).await;
     }
     drop(frames);
     conn.close(end).await;
+}
+
+/// FR-162 P2 — tell a page that its seat is ended: the line, then the close
+/// frame with the code of its own, on the connection's queue behind what it
+/// holds. A page answers a close frame with its own, and that is this
+/// socket's end. Until then its frames are read and dropped: the connection
+/// handles nothing more. Past `within` the socket is dropped as any ended
+/// one is. `true` if the writer ended on the way, so that nothing waits for
+/// it again.
+async fn tell_page<F>(
+    frames: &mut F,
+    writer: &mut JoinHandle<WriteEnd>,
+    sender: &WsSender,
+    within: Duration,
+) -> bool
+where
+    F: Stream<Item = Result<Message, axum::Error>> + Unpin,
+{
+    let line = Message::text(seat_ended_line().to_string());
+    let close = Message::Close(Some(CloseFrame {
+        code: SEAT_ENDED_CODE,
+        reason: SEAT_ENDED_REASON.into(),
+    }));
+    for frame in [line, close] {
+        if sender.send(frame) != Queued::Yes {
+            return false;
+        }
+    }
+    let answered = async {
+        loop {
+            tokio::select! {
+                // The writer's end first, as in `serve`: a frame queued
+                // behind the close frame fails its write.
+                biased;
+                _ = &mut *writer => return true,
+                frame = frames.next() => match frame {
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return false,
+                    Some(Ok(_)) => {}
+                },
+            }
+        }
+    };
+    tokio::time::timeout(within, answered)
+        .await
+        .unwrap_or(false)
 }
 
 /// The user socket's side of [`serve`]: its text frames go to
@@ -448,6 +621,11 @@ impl Conn for UserConn {
             ),
             End::Writer(ended) => {
                 debug!(?user_id, %connection_id, ?ended, "user WS write side ended")
+            }
+            // FR-162 P2 — at debug: the table has said and counted it, at
+            // the 1st, 2nd, 4th... time in an hour for its person.
+            End::Budget(ended) => {
+                debug!(?user_id, %connection_id, ?ended, "the socket budget ended the user WS")
             }
         }
 
@@ -705,7 +883,18 @@ mod tests {
             log: log.clone(),
         };
         let sender = sender.clone();
-        tokio::spawn(async move { serve(frames, writer, &sender, rx_deadline, conn).await })
+        tokio::spawn(async move {
+            serve(
+                frames,
+                writer,
+                &sender,
+                rx_deadline,
+                std::future::pending(),
+                HOUR,
+                conn,
+            )
+            .await
+        })
     }
 
     /// One connection under [`serve`], spawned, whose writer's sink takes
@@ -944,5 +1133,292 @@ mod tests {
 
             assert_eq!(served.closes(), vec![(want, Queued::Ended)], "case {case}");
         }
+    }
+
+    // ── FR-162 P2: the socket budget's end of a person's socket ─────────
+
+    use roomler_core::ws::budget::{Level, Marked, SocketBudget};
+
+    impl Served {
+        /// A healthy connection whose socket the budget ends when `seat`
+        /// resolves, with `told_within` for a told page's answer.
+        fn seated<S>(seat: S, told_within: Duration) -> Self
+        where
+            S: Future<Output = Ended> + Send + 'static,
+        {
+            let (sink, written) = futures::channel::mpsc::unbounded();
+            let (sender, queue) = WsSender::new();
+            let writer = tokio::spawn(writer::write_side(sink, queue, Some(HOUR), fixed(HOUR)));
+            let (client, frames) = futures::channel::mpsc::unbounded();
+            let log = Arc::new(Mutex::new(Log::default()));
+            let conn = Recorded {
+                sender: sender.clone(),
+                log: log.clone(),
+            };
+            let task = {
+                let sender = sender.clone();
+                tokio::spawn(async move {
+                    serve(frames, writer, &sender, HOUR, seat, told_within, conn).await
+                })
+            };
+            Self {
+                client,
+                written,
+                sender,
+                log,
+                task,
+            }
+        }
+
+        /// The next frame the writer wrote, within the slack.
+        async fn wrote(&mut self) -> Option<Message> {
+            timeout(SLACK, self.written.next())
+                .await
+                .expect("the writer wrote nothing")
+        }
+
+        /// The line and the close frame of a seat's end are the next two
+        /// frames the writer wrote.
+        async fn wrote_the_seats_end(&mut self) {
+            match self.wrote().await {
+                Some(Message::Text(text)) => {
+                    let line: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                    assert_eq!(line, serde_json::json!({ "type": "socket:seat_ended" }));
+                }
+                other => panic!("no line: {other:?}"),
+            }
+            match self.wrote().await {
+                Some(Message::Close(Some(frame))) => {
+                    assert_eq!((frame.code, frame.reason.as_str()), (4030, "seat-ended"));
+                }
+                other => panic!("no close frame after the line: {other:?}"),
+            }
+        }
+    }
+
+    /// A page whose seat ended at the ceiling reads what its connection had
+    /// queued, then the line, then the close frame with the code of its own.
+    /// From then its frames are read and dropped, and its own Close is the
+    /// socket's end.
+    #[tokio::test]
+    async fn a_page_told_of_its_seats_end_reads_the_line_and_the_close_and_ends_at_its_answer() {
+        let (tell, seat) = tokio::sync::oneshot::channel::<Ended>();
+        let mut served = Served::seated(async move { seat.await.unwrap() }, HOUR);
+        served
+            .client
+            .unbounded_send(Ok(Message::text("early")))
+            .unwrap();
+        assert_eq!(served.sender.send(Message::text("queued")), Queued::Yes);
+        assert!(matches!(served.wrote().await, Some(Message::Text(t)) if t.as_str() == "queued"));
+
+        tell.send(Ended::Told).unwrap();
+        served.wrote_the_seats_end().await;
+        assert!(!served.task.is_finished(), "it waits for the page's answer");
+
+        served
+            .client
+            .unbounded_send(Ok(Message::text("late")))
+            .unwrap();
+        served
+            .client
+            .unbounded_send(Ok(Message::Close(None)))
+            .unwrap();
+        timeout(WRITER_ENDS_WITHIN + SLACK, &mut served.task)
+            .await
+            .expect("the page's Close ends the socket")
+            .unwrap();
+
+        assert_eq!(
+            served.closes(),
+            vec![(End::Budget(Ended::Told), Queued::Ended)]
+        );
+        assert_eq!(
+            served.log.lock().unwrap().texts,
+            vec!["early".to_string()],
+            "a frame after the seat's end is handled by no one"
+        );
+    }
+
+    /// A page that does not answer the close frame is dropped once the bound
+    /// has passed, as any ended socket is.
+    #[tokio::test]
+    async fn a_told_page_that_does_not_answer_is_dropped_within_the_bound() {
+        let started = Instant::now();
+        let mut served = Served::seated(async { Ended::Told }, BOUND);
+        served.wrote_the_seats_end().await;
+
+        timeout(BOUND + WRITER_ENDS_WITHIN + SLACK, &mut served.task)
+            .await
+            .expect("the bound ends the wait")
+            .unwrap();
+
+        assert!(started.elapsed() >= BOUND, "the page had its time");
+        assert_eq!(
+            served.closes(),
+            vec![(End::Budget(Ended::Told), Queued::Ended)]
+        );
+    }
+
+    /// The writer's end during that wait ends the socket at once, and the
+    /// writer is waited for no second time.
+    #[tokio::test]
+    async fn a_told_pages_socket_ends_at_once_when_its_writer_ends() {
+        let mut served = Served::seated(async { Ended::Told }, HOUR);
+        served.wrote_the_seats_end().await;
+        served.sender.end();
+
+        timeout(SLACK, &mut served.task)
+            .await
+            .expect("the writer's end ends the wait")
+            .unwrap();
+
+        assert_eq!(
+            served.closes(),
+            vec![(End::Budget(Ended::Told), Queued::Ended)]
+        );
+    }
+
+    /// A socket the budget drops is written nothing: no line and no close
+    /// frame. Its stream ends.
+    #[tokio::test]
+    async fn a_socket_the_budget_drops_is_written_nothing() {
+        let mut served = Served::seated(async { Ended::Dropped }, HOUR);
+
+        timeout(WRITER_ENDS_WITHIN + SLACK, &mut served.task)
+            .await
+            .expect("the socket ends")
+            .unwrap();
+
+        assert_eq!(served.wrote().await, None, "a frame was written to it");
+        assert_eq!(
+            served.closes(),
+            vec![(End::Budget(Ended::Dropped), Queued::Ended)]
+        );
+    }
+
+    /// A person's socket let in for `page`, against a ceiling of `at_most`.
+    fn let_in(budget: &SocketBudget, who: ObjectId, page: &str, at_most: usize) -> Permit {
+        match budget.admit_person(who, Some(page), PersonPolicy::seats_at_most(at_most)) {
+            Admit::In(Some(permit)) => permit,
+            other => panic!("the socket was not let in: {other:?}"),
+        }
+    }
+
+    /// `socket` hears no end from the budget for 100 ms.
+    async fn stays(socket: &Permit, replaced_for: Duration) -> bool {
+        timeout(
+            Duration::from_millis(100),
+            seat_end(Some(socket), replaced_for),
+        )
+        .await
+        .is_err()
+    }
+
+    /// A socket with no permit is never ended by the budget.
+    #[tokio::test]
+    async fn a_socket_with_no_permit_hears_no_end() {
+        let never = timeout(Duration::from_millis(100), seat_end(None, Duration::ZERO)).await;
+        assert!(never.is_err());
+    }
+
+    /// One page more than the ceiling: the seat open longest hears its end
+    /// as one whose page is told, and the page let in hears none.
+    #[tokio::test]
+    async fn at_the_ceiling_the_seat_open_longest_hears_an_end_its_page_is_told_of() {
+        let budget = SocketBudget::new(Level::Act);
+        let who = ObjectId::new();
+        let first = let_in(&budget, who, "first", 1);
+        assert!(stays(&first, HOUR).await);
+        let second = let_in(&budget, who, "second", 1);
+
+        let ended = timeout(SLACK, seat_end(Some(&first), HOUR))
+            .await
+            .expect("the seat open longest ends");
+        assert_eq!(ended, Ended::Told);
+        assert!(stays(&second, HOUR).await, "the page let in stays");
+    }
+
+    /// A socket its page replaced is left its time, and then hears an end
+    /// that writes nothing. The page's newest socket hears none.
+    #[tokio::test]
+    async fn a_replaced_socket_hears_an_end_that_writes_nothing_once_its_time_is_up() {
+        let budget = SocketBudget::new(Level::Act);
+        let who = ObjectId::new();
+        let older = let_in(&budget, who, "page", 4);
+        assert!(stays(&older, BOUND).await, "nothing replaced it yet");
+        let newer = let_in(&budget, who, "page", 4);
+
+        let started = Instant::now();
+        let ended = timeout(BOUND + SLACK, seat_end(Some(&older), BOUND))
+            .await
+            .expect("its time is up");
+        assert_eq!(ended, Ended::Dropped);
+        assert!(started.elapsed() >= BOUND, "it had its time");
+        assert!(stays(&newer, BOUND).await, "the page's newest socket stays");
+    }
+
+    /// A socket its page replaced, with a call or a session on it, hears no
+    /// end at its time. Once nothing runs on it, it is asked again and hears
+    /// an end that writes nothing.
+    #[tokio::test]
+    async fn a_replaced_socket_with_a_call_on_it_stays_past_its_time_and_ends_once_the_call_goes() {
+        let budget = SocketBudget::new(Level::Act);
+        let who = ObjectId::new();
+        let older = let_in(&budget, who, "page", 4);
+        older.connection("older");
+        let Marked::Carries(call) = budget.mark(who, "older") else {
+            panic!("the connection is held here");
+        };
+        let _newer = let_in(&budget, who, "page", 4);
+
+        let end = seat_end(Some(&older), BOUND);
+        tokio::pin!(end);
+        assert!(
+            timeout(BOUND * 3, &mut end).await.is_err(),
+            "a replaced socket with a call on it stays past its time"
+        );
+        assert!(!older.is_ended());
+        drop(call);
+        let ended = timeout(SLACK, &mut end)
+            .await
+            .expect("asked again once the call is gone");
+        assert_eq!(ended, Ended::Dropped);
+        assert!(older.is_ended());
+    }
+
+    /// Where a person's seats are only counted, a replaced socket past its
+    /// time hears no end, and the table counts it once.
+    #[tokio::test]
+    async fn where_seats_are_only_counted_a_replaced_socket_stays_and_is_counted() {
+        let budget = SocketBudget::new(Level::Shadow);
+        let who = ObjectId::new();
+        let older = let_in(&budget, who, "page", 4);
+        let _newer = let_in(&budget, who, "page", 4);
+
+        assert!(stays(&older, Duration::from_millis(10)).await);
+        assert!(stays(&older, Duration::from_millis(10)).await);
+        assert_eq!(budget.seat_gauges().replaced_late_total, 1);
+        assert!(!older.is_ended());
+    }
+
+    /// The page reads the line and the close code by their literals
+    /// (`ui/src/stores/ws.ts`), so the two sides hold one spelling: a change
+    /// to either constant fails here until the page's store names it too.
+    #[test]
+    fn the_pages_store_names_the_line_and_the_code_this_server_writes() {
+        let page = include_str!("../../../../ui/src/stores/ws.ts");
+        assert!(
+            page.contains(&format!("SEAT_ENDED_LINE = '{SEAT_ENDED_TYPE}'")),
+            "the page's store names the line `{SEAT_ENDED_TYPE}`"
+        );
+        let code = format!("SEAT_ENDED_CLOSE = {SEAT_ENDED_CODE}");
+        let at = page
+            .find(&code)
+            .expect("the page's store names the close code");
+        let next = page[at + code.len()..].chars().next();
+        assert!(
+            !next.is_some_and(|c| c.is_ascii_digit()),
+            "the page's close code is {SEAT_ENDED_CODE}, with no digit after it"
+        );
     }
 }

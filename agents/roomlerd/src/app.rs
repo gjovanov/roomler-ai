@@ -4726,6 +4726,13 @@ async fn run_cmd(
             roomlerd::credential_rotation::Rekey::inert()
         }
     };
+    // FR-155 P3-3 — the same loops' key orders, on the same gate and the same
+    // switch: each waits while the entry's overlay is off and the host holds
+    // live work. `ROOMLERD_CREDENTIAL_ROTATION=0` runs every order at once.
+    // The primary keeps FR-40's path.
+    let key_orders_for = move || {
+        roomlerd::key_order::KeyOrders::for_orgs_entry(carries_rekey, rekey_settings.enabled)
+    };
     let primary_token = roomlerd::token_slot::TokenSlot::new(cfg.agent_token.clone());
     // #4352 — the row this run starts as, kept for its stop: an ephemeral run
     // removes this row and no other, whatever the file names by then.
@@ -4739,6 +4746,7 @@ async fn run_cmd(
             )
             .with_renewal(token_renewal)
             .with_rekey(rekey_for())
+            .with_key_orders(key_orders_for())
         })
         .collect();
 
@@ -5588,7 +5596,8 @@ async fn run_cmd(
                     roomlerd::token_slot::TokenSlot::new(org.agent_token.clone()),
                 )
                 .with_renewal(token_renewal)
-                .with_rekey(rekey_for());
+                .with_rekey(rekey_for())
+                .with_key_orders(key_orders_for());
                 let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let terminal = std::sync::Arc::new(std::sync::Mutex::new(None));
                 // Surface it in `roomler status` / the LocalAPI immediately,

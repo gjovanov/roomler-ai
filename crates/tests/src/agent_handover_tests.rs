@@ -234,7 +234,10 @@ fn spawn_adopting(
             view_tx,
             Default::default(),
             broker,
-            roomlerd::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            roomlerd::tunnel::client_mgr::TunnelClientHub::new_with(
+                "test".into(),
+                Gather::LoopbackOnly,
+            ),
             remote_cfg,
             roomlerd::rc_sessions::RcSessionRegistry::new(),
         )

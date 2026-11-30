@@ -27,7 +27,7 @@ flowchart TB
 | Agent overlay tests | add `--features overlay-l3` | ⚠️ feature-gated — the default `--lib` run silently skips them |
 | Vendored webrtc's own tests | `bash scripts/vendored-webrtc-test.sh` | nothing: the fork builds on its own, from a copy of the workspace's lock and with the vendored `rtp`, `webrtc-ice` and `webrtc-sctp` patched in. Its peers gather on loopback ([below](#how-tests-bind-4500)) |
 | Frontend types+build | `cd ui && bun run build` | includes `vue-tsc --noEmit` |
-| Frontend types, the hosted image's way | `cd ui && bun --bun x vue-tsc --noEmit` | ⚠️ the image has no `node`, so vue-tsc runs on bun and types `.vue` through `env.d.ts`'s shim: a spec's `setProps({ realProp })` passes on Node and fails there (cast it as `VideoTileFr124.spec.ts` does). CI runs both (`ci.yml:3050`) |
+| Frontend types, the hosted image's way | `cd ui && bun --bun x vue-tsc --noEmit` | ⚠️ the image has no `node`, so vue-tsc runs on bun and types `.vue` through `env.d.ts`'s shim: a spec's `setProps({ realProp })` passes on Node and fails there (cast it as `VideoTileFr124.spec.ts` does). CI runs both (`ci.yml:3051`) |
 | Frontend unit | `cd ui && bun run test:unit` (`:coverage`) | jsdom |
 | E2E | `cd ui && bun run e2e` | dev stack on :5000/:5001 (`E2E_BASE_URL`, `E2E_API_URL`, `E2E_MAILPIT_URL` to point elsewhere) |
 | Self-host quickstart | `bash scripts/selfhost-pull-check.sh` (lane `Self-host pull`, amd64 and arm64) | a throwaway machine with Docker, since it ends with `down -v`: no registry login, an empty image cache, `pull` then `up -d`, and every image pinned |
@@ -353,7 +353,7 @@ and passes.
 
 | Opt-in | Tests | What they do | CI step that sets it |
 |---|---|---|---|
-| `ROOMLERD_TEST_REAL_CLIPBOARD=1` | the clipboard round trip, every OS ([`clipboard.rs:4335`](../agents/roomlerd/src/clipboard.rs#L4335)); the change gate on X11 ([`:2633`](../agents/roomlerd/src/clipboard.rs#L2633), which also needs `ROOMLERD_TEST_X11=1`) and on a Mac ([`:3545`](../agents/roomlerd/src/clipboard.rs#L3545)) | write the clipboard; on X11, take `CLIPBOARD`, which empties it | "The real clipboard on X11", "… on a Mac", "… on Windows" ([`ci.yml:1368`](../.github/workflows/ci.yml#L1368), [`:1718`](../.github/workflows/ci.yml#L1718), [`:2197`](../.github/workflows/ci.yml#L2197)) |
+| `ROOMLERD_TEST_REAL_CLIPBOARD=1` | the clipboard round trip, every OS ([`clipboard.rs:4335`](../agents/roomlerd/src/clipboard.rs#L4335)); the change gate on X11 ([`:2633`](../agents/roomlerd/src/clipboard.rs#L2633), which also needs `ROOMLERD_TEST_X11=1`) and on a Mac ([`:3545`](../agents/roomlerd/src/clipboard.rs#L3545)) | write the clipboard; on X11, take `CLIPBOARD`, which empties it | "The real clipboard on X11", "… on a Mac", "… on Windows" ([`ci.yml:1368`](../.github/workflows/ci.yml#L1368), [`:1719`](../.github/workflows/ci.yml#L1719), [`:2198`](../.github/workflows/ci.yml#L2198)) |
 | `ROOMLERD_TEST_X11=1` | `capture::pointer::x11_tests` ([`pointer.rs:325`](../agents/roomlerd/src/capture/pointer.rs#L325)), `capture::x11_cursor::x11_tests` ([`x11_cursor.rs:422`](../agents/roomlerd/src/capture/x11_cursor.rs#L422)) and `input::layout_x11`'s `x11_real_switch_round_trip` ([`layout_x11.rs:838`](../agents/roomlerd/src/input/layout_x11.rs#L838)), which until #3813 ran on any display they reached; and, from before, `indicator::x11`, `capture::xwayland_probe_tests`, `keep_busy::host_x11` and `virtual_desktop`'s X tests | move the pointer, set the root cursor, replace the layouts with `setxkbmap` and leave `us` behind, send XTest input, put a window up | the Xvfb step, "The recorder's pointer (FR-85 P1d) and keep busy (FR-92 P3) on X11" ([`ci.yml:1259`](../.github/workflows/ci.yml#L1259)) |
 
 - **The gate.** A real-clipboard test calls `clipboard::real_clipboard_opted_in` first
@@ -372,7 +372,7 @@ and passes.
 - **One test at a time (#3876).** Both runs of each step pass `--test-threads=1`, so that each
   grep finds its line whole. The runs without the opt-in are
   [`ci.yml:1379`](../.github/workflows/ci.yml#L1379),
-  [`:1724`](../.github/workflows/ci.yml#L1724) and [`:2205`](../.github/workflows/ci.yml#L2205).
+  [`:1725`](../.github/workflows/ci.yml#L1725) and [`:2206`](../.github/workflows/ci.yml#L2206).
   A skip line is one `eprintln!` of four pieces, the variable's name and the test's among them
   ([`clipboard.rs:2614`](../agents/roomlerd/src/clipboard.rs#L2614)). Stderr is not buffered,
   so each piece is a write of its own. On several threads, libtest prints a finished test's
@@ -404,16 +404,17 @@ that a test builds gathers loopback candidates only.
 
 | A test opens | It stays on loopback through | Where |
 |---|---|---|
-| a webrtc-rs peer of its own | `test_net::api()` or `setting_engine()`: an IP filter that keeps loopback, `set_include_loopback_candidate(true)`, mDNS `Disabled`, and the sockets it asks a STUN or TURN server from on loopback, `set_ice_server_socket_bind(Loopback)` (#4549) (`confine_to_loopback`) | [`test_net.rs:84`](../agents/roomlerd/src/test_net.rs#L84), [`webrtc_dc.rs:80`](../crates/tunnel-core/src/transport/webrtc_dc.rs#L80) |
-| a peer on a vnet | `test_net::vnet_setting_engine()`: mDNS off and no filter, since a vnet's addresses are virtual | [`test_net.rs:94`](../agents/roomlerd/src/test_net.rs#L94) |
-| a webrtc-rs peer of its own in an integration test: the DataChannel harnesses `file_dc`, `privacy_dc` and `control_dc_record` in `agents/roomlerd/tests/` (#4598); `dc_throughput`'s pair, `dc_track_codec`'s browser and the browsers of `crates/tests` (#4611) | `confine_to_loopback` on each peer's engine, called directly, since `test_net` is out of an integration test's reach (below) | [`file_dc.rs:325`](../agents/roomlerd/tests/file_dc.rs#L325), [`privacy_dc.rs:464`](../agents/roomlerd/tests/privacy_dc.rs#L464), [`control_dc_record.rs:778`](../agents/roomlerd/tests/control_dc_record.rs#L778), [`dc_throughput.rs:53`](../agents/roomlerd/tests/dc_throughput.rs#L53), [`dc_track_codec.rs:59`](../agents/roomlerd/tests/dc_track_codec.rs#L59), [`session_carrier_tests.rs:401`](../crates/tests/src/session_carrier_tests.rs#L401) |
+| a webrtc-rs peer of its own | `test_net::api()` or `setting_engine()`: an IP filter that keeps loopback, `set_include_loopback_candidate(true)`, mDNS `Disabled`, and the sockets it asks a STUN or TURN server from on loopback, `set_ice_server_socket_bind(Loopback)` (#4549) (`confine_to_loopback`) | [`test_net.rs:94`](../agents/roomlerd/src/test_net.rs#L94), [`webrtc_dc.rs:80`](../crates/tunnel-core/src/transport/webrtc_dc.rs#L80) |
+| a peer on a vnet | `test_net::vnet_setting_engine()`: mDNS off and no filter, since a vnet's addresses are virtual | [`test_net.rs:104`](../agents/roomlerd/src/test_net.rs#L104) |
+| a webrtc-rs peer of its own in an integration test: the DataChannel harnesses `file_dc`, `privacy_dc` and `control_dc_record` in `agents/roomlerd/tests/` (#4598); `dc_throughput`'s pair, `dc_track_codec`'s browser and the browsers of `crates/tests` (#4611) | `confine_to_loopback` on each peer's engine, called directly, since `test_net` is out of an integration test's reach (below) | [`file_dc.rs:325`](../agents/roomlerd/tests/file_dc.rs#L325), [`privacy_dc.rs:464`](../agents/roomlerd/tests/privacy_dc.rs#L464), [`control_dc_record.rs:778`](../agents/roomlerd/tests/control_dc_record.rs#L778), [`dc_throughput.rs:53`](../agents/roomlerd/tests/dc_throughput.rs#L53), [`dc_track_codec.rs:59`](../agents/roomlerd/tests/dc_track_codec.rs#L59), [`session_carrier_tests.rs:404`](../crates/tests/src/session_carrier_tests.rs#L404) |
 | a peer on a vnet in an integration test: `l4_latency`'s controller, and its session through the L0 hook (#4611) | `set_vnet` with mDNS `Disabled` on each engine; the session peer is passed `Gather::AllInterfaces`, since a loopback filter would leave the vnet no address | [`l4_latency.rs:690`](../agents/roomlerd/tests/l4_latency.rs#L690), [`l4_latency.rs:724`](../agents/roomlerd/tests/l4_latency.rs#L724) |
-| production code: a tunnel's peer, the relay probe, the local TURN host | a switch that is the identity outside the lib's own tests (`cfg!(test)`): `GATHER`, `any_v4` | [`tunnel/peer.rs:99`](../agents/roomlerd/src/tunnel/peer.rs#L99), [`relay_probe.rs:90`](../agents/roomlerd/src/relay_probe.rs#L90), [`rc_local_turn.rs:205`](../agents/roomlerd/src/rc_local_turn.rs#L205) |
-| production's session peer (#4611) | `rc_engine(setting, gather)`: where the session's loop says, through its `OrgCtx`. `OrgCtx::primary` and `secondary` write `Gather::AllInterfaces`, for which `rc_engine` returns the engine as it came; in the lib's own tests it confines whatever it is passed. It confines through `confine_to_loopback`, so a confined session peer also asks a STUN or TURN server from a socket on loopback (#4549). A test in another crate asks for loopback with `OrgCtx::with_rc_gather(Gather::LoopbackOnly)`, or passes `Gather::LoopbackOnly` as the last argument of `AgentPeer::new` for a session peer it builds itself | [`peer.rs:526`](../agents/roomlerd/src/peer.rs#L526), [`test_net.rs:47`](../agents/roomlerd/src/test_net.rs#L47), [`signaling.rs:841`](../agents/roomlerd/src/signaling.rs#L841) |
+| production code: the relay probe, the local TURN host | a switch that is the identity outside the lib's own tests (`cfg!(test)`): `any_v4` | [`relay_probe.rs:90`](../agents/roomlerd/src/relay_probe.rs#L90), [`rc_local_turn.rs:205`](../agents/roomlerd/src/rc_local_turn.rs#L205) |
+| production's session peer (#4611) | `rc_engine(setting, gather)`: where the session's loop says, through its `OrgCtx`. `OrgCtx::primary` and `secondary` write `Gather::AllInterfaces`, for which `rc_engine` returns the engine as it came; in the lib's own tests it confines whatever it is passed. It confines through `confine_to_loopback`, so a confined session peer also asks a STUN or TURN server from a socket on loopback (#4549). A test in another crate asks for loopback with `OrgCtx::with_rc_gather(Gather::LoopbackOnly)`, or passes `Gather::LoopbackOnly` as the last argument of `AgentPeer::new` for a session peer it builds itself | [`peer.rs:526`](../agents/roomlerd/src/peer.rs#L526), [`test_net.rs:51`](../agents/roomlerd/src/test_net.rs#L51), [`signaling.rs:849`](../agents/roomlerd/src/signaling.rs#L849) |
+| production's tunnel peers (#4631) | `test_net::gather(asked)`: where the caller says, and loopback in the lib's own tests whatever it says. The answerer is asked by its loop, through the same `OrgCtx` field as the session peers; a flow's offerer by its hub, through `SessionParams::gather` into tunnel-core's driver, which confines the peer in tunnel-core's own tests as `TunnelPeer::new` does. `TunnelPeer::new_with` confines either peer through `confine_to_loopback`, so a confined tunnel peer also asks a STUN or TURN server from a socket on loopback (#4549). `OrgCtx::primary`, `OrgCtx::secondary` and `TunnelClientHub::new` write `Gather::AllInterfaces`, and so does the CLI's own `SessionParams`. A test in another crate asks for loopback with `OrgCtx::with_rc_gather(Gather::LoopbackOnly)` for the answerers and `TunnelClientHub::new_with(.., Gather::LoopbackOnly)` for the offerers | [`tunnel/peer.rs:105`](../agents/roomlerd/src/tunnel/peer.rs#L105), [`client_mgr.rs:307`](../agents/roomlerd/src/tunnel/client_mgr.rs#L307), [`driver.rs:1144`](../crates/tunnel-core/src/driver.rs#L1144), [`test_net.rs:72`](../agents/roomlerd/src/test_net.rs#L72), [`forward.rs:449`](../agents/roomler-cli/src/forward.rs#L449) |
 | tunnel-core's `TunnelPeer` | `TunnelPeer::new` reads `cfg!(test)`, which holds only in tunnel-core's own tests; a test in another crate calls `new_with(.., Gather::LoopbackOnly)` | [`webrtc_dc.rs:112`](../crates/tunnel-core/src/transport/webrtc_dc.rs#L112) |
-| a QUIC endpoint: tunnel-core's `QuicPeer`, the agent's `AgentQuicPeer` (#4548) | the test passes `QuicSocket::Loopback` to `server_with`, `client_with` or `setup_with`, in either crate (no `cfg!(test)`). quinn then gets a loopback socket as an `AsyncUdpSocket` of tunnel-core's own, which quinn-udp never sees, so its GSO probe never binds `[::]:0`. A bind off loopback is refused. Production's `server`, `client` and `setup` pass `QuicSocket::Quinn`, quinn's own socket | [`quic.rs:392`](../crates/tunnel-core/src/transport/quic.rs#L392), [`quic_peer.rs:412`](../agents/roomlerd/src/tunnel/quic_peer.rs#L412) |
+| a QUIC endpoint: tunnel-core's `QuicPeer`, the agent's `AgentQuicPeer` (#4548) | the test passes `QuicSocket::Loopback` to `server_with`, `client_with` or `setup_with`, in either crate (no `cfg!(test)`). quinn then gets a loopback socket as an `AsyncUdpSocket` of tunnel-core's own, which quinn-udp never sees, so its GSO probe never binds `[::]:0`. A bind off loopback is refused. Production's `server`, `client` and `setup` pass `QuicSocket::Quinn`, quinn's own socket | [`quic.rs:392`](../crates/tunnel-core/src/transport/quic.rs#L392), [`quic_peer.rs:418`](../agents/roomlerd/src/tunnel/quic_peer.rs#L418) |
 | a peer in the vendored webrtc crate's own tests | under `cfg(test)`, `create_agent` confines an engine the test left at its defaults (no filter, no vnet), its STUN and TURN client sockets too | [`ice_gatherer.rs:349`](../crates/vendored/webrtc/src/ice_transport/ice_gatherer.rs#L349) |
-| a peer, an agent loop or a session peer in an integration test, left without its switch | no switch at run time: [`scripts/test-peers-audit.cjs`](../scripts/test-peers-audit.cjs) reads the test sources and fails the PR, naming the file, the line and the fix (#4611, below) | [`ci.yml:3385`](../.github/workflows/ci.yml#L3385) |
+| a peer, an agent loop, a session peer, a tunnel client hub or a tunnel peer in an integration test, left without its switch | no switch at run time: [`scripts/test-peers-audit.cjs`](../scripts/test-peers-audit.cjs) reads the test sources and fails the PR, naming the file, the line and the fix (#4611, #4631, below) | [`ci.yml:3386`](../.github/workflows/ci.yml#L3386) |
 
 `cfg!(test)` is true only in the build of the crate whose tests run. That is why each switch
 lives in the crate that binds, and why a caller in another crate passes `Gather`. Outside a test
@@ -423,22 +424,28 @@ An integration test is such a caller. The `roomlerd` it links is built without `
 `test_net` is out of its reach (`pub(crate)`, with its engines `cfg(test)`) and a production peer
 it drives gathers where the test says. Its own peers call `confine_to_loopback`, or sit on a vnet
 with mDNS off. An agent loop it runs (`signaling::run`) is given its `OrgCtx` as
-`.with_rc_gather(Gather::LoopbackOnly)`, and every session peer that loop builds gathers on
-loopback; a session peer it builds itself is passed `Gather::LoopbackOnly` (#4611). Production
-builds every `OrgCtx` through `primary` or `secondary`, which write `Gather::AllInterfaces`, and
-calls `with_rc_gather` nowhere, so a daemon's sessions gather on every interface, as before
+`.with_rc_gather(Gather::LoopbackOnly)`, and every session peer and tunnel answerer that loop
+builds gathers on loopback; a session peer it builds itself is passed `Gather::LoopbackOnly`
+(#4611). A tunnel client hub it builds is `TunnelClientHub::new_with(.., Gather::LoopbackOnly)`,
+and the offering peer of every `webrtc-dc-v1` flow driven on it gathers on loopback (#4631).
+Production builds every `OrgCtx` through `primary` or `secondary`, which write
+`Gather::AllInterfaces`, and calls `with_rc_gather` nowhere, so a daemon's sessions and tunnel
+answerers gather on every interface, as before
 (`a_daemons_session_peers_gather_on_every_interface` pins it,
-[`signaling.rs:9473`](../agents/roomlerd/src/signaling.rs#L9473)).
+[`signaling.rs:9734`](../agents/roomlerd/src/signaling.rs#L9734)). It builds its hubs with
+`TunnelClientHub::new`, which writes `Gather::AllInterfaces`, and never with `new_with`, so a
+daemon's flows gather on every interface too (`a_daemons_tunnel_flows_gather_on_every_interface`
+pins it, [`client_mgr.rs:2352`](../agents/roomlerd/src/tunnel/client_mgr.rs#L2352)). The CLI writes
+`Gather::AllInterfaces` into its own `SessionParams`, and no integration test drives its tunnel.
 
 Left unconfined, `file_dc`'s peers gathered on all eight addresses of a WSL host in mirrored mode.
 With the tests in parallel, each peer took about 7 s to gather, and 9 of 10 runs hit the 15 s
 per-test timeout (#4598). `dc_track_codec`, unconfined, bound nine sockets off loopback on a WSL
 host (four mDNS on the multicast group, three IPv4 host candidates, two link-local IPv6); confined,
-it binds one on `127.0.0.1` and one on `::1` (#4611). Not yet confined: a tunnel peer that the
-agent or the CLI builds in an integration test, which takes `GATHER` or `TunnelPeer::new`, every
-interface there. The socket webrtc-ice asks a STUN or TURN server from follows the confinement
-since #4549. The test server hands every session of the agent loops in `crates/tests` a public
-STUN server, and a confined session peer asks it from loopback, which reaches no public server.
+it binds one on `127.0.0.1` and one on `::1` (#4611). The socket webrtc-ice asks a STUN or TURN
+server from follows the confinement since #4549. The test server hands every session of the
+agent loops in `crates/tests` a public STUN server, and a confined session peer asks it from
+loopback, which reaches no public server.
 So those sessions gather no server-reflexive candidate, and their pair is on loopback, as it was.
 
 A test whose subject needs a bind off loopback says so in `#[cfg_attr(windows, ignore = "...")]`.
@@ -451,7 +458,7 @@ It runs on Linux CI and in no plain run on Windows:
 | tunnel-core: `overlay::direct`'s `os_src_ip_for_returns_a_source_on_a_routable_dst`, `overlay::runtime`'s `lan_egress_socket_gate_off_then_on_selects_socket`, `transport::quic`'s `host_candidates_are_dialable_or_empty` | their subject asks the OS for a route's source address with a `connect()` on a socket bound to `0.0.0.0` (`os_src_ip_for`, `host_candidates`) |
 | tunnel-core: `overlay::netcheck`'s `relay_band_probe_round_trips_via_the_allocation`, `overlay::relay_link`'s `single_relay_dialer_tracks_without_request_and_builds_raw_to_anchor_r` | their subject is the single-relay dialer's bind, a fresh socket on `0.0.0.0`, and the dialer reads its source as `os_src_ip_for` does |
 | tunnel-core: `transport::quic`'s `quic_from_socket_loopback_roundtrips` | it gathers host candidates (`host_candidates` above), and quinn-udp probes GSO on the sockets it is handed, on `[::]:0` |
-| `roomler-cli`'s `cli::tests::broken_pipe::a_deleted_tunnel_client_exits_7_after_one_dial` | it runs the CLI's `forward --transport quic` end to end, and that QUIC client is production's, bound on `0.0.0.0:0` ([`driver.rs:1748`](../crates/tunnel-core/src/driver.rs#L1748)); its server and the device it reaches are on loopback. Its subject is SIGPIPE, so its module is `#[cfg(unix)]` and no Windows build holds it (#4639) |
+| `roomler-cli`'s `cli::tests::broken_pipe::a_deleted_tunnel_client_exits_7_after_one_dial` | it runs the CLI's `forward --transport quic` end to end, and that QUIC client is production's, bound on `0.0.0.0:0` ([`driver.rs:1766`](../crates/tunnel-core/src/driver.rs#L1766)); its server and the device it reaches are on loopback. Its subject is SIGPIPE, so its module is `#[cfg(unix)]` and no Windows build holds it (#4639) |
 | vendored webrtc: `test_ice_gather_mdns_candidate_gathering` | its subject is mDNS, on port 5353 |
 
 One tunnel-core cell is ignored on Windows for a reason other than a bind. `overlay::runtime`'s
@@ -473,9 +480,9 @@ off loopback is printed with its time, to be read against the test output.
 lanes run under it:
 
 - `ci.yml`'s `windows-agent-sessions`: the whole `roomlerd --lib` suite
-  ([`ci.yml:2178`](../.github/workflows/ci.yml#L2178)), then tunnel-core's lib tests with the
-  overlay features ([`:2229`](../.github/workflows/ci.yml#L2229)) and the CLI's
-  ([`:2232`](../.github/workflows/ci.yml#L2232)), each under an audit of its own binary (#4550).
+  ([`ci.yml:2179`](../.github/workflows/ci.yml#L2179)), then tunnel-core's lib tests with the
+  overlay features ([`:2230`](../.github/workflows/ci.yml#L2230)) and the CLI's
+  ([`:2233`](../.github/workflows/ci.yml#L2233)), each under an audit of its own binary (#4550).
   The two run on a master push, and on a PR that changes what they are built from: tunnel-core,
   the CLI, `tcp-turn-conn`, the vendored forks, the workspace's `Cargo.toml` or `Cargo.lock`, the
   audit's scripts or `ci.yml` (the `changes` job's `binds`, [`ci.yml:83`](../.github/workflows/ci.yml#L83)).
@@ -503,22 +510,27 @@ never `crates/vendored/`, with comments and string literals blanked, and fails:
   with mDNS off;
 - a `signaling::run(` whose `OrgCtx` is not given `.with_rc_gather(Gather::LoopbackOnly)`;
 - an `AgentPeer::new(` not passed `Gather::LoopbackOnly`, unless its function puts the session on
-  a vnet with mDNS off through the L0 hook.
+  a vnet with mDNS off through the L0 hook;
+- a `TunnelClientHub::new(`, whose flows build their offering peers on every interface, and a
+  `TunnelClientHub::new_with(` not passed `Gather::LoopbackOnly`;
+- a `TunnelPeer::new(`, every interface outside tunnel-core's own tests, and a
+  `TunnelPeer::new_with(` or an `AgentTunnelPeer::accept_offer(` not passed `Gather::LoopbackOnly`.
 
 It cannot follow an alias or an engine made in another file, so a test writes its peers in these
-forms. `--selftest` plants each fault and each sound form, 17 cells. The `ci.yml` job
+forms. `--selftest` plants each fault and each sound form, 25 cells. The `ci.yml` job
 `test-peers-audit` runs the self-test, then the audit, on every PR and master push, docs-only ones
-too ([`ci.yml:3385`](../.github/workflows/ci.yml#L3385)). On master's tree before #4611 the audit
-found 23 faults.
+too ([`ci.yml:3386`](../.github/workflows/ci.yml#L3386)). On master's tree before #4611 the audit
+found 23 faults, and before #4631 13 more: the tunnel client hubs of `crates/tests`.
 
 A new test that needs a socket binds `127.0.0.1:0` or `[::1]:0` and builds its peers through
 `test_net`, and its QUIC endpoints with `QuicSocket::Loopback`. A STUN or TURN server it gathers
 from listens on loopback, where the confinement binds the agent's sockets for it; an
 `AgentConfig` built by hand sets `server_socket_bind: ServerSocketBind::Loopback` itself (#4549).
 An integration test, out of `test_net`'s reach, passes its peers' engines through
-`confine_to_loopback`, gives an agent loop's `OrgCtx` `.with_rc_gather(Gather::LoopbackOnly)` and
-passes a session peer it builds `Gather::LoopbackOnly`, in the forms `test-peers-audit` reads.
-Where production code binds the
+`confine_to_loopback`, gives an agent loop's `OrgCtx` `.with_rc_gather(Gather::LoopbackOnly)`,
+builds a tunnel client hub with `TunnelClientHub::new_with(.., Gather::LoopbackOnly)` and passes
+a session peer or a tunnel peer it builds `Gather::LoopbackOnly`, in the forms `test-peers-audit`
+reads. Where production code binds the
 socket, its address goes through a `test_net` switch.
 Where production code binds an address the test hands it, the test hands it loopback: the SSH
 interception probes the overlay address its TUN factory is given with a bind and a listen
@@ -546,10 +558,10 @@ directly, outside cargo, the binary needs `CARGO_MANIFEST_DIR`.
 | **L0 latency harness** (FR-16, `ci.yml` recorder job) | A real remote-desktop session in one process measures capture → decode latency, and the bench probe's input → decoded-frame round trip (L4 in process), on one clock, over a simulated link, and proves it can fail — [below](#the-l0-latency-harness-fr-16) |
 | **The Windows `roomlerd --lib` suite** (#2886, `ci.yml` job `windows-agent-sessions`) | The whole agent unit-test suite natively on Windows — `cargo test -p roomlerd --lib --features overlay-l3,ssh-server,system-context --no-fail-fast`, about 4,100 tests (4,140 on 2026-11-25; 2,400 when the lane began), one step, every test in parallel. Until 2026-10-25 the three Windows jobs each ran a **filtered subset**, so tests compiled into this very binary (`replaced_binary`, `win_service::companion_spawn`) ran on Windows nowhere, and two Windows-only failures went unseen until #2889. The filter was the only cost: about 8 s of a 5.5–7.2 min job is tests, the rest builds the binary from the restored cache. The media half (`full-hw`, `vp9-444`, `ffmpeg-encoder`) stays with `windows-recorder` and `windows-overlay-clippy`, which compile its Windows-only cells. ⚠️ Three things the first full runs surfaced were fixed at the source rather than retried or ignored: a `config_set` of **any** key re-seeded the process-global `files_dir` (now only a set of `files_dir` does); a sync `#[test]` was the first caller of `netstate::handle()`, whose lazy spawn needs a tokio context; and on the runner itself — a host no daemon has ever written under `%PROGRAMDATA%\roomler` — the staging sentinel's fallback to that root errored, so it now lists the nearest existing ancestor. A failure green on every enrolled dev box and red on a fresh runner is what this lane exists to find. ⚠️ On this runner, a clock reading is not a unique name. Two staging tests spawned back to back read the same 100 ns tick and shared one folder, so the first to finish deleted the other's upload (#2956). A temp name shared by parallel tests needs a counter as well as the time. ⚠️ A test's deadline is sized for that runner unless the deadline is what it tests. Under the whole suite, a PowerShell one-liner (the auto shell `exec::tests` use) took 8–10+ s to run, and a 10 s deadline made those tests the lane's most frequent red (#3002). ⚠️ A stall is not a slow start, and no deadline fixes one. Twice, on 2026-11-19 and 11-25, the four `exec::session_lifetime` cells whose PowerShell calls `Start-Process` started within 4 s of each other and all four sat silent to their 120 s deadline, against about 1.5 s green, while a cmd cell beside them passed (#4444). Each such cell now takes a turn (`exec::session_lifetime::Turn`, held by the pty and Roomler SSH quiet-shell cells too), its deadline counts from the turn, and a red says where its chain stopped: the stand-in's start, its runtime, the pty, PowerShell's start, `Start-Process`, or the pid file's write, with the stand-in's own output, its folder and what of it still runs. Since #3813 a step of its own follows the suite with `clipboard` added, so the suite builds and runs as before: the clipboard module without the opt-in, with a sentinel on the runner's clipboard that must survive, then the round trip with it ([above](#tests-that-change-a-real-desktop-3813)). Since #4500 the suite runs under the bind audit: a UDP bind or TCP listen off loopback by the test binary fails the step, even when every test passed ([above](#how-tests-bind-4500)). Since #4550 tunnel-core's lib tests and the CLI's follow it in the same job, each under the audit, on a master push and on a PR that changes what they are built from. On 2026-11-28 they added about 4 min to the job: a 3.2 min build of both, then 58 s for tunnel-core's run and 5 s for the CLI's. That is why the job's ceiling is 50 min, not 40 |
 | **The tests' binds on Windows** (#4500, `test-binds.yml`) | On a PR or a master push that changes the vendored `webrtc`, `webrtc-ice`, `webrtc-sctp` or `rtp`, the bind audit's scripts or the workflow: the vendored webrtc crate's own tests on a Windows runner under the bind audit, and the audit's report on nine made-up event sets ([above](#how-tests-bind-4500)). On Linux those tests run in the `vendored-tests` matrix (#4503, below). The `roomlerd` lib suite's audit runs in `windows-agent-sessions`, on the build that job already makes, and so, since #4550, do tunnel-core's and the CLI's, on a build of their own in that job |
-| **Every peer a test builds gathers on loopback** (#4611, `ci.yml` job `test-peers-audit`, [`ci.yml:3385`](../.github/workflows/ci.yml#L3385)) | On every PR and master push, docs-only ones too, in seconds and with no `needs`: the audit's self-test on planted peers, then [`scripts/test-peers-audit.cjs`](../scripts/test-peers-audit.cjs) over every test source. It fails a webrtc-rs peer, an agent loop or a session peer that an integration test leaves unconfined. The static counterpart of the bind audit, which #4550 extends ([above](#how-tests-bind-4500)) |
-| **The desktop companion on Windows** (#3940, `ci.yml` job `windows-overlay-clippy`, step "The desktop companion on Windows — clippy + unit tests (#3940)", [`ci.yml:2054`](../.github/workflows/ci.yml#L2054)) | `cargo clippy -p roomler-desktop --all-targets -- -D warnings`, then `cargo test -p roomler-desktop --bins`, natively on Windows and with no features, as the release builds the companion. Before it no lane compiled the companion's `#[cfg(windows)]` code: its unit tests ran on Linux (step "Test the desktop companion (roomler-desktop)") and macOS only `cargo check`ed it. So a Windows-only error or lint first showed up in the release build: in the login start (the Run key), the service start's spawn with no inherited handles, the panels' capture exclusion or the machine-wide config path. The step sits beside the setup wizard's, in a job whose cache already holds the wizard's Tauri 2 tree; the companion's adds `tray-icon` and `protocol-asset`. The job's cache cap rose to 11,000 MB with it ([build-caches.md](build-caches.md#4-growth-control-the-accretion-gc)) |
+| **Every peer a test builds gathers on loopback** (#4611, `ci.yml` job `test-peers-audit`, [`ci.yml:3386`](../.github/workflows/ci.yml#L3386)) | On every PR and master push, docs-only ones too, in seconds and with no `needs`: the audit's self-test on planted peers, then [`scripts/test-peers-audit.cjs`](../scripts/test-peers-audit.cjs) over every test source. It fails a webrtc-rs peer, an agent loop, a session peer, a tunnel client hub or a tunnel peer that an integration test leaves unconfined. The static counterpart of the bind audit, which #4550 extends ([above](#how-tests-bind-4500)) |
+| **The desktop companion on Windows** (#3940, `ci.yml` job `windows-overlay-clippy`, step "The desktop companion on Windows — clippy + unit tests (#3940)", [`ci.yml:2055`](../.github/workflows/ci.yml#L2055)) | `cargo clippy -p roomler-desktop --all-targets -- -D warnings`, then `cargo test -p roomler-desktop --bins`, natively on Windows and with no features, as the release builds the companion. Before it no lane compiled the companion's `#[cfg(windows)]` code: its unit tests ran on Linux (step "Test the desktop companion (roomler-desktop)") and macOS only `cargo check`ed it. So a Windows-only error or lint first showed up in the release build: in the login start (the Run key), the service start's spawn with no inherited handles, the panels' capture exclusion or the machine-wide config path. The step sits beside the setup wizard's, in a job whose cache already holds the wizard's Tauri 2 tree; the companion's adds `tray-icon` and `protocol-asset`. The job's cache cap rose to 11,000 MB with it ([build-caches.md](build-caches.md#4-growth-control-the-accretion-gc)) |
 | **The Windows jobs' shell** (#3352, [`scripts/windows-shell-guard.sh`](../scripts/windows-shell-guard.sh)) | Every `ci.yml` job on a Windows runner runs its `run:` steps in bash, which GitHub starts with `-eo pipefail`, so a step stops at its first failing command. Under the runner's default pwsh the LAST native command decided a step: six steps ran `cargo clippy … -D warnings` and then `cargo test`, and a lint was printed while the step passed with the tests. The default is set per job, because a workflow-wide bash would add `pipefail` to every Linux step. A guard in `rust-lint` fails a Windows job that leaves it out, after it has refused a planted workflow. A step that needs PowerShell says `shell: pwsh` and checks `$LASTEXITCODE` after each native command, which is also the rule in the release and installer workflows, whose Windows steps are PowerShell by design |
-| **The vendored forks' own tests** (#4503, `ci.yml` jobs `vendored-tests` and `vendored-lanes-audit`, [`ci.yml:3248`](../.github/workflows/ci.yml#L3248)) | Each crate under `crates/vendored/` that has a `Cargo.toml`, six forks, runs its own tests in an entry of one matrix job, against the workspace's `Cargo.lock`, and each entry is a check of its own, `Vendored <fork> tests`. It runs on every push to master and every PR that is not docs-only. An audit on every PR fails a fork with no entry and an entry that names no fork. Not yet in the `rust` aggregator's needs. The `webrtc` fork's tests also run on Windows, under the bind audit, in `test-binds.yml` (#4500) — [below](#the-tests-of-the-vendored-forks-4503) |
+| **The vendored forks' own tests** (#4503, `ci.yml` jobs `vendored-tests` and `vendored-lanes-audit`, [`ci.yml:3249`](../.github/workflows/ci.yml#L3249)) | Each crate under `crates/vendored/` that has a `Cargo.toml`, six forks, runs its own tests in an entry of one matrix job, against the workspace's `Cargo.lock`, and each entry is a check of its own, `Vendored <fork> tests`. It runs on every push to master and every PR that is not docs-only. An audit on every PR fails a fork with no entry and an entry that names no fork. Not yet in the `rust` aggregator's needs. The `webrtc` fork's tests also run on Windows, under the bind audit, in `test-binds.yml` (#4500) — [below](#the-tests-of-the-vendored-forks-4503) |
 
 Known environmental failures (conference specs without forwarded RTC ports,
 mailpit-dependent flows, the containerized-Chromium Google-OAuth redirect test)
@@ -658,22 +670,22 @@ roomler's patches, and the root `Cargo.toml` puts it in place of the crates.io c
 one, and the drift checks in `rust-lint` compare a fork's text with its `.patch` file, not what
 it does. Until #4503 two of the six forks ran their own tests in CI, in the jobs `vendored-sctp`
 (#3755) and `vendored-ice` (FR-148 P4). The matrix job `vendored-tests`
-([`ci.yml:3248-3357`](../.github/workflows/ci.yml#L3248-L3357)) now runs one entry per fork,
+([`ci.yml:3249-3358`](../.github/workflows/ci.yml#L3249-L3358)) now runs one entry per fork,
 each a check named `Vendored <fork> tests`, so the two old checks keep their names.
 
 | Fork | Runner | What the entry runs | Skipped, by exact name | Tests, by hand with the entry's command |
 |---|---|---|---|---|
-| `rtp` ([`:3291`](../.github/workflows/ci.yml#L3291)) | ubuntu-latest | `--lib` | none | 68 passed |
-| `scrap` ([`:3299`](../.github/workflows/ci.yml#L3299)) | ubuntu-latest, after the apt sets of `ci-linux-system-deps` | `--lib`. The fork has no tests: the entry builds its X11 arm, patched too, as a test binary, which links libxcb, so a test added to the fork runs from its first PR. The quartz and DXGI arms compile in the macOS and Windows jobs' agent builds | none | 0 |
-| `webrtc` ([`:3304`](../.github/workflows/ci.yml#L3304)) | ubuntu-latest | `--lib`, with the `webrtc-sctp`, `webrtc-ice` and `rtp` forks given as `--config` patches: the fork calls their patched API, and against crates.io's copies it does not compile. On Windows, `test-binds.yml` runs the same tests under the bind audit, where the one that binds off loopback on purpose, mDNS gathering, is ignored ([above](#how-tests-bind-4500)) | none | 154 passed, 1 ignored upstream (`test_rtp_transceiver_stopping`) |
-| `webrtc-ice` ([`:3313`](../.github/workflows/ci.yml#L3313)) | ubuntu-latest | `--lib`. Since FR-148 P4 the fork holds the carrier rank, and `agent_carrier_rank_test.rs` is its only proof | none | 141 passed on ubuntu-latest, the four mDNS cells among them. By hand on a WSL2 host the four were skipped and each passed alone; `test_udp_mux` fails there, and `test_agent_restart_both_side` can hang (below) |
-| `webrtc-sctp` ([`:3317`](../.github/workflows/ci.yml#L3317)) | ubuntu-latest | `--lib` | `fuzz_artifact_test::packet_crash_artifacts` and `fuzz_artifact_test::param_crash_artifacts`: both read `fuzz/artifacts`, which the crates.io package does not ship | 181 passed |
-| `wintun-bindings` ([`:3333`](../.github/workflows/ci.yml#L3333)) | windows-latest | `--lib --all-features`: the features the agent ships (`tun` asks for `panic_on_unsent_packets`, `async`, `enable_inner_logging` and `winreg`) and `verify_binary_signature`, which the fork's one test needs. It checks the publisher's signature on the bundled `wintun/bin/amd64/wintun.dll`, with no driver, no admin and no revocation fetch | none | 1 passed, natively on Windows |
+| `rtp` ([`:3292`](../.github/workflows/ci.yml#L3292)) | ubuntu-latest | `--lib` | none | 68 passed |
+| `scrap` ([`:3300`](../.github/workflows/ci.yml#L3300)) | ubuntu-latest, after the apt sets of `ci-linux-system-deps` | `--lib`. The fork has no tests: the entry builds its X11 arm, patched too, as a test binary, which links libxcb, so a test added to the fork runs from its first PR. The quartz and DXGI arms compile in the macOS and Windows jobs' agent builds | none | 0 |
+| `webrtc` ([`:3305`](../.github/workflows/ci.yml#L3305)) | ubuntu-latest | `--lib`, with the `webrtc-sctp`, `webrtc-ice` and `rtp` forks given as `--config` patches: the fork calls their patched API, and against crates.io's copies it does not compile. On Windows, `test-binds.yml` runs the same tests under the bind audit, where the one that binds off loopback on purpose, mDNS gathering, is ignored ([above](#how-tests-bind-4500)) | none | 154 passed, 1 ignored upstream (`test_rtp_transceiver_stopping`) |
+| `webrtc-ice` ([`:3314`](../.github/workflows/ci.yml#L3314)) | ubuntu-latest | `--lib`. Since FR-148 P4 the fork holds the carrier rank, and `agent_carrier_rank_test.rs` is its only proof | none | 141 passed on ubuntu-latest, the four mDNS cells among them. By hand on a WSL2 host the four were skipped and each passed alone; `test_udp_mux` fails there, and `test_agent_restart_both_side` can hang (below) |
+| `webrtc-sctp` ([`:3318`](../.github/workflows/ci.yml#L3318)) | ubuntu-latest | `--lib` | `fuzz_artifact_test::packet_crash_artifacts` and `fuzz_artifact_test::param_crash_artifacts`: both read `fuzz/artifacts`, which the crates.io package does not ship | 181 passed |
+| `wintun-bindings` ([`:3334`](../.github/workflows/ci.yml#L3334)) | windows-latest | `--lib --all-features`: the features the agent ships (`tun` asks for `panic_on_unsent_packets`, `async`, `enable_inner_logging` and `winreg`) and `verify_binary_signature`, which the fork's one test needs. It checks the publisher's signature on the bundled `wintun/bin/amd64/wintun.dll`, with no driver, no admin and no revocation fetch | none | 1 passed, natively on Windows |
 
 **Each entry** names its runner, its timeout (15 minutes each), its `args` to cargo and, where
 it needs them, its `patches` and `system-deps`. Its skips sit in `skip`, one exact test name a
 line, with their reason in a comment above them. The step
-([`ci.yml:3344-3357`](../.github/workflows/ci.yml#L3344-L3357)):
+([`ci.yml:3345-3358`](../.github/workflows/ci.yml#L3345-L3358)):
 
 - copies the workspace's `Cargo.lock` into the fork, so the fork's tests run against the
   versions the agent ships with, where a build of its own would resolve the newest. Cargo keeps
@@ -699,7 +711,7 @@ follow-up.
 
 **The audit**, [`scripts/vendored-lanes-audit.sh`](../scripts/vendored-lanes-audit.sh), runs in
 the job `vendored-lanes-audit`
-([`ci.yml:3359-3383`](../.github/workflows/ci.yml#L3359-L3383)), check "Every vendored fork has a
+([`ci.yml:3360-3384`](../.github/workflows/ci.yml#L3360-L3384)), check "Every vendored fork has a
 test lane (#4503)". It lists the directories under `crates/vendored/` that hold a `Cargo.toml`
 and the `crate:` of each entry under the job's `matrix:` `include:`, and fails, naming each, on
 a fork with no entry, an entry that names no fork, an entry with no `crate:`, a fork that two
@@ -1129,7 +1141,7 @@ roomlerd encoder-smoke --bench --name hevc_vaapi                 # one FFmpeg en
 
 | Flag | Default | |
 |---|---|---|
-| `--bench` | off | The bench instead of the 10-frame smoke. It conflicts with `--reconfigure-sweep`, `--dump` and `--json`, and every `--bench-*` flag requires it, so none of them reaches the smoke the release lane runs (`release-agent.yml:1850`, `encoder-smoke --name h264_mf`; pinned by `the_release_lanes_encoder_smoke_is_still_the_plain_smoke`, `app.rs:8331`) |
+| `--bench` | off | The bench instead of the 10-frame smoke. It conflicts with `--reconfigure-sweep`, `--dump` and `--json`, and every `--bench-*` flag requires it, so none of them reaches the smoke the release lane runs (`release-agent.yml:1850`, `encoder-smoke --name h264_mf`; pinned by `the_release_lanes_encoder_smoke_is_still_the_plain_smoke`, `app.rs:8340`) |
 | `--bench-full` | off | Every chroma a path takes, 10 cells less what the build cannot open, × 3 sizes (720p, 1080p, 1440p) × 2 rates (`auto`, 1.5 Mbps) × 3 motions: up to 180 rows, a 280 s budget. Pair it with `roomler exec --timeout 300` |
 | `--bench-cells` | every cell the build can open | `path:codec[:chroma]`: path `rtp` or `dc`, codec `h264`, `h265`, `av1` or `vp9`, chroma `420` or `444`. A cell no session opens (`rtp:vp9`, `rtp:h264:444`, `dc:av1:444`) is refused before anything opens |
 | `--bench-sizes` | `1280x720` | `WxH`, even sides |

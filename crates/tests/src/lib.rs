@@ -116,6 +116,10 @@ mod agent_removal_tests;
 /// machine id.
 #[cfg(test)]
 mod agent_revive_tests;
+/// #4704 — each pod's round ends a device's control socket once its row is
+/// removed or quarantined, and the presence writes leave such a row's status.
+#[cfg(test)]
+mod agent_row_round_tests;
 /// FR-84 D5a — `/api/agent/self/{devices,mesh}`: a device's own view of its
 /// org is exactly its netmap ∪ itself (the negative control lives here).
 #[cfg(test)]
