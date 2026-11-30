@@ -278,7 +278,7 @@ the plan that still gets the 409 says the same and reads the summary again
 Every org is created on `free`, on every server (`crates/services/src/dao/tenant.rs:328`).
 On the hosted service that is a plan; on a self-hosted server it only means nobody sold the
 org anything. `Core::plans_sold` (`crates/core/src/state.rs:141`) is true only where the
-hosted `saas` module is compiled in and switched on (`crates/api/src/state.rs:346`); the
+hosted `saas` module is compiled in and switched on (`crates/api/src/state.rs:352`); the
 published self-host image and the compose build both leave it out. With it false,
 `roomler_core::quota` refuses nothing and counts nothing (`crates/core/src/quota.rs:49`), and
 the session cap (`crates/modules/remote/src/controller.rs:854`) and the meeting sweep

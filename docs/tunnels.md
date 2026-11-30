@@ -2595,7 +2595,7 @@ queue takes one frame of any size, as a user socket's does
   dropped, as the Hub's own sends to a device do.
 - **The goodbye is bounded too.** A refusal at the upgrade says why, then closes:
   `send_goodbye_and_close` sends its two frames within 5 s (`GOODBYE_WITHIN`,
-  `crates/core/src/ws/upgrade.rs:160`), and past that the socket drops without them.
+  `crates/core/src/ws/upgrade.rs:184`), and past that the socket drops without them.
 - Locked by the lib tests, each over a queue the cell fills itself: in
   `crates/modules/network/src/tunnel.rs`,
   `a_deployment_queues_4096_frames_and_16_mib_for_a_tunnel_client`,

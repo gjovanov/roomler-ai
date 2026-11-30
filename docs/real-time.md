@@ -1143,11 +1143,11 @@ A registration that a rotation ended closes with
   that has delivered no frame for 90 s, as a lost link (#4600,
   `crates/core/src/ws/writer.rs:41`, `:50`). The page sends its own `ping` every 30 s
   (`ui/src/stores/ws.ts:181`) and dials again 3 s after any close (`:217`). Every
-  end of the socket runs its cleanup once (`crates/api/src/ws/handler.rs:339`).
+  end of the socket runs its cleanup once (`crates/api/src/ws/handler.rs:447`).
 - One rule holds on an agent's control socket and on a browser tab's socket: the
   WebSocket library answers a Ping with one Pong, with the Ping's payload, and neither
   read loop sends a Pong (#4675, `crates/modules/fleet/src/socket.rs:1166`; #4692,
-  `crates/api/src/ws/handler.rs:373`).
+  `crates/api/src/ws/handler.rs:488`).
 - Every socket holds a place in its pod's table of sockets, under its identity, from
   its upgrade to the end of its task. The table is counted and recorded, and it
   refuses no socket. At `act` it ends one kind: a device's oldest socket that has said
@@ -1616,7 +1616,7 @@ kubectl get --raw "$D/0.log.<ts>" | sed -E 's/\x1b\[[0-9;]*m//g' | grep 'remote-
 ### The sockets an identity holds on a pod (FR-162)
 
 A pod keeps one table of the sockets it holds, by identity, for every socket role
-(`SocketBudget`, `crates/core/src/ws/budget.rs:264`). A socket takes its place in the
+(`SocketBudget`, `crates/core/src/ws/budget.rs:529`). A socket takes its place in the
 table as a **permit** in its upgrade function, and gives the place back when its task
 ends. [FR-162](fr/FR-162-socket-budget-per-identity.md) counts and records every role's
 sockets, and **the table refuses no socket.** How far it goes is its level
@@ -1627,7 +1627,7 @@ A person's sockets are counted as the seats of their pages
 
 | Role | Its upgrade, and where the permit is taken | The identity | Let in | Carries work |
 |---|---|---|---|---|
-| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1965`, `:2065`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:316`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2257`) |
+| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1965`, `:2065`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:635`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2257`) |
 | `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:120`, `:190`) | the signed-in user | at work, as its page's seat (`admit_person`, `crates/core/src/ws/budget.rs:770`) | from its first frame |
 | `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:2864`, `:2920`) | the tunnel client | at work (`admit_working`, `crates/core/src/ws/budget.rs:646`) | from its first frame |
 | `relay` | `admit` (`crates/modules/network/src/derp.rs:327`, `:444`) | the device, as a role of its own | at work | from its first frame |
@@ -1654,11 +1654,11 @@ stateDiagram-v2
   names the permit (`let _permit = permit;`), because a capture the body never names is
   not moved in at all.
 - **Dropping the permit is the one way out of the table** (`impl Drop for Permit`,
-  `crates/core/src/ws/budget.rs:717`), so every end of a socket's task gives the place
+  `crates/core/src/ws/budget.rs:1517`), so every end of a socket's task gives the place
   back, and none has a line of its own to forget.
 - **A device's socket stops waiting when its hello is read** (`hello_under_budget`,
   `crates/modules/fleet/src/socket.rs:2257`, over `Permit::working`,
-  `crates/core/src/ws/budget.rs:657`). From there the table never chooses it. The step
+  `crates/core/src/ws/budget.rs:1288`). From there the table never chooses it. The step
   comes before anything registers, so no connection the Hub holds is one the budget
   ended.
 - **Only a device's waiting sockets are held against a number**
@@ -1710,7 +1710,7 @@ stateDiagram-v2
   goodbye is what stops the device's dialing, and a socket ended in front of it would
   only bring the next one.
 - **The level a pod runs at is the setting's** (`from_setting`,
-  `crates/core/src/ws/budget.rs:287`, read at `crates/api/src/state.rs:340`). The build's
+  `crates/core/src/ws/budget.rs:556`, read at `crates/api/src/state.rs:345`). The build's
   ceiling is `act` since P1, because a device's waiting socket hears its end and closes.
   A tunnel client's and the relay's sockets are let in at work and have no number, so at
   `act` they are counted as before. A person's seats go no further than `shadow` in this
@@ -1718,7 +1718,7 @@ stateDiagram-v2
 - **At `ROOMLER__WS__SOCKET_BUDGET=off` no permit exists.** `admit` answers `None`, and
   every site carries an `Option`.
 - **Where it shows.** Live, to a platform admin, as `local.sockets` of
-  `GET /api/cluster/status` (`snapshot`, `crates/core/src/ws/budget.rs:452`). Kept, as
+  `GET /api/cluster/status` (`snapshot`, `crates/core/src/ws/budget.rs:988`). Kept, as
   one `stats_sockets` document per pod and hour
   ([production-mongo-reads.md](production-mongo-reads.md#11-the-socket-hours-what-each-identity-held)).
   Both carry counts, and no identity: `ended` and `ended_then_worked` are what the

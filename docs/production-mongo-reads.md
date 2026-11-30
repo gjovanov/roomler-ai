@@ -822,7 +822,7 @@ A pod counts the sockets each identity holds
 ([FR-162](fr/FR-162-socket-budget-per-identity.md)). As each hour of the clock ends it writes
 one document of `stats_sockets`: for each socket role, how many identities peaked at how many
 sockets, and what the socket budget did or, at `shadow`, would have done (`hour_document`,
-`crates/core/src/ws/budget_record.rs:90`). A record holds counts and no identity.
+`crates/core/src/ws/budget_record.rs:108`). A record holds counts and no identity.
 `scripts/socket-budget-read.cjs` reads a window of those records and folds it into what a
 role's number is chosen from.
 
@@ -848,15 +848,15 @@ node scripts/socket-budget-read.cjs --want         # the lines a read of that se
 **What bounds it.** The collection is small by construction: one document per pod, process and
 hour, kept 90 days. Two pods write 48 a day, and a restarted pod adds one short record. The
 reader sizes the collection first (`estimatedDocumentCount`), then runs one `find` on the `ts`
-index, sorted by it (`mongoMain`, `scripts/socket-budget-read.cjs:216`).
+index, sorted by it (`mongoMain`, `scripts/socket-budget-read.cjs:268`).
 
 | Bound | Value | Where |
 |---|---|---|
-| the window | 31 days. Over it the read is refused before any query | `MAX_WINDOW_DAYS`, `scripts/socket-budget-read.cjs:54` |
-| the records of a window | 10 000. Over it the read ends with `OUT STOPPED the window holds over 10000 records` and folds nothing, because a window folded in part would read as a quiet one | `MAX_RECORDS`, `scripts/socket-budget-read.cjs:55` |
-| the query | 30 s (`maxTimeMS`), on the `ts` index by hint | `mongoMain`, `scripts/socket-budget-read.cjs:216` |
+| the window | 31 days. Over it the read is refused before any query | `MAX_WINDOW_DAYS`, `scripts/socket-budget-read.cjs:61` |
+| the records of a window | 10 000. Over it the read ends with `OUT STOPPED the window holds over 10000 records` and folds nothing, because a window folded in part would read as a quiet one | `MAX_RECORDS`, `scripts/socket-budget-read.cjs:62` |
+| the query | 30 s (`maxTimeMS`), on the `ts` index by hint | `mongoMain`, `scripts/socket-budget-read.cjs:268` |
 
-**What it prints**, each line behind `OUT ` (`fold`, `scripts/socket-budget-read.cjs:115`):
+**What it prints**, each line behind `OUT ` (`fold`, `scripts/socket-budget-read.cjs:165`):
 
 | Line | What it says |
 |---|---|
@@ -889,12 +889,12 @@ force, and they are the same with a ceiling given and with none.
 
 | Setting (`--env NAME=VALUE`) | What it does |
 |---|---|
-| `SOCKETS_SINCE`, `SOCKETS_UNTIL` | the window, by the records' hour (ISO 8601). Default: the last 7 days. Over 31 days is refused (`windowOf`, `scripts/socket-budget-read.cjs:200`) |
+| `SOCKETS_SINCE`, `SOCKETS_UNTIL` | the window, by the records' hour (ISO 8601). Default: the last 7 days. Over 31 days is refused (`windowOf`, `scripts/socket-budget-read.cjs:252`) |
 | `SOCKETS_HOURS=1` | also one line per hour, pod and role |
 | `SOCKETS_URI`, `SOCKETS_DB` | another server and database: a rehearsal's |
 
 **One test holds the reader to the writer.** `the_reader_reads_the_record_the_pod_writes`
-(`crates/core/src/ws/budget_record.rs:303`) reads this script's collection, version, hour,
+(`crates/core/src/ws/budget_record.rs:377`) reads this script's collection, version, hour,
 roles, buckets and field lists and compares them with the document a pod writes. A field
 renamed on one side alone fails it, and so does a bucket whose top moved.
 
