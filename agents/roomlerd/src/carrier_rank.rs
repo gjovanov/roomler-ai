@@ -1142,10 +1142,6 @@ mod tests {
     /// TURN pair was selected. Under `prio` the agent reads no route, and the
     /// opening is the one built before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[cfg_attr(
-        windows,
-        ignore = "its TURN client socket, which webrtc-ice binds on 0.0.0.0, raises a firewall prompt on Windows (#4500)"
-    )]
     async fn the_opening_reads_the_agents_route_at_once_under_route_only() {
         let prio = opening_on_loopback_turn(RankMode::Prio, true).await;
         assert_eq!(
