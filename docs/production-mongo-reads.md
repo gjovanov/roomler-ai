@@ -840,7 +840,7 @@ it had: read the hours before the roll and those after it in two reads (`SOCKETS
 ```bash
 scripts/prod-mongo-read.sh --mars --yes scripts/socket-budget-read.cjs | grep -o 'OUT .*'                        # the last 7 days
 scripts/prod-mongo-read.sh --mars --yes --env SOCKETS_HOURS=1 scripts/socket-budget-read.cjs | grep -o 'OUT .*'    # and one line per hour, pod and role
-node scripts/socket-budget-read.cjs --self-test    # the fold, the stops and the window, on invented records (45 checks)
+node scripts/socket-budget-read.cjs --self-test    # the fold, the stops and the bounds, on invented records (54 checks)
 node scripts/socket-budget-read.cjs --fixtures     # those records as `stats_sockets` documents, stamped into the last hours: a rehearsal's seed
 node scripts/socket-budget-read.cjs --want         # the lines a read of that seed prints, the window's own line aside (`--want-hours`: with `SOCKETS_HOURS=1`)
 ```
@@ -870,11 +870,22 @@ index, sorted by it (`mongoMain`, `scripts/socket-budget-read.cjs:216`).
 | `<role>: no socket was held with no work yet` | the role's sockets carry work from their first frame (a person's, a tunnel client's, the relay's), so the three lines above have nothing to say |
 | `<role>: number in force …` | the number the role's owner gave the budget, by records, and what the budget counted under it: the sockets it would have ended, how many of those went on to carry work, the sockets it ended, and the youngest socket it ended or marked |
 | `NOTE … at act` | some hours in the window were written at `act`. There the budget ends the socket over the number, so no peak passes the number in force by more than one, and a larger number reads as never passed. A number is read from `shadow` hours |
+| `person: seats counted in … of … record(s) with a person; peak …; most …` | person-hours by the most seats held at once, in the same buckets, and the most one person held: one seat for each page, and one for each socket that names no page. Only the records of a pod that counts seats carry them (FR-162 P2), and the line says how many do |
+| `person: person-hours over a ceiling of … (seats)` | in how many person-hours a ceiling of 1, 2, 4, 8 or 16 seats would have been passed. A person's ceiling is read from this line |
+| `person: sockets that named no page …` | what the seat rules counted: sockets that named no page, replaced sockets still held when their 90 s had passed or that were the oldest of more than the sixteen a seat keeps, newest pages told because every seat carried work, and dials answered at the ceiling. With no ceiling in force the last two stay 0 |
+| `NOTE person: … at act` | some records carry a ceiling that was acted on. There a peak of seats is at most the ceiling, so a ceiling is read from the other hours |
 | `STOPPED … another shape` | a record of another version is in the window, and nothing is folded |
 | `NO RECORD` | the window holds none: the budget is off, stats are off, or no hour has ended since the pods started |
 
 An identity-hour is one identity on one pod in one record. An identity on both pods in one
 hour is two, because each pod's budget is its own.
+
+⚠️ **The seats a pod counts while it ends none are not the seats `act` would show.** A page
+`act` would have told waits for its person. Where seats are only counted that page stays
+connected and dials again by itself, so with a ceiling given the counts under it
+(`would_end` under `person`, and the seat rules' line) run higher than `act`'s would. A
+ceiling is chosen from the peaks. They hold what each person held, whatever number was in
+force, and they are the same with a ceiling given and with none.
 
 | Setting (`--env NAME=VALUE`) | What it does |
 |---|---|
