@@ -1362,4 +1362,25 @@ mod tests {
         assert_eq!(budget.seat_gauges().replaced_late_total, 1);
         assert!(!older.is_ended());
     }
+
+    /// The page reads the line and the close code by their literals
+    /// (`ui/src/stores/ws.ts`), so the two sides hold one spelling: a change
+    /// to either constant fails here until the page's store names it too.
+    #[test]
+    fn the_pages_store_names_the_line_and_the_code_this_server_writes() {
+        let page = include_str!("../../../../ui/src/stores/ws.ts");
+        assert!(
+            page.contains(&format!("SEAT_ENDED_LINE = '{SEAT_ENDED_TYPE}'")),
+            "the page's store names the line `{SEAT_ENDED_TYPE}`"
+        );
+        let code = format!("SEAT_ENDED_CLOSE = {SEAT_ENDED_CODE}");
+        let at = page
+            .find(&code)
+            .expect("the page's store names the close code");
+        let next = page[at + code.len()..].chars().next();
+        assert!(
+            !next.is_some_and(|c| c.is_ascii_digit()),
+            "the page's close code is {SEAT_ENDED_CODE}, with no digit after it"
+        );
+    }
 }

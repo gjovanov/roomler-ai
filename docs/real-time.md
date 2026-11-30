@@ -1825,4 +1825,6 @@ connection had queued, then the line and the close frame, and its own close ends
 socket. A page that does not answer is dropped at the bound, the writer's end ends that
 wait at once, and a dropped socket is written nothing. The seat's end is heard as told at
 the ceiling and as dropped for a replaced socket past its time, and it is never heard
-where seats are only counted, or by a socket with no permit.
+where seats are only counted, or by a socket with no permit. A ninth test reads the page's
+store (`ui/src/stores/ws.ts:26`, `:27`) and holds its line and its close code to the
+constants this server writes.
