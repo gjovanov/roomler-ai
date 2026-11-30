@@ -8576,7 +8576,7 @@ otherwise keep (§11.16). The reconnect is the same either way.
   it, so a loop held by one wedged send keeps none. The exits read
   the larger of it and the keepalive's overdue time, and the floor
   still applies to the result. The tests are
-  `a_session_reset_during_a_freeze_names_the_pause` (`:11087`),
+  `a_session_reset_during_a_freeze_names_the_pause` (`agents/roomlerd/src/signaling.rs:11087`),
   `a_reset_after_the_thaw_tick_names_the_remembered_pause` (`:11175`),
   `a_reset_with_no_remembered_pause_keeps_its_error` (`:11211`),
   `an_on_time_tick_forgets_the_pause` (`:11224`),
