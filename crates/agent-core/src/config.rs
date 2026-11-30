@@ -595,6 +595,14 @@ pub struct AgentConfig {
     /// default: off while field-proven. Agent (target) side.
     #[serde(default)]
     pub tunnel_peers_survive_reattach: Option<bool>,
+    /// FR-158 P3 — keep this device's live quic-v1 tunnel sessions through the
+    /// loss of its control socket, for the window the server announces
+    /// (capped at 120 s), and claim them back in the next hello, instead of
+    /// ending them with the socket (`ROOMLERD_TUNNEL_SESSIONS_SURVIVE_REATTACH`).
+    /// Built-in default: OFF. The device's own switch: no desired config can
+    /// push it. See `tunnel_sessions_survive_reattach` in the config surface.
+    #[serde(default)]
+    pub tunnel_sessions_survive_reattach: Option<bool>,
     /// Make-before-break carrier upgrades (`ROOMLERD_OVERLAY_MBB`).
     /// Built-in default: on.
     #[serde(default)]
@@ -3101,6 +3109,7 @@ pub fn test_fixture() -> AgentConfig {
         tunnel_derp_fallback: None,
         tunnel_reupgrade: None,
         tunnel_peers_survive_reattach: None,
+        tunnel_sessions_survive_reattach: None,
         overlay_mbb: None,
         overlay_lan_iface_filter: None,
         overlay_wsl_mirrored_guard: None,
@@ -3359,7 +3368,7 @@ mod derived_port_tests {
     }
 }
 
-pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 97] {
+pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 98] {
     [
         ("SHARED_ENCODER", cfg.shared_encoder),
         ("AREA_MIN_BITRATE", cfg.area_min_bitrate),
@@ -3418,6 +3427,10 @@ pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 97]
         (
             "TUNNEL_PEERS_SURVIVE_REATTACH",
             cfg.tunnel_peers_survive_reattach,
+        ),
+        (
+            "TUNNEL_SESSIONS_SURVIVE_REATTACH",
+            cfg.tunnel_sessions_survive_reattach,
         ),
         ("OVERLAY_MBB", cfg.overlay_mbb),
         ("OVERLAY_LAN_IFACE_FILTER", cfg.overlay_lan_iface_filter),

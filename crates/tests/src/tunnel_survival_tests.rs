@@ -24,11 +24,15 @@
 //! Both agents run their real `signaling::run`; the forward is the daemon's own
 //! (`TunnelClientHub::create_forward`, what `roomler forward --daemon` asks for),
 //! at the production defaults: no server grace (`rc.tunnel_grace_secs` 0) and
-//! no agent peer survival (`tunnel_peers_survive_reattach` absent).
+//! no agent peer survival (`tunnel_peers_survive_reattach` absent). Cell B runs
+//! with FR-158's two switches on (P3a): the server's window
+//! (`rc.tunnel_resume_secs`, every device in the resume scope) and the exit's
+//! (`tunnel_sessions_survive_reattach`).
 
 use crate::fixtures::test_app::TestApp;
 use crate::tunnel_tests::{
-    enrol_agent_lib, free_local_port, spawn_origin_signaling, wait_agent_online,
+    enrol_agent_lib, free_local_port, spawn_origin_signaling, spawn_origin_signaling_keeping,
+    wait_agent_online,
 };
 use roomlerd::tunnel::client_mgr::TunnelClientHub;
 use serde_json::json;
@@ -158,12 +162,26 @@ struct LiveForward {
     loops: Vec<tokio::task::JoinHandle<()>>,
 }
 
-async fn live_quic_forward(tag: &str) -> LiveForward {
-    let (pod1, pod2) = TestApp::spawn_pair(|s| {
+/// With `keep`, FR-158's two switches are on: the pods announce a 60 s window
+/// to every device, and both agents run with the device's switch on.
+async fn live_quic_forward(tag: &str, keep: bool) -> LiveForward {
+    let (pod1, pod2) = TestApp::spawn_pair(move |s| {
         // Fast presence writes, so `wait_agent_online` returns promptly.
         s.rc.presence_batch_ms = 50;
+        if keep {
+            s.rc.tunnel_resume_secs = 60;
+        }
     })
     .await;
+    if keep {
+        crate::rc_resume_claim_tests::scope_all(&pod1).await;
+    }
+    // Each agent's loop below, with FR-158's switch or without it.
+    let spawn_origin_signaling = if keep {
+        spawn_origin_signaling_keeping
+    } else {
+        spawn_origin_signaling
+    };
     let seeded = pod1.seed_tenant(tag).await;
     // Any principal (an agent included) may reach any loopback port on any
     // agent of the tenant: the echo server's port is random.
@@ -243,6 +261,31 @@ async fn live_quic_forward(tag: &str) -> LiveForward {
         .expect("the forward keeps carrying bytes before the event");
     let session_before = hub.live_session_id(&flow_id);
     assert!(session_before.is_some(), "a serving forward runs a session");
+    if keep {
+        // Both devices hold a tunnel window, so the session is on the
+        // server's record (FR-158 P2): a rig whose pods read the scope apart
+        // fails here, before the event, rather than after it.
+        let sid = bson::oid::ObjectId::parse_str(session_before.as_deref().unwrap_or_default())
+            .expect("the session's id");
+        let mut recorded = false;
+        for _ in 0..50 {
+            recorded = pod1
+                .db
+                .collection::<bson::Document>("tunnel_sessions")
+                .find_one(bson::doc! { "_id": sid })
+                .await
+                .expect("the record read")
+                .is_some();
+            if recorded {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            recorded,
+            "with both switches on, the session is on the record before the event"
+        );
+    }
 
     LiveForward {
         pod1,
@@ -335,7 +378,7 @@ impl LiveForward {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "#4501 RED on master: a roll ends the tunnel session; FR-158 P3 turns both switches on here and removes this"]
 async fn an_in_flight_tunnel_connection_survives_a_rolled_pod() {
-    let mut rig = live_quic_forward("survive-roll").await;
+    let mut rig = live_quic_forward("survive-roll", false).await;
 
     rig.client_front.point_at(rig.pod2.addr);
     rig.exit_front.point_at(rig.pod2.addr);
@@ -354,7 +397,7 @@ async fn an_in_flight_tunnel_connection_survives_a_rolled_pod() {
 /// control socket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_a_rolled_pod_the_forward_serves_a_new_connection() {
-    let mut rig = live_quic_forward("p1b-roll").await;
+    let mut rig = live_quic_forward("p1b-roll", false).await;
 
     rig.client_front.point_at(rig.pod2.addr);
     rig.exit_front.point_at(rig.pod2.addr);
@@ -371,10 +414,11 @@ async fn after_a_rolled_pod_the_forward_serves_a_new_connection() {
 /// Cell B, the exit's control socket cycles: its path to the server drops
 /// with no close and it redials the same pod, while it and the QUIC path stay
 /// up. Field: the server ended every session aimed at that exit at once.
+/// FR-158 P3a: with both switches on, the exit keeps the session through its
+/// redial and claims it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "#4501 RED on master: an exit's control-socket drop ends the tunnel session; FR-158 P3 turns both switches on here and removes this"]
 async fn an_in_flight_tunnel_connection_survives_its_exits_control_socket_cycling() {
-    let mut rig = live_quic_forward("survive-exit-ws").await;
+    let mut rig = live_quic_forward("survive-exit-ws", true).await;
 
     rig.exit_front.cut();
 

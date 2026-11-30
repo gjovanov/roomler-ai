@@ -2393,6 +2393,27 @@ pub(crate) fn spawn_origin_signaling(
     hub: TunnelClientHub,
     stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_origin_signaling_with(cfg, hub, stop_rx, false)
+}
+
+/// [`spawn_origin_signaling`] with FR-158's tunnel switch on
+/// (`tunnel_sessions_survive_reattach`), as a device that set it runs.
+pub(crate) fn spawn_origin_signaling_keeping(
+    cfg: AgentConfig,
+    hub: TunnelClientHub,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_origin_signaling_with(cfg, hub, stop_rx, true)
+}
+
+/// [`spawn_origin_signaling`], with the tunnel switch read from the caller
+/// rather than the environment.
+fn spawn_origin_signaling_with(
+    cfg: AgentConfig,
+    hub: TunnelClientHub,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+    keep_tunnels: bool,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (view_tx, _view_rx) = tokio::sync::watch::channel(Default::default());
@@ -2409,7 +2430,8 @@ pub(crate) fn spawn_origin_signaling(
             signaling::OrgCtx::primary(roomlerd::token_slot::TokenSlot::new(
                 cfg.agent_token.clone(),
             ))
-            .with_rc_gather(Gather::LoopbackOnly),
+            .with_rc_gather(Gather::LoopbackOnly)
+            .with_tunnel_keep(keep_tunnels),
             // FR-43 P2b — no GUI-worker delegation in tests: `Off` is not a
             // stub but the real production value on every platform except a
             // macOS daemon supervising a worker, or the worker it supervises.

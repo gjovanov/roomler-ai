@@ -46,6 +46,11 @@ pub enum ReapSignal {
     /// end means that connection is over — closed by the client, or idle
     /// past quinn's 30 s with the 8 s keepalives no longer arriving.
     QuicConnEnded,
+    /// FR-158 P3a — a session the exit's kept table held reached its
+    /// deadline with no answer to its claim, and the table's timer ended it
+    /// ([`crate::tunnel::kept`]). The org loop drops it from the map that
+    /// still holds it and tells the server.
+    KeptDeadline,
 }
 
 impl ReapSignal {
@@ -55,6 +60,7 @@ impl ReapSignal {
             ReapSignal::PcClosed => "pc_closed",
             ReapSignal::DcClosed => "dc_closed",
             ReapSignal::QuicConnEnded => "quic_conn_ended",
+            ReapSignal::KeptDeadline => "kept_deadline",
         }
     }
 }
@@ -113,6 +119,7 @@ mod tests {
             (ReapSignal::PcClosed, "pc_closed"),
             (ReapSignal::DcClosed, "dc_closed"),
             (ReapSignal::QuicConnEnded, "quic_conn_ended"),
+            (ReapSignal::KeptDeadline, "kept_deadline"),
         ] {
             assert_eq!(s.as_str(), name);
             assert_eq!(s.to_string(), name);
