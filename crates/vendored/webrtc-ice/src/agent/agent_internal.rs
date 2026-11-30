@@ -103,6 +103,9 @@ pub struct AgentInternal {
     // `SIBLING_TURN` and `SIBLING_HOST` bits (`refuses_pair`). Zero without the
     // route rank where it acts.
     pub(crate) mesh_sibling: AtomicU8,
+    // Roomler patch (#4549): where the server-reflexive and relay gathers bind
+    // their sockets (`AgentConfig::server_socket_bind`).
+    pub(crate) server_socket_bind: ServerSocketBind,
 }
 
 /// Roomler patch (FR-148 P4 step 2): rule 2's sibling, from the config: a TURN
@@ -241,6 +244,7 @@ impl AgentInternal {
             } else {
                 0
             }),
+            server_socket_bind: config.server_socket_bind,
         };
 
         let chan_receivers = ChanReceivers {

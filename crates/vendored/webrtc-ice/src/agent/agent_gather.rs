@@ -1,5 +1,5 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
-use std::str::FromStr;
+// Roomler patch (#4549): upstream imports `Ipv4Addr`, `Ipv6Addr` and `FromStr`
+// here for the three binds that `AgentConfig::server_socket_bind` now names.
 use std::sync::Arc;
 
 use util::vnet::net::*;
@@ -640,11 +640,11 @@ impl Agent {
                     &net2,
                     port_max,
                     port_min,
-                    if network_type.is_ipv4() {
-                        SocketAddr::new(Ipv4Addr::new(0, 0, 0, 0).into(), 0)
-                    } else {
-                        SocketAddr::new(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0).into(), 0)
-                    },
+                    // Roomler patch (#4549): upstream's 0.0.0.0 or [::] unless
+                    // a test's config says loopback.
+                    agent_internal2
+                        .server_socket_bind
+                        .addr(network_type.is_ipv4()),
                 )
                 .await
                 {
@@ -805,11 +805,9 @@ impl Agent {
                         &net2,
                         port_max,
                         port_min,
-                        if is_ipv4 {
-                            SocketAddr::new(Ipv4Addr::new(0, 0, 0, 0).into(), 0)
-                        } else {
-                            SocketAddr::new(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0).into(), 0)
-                        },
+                        // Roomler patch (#4549): upstream's 0.0.0.0 or [::]
+                        // unless a test's config says loopback.
+                        agent_internal2.server_socket_bind.addr(is_ipv4),
                     )
                     .await
                     {
@@ -966,7 +964,10 @@ impl Agent {
                     u16,
                 ) = match (transport_proto, transport_scheme) {
                     (ProtoType::Udp, SchemeType::Turn) => {
-                        let loc_conn = match net2.bind(SocketAddr::from_str("0.0.0.0:0")?).await {
+                        // Roomler patch (#4549): upstream's 0.0.0.0 unless a
+                        // test's config says loopback.
+                        let bind = agent_internal2.server_socket_bind.addr(true);
+                        let loc_conn = match net2.bind(bind).await {
                             Ok(c) => c,
                             Err(err) => {
                                 log::warn!(
@@ -1218,5 +1219,99 @@ mod overlay_priority_tests {
         std::env::set_var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE", "0");
         assert_eq!(overlay_host_priority_override(&overlay_v4, COMPONENT_RTP), 0);
         std::env::remove_var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE");
+    }
+}
+
+/// Roomler patch (#4549): where the server-reflexive and relay gathers bind
+/// their sockets.
+#[cfg(test)]
+mod server_socket_bind_tests {
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use stun::message::{Message, Setter, BINDING_SUCCESS};
+    use stun::xoraddr::XorMappedAddress;
+
+    use super::*;
+    use crate::mdns::MulticastDnsMode;
+
+    /// An agent left at its defaults, as every deployed one is, binds these
+    /// sockets where upstream did: the literals upstream wrote at the three
+    /// binds, `0.0.0.0:0` and `[::]:0`.
+    #[test]
+    fn the_default_binds_upstreams_unspecified_addresses() {
+        let default = AgentConfig::default().server_socket_bind;
+        assert_eq!(default, ServerSocketBind::Unspecified);
+        let at = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert_eq!(default.addr(true), at("0.0.0.0:0"));
+        assert_eq!(default.addr(false), at("[::]:0"));
+        assert_eq!(ServerSocketBind::Loopback.addr(true), at("127.0.0.1:0"));
+        assert_eq!(ServerSocketBind::Loopback.addr(false), at("[::1]:0"));
+    }
+
+    /// An agent configured with `Loopback` asks a STUN server on loopback
+    /// from a socket bound there, and gets its server-reflexive candidate,
+    /// whose related address is that socket's: `127.0.0.1`.
+    #[tokio::test]
+    async fn a_loopback_config_asks_its_stun_server_from_loopback() {
+        let stun = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse_url(&format!("stun:{}", stun.local_addr().unwrap())).unwrap();
+        // A STUN server that answers each binding request with its source.
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = stun.recv_from(&mut buf).await {
+                let mut request = Message::new();
+                request.raw = buf[..n].to_vec();
+                if request.decode().is_err() {
+                    continue;
+                }
+                let mut answer = Message::new();
+                // The setters are not `Send`: built and dropped before the send.
+                let built = {
+                    let setters: Vec<Box<dyn Setter>> = vec![
+                        Box::new(request),
+                        Box::new(BINDING_SUCCESS),
+                        Box::new(XorMappedAddress {
+                            ip: from.ip(),
+                            port: from.port(),
+                        }),
+                    ];
+                    answer.build(&setters).is_ok()
+                };
+                if built {
+                    let _ = stun.send_to(&answer.raw, from).await;
+                }
+            }
+        });
+
+        let agent = Agent::new(AgentConfig {
+            urls: vec![url],
+            candidate_types: vec![CandidateType::ServerReflexive],
+            network_types: vec![NetworkType::Udp4],
+            multicast_dns_mode: MulticastDnsMode::Disabled,
+            server_socket_bind: ServerSocketBind::Loopback,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        agent.on_candidate(Box::new(move |c| {
+            if let Some(c) = c {
+                let _ = tx.send(c);
+            }
+            Box::pin(async {})
+        }));
+        agent.gather_candidates().unwrap();
+        let gathered = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        // A closed agent's sockets are freed; a dropped one's are not.
+        agent.close().await.unwrap();
+        server.abort();
+
+        let candidate = gathered
+            .expect("no server-reflexive candidate within 5 s")
+            .expect("the candidate handler went away");
+        assert_eq!(candidate.candidate_type(), CandidateType::ServerReflexive);
+        let related = candidate.related_address().expect("a related address");
+        assert_eq!(related.address, "127.0.0.1", "{related:?}");
     }
 }

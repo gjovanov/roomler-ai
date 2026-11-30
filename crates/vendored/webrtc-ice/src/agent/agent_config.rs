@@ -1,5 +1,5 @@
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use util::vnet::net::*;
@@ -371,6 +371,10 @@ pub struct AgentConfig {
     /// Roomler patch (FR-148 P4): see [`CarrierRank`]. `None`, the default,
     /// changes nothing.
     pub carrier_rank: Arc<Option<CarrierRank>>,
+
+    /// Roomler patch (#4549): see [`ServerSocketBind`]. `Unspecified`, the
+    /// default, binds as upstream does.
+    pub server_socket_bind: ServerSocketBind,
 }
 
 impl AgentConfig {
@@ -470,5 +474,37 @@ impl AgentConfig {
         } else {
             Ok(None)
         }
+    }
+}
+
+/// Roomler patch (#4549): where the agent binds the UDP sockets of its
+/// server-reflexive and relay gathers, which no interface of the host gather
+/// decides: the socket it asks a STUN server from, the one a 1:1 NAT mapping
+/// advertises, and the TURN client's. `Unspecified`, the default, binds them
+/// as upstream does: on `0.0.0.0` or `[::]`. `Loopback` is a test's. On
+/// Windows the first UDP bind a program makes off loopback asks the person at
+/// the machine whether to allow it, so a test whose STUN or TURN server is on
+/// loopback binds these sockets there too (the vendored webrtc's
+/// `SettingEngine::set_ice_server_socket_bind`). A TURN server over TCP is
+/// dialled, not bound to, and stays as it was.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ServerSocketBind {
+    /// `0.0.0.0` or `[::]`: upstream's bind, and a deployed agent's.
+    #[default]
+    Unspecified,
+    /// `127.0.0.1` or `[::1]`: a test's.
+    Loopback,
+}
+
+impl ServerSocketBind {
+    /// The address, at port 0, that a socket of the family `ipv4` names binds.
+    pub fn addr(self, ipv4: bool) -> SocketAddr {
+        let ip: IpAddr = match (self, ipv4) {
+            (Self::Unspecified, true) => Ipv4Addr::UNSPECIFIED.into(),
+            (Self::Unspecified, false) => Ipv6Addr::UNSPECIFIED.into(),
+            (Self::Loopback, true) => Ipv4Addr::LOCALHOST.into(),
+            (Self::Loopback, false) => Ipv6Addr::LOCALHOST.into(),
+        };
+        SocketAddr::new(ip, 0)
     }
 }
