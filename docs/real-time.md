@@ -1342,7 +1342,7 @@ says how the socket ended:
 INFO roomler_ai_mod_fleet::socket: remote-control agent WS disconnected agent_id=… cause=error kind=eof error="…"
 ```
 
-Each exit of the read loop (`socket.rs:695`) breaks with a `SocketEnd`
+Each exit of the read loop (`socket.rs:698`) breaks with a `SocketEnd`
 (`crates/modules/fleet/src/socket_end.rs:34`), so an exit added later does not compile
 until it names its cause. A registration that its read of the row refuses ends with one
 too, `Refused`, and runs the same teardown with no read loop (#4685, `socket.rs:348-377`;
@@ -1371,8 +1371,8 @@ flowchart LR
 | `close` | `code`, `reason` (quoted) | the device sent a close frame with a status code |
 | `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2511`) |
 | `error` | `kind`, `error` (quoted) | the read failed; `kind` below |
-| `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:729`). The check runs on a tick, so `elapsed_s` reads past the deadline |
-| `send_deadline` | — | a write to the device did not complete within its send deadline, 30 s plus the write's size at 32 KiB/s ([above](#connection-hygiene), #4675): a lost link. The loop sees the writer's end in the arm right after the cancel's (`socket.rs:714`), and the device dials again |
+| `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:732`). The check runs on a tick, so `elapsed_s` reads past the deadline |
+| `send_deadline` | — | a write to the device did not complete within its send deadline, 30 s plus the write's size at 32 KiB/s ([above](#connection-hygiene), #4675): a lost link. The loop sees the writer's end in the arm right after the cancel's (`socket.rs:717`), and the device dials again |
 | `write_error` | — | a write to the device failed: a lost link (#4675) |
 | `queue_full` · `writer_ended` · `queue_closed` · `writer_panicked` | — | the writer's other ends (`WriteEnd`, `crates/core/src/ws/writer.rs:209`), none expected here: the agent socket's queue drops a message that does not fit, the server ends the writer only in the teardown, and the loop holds a handle to the queue while it runs. `writer_panicked` is a panic in the writer's task |
 | `cancelled` | `by` | the Hub cancelled the loop; `by` below |

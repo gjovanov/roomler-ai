@@ -48,7 +48,7 @@ use roomler_core::{ApiError, extractors::auth::AuthUser, guards::require_permiss
 
 use crate::FleetState;
 use crate::auth_agent::AuthAgentService;
-use crate::hub::StartedExec;
+use crate::hub::{ExecDelivery, StartedExec};
 
 /// Does a command for `agent` go through its SYSTEM service? Only a Windows
 /// device that an administrator anchored (the server's record), that is
@@ -413,7 +413,28 @@ pub async fn result(
         .await
     {
         Ok(true) => {
-            let delivered_here = state.rc_hub.deliver_exec_result(&request_id, outcome);
+            // #4676 — handed over as this device's answer: a caller's waiter
+            // takes it only from the device its command went to.
+            let delivered_here = match state.rc_hub.deliver_exec_result(
+                svc.agent_id,
+                &request_id,
+                outcome,
+            ) {
+                ExecDelivery::Resolved => true,
+                // The caller waits on another pod, or already gave up: the
+                // row holds the outcome.
+                ExecDelivery::Unknown => false,
+                // `complete` matched the row to this device, and this pod's
+                // waiter for the request is another device's: answered as for
+                // a caller on another pod, since the row holds the outcome.
+                ExecDelivery::NotTheTarget => {
+                    warn!(
+                        agent = %svc.agent_id, %request_id,
+                        "fleet-rpc: this pod's waiter for the result is not this device's; the row holds the outcome"
+                    );
+                    false
+                }
+            };
             Ok(Json(
                 serde_json::json!({ "ok": true, "delivered_here": delivered_here }),
             ))
