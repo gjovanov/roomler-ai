@@ -46,7 +46,7 @@ use roomler_ai_remote_control::signaling::{
     ClientMsg, CloseReason, KeptRole, KeptTunnel, ServerMsg,
 };
 use roomler_ai_services::dao::tunnel_session::{EndFence, HalfKey};
-use roomler_core::{AgentCtx, ServerEnded, TunnelWindow};
+use roomler_core::{AgentCtx, ServerEnded, SocketQueue, TunnelWindow};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use tunnel_core::policy::{Principal, ProtocolKind};
@@ -793,19 +793,15 @@ pub fn on_exit_teardown(state: &NetworkState, ctx: &AgentCtx) {
             continue;
         }
         match k.exit.conn.as_deref() {
-            Some(c) if c == conn => {
-                let expired = now >= k.whole_until_ms;
-                if window > 0 && !ended && !expired {
-                    k.exit.conn = None;
-                    let by = now + i64::from(window) * 1000;
-                    let resume_by = k.resume_by_ms.map_or(by, |r| r.min(by));
-                    k.resume_by_ms = Some(resume_by);
-                    detached.push((session_id, k.seq, by, resume_by));
-                } else {
-                    today.push((session_id, k.seq, expired));
+            Some(c) if c == conn => match exit_gone(&mut k, now, window, ended) {
+                ExitGone::Detached { seq, by, resume_by } => {
+                    detached.push((session_id, seq, by, resume_by));
+                }
+                ExitGone::Today { seq, expired } => {
+                    today.push((session_id, seq, expired));
                     back.insert(session_id);
                 }
-            }
+            },
             Some(_) => {
                 back.insert(session_id);
             }
@@ -854,6 +850,154 @@ pub fn on_exit_teardown(state: &NetworkState, ctx: &AgentCtx) {
             by,
         );
         arm_timer(state, session_id, seq, resume_by);
+    }
+}
+
+/// What an exit's teardown decides, under the entry's guard, for a kept
+/// session whose exit half its connection holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitGone {
+    /// Detached for the window: the half's connection cleared and
+    /// `resume_by` set; the record's detach and the timer follow.
+    Detached { seq: i64, by: i64, resume_by: i64 },
+    /// No window, the server ended the connection, or the record's retention
+    /// ran out while whole: today's path.
+    Today { seq: i64, expired: bool },
+}
+
+/// [`on_exit_teardown`]'s decision for one session whose exit half the
+/// connection holds, made under the entry's guard; an exit's claim whose
+/// connection closed meanwhile makes the same one ([`exit_claim_gone`]).
+fn exit_gone(k: &mut Kept, now: i64, window: u32, ended: bool) -> ExitGone {
+    let expired = now >= k.whole_until_ms;
+    if window > 0 && !ended && !expired {
+        k.exit.conn = None;
+        let by = now + i64::from(window) * 1000;
+        let resume_by = k.resume_by_ms.map_or(by, |r| r.min(by));
+        k.resume_by_ms = Some(resume_by);
+        ExitGone::Detached {
+            seq: k.seq,
+            by,
+            resume_by,
+        }
+    } else {
+        ExitGone::Today {
+            seq: k.seq,
+            expired,
+        }
+    }
+}
+
+/// What [`exit_claim_gone`] did.
+#[derive(Debug)]
+enum ClaimGone {
+    /// Nothing: no entry, or the half is not that connection's (its
+    /// teardown took it, or a newer connection holds it).
+    Nothing,
+    /// Detached, and its id out of the device's set; the record's detach and
+    /// the timer follow.
+    Detached { seq: i64, by: i64, resume_by: i64 },
+    /// Taken out for today's path; the record's end follows unless
+    /// `expired`.
+    Taken {
+        seq: i64,
+        expired: bool,
+        kept: Box<Kept>,
+    },
+}
+
+/// An exit's claim whose connection `conn` has closed since the claim put
+/// the half on it and back in the device's set: under the entry's guard,
+/// the half is detached compare-and-set on `conn` ([`exit_gone`]), and its id
+/// leaves the device's set; with no window, the entry is taken out,
+/// compare-and-set on `conn` too. Nothing when the half is not `conn`'s.
+/// Never awaits.
+fn exit_claim_gone(
+    kept: &dashmap::DashMap<ObjectId, Kept>,
+    by_target: &dashmap::DashMap<ObjectId, HashSet<ObjectId>>,
+    session_id: ObjectId,
+    conn: &str,
+    now: i64,
+    window: u32,
+    ended: bool,
+) -> ClaimGone {
+    let (seq, expired) = {
+        let Some(mut k) = kept.get_mut(&session_id) else {
+            return ClaimGone::Nothing;
+        };
+        if !k.live || k.exit.conn.as_deref() != Some(conn) {
+            return ClaimGone::Nothing;
+        }
+        match exit_gone(&mut k, now, window, ended) {
+            ExitGone::Detached { seq, by, resume_by } => {
+                unindex_session_target(by_target, k.exit.agent_id, session_id);
+                return ClaimGone::Detached { seq, by, resume_by };
+            }
+            ExitGone::Today { seq, expired } => (seq, expired),
+        }
+    };
+    match kept.remove_if(&session_id, |_, k| k.exit.conn.as_deref() == Some(conn)) {
+        Some((_, k)) => ClaimGone::Taken {
+            seq,
+            expired,
+            kept: Box::new(k),
+        },
+        None => ClaimGone::Nothing,
+    }
+}
+
+/// An exit's claim whose connection had closed when the claim's rebuild put
+/// the half on it: what that connection's teardown does for a half it
+/// holds, from [`exit_claim_gone`]'s decision. A detached half's record
+/// detach is spawned and its timer armed. A half taken out for today's path
+/// ends at once: its record fenced (`drop` or `removed`), then what the pod
+/// holds of it, as an end the server decides ([`finish_entry`]).
+fn exit_conn_gone(state: &NetworkState, who: &Claimant, session_id: ObjectId) {
+    let now = now_ms();
+    let conn = who.conn_id.as_str();
+    let ended = who.ended.get();
+    match exit_claim_gone(
+        &state.tunnel_kept,
+        &state.tunnel_sessions_by_target_agent,
+        session_id,
+        conn,
+        now,
+        who.window.get(),
+        ended,
+    ) {
+        ClaimGone::Nothing => {}
+        ClaimGone::Detached { seq, by, resume_by } => {
+            info!(session = %session_id, resume_by_ms = resume_by, "tunnel session kept: its exit's control socket dropped during its claim");
+            spawn_detach(
+                state,
+                session_id,
+                HalfKey::Exit,
+                seq,
+                conn.to_string(),
+                now,
+                by,
+            );
+            arm_timer(state, session_id, seq, resume_by);
+        }
+        ClaimGone::Taken { seq, expired, kept } => {
+            if !expired {
+                spawn_end(
+                    state,
+                    session_id,
+                    Fence::Decided {
+                        seq,
+                        half: Some((HalfKey::Exit, conn.to_string())),
+                    },
+                    Some(CloseReason::ServerTerminated),
+                    if ended {
+                        TunnelEndSource::Removed
+                    } else {
+                        TunnelEndSource::Drop
+                    },
+                );
+            }
+            finish_entry(state, session_id, *kept, false);
+        }
     }
 }
 
@@ -1080,14 +1224,53 @@ pub fn hold_forward(
 /// The `PeerClose` audit of a kept session that ended while its client half
 /// was away.
 fn spawn_close_audit(state: &NetworkState, session_id: ObjectId, k: &Kept) {
-    let event = TunnelAuditEvent {
+    spawn_audit(
+        state,
+        peer_close_event(
+            k.tenant_id,
+            session_id,
+            k.client.agent_id,
+            k.exit.agent_id,
+            k.owner_user_id,
+            k.client_version.clone(),
+            k.client_os,
+        ),
+    );
+}
+
+/// The `PeerClose` audit of a claimed client half that no connection's map
+/// holds, named as a closing connection's teardown names a session in its
+/// map: the claimant as the opener, its owner, version and OS.
+fn peer_close(row: &TunnelSessionRecord, who: &Claimant) -> TunnelAuditEvent {
+    peer_close_event(
+        row.tenant_id,
+        row.id,
+        who.agent_id,
+        row.exit.agent_id,
+        who.owner_user_id,
+        who.version.clone(),
+        who.os,
+    )
+}
+
+/// A device-opened session's `PeerClose` audit event.
+fn peer_close_event(
+    tenant_id: ObjectId,
+    session_id: ObjectId,
+    origin_agent_id: ObjectId,
+    agent_id: ObjectId,
+    user_id: ObjectId,
+    client_version: String,
+    client_os: OsKind,
+) -> TunnelAuditEvent {
+    TunnelAuditEvent {
         id: None,
-        tenant_id: k.tenant_id,
+        tenant_id,
         tunnel_session_id: session_id,
         tunnel_client_id: None,
-        origin_agent_id: Some(k.client.agent_id),
-        agent_id: k.exit.agent_id,
-        user_id: k.owner_user_id,
+        origin_agent_id: Some(origin_agent_id),
+        agent_id,
+        user_id,
         at: DateTime::now(),
         kind: TunnelAuditKind::PeerClose,
         flow_id: None,
@@ -1100,10 +1283,14 @@ fn spawn_close_audit(state: &NetworkState, session_id: ObjectId, k: &Kept) {
         relay: RelayMode::Direct,
         client_src_ip: None,
         agent_src_port: None,
-        client_version: k.client_version.clone(),
-        client_os: k.client_os,
+        client_version,
+        client_os,
         reason: None,
-    };
+    }
+}
+
+/// Append an audit event from a spawned task: a teardown never waits on it.
+fn spawn_audit(state: &NetworkState, event: TunnelAuditEvent) {
     let state = state.clone();
     tokio::spawn(async move {
         let _ = state.tunnel_audit.append(&event).await;
@@ -1241,7 +1428,9 @@ fn adopt(state: &NetworkState, session_id: ObjectId, seq: i64, resume_by_ms: Opt
 }
 
 /// The most forward requests a kept session holds while its exit is away;
-/// past it a request is answered as an absent device is.
+/// past it a request goes on as today: it is relayed when the exit device
+/// has a connection, which does not hold the session's half, and answered as
+/// an absent device is when it has none.
 pub const MAX_HELD: usize = 64;
 
 /// The forward requests a kept session holds while its exit is away, in the
@@ -1260,8 +1449,8 @@ impl<T> Default for HeldRequests<T> {
 }
 
 impl<T> HeldRequests<T> {
-    /// Hold `req`, sent on `conn`. Past [`MAX_HELD`] it comes back, to be
-    /// answered as today.
+    /// Hold `req`, sent on `conn`. Past [`MAX_HELD`] it comes back, and goes
+    /// on as today.
     pub fn hold(&mut self, conn: &str, req: T) -> Result<(), T> {
         if self.queue.len() >= MAX_HELD {
             return Err(req);
@@ -1453,44 +1642,31 @@ pub async fn run_sweep(state: &NetworkState) -> usize {
 /// Network's lifecycle `hello`, before the read loop: answer each of the
 /// hello's tunnel claims exactly once (R2), then the registration read.
 ///
-/// At window 0 each claim is refused at once, with nothing read. With a
-/// window, the first `MAX_TUNNEL_CLAIMS` are decided from their records (the
-/// rest are refused at once), at most [`CLAIMS_AT_ONCE`] at a time, under one
+/// The hello's claims are its first `MAX_TUNNEL_CLAIMS` ids, each once
+/// (fleet's `tunnel_claims`); the ids past them are treated as absent, with
+/// no answer, and the registration read ends their records. At window 0
+/// each claim is refused at once, with nothing read. With a window, each is
+/// decided from its record, at most [`CLAIMS_AT_ONCE`] at a time, under one
 /// [`CLAIM_DEADLINE`]. A decision only reads, so a claim not decided by then
 /// is refused with nothing written. A claim decided to resume, or to end its
 /// record, goes on in a task of its own that the deadline never cuts short,
 /// and that task answers it; the hello waits for those tasks up to
 /// [`ANSWER_GRACE`] past the deadline, so the device's next frames meet its
-/// sessions decided. Every answer is an awaited send into the connection's
-/// queue, bounded by the same time, with no guard held.
+/// sessions decided. Each answer waits for room in the socket's own queue,
+/// with no guard held ([`Claimant::answer`]): it is counted lost only when
+/// the socket's writer has made no room for it by the same time.
 pub(crate) async fn answer_claims(state: &NetworkState, ctx: &AgentCtx, sessions: &ClientSessions) {
     let who = Claimant::of(ctx, sessions);
     let window = who.window.get();
     let decide_by = tokio::time::Instant::now() + CLAIM_DEADLINE;
     let answer_by = decide_by + ANSWER_GRACE;
     let claims = &ctx.tunnel.claims;
-    let cap = claims
+    let read = &claims[..claims
         .len()
-        .min(roomler_ai_mod_fleet::resume_scope::MAX_TUNNEL_CLAIMS);
-    let (read, rest) = claims.split_at(cap);
+        .min(roomler_ai_mod_fleet::resume_scope::MAX_TUNNEL_CLAIMS)];
     let mut lost = 0;
-    for claim in rest {
-        if !who
-            .answer(refusal(claim.session_id, claim.role), answer_by)
-            .await
-        {
-            lost += 1;
-        }
-    }
     if window == 0 {
-        for claim in read {
-            if !who
-                .answer(refusal(claim.session_id, claim.role), answer_by)
-                .await
-            {
-                lost += 1;
-            }
-        }
+        lost += refuse_each(&who, read, answer_by).await;
         if !claims.is_empty() {
             info!(agent = %ctx.agent_id, claims = claims.len(), lost, "tunnel claims refused: no tunnel window");
         }
@@ -1542,14 +1718,7 @@ pub(crate) async fn answer_claims(state: &NetworkState, ctx: &AgentCtx, sessions
             late += 1;
             refused.push(*claim);
         }
-        for claim in &refused {
-            if !who
-                .answer(refusal(claim.session_id, claim.role), answer_by)
-                .await
-            {
-                lost += 1;
-            }
-        }
+        lost += refuse_each(&who, &refused, answer_by).await;
         let _ = tokio::time::timeout_at(answer_by, futures::future::join_all(tasks)).await;
         info!(
             agent = %ctx.agent_id, claims = claims.len(), resumed, ended,
@@ -1558,9 +1727,21 @@ pub(crate) async fn answer_claims(state: &NetworkState, ctx: &AgentCtx, sessions
         );
     }
     if let Some(before) = ctx.tunnel.registered_at {
-        let claimed = claims.iter().map(|c| c.session_id).collect();
+        let claimed = read.iter().map(|c| c.session_id).collect();
         spawn_registration_read(state, &who, before, claimed);
     }
+}
+
+/// Refuse each of `claims`, in order, each answer waiting for room in the
+/// socket's queue until `by`: how many were not queued by then.
+async fn refuse_each(who: &Claimant, claims: &[KeptTunnel], by: tokio::time::Instant) -> usize {
+    let mut lost = 0;
+    for claim in claims {
+        if !who.answer(refusal(claim.session_id, claim.role), by).await {
+            lost += 1;
+        }
+    }
+    lost
 }
 
 /// The claiming connection, owned, for the tasks its claims spawn.
@@ -1568,8 +1749,11 @@ pub(crate) async fn answer_claims(state: &NetworkState, ctx: &AgentCtx, sessions
 struct Claimant {
     agent_id: ObjectId,
     tenant_id: ObjectId,
+    owner_user_id: ObjectId,
     conn_id: String,
     tx: mpsc::Sender<ServerMsg>,
+    /// The socket's own queue, which the claims' answers wait for room in.
+    socket: SocketQueue,
     /// The same connection's queue as the server's other parts reach it, as
     /// the hello's originator holds it: a claimed client half's reply path.
     queue: OriginQueue,
@@ -1585,8 +1769,10 @@ impl Claimant {
         Self {
             agent_id: ctx.agent_id,
             tenant_id: ctx.tenant_id,
+            owner_user_id: ctx.owner_user_id,
             conn_id: ctx.conn_id.clone(),
             tx: ctx.tx.clone(),
+            socket: ctx.socket.clone(),
             queue: OriginQueue::device_origin(ctx.agent_id, ctx.tx.clone()),
             window: ctx.tunnel.window.clone(),
             ended: ctx.server_ended.clone(),
@@ -1596,15 +1782,16 @@ impl Claimant {
         }
     }
 
-    /// Queue `msg` on the claiming connection by `by`: an awaited send with
-    /// no guard held, so an answer waits for room in the connection's queue
-    /// instead of being dropped. A queue that does not drain by then belongs
-    /// to a connection that is not writing, and the answer is counted as
-    /// lost. Whether it was queued.
+    /// Queue `msg` in the claiming socket's own queue by `by`, with no guard
+    /// held. It waits for room there, where a message the server's other
+    /// parts send would be dropped while the queue is full, so the answers
+    /// to a hello's claims are written in order as the writer drains them.
+    /// An answer is lost only when the writer has made no room for it by
+    /// `by`, or the connection has ended. Whether it was queued.
     async fn answer(&self, msg: ServerMsg, by: tokio::time::Instant) -> bool {
         matches!(
-            tokio::time::timeout_at(by, self.tx.send(msg)).await,
-            Ok(Ok(()))
+            tokio::time::timeout_at(by, self.socket.send_when_room(&msg)).await,
+            Ok(true)
         )
     }
 }
@@ -1892,13 +2079,16 @@ async fn commit_and_rebuild(
 
 /// A claimed client half whose connection closed before the session reached
 /// that connection's map: what the connection's own teardown does for a
-/// session in its map, which it never saw.
+/// session in its map, which it never saw, its `PeerClose` audit included.
+/// The session reached no map that teardown reads ([`ClientSessions::adopt`]),
+/// so the audit is written here, once.
 fn claimed_conn_gone(state: &NetworkState, who: &Claimant, row: &TunnelSessionRecord) {
     let sid = row.id;
     let teardown = client_teardown(state, who.window.get(), who.ended.get(), &who.conn_id, sid);
     if teardown != Teardown::Today {
         return;
     }
+    spawn_audit(state, peer_close(row, who));
     state
         .tunnel_clients_by_session
         .remove_if(&sid, |_, queue| queue.same_channel(&who.tx));
@@ -1921,7 +2111,12 @@ fn claimed_conn_gone(state: &NetworkState, who: &Claimant, row: &TunnelSessionRe
 /// connection's map, the directory record, the timer while the session waits,
 /// the answer, and the release of the held requests once the exit is back.
 /// `committed` is the number the commit wrote, whether it made the session
-/// whole, and when.
+/// whole, and when. A commit that made the session whole here, whose entry
+/// has gone since, ends the session instead ([`whole_claim_lost`]). An exit
+/// half whose connection is no longer open once the half is back in the
+/// device's set is detached as that connection's teardown detaches it
+/// ([`exit_conn_gone`]), and its held requests go through the forward path
+/// again.
 async fn rebuild(
     state: &NetworkState,
     who: &Claimant,
@@ -1936,71 +2131,84 @@ async fn rebuild(
     let now = at.timestamp_millis();
     let is_client = claim.role == KeptRole::Client;
     let window_ms = i64::from(who.window.get()) * 1000;
-    let (older, released, wait, whole_both, held_seq) = {
-        let mut k = state
-            .tunnel_kept
-            .entry(sid)
-            .or_insert_with(|| Kept::from_row(row, opener));
-        k.live = true;
-        let older = if is_client {
-            k.client.conn.replace(who.conn_id.clone())
-        } else {
-            k.exit.conn.replace(who.conn_id.clone())
-        };
-        k.seq = k.seq.max(seq);
-        if is_client {
-            // What an older connection of the opener asked for goes with it,
-            // as at its detach; the device asks again on this one.
-            if let Some(old) = older.as_deref().filter(|o| *o != who.conn_id) {
-                k.held.drop_conn(old);
+    let entry = claimed_entry(&state.tunnel_kept, sid, committed_whole, || {
+        Kept::from_row(row, opener)
+    });
+    let rebuilt = match entry {
+        None => None,
+        Some(mut k) => {
+            k.live = true;
+            let older = if is_client {
+                k.client.conn.replace(who.conn_id.clone())
+            } else {
+                k.exit.conn.replace(who.conn_id.clone())
+            };
+            k.seq = k.seq.max(seq);
+            if is_client {
+                // What an older connection of the opener asked for goes with it,
+                // as at its detach; the device asks again on this one.
+                if let Some(old) = older.as_deref().filter(|o| *o != who.conn_id) {
+                    k.held.drop_conn(old);
+                }
+                reply_path_insert(state, sid, who.queue.for_session(sid));
+                state
+                    .tunnel_sessions_by_origin_agent
+                    .entry(k.client.agent_id)
+                    .or_default()
+                    .insert(sid);
+                k.client_window = who.window.clone();
+                k.client_ended = who.ended.clone();
+                k.client_version = who.version.clone();
+                k.client_os = who.os;
+            } else {
+                // The claimed exit half is indexed again, as at the open, before
+                // its answer is queued.
+                state
+                    .tunnel_sessions_by_target_agent
+                    .entry(k.exit.agent_id)
+                    .or_default()
+                    .insert(sid);
             }
-            reply_path_insert(state, sid, who.queue.for_session(sid));
-            state
-                .tunnel_sessions_by_origin_agent
-                .entry(k.client.agent_id)
-                .or_default()
-                .insert(sid);
-            k.client_window = who.window.clone();
-            k.client_ended = who.ended.clone();
-            k.client_version = who.version.clone();
-            k.client_os = who.os;
-        } else {
-            // The claimed exit half is indexed again, as at the open, before
-            // its answer is queued.
-            state
-                .tunnel_sessions_by_target_agent
-                .entry(k.exit.agent_id)
-                .or_default()
-                .insert(sid);
+            let whole = k.client.conn.is_some() && k.exit.conn.is_some();
+            let wait = if whole {
+                k.resume_by_ms = None;
+                k.whole_until_ms = now + TunnelSessionRecord::WHOLE_RETENTION_MS;
+                None
+            } else {
+                let by = [
+                    k.resume_by_ms,
+                    row.resume_by.map(|d| d.timestamp_millis()),
+                    Some(now + window_ms),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(now + window_ms);
+                k.resume_by_ms = Some(by);
+                Some(by)
+            };
+            // The exit is back: what the session held goes to it.
+            let released = if is_client { Vec::new() } else { k.held.take() };
+            let whole_both = whole.then(|| {
+                (
+                    k.client.conn.clone().unwrap_or_default(),
+                    k.exit.conn.clone().unwrap_or_default(),
+                )
+            });
+            Some((older, released, wait, whole_both, k.seq))
         }
-        let whole = k.client.conn.is_some() && k.exit.conn.is_some();
-        let wait = if whole {
-            k.resume_by_ms = None;
-            k.whole_until_ms = now + TunnelSessionRecord::WHOLE_RETENTION_MS;
-            None
-        } else {
-            let by = [
-                k.resume_by_ms,
-                row.resume_by.map(|d| d.timestamp_millis()),
-                Some(now + window_ms),
-            ]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(now + window_ms);
-            k.resume_by_ms = Some(by);
-            Some(by)
-        };
-        // The exit is back: what the session held goes to it.
-        let released = if is_client { Vec::new() } else { k.held.take() };
-        let whole_both = whole.then(|| {
-            (
-                k.client.conn.clone().unwrap_or_default(),
-                k.exit.conn.clone().unwrap_or_default(),
-            )
-        });
-        (older, released, wait, whole_both, k.seq)
     };
+    let Some((older, released, wait, whole_both, held_seq)) = rebuilt else {
+        whole_claim_lost(state, who, claim, row, seq, answer_by).await;
+        return;
+    };
+    // An exit half's connection is read once the half is back in the
+    // device's set, with no guard held.
+    if !is_client && !who.sessions.holds(&who.conn_id) {
+        exit_conn_gone(state, who, sid);
+        spawn_replay(state, released);
+        return;
+    }
     if is_client {
         let session =
             TunnelSession::kept(sid, row.exit.agent_id, row.tenant_id, row.transport.clone());
@@ -2041,6 +2249,80 @@ async fn rebuild(
         .await;
     info!(session = %sid, role = ?claim.role, attach_seq = held_seq, whole = wait.is_none(), queued, "tunnel session resumed by its claim");
     spawn_replay(state, released);
+}
+
+/// The entry a claim's rebuild works on, under its guard: the pod's, or one
+/// `make` makes from the record when the pod holds none. `None` when the
+/// commit made the session whole here (`committed_whole`) and the entry has
+/// gone since: the map is left as it is.
+fn claimed_entry(
+    kept: &dashmap::DashMap<ObjectId, Kept>,
+    session_id: ObjectId,
+    committed_whole: bool,
+    make: impl FnOnce() -> Kept,
+) -> Option<dashmap::mapref::one::RefMut<'_, ObjectId, Kept>> {
+    use dashmap::mapref::entry::Entry;
+    match kept.entry(session_id) {
+        Entry::Occupied(e) => Some(e.into_ref()),
+        Entry::Vacant(e) if !committed_whole => Some(e.insert(make())),
+        Entry::Vacant(_) => None,
+    }
+}
+
+/// A claim whose commit made the session whole here, and whose entry went
+/// before its rebuild: the record ends at the committed number (`claim`),
+/// and both halves are told, whatever the write says, as at `resume_by`: an
+/// exit claimant's client through its reply path, a client claimant's exit
+/// asked to close its connection; then the claimant hears its refusal. A
+/// client claimant's half is in no connection's map, so the close's audit is
+/// written here when this end matched.
+async fn whole_claim_lost(
+    state: &NetworkState,
+    who: &Claimant,
+    claim: KeptTunnel,
+    row: &TunnelSessionRecord,
+    seq: i64,
+    answer_by: tokio::time::Instant,
+) {
+    let sid = claim.session_id;
+    let reason = word(CloseReason::ServerTerminated);
+    let matched = match state
+        .tunnel_sessions
+        .end(
+            sid,
+            EndFence::Decided { seq, half: None },
+            Some(&reason),
+            TunnelEndSource::Claim,
+            DateTime::now(),
+        )
+        .await
+    {
+        Ok(matched) => matched,
+        Err(e) => {
+            warn!(session = %sid, %e, "tunnel claim: the record's end not recorded");
+            false
+        }
+    };
+    if claim.role == KeptRole::Client {
+        unindex_session_target(
+            &state.tunnel_sessions_by_target_agent,
+            row.exit.agent_id,
+            sid,
+        );
+        let _ = state
+            .fleet
+            .rc_hub
+            .send_to_agent(row.exit.agent_id, exit_end_terminate(sid));
+        if matched {
+            spawn_audit(state, peer_close(row, who));
+        }
+    } else {
+        reply_path_push(state, sid, client_terminate(sid));
+    }
+    info!(session = %sid, role = ?claim.role, attach_seq = seq, matched, "tunnel claim: the session's entry went after its commit; ended");
+    let _ = who
+        .answer(refusal(sid, claim.role), answer_deadline(answer_by))
+        .await;
 }
 
 /// O2 — a claim that finds the session's other half attached on another pod:
@@ -2830,5 +3112,315 @@ mod tests {
             },
             "the half is away"
         );
+    }
+
+    /// A connection's context as the agent socket builds it, its socket's
+    /// queue `socket` and the Hub's channel `tx`.
+    fn ctx(tx: mpsc::Sender<ServerMsg>, socket: &roomler_core::ws::writer::WsSender) -> AgentCtx {
+        AgentCtx {
+            conn_id: "conn-1".into(),
+            agent_id: ObjectId::new(),
+            tenant_id: ObjectId::new(),
+            owner_user_id: ObjectId::new(),
+            agent_version: "0.4.243".into(),
+            os: OsKind::Linux,
+            dialed_tid: None,
+            conn_established_ms: 0,
+            generation: 0,
+            tx,
+            socket: SocketQueue::new(socket),
+            resume: roomler_core::AgentResume::default(),
+            tunnel: roomler_core::TunnelResume::default(),
+            server_ended: ServerEnded::default(),
+        }
+    }
+
+    /// C1 — a hello whose answers outnumber what the socket's queue holds,
+    /// on the agent socket's own chain: the Hub's channel and its pump, the
+    /// queue that drops, its one writer. The writer's sink takes a frame only
+    /// as the device reads one, so the queue fills behind it. Each answer
+    /// waits for the writer; every one is written, in the hello's order, and
+    /// none is lost.
+    #[tokio::test]
+    async fn a_hellos_answers_wait_for_the_socket_and_every_one_is_written_in_order() {
+        use roomler_core::ws::writer::{SendDeadline, WsSender, write_side};
+        /// The socket's queue, in messages.
+        const QUEUE: usize = 4;
+        /// Past the queue, the frame the writer holds and the sink's one.
+        const CLAIMS: usize = 3 * QUEUE + 8;
+        /// The Hub's channel to a device (fleet's `SERVER_TX_CAPACITY`).
+        const HUB_CHANNEL: usize = 64;
+        const HOUR: Duration = Duration::from_secs(3600);
+        const READ_WITHIN: Duration = Duration::from_secs(10);
+
+        let (sender, queue) = WsSender::dropping(QUEUE, 1 << 20);
+        let (sink, mut device) = futures::channel::mpsc::channel::<axum::extract::ws::Message>(0);
+        let writer = tokio::spawn(write_side(sink, queue, None, SendDeadline::fixed(HOUR)));
+        let (tx, rx) = mpsc::channel(HUB_CHANNEL);
+        let ctx = ctx(tx, &sender);
+        let pump = tokio::spawn(roomler_ai_mod_fleet::socket::pump_server_messages(
+            rx,
+            sender.clone(),
+            ctx.agent_id,
+        ));
+        let who = Claimant::of(&ctx, &ClientSessions::none());
+        let claims: Vec<KeptTunnel> = (0..CLAIMS)
+            .map(|_| KeptTunnel {
+                session_id: ObjectId::new(),
+                role: KeptRole::Exit,
+            })
+            .collect();
+        let answering = tokio::spawn({
+            let claims = claims.clone();
+            async move { refuse_each(&who, &claims, tokio::time::Instant::now() + HOUR).await }
+        });
+
+        for (n, claim) in claims.iter().enumerate() {
+            let frame = tokio::time::timeout(READ_WITHIN, device.next())
+                .await
+                .unwrap_or_else(|_| panic!("answer {n} of {CLAIMS} is written"))
+                .expect("the writer runs");
+            let axum::extract::ws::Message::Text(text) = frame else {
+                panic!("answer {n} is a text frame: {frame:?}");
+            };
+            let msg: ServerMsg = serde_json::from_str(&text).expect("a server message");
+            assert_eq!(
+                fields(msg),
+                (claim.session_id, CloseReason::ServerTerminated, true),
+                "answer {n}, in the hello's order"
+            );
+        }
+        let lost = tokio::time::timeout(READ_WITHIN, answering)
+            .await
+            .expect("the answers end once written")
+            .unwrap();
+        assert_eq!(lost, 0, "no answer is lost");
+        pump.abort();
+        writer.abort();
+    }
+
+    /// P1 — an exit's claim puts its half on the claiming connection and back
+    /// in the device's set, and only then reads whether that connection is
+    /// still open; one that has closed has its half detached compare-and-set
+    /// on it. Wherever the connection's teardown runs against those steps,
+    /// the half ends detached once, its id out of the device's set and the
+    /// set's other id kept.
+    #[test]
+    fn an_exit_claim_on_a_connection_that_closes_is_detached_once_wherever_its_teardown_runs() {
+        type Map = dashmap::DashMap<ObjectId, Kept>;
+        type Set = dashmap::DashMap<ObjectId, HashSet<ObjectId>>;
+        const CONN: &str = "conn-1";
+        const NOW: i64 = 1_000_000;
+        const WINDOW: u32 = 60;
+
+        /// The connection's teardown on the maps, as `on_exit_teardown` runs
+        /// it: the device's set out, each id decided under its guard, the ids
+        /// that stay put back. Whether it detached `sid`.
+        fn teardown(kept: &Map, by_target: &Set, exit: ObjectId, sid: ObjectId) -> bool {
+            let Some((_, ids)) = by_target.remove(&exit) else {
+                return false;
+            };
+            let (mut back, mut detached) = (HashSet::new(), false);
+            for id in ids {
+                let Some(mut k) = kept.get_mut(&id) else {
+                    back.insert(id);
+                    continue;
+                };
+                match k.exit.conn.as_deref() {
+                    Some(CONN) => match exit_gone(&mut k, NOW, WINDOW, false) {
+                        ExitGone::Detached { .. } => detached |= id == sid,
+                        ExitGone::Today { .. } => {
+                            back.insert(id);
+                        }
+                    },
+                    Some(_) => {
+                        back.insert(id);
+                    }
+                    None => {}
+                }
+            }
+            if !back.is_empty() {
+                by_target.entry(exit).or_default().extend(back);
+            }
+            detached
+        }
+        /// The claim's rebuild of its exit half, under the entry's guard.
+        fn rebuild(kept: &Map, by_target: &Set, exit: ObjectId, sid: ObjectId) {
+            let mut k = kept.get_mut(&sid).expect("the pod's entry");
+            k.exit.conn = Some(CONN.into());
+            by_target.entry(exit).or_default().insert(sid);
+        }
+        /// The claim's read of its connection after the rebuild. Whether it
+        /// detached the half.
+        fn read(kept: &Map, by_target: &Set, sid: ObjectId, open: bool) -> bool {
+            !open
+                && matches!(
+                    exit_claim_gone(kept, by_target, sid, CONN, NOW, WINDOW, false),
+                    ClaimGone::Detached { .. }
+                )
+        }
+
+        for place in [
+            "before the rebuild",
+            "between the rebuild and its read",
+            "after its read",
+        ] {
+            let (kept, by_target) = (Map::new(), Set::new());
+            let (sid, other) = (ObjectId::new(), ObjectId::new());
+            let claimed = entry(Some("client-conn"), None, true, 4);
+            let exit = claimed.exit.agent_id;
+            kept.insert(sid, claimed);
+            let mut attached = entry(Some("client-2"), Some("conn-2"), true, 1);
+            attached.exit.agent_id = exit;
+            kept.insert(other, attached);
+            by_target.entry(exit).or_default().insert(other);
+
+            let detached = match place {
+                "before the rebuild" => {
+                    let t = teardown(&kept, &by_target, exit, sid);
+                    rebuild(&kept, &by_target, exit, sid);
+                    [t, read(&kept, &by_target, sid, false)]
+                }
+                "between the rebuild and its read" => {
+                    rebuild(&kept, &by_target, exit, sid);
+                    let t = teardown(&kept, &by_target, exit, sid);
+                    [t, read(&kept, &by_target, sid, false)]
+                }
+                _ => {
+                    rebuild(&kept, &by_target, exit, sid);
+                    let r = read(&kept, &by_target, sid, true);
+                    [r, teardown(&kept, &by_target, exit, sid)]
+                }
+            };
+            assert_eq!(
+                detached.iter().filter(|d| **d).count(),
+                1,
+                "{place}: the half is detached once"
+            );
+            let k = kept.get(&sid).expect("kept for its window");
+            assert_eq!(k.exit.conn, None, "{place}: the half is away");
+            assert_eq!(
+                k.resume_by_ms,
+                Some(NOW + i64::from(WINDOW) * 1000),
+                "{place}: it waits out the window"
+            );
+            drop(k);
+            let set = by_target.get(&exit).expect("the device's set");
+            assert!(!set.contains(&sid), "{place}: its id is out of the set");
+            assert!(set.contains(&other), "{place}: the set's other id is kept");
+        }
+    }
+
+    /// P1 — the claim's detach is compare-and-set on the claiming connection:
+    /// a half a newer connection holds, or one already away, is left as it
+    /// is; one on the connection detaches for the window, by the sooner of
+    /// its `resume_by` and the window's end, and its id leaves the device's
+    /// set; with no window, with the server's end, or past the record's
+    /// retention, the entry is taken out.
+    #[test]
+    fn an_exit_claims_detach_is_compare_and_set_on_its_connection() {
+        const NOW: i64 = 1_000_000;
+        let gone = |k: Kept, window: u32, ended: bool| {
+            let (kept, by_target) = (dashmap::DashMap::new(), dashmap::DashMap::new());
+            let (sid, exit) = (ObjectId::new(), k.exit.agent_id);
+            kept.insert(sid, k);
+            by_target
+                .entry(exit)
+                .or_insert_with(HashSet::new)
+                .insert(sid);
+            let done = exit_claim_gone(&kept, &by_target, sid, "conn-1", NOW, window, ended);
+            let indexed = by_target.get(&exit).is_some_and(|s| s.contains(&sid));
+            let conn = kept.get(&sid).map(|k| k.exit.conn.clone());
+            (done, conn, indexed)
+        };
+
+        let mut waiting = entry(None, Some("conn-1"), true, 3);
+        waiting.resume_by_ms = Some(NOW + 5_000);
+        let (done, conn, indexed) = gone(waiting, 60, false);
+        assert!(
+            matches!(
+                done,
+                ClaimGone::Detached { seq: 3, by, resume_by }
+                    if by == NOW + 60_000 && resume_by == NOW + 5_000
+            ),
+            "detached by the sooner bound: {done:?}"
+        );
+        assert_eq!(conn, Some(None), "the half is away");
+        assert!(!indexed, "its id is out of the device's set");
+
+        let (done, conn, indexed) = gone(entry(Some("c"), Some("conn-2"), true, 3), 60, false);
+        assert!(
+            matches!(done, ClaimGone::Nothing),
+            "a newer connection's: {done:?}"
+        );
+        assert_eq!(conn, Some(Some("conn-2".into())), "left on it");
+        assert!(indexed, "and in the set");
+
+        let (done, conn, _) = gone(entry(Some("c"), None, true, 3), 60, false);
+        assert!(matches!(done, ClaimGone::Nothing), "already away: {done:?}");
+        assert_eq!(conn, Some(None));
+
+        let (done, conn, _) = gone(entry(Some("c"), Some("conn-1"), false, 3), 60, false);
+        assert!(matches!(done, ClaimGone::Nothing), "not kept: {done:?}");
+        assert_eq!(conn, Some(Some("conn-1".into())));
+
+        for (window, ended, why) in [(0, false, "no window"), (60, true, "the server's end")] {
+            let (done, conn, _) = gone(entry(Some("c"), Some("conn-1"), true, 3), window, ended);
+            assert!(
+                matches!(
+                    done,
+                    ClaimGone::Taken {
+                        seq: 3,
+                        expired: false,
+                        ..
+                    }
+                ),
+                "{why}: taken out, {done:?}"
+            );
+            assert_eq!(conn, None, "{why}: the entry is gone");
+        }
+        let mut retained = entry(Some("c"), Some("conn-1"), true, 3);
+        retained.whole_until_ms = NOW;
+        let (done, conn, _) = gone(retained, 60, false);
+        assert!(
+            matches!(
+                done,
+                ClaimGone::Taken {
+                    seq: 3,
+                    expired: true,
+                    ..
+                }
+            ),
+            "past the retention: {done:?}"
+        );
+        assert_eq!(conn, None);
+    }
+
+    /// P2 — a claim's rebuild works on the pod's entry, or on one made from
+    /// the record when the pod holds none; after a commit that made the
+    /// session whole here, an entry that has gone is not made again from the
+    /// record, and the map is left as it is.
+    #[test]
+    fn a_whole_claims_rebuild_never_makes_a_gone_entry_from_the_record() {
+        let kept = dashmap::DashMap::new();
+        let sid = ObjectId::new();
+        kept.insert(sid, entry(Some("client-conn"), None, true, 4));
+        for whole in [false, true] {
+            let conn = claimed_entry(&kept, sid, whole, || panic!("the pod's entry is used"))
+                .map(|k| k.client.conn.clone());
+            assert_eq!(
+                conn,
+                Some(Some("client-conn".into())),
+                "the pod's entry (whole: {whole})"
+            );
+        }
+        kept.clear();
+        let made = claimed_entry(&kept, sid, false, || entry(None, None, true, 5)).map(|k| k.seq);
+        assert_eq!(made, Some(5), "none here, not whole: made from the record");
+        assert!(kept.contains_key(&sid));
+        kept.clear();
+        let made = claimed_entry(&kept, sid, true, || entry(None, None, true, 5)).map(|k| k.seq);
+        assert_eq!(made, None, "gone after a whole commit: not made again");
+        assert!(!kept.contains_key(&sid), "and the map is left as it is");
     }
 }

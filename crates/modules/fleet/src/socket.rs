@@ -314,6 +314,10 @@ pub async fn handle_agent_socket(
         conn_established_ms,
         generation,
         tx: registered_tx.clone(),
+        // FR-158 P2b — the writer's queue, for an answer that waits for room.
+        // It does not hold the queue open; a wait in progress does, until its
+        // message is queued.
+        socket: roomler_core::SocketQueue::new(&sender),
         resume: roomler_core::AgentResume {
             window_secs: resume_window.unwrap_or(0),
             claims: resume_claims,

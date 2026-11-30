@@ -451,18 +451,22 @@ pub fn windows_for(i: WindowInputs, covered: bool) -> (Option<u32>, Option<u32>)
     )
 }
 
-/// FR-158 P2 — the most tunnel claims of one hello whose records are read;
-/// the rest are refused at once (a device keeps far fewer).
+/// FR-158 P2 — a hello's tunnel claims are its first 256 ids of
+/// `kept_tunnels`. The ids past them are treated as absent: they get no
+/// answer, so the work per hello stays bounded (as FR-138 leaves the ids past
+/// its `MAX_KEPT_READ` unread), and the hello's registration read ends their
+/// records as it ends any record the hello did not claim.
 pub const MAX_TUNNEL_CLAIMS: usize = 256;
 
-/// FR-158 P2 — a hello's `kept_tunnels` as its claims: each session once (the
-/// first naming wins), in the hello's order. The network module reads the
-/// first [`MAX_TUNNEL_CLAIMS`] and refuses the rest.
+/// FR-158 P2 — a hello's `kept_tunnels` as its claims: its first
+/// [`MAX_TUNNEL_CLAIMS`] ids, each session once (the first naming wins), in
+/// the hello's order.
 pub fn tunnel_claims(
     kept: Vec<roomler_ai_remote_control::signaling::KeptTunnel>,
 ) -> Vec<roomler_ai_remote_control::signaling::KeptTunnel> {
     let mut seen = std::collections::HashSet::new();
     kept.into_iter()
+        .take(MAX_TUNNEL_CLAIMS)
         .filter(|k| seen.insert(k.session_id))
         .collect()
 }
@@ -503,6 +507,28 @@ pub fn window_for(setting: u64, advertised: bool, covered: bool) -> Option<u32> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FR-158 P2b — a hello's tunnel claims are its first 256 ids, each
+    /// once, in its order: the ids past them are not claims at all.
+    #[test]
+    fn a_hellos_tunnel_claims_are_its_first_256_ids_each_once() {
+        use roomler_ai_remote_control::signaling::{KeptRole, KeptTunnel};
+        let kept = |sid| KeptTunnel {
+            session_id: sid,
+            role: KeptRole::Exit,
+        };
+        let sids: Vec<ObjectId> = (0..300).map(|_| ObjectId::new()).collect();
+        let mut hello: Vec<KeptTunnel> = sids.iter().copied().map(kept).collect();
+        hello.insert(1, kept(sids[0]));
+        let claims = tunnel_claims(hello);
+        assert_eq!(
+            claims.iter().map(|k| k.session_id).collect::<Vec<_>>(),
+            sids[..MAX_TUNNEL_CLAIMS - 1].to_vec(),
+            "the first 256 ids, the repeated one once, in the hello's order"
+        );
+        let all: Vec<KeptTunnel> = sids[..10].iter().copied().map(kept).collect();
+        assert_eq!(tunnel_claims(all).len(), 10, "fewer than the cap: all");
+    }
 
     /// The three gates, each alone enough to announce nothing.
     #[test]

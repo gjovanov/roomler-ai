@@ -33,7 +33,8 @@ use roomler_ai_mod_remote::RemoteState;
 use roomler_ai_remote_control::models::{EndReason, OsKind, RemoteSession};
 use roomler_ai_remote_control::signaling::ServerMsg;
 use roomler_core::cluster::session_slots::SlotScope;
-use roomler_core::{AgentCtx, AgentResume};
+use roomler_core::ws::writer::WsSender;
+use roomler_core::{AgentCtx, AgentResume, SocketQueue};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -107,6 +108,8 @@ pub(crate) fn claiming_connection(
         conn_established_ms: now_ms(),
         generation: 0,
         tx: reg.tx.clone(),
+        // No socket: nothing here waits for its queue.
+        socket: SocketQueue::new(&WsSender::dropping(1, 1).0),
         resume: AgentResume {
             window_secs: window,
             claims: reg.claims.clone(),

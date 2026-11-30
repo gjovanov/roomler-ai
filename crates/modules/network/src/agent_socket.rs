@@ -65,9 +65,10 @@ pub(crate) struct ClientSessions(Arc<DashMap<String, Arc<Mutex<NetConn>>>>);
 impl ClientSessions {
     /// The claimed client half's `session` goes into `conn`'s map, out of the
     /// map of `from` (the connection on this pod that held the half until the
-    /// claim, if any). `false` when `conn` has closed: its teardown took its
-    /// map out before the session was in it, so the caller ends what that
-    /// teardown would have. No map guard is held across the awaits (R4).
+    /// claim, if any). `false` when `conn` has closed: the session is put in
+    /// no map, so that connection's teardown never sees it, and the caller
+    /// ends what that teardown would have. No map guard is held across the
+    /// awaits (R4).
     pub(crate) async fn adopt(
         &self,
         conn: &str,
@@ -84,15 +85,32 @@ impl ClientSessions {
         let Some(mine) = self.0.get(conn).map(|e| e.value().clone()) else {
             return false;
         };
-        mine.lock().await.sessions.insert(sid, session);
-        // A teardown that took the connection out meanwhile may have taken
-        // its map before the insert: then the session is in a map nobody
-        // reads. One that took it after the insert sees the session itself,
-        // and the caller's end then finds the half no longer this
-        // connection's.
-        self.0
+        let mut map = mine.lock().await;
+        // Under the connection's lock: a teardown takes the connection out
+        // first and its map under this lock after, so a connection still
+        // here now has a teardown that sees the session, and one gone has a
+        // teardown that never does.
+        if !self
+            .0
             .get(conn)
             .is_some_and(|e| Arc::ptr_eq(e.value(), &mine))
+        {
+            return false;
+        }
+        map.sessions.insert(sid, session);
+        true
+    }
+
+    /// Whether `conn` is still open on this pod: its teardown takes it out
+    /// of these maps first.
+    pub(crate) fn holds(&self, conn: &str) -> bool {
+        self.0.contains_key(conn)
+    }
+
+    /// No connection at all (the unit cells').
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self(Arc::new(DashMap::new()))
     }
 }
 
