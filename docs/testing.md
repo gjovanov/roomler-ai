@@ -451,7 +451,6 @@ It runs on Linux CI and in no plain run on Windows:
 | tunnel-core: `overlay::direct`'s `os_src_ip_for_returns_a_source_on_a_routable_dst`, `overlay::runtime`'s `lan_egress_socket_gate_off_then_on_selects_socket`, `transport::quic`'s `host_candidates_are_dialable_or_empty` | their subject asks the OS for a route's source address with a `connect()` on a socket bound to `0.0.0.0` (`os_src_ip_for`, `host_candidates`) |
 | tunnel-core: `overlay::netcheck`'s `relay_band_probe_round_trips_via_the_allocation`, `overlay::relay_link`'s `single_relay_dialer_tracks_without_request_and_builds_raw_to_anchor_r` | their subject is the single-relay dialer's bind, a fresh socket on `0.0.0.0`, and the dialer reads its source as `os_src_ip_for` does |
 | tunnel-core: `transport::quic`'s `quic_from_socket_loopback_roundtrips` | it gathers host candidates (`host_candidates` above), and quinn-udp probes GSO on the sockets it is handed, on `[::]:0` |
-| tunnel-core: `transport::relay`'s `webrtc_peers_relay_through_self_hosted_turn` | webrtc-ice binds its TURN client socket on `0.0.0.0`, whatever the filter (#4549). Its peers are confined, so it opens no mDNS socket |
 | vendored webrtc: `test_ice_gather_mdns_candidate_gathering` | its subject is mDNS, on port 5353 |
 
 One tunnel-core cell is ignored on Windows for a reason other than a bind. `overlay::runtime`'s

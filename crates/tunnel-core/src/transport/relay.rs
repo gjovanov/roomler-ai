@@ -1576,15 +1576,11 @@ mod turn_tests {
     /// A loopback relay address stands in for the agent's overlay IP (routing
     /// to the overlay IP is proven separately by the netstack UDP mesh).
     ///
-    /// Both peers are confined to loopback, which turns their mDNS sockets
-    /// off (#4500). The TURN client socket stays where webrtc-ice binds it,
-    /// on 0.0.0.0, so this cell does not run on Windows until #4549 binds it
-    /// under the confinement.
+    /// Both peers are confined to loopback (#4500): no mDNS socket, and since
+    /// #4549 their TURN client sockets bind 127.0.0.1, where the server is.
+    /// The server listens and relays on 127.0.0.1 too, so the cell binds
+    /// loopback only and runs on Windows.
     #[tokio::test(flavor = "multi_thread")]
-    #[cfg_attr(
-        windows,
-        ignore = "its TURN client socket, which webrtc-ice binds on 0.0.0.0, raises a firewall prompt on Windows (#4500, #4549)"
-    )]
     async fn webrtc_peers_relay_through_self_hosted_turn() {
         use tokio::sync::mpsc;
         use webrtc::api::APIBuilder;
