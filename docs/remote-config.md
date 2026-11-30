@@ -171,6 +171,14 @@ and the UI must show "device too old" rather than a spinner.
 `main.rs` records that a non-elevated `config::save` fails ACCESS_DENIED — which
 is satisfied because the daemon is SYSTEM/root.
 
+On a one-row Mac, root's daemon takes the one-row lock before this save (FR-155
+P3b, `agents/roomlerd/src/signaling.rs:4347-4431`). While a conversion or a
+`--revert` holds it, a push that needs no write to the file is answered at once;
+one that needs a write writes nothing and is not answered yet: the newest such
+push is kept, then written and answered on its connection once the lock is free,
+and an older one never is. A daemon that stops or reconnects first drops the
+kept push, and the server pushes again at the next connect, as on every connect.
+
 **Restart, staggered 0–120 s.** `config_surface`'s own doc says every key but the
 two live gate-4 flags (§7b) is read at daemon startup, so the surface is
 `restart_required = true` for everything else — and since FR-84 D2 each
@@ -211,7 +219,7 @@ found the file matching and answered `noop`. A report is last-write-wins, so any
 reconnect turned the row to `applied` while the daemon still ran the old value,
 and a pod roll did that to every such device at once. The server cannot tell a
 reconnect from a restart, so the device does it: the daemon records what it started
-on (`running_on`, `agents/roomlerd/src/remote_config.rs:360`), and a key the pushed
+on (`running_on`, `agents/roomlerd/src/remote_config.rs:386`), and a key the pushed
 document manages stays in `needs_restart` until this process runs it. A reconnect
 still writes nothing to disk. A local edit waiting on a restart is left out,
 because this report is about the push. A save back to the value this process runs
@@ -258,7 +266,7 @@ dropped: a body naming one is refused with a 403 and audited as `device_owned_ke
 refusal is a courtesy to the admin who asked. What stops a compromised server is the
 device, whose frame type drops the key whatever a frame carries
 (`a_pushed_external_key_never_reaches_the_device`,
-`agents/roomlerd/src/remote_config.rs:976`).
+`agents/roomlerd/src/remote_config.rs:1086`).
 
 **A non-security key on the same surface (FR-77 P3).** `encoder_cells_deny`
 — the cell matrix's denylist, comma-separated `name:chroma` entries or `none`
@@ -310,7 +318,7 @@ reported as applied. Both ends read the word with one function
 (`parse_pushed_tribool`, `crates/remote_control/src/models.rs:3337`), and a test
 holds it to what `roomler config set` reads. A word that reaches a device anyway,
 from some other server, leaves its key as it is, logged, and never fails the
-keys beside it (`agents/roomlerd/src/remote_config.rs:614`).
+keys beside it (`agents/roomlerd/src/remote_config.rs:685`).
 
 ⚠️ **Not managed is not a revert.** A device keeps what it was pushed last, so
 an `off` is undone by pushing the default, and only then stopping management:
@@ -328,7 +336,7 @@ on the terms of the two other denylists. It needs `MANAGE_AGENTS` alone, because
 it only ever *removes* a GPU form a device would otherwise open. It reports
 `needs_restart`, because the probe reads it once per process and the encoders
 read it through the config fallbacks
-(`agents/roomlerd/src/remote_config.rs:628`). The server passes it on unread
+(`agents/roomlerd/src/remote_config.rs:699`). The server passes it on unread
 (`crates/modules/fleet/src/remote_config.rs:356`): an entry the gate cannot read
 denies nothing, because `gpu_hint::is_denied` matches only an exact `name:gpu`.
 It exists so that a GPU-input cell can be turned off from the server before any
@@ -383,9 +391,9 @@ nothing, and still sits in its file for the release that knows it.
 
 It is **live**, unlike the four before it. Its one read site is each session's
 open (`RemoteConfigServices::media_paths_with`,
-`agents/roomlerd/src/remote_config.rs:306`), so a push applies from the device's
+`agents/roomlerd/src/remote_config.rs:332`), so a push applies from the device's
 next session with no restart, and the device reports it under `live`, never
-`needs_restart` (`agents/roomlerd/src/remote_config.rs:655`). A session never
+`needs_restart` (`agents/roomlerd/src/remote_config.rs:726`). A session never
 changes path mid-flight.
 
 | pushed `rc_media_legacy` | what the device's key becomes |
@@ -404,7 +412,7 @@ opt-in's bargain (§2), and it is why the owner's lasting remedy is the opt-in.
 which a push to the root's row never reaches. So the daemon sends its entries
 along with each session (`SessionParams::media_legacy`,
 `agents/roomlerd/src/delegate.rs:774`, from `media_legacy_for_delegate`,
-`agents/roomlerd/src/remote_config.rs:338`). The worker adds them to its own
+`agents/roomlerd/src/remote_config.rs:364`). The worker adds them to its own
 before it decides the session's paths. Adding legacy entries can only send a path
 back, so this never turns code on, and a daemon older than the field sends
 nothing.
@@ -595,7 +603,7 @@ flowchart TD
 
 **A second caller: the daemon itself (FR-96 P2b, 2026-10-13).** A per-user Linux
 daemon whose binary was replaced restarts through the same door once nothing it
-serves would be cut (`RestartHandle::arm_from_within`, `localapi_state.rs:371-430`).
+serves would be cut (`RestartHandle::arm_from_within`, `localapi_state.rs:378-437`).
 It runs the same supervisor proof, record and systemd read-back, but not
 `local_restart_enabled`, because no local client is asking. It is not a server
 lever: what sets it off is a file replaced ON the device, by the root update
@@ -698,7 +706,7 @@ which the daemon still refuses on the same terms as a local request.
    in [desktop-companion.md](desktop-companion.md) §5) — and a daemon older
    than design A, which still refuses the listing, gets the administrator's
    path in place of rows (`root_daemon_only`,
-   `agents/roomler-desktop/src/commands.rs:1301`). Whether the person at the
+   `agents/roomler-desktop/src/commands.rs:1303`). Whether the person at the
    seat may switch gate 4 on a root-mode install — Windows' pipe lets every
    interactive user — is the policy call still open on #2871.
 
