@@ -157,6 +157,37 @@ is the exact property this pillar exists to provide.
 `grant_id`. **An empty activity result is not evidence of inactivity** — the
 device-owned `ssh_activity_log` defaults to off.
 
+**The socket budget** (`docs/real-time.md`, "The sockets an identity holds on a pod";
+FR-162) — a pod counts every socket by identity. At `act` it ends a device's oldest
+control socket that has said no hello, once the device holds more of them than its
+number. The newest is never refused and never the one ended, and the key is the
+identity, never the address: a whole office reconnects from one address after a roll.
+⚠️ **A device's socket turns to working when its hello is READ**, in the one step
+`Permit::working()` takes under the table's lock, **before anything registers**. After
+the registration, a socket the budget had ended could first replace the device's live
+connection in the Hub.
+⚠️ **The budget's end is heard at every wait between a device's refusal check and its
+hello**: the upgrade's database write (`unless_budget_ended`) and the hello wait. A new
+wait there that does not hear it holds an ended socket open for as long as the wait
+takes, and a slow database is when a daemon gives an attempt up and dials again. The
+write itself is never dropped half done: it goes on to its answer on its own task. Only
+the hello wait ENDS a socket on the budget's word (`hello_under_budget`): it reads a
+hello that has already arrived first, so a socket ended with its hello read is counted.
+The row's read that decides a refusal comes first and does NOT hear the budget's end:
+the typed goodbye is what stops a refused device's dialing.
+⚠️ **A socket the budget ended is DROPPED, and NOTHING is written to it**: no close
+frame, and no typed `rc:goodbye`. A daemon reads a close frame as a CLEAN end: its
+backoff goes back to 1 s and it dials again with no wait, so a device whose sockets a
+pod keeps ending would dial that pod without a pause. A dropped connection is a failed
+attempt to a daemon of every version, and its reconnect ladder paces the next dial (a
+wait of 1 s or more, doubling to 60 s). A goodbye is wrong for a second reason: every
+one a daemon knows ends its sessions' peers, two of the three make it exit, and one of
+a new kind is a frame an older daemon cannot decode.
+⚠️ **`ended_then_worked` is a sign, not a measure**: it holds attempts given up after
+their hello was sent, and it does not hold a hello still on its way. The gate for
+turning a number on is `would_end_then_worked` at `shadow`, which counts a marked
+socket whose hello is read at any later time.
+
 **Fleet RPC** (`docs/fleet-rpc.md`) — `roomler exec` over the agent's **existing
 control WS**, deliberately not the overlay: the diagnostics this exists for are most
 needed when the mesh is broken. Four independent default-deny gates, the last of

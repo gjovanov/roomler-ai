@@ -826,6 +826,17 @@ sockets, and what the socket budget did or, at `shadow`, would have done (`hour_
 `scripts/socket-budget-read.cjs` reads a window of those records and folds it into what a
 role's number is chosen from.
 
+⚠️ **A read that spans the roll to a build with FR-162 P1 holds two measures of a device's
+sockets with no work yet, and the record does not say which.** Before P1 such a socket waited
+until it had registered. From P1 on it waits until its hello is read, so the same traffic
+reads lower peaks, and a number chosen from the earlier hours is the larger one: the careful
+side. The count of marked sockets that went on to carry work is not the same on both sides
+either. From P1 on it also holds one whose registration was then refused, and it does not
+hold one marked while it registered, which is at work by then. So the two kinds of hours are
+read apart. The measure changes at the roll's hour, and a pod's line says how many processes
+it had: read the hours before the roll and those after it in two reads (`SOCKETS_SINCE`,
+`SOCKETS_UNTIL`). The roll's own hour holds both measures, so it belongs in neither read.
+
 ```bash
 scripts/prod-mongo-read.sh --mars --yes scripts/socket-budget-read.cjs | grep -o 'OUT .*'                        # the last 7 days
 scripts/prod-mongo-read.sh --mars --yes --env SOCKETS_HOURS=1 scripts/socket-budget-read.cjs | grep -o 'OUT .*'    # and one line per hour, pod and role

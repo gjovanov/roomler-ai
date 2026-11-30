@@ -252,7 +252,7 @@ mod tests {
             .filter_map(|_| budget.admit(Role::Device, device, Policy::waiting_at_most(4)))
             .collect();
         // The oldest was marked at the fifth, and then carries work.
-        held[0].working();
+        assert!(held[0].working());
         let hour = budget.take_hour(HOUR_MS);
         let (_, document) = hour_document(&pod(), Level::Shadow, &hour);
 

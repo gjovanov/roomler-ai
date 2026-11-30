@@ -1,7 +1,9 @@
 # FR-162: An identity holds a bounded number of sockets on a pod, and its newest one is always let in
 
 **Issue:** [#4686](https://github.com/gjovanov/roomler-ai/issues/4686) · **Status:** P0 is built and on master (2026-11-29,
-#4693), at level `shadow`: it counts, and ends no socket. No budget acts on a role before that role's counts are read.
+#4693), at level `shadow`: it counts, and ends no socket. P1 is built (2026-11-30): a build can run at `act`, where a
+device's oldest waiting socket over its number is ended. Production stays at `shadow` until AC1's day is read. No budget
+acts on a role before that role's counts are read.
 **Builds on:** [FR-69](FR-69-modular-monolith.md) (one mechanism in the core, a policy with each role's owner)
 **Related:** [FR-22](FR-22-time-to-first-frame.md) Part 5 (a daemon's second socket at a network change),
 [FR-138](FR-138-the-session-outlives-its-control-socket.md) (what a device's hello claims back),
@@ -87,8 +89,8 @@ an identity to that identity's sockets on this pod.
   a pod before.
 - **A permit carries a signal.** The table raises it to end that socket, and the socket's task selects on it where it
   waits.
-- **A permit is `waiting` or `working`.** A device's permit turns `working` when its hello registers. The budget
-  never ends a `working` socket.
+- **A permit is `waiting` or `working`.** A device's permit turns `working` when its hello is read (P0 turned it
+  once the hello had registered). The budget never ends a `working` socket.
 
 Each role's owner gives the mechanism its policy: what counts, how many, and what a socket does when its signal is
 raised. The core decides none of that.
@@ -105,10 +107,12 @@ new one is let in.
 - **The replacement of FR-22 Part 5** is a waiting socket for the probe's 10 s at most. The budget's floor leaves
   room for it beside the reconnects that can overlap it. If it is ended all the same, the hand-over's hello fails and
   the daemon reconnects as it does today.
-- **How it is told.** A WebSocket close with a reason of its own, beside the one in
-  `crates/remote_control/src/ws_close.rs`, so the server's count of how sockets ended tells it apart
-  ([real-time.md](../real-time.md#how-an-agent-socket-ended-3517)). No new `rc:goodbye` reason: a daemon of any
-  version reads the close as one failed attempt.
+- **How it is told.** The socket is dropped, and nothing is written to it: no close frame, and no new `rc:goodbye`
+  reason. A daemon of every version reads a dropped connection as a failed attempt, and its reconnect ladder paces
+  the next dial. The server's count of how sockets ended tells it apart by its cause, `budget`
+  ([real-time.md](../real-time.md#how-an-agent-socket-ended-3517)). This spec first named a close frame with a
+  reason of its own. P1's second review read the daemon and found that it takes a close frame for a clean end and
+  dials again with no wait, so the frame was taken out before P1 merged (What P1 built, below).
 
 **A person, a tunnel client, the relay.** P2 and P3 decide, with P0's numbers. One rule is fixed now: a socket the
 budget ends is told why with a close its client does not dial again on by itself. Without that rule two tabs over a
@@ -188,6 +192,68 @@ names each item and its file, and the line numbers are in the docs that follow t
   (`the_reader_reads_the_record_the_pod_writes`). A number is read from `shadow` hours: at `act` the budget ends
   the socket over the number, so a peak there says nothing about a larger number.
 
+### What P1 built
+
+As above, this section names each item and its file, and the line numbers are in
+[real-time.md](../real-time.md#the-sockets-an-identity-holds-on-a-pod-fr-162).
+
+- **The build's ceiling is `act`** (`from_setting`, read in `crates/api/src/state.rs`). A device's waiting socket
+  now hears its end and closes, so a level of `act` records no socket as ended that nothing closes. The other roles
+  have no number yet, and at `act` they are counted as before.
+- **A device's socket stops waiting when its hello is read, where P0 turned it once it had registered.** The hello
+  wait calls `Permit::working` there (`hello_under_budget`, `crates/modules/fleet/src/socket.rs`), before anything
+  registers. At `shadow` this is the one thing P1 moves: `would_end_then_worked` counts a marked socket whose hello
+  was read.
+- **A socket is ended or it carries work, and never both.** `Permit::working` decides in one step under the
+  table's lock (`crates/core/src/ws/budget.rs`): a socket the budget ended first hears `false`, registers nothing
+  and closes. So no connection the Hub holds is one the budget ended, and every socket the table counts as ended
+  does close. The hello wait hears the end beside its read.
+- **The end is heard at every wait between the refusal check and the hello.** Before the hello wait that is the
+  upgrade's write of the credential's expiry (`stamp_unless_budget_ended` over `unless_budget_ended`,
+  `crates/modules/fleet/src/socket.rs`). The upgrade's task waits there for as long as the database takes, and a
+  slow database is when a daemon gives an attempt up and dials again. For a socket the budget ended that wait is
+  over at once, and the socket's own task then hears the end in its hello wait. No other place ends a socket on the
+  budget's word, and a hello that has reached it is counted there. The write is not cut off: it goes on to its
+  answer on a task of its own, because a write dropped in the middle costs the pool its connection. A new wait there
+  needs the same.
+- **`ended_then_worked` counts an ended socket whose hello had already arrived.** The hello wait looks for the
+  hello first, so that hello is read. The socket is counted, and it is dropped all the same. The count is a sign and
+  no measure. It holds an attempt its daemon gave up after its hello was sent: a daemon gives a connection up after
+  80 s with nothing received, and a pod that reads slowly reads the hello later than that. It does not hold a hello
+  that was still on its way when the socket ended. So it is not `would_end_then_worked` under another name. That
+  one counts, at `shadow`, a marked socket whose hello is read at any later time, and it is the gate for turning a
+  number on (AC1). At `act` the first thing to read is `ended` itself, against the `shadow` hours of the same fleet.
+- **A socket whose hello is read is at work from there, also while its registration waits on the database.** The
+  budget does not take it back, so a live daemon is never cut during a slow registration.
+- **A socket the budget ended is dropped, and nothing is written to it.** No close frame, and no typed goodbye. A
+  daemon that still holds such a socket reads a lost connection. Every version counts that as a failed attempt and
+  answers by its reconnect ladder: a wait of 1 s or more that doubles up to 60 s, until a connection lasts 30 s
+  (`ladder_after_drop`, `agents/roomlerd/src/signaling.rs`). So a device whose sockets a pod keeps ending dials that
+  pod more and more slowly, and no daemon changes. A close frame would undo that: a daemon reads one as a clean
+  end, sets its wait back to 1 s and dials again at once. A typed goodbye is wrong for another reason: every one a
+  daemon knows ends its sessions' peers, and one of a new kind is a frame an older daemon cannot decode. Both ways a
+  daemon's connection can end keep its sessions.
+- **Which sockets that reaches.** A daemon dials one socket at a time, so the socket it is waiting on is its
+  newest, and the newest is never the one ended. A socket a daemon still holds is ended only where more daemons
+  than the number dial as one device, as copies of one enrolled machine do, while a pod reads their hellos slowly.
+  Those are the daemons the ladder then spaces out.
+- **A device that is refused hears the refusal, whatever the budget did.** A removed or quarantined row gets
+  `rc:goodbye AgentDeleted` and the close frame 4003 from its upgrade, which comes before every wait the budget's
+  end is heard in. The read of the row that decides it does not hear the budget's end, by design: that goodbye is
+  what stops the device's dialing.
+- **Hours a build before P1 recorded measure `waiting` differently, and the record does not say which.** There a
+  device's socket waited until it had registered. From P1 on it waits until its hello is read, so the same traffic
+  reads lower peaks, and a number taken from the earlier hours is the larger one: the careful side.
+  `would_end_then_worked` is not the same count on both sides either. From P1 on it also holds a marked socket
+  whose registration is then refused, and it does not hold a socket marked while it registered, which is at work
+  by then. So the two kinds of hours are read apart: the measure changes at the roll's hour, and a read can be made
+  on each side of it
+  ([production-mongo-reads.md](../production-mongo-reads.md#11-the-socket-hours-what-each-identity-held)).
+- **The socket's own line is at debug** (`cause=budget`, `crates/modules/fleet/src/socket_end.rs`). The table's
+  line, at a device's 1st, 2nd, 4th, 8th… time in an hour, is the one that says it.
+- **Production's level is not P1's to change.** A build that can act runs at the setting, and the setting stays
+  `shadow` until AC1's day is read and D1 gives the number.
+
 ### What must not break
 
 | Case | Why it holds |
@@ -217,8 +283,8 @@ names each item and its file, and the line numbers are in the docs that follow t
   `working` one never is. At `shadow` nothing is signalled and the line says what would have been. At `off` no permit
   exists.
 - **Through the real server, in the integration lane.** A device identity opens one socket more than its budget and
-  says no hello. The oldest is closed with the reason, the newest stays, and a hello on the newest registers. RED
-  before P1: every one of them stays.
+  says no hello. The oldest is dropped, the newest stays, and a hello on the newest registers. RED before P1: every
+  one of them stays.
 - **In the lab.** One lab device identity holds eight sockets with no hello for under two minutes, on the lab server
   only, and the lab pod's snapshot counts them. RED before P1: eight of eight are held. GREEN at `act`: the budget at
   most. This cell never runs against production.
