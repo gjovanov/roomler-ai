@@ -317,6 +317,18 @@ impl Device {
     /// The device, with its config's `control_ws_handover` key at `handover`
     /// when one is given.
     async fn start_with(handover: Option<&str>) -> (Self, Plane) {
+        Self::start_on(handover, crate::credential_rotation::Rekey::inert()).await
+    }
+
+    /// The device, its loop carrying `rekey` (FR-155 P3-2's re-key).
+    async fn start_rekeyed(rekey: crate::credential_rotation::Rekey) -> (Self, Plane) {
+        Self::start_on(None, rekey).await
+    }
+
+    async fn start_on(
+        handover: Option<&str>,
+        rekey: crate::credential_rotation::Rekey,
+    ) -> (Self, Plane) {
         let dir = tempfile::tempdir().unwrap();
         let (server, ws, plane) = plane().await;
         let mut cfg = crate::config::test_fixture();
@@ -343,7 +355,8 @@ impl Device {
         let config = cfg.clone();
         let sessions = RcSessionRegistry::new();
         let task = tokio::spawn(crate::signaling::run(
-            crate::signaling::OrgCtx::secondary("acme", crate::token_slot::TokenSlot::new("tok")),
+            crate::signaling::OrgCtx::secondary("acme", crate::token_slot::TokenSlot::new("tok"))
+                .with_rekey(rekey),
             crate::delegate::Delegation::Off,
             cfg,
             crate::encode::EncoderPreference::Software,
@@ -774,6 +787,78 @@ fn a_refused_token_keeps_the_setup_of_a_session_waiting_for_its_offer() {
             Some(NO_COMMON_CODEC),
             "still waiting: its setup was read"
         );
+        let _ = browser.close().await;
+        device.stop().await;
+    });
+}
+
+/// How long the re-key's cell waits for the connection after the re-key's
+/// exit. Step 2 of the re-key polls every 10 s while its entry is pending, and
+/// ends a connection only while no live work is counted, which another test in
+/// the process may hold for a moment.
+const REKEY_PATIENCE: Duration = Duration::from_secs(60);
+
+/// Root's `rekey.json` as the re-key's stand-in reads it: one `pending` entry,
+/// for the device's loop (`acme`).
+fn rekey_pending() -> Vec<u8> {
+    use crate::one_row::{RECORD_FORMAT, RekeyEntry, RekeyRecord, RekeyState};
+    serde_json::to_vec_pretty(&RekeyRecord {
+        v: RECORD_FORMAT,
+        entries: vec![RekeyEntry {
+            label: "acme".into(),
+            server_url: "https://roomler.test".into(),
+            tenant_id: "t1".into(),
+            agent_id: "agent-1".into(),
+            from_gen: 0,
+            state: RekeyState::Pending,
+            rotation_key: None,
+            release: "test".into(),
+            at: "2026-11-29T00:00:00Z".into(),
+        }],
+    })
+    .unwrap()
+}
+
+/// C4 — the re-key's exit (FR-155 P3-2) ends the connection as a lost path
+/// does, and a session still waiting for its offer keeps its setup across it:
+/// the offer on the next connection is built from the request's setup. The
+/// test holds the one-row lock while the request is handled, so the look
+/// before the first connection asks nothing. Once it lets go, step 2's next
+/// poll ends that connection for the re-key, and the look before the next one
+/// finds no enrollment in the device's config file to ask for.
+#[test]
+fn a_rekeys_exit_keeps_the_setup_of_a_session_waiting_for_its_offer() {
+    use crate::credential_rotation::{Rekey, Settings, testing};
+    let probe = crate::encode::caps::loop_fixture();
+    let logs = Logged::start();
+    probe.block_on(async {
+        let records = testing::Records::new(rekey_pending(), testing::Log::default());
+        let lock = records.lock.take().expect("the one-row lock is free");
+        let (device, mut plane) =
+            Device::start_rekeyed(Rekey::new(Settings::default(), Box::new(records))).await;
+        let session = ObjectId::new();
+        let mut first = plane.next().await;
+        asked(&mut first, session).await;
+        drop(lock);
+        let mut next = tokio::time::timeout(REKEY_PATIENCE, plane.conns.recv())
+            .await
+            .expect("the device dials again after the re-key's exit")
+            .expect("the plane is up");
+        let rekeyed = logs.lines_with("re-key: ending this connection");
+        assert_eq!(
+            rekeyed.len(),
+            1,
+            "the connection ended for the re-key: {rekeyed:?}"
+        );
+        let browser = offered(&mut next, session).await;
+        assert_eq!(
+            device.session(session),
+            Some(("Ada".to_string(), grant().wire_names())),
+            "the session's own name and grant"
+        );
+        let built = logs.lines_with(BUILT_FROM_SETUP);
+        assert_eq!(built.len(), 1, "{built:?}");
+        next.send(terminate_line(session)).await;
         let _ = browser.close().await;
         device.stop().await;
     });
