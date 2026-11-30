@@ -89,8 +89,8 @@ an identity to that identity's sockets on this pod.
   a pod before.
 - **A permit carries a signal.** The table raises it to end that socket, and the socket's task selects on it where it
   waits.
-- **A permit is `waiting` or `working`.** A device's permit turns `working` when its hello registers. The budget
-  never ends a `working` socket.
+- **A permit is `waiting` or `working`.** A device's permit turns `working` when its hello is read (P0 turned it
+  once the hello had registered). The budget never ends a `working` socket.
 
 Each role's owner gives the mechanism its policy: what counts, how many, and what a socket does when its signal is
 raised. The core decides none of that.
@@ -206,12 +206,39 @@ As above, this section names each item and its file, and the line numbers are in
   table's lock (`crates/core/src/ws/budget.rs`): a socket the budget ended first hears `false`, registers nothing
   and closes. So no connection the Hub holds is one the budget ended, and every socket the table counts as ended
   does close. The hello wait hears the end beside its read.
-- **`ended_then_worked` is `would_end_then_worked` at `act`:** a socket whose hello had arrived when the budget had
-  ended it. It closes all the same, and the count should read 0.
+- **The end is heard at every wait between the refusal check and the hello.** Before the hello wait that is the
+  upgrade's write of the credential's expiry (`stamp_or_budget_end` over `budget_ended_during`,
+  `crates/modules/fleet/src/socket.rs`). The upgrade's task waits there for as long as the database takes, and a
+  slow database is when a daemon gives an attempt up and dials again. A socket the budget ended closes without that
+  wait. The write is not cut off: it goes on to its answer on a task of its own, because a write dropped in the
+  middle costs the pool its connection. A new wait there needs the same.
+- **`ended_then_worked` counts a hello the server read after that socket's end was told.** The hello wait looks for
+  the hello first, so a hello that is there to read when the end is heard is read. The socket is counted, and it
+  closes all the same. The count says the budget ended a socket that had work to carry, which is what a number that
+  is too low does: it is `would_end_then_worked` at `act`. One stray count is the time between a hello's arrival
+  and its read on a busy pod. A count that keeps growing is the number.
+- **A socket whose hello is read is at work from there, also while its registration waits on the database.** The
+  budget does not take it back, so a live daemon is never cut during a slow registration.
 - **A socket the budget ended gets a close frame and no typed goodbye.** The frame is 4029 with the reason
   `socket-budget` (`crates/remote_control/src/ws_close.rs`). A daemon of any version reads a close frame as the
   end of that one connection and dials again, so no daemon changes, and none is told to stop. Every typed goodbye a
-  daemon knows ends its sessions' peers, and a goodbye of a new kind is a frame an older daemon cannot decode.
+  daemon knows ends its sessions' peers, and a goodbye of a new kind is a frame an older daemon cannot decode. No
+  released daemon reads a close frame's code or its reason: they say why to whoever reads a capture.
+- **After its close frame the server reads on, to the peer's close or its end, within the same second** (RFC 6455,
+  7.1.1). A socket dropped with bytes unread is reset where it would have been closed, and a reset can cost the
+  peer the frame. A daemon sends its hello right after its upgrade, so those bytes can be on their way.
+- **A device that is refused hears the refusal, whatever the budget did.** A removed or quarantined row gets
+  `rc:goodbye AgentDeleted` and the close frame 4003 from its upgrade, which comes before every wait the budget's
+  end is heard in. The read of the row that decides it does not hear the budget's end, by design: that goodbye is
+  what stops the device's dialing.
+- **Hours a build before P1 recorded measure `waiting` differently, and the record does not say which.** There a
+  device's socket waited until it had registered. From P1 on it waits until its hello is read, so the same traffic
+  reads lower peaks, and a number taken from the earlier hours is the larger one: the careful side.
+  `would_end_then_worked` is not the same count on both sides either. From P1 on it also holds a marked socket
+  whose registration is then refused, and it does not hold a socket marked while it registered, which is at work
+  by then. So the two kinds of hours are read apart: the measure changes at the roll's hour, and a read can be made
+  on each side of it
+  ([production-mongo-reads.md](../production-mongo-reads.md#11-the-socket-hours-what-each-identity-held)).
 - **The socket's own line is at debug** (`cause=budget`, `crates/modules/fleet/src/socket_end.rs`). The table's
   line, at a device's 1st, 2nd, 4th, 8th… time in an hour, is the one that says it.
 - **Production's level is not P1's to change.** A build that can act runs at the setting, and the setting stays

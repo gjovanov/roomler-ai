@@ -166,10 +166,19 @@ identity, never the address: a whole office reconnects from one address after a 
 `Permit::working()` takes under the table's lock, **before anything registers**. After
 the registration, a socket the budget had ended could first replace the device's live
 connection in the Hub.
+⚠️ **The budget's end is heard at every wait between a device's refusal check and its
+hello**: the upgrade's database write (`budget_ended_during`) and the hello wait. A new
+wait there that does not hear it holds an ended socket open for as long as the wait
+takes, and a slow database is when a daemon gives an attempt up and dials again. The
+write itself is never dropped half done: it goes on to its answer on its own task. The
+row's read that decides a refusal comes first and does NOT hear the budget's end: the
+typed goodbye is what stops a refused device's dialing.
 ⚠️ **A socket the budget ended gets a close frame ALONE** (4029 `socket-budget`), never
 a typed `rc:goodbye`. Every goodbye a daemon knows ends its sessions' peers, two of the
 three make it exit, and a goodbye of a new kind is a frame an older daemon cannot
-decode. A bare close is one failed attempt to a daemon of any version.
+decode. A bare close is one failed attempt to a daemon of any version. After the frame
+the server reads on for the rest of a second: a socket dropped with bytes unread is
+reset, and a reset can cost the peer the frame.
 
 **Fleet RPC** (`docs/fleet-rpc.md`) — `roomler exec` over the agent's **existing
 control WS**, deliberately not the overlay: the diagnostics this exists for are most
