@@ -773,8 +773,8 @@ mod tests {
     /// #1754 — a client that drops its connection and endpoint (a crash,
     /// a `roomler kill` on a CLI too old to send `rc:tunnel.terminate`)
     /// ends the accept loop, and the loop reports the session on the
-    /// reap channel so the signaling loop drops the peer — endpoint socket
-    /// and all. Nothing is reported while the client lives, and
+    /// reap channel, whose arm in the signaling loop takes the peer out of
+    /// its map and ends it. Nothing is reported while the client lives, and
     /// `accept_ended` flips with the report.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_client_that_drops_its_connection_is_reaped() {
