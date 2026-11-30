@@ -251,11 +251,11 @@ shows on the admin row and in `roomler status`, where the probe's reason does.
 | A macOS exit | `true` only when an unscoped v6 default exists, the IPv6 forwarding sysctl took, the loaded anchor carries an `inet6` translation, and IPv4 came up | `served_v6` `pf.rs:167` |
 | Any node with `ROOMLERD_EXIT_V6_STATEMENT=0` | absent | |
 
-The field rides `rc:overlay.join` (`crates/remote_control/src/signaling.rs:1749`),
+The field rides `rc:overlay.join` (`crates/remote_control/src/signaling.rs:1757`),
 is stored on the node's row as sent (`crates/remote_control/src/models.rs:7765`;
 the rehydrate `$unset`s it for a join that states nothing,
 `crates/services/src/dao/overlay_node.rs:388`), and reaches every client in its
-netmap peer (`crates/remote_control/src/signaling.rs:4152`, `to_netmap_peer`
+netmap peer (`crates/remote_control/src/signaling.rs:4170`, `to_netmap_peer`
 `crates/modules/network/src/overlay.rs:3273`). Absent stays absent on every
 hop: never `null`, never read as `false`.
 
@@ -366,8 +366,8 @@ TUN, and the end of a generation that logs it tells the two cases apart:
 
 | Line | Logged by | Means |
 |---|---|---|
-| `overlay: boot reconcile — dropped stale routes left by a previous generation …` | a start (`agents/roomlerd/src/lib.rs:465`) | the process before it never purged them: it crashed, was killed or lost power, or its purge failed |
-| `overlay: exit purge — dropped the overlay's routes from its TUN …` | an exit (`agents/roomlerd/src/lib.rs:422`) | routine: an exit drops the routes it leaves, so none black-holes while no daemon runs |
+| `overlay: boot reconcile — dropped stale routes left by a previous generation …` | a start (`agents/roomlerd/src/lib.rs:468`) | the process before it never purged them: it crashed, was killed or lost power, or its purge failed |
+| `overlay: exit purge — dropped the overlay's routes from its TUN …` | an exit (`agents/roomlerd/src/lib.rs:425`) | routine: an exit drops the routes it leaves, so none black-holes while no daemon runs |
 
 Older agents log the boot line at both ends, so on them an update's own exit
 reads like a stale-route find.
@@ -446,13 +446,13 @@ sequenceDiagram
 
 | Rule | Where | Why |
 |---|---|---|
-| The start waits for the DNS purge for `START_DNS_PURGE_WAIT`, 10 s | `agents/roomlerd/src/lib.rs:432`, `:448`, called at `agents/roomlerd/src/app.rs:4347` | Unloaded, the purge ends in under 2 s. Only a host that cannot run the child reaches the bound |
+| The start waits for the DNS purge for `START_DNS_PURGE_WAIT`, 10 s | `agents/roomlerd/src/lib.rs:435`, `:451`, called at `agents/roomlerd/src/app.rs:4347` | Unloaded, the purge ends in under 2 s. Only a host that cannot run the child reaches the bound |
 | Past the bound the purge still runs to its end | `crates/tunnel-core/src/overlay/dns.rs:889` (`purge_exit_dns_within`), `:1272` (`run_within`) | A stale `.`-root rule outlives a crash and a reboot, and it must still go |
 | Every DNS change waits while a purge is in flight | `crates/tunnel-core/src/overlay/dns.rs:625` (`run_cmd`), `:1314` (`wait_idle`) | A purge that ended after a steer would delete the steer. The wait has no bound on purpose: the steer needs the order, and the change it holds is itself a child the same load would hold |
 | A purge counts in before its thread starts, and out however it ends | `crates/tunnel-core/src/overlay/dns.rs:1256` (`PurgeGate`) | No DNS change slips in between, and a purge that panics holds nothing |
 | With no thread to run it on, the purge runs inline and unbounded, as before | `crates/tunnel-core/src/overlay/dns.rs:1296` | The purge is load-bearing and the bound is not |
 | The purge's child has null stdio | `crates/tunnel-core/src/overlay/dns.rs:835` | A child that outlives its waiter must not hold pipes to it |
-| The route purges stay synchronous | `agents/roomlerd/src/lib.rs:448` | They are typed IP Helper calls, with no child to wait for |
+| The route purges stay synchronous | `agents/roomlerd/src/lib.rs:451` | They are typed IP Helper calls, with no child to wait for |
 
 What the bound leaves as it was:
 
@@ -513,14 +513,14 @@ sequenceDiagram
 
 | Rule | Where | Why |
 |---|---|---|
-| The two watchdog exits wait for the DNS purge for `EXIT_DNS_PURGE_WAIT`, 5 s | `agents/roomlerd/src/lib.rs:484`, `:518`, called at `agents/roomlerd/src/watchdog.rs:749`, `:842` | Unloaded, the purge ends in under 2 s, so an unloaded exit still finishes it |
+| The two watchdog exits wait for the DNS purge for `EXIT_DNS_PURGE_WAIT`, 5 s | `agents/roomlerd/src/lib.rs:487`, `:521`, called at `agents/roomlerd/src/watchdog.rs:749`, `:842` | Unloaded, the purge ends in under 2 s, so an unloaded exit still finishes it |
 | A purge still running at the bound is recorded and left running, never killed | `crates/tunnel-core/src/overlay/dns.rs:923` (`purge_exit_dns_before_exit`), `:1074` (`hand_over`) | If nothing comes back on the host, it still removes the rule |
 | If the record cannot be written, the exit waits with no bound, as before | `crates/tunnel-core/src/overlay/dns.rs:923` | The bound is only safe with the handoff |
 | The record lives below `HKLM\SOFTWARE`, beside the host ledger, never in a file | `crates/tunnel-core/src/overlay/dns.rs:994`, `crates/tunnel-core/src/overlay/host_ledger.rs:405` | Any account may create a file under `%ProgramData%`, and a planted record would hold the SYSTEM daemon's DNS changes for a process of the planter's |
-| A start counts every live entry in flight before its own purge | `crates/tunnel-core/src/overlay/dns.rs:954` (`adopt_handed_over_purges`), called at `agents/roomlerd/src/lib.rs:451` | None of its DNS changes can come before the old purge ends, so the old purge cannot delete a steer the start makes |
+| A start counts every live entry in flight before its own purge | `crates/tunnel-core/src/overlay/dns.rs:954` (`adopt_handed_over_purges`), called at `agents/roomlerd/src/lib.rs:454` | None of its DNS changes can come before the old purge ends, so the old purge cannot delete a steer the start makes |
 | An entry is live only if its pid runs and was created when the entry says | `crates/tunnel-core/src/overlay/dns.rs:1043` (`open_running`) | A pid is reused; an ended process stays openable while a handle to it is held |
 | The live entries stay in the record, the newest 16 | `crates/tunnel-core/src/overlay/dns.rs:954`, `:996` | A second stall before the first purge ends hands both over |
-| `ROOMLERD_EXIT_PURGE_WAIT_S=0` waits with no bound | `agents/roomlerd/src/lib.rs:489` | The kill switch |
+| `ROOMLERD_EXIT_PURGE_WAIT_S=0` waits with no bound | `agents/roomlerd/src/lib.rs:492` | The kill switch |
 
 What it leaves as it was:
 

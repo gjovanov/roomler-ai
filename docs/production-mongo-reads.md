@@ -768,11 +768,11 @@ its queue, is missing altogether. So every count is a floor.
 **Held to the daemon by three tests.** The census finds a line by the start of its message,
 reads a sweep by its fields' names, and tells a wait by design by the `exit` its line names. A
 change in the daemon alone would leave it counting nothing, or counting on the wrong side.
-Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:11635`):
+Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:11817`):
 
 | Test | It fails unless |
 |---|---|
-| `the_census_names_the_exits_whose_sweep_waits_by_design` | the census's waits by design are the exits whose closes `tunnel_sweep_at` (`agents/roomlerd/src/signaling.rs:7201`) does not send off together, and the word of the net's own sweep (`connection_ended`) is none of them |
+| `the_census_names_the_exits_whose_sweep_waits_by_design` | the census's waits by design are the exits whose closes `tunnel_sweep_at` (`agents/roomlerd/src/signaling.rs:7243`) does not send off together, and the word of the net's own sweep (`connection_ended`) is none of them |
 | `the_census_looks_for_lines_the_daemon_writes` | each of its ten phrases starts a message the daemon writes |
 | `the_census_reads_a_sweep_by_the_fields_its_lines_carry` | a sweep that met a slow close writes both of its lines with the reason and the fields the census reads them by, and the net's line carries its two counts |
 
@@ -825,6 +825,17 @@ sockets, and what the socket budget did or, at `shadow`, would have done (`hour_
 `crates/core/src/ws/budget_record.rs:90`). A record holds counts and no identity.
 `scripts/socket-budget-read.cjs` reads a window of those records and folds it into what a
 role's number is chosen from.
+
+⚠️ **A read that spans the roll to a build with FR-162 P1 holds two measures of a device's
+sockets with no work yet, and the record does not say which.** Before P1 such a socket waited
+until it had registered. From P1 on it waits until its hello is read, so the same traffic
+reads lower peaks, and a number chosen from the earlier hours is the larger one: the careful
+side. The count of marked sockets that went on to carry work is not the same on both sides
+either. From P1 on it also holds one whose registration was then refused, and it does not
+hold one marked while it registered, which is at work by then. So the two kinds of hours are
+read apart. The measure changes at the roll's hour, and a pod's line says how many processes
+it had: read the hours before the roll and those after it in two reads (`SOCKETS_SINCE`,
+`SOCKETS_UNTIL`). The roll's own hour holds both measures, so it belongs in neither read.
 
 ```bash
 scripts/prod-mongo-read.sh --mars --yes scripts/socket-budget-read.cjs | grep -o 'OUT .*'                        # the last 7 days

@@ -269,7 +269,7 @@ with every commit would reload every open tab after a server-only promote and re
 chunk with it.
 
 **When the page reads** (`createStaleBuildWatch`, `ui/src/utils/staleBuildWatch.ts:148`):
-at every `/ws` (re)connect, which the shell binds (`AppLayout.vue:776`); every 10 minutes
+at every `/ws` (re)connect, which the shell binds (`AppLayout.vue:792`); every 10 minutes
 while visible, and on becoming visible after that long; and once more 31 s after a first
 mismatch (`armConfirm`, `staleBuildWatch.ts:362`), so the second read does not wait 10
 minutes. A confirming read that teaches nothing (a 5xx mid-roll, a captive portal, a
@@ -306,7 +306,7 @@ ephemeral enrollment key `EnrollKeysSection.vue:179`, each shown once), an uploa
 anywhere on the page (`uploadsInProgress`, `api/client.ts:251`), and a remote session that
 ended within 5 minutes, or whose rating prompt is still up (`RC_ENDED_HOLD_MS`,
 `useRemoteControl.ts:471`). The call page counts as a call whatever the store says
-(`AppLayout.vue:778`): it leaves and rejoins on a pod roll and stays after the call ends, and a
+(`AppLayout.vue:794`): it leaves and rejoins on a pod roll and stays after the call ends, and a
 reload there asks "Reload site?".
 
 A quiet moment is the session or the call ending, the text sent, the dialog closed, a hold
@@ -513,7 +513,7 @@ flowchart TB
 
 A tile shows the picture only. Its `<video>` is always muted (`VideoTile.vue:30`), and so are the mini view's
 remote ones (`MiniConference.vue:43`). The call's sound belongs to **`CallAudio`**, mounted once in the app shell
-(`AppLayout.vue:653`): one hidden `<audio>` per remote stream key that carries audio (`CallAudio.vue:13-21`), for
+(`AppLayout.vue:669`): one hidden `<audio>` per remote stream key that carries audio (`CallAudio.vue:13-21`), for
 as long as the call lasts, whatever the layout renders. So a participant past the tile cap, one hidden by "Hide
 participants without video", and one beyond the mini view's three while the call page is away are all heard.
 
@@ -589,7 +589,7 @@ elements are muted.
 - **API client**: `ui/src/api/client.ts` — token injection + refresh handling.
 - **Dev proxy**: Vite proxies `/api` + `/ws` to `http://localhost:5001`.
 - ⚠️ **The ws store holds ONE handler per frame type** (`onMediaMessage` is a `Map.set`,
-  `stores/ws.ts:434`): a second registration of a type takes the first's frames away. Conference
+  `stores/ws.ts:554`): a second registration of a type takes the first's frames away. Conference
   registers its `media:*` types through it (`stores/conference.ts:146-151`).
 
 ## Conventions
@@ -622,7 +622,7 @@ by their own subject. So every such page, and each dialog it owns, keeps four ru
 | It watches its org from the start | A `watch` with `{ immediate: true }` replaces a one-shot load on mount. A routed view watches its `tenantId` computed, never a `ref` of the route param, which setup reads once (`views/invite/InviteManageView.vue:266` held one). A section watches `() => props.tenantId` | `views/rooms/RoomList.vue:197`, `components/admin/RolesSection.vue:471` |
 | A change closes what was opened under the previous org | An editor, a prompt or a dialog closes, because its save would go to the new org, and a secret minted there goes with its dialog. What names the previous org's rows resets: a device filter, a grid's search and its page. A paging grid fetches again, because nothing fires its `@update:options` on a change of org | `components/admin/EnrollKeysSection.vue:351`, `components/admin/MembersSection.vue:535` |
 | A late answer for the previous org is dropped | A store guards its own rows (next row). A page that keeps rows in its own state notes the org it asked for: its latest load writes its rows, its error and its spinner only while that is still the page's org | `components/admin/ExecAuditSection.vue:228-248` |
-| A store records its org, and a page asks it with an ensure | The store names that ref for its rows (`roomsTenantId`), never `tenantId`: a `${tenantId}` in one of its URLs would read the ref once a parameter is renamed. A fetch for another org drops the rows at once, only the latest fetch writes, and a create or a save answered for another org leaves the list alone (`listIsOf`). A page that only lists, names or picks the rows asks with `ensureRooms`, `ensureAgents`, `ensureTenantMembers`, `ensureRoles` or `ensureTunnelClients`, which fetch unless the store holds this org's rows or is loading them, and fetch again after a failed fetch. `ensureRooms` and `ensureAgents` answer with the fetch in flight, and a fetch that a newer one superseded settles with the newest, so a caller that reads the rows after its await reads this org's newest: the welcome tour counts the devices and the rooms so (`components/layout/AppLayout.vue:1093-1096`), and the remote viewer takes the store's own row of its device (`views/remote/RemoteControl.vue:5365`). A dialog that shows an org switch asks with `ensureOrgExecEnabled`, `ensureOrgSshEnabled` or `ensureExternalAccess` (a single value, below) | `stores/rooms.ts:110`, `:152`, `:159`; `stores/agents.ts:1147`, `:1334`, `:1528`, `:1606`, `:1861`; `stores/role.ts:62`; `stores/tunnelClients.ts:129` |
+| A store records its org, and a page asks it with an ensure | The store names that ref for its rows (`roomsTenantId`), never `tenantId`: a `${tenantId}` in one of its URLs would read the ref once a parameter is renamed. A fetch for another org drops the rows at once, only the latest fetch writes, and a create or a save answered for another org leaves the list alone (`listIsOf`). A page that only lists, names or picks the rows asks with `ensureRooms`, `ensureAgents`, `ensureTenantMembers`, `ensureRoles` or `ensureTunnelClients`, which fetch unless the store holds this org's rows or is loading them, and fetch again after a failed fetch. `ensureRooms` and `ensureAgents` answer with the fetch in flight, and a fetch that a newer one superseded settles with the newest, so a caller that reads the rows after its await reads this org's newest: the welcome tour counts the devices and the rooms so (`components/layout/AppLayout.vue:1109-1112`), and the remote viewer takes the store's own row of its device (`views/remote/RemoteControl.vue:5365`). A dialog that shows an org switch asks with `ensureOrgExecEnabled`, `ensureOrgSshEnabled` or `ensureExternalAccess` (a single value, below) | `stores/rooms.ts:110`, `:152`, `:159`; `stores/agents.ts:1147`, `:1334`, `:1528`, `:1606`, `:1861`; `stores/role.ts:62`; `stores/tunnelClients.ts:129` |
 
 Never gate a fetch on an empty list: a list that holds another org's rows is not empty. The
 stores that record their org: the devices and the org's people (`stores/agents.ts:1091`,
@@ -649,7 +649,7 @@ no org: `Room.tenant_id` (`stores/rooms.ts:11`) is declared and never sent
 
 **The current room is not the room a page shows (#4395).** `current` keeps naming the last
 room opened in a chat after the chat page is left, and the Files page relies on that. The
-unread check asks `shownRoomId` instead (`stores/ws.ts:267`): the room the chat page or the
+unread check asks `shownRoomId` instead (`stores/ws.ts:387`): the room the chat page or the
 call page shows while it is mounted, claimed with `showRoom`, whose release clears it only
 while it is still that page's claim (`stores/rooms.ts:82`, `:234`). So a message for the last
 opened room counts once its page is left, and returning to the chat clears it with
@@ -657,14 +657,14 @@ opened room counts once its page is left, and returning to the chat clears it wi
 its room.
 
 **What the shell reloads on a change of org.** `AppLayout` keeps the tenant store on the
-URL's org (`useRouteTenantSync`, `components/layout/AppLayout.vue:997`). On a change it
-reloads the rooms and their unread counts when the `chat` module is on (`:1016-1023`), and the
-devices when the fleet nav shows (`:1056-1067`). Nothing else: tunnel clients, roles, members,
+URL's org (`useRouteTenantSync`, `components/layout/AppLayout.vue:1013`). On a change it
+reloads the rooms and their unread counts when the `chat` module is on (`:1032-1039`), and the
+devices when the fleet nav shows (`:1072-1083`). Nothing else: tunnel clients, roles, members,
 settings and each section's own rows are the page's to load. The shell's watches run before a
 page's, so a page that asks for the rooms or the devices with an ensure on a change finds the
 shell's fetch in flight and sends no second GET. Its first run still fetches, as the mount
 did (`views/dashboard/TenantDashboard.vue:355-377`). The org switcher (`selectTenant`,
-`components/layout/AppLayout.vue:1142-1150`) sets the tenant store, then pushes
+`components/layout/AppLayout.vue:1158-1166`) sets the tenant store, then pushes
 `/tenant/<id>`. From the org dashboard it reuses the dashboard. From any other page it mounts
 the dashboard fresh, on stores that may still hold the previous org's rows: the reason a page
 asks a store with an ensure.

@@ -351,15 +351,15 @@ sequenceDiagram
 | `store_unavailable` | any other allocation failure: a store fault | transient — a retry may succeed |
 | `unknown` | a reason this build does not know, from a newer server | retrying will not help; an operator has to act |
 
-Only `store_unavailable` is retryable ([`signaling.rs:516`](../crates/remote_control/src/signaling.rs#L516)).
+Only `store_unavailable` is retryable ([`signaling.rs:524`](../crates/remote_control/src/signaling.rs#L524)).
 An unknown reason takes the conservative arm. The device does not retry on its own in
 either case: its signalling loop reconnects on its own ladder, and a retry at the
 refusal would race it.
 
 - **The wire.** `rc:overlay.join_refused { reason, detail }`
-  ([`signaling.rs:3507-3513`](../crates/remote_control/src/signaling.rs#L3507-L3513)) goes only to a
+  ([`signaling.rs:3525-3531`](../crates/remote_control/src/signaling.rs#L3525-L3531)) goes only to a
   node whose join set `supports_join_refusal`
-  ([`signaling.rs:1714`](../crates/remote_control/src/signaling.rs#L1714)). An older node keeps the
+  ([`signaling.rs:1722`](../crates/remote_control/src/signaling.rs#L1722)). An older node keeps the
   old silence, and the server's ERROR line, `alert = "overlay_join_refused"`
   ([`overlay.rs:284-301`](../crates/modules/network/src/overlay.rs#L284-L301)), is then the only
   trace. The frame is a new top-level variant, which an old agent drops as an unknown

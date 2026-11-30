@@ -26,6 +26,12 @@
 //! would have ended and counts it, and counts again if that socket then goes
 //! on to carry work, which is the case a number must not cause.
 //!
+//! At [`Level::Act`] a socket is ended or it carries work, and never both:
+//! [`Permit::working`] is the one step that decides, under the table's lock.
+//! A socket told to end before it takes that step hears `false` there and
+//! closes. It is counted too: its hello had arrived. That count is a sign
+//! and no measure: `docs/real-time.md` says what it holds and what it misses.
+//!
 //! What a socket does when it is told to end ([`Permit::ended`]), which
 //! sockets count as working and how many an identity may hold are its role's
 //! owner's to decide. Nothing here knows what a socket carries.
@@ -170,6 +176,9 @@ struct Slot {
     /// The one `act` would have ended (`shadow`). It stays, and is not
     /// counted against the number again.
     marked: bool,
+    /// Told to end, and its hello had arrived by then: [`Permit::working`]
+    /// answered `false`. Counted once.
+    late: bool,
     end: Arc<End>,
 }
 
@@ -358,6 +367,7 @@ impl SocketBudget {
                 working,
                 ending: false,
                 marked: false,
+                late: false,
                 end: end.clone(),
             });
             let peak = peaks.entry(key).or_default();
@@ -383,6 +393,9 @@ impl SocketBudget {
                         u64::try_from(oldest.since.elapsed().as_millis()).unwrap_or(u64::MAX);
                     if level == Level::Act {
                         oldest.ending = true;
+                        // The flag in the same step, so `is_ended` and the
+                        // table never differ. `raise`, after the lock, wakes.
+                        oldest.end.raised.store(true, Ordering::SeqCst);
                         to_end.push(oldest.end.clone());
                         boot[r].ended += 1;
                         hour[r].ended += 1;
@@ -561,6 +574,8 @@ pub struct Gauges {
     /// Marked at shadow, and then went on to carry work.
     pub would_end_then_worked_total: u64,
     pub ended_total: u64,
+    /// Ended at act, and its hello had arrived by then: the socket closed
+    /// all the same.
     pub ended_then_worked_total: u64,
 }
 
@@ -627,10 +642,21 @@ pub struct Permit {
 }
 
 impl Permit {
-    /// The socket carries work from now on, and the budget never ends it.
-    pub fn working(&self) {
+    /// The socket has work to carry: from here the budget never ends it.
+    ///
+    /// `false` if the budget ended this socket first (`act`). Its end is
+    /// already told, so its task closes it and takes the work up nowhere.
+    /// That socket is counted (`ended_then_worked`): a hello had reached a
+    /// socket the budget ended, from a daemon that may still hold it.
+    ///
+    /// One step under the table's lock, so a socket is ended or at work and
+    /// never both. Without it, a socket told to end between its task's last
+    /// wait and this call would go on working while the table counted it as
+    /// ended.
+    #[must_use = "a socket the budget ended closes: it does not go on to carry work"]
+    pub fn working(&self) -> bool {
         let r = self.role.at();
-        let late = {
+        let (goes_on, late) = {
             let mut table = self.shared.table();
             let Table {
                 held, boot, hour, ..
@@ -639,35 +665,42 @@ impl Permit {
                 .get_mut(&(self.role, self.identity))
                 .and_then(|slots| slots.iter_mut().find(|s| s.id == self.id))
             else {
-                return;
+                return true;
             };
             if slot.working {
-                return;
+                return true;
             }
-            slot.working = true;
-            if slot.marked {
-                boot[r].would_end_then_worked += 1;
-                hour[r].would_end_then_worked += 1;
-                Some((false, hour[r].would_end_then_worked))
-            } else if slot.ending {
+            if slot.ending {
+                if slot.late {
+                    return false;
+                }
+                slot.late = true;
                 boot[r].ended_then_worked += 1;
                 hour[r].ended_then_worked += 1;
-                Some((true, hour[r].ended_then_worked))
+                (false, Some(hour[r].ended_then_worked))
             } else {
-                None
+                slot.working = true;
+                if slot.marked {
+                    boot[r].would_end_then_worked += 1;
+                    hour[r].would_end_then_worked += 1;
+                    (true, Some(hour[r].would_end_then_worked))
+                } else {
+                    (true, None)
+                }
             }
         };
-        if let Some((ended, times)) = late
+        if let Some(times) = late
             && times.is_power_of_two()
         {
             warn!(
                 role = self.role.word(),
                 identity = %self.identity,
-                times_this_hour = times,
-                "socket budget: a socket went on to carry work after the budget {}",
-                if ended { "ended it" } else { "would have ended it at act" }
+                role_times_this_hour = times,
+                "socket budget: a socket had work to carry, and the budget {}",
+                if goes_on { "would have ended it at act" } else { "had ended it" }
             );
         }
+        goes_on
     }
 
     /// Resolves once the budget has ended this socket. The socket's task
@@ -845,17 +878,51 @@ mod tests {
         let id = who();
         let policy = Policy::waiting_at_most(1);
         let first = budget.admit(Role::Device, id, policy).unwrap();
-        first.working();
+        assert!(first.working());
         // Five more, each over the number while the one before it waits.
         let later = let_in(&budget, Role::Device, id, policy, 5);
         assert!(!first.is_ended(), "the working socket stays");
         assert_eq!(ended(&later), [true, true, true, true, false]);
-        // With every other socket working, nothing is left to end.
-        for permit in &later {
-            permit.working();
-        }
-        let newest = budget.admit(Role::Device, id, policy).unwrap();
-        assert!(!newest.is_ended() && !first.is_ended());
+        // The four that were ended take no work up, and the one that waits
+        // does. Nothing is left to end.
+        let went_on: Vec<bool> = later.iter().map(Permit::working).collect();
+        assert_eq!(went_on, [false, false, false, false, true]);
+        // Two more: the first of them waits when the second is let in, so
+        // one socket is over the number. It is that one, and neither of the
+        // two older sockets at work.
+        let newer = let_in(&budget, Role::Device, id, policy, 2);
+        assert_eq!(ended(&newer), [true, false]);
+        assert!(
+            !first.is_ended() && !later[4].is_ended(),
+            "a socket at work is never chosen"
+        );
+    }
+
+    #[test]
+    fn a_socket_is_ended_or_at_work_and_never_both() {
+        let budget = SocketBudget::new(Level::Act);
+        let id = who();
+        let policy = Policy::waiting_at_most(1);
+        let held = let_in(&budget, Role::Device, id, policy, 2);
+        assert_eq!(ended(&held), [true, false]);
+        // Told to end before its work came: it does not take the work up,
+        // and a second ask answers the same and counts nothing more.
+        assert!(!held[0].working());
+        assert!(!held[0].working());
+        let now = budget.gauges(Role::Device);
+        assert_eq!((now.ended_total, now.ended_then_worked_total), (1, 1));
+        assert_eq!(
+            (now.sockets, now.waiting, now.ending),
+            (2, 1, 1),
+            "it is on its way out, and not at work"
+        );
+        // The one let in goes on, and no later socket ends it.
+        assert!(held[1].working());
+        let later = let_in(&budget, Role::Device, id, policy, 2);
+        assert!(!held[1].is_ended());
+        assert_eq!(ended(&later), [true, false]);
+        let now = budget.gauges(Role::Device);
+        assert_eq!((now.ended_total, now.ended_then_worked_total), (2, 1));
     }
 
     #[test]
@@ -924,7 +991,7 @@ mod tests {
             (3, 3, 0, 0)
         );
         // Called working again, it changes nothing and counts nothing.
-        held[0].working();
+        assert!(held[0].working());
         assert_eq!(budget.gauges(Role::Person).would_end_then_worked_total, 0);
         assert_eq!(ended(&held), [false; 3]);
 
@@ -966,12 +1033,12 @@ mod tests {
         let policy = Policy::waiting_at_most(1);
         let held = let_in(&budget, Role::Device, id, policy, 3);
         // The newest was not marked: its work says nothing against the number.
-        held[2].working();
+        assert!(held[2].working());
         assert_eq!(budget.gauges(Role::Device).would_end_then_worked_total, 0);
         // The oldest was marked, and now carries work: at act it would have
-        // been ended before it could.
-        held[0].working();
-        held[0].working();
+        // been ended before it could. At shadow it goes on.
+        assert!(held[0].working());
+        assert!(held[0].working());
         let now = budget.gauges(Role::Device);
         assert_eq!(
             (now.would_end_total, now.would_end_then_worked_total),
@@ -1044,7 +1111,7 @@ mod tests {
         drop(let_in(&budget, Role::Device, b, policy, 1));
         let of_c = let_in(&budget, Role::Device, c, policy, 2);
         for permit in &of_c {
-            permit.working();
+            assert!(permit.working());
         }
         let person = let_in(&budget, Role::Person, who(), Policy::COUNTED, 17);
 

@@ -615,6 +615,22 @@ pub async fn handle_tunnel_client_socket(
     info!(%tunnel_client_id, "tunnel-client WS disconnected");
 }
 
+/// [`Originator::exit_terminate`], from the originating connection's own end
+/// flag (`server_ended`): FR-158 P2b's claim holds the flag without the
+/// originator when its connection closed before the session reached that
+/// connection's map.
+pub(crate) fn exit_terminate_for(
+    session_id: ObjectId,
+    reason: CloseReason,
+    server_ended: bool,
+) -> ServerMsg {
+    ServerMsg::TunnelTerminate {
+        session_id,
+        reason,
+        close_connection: server_ended,
+    }
+}
+
 /// Per-connection state created on `TunnelOpen` and consumed by every
 /// subsequent flow event for audit correlation.
 #[derive(Debug, Clone)]
@@ -624,6 +640,25 @@ pub struct TunnelSession {
     agent_tenant_id: ObjectId,
     #[allow(dead_code)] // T2.6 will plumb this into the agent-WS relay
     transport: String,
+}
+
+impl TunnelSession {
+    /// FR-158 P2b — the session a claimed client half holds again on its new
+    /// connection, made from the kept session's record: its exit, the exit's
+    /// org, and its transport.
+    pub(crate) fn kept(
+        tunnel_session_id: ObjectId,
+        agent_id: ObjectId,
+        agent_tenant_id: ObjectId,
+        transport: String,
+    ) -> Self {
+        Self {
+            tunnel_session_id,
+            agent_id,
+            agent_tenant_id,
+            transport,
+        }
+    }
 }
 
 /// #4649 — the session a tunnel client's socket holds, shared by the socket's
@@ -779,11 +814,7 @@ impl Originator {
     /// sessions. It asks the exit to close the session's connection once the
     /// server ended this originator itself, and not before.
     pub fn exit_terminate(&self, session_id: ObjectId, reason: CloseReason) -> ServerMsg {
-        ServerMsg::TunnelTerminate {
-            session_id,
-            reason,
-            close_connection: self.server_ended.get(),
-        }
+        exit_terminate_for(session_id, reason, self.server_ended.get())
     }
 
     /// The originating tunnel-client row id, or `None` for an agent origin.
@@ -1303,6 +1334,75 @@ where
     }
 }
 
+/// The subject a forward's policies are matched against. FR-158 P2b: the
+/// claim that resumes a kept session builds the same one
+/// ([`crate::tunnel_resume`]), so a claim is admitted by what admits a
+/// forward.
+pub(crate) async fn forward_subject(
+    state: &NetworkState,
+    policies: &[TunnelPolicy],
+    policy_tenant: ObjectId,
+    owner: ObjectId,
+    principal: Principal,
+) -> ResolvedSubject {
+    let origin = match principal {
+        Principal::TunnelClient(id) | Principal::Agent(id) => id,
+    };
+    // The roles a `RoleId` subject is matched against: those the originator's
+    // owner holds in `policy_tenant`, read now, on this forward (#3635).
+    let tenants = &state.tenants;
+    let role_ids = forward_role_ids(
+        policies,
+        move || tenants.member_live_role_ids(policy_tenant, owner),
+        origin,
+    )
+    .await;
+    ResolvedSubject {
+        // `UserId` subjects match the originator's owner: the person who
+        // enrolled the tunnel client, or the device's owner, read when the
+        // device's socket connected.
+        user_id: owner,
+        role_ids,
+        // Subject-agnostic (P3b-2): a tunnel-client WS carries
+        // `Principal::TunnelClient`, an agent driving the client role over
+        // its own WS carries `Principal::Agent`. The ACL evaluator
+        // discriminates the id-specific subjects on the principal kind.
+        principal,
+    }
+}
+
+/// FR-158 P2b — a forward request a kept session held while its exit was
+/// away, decided again through the whole forward path once the exit's claim
+/// is in ([`crate::tunnel_resume`]): the device's re-read, the policies, the
+/// roles and the gate.
+pub(crate) async fn replay_forward(state: &NetworkState, held: &crate::tunnel_resume::HeldForward) {
+    handle_forward_request(
+        held.proto,
+        state,
+        &held.orig,
+        Some(&held.session),
+        held.session.tunnel_session_id,
+        held.flow_id,
+        &held.dst_host,
+        held.dst_port,
+    )
+    .await;
+}
+
+/// FR-158 P2b — a held forward request of a session that ended before its
+/// exit came back: refused as a request for a missing session.
+pub(crate) async fn refuse_held_forward(held: &crate::tunnel_resume::HeldForward) {
+    held.orig
+        .reply(forward_reject_msg(
+            held.proto,
+            held.session.tunnel_session_id,
+            held.flow_id,
+            RejectKind::AgentError,
+            REJECT_REASON_NO_SESSION.into(),
+        ))
+        .await;
+}
+
 /// Server-side forward gate + relay, shared by TCP CONNECT
 /// (`proto = Tcp`) and UDP ASSOCIATE (`proto = Udp`) forwards. The ACL
 /// eval, cross-tenant gate, agent-liveness re-check, and audit trail are
@@ -1340,6 +1440,13 @@ async fn handle_forward_request(
             REJECT_REASON_SESSION_MISMATCH.into(),
         ))
         .await;
+        return;
+    }
+
+    // FR-158 P2b — a kept session whose exit is away holds the request until
+    // the exit's claim, bounded by `resume_by`; the claim replays it through
+    // this whole path. Past the cap, it goes on as today.
+    if crate::tunnel_resume::hold_forward(state, orig, s, proto, flow_id, dst_host, dst_port) {
         return;
     }
 
@@ -1396,29 +1503,14 @@ async fn handle_forward_request(
         }
     };
 
-    // The roles a `RoleId` subject is matched against: those the originator's
-    // owner holds in `policy_tenant`, read now, on this forward (#3635).
-    let tenants = &state.tenants;
-    let owner = orig.owner_user_id;
-    let role_ids = forward_role_ids(
+    let subject = forward_subject(
+        state,
         &policies,
-        move || tenants.member_live_role_ids(policy_tenant, owner),
-        orig.log_id(),
+        policy_tenant,
+        orig.owner_user_id,
+        orig.principal,
     )
     .await;
-
-    let subject = ResolvedSubject {
-        // `UserId` subjects match the originator's owner: the person who
-        // enrolled the tunnel client, or the device's owner, read when the
-        // device's socket connected.
-        user_id: orig.owner_user_id,
-        role_ids,
-        // Subject-agnostic (P3b-2): a tunnel-client WS carries
-        // `Principal::TunnelClient`, an agent driving the client role over
-        // its own WS carries `Principal::Agent`. The ACL evaluator
-        // discriminates the id-specific subjects on the principal kind.
-        principal: orig.principal,
-    };
 
     let result = check_forward_request(
         orig.tenant_id,

@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-//! FR-162 P0 — the socket table on a real server.
+//! FR-162 — the socket table on a real server (P0), and the budget at `act`
+//! for a device's sockets (P1).
 //!
 //! The table's own rules are unit-tested where it lives
 //! (`crates/core/src/ws/budget.rs`), and the record's shape beside it
 //! (`budget_record.rs`). These cells prove what only a server with a
 //! database can: the pod's status shows what the table holds, an hour
 //! reaches `stats_sockets` in the shape the reader reads, a second write of
-//! one hour replaces the first, and the two switches do what they say.
+//! one hour replaces the first, and the two switches do what they say. P1's
+//! cell goes through the real upgrade and the real socket task: a device
+//! over its number holds the number at most, and its newest socket registers.
 
 use std::time::Duration;
 
 use bson::{Document, doc, oid::ObjectId};
+use futures::StreamExt;
 use roomler_core::ws::budget::{Gauges, Level, Policy, Role, SocketBudget, wall_ms};
 use roomler_core::ws::budget_record::{HOUR_MS, RECORD_VERSION, record_now};
 use tokio_tungstenite::connect_async;
@@ -180,19 +184,21 @@ async fn with_the_budget_off_no_socket_is_counted_and_nothing_is_written() {
     assert!(rows(&app).await.is_empty());
 }
 
-/// P0's sockets count and never end one, so a deployment that names `act`
-/// early still only counts. P1 lifts this for devices.
+/// P1 — a deployment that names `act` runs at `act`: an identity over its
+/// number has its oldest waiting sockets told to end, one for each socket
+/// over the number, and no socket is refused.
 #[tokio::test]
-async fn a_setting_of_act_runs_at_shadow_in_this_build() {
+async fn a_setting_of_act_runs_at_act() {
     let app = TestApp::spawn_with_settings(|s| s.ws.socket_budget = "act".to_string()).await;
     let budget = &app.state.socket_budget;
-    assert_eq!(budget.level(), Level::Shadow);
+    assert_eq!(budget.level(), Level::Act);
     let who = ObjectId::new();
     let held: Vec<_> = (0..6)
         .filter_map(|_| budget.admit(Role::Device, who, Policy::waiting_at_most(4)))
         .collect();
-    assert_eq!(held.len(), 6);
-    assert!(held.iter().all(|permit| !permit.is_ended()));
+    assert_eq!(held.len(), 6, "a socket is never refused");
+    let told: Vec<bool> = held.iter().map(|permit| permit.is_ended()).collect();
+    assert_eq!(told, [true, true, false, false, false, false]);
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +248,7 @@ async fn a_devices_socket_waits_until_its_hello_and_leaves_the_table_with_its_ta
     );
     assert_eq!(now.would_end_total, 0, "{now:?}");
 
-    // Its hello registers: it carries work, and waits no longer.
+    // Its hello is read: it carries work, and its wait is over.
     say_hello(&mut first).await;
     wait_agent_online(&app, &seeded, &agent_id).await;
     let now = eventually(budget, Role::Device, |g| g.waiting == 1).await;
@@ -361,4 +367,167 @@ async fn with_the_budget_off_a_real_socket_takes_no_permit() {
     }
     let hour = budget.take_hour(wall_ms());
     assert_eq!(hour.device.identities + hour.person.identities, 0);
+}
+
+/// Nothing reaches `socket` for 200 ms: no frame, and no end of the stream.
+async fn stays_open_and_quiet(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> bool {
+    tokio::time::timeout(Duration::from_millis(200), socket.next())
+        .await
+        .is_err()
+}
+
+/// FR-162 AC3 — through the real upgrade and the real socket task, at `act`:
+/// a device that opens one socket more than its number, and says no hello on
+/// any of them, holds its number at most. The oldest is dropped with nothing
+/// written to it, the newest is one that stays, and a hello on the newest
+/// registers. Before P1 every one of them stays.
+#[tokio::test]
+async fn at_act_a_device_over_its_number_holds_the_number_and_its_newest_socket_registers() {
+    clear_of_the_hours_end().await;
+    let app = TestApp::spawn_with_settings(|s| s.ws.socket_budget = "act".to_string()).await;
+    let seeded = app.seed_tenant("sockact").await;
+    let (agent_id, agent_token) = enroll(&app, &seeded, "sockact-machine").await;
+    let budget = &app.state.socket_budget;
+    let number = app.state.settings.ws.device_waiting_at_most();
+    assert_eq!(number, 4, "the default, which is also the floor");
+
+    // As many as its number: each waits, and none is ended.
+    let mut held = Vec::new();
+    for _ in 0..number {
+        held.push(open_agent_socket(&app, &agent_token).await);
+    }
+    let now = budget.gauges(Role::Device);
+    assert_eq!(
+        (now.sockets, now.waiting, now.ended_total),
+        (number, number, 0),
+        "{now:?}"
+    );
+
+    // One more. The oldest is dropped and the newest is let in. Nothing is
+    // written to the oldest. A WebSocket client reads a stream that ends
+    // with no close frame as an error, and a daemon answers an error by its
+    // reconnect ladder. Only an error will do here: a close frame reads as
+    // `Some(Ok(_))`, and that is what a daemon takes for a clean end and
+    // answers with no wait.
+    let mut newest = open_agent_socket(&app, &agent_token).await;
+    let mut oldest = held.remove(0);
+    let ended = tokio::time::timeout(Duration::from_secs(10), oldest.next())
+        .await
+        .expect("the oldest socket was not closed within 10 s: every socket stays");
+    assert!(
+        matches!(ended, Some(Err(_))),
+        "the server wrote to the oldest socket: {ended:?}"
+    );
+    let now = eventually(budget, Role::Device, |g| g.sockets == number).await;
+    assert_eq!(
+        (now.sockets, now.waiting, now.ending),
+        (number, number, 0),
+        "the number at most, once the ended socket's task is gone: {now:?}"
+    );
+    assert_eq!(
+        (now.ended_total, now.ended_then_worked_total),
+        (1, 0),
+        "{now:?}"
+    );
+    for socket in held.iter_mut().chain([&mut newest]) {
+        assert!(
+            stays_open_and_quiet(socket).await,
+            "only the oldest is ended"
+        );
+    }
+
+    // A hello on the newest registers: the device is online, the Hub holds
+    // its connection, and that socket's wait is over. The row's status is
+    // written before the registration, so the Hub is asked too.
+    say_hello(&mut newest).await;
+    wait_agent_online(&app, &seeded, &agent_id).await;
+    let device = ObjectId::parse_str(&agent_id).unwrap();
+    let mut registered = false;
+    for _ in 0..100 {
+        registered = app.state.fleet().rc_hub.is_agent_online(device);
+        if registered {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        registered,
+        "the newest socket's hello did not register in the Hub within 5 s"
+    );
+    let now = eventually(budget, Role::Device, |g| g.waiting == number - 1).await;
+    assert_eq!(
+        (now.sockets, now.waiting, now.ended_total),
+        (number, number - 1, 1),
+        "{now:?}"
+    );
+
+    // The hour says what the budget did, and against which number.
+    drop((held, newest, oldest));
+    let now = eventually(budget, Role::Device, |g| g.sockets == 0).await;
+    assert_eq!(now.sockets, 0, "{now:?}");
+    let hour = budget.take_hour(wall_ms());
+    assert_eq!(
+        (
+            hour.device.ended,
+            hour.device.ended_then_worked,
+            hour.device.would_end
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(
+        (hour.device.number, hour.device.most_waiting),
+        (Some(4), 5),
+        "five waited for the moment between the fifth's upgrade and the first's end"
+    );
+}
+
+/// FR-162 P1 — the upgrade's wait on the database does not hold a socket the
+/// budget ended, through the real upgrade. Each upgrade here pauses in front
+/// of its write of the credential's expiry, for longer than the cell runs
+/// (`rc.token_exp_stamp_pause`, which no deployment sets). A device opens one
+/// socket more than its number: the oldest is dropped while its upgrade's
+/// write is still out, and its place in the table is given back. With that
+/// write awaited in the upgrade itself, the oldest stays for the whole pause.
+#[tokio::test]
+async fn at_act_the_upgrades_write_does_not_hold_a_socket_the_budget_ended() {
+    const PAUSE: Duration = Duration::from_secs(60);
+    let app = TestApp::spawn_with_settings(|s| {
+        s.ws.socket_budget = "act".to_string();
+        s.rc.token_exp_stamp_pause = Some(PAUSE);
+    })
+    .await;
+    let seeded = app.seed_tenant("sockwait").await;
+    let (_agent_id, agent_token) = enroll(&app, &seeded, "sockwait-machine").await;
+    let budget = &app.state.socket_budget;
+    let number = app.state.settings.ws.device_waiting_at_most();
+
+    let started = std::time::Instant::now();
+    let mut held = Vec::new();
+    for _ in 0..number {
+        held.push(open_agent_socket(&app, &agent_token).await);
+    }
+    let _newest = open_agent_socket(&app, &agent_token).await;
+    let mut oldest = held.remove(0);
+    let ended = tokio::time::timeout(Duration::from_secs(10), oldest.next())
+        .await
+        .expect("the oldest socket's upgrade held it for 10 s: it waits for its write");
+    assert!(
+        matches!(ended, Some(Err(_))),
+        "the server wrote to the oldest socket: {ended:?}"
+    );
+    let now = eventually(budget, Role::Device, |g| g.sockets == number).await;
+    assert_eq!(
+        (now.sockets, now.ending, now.ended_total),
+        (number, 0, 1),
+        "the ended socket's place is given back while its write is out: {now:?}"
+    );
+    assert!(
+        started.elapsed() < PAUSE,
+        "all of it inside the pause: {:?}",
+        started.elapsed()
+    );
 }

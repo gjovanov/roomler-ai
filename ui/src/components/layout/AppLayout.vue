@@ -620,8 +620,24 @@
       </template>
     </v-app-bar>
 
+    <!-- FR-162 P2 — the pod ended this page's seat, and the page waits for its
+         person: it dials again when it is shown again or Reconnect is pressed.
+         It stands in for the two banners below, whose "Reconnecting..." would
+         not be true here, and it has no close: its button is the way back. -->
     <v-alert
-      v-if="wsStore.status === 'connecting'"
+      v-if="wsStore.parked"
+      type="info"
+      density="compact"
+      variant="tonal"
+      class="ws-status-banner"
+    >
+      This account has more pages open than the server keeps connected, so this page is paused.
+      <template #append>
+        <v-btn size="small" variant="text" @click="wsStore.resume()">Reconnect</v-btn>
+      </template>
+    </v-alert>
+    <v-alert
+      v-else-if="wsStore.status === 'connecting'"
       type="warning"
       density="compact"
       variant="tonal"

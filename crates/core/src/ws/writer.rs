@@ -16,6 +16,10 @@
 //! writer with no Ping period, a queue that drops a message that does not fit
 //! ([`WsSender::dropping`]) and a send deadline that grows with the frame
 //! ([`SendDeadline::scaled`]).
+//!
+//! FR-158 P2b — a message that must not be dropped waits for room instead
+//! ([`WsSender::send_when_room`]), through a handle that does not hold the
+//! queue open ([`WeakWsSender`]).
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -171,6 +175,9 @@ struct Shared {
     state: AtomicU8,
     /// Wakes the writer for that end.
     end: Notify,
+    /// Wakes every send that waits for the queue's bytes
+    /// ([`WsSender::send_when_room`]) each time the writer takes a message.
+    taken: Notify,
 }
 
 /// A user connection's handle, as `WsStorage` keeps it: cheap to clone, and
@@ -180,6 +187,27 @@ struct Shared {
 pub struct WsSender {
     queue: mpsc::Sender<Message>,
     shared: Arc<Shared>,
+}
+
+/// FR-158 P2b — a connection's handle that does not hold its queue open
+/// ([`WsSender::downgrade`]): once every [`WsSender`] has gone the queue
+/// closes as it would without this handle, and [`WeakWsSender::upgrade`]
+/// answers `None`.
+#[derive(Clone)]
+pub struct WeakWsSender {
+    queue: mpsc::WeakSender<Message>,
+    shared: Arc<Shared>,
+}
+
+impl WeakWsSender {
+    /// The connection's handle, while any [`WsSender`] of it is left. Held,
+    /// it holds the queue open as every [`WsSender`] does.
+    pub fn upgrade(&self) -> Option<WsSender> {
+        Some(WsSender {
+            queue: self.queue.upgrade()?,
+            shared: self.shared.clone(),
+        })
+    }
 }
 
 /// The other end of a connection's queue, which its writer reads.
@@ -247,6 +275,7 @@ impl WsSender {
             drops,
             state: AtomicU8::new(LIVE),
             end: Notify::new(),
+            taken: Notify::new(),
         });
         (
             Self {
@@ -283,6 +312,55 @@ impl WsSender {
                     TrySendError::Closed(_) => Queued::Ended,
                 }
             }
+        }
+    }
+
+    /// FR-158 P2b — put `msg` on the connection's queue once the queue has
+    /// room for it, on a queue that drops or not: a queue that holds its
+    /// messages, or would hold more than its bytes with this one, is waited
+    /// on until its writer takes a message. The waits take their slots in
+    /// the order they began. [`Queued::Yes`] once queued, behind what the
+    /// queue held; [`Queued::Ended`] when the connection has ended, or ends
+    /// while this waits. It never ends the connection and never drops the
+    /// message: its caller bounds the wait, and a wait cut short queues
+    /// nothing.
+    pub async fn send_when_room(&self, msg: Message) -> Queued {
+        if self.shared.state.load(Ordering::Acquire) != LIVE {
+            return Queued::Ended;
+        }
+        let len = weight(&msg);
+        // A slot. The writer's end closes the queue, which ends the wait.
+        let Ok(permit) = self.queue.reserve().await else {
+            return Queued::Ended;
+        };
+        loop {
+            if self.shared.state.load(Ordering::Acquire) != LIVE {
+                return Queued::Ended;
+            }
+            // Listening before the bytes are read, so a take between the
+            // two still wakes this wait.
+            let taken = self.shared.taken.notified();
+            tokio::pin!(taken);
+            taken.as_mut().enable();
+            let held = self.shared.bytes.fetch_add(len, Ordering::AcqRel);
+            if held == 0 || held + len <= self.shared.max_bytes {
+                permit.send(msg);
+                return Queued::Yes;
+            }
+            self.shared.bytes.fetch_sub(len, Ordering::AcqRel);
+            tokio::select! {
+                () = taken => {}
+                () = self.queue.closed() => return Queued::Ended,
+            }
+        }
+    }
+
+    /// FR-158 P2b — a handle on this connection that does not hold its
+    /// queue open ([`WeakWsSender`]).
+    pub fn downgrade(&self) -> WeakWsSender {
+        WeakWsSender {
+            queue: self.queue.downgrade(),
+            shared: self.shared.clone(),
         }
     }
 
@@ -337,6 +415,13 @@ impl Queue {
             _ => WriteEnd::Ended,
         }
     }
+
+    /// The writer took `msg` off the queue: its bytes leave the queue's
+    /// count, and every send waiting for them is woken.
+    fn took(&self, msg: &Message) {
+        self.shared.bytes.fetch_sub(weight(msg), Ordering::AcqRel);
+        self.shared.taken.notify_waiters();
+    }
 }
 
 #[cfg(test)]
@@ -345,6 +430,13 @@ impl Queue {
     /// next.
     pub(crate) fn try_recv(&mut self) -> Option<Message> {
         self.queue.try_recv().ok()
+    }
+
+    /// What the writer does with the next message: takes it off the queue.
+    pub(crate) fn take(&mut self) -> Option<Message> {
+        let msg = self.queue.try_recv().ok()?;
+        self.took(&msg);
+        Some(msg)
     }
 }
 
@@ -390,7 +482,7 @@ where
             () = next_ping(&mut tick) => Message::Ping(axum::body::Bytes::new()),
             msg = queue.queue.recv() => match msg {
                 Some(msg) => {
-                    queue.shared.bytes.fetch_sub(weight(&msg), Ordering::AcqRel);
+                    queue.took(&msg);
                     msg
                 }
                 None => return WriteEnd::QueueClosed,
@@ -906,5 +998,147 @@ mod tests {
         })
         .await
         .expect("the task is aborted");
+    }
+
+    /// FR-158 P2b — on a full queue of two, a send that waits for room waits
+    /// until the writer takes a message, then queues its message behind the
+    /// ones the queue held, on a queue that drops (where a plain send is
+    /// dropped meanwhile) and on one that does not (where it ends nothing).
+    #[tokio::test]
+    async fn a_send_that_waits_for_room_is_queued_once_the_writer_takes_a_message() {
+        for drops in [true, false] {
+            let (sender, mut queue) = if drops {
+                WsSender::dropping(2, USER_SOCKET_QUEUE_BYTES)
+            } else {
+                WsSender::with_limits(2, USER_SOCKET_QUEUE_BYTES)
+            };
+            assert_eq!(sender.send(text(0)), Queued::Yes);
+            assert_eq!(sender.send(text(1)), Queued::Yes);
+            let waiting = sender.send_when_room(text(2));
+            tokio::pin!(waiting);
+            assert!(
+                futures::poll!(waiting.as_mut()).is_pending(),
+                "drops {drops}: it waits while the queue is full"
+            );
+            if drops {
+                assert_eq!(
+                    sender.send(text(9)),
+                    Queued::Dropped,
+                    "a plain send meanwhile"
+                );
+            }
+            assert!(
+                futures::poll!(waiting.as_mut()).is_pending(),
+                "drops {drops}: still full"
+            );
+
+            assert_eq!(queue.take(), Some(text(0)));
+            assert_eq!(
+                futures::poll!(waiting.as_mut()),
+                std::task::Poll::Ready(Queued::Yes),
+                "drops {drops}: queued once the writer took a message"
+            );
+            assert_eq!(queue.take(), Some(text(1)));
+            assert_eq!(queue.take(), Some(text(2)), "drops {drops}: behind them");
+            assert_eq!(queue.take(), None);
+            assert_eq!(
+                sender.send(text(3)),
+                Queued::Yes,
+                "drops {drops}: the connection stays"
+            );
+        }
+    }
+
+    /// FR-158 P2b — on a queue of 100 bytes that holds 100, a send that
+    /// waits for room waits until the writer takes a message.
+    #[tokio::test]
+    async fn a_send_that_waits_for_the_queues_bytes_is_queued_once_the_writer_takes_a_message() {
+        let (sender, mut queue) = WsSender::dropping(64, 100);
+        assert_eq!(sender.send(sized(60)), Queued::Yes);
+        assert_eq!(sender.send(sized(40)), Queued::Yes);
+        let waiting = sender.send_when_room(sized(1));
+        tokio::pin!(waiting);
+        assert!(
+            futures::poll!(waiting.as_mut()).is_pending(),
+            "it waits while the bytes are full"
+        );
+        assert!(matches!(queue.take(), Some(Message::Text(t)) if t.len() == 60));
+        assert_eq!(
+            futures::poll!(waiting.as_mut()),
+            std::task::Poll::Ready(Queued::Yes)
+        );
+    }
+
+    /// FR-158 P2b — a send that waits for room answers `Ended` on a
+    /// connection that has ended, and on one whose writer ends while it
+    /// waits, by its writer's end or the server's.
+    #[tokio::test]
+    async fn a_send_that_waits_for_room_answers_ended_on_an_ended_connection() {
+        let (sender, _queue) = WsSender::dropping(2, USER_SOCKET_QUEUE_BYTES);
+        sender.end();
+        assert_eq!(sender.send_when_room(text(0)).await, Queued::Ended);
+
+        // The writer's end, while the send waits.
+        let (sender, queue) = WsSender::dropping(1, USER_SOCKET_QUEUE_BYTES);
+        assert_eq!(sender.send(text(0)), Queued::Yes);
+        let waiting = sender.send_when_room(text(1));
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(queue);
+        assert_eq!(
+            futures::poll!(waiting.as_mut()),
+            std::task::Poll::Ready(Queued::Ended)
+        );
+
+        // The server's end of a writer in a write that never completes.
+        let (sender, queue) = WsSender::dropping(1, USER_SOCKET_QUEUE_BYTES);
+        let writer = tokio::spawn(write_side(NeverWrites, queue, None, fixed(HOUR)));
+        assert_eq!(sender.send(text(0)), Queued::Yes);
+        taken(&sender).await;
+        assert_eq!(sender.send(text(1)), Queued::Yes);
+        let waiting = tokio::spawn({
+            let sender = sender.clone();
+            async move { sender.send_when_room(text(2)).await }
+        });
+        sender.end();
+        assert_eq!(
+            timeout(WAIT, writer)
+                .await
+                .expect("the writer ends")
+                .unwrap(),
+            WriteEnd::Ended
+        );
+        assert_eq!(
+            timeout(WAIT, waiting)
+                .await
+                .expect("the wait ends")
+                .unwrap(),
+            Queued::Ended
+        );
+    }
+
+    /// FR-158 P2b — a weak handle never holds the queue open: once the last
+    /// handle has gone, the writer ends with the queue as before, and the
+    /// weak handle reaches nothing.
+    #[tokio::test]
+    async fn a_weak_handle_does_not_hold_the_queue_open() {
+        let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
+        let (sender, queue) = WsSender::dropping(4, USER_SOCKET_QUEUE_BYTES);
+        let writer = tokio::spawn(write_side(sink, queue, None, fixed(HOUR)));
+        let weak = sender.downgrade();
+        let upgraded = weak.upgrade().expect("a handle is left");
+        assert_eq!(upgraded.send_when_room(text(0)).await, Queued::Yes);
+        assert_eq!(
+            timeout(WAIT, written.next()).await.expect("written"),
+            Some(text(0))
+        );
+        drop(upgraded);
+        drop(sender);
+        let ended = timeout(WAIT, writer)
+            .await
+            .expect("the writer ends with its last handle")
+            .unwrap();
+        assert_eq!(ended, WriteEnd::QueueClosed);
+        assert!(weak.upgrade().is_none(), "the weak handle reaches nothing");
     }
 }

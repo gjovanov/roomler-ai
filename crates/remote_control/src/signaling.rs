@@ -134,6 +134,14 @@ pub const NET_GRANT_REFUSED: &str = "net_grant_refused";
 /// reword.
 pub const LIMIT_NO_COMMON_CODEC: &str = "no_common_codec";
 
+/// #4690 — the `limit` an agent's `rc:terminate` names, with `reason`
+/// `Error`, when an offer reaches it for a session it holds no request for:
+/// a session's peer is built only from the setup its `rc:request` resolved.
+/// The hub keeps only the limits it knows (`device_end_limit`) and drops this
+/// one, so the session ends as the plain `Error`, which a viewer reads as a
+/// reason to ask again with a fresh request. Wire-stable, do not reword.
+pub const LIMIT_NO_REQUEST: &str = "no_request";
+
 /// FR-100 P1a — the length of a device key on the wire: the standard, padded
 /// base64 of a 65-byte uncompressed P-256 point.
 pub const PEER_AUTH_KEY_B64_LEN: usize = 88;
@@ -2735,6 +2743,16 @@ pub enum ServerMsg {
     /// it was, under its own id. Sent to the agent and to the viewer.
     #[serde(rename = "rc:session.resumed")]
     SessionResumed {
+        #[serde(with = "oid_hex")]
+        session_id: ObjectId,
+    },
+
+    /// FR-158 P2b — a tunnel claim was accepted: the session the device's
+    /// hello named in `kept_tunnels` goes on under its own id, in the role the
+    /// claim named. Sent to the claiming device only, so never to an agent
+    /// without `tunnel-resume` (one never claims).
+    #[serde(rename = "rc:tunnel.resumed")]
+    TunnelResumed {
         #[serde(with = "oid_hex")]
         session_id: ObjectId,
     },
@@ -9440,6 +9458,20 @@ mod fr138_wire_tests {
             withdraw,
             ServerMsg::AgentTunnelResumeWindow { secs: 0 }
         ));
+    }
+
+    /// FR-158 P2b: the accepted tunnel claim's tag and shape, the session as
+    /// raw hex.
+    #[test]
+    fn the_tunnel_resumed_answer_has_its_wire_shape() {
+        let sid = ObjectId::new();
+        let resumed = serde_json::to_value(ServerMsg::TunnelResumed { session_id: sid }).unwrap();
+        assert_eq!(
+            resumed,
+            serde_json::json!({ "t": "rc:tunnel.resumed", "session_id": sid.to_hex() })
+        );
+        let back: ServerMsg = serde_json::from_value(resumed).unwrap();
+        assert!(matches!(back, ServerMsg::TunnelResumed { session_id } if session_id == sid));
     }
 
     /// `kept_sessions` crosses as raw hex and only when it holds something;
