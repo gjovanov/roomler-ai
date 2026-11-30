@@ -19,7 +19,7 @@ Turn two overlay properties from **promises into properties**:
 1. **FR-47's growth half can come out of the dark.** `overlay.multi_block_enabled` is
    `false` because its P5d wire-compatibility claim was never tested. FR-47's own spec says
    it "must be tested against a pinned old-agent decoder, not argued"
-   (`docs/fr/FR-47-overlay-multi-block-ipam.md:169`). Until that exists, an org that reaches
+   (`docs/fr/FR-47-overlay-multi-block-ipam.md:175`). Until that exists, an org that reaches
    1 022 devices is refused an address.
 2. **A #1237-class multi-org route war becomes catchable before the field.** It is fixed
    (`57cc7223` / #1246, shipped 0.4.51), but nothing in CI or the VM matrix would catch the
