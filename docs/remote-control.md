@@ -1813,6 +1813,15 @@ FR-135 §7.1). This build has its new code and runs the old by default:
 | send a device back | push `rc_media_legacy` with `capture_wait` in it (`MANAGE_AGENTS`), or clear the canary key on the device | at its next session. After a push the canary's entry is refused, and the plan's `refused` reads `capture_wait:legacy` |
 | see which arm a session ran | `capture_wait=true` or `false`, the last field of both DC heartbeats | every heartbeat |
 
+⚠️ **On a Linux Wayland host, turn it on only on 0.4.241 or later.** Before 0.4.241
+the portal and mutter captures did not yield after a wait that found no frame, and
+the switch takes the pump's own sleep away, so a viewer who leaves before the first
+frame may leave its pump running, and the screencast with it
+([#4570](https://github.com/gjovanov/roomler-ai/issues/4570)). From 0.4.241 on the
+capture yields after such a wait
+([#4572](https://github.com/gjovanov/roomler-ai/pull/4572),
+[`portal/backend.rs:648`](../agents/roomlerd/src/capture/portal/backend.rs#L648)).
+
 Each pump reads the switch once, where its capture opens
 (`capture::pace::dc_capture_wait`), and keeps what it read until it ends.
 
