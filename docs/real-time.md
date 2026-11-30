@@ -1098,6 +1098,30 @@ A registration that a rotation ended closes with
   then ends; a device that does not read is cut at the bound (`socket.rs:1267-1285`).
   The server sends no Ping on this socket: the device's own pings and heartbeats feed
   its receive deadline, and a socket silent past `rc.ws_rx_deadline_secs` is reaped.
+- Each pod ends the control socket of a device whose row reads removed or quarantined
+  within one period of `rc.presence_sweep_secs` (30 s by default, never under 5 s) and
+  5 s more, whatever the token rotation says (#4704). Once a period the pod reads the
+  rows of the device sockets it holds, on the primary in one query
+  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1646`),
+  and each entry takes its verdict (`verdict`,
+  `crates/modules/fleet/src/generation_check.rs:232`). A removed row's connection is told
+  the removal's `rc:goodbye AgentDeleted` and ends `by=removed` 5 s on, through the step
+  the removal's kick runs (`Hub::end_for_its_row`,
+  `crates/modules/fleet/src/hub/row_check.rs:81`). A quarantined row's is told the
+  upgrade's goodbye and ends `by=quarantined`, and its teardown closes the socket with
+  the upgrade's close frame 4003 `agent_deleted` (`close_queue`,
+  `crates/modules/fleet/src/socket.rs:2221`). A row the read does not return ends its
+  connection at the second read in a row that misses it, as a removed row's. A read that
+  fails ends nothing, a row of another tenant is left as it is with a warning, and an end
+  takes the entry only while it holds the connection the round read. The presence
+  writes match only a row a registration admits, live and not quarantined
+  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1694`): the hello's, the
+  teardown's `Offline`, `mark_status`, a pod's shutdown and the heartbeat's `Online`. So
+  none of them changes the `status` of a removed or a quarantined row; the heartbeat
+  writes its other fields on such a row as on any other. `rc.row_liveness_check`
+  (`ROOMLER__RC__ROW_LIVENESS_CHECK`, default on) is the switch; off, the round is
+  FR-155 P1c's alone
+  ([`device-credentials.md`](device-credentials.md#each-pods-round-ends-the-socket-of-a-removed-or-quarantined-row-4704)).
 - `rc:goodbye` close reasons distinguish *replaced by newer connection* (benign
   restart) from *deleted / policy-rejected* (stop retrying).
 - At a MAJOR network change an agent pings its control link at once and judges it
@@ -1391,8 +1415,9 @@ read-loop`, carries the same `by`.
 | `idle_nudge` | the idle nudge cycled an idle agent, so its reconnect re-hashes through the LB (`Hub::nudge_agent_if_idle`, `hub.rs:1450`) |
 | `renumber` | an overlay renumber (`Hub::cycle_agent_ws`, `hub.rs:1478`) |
 | `shutdown` | this pod's graceful shutdown (`Hub::cancel_all_agents`, `hub.rs:1493`) |
-| `rotated` | the device's token rotated (FR-155), and this connection was admitted below the new generation (`Hub::end_below_generation`, `crates/modules/fleet/src/hub/rotation.rs:244`): on the pod the rotation reached, on another through the control channel's `end_below_generation` (`ctrl.rs:284`), or, while the rotation is on, in any pod's own check of its entries against their rows' generations, once a period of `rc.presence_sweep_secs` (`generation_check::run`, `crates/modules/fleet/src/generation_check.rs:57`, FR-155 P1c). Nothing is sent to the device first |
-| `removed` | the device was removed, and 5 s (`REMOVED_CLOSE_WITHIN`, `hub.rs:430`) have passed since the kick took this connection out of the hub (`Hub::kick_removed_agent`, `hub.rs:1354`, #4670): on the pod the removal ran on, or on the one that holds the socket, through the control channel's `kick` (`ctrl.rs:75`). The device was told `rc:goodbye AgentDeleted` at the kick when its removal tells it ([`device-credentials.md`](device-credentials.md#a-connected-device-is-told-at-once-and-its-socket-ends-within-5-s-2267-4670)) |
+| `rotated` | the device's token rotated (FR-155), and this connection was admitted below the new generation (`Hub::end_below_generation`, `crates/modules/fleet/src/hub/rotation.rs:244`): on the pod the rotation reached, on another through the control channel's `end_below_generation` (`ctrl.rs:284`), or, while the rotation is on, in any pod's own check of its entries against their rows' generations, once a period of `rc.presence_sweep_secs` (FR-155 P1c: `generation_check::run`, `crates/modules/fleet/src/generation_check.rs:105`, with `rc.row_liveness_check` off, and the round's `after_read`, `:277`, with it on, #4704). Nothing is sent to the device first |
+| `removed` | the device was removed, and 5 s (`REMOVED_CLOSE_WITHIN`, `hub.rs:430`) have passed since the kick took this connection out of the hub (`Hub::kick_removed_agent`, `hub.rs:1354`, #4670): on the pod the removal ran on, or on the one that holds the socket, through the control channel's `kick` (`ctrl.rs:75`). The device was told `rc:goodbye AgentDeleted` at the kick when its removal tells it ([`device-credentials.md`](device-credentials.md#a-connected-device-is-told-at-once-and-its-socket-ends-within-5-s-2267-4670)). A pod's round ends a connection the same way, told unless `rc.removal_goodbye` is off, once it reads the device's row removed, or once two of its reads in a row miss the row (`Hub::end_for_its_row`, `crates/modules/fleet/src/hub/row_check.rs:81`, #4704, [above](#connection-hygiene)) |
+| `quarantined` | a pod's round read the device's row quarantined, and 5 s (`REMOVED_CLOSE_WITHIN`) have passed since it took this connection out of the hub (`Hub::end_for_its_row`, `crates/modules/fleet/src/hub/row_check.rs:81`, #4704). The device was told the upgrade's `rc:goodbye AgentDeleted`, and the teardown closes the socket with the upgrade's close frame 4003 `agent_deleted` (`close_queue`, `crates/modules/fleet/src/socket.rs:2221`) |
 | `unknown` | a cancel with no trigger recorded. Nothing fires one today |
 
 `kind`, for `cause=error` (`error_kind`, `socket_end.rs:212`):
@@ -1499,7 +1524,7 @@ Then, whatever the rotation says, every registration runs in one order (#4685):
    (`registration_row`, `socket.rs:1642`) and judges it as the upgrade does
    (`refusal_reason`): a row that is removed or quarantined refuses, and so does a row that
    is gone. A read that fails admits, as the rotation's read does, with the warning `agent row
-   unreadable after the admit: admitted, as at the upgrade`.
+   unreadable after the admit: admitted, as the rotation's read does`.
 3. **The announcement**, for a row the read admits: the sessions' and the tunnels' resume
    announcements and the hand-over level, the ONLINE transition, the presence claim and the
    holders' `hello`, then the pump and the read loop.
