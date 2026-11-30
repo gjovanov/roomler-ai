@@ -224,7 +224,7 @@ Four requirements, all in P0:
 
 1. A **`supports_org_relay` hello bit** (`#[serde(default)] bool`, the shape of
    `supports_server_relay_strategy`, `crates/remote_control/src/signaling.rs:1685`), gated at the existing both-ends
-   gate in `server_relay_verdict` (`crates/modules/network/src/overlay.rs:2905-2908`). The gate is
+   gate in `server_relay_verdict` (`crates/modules/network/src/overlay.rs:2924-2927`). The gate is
    **permanent**, not "until everyone upgrades".
 2. `#[serde(other)] Unknown` (or a `deserialize_with` mapping unknown → `None`), making the
    documented behaviour real. **This is a bug fix worth landing even if FR-19 never ships.**
@@ -236,7 +236,7 @@ Four requirements, all in P0:
    `rc:overlay.relay_session` message keyed by node id. ⚠️ `RelayStrategyWire` derives
    **`Copy`** (`crates/remote_control/src/signaling.rs:3965`); a `session` payload would break that derive and ripple through
    `netmap.rs:94`, `relay_link.rs:1363-1386` and three by-value returns at
-   `crates/modules/network/src/overlay.rs:2870/3003/3075` — and would also change the JSON from a string tag to a map.
+   `crates/modules/network/src/overlay.rs:2889/3003/3075` — and would also change the JSON from a string tag to a map.
 4. A test decoding `"org-relay"` against a **pre-FR-19 `NetmapPeer` shape**.
 
 ---
@@ -263,7 +263,7 @@ population this FR targets* — can take the slot. A stolen bind black-holes the
 receives the counterparty's ciphertext, and injects arbitrary UDP at its WireGuard socket.
 
 ⚠️ The first draft also cited the key-equality assertion on DERP registration (then in
-`crates/api/src/ws/derp.rs`, now `crates/modules/network/src/derp.rs:603`) as the precedent to
+`crates/api/src/ws/derp.rs`, now `crates/modules/network/src/derp.rs:634`) as the precedent to
 copy — but that check works **because the WebSocket underneath it is already authenticated**
 by the agent JWT (`crates/modules/network/src/derp.rs:342` `verify_agent_token`, `:354` tenant
 match, `:401` refusal check). Copying the assertion without the channel copies
@@ -332,7 +332,7 @@ Plus a **per-source bind-attempt limiter** modelled on `unknown_init_fresh`
   serialise identically (IPv4 vs IPv6 forms; digits sliding into the adjacent field).
 - **Constant-time comparison, using `subtle`.** ⚠️ Every MAC compare in this tree today is a
   plain slice compare — `disco.rs:225` (whose comment says *"Constant-time-ish"* and is not),
-  `wg.rs:2942`, `crates/modules/network/src/derp.rs:603`. For WireGuard's `mac1` that is
+  `wg.rs:2942`, `crates/modules/network/src/derp.rs:634`. For WireGuard's `mac1` that is
   defensible; its own doc calls it *"a ROUTER's pre-filter … not an authenticator"*. Here the
   MAC **is** the authenticator, so "model it on the existing one" would propagate the defect.
   P2a (#881) built the relay's bind check that way: `tag₁`, the cookie and `tag₂` are each
@@ -389,9 +389,9 @@ Verdict machinery to extend, verified against master:
 
 | what | anchor |
 |---|---|
-| Server verdict entry point | `crates/modules/network/src/overlay.rs:2870` `server_relay_verdict` |
-| …delegating to the pure decision | `crates/modules/network/src/overlay.rs:3075` `relay_verdict_core` |
-| Measured caps supersede presence | `crates/modules/network/src/overlay.rs:3020-3031` (in `verdict_from_nodes`, `:3003`) |
+| Server verdict entry point | `crates/modules/network/src/overlay.rs:2889` `server_relay_verdict` |
+| …delegating to the pure decision | `crates/modules/network/src/overlay.rs:3094` `relay_verdict_core` |
+| Measured caps supersede presence | `crates/modules/network/src/overlay.rs:3039-3050` (in `verdict_from_nodes`, `:3022`) |
 | Wire verdict enum | `crates/remote_control/src/signaling.rs:3967` `RelayStrategyWire` |
 | Client-side cascade consuming it | `crates/tunnel-core/src/overlay/relay_link.rs:1324` `relay_strategy` |
 
@@ -444,22 +444,22 @@ the first:
 
 ⚠️ **"Fail closed" is not implementable through the API the first draft prescribed.**
 `load_acl` returns `AclCtx` — **not** `Result` — and its error path returns `AclCtx::off()`,
-logging *"failing OPEN"* (`crates/modules/network/src/overlay.rs:2690-2696`, the log at `:2694`). That is byte-identical to a
+logging *"failing OPEN"* (`crates/modules/network/src/overlay.rs:2709-2715`, the log at `:2713`). That is byte-identical to a
 tenant that genuinely has ACLs disabled, so a caller shaped like the existing precedent
-(the relay request's ACL gate, `crates/modules/network/src/overlay.rs:1175-1199`) takes the "no ACL configured" branch on a Mongo blip and **grants**,
+(the relay request's ACL gate, `crates/modules/network/src/overlay.rs:1194-1218`) takes the "no ACL configured" branch on a Mongo blip and **grants**,
 while its author believes it fails closed. Required: a `try_load_acl(…) -> Result<AclCtx, _>`
 for the new gate, with the two existing callers keeping their posture via an explicit
 `.unwrap_or_else(|_| AclCtx::off())` — which also turns their fail-open into a visible
-decision. Same for `overlay_source_of` (`crates/modules/network/src/overlay.rs:2799`), which swallows both errors
+decision. Same for `overlay_source_of` (`crates/modules/network/src/overlay.rs:2818`), which swallows both errors
 (`.ok()` → `owner_user_id: None`; `unwrap_or_default()` → empty roles), silently failing to
 match a `UserId`/`RoleId`-scoped grant with no log — against `feedback_log_every_silent_drop`.
 Both landed in P3b (#893): `try_load_acl(…, PolicyLoad) -> Result<AclCtx, DaoError>`
-(`crates/modules/network/src/overlay.rs:2660`) and `try_overlay_source_of` (`:2709`). The mint
+(`crates/modules/network/src/overlay.rs:2679`) and `try_overlay_source_of` (`:2728`). The mint
 reads through both and refuses on any error (`plan_mint`,
 `crates/modules/network/src/org_relay.rs:402-420`). `load_acl` and `overlay_source_of` keep
 their open posture as wrappers that log what they swallow: `load_acl` in one explicit
-`unwrap_or_else`, at `error!` (`crates/modules/network/src/overlay.rs:2690-2696`), and
-`overlay_source_of` at `warn!`, once for each error (`:2822-2826`, `:2831-2835`).
+`unwrap_or_else`, at `error!` (`crates/modules/network/src/overlay.rs:2709-2715`), and
+`overlay_source_of` at `warn!`, once for each error (`:2841-2845`, `:2850-2854`).
 
 **Permissions.** ⚠️ Exit-node approval requires `MANAGE_AGENTS`
 (`crates/modules/network/src/routes/overlay_route.rs:372`, checked at `:388`), which **is** in `DEFAULT_ADMIN`
@@ -510,7 +510,7 @@ reason. **P3b:** `AppState::relay_rate_limiter` + `peer_relay_limits::MINT_RATE_
 = 30 (the exec precedent, so a fleet boot — one requester asking for every unreachable peer
 through the same relay inside a minute — fits under it); the check site lands with the mint
 in P3c, after the identity gates, so a refusal is attributable and audited. Since FR-69 the
-limiter is `NetworkState::relay_rate_limiter` (`crates/modules/network/src/lib.rs:186`), and
+limiter is `NetworkState::relay_rate_limiter` (`crates/modules/network/src/lib.rs:188`), and
 the mint checks it as its gate 5 in `plan_mint`
 (`crates/modules/network/src/org_relay.rs:530-536`).
 
@@ -743,7 +743,7 @@ device has N per-tenant rows with independently-set names; resolving from any ot
 leak tenant A's label for a shared device to tenant B, against `docs/multi-org.md:144-146`.
 It does: the name is the one this network's netmap gives the relay node
 (`crates/tunnel-core/src/overlay/runtime.rs:3305`, `:4489`), and the netmap takes it from that
-network's own row (`to_netmap_peer`, `crates/modules/network/src/overlay.rs:3237-3241`). A
+network's own row (`to_netmap_peer`, `crates/modules/network/src/overlay.rs:3256-3260`). A
 relay node missing from the map shows as its node id in hex.
 
 ### 9. Where the code goes — implementation map
@@ -755,10 +755,10 @@ Verified against `origin/master`, 2026-08-28.
 | Relay sub-kind gains `Org` | `crates/tunnel-core/src/overlay/relay_link.rs:165` `RelayKind` |
 | **Transport: a 4th `RelayConn` impl + `OrgRelayMux`** | model on `transport/derp.rs:281` (`impl RelayConn for DerpConn`) and `derp.rs:486` (`conn_for`). **P4a:** `crates/tunnel-core/src/overlay/orgrelay/client.rs` — `bind` / `bind_any` (the member's half of §4; a Challenge is the success signal, the wire has no ack) + `OrgRelayConn: RelayConn` (8-byte header on send, only this session's frames from the relay's address on recv, synthetic peer addr, `close()` → dead latch). One socket per session rather than a mux: the relay binds a member by observed source, so each session needs its own source anyway |
 | Client cascade branch | `relay_link.rs:1324` `relay_strategy` |
-| Server verdict | `crates/modules/network/src/overlay.rs:2870` `server_relay_verdict` / `:3075` `relay_verdict_core` |
-| Mint + ACL gate + rate limit | `crates/modules/network/src/overlay.rs:1139` `handle_overlay_relay_request` (cross-tenant `:1151-1169`, ACL `:1171-1199`) — **P3c:** it now calls `crate::org_relay::maybe_mint` beside the TURN grant (`:1205`) |
+| Server verdict | `crates/modules/network/src/overlay.rs:2889` `server_relay_verdict` / `:3094` `relay_verdict_core` |
+| Mint + ACL gate + rate limit | `crates/modules/network/src/overlay.rs:1158` `handle_overlay_relay_request` (cross-tenant `:1170-1188`, ACL `:1190-1218`) — **P3c:** it now calls `crate::org_relay::maybe_mint` beside the TURN grant (`:1224`) |
 | **The mint itself (P3c)** | `crates/modules/network/src/org_relay.rs` — `maybe_mint` (gate 1 + idempotency + audit), `plan_mint` (gates 2–5, candidate ranking by probe reports), `revoke_where` + the four trigger wrappers, `reconcile_acl` (on every policy refan), `handle_relay_probe`; `OrgRelayState` holds sessions / per-relay VNI cursors / the Lamport clock / join extras / probes, pod-local |
-| Netmap shaping | `crates/modules/network/src/overlay.rs:3179` `shape_peer` |
+| Netmap shaping | `crates/modules/network/src/overlay.rs:3198` `shape_peer` |
 | Wire model | `crates/remote_control/src/signaling.rs:4094` `NetmapPeer`; `:3967` `RelayStrategyWire` |
 | Reachability report | new `rc:overlay.relay_probe`; **not** `CapVector` (`netcheck.rs:62`) |
 | Carrier health / demotion | `crates/tunnel-core/src/overlay/runtime/establish.rs:315` `sweep_carrier_health` |

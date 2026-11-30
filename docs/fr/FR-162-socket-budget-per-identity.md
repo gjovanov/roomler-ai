@@ -3,9 +3,10 @@
 **Issue:** [#4686](https://github.com/gjovanov/roomler-ai/issues/4686) · **Status:** P0 is built and on master (2026-11-29,
 #4693), at level `shadow`: it counts, and ends no socket. P1 is built (2026-11-30): a build can run at `act`, where a
 device's oldest waiting socket over its number is ended (#4713). Production stays at `shadow` until AC1's day is read.
-No budget acts on a role before that role's counts are read. The code reads for P2 and P3 are done (2026-11-30), and
-nothing of either is built. Both are built ahead of P0's week (decided 2026-11-30), and the budget of each of their
-roles stays unset until that week is read.
+No budget acts on a role before that role's counts are read. P2 and P3 are built too (2026-11-30), ahead of P0's
+week (decided 2026-11-30): a person's seats with their marks (#4716, #4717, #4728), and the waiting step and the
+wait of a tunnel client's and a relay's socket. The budget of each of their roles stays unset until that week is
+read.
 **Builds on:** [FR-69](FR-69-modular-monolith.md) (one mechanism in the core, a policy with each role's owner)
 **Related:** [FR-22](FR-22-time-to-first-frame.md) Part 5 (a daemon's second socket at a network change),
 [FR-138](FR-138-the-session-outlives-its-control-socket.md) (what a device's hello claims back),
@@ -470,6 +471,82 @@ each item and its file, and the line numbers are in
 - **Production's level and number are not P2's to change.** The setting stays `shadow` and the number unset until
   a week of a person's counts is read (AC1), and AC6's day at `act` follows that.
 
+### What P3 built
+
+As above, this section names each item and its file, and the line numbers are in
+[real-time.md](../real-time.md#the-sockets-an-identity-holds-on-a-pod-fr-162).
+
+- **A tunnel client's socket and a device's relay socket are let in waiting**, as a device's is
+  (`SocketBudget::admit`), and each turns to carrying work at one step (`SocketWait::working`,
+  `crates/modules/network/src/socket_wait.rs`, over `Permit::working`). That step decides, as the read of a device's
+  hello does: a socket the budget ended first does none of the work the step stands in front of.
+- **A tunnel client's socket carries work once its session is in the pod's table** (`enter_session`,
+  `crates/modules/network/src/tunnel/budget.rs`), with nothing awaited between the step and that write, **or once
+  the overlay admits its client's join over it** (`after_join`, the same file). A join the overlay refuses is no
+  work: that socket still waits, and its number ends it as it ends any other. A join admitted on a socket the budget
+  ended while the join ran is no work either: the socket is dropped, and its end leaves the node.
+- **A relay socket carries work once its registration frame is read and admitted**, at the step ahead of the write
+  of its registration (`registers`, `crates/modules/network/src/derp_budget.rs`). The step is no await, so nothing
+  is awaited between the read of a device's generation and the write of its registration, which is
+  [FR-155](FR-155-one-row-new-credentials.md)'s rule. A socket the budget ended writes no registration and
+  replaces none. The registration in place, and a socket whose registration a newer one replaced, carry work, and
+  the budget ends neither.
+- **Each of the two roles has a number and a wait, and all four are unset by default**
+  (`crates/config/src/settings.rs`).
+
+  | Setting | What it is | Never under |
+  |---|---|---|
+  | `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT` | the number a tunnel client's sockets that hold no session and no admitted join are counted against on a pod | 8 |
+  | `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_SECS` | how long such a socket may wait for its work | 15 s |
+  | `ROOMLER__WS__SOCKET_BUDGET_RELAY` | the number a device's relay sockets that have sent no registration frame are counted against on a pod | 4 |
+  | `ROOMLER__WS__SOCKET_BUDGET_RELAY_WAIT_SECS` | how long such a socket may wait for its registration frame | 15 s |
+
+  With a number, `act` ends the oldest socket of the identity that still waits, once the identity holds more of
+  them than the number, and the newest is let in. With no number the role's sockets are counted against none.
+- **A wait is 30 s where its setting is unset, and then it only counts**, at every level (`TUNNEL_CLIENT_WAIT`,
+  `RELAY_WAIT`). Set, a socket whose wait runs out is ended at `act`. At `shadow` it is taken out of its number's
+  count, so the number goes on counting the sockets that still wait within their time. A tunnel client's 15 s is
+  the time a released client gives its open (`TUNNEL_OPEN_TIMEOUT`, `crates/tunnel-core/src/driver.rs`).
+- **A socket the number or the wait ended is dropped with nothing written to it**: no close frame, and no typed
+  answer. Its client reads a lost link and dials again by its own growing wait. The budget's end never takes the
+  form of an answer that ends a client for good. An answer the server gives for a reason of its own is still sent:
+  the upgrade's goodbye to a client that was removed or replaced, the refusal of an open by the open's own checks, and the overlay's
+  answer to a join.
+- **An ended socket gives back what it took, and nothing of another socket.** Its task hears the end in its loop,
+  at the read of each frame, and ahead of each wait of its start, where it asks and cuts no wait already begun.
+  Each of those gives back the socket's permit and, once it has one, its own presence seat.
+- **A tunnel client's overlay entry is the entry of the socket that joined** (`overlay_step`, `after_join` and
+  `release_entry`, in the tunnel client's file above). A join takes the entry for its socket, since the join's
+  answers reach the socket through it. A join the overlay refuses gives it back: the entry goes back to the socket
+  that held it while that socket is open, and when that socket has ended in the meantime, the socket of the
+  refused join leaves the node in its place. A socket says its own end to its queue as its loop leaves
+  (`OriginQueue::close`, `crates/modules/network/src/tunnel/queue.rs`), so its queue reads as ended from that step
+  on. A socket's end removes the entry and leaves the node only while the entry is its own, and a leave from a
+  socket that does not hold the entry is ignored. So the node of a client that joined stays in its peers' maps
+  when another socket of that client ends.
+- **The wait has counts of its own in the status and in the hour's record**, apart from the number's:
+  `waited_out`, the sockets that still waited when their wait ran out, `waited_out_ended`, the ones it ended, and
+  `waited_out_then_worked`, the ones work reached after (`crates/core/src/ws/budget_record.rs`). The record's
+  version is unchanged, and its reader prints them as one line for each role (`scripts/socket-budget-read.cjs`).
+  `waited_out_then_worked` above 0 says the wait is shorter than a real client's start, as `would_end_then_worked`
+  says it of a number.
+- **D6 and D7 are built as recommended, and both stay open.** A tunnel client has a number and a wait, and the
+  relay has a wait for the registration frame and a number on its waiting sockets only. A socket whose registration
+  a newer one replaced is not ended by the budget.
+- **What the cells hold of AC7, and what is left for the lab.** Five cells go through the real server at `act`
+  (`crates/tests/src/socket_budget_tests.rs`): over its number a tunnel client's oldest socket with no work is
+  dropped and its newest opens its session, a socket that holds a session stays, the node of a client that joined
+  stays in its peers' maps while its other sockets come and go, a socket whose join was refused is the one its
+  number ends, and on the relay the registration in place stays while sockets that send no frame come and go. One
+  of them dials with the released client's own dial (`roomler_cli::forward::dial`) and reads the drop as a lost
+  link with nothing written. Unit tests on loopback sockets hold a socket's task between its frame's read and the
+  deciding step: a socket ended there enters no session, and on the relay it writes no registration. No cell runs
+  the released client's own loop through a drop, as that loop lives in the client's binary and ends its process on
+  an answer that ends it for good. That clause of AC7, the client that dials again, gets its session and does not
+  exit, is read in the lab with the released client at `act`, ahead of any number or wait on production.
+- **Production's settings are not P3's to change.** All four stay unset until a week of each role's counts is read
+  (AC1), so a pod counts both roles and ends no socket of either, and AC7's day at `act` follows that read.
+
 ### What must not break
 
 | Case | Why it holds |
@@ -505,7 +582,8 @@ each item and its file, and the line numbers are in
 |---|---|---|
 | P0 | level `off` | Today's code path: no permit and no table |
 | P1 | level `shadow`, or the device budget unset | Counting only |
-| P2, P3 | that role's budget unset | Counting only, for that role |
+| P2 | a person's number unset | Counting only, for a person's seats |
+| P3 | the role's number and its wait unset | Counting only, for that role |
 
 ### Tests, RED first
 
@@ -542,8 +620,8 @@ each item and its file, and the line numbers are in
 | **P0** | The table and the permit, at level `shadow`. The gauges, the hourly record and its reader. AC1's reads on production | the core (`crates/core/src/ws/`), each role's upgrade, the settings, the reader beside the other production reads | level `off` |
 | **P1** | Devices at `act`: the budget on `waiting` sockets | fleet's socket | level `shadow` |
 | **P2** | Persons: a seat for each page, and a ceiling of seats. A page's newest socket takes its seat, and D3 rules the page over the ceiling. The page's part ships first | the page's socket store, the host's user socket, the core's table with its hourly record and the record's reader, and a mark each module sets for a call or a session | the budget unset |
-| **P3** | Tunnel clients and the relay: a waiting step for each, as a device has, and a wait that bounds it. The code read is done (2026-11-30) | network | the budget unset |
-| **P4** | Docs: the budget in `docs/real-time.md`, the setting in `docs/deployment.md`, the record's read in `docs/production-mongo-reads.md`, a row in `docs/README.md` | docs | |
+| **P3** | Tunnel clients and the relay: a waiting step for each, as a device has, and a wait that bounds it. Built 2026-11-30 | network, the core's table with its hourly record and the record's reader, the settings | the role's number and its wait unset |
+| **P4** | Docs: the budget in `docs/real-time.md`, the setting in `docs/deployment.md`, the record's read in `docs/production-mongo-reads.md`, a row in `docs/README.md`. Written 2026-11-30: each phase wrote its part in its own PR, and the index rows came with P3 | docs | |
 
 ## Acceptance criteria
 

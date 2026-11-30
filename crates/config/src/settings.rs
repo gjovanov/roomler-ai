@@ -1739,6 +1739,35 @@ pub struct WsSettings {
     /// Env: `ROOMLER__WS__SOCKET_BUDGET_PERSON`.
     #[serde(default)]
     pub socket_budget_person: Option<usize>,
+    /// A tunnel client's number: how many sockets of one tunnel client that
+    /// hold no session and took no overlay join a pod holds (FR-162 P3).
+    /// **Unset by default**: a tunnel client's sockets are counted and none is
+    /// ended over a number. A number under
+    /// [`WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR`] is read as the floor. Env:
+    /// `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT`.
+    #[serde(default)]
+    pub socket_budget_tunnel_client: Option<usize>,
+    /// How long a tunnel client's socket waits for its session or its
+    /// overlay join, in seconds, before `act` ends it (FR-162 P3). **Unset
+    /// by default**: the wait is the server's own and only counts. A number
+    /// under [`WS_SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_FLOOR_SECS`] is read as the
+    /// floor. Env: `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_SECS`.
+    #[serde(default)]
+    pub socket_budget_tunnel_client_wait_secs: Option<u64>,
+    /// A device's number on the relay: how many relay sockets of one device
+    /// that have sent no registration frame a pod holds (FR-162 P3).
+    /// **Unset by default**: a device's relay sockets are counted and none is
+    /// ended over a number. A number under [`WS_SOCKET_BUDGET_RELAY_FLOOR`]
+    /// is read as the floor. Env: `ROOMLER__WS__SOCKET_BUDGET_RELAY`.
+    #[serde(default)]
+    pub socket_budget_relay: Option<usize>,
+    /// How long a device's relay socket waits for its registration frame, in
+    /// seconds, before `act` ends it (FR-162 P3). **Unset by default**: the
+    /// wait is the server's own and only counts. A number under
+    /// [`WS_SOCKET_BUDGET_RELAY_WAIT_FLOOR_SECS`] is read as the floor. Env:
+    /// `ROOMLER__WS__SOCKET_BUDGET_RELAY_WAIT_SECS`.
+    #[serde(default)]
+    pub socket_budget_relay_wait_secs: Option<u64>,
 }
 
 /// The least a person's number can be. A person's ordinary use is a few
@@ -1750,6 +1779,32 @@ pub const WS_SOCKET_BUDGET_PERSON_FLOOR: usize = 8;
 /// replacement a daemon dials at a network change (FR-22 Part 5), and two
 /// attempts the daemon gave up that the server still holds.
 pub const WS_SOCKET_BUDGET_DEVICE_FLOOR: usize = 4;
+
+/// The least a tunnel client's number can be. Each `roomler forward` or
+/// `roomler socks5` process holds one socket, and a mesh process one for each
+/// device it reaches. After a roll all of them dial in the same second, and
+/// each waits until its session opens. A number that one client's own
+/// processes reach ends that client's own attempts, each of which then dials
+/// again by its growing wait.
+pub const WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR: usize = 8;
+
+/// The least a tunnel client's wait can be, in seconds: the time a released
+/// client gives its own attempt (`TUNNEL_OPEN_TIMEOUT`,
+/// `crates/tunnel-core/src/driver.rs`). A shorter wait would end a socket
+/// whose client is still waiting on it.
+pub const WS_SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_FLOOR_SECS: u64 = 15;
+
+/// The least a device's number on the relay can be. A daemon dials its relay
+/// again 1 s to 10 s after a lost one, and gives a dial up after 30 s with no
+/// upgrade, so one network change can leave a few of its dials at the pod
+/// before one registers. The same as a device's control sockets.
+pub const WS_SOCKET_BUDGET_RELAY_FLOOR: usize = 4;
+
+/// The least a relay socket's wait can be, in seconds. A daemon sends its
+/// registration as its first frame the moment its upgrade is done, so the
+/// wait holds only that frame's way to the pod: on a link that loses it,
+/// four retransmissions of a TCP segment (1 + 2 + 4 + 8 s).
+pub const WS_SOCKET_BUDGET_RELAY_WAIT_FLOOR_SECS: u64 = 15;
 
 fn ws_default_socket_budget() -> String {
     "shadow".to_string()
@@ -1765,6 +1820,10 @@ impl Default for WsSettings {
             socket_budget: ws_default_socket_budget(),
             socket_budget_device: ws_default_socket_budget_device(),
             socket_budget_person: None,
+            socket_budget_tunnel_client: None,
+            socket_budget_tunnel_client_wait_secs: None,
+            socket_budget_relay: None,
+            socket_budget_relay_wait_secs: None,
         }
     }
 }
@@ -1780,6 +1839,34 @@ impl WsSettings {
     pub fn person_seats_at_most(&self) -> Option<usize> {
         self.socket_budget_person
             .map(|n| n.max(WS_SOCKET_BUDGET_PERSON_FLOOR))
+    }
+
+    /// A tunnel client's number, never under the floor, or `None` where its
+    /// sockets are only counted.
+    pub fn tunnel_client_waiting_at_most(&self) -> Option<usize> {
+        self.socket_budget_tunnel_client
+            .map(|n| n.max(WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR))
+    }
+
+    /// A tunnel client's wait in seconds, never under the floor, or `None`
+    /// where the wait is the server's own and only counts.
+    pub fn tunnel_client_wait_secs(&self) -> Option<u64> {
+        self.socket_budget_tunnel_client_wait_secs
+            .map(|n| n.max(WS_SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_FLOOR_SECS))
+    }
+
+    /// A device's number on the relay, never under the floor, or `None`
+    /// where its relay sockets are only counted.
+    pub fn relay_waiting_at_most(&self) -> Option<usize> {
+        self.socket_budget_relay
+            .map(|n| n.max(WS_SOCKET_BUDGET_RELAY_FLOOR))
+    }
+
+    /// A relay socket's wait in seconds, never under the floor, or `None`
+    /// where the wait is the server's own and only counts.
+    pub fn relay_wait_secs(&self) -> Option<u64> {
+        self.socket_budget_relay_wait_secs
+            .map(|n| n.max(WS_SOCKET_BUDGET_RELAY_WAIT_FLOOR_SECS))
     }
 }
 
@@ -2395,7 +2482,71 @@ mod tunnel_resume_tests {
 
 #[cfg(test)]
 mod ws_socket_budget_tests {
-    use super::{WS_SOCKET_BUDGET_DEVICE_FLOOR, WS_SOCKET_BUDGET_PERSON_FLOOR, WsSettings};
+    use super::{
+        WS_SOCKET_BUDGET_DEVICE_FLOOR, WS_SOCKET_BUDGET_PERSON_FLOOR, WS_SOCKET_BUDGET_RELAY_FLOOR,
+        WS_SOCKET_BUDGET_RELAY_WAIT_FLOOR_SECS, WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR,
+        WS_SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_FLOOR_SECS, WsSettings,
+    };
+
+    /// FR-162 P3: a device's number and wait on the relay are unset by
+    /// default, so its relay sockets are counted and its wait ends none, and
+    /// each value given is never under its floor.
+    #[test]
+    fn a_relays_number_and_wait_are_unset_by_default_and_keep_their_floors() {
+        let read = |s: &WsSettings| (s.relay_waiting_at_most(), s.relay_wait_secs());
+        assert_eq!(read(&WsSettings::default()), (None, None));
+        let level_only: WsSettings =
+            serde_json::from_value(serde_json::json!({ "socket_budget": "act" })).unwrap();
+        assert_eq!(read(&level_only), (None, None));
+        assert_eq!(WS_SOCKET_BUDGET_RELAY_FLOOR, 4);
+        assert_eq!(WS_SOCKET_BUDGET_RELAY_WAIT_FLOOR_SECS, 15);
+        for (given, read_as) in [(0usize, 4usize), (3, 4), (4, 4), (5, 5)] {
+            let s: WsSettings =
+                serde_json::from_value(serde_json::json!({ "socket_budget_relay": given }))
+                    .unwrap();
+            assert_eq!(read(&s), (Some(read_as), None), "given {given}");
+        }
+        for (given, read_as) in [(0u64, 15u64), (14, 15), (15, 15), (40, 40)] {
+            let s: WsSettings = serde_json::from_value(
+                serde_json::json!({ "socket_budget_relay_wait_secs": given }),
+            )
+            .unwrap();
+            assert_eq!(read(&s), (None, Some(read_as)), "given {given}");
+        }
+    }
+
+    /// FR-162 P3: a tunnel client's number and wait are unset by default, so
+    /// its sockets are counted and its wait ends none, and each value given
+    /// is never under its floor.
+    #[test]
+    fn a_tunnel_clients_number_and_wait_are_unset_by_default_and_keep_their_floors() {
+        let unset = |s: &WsSettings| {
+            (
+                s.tunnel_client_waiting_at_most(),
+                s.tunnel_client_wait_secs(),
+            )
+        };
+        assert_eq!(unset(&WsSettings::default()), (None, None));
+        let level_only: WsSettings =
+            serde_json::from_value(serde_json::json!({ "socket_budget": "act" })).unwrap();
+        assert_eq!(unset(&level_only), (None, None));
+        assert_eq!(WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR, 8);
+        assert_eq!(WS_SOCKET_BUDGET_TUNNEL_CLIENT_WAIT_FLOOR_SECS, 15);
+        for (given, read_as) in [(0u64, 8u64), (1, 8), (8, 8), (9, 9), (64, 64)] {
+            let s: WsSettings =
+                serde_json::from_value(serde_json::json!({ "socket_budget_tunnel_client": given }))
+                    .unwrap();
+            let n = usize::try_from(read_as).unwrap();
+            assert_eq!(unset(&s), (Some(n), None), "given {given}");
+        }
+        for (given, read_as) in [(0u64, 15u64), (14, 15), (15, 15), (30, 30), (600, 600)] {
+            let s: WsSettings = serde_json::from_value(
+                serde_json::json!({ "socket_budget_tunnel_client_wait_secs": given }),
+            )
+            .unwrap();
+            assert_eq!(unset(&s), (None, Some(read_as)), "given {given}");
+        }
+    }
 
     /// FR-162 P2: with no number a person's seats are only counted, and a
     /// number is never under its floor.

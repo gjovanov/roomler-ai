@@ -1253,8 +1253,9 @@ async fn a_new_open_ends_the_session_it_replaces() {
 /// accepted, half-closed and closed (the flows' part of the burst the queue is
 /// sized for, `OUTBOUND_CAP`), reaches the client in the order the exit sent
 /// it; the socket is then still served, and its queue is still registered for
-/// the session and the overlay; and one frame of each kind the server relays
-/// reaches it too.
+/// the session; and one frame of each kind the server relays reaches it too.
+/// The socket never joined the overlay, so it holds no overlay entry
+/// (FR-162 P3: the entry is the socket's that joined).
 #[tokio::test]
 async fn a_tunnel_client_that_reads_stays_connected_while_the_exit_relays_to_it() {
     use bson::oid::ObjectId;
@@ -1359,8 +1360,8 @@ async fn a_tunnel_client_that_reads_stays_connected_while_the_exit_relays_to_it(
         "the client's queue is still registered for the session"
     );
     assert!(
-        network.overlay_nodes_by_id.contains_key(&client_oid),
-        "the client's queue is still registered for the overlay"
+        !network.overlay_nodes_by_id.contains_key(&client_oid),
+        "a socket that never joined the overlay holds no overlay entry"
     );
 
     exit_frames_reach_the_client(&mut exit, &mut client, &session, 1000).await;

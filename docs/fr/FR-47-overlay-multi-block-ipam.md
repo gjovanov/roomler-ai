@@ -53,7 +53,7 @@ offline** — including to the operator looking at the dashboard.
 
 P2 (#1081) replaced that `Err` arm. The join now refuses with a reason
 (`AddressSpaceExhausted`, or `StoreUnavailable` for a store fault;
-`crates/modules/network/src/overlay.rs:543-555`), and `refuse` (`:284-301`) logs it at
+`crates/modules/network/src/overlay.rs:561-573`), and `refuse` (`:302-319`) logs it at
 `error!` and sends `OverlayJoinRefused` to a node that can read one.
 
 ### 1c. Roughly half of the oldest org's issued ordinals belong to no document

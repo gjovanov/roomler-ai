@@ -822,7 +822,7 @@ A pod counts the sockets each identity holds
 ([FR-162](fr/FR-162-socket-budget-per-identity.md)). As each hour of the clock ends it writes
 one document of `stats_sockets`: for each socket role, how many identities peaked at how many
 sockets, and what the socket budget did or, at `shadow`, would have done (`hour_document`,
-`crates/core/src/ws/budget_record.rs:108`). A record holds counts and no identity.
+`crates/core/src/ws/budget_record.rs:111`). A record holds counts and no identity.
 `scripts/socket-budget-read.cjs` reads a window of those records and folds it into what a
 role's number is chosen from.
 
@@ -840,7 +840,7 @@ it had: read the hours before the roll and those after it in two reads (`SOCKETS
 ```bash
 scripts/prod-mongo-read.sh --mars --yes scripts/socket-budget-read.cjs | grep -o 'OUT .*'                        # the last 7 days
 scripts/prod-mongo-read.sh --mars --yes --env SOCKETS_HOURS=1 scripts/socket-budget-read.cjs | grep -o 'OUT .*'    # and one line per hour, pod and role
-node scripts/socket-budget-read.cjs --self-test    # the fold, the stops and the bounds, on invented records (54 checks)
+node scripts/socket-budget-read.cjs --self-test    # the fold, the stops and the bounds, on invented records (63 checks)
 node scripts/socket-budget-read.cjs --fixtures     # those records as `stats_sockets` documents, stamped into the last hours: a rehearsal's seed
 node scripts/socket-budget-read.cjs --want         # the lines a read of that seed prints, the window's own line aside (`--want-hours`: with `SOCKETS_HOURS=1`)
 ```
@@ -848,15 +848,15 @@ node scripts/socket-budget-read.cjs --want         # the lines a read of that se
 **What bounds it.** The collection is small by construction: one document per pod, process and
 hour, kept 90 days. Two pods write 48 a day, and a restarted pod adds one short record. The
 reader sizes the collection first (`estimatedDocumentCount`), then runs one `find` on the `ts`
-index, sorted by it (`mongoMain`, `scripts/socket-budget-read.cjs:268`).
+index, sorted by it (`mongoMain`, `scripts/socket-budget-read.cjs:293`).
 
 | Bound | Value | Where |
 |---|---|---|
-| the window | 31 days. Over it the read is refused before any query | `MAX_WINDOW_DAYS`, `scripts/socket-budget-read.cjs:61` |
-| the records of a window | 10 000. Over it the read ends with `OUT STOPPED the window holds over 10000 records` and folds nothing, because a window folded in part would read as a quiet one | `MAX_RECORDS`, `scripts/socket-budget-read.cjs:62` |
-| the query | 30 s (`maxTimeMS`), on the `ts` index by hint | `mongoMain`, `scripts/socket-budget-read.cjs:268` |
+| the window | 31 days. Over it the read is refused before any query | `MAX_WINDOW_DAYS`, `scripts/socket-budget-read.cjs:66` |
+| the records of a window | 10 000. Over it the read ends with `OUT STOPPED the window holds over 10000 records` and folds nothing, because a window folded in part would read as a quiet one | `MAX_RECORDS`, `scripts/socket-budget-read.cjs:67` |
+| the query | 30 s (`maxTimeMS`), on the `ts` index by hint | `mongoMain`, `scripts/socket-budget-read.cjs:293` |
 
-**What it prints**, each line behind `OUT ` (`fold`, `scripts/socket-budget-read.cjs:165`):
+**What it prints**, each line behind `OUT ` (`fold`, `scripts/socket-budget-read.cjs:180`):
 
 | Line | What it says |
 |---|---|
@@ -867,8 +867,9 @@ index, sorted by it (`mongoMain`, `scripts/socket-budget-read.cjs:268`).
 | `<role>: with no work yet, peak …` | the same peaks for sockets that had carried no work yet: a device's before its hello. A device's number is measured against these |
 | `<role>: identity-hours over a number of … (sockets with no work yet)` | the same count against those peaks |
 | `<role>: the least of those numbers no identity passed with no work yet` | the smallest of the five that no identity passed in the window |
-| `<role>: no socket was held with no work yet` | the role's sockets carry work from their first frame (a person's, a tunnel client's, the relay's), so the three lines above have nothing to say |
-| `<role>: number in force …` | the number the role's owner gave the budget, by records, and what the budget counted under it: the sockets it would have ended, how many of those went on to carry work, the sockets it ended, and the youngest socket it ended or marked |
+| `<role>: no socket was held with no work yet` | no socket of the role waited in the records read: a person's sockets carry work from their first frame, so the three lines above have nothing to say |
+| `<role>: number in force …` | the number the role's owner gave the budget, by records, and what the budget counted under it: the sockets it would have ended, how many of those went on to carry work, the sockets it ended, and the youngest socket it ended or marked. These are the number's counts alone |
+| `<role>: wait ran out …, then worked …; ended … (in … of … record(s) with the role)` | the wait's own counts (FR-162 P3), summed over the records that carry them: the sockets that still waited when their wait ran out, how many of those went on to carry work, and how many the budget ended at `act`. A record written before these counts holds none, and the line says in how many records with the role they are counted. ⚠️ A wait is set only where `then worked` reads 0 through the role's `shadow` hours, as a number is given only where the number's own `then worked` does. With `SOCKETS_HOURS=1` each hour's line carries them too, as `waited_out=`, `waited_out_ended=` and `waited_out_then_worked=` |
 | `NOTE … at act` | some hours in the window were written at `act`. There the budget ends the socket over the number, so no peak passes the number in force by more than one, and a larger number reads as never passed. A number is read from `shadow` hours |
 | `person: seats counted in … of … record(s) with a person; peak …; most …` | person-hours by the most seats held at once, in the same buckets, and the most one person held: one seat for each page, and one for each socket that names no page. Only the records of a pod that counts seats carry them (FR-162 P2), and the line says how many do |
 | `person: person-hours over a ceiling of … (seats)` | in how many person-hours a ceiling of 1, 2, 4, 8 or 16 seats would have been passed. A person's ceiling is read from this line |
@@ -889,12 +890,12 @@ force, and they are the same with a ceiling given and with none.
 
 | Setting (`--env NAME=VALUE`) | What it does |
 |---|---|
-| `SOCKETS_SINCE`, `SOCKETS_UNTIL` | the window, by the records' hour (ISO 8601). Default: the last 7 days. Over 31 days is refused (`windowOf`, `scripts/socket-budget-read.cjs:252`) |
+| `SOCKETS_SINCE`, `SOCKETS_UNTIL` | the window, by the records' hour (ISO 8601). Default: the last 7 days. Over 31 days is refused (`windowOf`, `scripts/socket-budget-read.cjs:277`) |
 | `SOCKETS_HOURS=1` | also one line per hour, pod and role |
 | `SOCKETS_URI`, `SOCKETS_DB` | another server and database: a rehearsal's |
 
 **One test holds the reader to the writer.** `the_reader_reads_the_record_the_pod_writes`
-(`crates/core/src/ws/budget_record.rs:377`) reads this script's collection, version, hour,
+(`crates/core/src/ws/budget_record.rs:420`) reads this script's collection, version, hour,
 roles, buckets and field lists and compares them with the document a pod writes. A field
 renamed on one side alone fails it, and so does a bucket whose top moved.
 
