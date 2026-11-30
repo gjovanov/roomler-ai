@@ -30,7 +30,16 @@
  *   decoder would hide that and leave a black page.
  * - With the per-browser kill switch set (`roomler-rc-decode-recover=0`).
  * - Past the budget. A stream this decoder cannot take fails again on every key
- *   frame, so the session goes back to the watchdog's path, which re-creates it.
+ *   frame. The worker reports the error once, and the page restarts the decode
+ *   path in place (FR-148 P4b-6 step 6b, `composables/rcDecodeRestart.ts`),
+ *   which uses none of this budget; three restarts each fed a whole key frame
+ *   with no frame out are its codec verdict, which bans the transport.
+ *
+ * What a chunk gap does to the gate was this module's too, until FR-148 P4b-6:
+ * close it on `video-bytes`, never on `video-deadline`, where a gap was
+ * routine. The frame order (`rc-frame-order.ts`) decides it now, by what was
+ * lost: a referenced frame closes it on either channel, a discardable one on
+ * neither, and with the switch off a gap leaves it open, as before R1.
  */
 
 /** Rebuilds allowed inside `DECODE_RECOVER_WINDOW_MS`. The agent answers at most
@@ -54,22 +63,15 @@ export interface DecodeRecovery {
    *  (the idempotent visible-canvas re-init) leaves it as it was. Off until the
    *  main thread says otherwise, like the worker's other session flags. */
   setEnabled(on: boolean): void
-  /** A chunk gap, revealed by a message off an `unordered` channel or not.
-   *  True: the deltas behind it wait at the gate for a key frame. False: they
-   *  decode with artefacts, as before R1, and the picture moves. That is the
-   *  switch's old path, and the unordered channel's only path: a lost packet
-   *  there kills its chunk, which is routine, and at 1 % loss a key frame
-   *  rarely survives whole (FR-135 §6.8). A gate waiting for one holds the
-   *  picture still until the watchdog re-creates the session.
-   *
-   *  FR-148 P4b-2 — the unordered channel is `video-deadline`, and the channel
-   *  is the message's: `video-bytes` is always ordered now. */
-  gapClosesGate(unordered: boolean): boolean
   /** The decoder failed. True: build a new decoder, ask for a key frame, and do
    *  not report the error as fatal. False: report it as before. */
   onFailure(framesDecoded: number, nowMs: number): boolean
   /** A frame came out of the decoder. Returns the outage it ended, once. */
   onOutput(nowMs: number): DecodeRecovered | null
+  /** FR-148 P4b-6 step 6b — the page restarted the decode path in place: an
+   *  outage in progress ends unreported, so the frame after the restart is no
+   *  recovery of R1's, and the budget stays as it is. */
+  onRestart(): void
   /** Decoders built during the outage in progress; 0 when there is none. */
   readonly attempts: number
 }
@@ -83,9 +85,6 @@ export function createDecodeRecovery(): DecodeRecovery {
   return {
     setEnabled(on: boolean): void {
       enabled = on
-    },
-    gapClosesGate(unordered: boolean): boolean {
-      return enabled && !unordered
     },
     onFailure(framesDecoded: number, nowMs: number): boolean {
       if (!enabled || framesDecoded === 0) return false
@@ -102,6 +101,10 @@ export function createDecodeRecovery(): DecodeRecovery {
       outageSince = null
       attempts = 0
       return recovered
+    },
+    onRestart(): void {
+      outageSince = null
+      attempts = 0
     },
     get attempts() {
       return attempts

@@ -66,6 +66,10 @@ pub struct Settings {
     /// installers and the download cards. Absent ⇒ every switch off.
     #[serde(default)]
     pub setup: SetupSettings,
+    /// FR-162 — how many sockets one identity holds on a pod. Absent ⇒
+    /// `shadow`: sockets are counted and none is ended.
+    #[serde(default)]
+    pub ws: WsSettings,
 }
 
 /// FR-129 B1-s — `[setup]`, env `ROOMLER__SETUP__*`: the switches
@@ -965,12 +969,22 @@ impl Default for ReleasesSettings {
 /// waits. Env: `ROOMLER__RC__WS_RX_DEADLINE_SECS` etc.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RcSettings {
-    /// Reap an agent/tunnel WS after this many seconds without ANY
-    /// inbound frame (the agent pings every 25 s and heartbeats every
-    /// 30 s, so a healthy leg is never silent this long).
+    /// Reap an agent WS after this many seconds without ANY inbound frame
+    /// (the agent pings every 25 s and heartbeats every 30 s, so a healthy
+    /// leg is never silent this long). A tunnel client's socket has its own
+    /// deadline, below.
     pub ws_rx_deadline_secs: u64,
     /// How often the read loop checks the deadline.
     pub ws_liveness_tick_secs: u64,
+    /// #4571 — a test's period for the server's keepalive Ping on a tunnel
+    /// client's socket, which then ends after three periods with no frame
+    /// from the client. `None` everywhere else: a deployment runs the
+    /// network module's own 30 s, so 90 s (`TUNNEL_PING_EVERY`,
+    /// `crates/modules/network/src/tunnel.rs`), and `serde(skip)` keeps this
+    /// out of the environment and every config file, so no deployment can
+    /// set it. The two-pod integration tests set it short.
+    #[serde(skip)]
+    pub tunnel_ping_every: Option<std::time::Duration>,
     /// P4 — per-tenant coalescing window for `device:presence` fan-out.
     /// A pod roll reconnects a whole fleet within seconds; batching turns
     /// that into one WS event per tenant instead of one per agent.
@@ -1085,8 +1099,8 @@ pub struct RcSettings {
     /// #2267 — a removal tells a CONNECTED device at once: the kick queues
     /// `rc:goodbye AgentDeleted` on its socket, and its daemon stops as it
     /// would at its next connection. Default **true**. `false` is the kill
-    /// switch: the kick only takes the device out of the hub, and the device
-    /// keeps its socket until something else drops it, as before #2267.
+    /// switch: the device is not told. Either way the server ends the
+    /// device's control socket within 5 s of the kick (#4670).
     /// Env: `ROOMLER__RC__REMOVAL_GOODBYE`.
     #[serde(default = "default_true")]
     pub removal_goodbye: bool,
@@ -1116,6 +1130,16 @@ pub struct RcSettings {
     /// it at 120 s. Env: `ROOMLER__RC__SESSION_RESUME_SECS`.
     #[serde(default)]
     pub session_resume_secs: u64,
+    /// FR-158 P2: how long a live quic-v1 tunnel session may outlive the
+    /// control socket of either of its two devices, in seconds: the window
+    /// the hub announces to a device that advertises `tunnel-resume` and is
+    /// in the resume scope (the platform admin's list,
+    /// `/api/admin/rc-resume-scope`). Default 0: off. No window is announced,
+    /// a socket loss ends the session as it always has, and a claim is
+    /// answered `rc:tunnel.terminate`. The device caps it at 120 s. Env:
+    /// `ROOMLER__RC__TUNNEL_RESUME_SECS`.
+    #[serde(default)]
+    pub tunnel_resume_secs: u64,
     /// FR-157 P2 — read a Mac's screen-worker word (`capabilities.gui_worker`):
     /// the `gui_workers` counts in the org and platform overviews, the device
     /// list's `?gui_worker=` filter, and the word in the device list's rows.
@@ -1137,10 +1161,66 @@ pub struct RcSettings {
     /// Env: `ROOMLER__RC__TUNNEL_INSTANCE_ID`.
     #[serde(default = "default_true")]
     pub tunnel_instance_id: bool,
+    /// FR-22 Part 5 — how far this server accepts a control socket's
+    /// hand-over: `off`, `shadow` or `act`. It is told after the hello to a
+    /// device that advertises `ws-handover` (`rc:agent.handover`), and the
+    /// device then does the lower of this level and its own
+    /// `control_ws_handover` key. Default **shadow**: such a device opens a
+    /// second control socket at a network change, times it and closes it
+    /// unused. `off` is the fleet-wide switch: nothing is announced, and from
+    /// its next connection no device opens a second socket. A word that names
+    /// no level is read as `off`. Env: `ROOMLER__RC__CONTROL_WS_HANDOVER`.
+    #[serde(default = "default_control_ws_handover")]
+    pub control_ws_handover: String,
+    /// #4649 — a test's send deadline for a tunnel client's socket: how long
+    /// one write to it may take before the socket ends as a lost link. `None`
+    /// everywhere else: a deployment runs the network module's own 30 s
+    /// (`TUNNEL_SEND_DEADLINE`, `crates/modules/network/src/tunnel.rs`), and,
+    /// as for `tunnel_ping_every`, `serde(skip)` keeps this out of the
+    /// environment and every config file. The integration tests set it short.
+    #[serde(skip)]
+    pub tunnel_send_deadline: Option<std::time::Duration>,
+    /// #4600 — a test's period for the server's Ping on a user socket (`/ws`
+    /// with no `role`), which then ends after three periods with no frame from
+    /// the client. `None` everywhere else: a deployment runs core's own 30 s, so
+    /// 90 s (`USER_SOCKET_PING_EVERY`, `crates/core/src/ws/writer.rs`), and, as
+    /// for `tunnel_ping_every`, `serde(skip)` keeps this out of the environment
+    /// and every config file. The integration tests set it short.
+    #[serde(skip)]
+    pub user_socket_ping_every: Option<std::time::Duration>,
+    /// #4657 — a test's send deadline for a user socket: how long one write to
+    /// it may take before the connection ends as a lost link. `None` everywhere
+    /// else: a deployment runs core's own 30 s (`USER_SOCKET_SEND_DEADLINE`,
+    /// `crates/core/src/ws/writer.rs`), and `serde(skip)` keeps this out of the
+    /// environment and every config file. The integration tests set it short.
+    #[serde(skip)]
+    pub user_socket_send_deadline: Option<std::time::Duration>,
+    /// #4675 — a test's base send deadline for a device's control socket (the
+    /// agent socket): one write to it may take this long plus the time its
+    /// bytes take at the floor rate, before the socket ends as a lost link.
+    /// `None` everywhere else: a deployment runs the fleet module's own 30 s
+    /// (`AGENT_SOCKET_SEND_DEADLINE`, `crates/modules/fleet/src/socket.rs`),
+    /// and `serde(skip)` keeps this out of the environment and every config
+    /// file. It sets the base only; the floor rate stays. The integration tests
+    /// set it short.
+    #[serde(skip)]
+    pub agent_socket_send_deadline: Option<std::time::Duration>,
+    /// #4685 — a test's pause in a device's control-socket registration: right
+    /// after the Hub admits the connection, and before the registration reads
+    /// the device's row on the primary. `None` everywhere else: a deployment
+    /// never pauses there, and, as for `tunnel_ping_every`, `serde(skip)`
+    /// keeps this out of the environment and every config file. The
+    /// integration tests set it to change the row during the pause.
+    #[serde(skip)]
+    pub registration_row_check_pause: Option<std::time::Duration>,
 }
 
 fn default_agent_token_ttl_secs() -> u64 {
     365 * 24 * 60 * 60
+}
+
+fn default_control_ws_handover() -> String {
+    "shadow".to_string()
 }
 
 impl Default for RcSettings {
@@ -1148,6 +1228,7 @@ impl Default for RcSettings {
         Self {
             ws_rx_deadline_secs: 90,
             ws_liveness_tick_secs: 30,
+            tunnel_ping_every: None,
             presence_batch_ms: 2000,
             presence_sweep_secs: 30,
             rehome_direction_guard_ms: 5000,
@@ -1169,8 +1250,15 @@ impl Default for RcSettings {
             org_session_cap: true,
             session_slots: false,
             session_resume_secs: 0,
+            tunnel_resume_secs: 0,
             gui_worker_read: false,
             tunnel_instance_id: true,
+            control_ws_handover: default_control_ws_handover(),
+            tunnel_send_deadline: None,
+            user_socket_ping_every: None,
+            user_socket_send_deadline: None,
+            agent_socket_send_deadline: None,
+            registration_row_check_pause: None,
         }
     }
 }
@@ -1601,6 +1689,61 @@ pub struct RelayCosts {
     pub sfu_participant_hour: Option<f64>,
 }
 
+/// FR-162 — `[ws]`, env `ROOMLER__WS__*`: how many sockets one identity holds
+/// on a pod (`roomler_core::ws::budget`). The section is optional, and an
+/// absent one counts sockets and ends none.
+#[derive(Debug, Deserialize, Clone)]
+pub struct WsSettings {
+    /// How far the socket budget goes: `off`, `shadow` or `act`.
+    ///
+    /// - `off` takes no permit: the code path of a build without the budget.
+    /// - `shadow` counts every socket by its identity, and marks the one
+    ///   `act` would have ended.
+    /// - `act` ends, for a role that has a number below, an identity's oldest
+    ///   socket that carries no work when a newer one is let in over that
+    ///   number. A role with no number is counted.
+    ///
+    /// A word that names no level is read as `off`. Default **shadow**. Env:
+    /// `ROOMLER__WS__SOCKET_BUDGET`.
+    #[serde(default = "ws_default_socket_budget")]
+    pub socket_budget: String,
+    /// A device's number: how many control sockets of one device that have
+    /// not said hello a pod holds. A number under
+    /// [`WS_SOCKET_BUDGET_DEVICE_FLOOR`] is read as the floor. Default **4**.
+    /// Env: `ROOMLER__WS__SOCKET_BUDGET_DEVICE`.
+    #[serde(default = "ws_default_socket_budget_device")]
+    pub socket_budget_device: usize,
+}
+
+/// The least a device's number can be: one reconnect in flight, the
+/// replacement a daemon dials at a network change (FR-22 Part 5), and two
+/// attempts the daemon gave up that the server still holds.
+pub const WS_SOCKET_BUDGET_DEVICE_FLOOR: usize = 4;
+
+fn ws_default_socket_budget() -> String {
+    "shadow".to_string()
+}
+
+fn ws_default_socket_budget_device() -> usize {
+    WS_SOCKET_BUDGET_DEVICE_FLOOR
+}
+
+impl Default for WsSettings {
+    fn default() -> Self {
+        Self {
+            socket_budget: ws_default_socket_budget(),
+            socket_budget_device: ws_default_socket_budget_device(),
+        }
+    }
+}
+
+impl WsSettings {
+    /// A device's number, never under the floor.
+    pub fn device_waiting_at_most(&self) -> usize {
+        self.socket_budget_device.max(WS_SOCKET_BUDGET_DEVICE_FLOOR)
+    }
+}
+
 impl Settings {
     /// [`ModulesSettings::switched_off`] — what boot logs and
     /// `GET /api/capabilities` report, so `modules = compiled − switched_off`
@@ -1679,8 +1822,10 @@ impl Settings {
             .set_default("rc.org_session_cap", true)?
             .set_default("rc.session_slots", false)?
             .set_default("rc.session_resume_secs", 0)?
+            .set_default("rc.tunnel_resume_secs", 0)?
             .set_default("rc.gui_worker_read", false)?
             .set_default("rc.tunnel_instance_id", true)?
+            .set_default("rc.control_ws_handover", "shadow")?
             .set_default("s3.enabled", false)?
             .set_default("s3.endpoint", "http://localhost:9000")?
             .set_default("s3.access_key", "minioadmin")?
@@ -2188,6 +2333,51 @@ mod redis_bound_tests {
                 (3000, 3000),
                 "the probe leaves #3840's bounds alone"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tunnel_resume_tests {
+    use super::RcSettings;
+
+    /// FR-158 P2: the tunnel window is off unless a deployment names one.
+    /// A guard: it holds before P2a's code and after it.
+    #[test]
+    fn the_tunnel_window_defaults_to_off() {
+        assert_eq!(RcSettings::default().tunnel_resume_secs, 0);
+        assert!(
+            include_str!("settings.rs").contains(".set_default(\"rc.tunnel_resume_secs\", 0)"),
+            "the loader names the default too"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ws_socket_budget_tests {
+    use super::{WS_SOCKET_BUDGET_DEVICE_FLOOR, WsSettings};
+
+    /// FR-162: a deployment that names nothing counts sockets and ends none,
+    /// and a device's number is never under its floor.
+    #[test]
+    fn an_absent_section_counts_and_a_devices_number_keeps_its_floor() {
+        let absent = WsSettings::default();
+        assert_eq!(absent.socket_budget, "shadow");
+        assert_eq!(absent.device_waiting_at_most(), 4);
+        assert_eq!(WS_SOCKET_BUDGET_DEVICE_FLOOR, 4);
+
+        // A section that names one key keeps the other's default.
+        let level_only: WsSettings =
+            serde_json::from_value(serde_json::json!({ "socket_budget": "off" })).unwrap();
+        assert_eq!(level_only.socket_budget, "off");
+        assert_eq!(level_only.device_waiting_at_most(), 4);
+
+        for (given, read_as) in [(0usize, 4usize), (1, 4), (4, 4), (5, 5), (64, 64)] {
+            let s: WsSettings =
+                serde_json::from_value(serde_json::json!({ "socket_budget_device": given }))
+                    .unwrap();
+            assert_eq!(s.device_waiting_at_most(), read_as, "given {given}");
+            assert_eq!(s.socket_budget, "shadow");
         }
     }
 }

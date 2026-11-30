@@ -555,13 +555,13 @@ impl AgentDao {
             .await
     }
 
-    /// [`Self::find_any_in_tenant`], read on the primary whatever the
-    /// connection string prefers. For the token rotation (FR-155): its
-    /// admission decides on the row's generation and last rotation as read,
-    /// its update compares against the primary's row ([`Self::rotate_token`]),
-    /// and after an update that matched nothing it reads the row again to say
-    /// why. The agent socket's (P1c) and DERP's (P1d) registrations read it here, as
-    /// does an answer asked again (P1e). Each read must see what the primary has applied.
+    /// [`Self::find_any_in_tenant`], read on the primary whatever the connection string
+    /// prefers. For the token rotation (FR-155): its admission decides on the row's
+    /// generation and last rotation as read, its update compares against the primary's
+    /// row ([`Self::rotate_token`]), and after an update that matched nothing it reads
+    /// the row again to say why. The agent socket's (P1c) and DERP's (P1d) registrations
+    /// read it here, as do an answer asked again (P1e) and an overlay join's check of its
+    /// owner after its write (#4674). Each read must see what the primary has applied.
     #[expect(
         clippy::disallowed_methods,
         reason = "the token rotation tells a removed device that it was removed, as the revocation checks do"
@@ -617,6 +617,13 @@ impl AgentDao {
 
     /// #3565: the one writer of the row's `agent_version`, from the daemon's
     /// own hello. An enrollment never writes it.
+    ///
+    /// #4685 — written only on a row that is live and not quarantined: the
+    /// row a registration admits (the fleet module's `refusal_reason`). On a
+    /// removed or quarantined row a hello writes nothing, its `Online` and its
+    /// `conn_id` included, and answers `false`, as it does for a row that is
+    /// gone. So a registration writes nothing on a row that its own read of
+    /// the row, after the admit, then refuses.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_hello(
         &self,
@@ -664,8 +671,13 @@ impl AgentDao {
         }
         // FR-55 P4 — a hello is the device awake again: whatever it last
         // said about going to sleep is over ([`Self::record_sleep`]).
+        let admitted = doc! {
+            "_id": agent_id,
+            "deleted_at": null,
+            "status": { "$ne": bson::to_bson(&AgentStatus::Quarantined).unwrap() },
+        };
         self.base
-            .update_by_id(agent_id, doc! { "$set": set, "$unset": { "sleep": "" } })
+            .update_one(admitted, doc! { "$set": set, "$unset": { "sleep": "" } })
             .await
     }
 

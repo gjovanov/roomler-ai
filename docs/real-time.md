@@ -57,10 +57,10 @@ The shared rules live in `crates/remote_control/src/upgrade_auth.rs`.
 
 From 0.4.210 every native dial puts its credential in an `Authorization: Bearer`
 header whose value is marked sensitive: the daemon's control socket
-(`agents/roomlerd/src/signaling.rs:1874`), its central and regional DERP sockets
+(`agents/roomlerd/src/signaling.rs:2039`), its central and regional DERP sockets
 (`agents/roomlerd/src/derp.rs:424`) and the CLI's tunnel-client socket. The URL
 names the role and the tenant only. The rule is one function in each client
-(`agents/roomlerd/src/ws_connect.rs:224`, `agents/roomler-cli/src/forward.rs:442`):
+(`agents/roomlerd/src/ws_connect.rs:224`, `agents/roomler-cli/src/forward.rs:520`):
 
 | The header-only dial hears | The client |
 |---|---|
@@ -94,7 +94,9 @@ Delivery across pods: WS sessions are pod-local; chat, presence, and notificatio
 events fan out through Redis pub/sub so every pod pushes to its own sockets. Each pod's
 subscriber probes its own connection, so one that a lost Redis left deaf is found and subscribes
 again within a minute of Redis answering, losing the events in between (at-most-once)
-([multi-pod-scale-out.md](multi-pod-scale-out.md#the-subscriptions-3952)).
+([multi-pod-scale-out.md](multi-pod-scale-out.md#the-subscriptions-3952)). On the pod
+that holds a user socket, a delivery puts its message on that connection's queue and
+returns, and the connection's writer sends it (#4657, [below](#connection-hygiene)).
 
 ## User plane (browser)
 
@@ -111,7 +113,6 @@ JSON messages, `{"type": "...", ...}`.
 | `media:producer_pause` | FR-30 — the OWNER paused or resumed one of their producers (camera off, mic muted); the room is told as `media:producer_paused` |
 | `media:view` | FR-127 P1 — the viewer's WHOLE rendered set, `{ room_id, seq, video: [{ producer_id, w, h }] }`: the server resumes those video consumers and pauses the viewer's others; no reply |
 | `media:play_audio` / `media:stop_audio` | Bot/audio playback control |
-| `presence:update` | Presence state |
 | `ping` | Keepalive |
 
 **Server → client** (consumed by `ui/src/stores/ws.ts`)
@@ -215,7 +216,7 @@ nothing.
 
 **Tests.** The #3416 block in `crates/tests/src/conference_tests.rs:2084`: a join with no
 body, then a leave or a socket close; two devices; another person's session; a device that
-already left, leaving again; a repeated leave; a socket never in the call. `ui/src/__tests__/stores/rooms.spec.ts:259`: the wait
+already left, leaving again; a repeated leave; a socket never in the call. `ui/src/__tests__/stores/rooms.spec.ts:296`: the wait
 and the refusal. `ui/e2e/conference-fast-join.spec.ts` holds back the socket's frames until after
 the click, against a real API, and reads the outcome from the server's participant list.
 
@@ -268,7 +269,7 @@ seat they hold in a call of that org or room goes at once, on whichever pod serv
 When no word of it reaches that pod, the pod finds it by its own seat check, within 40 s
 ([below](#the-pod-serving-a-call-checks-its-own-seats)).
 The membership's owner tells `conference` through core's `MembershipLifecycle` hook
-(`crates/core/src/hooks.rs:230`), after the membership row is gone, so nothing can be
+(`crates/core/src/hooks.rs:251`), after the membership row is gone, so nothing can be
 admitted on it again while the seats are withdrawn. A room deleted mid-call ends every
 membership of it at once, and so its whole call
 ([below](#a-room-deleted-mid-call-ends-its-call)).
@@ -424,7 +425,7 @@ sequenceDiagram
 
   A value is the id itself or an array's elements, and a field that holds no id could name
   any. ⚠️ A membership row that does not decode is never "absent": `TenantDao::is_member`
-  counts rows without decoding them (`crates/services/src/dao/tenant.rs:593`), so the guard
+  counts rows without decoding them (`crates/services/src/dao/tenant.rs:605`), so the guard
   admits a person through an org row whose `tenant_id` is an array holding the org, and
   skipping such a row would end a seat the guard admits. A `room_members` row of no org or
   of another org is no doubt: the filter never matches it, as the guard's own filter never
@@ -586,7 +587,7 @@ every membership of it at once: `cascade_delete` (`dao/room.rs:348`) removes the
 document and its `room_members` rows, and the call sessions those rows held go with them.
 The call running in the room ends with them, for everyone in it, on whichever pod serves
 it. `chat` tells `conference` through `MembershipLifecycle::room_removed`
-(`crates/core/src/hooks.rs:265`) once the room is gone
+(`crates/core/src/hooks.rs:286`) once the room is gone
 (`crates/modules/chat/src/room.rs:393`).
 
 ```mermaid
@@ -619,7 +620,7 @@ sequenceDiagram
   30 s TTL ends the claim. Each connection
   that was seated hears `room:call_ended` with `reason: "room_deleted"` (`revoke.rs:170`
   `deleted_rooms_call_ended`), and the call's stats record closes by the room
-  (`dao/stats.rs:462`), because the room's `current_call_id` went with its document. The
+  (`dao/stats.rs:473`), because the room's `current_call_id` went with its document. The
   member list went too, so the connections to tell come from the call's media, and they are
   told wherever their sockets are (`send_to_connection_routed`).
 - **The other pod.** A delete that reaches the pod not serving the call asks the one serving
@@ -656,7 +657,7 @@ sequenceDiagram
   answered late, and nothing failed (`RoomClose::Owner` with no seats); a claim that still
   names it, as a crashed pod's does until its record runs out, is pruned and stays a
   failure. Every holder of `room_removed` runs even when one before it fails
-  (`crates/core/src/hooks.rs:430`), and the error names each failure. A stats record that
+  (`crates/core/src/hooks.rs:451`), and the error names each failure. A stats record that
   does not close behind the reconcile or a guard of a join or a start is closed by the stats
   rollup's orphan sweep as `stale_reset` within 15 minutes (`maintenance.rs:63`
   `close_orphaned_call_state`, each cycle at `crates/api/src/stats_rollup.rs:633`).
@@ -697,7 +698,7 @@ without a seam in production code. What they miss, the reconcile reaps within tw
 
 Each socket has a token bucket for its `media:*` frames: `[meetings] media_frame_burst`
 frames at once (400), refilled at `media_frame_rate` a second (20)
-(`crates/config/src/settings.rs:319`, `:324`; env `ROOMLER__MEETINGS__MEDIA_FRAME_BURST` and
+(`crates/config/src/settings.rs:323`, `:328`; env `ROOMLER__MEETINGS__MEDIA_FRAME_BURST` and
 `…_RATE`; `0` turns the limit off). A frame is counted on the pod that holds the socket, as it
 arrives and before anything is looked up for it (`ws_media.rs:56`), so a frame forwarded to
 the call's owner pod is counted once, where it came in.
@@ -907,6 +908,8 @@ tag is a deliberate wire break.
 | Agent lifecycle | `rc:agent.hello` · `rc:agent.heartbeat` · `rc:agent.sleeping` · `rc:agent.update` · `rc:agent.join_org` · `rc:goodbye` | Hello carries caps (codecs, transports, rpc), displays, advertised routes; heartbeat every 30 s, with the device's power posture (`power`, FR-55 P4); `rc:agent.sleeping {power}` is the device's goodbye just before the OS sleeps it, which the server records and answers with the ordinary teardown, so the device reads **asleep** instead of **offline** ([power.md](power.md) §3); `goodbye` carries a close reason (deleted / replaced / policy) |
 | Remote-desktop session | `rc:session.request` · `rc:session.created` · `rc:request` · `rc:ready` · `rc:terminate` · `rc:session.stats` · `rc:error` | Session state machine between controller, server, agent |
 | Session resume ([FR-138](fr/FR-138-the-session-outlives-its-control-socket.md), wire only) | `rc:agent.resume_window {secs}` · `rc:session.resumed {session_id}` · `rc:session.detached {session_id, resume_by}` · `rc:session.rejoin {session_id}`, and the fields `kept_sessions` on `rc:agent.hello`, `replaces` on `rc:session.request`, `resume_secs` on `rc:session.created`, with the `rc-resume` verb in `AgentCaps.rpc` | A live session outlives its device's control socket: the device keeps its peer and claims it back in its next hello, the viewer holds and rejoins, and the server decides each claim. **Inert at window 0**, as P1a shipped it: every field is absent unless set, nothing sends the four messages, nothing reads `kept_sessions` or `replaces`, and a rejoin is dropped unanswered, as a server before it drops it. The window (`ROOMLER__RC__SESSION_RESUME_SECS`, default 0) and the platform admin's resume scope (`/api/admin/rc-resume-scope`) gate it. `resume_by` is unix ms on the server's clock. `rc:agent.resume_window` is never sent to an agent without the verb |
+| Tunnel session resume ([FR-158](fr/FR-158-tunnel-session-outlives-control-sockets.md) P2) | `rc:agent.tunnel_resume_window {secs}`, and the field `kept_tunnels: [{session_id, role: client \| exit}]` on `rc:agent.hello`, with the `tunnel-resume` verb in `AgentCaps.rpc` | A live quic-v1 tunnel session outlives either device's control socket for the window: the server detaches the half whose socket dropped, sends nothing, and ends what nobody claims by `resume_by`. The window (`ROOMLER__RC__TUNNEL_RESUME_SECS`, default 0) and FR-138's resume scope gate it; it is told after the hello, right after `rc:agent.resume_window`, and never to an agent without the verb. `kept_tunnels` is absent unless set, and a role this server does not know decodes as `unknown`, which no record names. In P2a every claim is answered `rc:tunnel.terminate {server_terminated}`, `close_connection` true for a claim as `exit` and false for one as `client`. See [tunnels.md](tunnels.md#a-tunnel-session-outlives-its-control-sockets-for-a-window-fr-158-p2) |
+| Control-socket hand-over ([FR-22](fr/FR-22-time-to-first-frame.md) Part 5, wire only) | `rc:agent.handover {level}`, with the `ws-handover` verb in `AgentCaps.rpc` | How far the server accepts a device's replacement control socket at a network change: `shadow` or `act`, told after the hello to a device that says the verb. Silence is `off`, from this server and from one that has never heard of the hand-over alike. The level is `ROOMLER__RC__CONTROL_WS_HANDOVER` (default `shadow`), and the device does the lower of it and its own key. Never sent to an agent without the verb. See [how an agent socket ended](#how-an-agent-socket-ended-3517) |
 | SDP / ICE | `rc:sdp.offer` · `rc:sdp.answer` · `rc:ice` | WebRTC negotiation relayed through the server |
 | Consent | `rc:consent` | Owner consent decision (pairs with the HTTP capability URLs) |
 | Keepalive | `rc:ping` / `rc:pong` | Application-level liveness |
@@ -918,7 +921,7 @@ tag is a deliberate wire break.
 | Relay / DERP | `rc:relay.regions` · `.probe_report` · `.derp_ticket_request`/`.derp_ticket` | Multi-region PoP selection + ticket auth for standalone DERP relays |
 | Fleet RPC | `rc:rpc.exec` · `.cancel` · `.result` · `.request` · `.response` | Remote command execution over the control WS (see [fleet-rpc.md](fleet-rpc.md)) — capability-gated via `AgentCaps.rpc` |
 | Overlay key rotation | `rc:agent.key_rotate` → `rc:agent.key_rotated` | An **order** to re-mint the device's overlay key, never a delivery: the order carries no key material (test-locked), the report carries public keys only and is sent on every outcome, refusals included, then re-sent on the next session (see [overlay-key-rotation.md](overlay-key-rotation.md)) — capability-gated via `AgentCaps.rpc` (`key-rotate`), never sent blind |
-| Retired with FR-90 (FR-137) | `rc:hive.*` · `rc:vault.*` · `rc:knowhow.*`, and the user socket's `hive:*` | **Reserved, never reused.** A 0.4.199 agent, or a tab opened before FR-90 was parked, still sends and expects frames under them, so a new tag named into one would feed a build that means something else by it. The same holds for FR-90's 21 `RpcCap` spellings, which such an agent keeps advertising and which match by equality, and for the module ids `hive`, `vault`, `knowhow`. The lists are `RETIRED_RPC_VERBS` (`crates/remote_control/src/models.rs:1327`), `RETIRED_RC_TAG_FAMILIES` (`:1356`), `RETIRED_USER_WS_NAMESPACES` (`:1361`) and `RETIRED_MODULE_IDS` (`:1365`), locked by `retired_rpc_verbs_are_never_reused` (`:8980`), `retired_wire_families_and_module_ids_are_never_reused` (`:9049`) and a frozen 0.4.199 hello (`a_0_4_199_hello_with_the_retired_words_still_parses`, `crates/remote_control/src/signaling.rs:5325`). The checklist: [retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137) |
+| Retired with FR-90 (FR-137) | `rc:hive.*` · `rc:vault.*` · `rc:knowhow.*`, and the user socket's `hive:*` | **Reserved, never reused.** A 0.4.199 agent, or a tab opened before FR-90 was parked, still sends and expects frames under them, so a new tag named into one would feed a build that means something else by it. The same holds for FR-90's 21 `RpcCap` spellings, which such an agent keeps advertising and which match by equality, and for the module ids `hive`, `vault`, `knowhow`. The lists are `RETIRED_RPC_VERBS` (`crates/remote_control/src/models.rs:1350`), `RETIRED_RC_TAG_FAMILIES` (`:1379`), `RETIRED_USER_WS_NAMESPACES` (`:1384`) and `RETIRED_MODULE_IDS` (`:1388`), locked by `retired_rpc_verbs_are_never_reused` (`:9131`), `retired_wire_families_and_module_ids_are_never_reused` (`:9200`) and a frozen 0.4.199 hello (`a_0_4_199_hello_with_the_retired_words_still_parses`, `crates/remote_control/src/signaling.rs:5391`). The checklist: [retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137) |
 
 ### Remote-desktop session setup
 
@@ -1012,6 +1015,20 @@ UDP-blocked:
   ticket travels like the JWT: `Authorization: Bearer <ticket>`, or `?ticket=` from
   an older daemon, with the same precedence and the same challenge
   ([scripts/relay-pop/README.md](../scripts/relay-pop/README.md#the-admission-ticket-and-the-access-log-3656)).
+  - **Each control connection asks for its ticket once (#4569).** The first
+    `rc:relay.regions` list on a connection that names a regional relay asks for
+    an admission ticket, whatever ticket the org loop's slot already holds, and no
+    later list on that connection asks again (`DerpTicketConn::on_regions`,
+    `agents/roomlerd/src/relay_probe.rs:176`, from the arm at
+    `agents/roomlerd/src/signaling.rs:5489`). The arm that takes the reply fills the
+    slot, which the regional dialer reads at each connect attempt
+    (`agents/roomlerd/src/derp.rs:366`), and schedules the ticket's renewal on the same
+    connection, at about 90 % of its remaining validity
+    (`agents/roomlerd/src/signaling.rs:5531`, `relay_probe.rs:193`).
+    The renewal ends with its connection, so a later connection's ask never waits on
+    it. So while a daemon is connected it holds a regional relay ticket that has not
+    ended, after any number of reconnects, and the tickets minted stay about one per
+    connection, plus the renewals.
 
 **A token rotation (FR-155 P1d).** While the agent token rotation is on, the central
 relay admits a registration only at the device's current token generation, and a
@@ -1043,29 +1060,293 @@ A registration that a rotation ended closes with
 - A `401` on upgrade (after [the one query-form redial](#how-the-daemon-and-the-cli-dial-3656)
   where that applies) is not fatal. It closes the sessions the agent kept, and
   FR-103 looks for a newer token in the config file, else renews this one, and
-  retries once (`agents/roomlerd/src/signaling.rs:1343`). Otherwise the agent
+  retries once (`agents/roomlerd/src/signaling.rs:1465`). Otherwise the agent
   waits 30 s, 60 s, 5 min, then an hour between tries
-  (`agents/roomlerd/src/signaling.rs:1657`), and the third refusal in a row raises
+  (`agents/roomlerd/src/signaling.rs:1789`), and the third refusal in a row raises
   the re-enrollment prompt on the primary org.
 - Agents also enforce **receive-liveness**: no inbound frame for 80 s ⇒ reconnect —
   this heals half-open sockets that TLS-inspecting middleboxes keep artificially
   alive.
+- Tunnel clients (`roomler`) keep one WSS control socket per session, with a WS ping
+  every 30 s and a 90 s receive deadline of their own. The server pings that socket
+  every 30 s as well and ends one that has delivered no frame for 90 s, as a lost
+  link (#4571, [tunnels.md](tunnels.md#a-socket-that-goes-silent-is-ended-4571)).
+  Each write the server makes to it has a 30 s send deadline, and one that misses it
+  ends the socket the same way; the server's own end of the socket completes within
+  10 s (#4649,
+  [tunnels.md](tunnels.md#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)).
+  A frame from outside the connection (what the session's exit relays, an overlay
+  push) is put on its queue at once, and a full queue (4,096 frames, or 16 MiB) ends
+  the socket as a lost link (#4662, `crates/modules/network/src/tunnel/queue.rs:279`,
+  [tunnels.md](tunnels.md#every-push-returns-at-once-and-a-full-queue-ends-the-socket-4662)).
+- Each agent's control socket (`/ws?role=agent`) has its own writer on the server, with
+  a bounded queue in front of it (#4675, core's writer with no Ping period,
+  `crates/modules/fleet/src/socket.rs:292-295`, started once the Hub admits the
+  connection). The pump puts each of the Hub's messages to the device on the queue and
+  returns, and the writer sends it (`pump_server_messages`, `:1788`). The pump starts only
+  once the registration's read of the row admits the connection (`:479`,
+  [below](#how-an-agent-socket-ended-3517)). The queue holds 64 messages, as many as the Hub's
+  channel to a device (`SERVER_TX_CAPACITY`, `crates/modules/fleet/src/hub.rs:46`), and
+  16 MiB. A full queue drops the message, as a full channel to a device does, and the
+  socket stays; one WARN a second at most counts the drops (`agent WS queue full:
+  messages dropped`, with `dropped`). Each write has a send deadline of 30 s plus its
+  size at 32 KiB/s (`AGENT_SOCKET_SEND_DEADLINE`, `AGENT_SOCKET_SEND_FLOOR`,
+  `socket.rs:1758`, `:1769`), so the netmap a large organisation sends at each join,
+  several MB, gets the time a slow link needs. A write that misses it ends the socket as
+  a lost link (`cause=send_deadline`, [below](#how-an-agent-socket-ended-3517)), and the
+  device dials again. At the teardown the writer writes what is queued, within 1 s,
+  then ends; a device that does not read is cut at the bound (`socket.rs:1267-1285`).
+  The server sends no Ping on this socket: the device's own pings and heartbeats feed
+  its receive deadline, and a socket silent past `rc.ws_rx_deadline_secs` is reaped.
 - `rc:goodbye` close reasons distinguish *replaced by newer connection* (benign
   restart) from *deleted / policy-rejected* (stop retrying).
+- At a MAJOR network change an agent pings its control link at once and judges it
+  in two windows of 10 s, instead of trusting it for another keepalive. Beside
+  that it dials a replacement socket, and where both sides say `act` and the old
+  socket stays silent, the next connection starts on the replacement
+  ([below](#the-control-socket-at-a-network-change-fr-22-part-5)).
+- Browser tabs keep one WSS socket each (`/ws` with no `role`). Each has its own
+  writer, with a bounded queue: a delivery puts its message on the queue and returns,
+  and the writer sends it (#4657, `crates/core/src/ws/writer.rs:368`). A full queue
+  (4,096 messages, or 16 MiB of queued messages: `crates/core/src/ws/writer.rs:85`, `:94`),
+  or a write past the 30 s send deadline (`crates/core/src/ws/writer.rs:61`), ends
+  that socket as a lost link. The server pings the socket every 30 s and ends one
+  that has delivered no frame for 90 s, as a lost link (#4600,
+  `crates/core/src/ws/writer.rs:37`, `:46`). The page sends its own `ping` every 30 s
+  (`ui/src/stores/ws.ts:181`) and dials again 3 s after any close (`:217`). Every
+  end of the socket runs its cleanup once (`crates/api/src/ws/handler.rs:339`).
+- One rule holds on an agent's control socket and on a browser tab's socket: the
+  WebSocket library answers a Ping with one Pong, with the Ping's payload, and neither
+  read loop sends a Pong (#4675, `crates/modules/fleet/src/socket.rs:1162`; #4692,
+  `crates/api/src/ws/handler.rs:373`).
+- Every socket holds a place in its pod's table of sockets, under its identity, from
+  its upgrade to the end of its task. The table is counted and recorded, and it
+  refuses no socket and ends none
+  ([below](#the-sockets-an-identity-holds-on-a-pod-fr-162)).
+
+### The control socket at a network change (FR-22 Part 5)
+
+When the network monitor reports a MAJOR change (the default route moved or addresses
+vanished, as when a VPN comes up or goes away), the loop does not wait for its keepalive to
+learn whether the control socket survived it. It pings at once and reads the answer at two
+ticks of 10 s (`WS_NETCHANGE_PROBE_DEADLINE`, `agents/roomlerd/src/signaling.rs:527`;
+the arm, `:2769`). A frame since the ping keeps the socket. A first silent tick
+pings again, and a second ends the connection as `netchange_probe`, about 20 s after the
+change. The two windows are deliberate: behind a throttling VPN a healthy socket answers in
+6 to 15 s, and the first cut, one window of 5 s, cycled working sockets all over such a
+host.
+
+Part 5 shortens the dead case without shortening those windows. At the same moment the
+device dials a **replacement** socket beside the old one, up to the upgrade's answer and
+with no hello, and the two race: the old socket's first frame, against a wait of at least
+2 s and at least twice the replacement's dial. The dial took about three round trips of
+the path as it is now and a pong takes one, so twice the dial gives the old socket about
+six, at whatever speed the path has. The dial's time also holds the server's check of the
+token before it answers the upgrade, one database read, so a loaded server moves the look
+later and never earlier.
+
+**P5a runs that race and acts on none of it.** The replacement is closed unused as soon as
+its upgrade answers, with the reason `handover-probe-unused`
+([what the server makes of it](#how-an-agent-socket-ended-3517)), the old socket is judged
+exactly as before, and one log line says what the race saw and what the rule would have
+done. The hand-over itself is P5b. It is built, and acts only where a device's own key
+says `act`. A fleet's records are to be read against the bar in
+[the spec](fr/FR-22-time-to-first-frame.md) before any device's key says so.
+
+```mermaid
+sequenceDiagram
+    participant M as network monitor
+    participant L as control loop
+    participant R as race, a task of its own
+    participant S as server
+    M->>L: MAJOR change
+    L->>S: ping on the old socket
+    L->>R: probe, where the device's key and the server's word both say shadow
+    R->>S: the replacement, an upgrade and no hello
+    S-->>R: 101, after T
+    R->>S: close, reason handover-probe-unused
+    alt the old socket answers
+        S-->>L: pong
+        L->>R: its first frame and its first pong, each with its time
+    else it stays silent
+        Note over L: ticks at 10 s and 20 s, today's rule
+        L->>R: the connection ended, as netchange_probe
+    end
+    Note over R: one record, written like any log line
+```
+
+**P5b acts on it, at `act`.** Where both sides say `act`, the connection keeps its
+sessions through its loss and the loop's hand-overs are not held, the dial keeps the
+replacement. At the rule's moment, if the old socket has still said nothing, the race
+offers it to the loop. The loop looks at its socket once more, and then either sends the
+replacement away or starts its next connection on it: no close on the old socket, the old
+connection ends by the exit `handover`, and the server replaces it at the replacement's
+hello. The steps, the cases that hand nothing over, the hold and what a hand-over costs
+are in
+[remote-control.md §12.1.8](remote-control.md#1218-the-control-sockets-hand-over-after-a-network-change-fr-22-part-5).
+
+The loop never waits on the race, but for its offer while a race may hand over. It tells
+it what it sees and goes on: the probe, each first frame, the connection's end, and at
+`act` its take of the offer or its no.
+
+| Step | Code |
+|---|---|
+| The hello says `ws-handover`, unless the device's key says `off` | `Handover::began` (`agents/roomlerd/src/handover.rs:907`), read once per connection (`agents/roomlerd/src/signaling.rs:2125`) |
+| The server's word arrives, silence is `off`, and a word the hello did not ask for is not stored | the `rc:agent.handover` arm (`agents/roomlerd/src/signaling.rs:5472`), `Handover::server_said` (`agents/roomlerd/src/handover.rs:917`) |
+| The probe starts a race where both say `shadow` or more | the MAJOR arm (`agents/roomlerd/src/signaling.rs:2808`), `Handover::probe` (`agents/roomlerd/src/handover.rs:1078`) |
+| The old socket's first frame, and its first pong that answers the probe's own ping | `Handover::frame` (`agents/roomlerd/src/handover.rs:952`), at the loop's four receive arms |
+| The connection's end, stamped when its exit is named | `SessionTable::end_connection` (`agents/roomlerd/src/session_table.rs:1641`), taken by `run` (`agents/roomlerd/src/signaling.rs:1432`) |
+| The replacement's dial and its goodbye | `dial_replacement` (`agents/roomlerd/src/handover.rs:595`), `close_unused` (`:627`) |
+| The race on the clock, and the verdict | `race` (`agents/roomlerd/src/handover.rs:440`), `Facts::record` (`:270`) |
+| At `act`: the offer, the loop's last look at its socket, and its take or its no | the offer arm (`agents/roomlerd/src/signaling.rs:2825`), `Handover::took` (`agents/roomlerd/src/handover.rs:1032`), `Handover::declined` (`:1059`) |
+| After a take: the old socket read for what it says, and acted on by nothing | `look_after` (`agents/roomlerd/src/handover.rs:697`) |
+| A wrong hand-over counted, and the hold | `Handover::finished` (`agents/roomlerd/src/handover.rs:1244`), `State::wrong_at` (`:815`) |
+
+The replacement goes through the loop's own dial path
+([how the daemon dials](#how-the-daemon-and-the-cli-dial-3656)), with the token as it is
+at that moment. It marks no token refused or accepted: a refusal there is a fact for the
+record, and only the loop's own dial decides what the other loops do with the token.
+
+It also carries the token only the way this endpoint's dials carry it at that moment
+(`dial_as_noted`, `agents/roomlerd/src/ws_connect.rs:257`). Where a path
+drops the `Authorization` header, the loop's own dial tries once more with the token in the
+URL and notes the endpoint for 6 h. A replacement nothing depends on does neither: it is
+refused, and no token went into a URL for a socket that was thrown away. A failed
+replacement does ask the address cache to look again, as every failed dial does, and the
+remembered address stays until a lookup finds another.
+
+**The rule.** `T` is how long the replacement's dial took. The rule looks once, at the
+later of 2 s and twice `T` after the probe (`Rule::decides_at`,
+`agents/roomlerd/src/handover.rs:161`; the numbers, `Rule::FIRST`, `:146`).
+
+| The record says | When |
+|---|---|
+| `handover=true` | the replacement was ready, the look fell inside the first 10 s, the old socket had sent no frame up to the look, and its connection had not ended |
+| `wrong=true` | a hand-over the old socket answered within 15 s of the look: it was alive after all. After a hand-over that was done, the server's goodbye to the replaced connection is no answer (`bye_ms`, below) |
+| `handover=false` | the old socket spoke first, or the dial failed or ran out its 10 s, or twice the dial is past 10 s. There today's two windows decide, as now |
+
+**The record.** One INFO line per race, target `roomlerd::handover`, with the message
+`control socket hand-over, shadow: what the race at this network change saw (FR-22 P5a)`
+(`RECORD_MSG`, `agents/roomlerd/src/handover.rs:70`). A race that handed over writes the
+same message, with `acted=true`, so one query reads a fleet of mixed versions. It reaches
+`agent_logs` like any other line, under `lines.msg` and `lines.fields`, and is kept there
+for 7 days. A device whose log upload is off keeps its records in its own log file only.
+Every time is a number of milliseconds since the probe, `keeps`, `handover`, `wrong` and
+`acted` are booleans, and a field that does not apply is left off the line.
+
+| Field | What it says |
+|---|---|
+| `org` | the loop: `primary`, or the org's label |
+| `does` | what both sides allowed: `shadow` or `act` |
+| `keeps` | whether this connection keeps its sessions through its loss: its server's resume window is open at the probe (FR-138, `SessionTable::window_open`, `agents/roomlerd/src/session_table.rs:1381`). P5b hands over only where it does |
+| `dial` · `dial_ms` | `ready`, `failed` or `timeout`, and `T` |
+| `err` · `http` · `io` | a failed dial's kind (`http`, `io`, `tls`, `protocol`, `url`, `other`), the status of an answer that was no upgrade, the kind of an I/O error |
+| `old` | what the old socket did first: `answered`, `ended` or `silent` |
+| `answer_ms` · `pong_ms` | its first frame since the probe, of any kind, which is what today's rule reads as life, and its first pong that answers the probe's own ping or a later one |
+| `exit` · `end_ms` | the exit that ended the old connection (`netchange_probe` when today's rule did, `handover` when the replacement took over), and when |
+| `handover` · `at_ms` · `wrong` | the verdict, and when the rule looked |
+| `acted` | the replacement took over (P5b). Then `old`, `answer_ms` and `pong_ms` are what the old socket said after it, and `exit` is `handover` (`Record`, `agents/roomlerd/src/handover.rs:355`) |
+| `why` | only at `act`, where the rule decided for a hand-over and none was done: `held` (the loop's hand-overs are held), `no_window` (the connection keeps no session through its loss), `answered` (the old socket spoke between the rule's look and the loop's), `token` (the device's token changed after the dial), `ended` (the connection ended first) or `untaken` (the loop never came for the replacement) (`agents/roomlerd/src/handover.rs:362`) |
+| `bye_ms` | after a hand-over that was done: when the server's goodbye to the replaced connection reached the old socket. It is told apart from an answer and not counted as one: the path still delivers to this device, which says nothing about the way up (`agents/roomlerd/src/handover.rs:367`) |
+
+⚠️ **A record never holds a dial's error text or its URL.** A dial refused in the query
+form carries the device's credential in its URL, so the line says one word for the error
+and no more.
+
+⚠️ **What a record cannot see.**
+
+- In shadow the old socket still ends by today's rule, about 20 s after the change. An
+  answer after a hand-over can be seen only until then: the whole 15 s for a look at up to
+  5 s, and less for a later one. `end_ms` says where the watch stopped. After a hand-over
+  that was done, the old socket is read until 15 s past the look unless it ends first,
+  and a pong ends that read early.
+- A first frame can have been on its way before the network moved. `pong_ms` is there
+  for that reason: a frame with no pong after it within 5 s reads `answer_ms` alone.
+  So can the pong of a keepalive sent before the change. The loop stamps every ping and a
+  pong echoes its stamp, so the race's pong is the one that echoes the probe's own stamp
+  or a later one, and an earlier one counts as a frame.
+- One race at a time for a loop, and none within 60 s of the last one's start. A probe
+  already in flight covers a second change, as it does for today's rule.
+- A daemon that stops in the seconds a race takes closes the replacement without its
+  reason, and the server writes its usual warning for a socket that ended before its hello.
+- A replacement whose path went away before its close frame was read tells the server
+  nothing. The server ends a control socket that has said no hello for 120 s, and writes
+  that warning with `cause=no_hello`
+  ([before the hello](#how-an-agent-socket-ended-3517)).
+- A path that drops the `Authorization` header refuses the replacement, which reads
+  `dial=failed err=http http=401`, where the loop's own dial would have got through with
+  the token in the URL. Such a path counts as one with no replacement ready.
+
+**The two switches.** A race runs only where both say `shadow` or more, and hands over
+only where both say `act` ([what a device is told](#how-an-agent-socket-ended-3517)).
+
+| Whose | Switch | Values | Takes effect |
+|---|---|---|---|
+| the device's | `control_ws_handover` in its config (`roomler config set control_ws_handover off`; `crates/agent-core/src/config_surface.rs:734`). The device's own: the server can never write it (`agents/roomlerd/src/remote_config.rs:212`) | `shadow` (unset, the default) · `act` · `off` | `off`, and `act` after `shadow`: at the next network change, with no restart (`RemoteConfigServices::control_ws_handover`, `agents/roomlerd/src/remote_config.rs:385`). Anything after `off`: at the device's next connection, when its hello says the verb |
+| the server's | `rc.control_ws_handover` (`ROOMLER__RC__CONTROL_WS_HANDOVER`) | `shadow` (the default) · `off` · `act` | at each device's next connection, after a server restart |
+
+A device told `act` by its server does `act` only where its own key says `act` too, and
+unset, the key reads `shadow`. A build before P5b goes no higher than `shadow`, whatever
+it is told. Since P5b the most a device's key does is `act` (`DEVICE_CEILING`,
+`agents/roomlerd/src/handover.rs:80`). A GUI worker's loop on the stand-in control plane
+says no verb and runs no race. The hello's word is the connection's for its whole life. A
+level the server names to a connection whose hello did not say the verb is not stored, so
+a key set to `shadow` or `act` on a connection that began with it at `off` races from the
+next connection on.
+
+**The hold.** Only a hand-over that was done is counted. Three wrong ones of one loop
+inside 600 s hold that loop's hand-overs for 3600 s, and the hold starts with one WARN
+line, target `roomlerd::handover`, with `org`, `limit`, `within_s` and `hold_s`
+(`Handover::finished`, `agents/roomlerd/src/handover.rs:1244`; `HOLD_MSG`, `:75`):
+
+```
+control socket hand-over, held: old sockets answered after this loop's hand-overs, so it hands over no more for a while and today's rule decides (FR-22 P5b)
+```
+
+A held loop races as at `shadow`, and a record whose rule decided for a hand-over says
+`why=held`. The hold is in memory only: a daemon that restarts starts with no hold and no
+count.
+
+**Reading the records.** `scripts/handover-shadow-read.cjs` reads the fleet's records out of
+`agent_logs` and judges them against P5a's bar
+([production-mongo-reads.md §9](production-mongo-reads.md#9-fr-22s-hand-over-records-read-against-the-bar)).
+It also counts the hand-overs that were done, the `why` of those that were not, and the
+holds' lines. It finds a record by the start of its message and a hold by the start of
+its own, and reads a record by the names above, so one test in `handover.rs` holds the two
+together (`the_reader_reads_the_record_the_daemon_writes`): the script's phrase, its field
+names in a line's order, the hold's phrase, and the three times it reads a record by.
+
+**Tests.** The rule, the race on a paused clock and the loop's handle are unit tests in
+`handover.rs`, with one on a loopback socket that reads the close frame a server gets
+(`an_unused_replacement_says_so_as_it_closes`) and one on a front that drops the header
+(`a_replacement_never_moves_the_token_into_a_url`). Since P5b they also hold the take, the
+look after it, the hold and every refusal. Through the real server, with the real daemon
+in the same process (`crates/tests/src/agent_handover_tests.rs`): the daemon says the verb
+and reads `shadow`, does `shadow` when its server says `act` and its own key says nothing,
+and says no verb with its key at `off`. The integration tests build the daemon without the
+network monitor, so a network change reaches it through
+`signaling::simulate::major_netchange` (`agents/roomlerd/src/signaling.rs:622`), which a
+build with the monitor never listens to. Through a relay that cuts the way up under the
+control socket while the server's frames still arrive, the daemon hands over at `act`
+(`a_control_socket_whose_way_up_is_gone_hands_over`) and hands nothing over at `shadow`
+(`at_shadow_the_same_path_hands_nothing_over`). What real paths do, on the hosts that
+matter, is still proven on the fleet.
 
 ### How an agent socket ended (#3517)
 
 Every end of a registered agent socket leaves one line on the pod that held it, at the
-end of its teardown (`crates/modules/fleet/src/socket.rs:1130-1142`), and its `cause`
+end of its teardown (`crates/modules/fleet/src/socket.rs:1345-1357`), and its `cause`
 says how the socket ended:
 
 ```
 INFO roomler_ai_mod_fleet::socket: remote-control agent WS disconnected agent_id=… cause=error kind=eof error="…"
 ```
 
-Each exit of the read loop (`socket.rs:581`) breaks with a `SocketEnd`
-(`crates/modules/fleet/src/socket_end.rs:33`), so an exit added later does not compile
-until it names its cause. `cause` is always on the line. Every other field appears only
+Each exit of the read loop (`socket.rs:695`) breaks with a `SocketEnd`
+(`crates/modules/fleet/src/socket_end.rs:34`), so an exit added later does not compile
+until it names its cause. A registration that its read of the row refuses ends with one
+too, `Refused`, and runs the same teardown with no read loop (#4685, `socket.rs:348-377`;
+**At the registration**, below). `cause` is always on the line. Every other field appears only
 with the cause it belongs to, so the line never carries a field that means nothing for
 its end. Before #3517 the line carried the agent id alone, and a close frame or a reset
 showed on no line at all.
@@ -1079,35 +1360,42 @@ flowchart LR
     RL -->|"a close frame"| CL["close · code · reason<br/>or close_no_frame"]
     RL -->|"a failed read"| E["error · kind · error"]
     RL -->|"the stream ended"| SE["stream_end"]
-    C & L & S & CL & E & SE --> T["teardown:<br/>unregister, Offline"]
+    RL -->|"the writer's end (#4675)"| W["send_deadline<br/>or write_error"]
+    RG["the registration's read of the row<br/>(#35;4685, before the read loop)"] -->|"removed, quarantined or gone"| R["refused"]
+    C & L & S & CL & E & SE & W & R --> T["teardown:<br/>unregister, end the writer, Offline"]
     T --> D["remote-control agent WS disconnected<br/>cause=…"]
 ```
 
 | `cause` | its fields | what ended the socket |
 |---|---|---|
 | `close` | `code`, `reason` (quoted) | the device sent a close frame with a status code |
-| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2343`) |
+| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2511`) |
 | `error` | `kind`, `error` (quoted) | the read failed; `kind` below |
-| `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:603`). The check runs on a tick, so `elapsed_s` reads past the deadline |
+| `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:729`). The check runs on a tick, so `elapsed_s` reads past the deadline |
+| `send_deadline` | — | a write to the device did not complete within its send deadline, 30 s plus the write's size at 32 KiB/s ([above](#connection-hygiene), #4675): a lost link. The loop sees the writer's end in the arm right after the cancel's (`socket.rs:714`), and the device dials again |
+| `write_error` | — | a write to the device failed: a lost link (#4675) |
+| `queue_full` · `writer_ended` · `queue_closed` · `writer_panicked` | — | the writer's other ends (`WriteEnd`, `crates/core/src/ws/writer.rs:209`), none expected here: the agent socket's queue drops a message that does not fit, the server ends the writer only in the teardown, and the loop holds a handle to the queue while it runs. `writer_panicked` is a panic in the writer's task |
 | `cancelled` | `by` | the Hub cancelled the loop; `by` below |
 | `sleep` | — | the device said it is going to sleep (FR-55 P4). Its daemon sends a close frame next, which the loop never reads |
 | `stream_end` | — | the stream ended with neither a frame nor an error. tokio-tungstenite ends it that way only after a close or an error, and the loop leaves on both first, so this is not expected |
+| `refused` | — | the registration's read of the device's row, on the primary right after the Hub admitted the connection, found the row removed, quarantined or gone (#4685). The device was sent `rc:goodbye AgentDeleted` and the close frame 4003 `agent_deleted`, and the read loop never ran (**At the registration**, below) |
 
 `by`, for `cause=cancelled`. Each trigger records itself just before its notify
-(`AgentCancel`, `crates/modules/fleet/src/hub.rs:222`), with the notify call itself
+(`AgentCancel`, `crates/modules/fleet/src/hub.rs:228`), with the notify call itself
 unchanged. The cancel arm's own line, `agent connection cancelled by Hub; exiting
 read-loop`, carries the same `by`.
 
 | `by` | the trigger |
 |---|---|
-| `replaced` | a newer connection for the same agent registered (`Hub::register_agent`, `hub.rs:1152`): a reconnect that beat the old socket's teardown, or two daemons on one identity |
-| `idle_nudge` | the idle nudge cycled an idle agent, so its reconnect re-hashes through the LB (`Hub::nudge_agent_if_idle`, `hub.rs:1384`) |
-| `renumber` | an overlay renumber (`Hub::cycle_agent_ws`, `hub.rs:1412`) |
-| `shutdown` | this pod's graceful shutdown (`Hub::cancel_all_agents`, `hub.rs:1427`) |
+| `replaced` | a newer connection for the same agent registered (`Hub::register_agent_resuming`, `hub.rs:1176`): a reconnect that beat the old socket's teardown, a hand-over, or two daemons on one identity. A hand-over (FR-22 P5b) is the device's hello on the replacement it dialled at a network change: it says no close on the old socket, so that socket's line reads `cause=cancelled by=replaced`, and the device's own record names its exit `handover` ([above](#the-control-socket-at-a-network-change-fr-22-part-5)) |
+| `idle_nudge` | the idle nudge cycled an idle agent, so its reconnect re-hashes through the LB (`Hub::nudge_agent_if_idle`, `hub.rs:1450`) |
+| `renumber` | an overlay renumber (`Hub::cycle_agent_ws`, `hub.rs:1478`) |
+| `shutdown` | this pod's graceful shutdown (`Hub::cancel_all_agents`, `hub.rs:1493`) |
 | `rotated` | the device's token rotated (FR-155), and this connection was admitted below the new generation (`Hub::end_below_generation`, `crates/modules/fleet/src/hub/rotation.rs:244`): on the pod the rotation reached, on another through the control channel's `end_below_generation` (`ctrl.rs:284`), or, while the rotation is on, in any pod's own check of its entries against their rows' generations, once a period of `rc.presence_sweep_secs` (`generation_check::run`, `crates/modules/fleet/src/generation_check.rs:57`, FR-155 P1c). Nothing is sent to the device first |
+| `removed` | the device was removed, and 5 s (`REMOVED_CLOSE_WITHIN`, `hub.rs:430`) have passed since the kick took this connection out of the hub (`Hub::kick_removed_agent`, `hub.rs:1354`, #4670): on the pod the removal ran on, or on the one that holds the socket, through the control channel's `kick` (`ctrl.rs:75`). The device was told `rc:goodbye AgentDeleted` at the kick when its removal tells it ([`device-credentials.md`](device-credentials.md#a-connected-device-is-told-at-once-and-its-socket-ends-within-5-s-2267-4670)) |
 | `unknown` | a cancel with no trigger recorded. Nothing fires one today |
 
-`kind`, for `cause=error` (`error_kind`, `socket_end.rs:184`):
+`kind`, for `cause=error` (`error_kind`, `socket_end.rs:212`):
 
 | `kind` | what the transport under the socket said |
 |---|---|
@@ -1130,32 +1418,109 @@ pins. If axum moves to another one, every error reads `other`, and the loopback 
 `socket::tests::a_dropped_tcp_leg_reads_eof` fails first.
 
 **Before the hello.** A socket that ends before its `rc:agent.hello` registered nothing,
-so it gets no disconnect line. The hello wait (`read_next_rc`, `socket.rs:1402`) says
-how it ended on its own warn line, `agent opened WS without rc:agent.hello — closing`,
-with the same `cause`, `code`, `reason`, `kind` and `error`. Before #3517 that line read
-`other=None` for every end.
+so it gets no disconnect line. The hello wait (`read_hello`, `socket.rs:2148`,
+over `read_next_rc`, `:1735`) says how it ended on its own warn line,
+`agent opened WS without rc:agent.hello — closing`, with the same `cause`, `code`,
+`reason`, `kind` and `error`. Before #3517 that line read `other=None` for every end.
+
+A control socket has 120 s to say its hello (`HELLO_WAIT`, `socket.rs:2144`,
+FR-22 P5a). One that says none and does not end either is closed then, with
+`cause=no_hello elapsed_s=120` on that warning. The time is the whole wait's: frames that
+are no hello do not start it again. A device says its hello right after the upgrade.
+Before it, it closes only the sessions whose deadline has passed, 5 s each at the most,
+and its own watchdog calls a setup of 90 s a stall, so the wait ends no socket a working
+device is still setting up. What it ends is a socket nothing will speak on, such as a
+hand-over probe whose path went away before its close frame was read.
 
 One end before the hello is expected, and writes no warning (FR-22 P5a). At a network
 change a device opens a replacement control socket beside the one it has, up to the
-upgrade's answer, and says no hello on it. When it does not need the replacement, because
-the socket it had answered first, it closes it with the reason `handover-probe-unused`
+upgrade's answer, and says no hello on it. When it does not take the replacement over, as
+at `shadow` it never does, it closes it with the reason `handover-probe-unused`
 (`UNUSED_HANDOVER_PROBE`, `crates/remote_control/src/ws_close.rs:18`). That end is one
 debug line, `agent WS closed before its hello: an unused hand-over probe`, with `cause`,
 `code` and `reason`, under the same target as the warning
-(`SocketEnd::log_before_hello`, `crates/modules/fleet/src/socket_end.rs:152`). The reason
-is compared whole, so a text that only starts like it is still the warning. ⚠️ Until a
-daemon that sends the probe is released, no device closes with that reason, and the debug
-line never appears.
+(`SocketEnd::log_before_hello`, `crates/modules/fleet/src/socket_end.rs:179`). The reason
+is compared whole, so a text that only starts like it is still the warning. Only a daemon
+with the shadow race sends that reason
+([the control socket at a network change](#the-control-socket-at-a-network-change-fr-22-part-5)).
+An older one never closes a socket before its hello on purpose, so from it the warning
+means what it always did.
 
-**At the registration (FR-155).** A socket refused at its registration registered nothing
-either, and gets no disconnect line; its own line says why. `refusing agent WS: below the
-generation this pod admits for the device`, with `floor`, is the Hub's refusal
-(`socket.rs:259`): a rotation's floor (P1b) or, while the rotation is on, the entry of a
-higher generation, which stays (P1c). While the rotation is on, the registration first
-reads the row after the hello (`registration_generation`, `socket.rs:1360`), and its
+**What a device is told about the hand-over (FR-22 P5a).** A device opens that replacement
+socket only on a connection whose server said it accepts one. A device that can open it
+says the `ws-handover` verb in its hello (`RpcCap::WsHandover`,
+`crates/remote_control/src/models.rs:1254`), and the server answers after the
+registration with `rc:agent.handover {level}` (`ServerMsg::AgentHandover`,
+`crates/remote_control/src/signaling.rs:2720`; the send, `socket.rs:407`). The level is
+the server's `rc.control_ws_handover` setting (`crates/config/src/settings.rs:1174`), one
+word of `Level` (`crates/remote_control/src/handover.rs:21`):
+
+| The hello says `ws-handover` | `rc.control_ws_handover` | The device is told |
+|---|---|---|
+| no | any | nothing: an older agent drops a tag it does not know |
+| yes | `shadow`, the default | `rc:agent.handover {level: "shadow"}` |
+| yes | `act` | `rc:agent.handover {level: "act"}` |
+| yes | `off`, or a word that names no level | nothing, and the device reads silence as `off` |
+
+The device does the lower of that level and its own `control_ws_handover` key
+(`Level::both`, `crates/remote_control/src/handover.rs:61`), and a level word it does not
+know is `off` to it (`Level::heard`, `:56`). Two things follow.
+
+- **The setting is the fleet-wide switch.** At `off` no device opens a second socket from
+  its next connection on, with no agent release and no change on any device. The server
+  can lower what a device does, and never raise it past the device's own key.
+- **A server that has never heard of the hand-over is left alone.** An older server, a
+  self-hosted one not yet updated and a stand-in control plane all say nothing, so no
+  device sends them a socket that closes before its hello.
+
+`announcement` decides what a connection is told (`crates/modules/fleet/src/handover.rs:48`).
+A setting that names no level is read as `off` and logged once, as a warning (`accepted`,
+`:26`): a typo never turns a fleet on. `the_setting_is_the_fleet_wide_switch` and
+`a_device_that_asks_is_told_the_servers_level_and_no_other_is`
+(`crates/tests/src/agent_handover_tests.rs`) hold it through the real socket.
+
+**At the registration (FR-155).** A socket refused before the Hub admits it
+registered nothing either, and gets no disconnect line; its own line says why. `refusing
+agent WS: below the generation this pod admits for the device`, with `floor`, is the Hub's
+refusal (`socket.rs:279`): a rotation's floor (P1b) or, while the rotation is on, the entry
+of a higher generation, which stays (P1c). While the rotation is on, the registration first
+reads the row after the hello (`registration_generation`, `socket.rs:1575`), and its
 refusals carry `at=registration`: `refusing agent WS: token of another generation`, with
 the upgrade's `reason` and `row_gen`, and `refusing agent WS: row gone (a reaped ephemeral
-device?)`.
+device?)`. A row that is gone is answered there as the upgrade answers a removed one:
+`rc:goodbye AgentDeleted`, then the close frame 4003 `agent_deleted`, both within 1 s
+(`write_refusal`, `socket.rs:1713`).
+
+Then, whatever the rotation says, every registration runs in one order (#4685):
+
+1. **The admit.** The Hub takes the connection (`register_agent_resuming`, `socket.rs:260`),
+   and the connection's writer starts (`:292-295`).
+2. **The row, on the primary.** The registration reads the device's row
+   (`registration_row`, `socket.rs:1642`) and judges it as the upgrade does
+   (`refusal_reason`): a row that is removed or quarantined refuses, and so does a row that
+   is gone. A read that fails admits, as the rotation's read does, with the warning `agent row
+   unreadable after the admit: admitted, as at the upgrade`.
+3. **The announcement**, for a row the read admits: the sessions' and the tunnels' resume
+   announcements and the hand-over level, the ONLINE transition, the presence claim and the
+   holders' `hello`, then the pump and the read loop.
+
+A refused row ends the connection at step 2 (`socket.rs:348-377`), as a kicked connection
+ends. Its own entry leaves the Hub by its tx identity (`Hub::end_refused_registration`,
+`crates/modules/fleet/src/hub.rs:1404`), so a newer connection of the device is never taken
+out by it, and the device's sessions end. The goodbye and the close frame go on the writer's
+queue (`queue_refusal`, `socket.rs:1702`), and the teardown runs with `cause=refused`. The
+entry is gone by then, so the teardown writes no `Offline`, releases no presence and runs no
+overlay leave. The pump never starts, so nothing the Hub queued for the connection reaches
+the device. The line is `refusing agent WS with rc:goodbye`, with `at=registration`, the
+`reason` and `own_entry` (`false` when the removal's kick took the entry first). The removal
+writes the row before its kick, on every pod
+([`device-credentials.md`](device-credentials.md#a-registration-reads-the-row-after-its-admit-4685)),
+so in any order of a removal and a registration the device's connection ends the same way.
+
+The hello's write of the row comes before step 1 (`socket.rs:189-206`). It matches only a row
+that is live and not quarantined (`AgentDao::update_hello`,
+`crates/services/src/dao/agent.rs:628`), so on a removed or quarantined row it writes nothing,
+and step 2 reads such a row as it was.
 
 **The grep.** Since #4402 a pod's log is plain text; a log written before that roll carries
 ANSI colour codes, which the `sed` below strips (on plain text it changes nothing). Tenant affinity pins
@@ -1182,7 +1547,7 @@ those lines were one DEBUG line per item: two for each request, one for each pee
 overlay fan-out, one for each inserted row and one for each WS message sent or received.
 Since #4402 they write at TRACE, except a request's finished line for a 4xx, a 5xx or an
 answer of 1 s or more (`crates/api/src/request_log.rs:32`), and a fan-out pass writes one
-`overlay: delta fanned out` line with its counts (`crates/modules/network/src/overlay.rs:2250`).
+`overlay: delta fanned out` line with its counts (`crates/modules/network/src/overlay.rs:2287`).
 The other part of the size was colour codes. The server coloured every line whatever its output
 was, and in the first hour after that change the codes were 41 % of the busier pod's bytes. It
 now colours only when stdout is a terminal and `NO_COLOR` is unset or empty
@@ -1200,3 +1565,61 @@ D="/api/v1/nodes/$N/proxy/logs/pods/roomler-ai_${P}_${U}/roomler2"
 kubectl get --raw "$D/"                  # lists 0.log, 0.log.<ts> and the *.gz files
 kubectl get --raw "$D/0.log.<ts>" | sed -E 's/\x1b\[[0-9;]*m//g' | grep 'remote-control agent WS disconnected'
 ```
+
+### The sockets an identity holds on a pod (FR-162)
+
+A pod keeps one table of the sockets it holds, by identity, for every socket role
+(`SocketBudget`, `crates/core/src/ws/budget.rs:255`). A socket takes its place in the
+table as a **permit** in its upgrade function, and gives the place back when its task
+ends. The first phase of [FR-162](fr/FR-162-socket-budget-per-identity.md) counts and
+records: **the table refuses no socket and ends none.**
+
+| Role | Its upgrade, and where the permit is taken | The identity | Let in | Carries work |
+|---|---|---|---|---|
+| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1961`, `:2061`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:307`) | once its hello registers (`crates/modules/fleet/src/socket.rs:380`) |
+| `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:120`, `:190`) | the signed-in user | at work (`admit_working`, `crates/core/src/ws/budget.rs:318`) | from its first frame |
+| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:2772`, `:2828`) | the tunnel client | at work | from its first frame |
+| `relay` | `admit` (`crates/modules/network/src/derp.rs:327`, `:444`) | the device, as a role of its own | at work | from its first frame |
+
+```mermaid
+stateDiagram-v2
+    [*] --> waiting: a device's upgrade
+    [*] --> working: a person's, a tunnel client's or a relay socket's upgrade
+    waiting --> working: its hello registers
+    waiting --> [*]: its task ends
+    working --> [*]: its task ends
+```
+
+- **A device's relay socket is not one of its control sockets.** It is counted under the
+  same device, as the role `relay`, so the two never add up to one number.
+- **The permit is taken after every refusal that answers before the upgrade.** A
+  credential turned away there takes no place in the table. A socket refused after its
+  upgrade (a removed device's typed goodbye, a revoked tunnel client) holds its place
+  until its task ends.
+- **An upgrade that never completes gives its place back.** The permit moves into the
+  upgrade's closure, and a closure that never runs is dropped with it. Each closure
+  names the permit (`let _permit = permit;`), because a capture the body never names is
+  not moved in at all.
+- **Dropping the permit is the one way out of the table** (`impl Drop for Permit`,
+  `crates/core/src/ws/budget.rs:684`), so every end of a socket's task gives the place
+  back, and none has a line of its own to forget.
+- **A device's socket stops waiting when its hello registers** (`Permit::working`,
+  `crates/core/src/ws/budget.rs:631`). From there the table never chooses it.
+- **Only a device's waiting sockets are held against a number**
+  (`ROOMLER__WS__SOCKET_BUDGET_DEVICE`, 4 by default). In this build the number
+  decides which sockets the record marks, and nothing more: the level never runs above
+  `shadow` (`from_setting`, `crates/core/src/ws/budget.rs:278`, read at
+  `crates/api/src/state.rs:340`).
+- **At `ROOMLER__WS__SOCKET_BUDGET=off` no permit exists.** `admit` answers `None`, and
+  every site carries an `Option`.
+- **Where it shows.** Live, to a platform admin, as `local.sockets` of
+  `GET /api/cluster/status` (`snapshot`, `crates/core/src/ws/budget.rs:439`). Kept, as
+  one `stats_sockets` document per pod and hour
+  ([production-mongo-reads.md](production-mongo-reads.md#11-the-socket-hours-what-each-identity-held)).
+  Both carry counts, and no identity.
+
+Seven integration cells hold it against a real pod (`crates/tests/src/socket_budget_tests.rs`).
+Three of them open real sockets:
+`a_devices_socket_waits_until_its_hello_and_leaves_the_table_with_its_task`,
+`a_persons_a_tunnel_clients_and_the_relays_sockets_are_counted_at_work` and
+`with_the_budget_off_a_real_socket_takes_no_permit`.

@@ -731,6 +731,15 @@ const KEYS: &[KeyMeta] = &[
         description: "FR-138: keep a live remote-control session through the loss of the control socket (a server roll, a path that drops) instead of closing it with the socket, until the server answers its claim on the next connection, for the window the server announces at most (capped at 120 s). Default ON (FR-138 P4-1): only off, false, no or 0 turns it off, and a cleared, empty or unknown value is on. On, it keeps nothing and changes nothing unless the server announced a window, so the server's resume scope decides. To turn it off on one device: set it to off. A stop, an update, sleep, rc:goodbye, a key rotation or a refused token still close every session, and kept sessions count against rc_max_sessions. Device-only: never pushable through remote config. Env: ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH. Restart required.",
     },
     KeyMeta {
+        key: "control_ws_handover",
+        group: Group::NetworkCarriers,
+        tier: Tier::Advanced,
+        // LIVE: every MAJOR network change reads the value at that moment.
+        live: true,
+        kind: "enum:off|shadow|act",
+        description: "FR-22 Part 5 - this device's say on the hand-over of its control socket: `shadow` (empty; the default), `act` or `off`. On a connection whose server says so too, a MAJOR network change also dials a replacement control socket beside the old one and times it against the old socket's answer. In `shadow` the replacement is closed unused and one log line says what a hand-over would have done; the old socket is judged as before. In `act`, where the server says `act` too and the connection keeps its sessions, a replacement that is ready while the old socket has been silent for 2 s and for twice the dial takes over: the device says hello on it and stays reachable, instead of waiting out the 20 s rule and a redial. A hand-over whose old socket answers within 15 s of the moment it was decided is counted, and three inside ten minutes stop the hand-overs of that organisation's control connection for an hour. `off` dials no second socket from the next network change on, with no restart. `act` after `shadow` takes effect at the next network change; anything after `off` at the device's next connection. The server's own setting (`rc.control_ws_handover`) is the fleet-wide switch, and the lower of the two decides.",
+    },
+    KeyMeta {
         key: "overlay_warm_relay",
         group: Group::NetworkCarriers,
         tier: Tier::Advanced,
@@ -2072,6 +2081,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "ws_replaced_exit" => cfg.ws_replaced_exit.map(fmt_bool),
         "ws_flat_redial" => cfg.ws_flat_redial.map(fmt_bool),
         "rc_sessions_survive_reattach" => cfg.rc_sessions_survive_reattach.map(fmt_bool),
+        "control_ws_handover" => cfg.control_ws_handover.clone(),
         "overlay_warm_relay" => cfg.overlay_warm_relay.map(fmt_bool),
         "overlay_quic_async" => cfg.overlay_quic_async.map(fmt_bool),
         "overlay_vpn_vantage" => cfg.overlay_vpn_vantage.map(fmt_bool),
@@ -2505,6 +2515,9 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "ws_replaced_exit" => cfg.ws_replaced_exit = parse_tribool(value)?,
         "ws_flat_redial" => cfg.ws_flat_redial = parse_tribool(value)?,
         "rc_sessions_survive_reattach" => cfg.rc_sessions_survive_reattach = parse_tribool(value)?,
+        // FR-22 Part 5 — stored as its word, like `path_model`. `act` is not
+        // declared: this build does no more than `shadow`.
+        "control_ws_handover" => cfg.control_ws_handover = parse_declared(key, value, None)?,
         "overlay_warm_relay" => cfg.overlay_warm_relay = parse_tribool(value)?,
         "overlay_quic_async" => cfg.overlay_quic_async = parse_tribool(value)?,
         "overlay_vpn_vantage" => cfg.overlay_vpn_vantage = parse_tribool(value)?,
@@ -3450,6 +3463,9 @@ mod tests {
             "display_match",
             // FR-100 P1c — re-seeded by `adopt_local`; every offer reads it.
             "peer_auth",
+            // FR-22 Part 5 — re-seeded by `adopt_local`; every MAJOR network
+            // change reads it.
+            "control_ws_handover",
             // FR-135 §7.1 — re-seeded by `adopt_local`; each session's open
             // reads them.
             "rc_media_legacy",
@@ -5188,6 +5204,38 @@ mod tests {
         for bad in ["1", "true", "model", "on1", "shadow,on"] {
             assert!(
                 apply(&mut cfg, "path_model", Some(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    /// FR-22 Part 5 — `control_ws_handover`: `off`, `shadow` and `act` are
+    /// stored, blank clears the key (the default, `shadow`), and anything
+    /// else is refused rather than read as `off` without a word. It is live,
+    /// so a change needs no restart.
+    #[test]
+    fn control_ws_handover_set_echo_clear_and_validate() {
+        let key = "control_ws_handover";
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(current_value(&cfg, key), None);
+        apply(&mut cfg, key, Some(" OFF ")).unwrap();
+        assert_eq!(cfg.control_ws_handover.as_deref(), Some("off"));
+        let entry = entry_for(&cfg, key).unwrap();
+        assert_eq!(entry.value.as_deref(), Some("off"));
+        assert!(!entry.restart_required, "a live key");
+        apply(&mut cfg, key, Some("shadow")).unwrap();
+        assert_eq!(
+            cfg.control_ws_handover.as_deref(),
+            Some("shadow"),
+            "kept, not cleared"
+        );
+        apply(&mut cfg, key, Some(" Act ")).unwrap();
+        assert_eq!(cfg.control_ws_handover.as_deref(), Some("act"));
+        apply(&mut cfg, key, Some("")).unwrap();
+        assert_eq!(cfg.control_ws_handover, None, "blank clears to the default");
+        for bad in ["on", "1", "true", "shadow,off", "acts"] {
+            assert!(
+                apply(&mut cfg, key, Some(bad)).is_err(),
                 "{bad:?} must be refused"
             );
         }

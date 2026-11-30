@@ -1410,6 +1410,800 @@ async fn agent_delete_does_not_release_a_tunnel_clients_node() {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
+// #4674 — a device's removal and its overlay join agree in any order
+// ────────────────────────────────────────────────────────────────────────────
+
+/// #4674 — the three parts. `rehydrate` updates a node only while that node
+/// is live. A join checks its owner's row and its org again after it writes
+/// its node (`settle_join_against_owner`), and releases the node if the owner
+/// is removed or gone or the org is archived. A removal releases the
+/// machine's node a second time after the row (`agent_row_removed`), through
+/// the one release.
+mod a_removal_and_a_join_agree {
+    use std::sync::{Arc, Mutex};
+
+    use roomler_ai_mod_network::overlay::{
+        JoinSettlement, NodeIdentity, settle_join_against_owner,
+    };
+    use roomler_ai_remote_control::models::{AgentStatus, RetiredKey, RetiredKeyReason};
+    use roomler_ai_services::dao::agent::AgentDao;
+    use roomler_ai_services::dao::tenant::TenantDao;
+    use roomler_ai_services::dao::tunnel_client::TunnelClientDao;
+    use roomler_core::hooks::{FleetLifecycle, Hooks, ReleasedLease};
+
+    use super::*;
+    use crate::fixtures::seed::SeededTenant;
+
+    /// The node `handle_overlay_join` writes for `node_ref` on `machine_id`.
+    fn joined_node(
+        ipam: &Ipam,
+        node_ref: NodeRef,
+        machine_id: &str,
+        name: &str,
+        overlay_ip: &str,
+    ) -> NewOverlayNode {
+        NewOverlayNode {
+            tenant_id: ipam.tenant_id,
+            node_ref,
+            network_id: ipam.network_id,
+            machine_id: machine_id.to_string(),
+            name: name.to_string(),
+            overlay_ip: overlay_ip.to_string(),
+            wg_public_key: format!("pk-{name}"),
+            key_epoch: 0,
+            endpoints: vec![],
+            supports_quic: false,
+            supports_relay_single: false,
+            supports_derp: false,
+            supports_forced_derp: false,
+            supports_server_relay_strategy: false,
+            supports_derp_floor: false,
+            supports_overlay_echo: false,
+            supports_org_relay: false,
+            advertised_routes: vec![],
+            route_offer_withheld: None,
+            exit_serves_v6: None,
+        }
+    }
+
+    /// Enroll an agent through the routes and return its id.
+    async fn enroll_device(app: &TestApp, seeded: &SeededTenant, machine_id: &str) -> ObjectId {
+        tid(&enroll_agent(
+            app,
+            &seeded.tenant_id,
+            &seeded.admin.access_token,
+            machine_id,
+        )
+        .await)
+    }
+
+    /// Enroll a tunnel client through the routes and return its id.
+    async fn enroll_tunnel_client(
+        app: &TestApp,
+        seeded: &SeededTenant,
+        machine_id: &str,
+    ) -> ObjectId {
+        let et: Value = app
+            .auth_post(
+                &format!(
+                    "/api/tenant/{}/tunnel-client/enroll-token",
+                    seeded.tenant_id
+                ),
+                &seeded.admin.access_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let enrolled: Value = app
+            .client
+            .post(app.url("/api/tunnel-client/enroll"))
+            .json(&serde_json::json!({
+                "enrollment_token": et["enrollment_token"].as_str().unwrap(),
+                "machine_id": machine_id,
+                "machine_name": "Laptop",
+                "os": "linux",
+                "client_version": "0.3.0",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        tid(enrolled["tunnel_client_id"].as_str().unwrap())
+    }
+
+    // ── `rehydrate` ─────────────────────────────────────────────────────────
+
+    /// `rehydrate` as a join calls it for `node`, under `key`, retiring
+    /// `retire` when given.
+    async fn rehydrate_under(
+        ipam: &Ipam,
+        node: &OverlayNode,
+        key: &str,
+        retire: Option<&RetiredKey>,
+    ) -> Result<Option<OverlayNode>, DaoError> {
+        ipam.nodes
+            .rehydrate(
+                node.id.unwrap(),
+                &node.node_ref,
+                &node.name,
+                key,
+                node.key_epoch + 1,
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
+                None,
+                None,
+                retire,
+            )
+            .await
+    }
+
+    /// The ledger entry a join that moves `node` off its key writes.
+    fn retired(node: &OverlayNode) -> RetiredKey {
+        RetiredKey {
+            public_key: node.wg_public_key.clone(),
+            key_epoch: node.key_epoch,
+            retired_at: bson::DateTime::now(),
+            reason: RetiredKeyReason::Rejoin,
+        }
+    }
+
+    /// `rehydrate` updates a node only while that node is live. A live node
+    /// takes the join's key, its old key goes to the ledger, and the row is
+    /// answered. A released node is answered `None` by both writes, the plain
+    /// refresh and the one that also retires the old key, and keeps what its
+    /// release wrote: the tombstone, the status, the key, the ledger and the
+    /// time of its last write.
+    #[tokio::test]
+    async fn rehydrate_updates_a_node_only_while_it_is_live() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree1").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+
+        let live = ipam
+            .create_node("mach-live", "live", "100.64.0.1")
+            .await
+            .unwrap();
+        let refreshed = rehydrate_under(&ipam, &live, "pk-new", Some(&retired(&live)))
+            .await
+            .unwrap()
+            .expect("a live node is updated and answered");
+        assert_eq!(refreshed.wg_public_key, "pk-new");
+        assert_eq!(
+            refreshed.retired_keys.len(),
+            1,
+            "the old key is in the ledger"
+        );
+        assert_eq!(refreshed.status, AgentStatus::Online);
+        assert!(refreshed.deleted_at.is_none());
+
+        let node = ipam
+            .create_node("mach-released", "released", "100.64.0.2")
+            .await
+            .unwrap();
+        let id = node.id.unwrap();
+        assert!(ipam.nodes.release(id).await.unwrap().is_some());
+        let tombstone = ipam.nodes.base.find_by_id(id).await.unwrap();
+        for retire in [None, Some(retired(&node))] {
+            let answer = rehydrate_under(&ipam, &node, "pk-other", retire.as_ref())
+                .await
+                .unwrap();
+            assert!(
+                answer.is_none(),
+                "a released node is not updated (with a key to retire: {})",
+                retire.is_some()
+            );
+        }
+        let after = ipam.nodes.base.find_by_id(id).await.unwrap();
+        assert_eq!(
+            after.deleted_at, tombstone.deleted_at,
+            "the tombstone stays"
+        );
+        assert_eq!(
+            after.status,
+            AgentStatus::Unenrolled,
+            "the status its release wrote"
+        );
+        assert_eq!(after.wg_public_key, node.wg_public_key, "its key stays");
+        assert!(after.retired_keys.is_empty(), "its ledger stays empty");
+        assert_eq!(
+            after.updated_at, tombstone.updated_at,
+            "nothing was written"
+        );
+        assert!(
+            ipam.nodes
+                .find_live_by_tenant_and_machine(ipam.tenant_id, "mach-released")
+                .await
+                .unwrap()
+                .is_none(),
+            "the machine has no live node"
+        );
+    }
+
+    // ── The join's check of its owner after its write ───────────────────────
+
+    /// A node the check released: tombstoned as a release writes it, the
+    /// machine has no live node, and `host` is back in the pool.
+    async fn assert_released(ipam: &Ipam, node: &OverlayNode, host: u32) {
+        let after = ipam.nodes.base.find_by_id(node.id.unwrap()).await.unwrap();
+        assert!(
+            after.deleted_at.is_some(),
+            "the node the join wrote is released"
+        );
+        assert_eq!(after.status, AgentStatus::Unenrolled);
+        assert!(
+            ipam.nodes
+                .find_live_by_tenant_and_machine(ipam.tenant_id, &node.machine_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the machine has no live node"
+        );
+        assert_eq!(
+            ipam.network().await.free_hosts,
+            vec![host],
+            "its host is back in the pool"
+        );
+    }
+
+    /// The control: the check admits a live owner in a live org, an agent and
+    /// a tunnel client alike. Both nodes stay live, and nothing goes back to
+    /// the pool.
+    #[tokio::test]
+    async fn the_check_after_a_join_admits_a_live_owner_in_a_live_org() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree2").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let agent_id = enroll_device(&app, &seeded, "mach-agent").await;
+        let client_id = enroll_tunnel_client(&app, &seeded, "mach-client").await;
+        assert_eq!(ipam.alloc().await.unwrap(), 1);
+        assert_eq!(ipam.alloc().await.unwrap(), 2);
+        let agents_node = ipam
+            .nodes
+            .create(joined_node(
+                &ipam,
+                NodeRef::Agent { agent_id },
+                "mach-agent",
+                "agent",
+                "100.64.0.1",
+            ))
+            .await
+            .unwrap();
+        let clients_node = ipam
+            .nodes
+            .create(joined_node(
+                &ipam,
+                NodeRef::TunnelClient {
+                    tunnel_client_id: client_id,
+                },
+                "mach-client",
+                "client",
+                "100.64.0.2",
+            ))
+            .await
+            .unwrap();
+
+        let network = app.state.network();
+        assert_eq!(
+            settle_join_against_owner(network, NodeIdentity::Agent(agent_id), &agents_node).await,
+            JoinSettlement::Admitted
+        );
+        assert_eq!(
+            settle_join_against_owner(
+                network,
+                NodeIdentity::TunnelClient(client_id),
+                &clients_node
+            )
+            .await,
+            JoinSettlement::Admitted
+        );
+        assert_eq!(ipam.nodes_alive().await, 2, "both nodes stay live");
+        assert!(
+            ipam.network().await.free_hosts.is_empty(),
+            "nothing goes back to the pool"
+        );
+    }
+
+    /// The device's row is tombstoned when the check reads it: the check
+    /// releases the node the join wrote, through the one release, and answers
+    /// `Released`, on which the join returns.
+    #[tokio::test]
+    async fn the_check_after_a_join_releases_the_node_of_a_removed_device() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree3").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let agent_id = enroll_device(&app, &seeded, "mach-removed").await;
+        assert_eq!(ipam.alloc().await.unwrap(), 1);
+        let node = ipam
+            .nodes
+            .create(joined_node(
+                &ipam,
+                NodeRef::Agent { agent_id },
+                "mach-removed",
+                "removed",
+                "100.64.0.1",
+            ))
+            .await
+            .unwrap();
+        assert!(
+            app.state
+                .fleet()
+                .agents
+                .soft_delete(ipam.tenant_id, agent_id)
+                .await
+                .unwrap()
+        );
+
+        let settled =
+            settle_join_against_owner(app.state.network(), NodeIdentity::Agent(agent_id), &node)
+                .await;
+        assert_eq!(settled, JoinSettlement::Released);
+        assert_released(&ipam, &node, 1).await;
+    }
+
+    /// A temporary device's row is hard-deleted at its removal. A join whose
+    /// owner row is gone when the check reads it is released the same way.
+    #[tokio::test]
+    async fn the_check_after_a_join_releases_the_node_of_a_device_whose_row_is_gone() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree4").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let agent_id = enroll_device(&app, &seeded, "mach-gone").await;
+        let agents = &app.state.fleet().agents;
+        assert!(agents.set_ephemeral(agent_id, None).await.unwrap());
+        assert_eq!(ipam.alloc().await.unwrap(), 1);
+        let node = ipam
+            .nodes
+            .create(joined_node(
+                &ipam,
+                NodeRef::Agent { agent_id },
+                "mach-gone",
+                "gone",
+                "100.64.0.1",
+            ))
+            .await
+            .unwrap();
+        assert!(
+            agents
+                .hard_delete_ephemeral(ipam.tenant_id, agent_id)
+                .await
+                .unwrap()
+        );
+
+        let settled =
+            settle_join_against_owner(app.state.network(), NodeIdentity::Agent(agent_id), &node)
+                .await;
+        assert_eq!(settled, JoinSettlement::Released);
+        assert_released(&ipam, &node, 1).await;
+    }
+
+    /// The org's archive flag is set when the check reads it: the check
+    /// releases the node, while the device's own row is live.
+    #[tokio::test]
+    async fn the_check_after_a_join_releases_the_node_in_an_archived_org() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree5").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let agent_id = enroll_device(&app, &seeded, "mach-archived").await;
+        assert_eq!(ipam.alloc().await.unwrap(), 1);
+        let node = ipam
+            .nodes
+            .create(joined_node(
+                &ipam,
+                NodeRef::Agent { agent_id },
+                "mach-archived",
+                "archived",
+                "100.64.0.1",
+            ))
+            .await
+            .unwrap();
+        TenantDao::new(&app.db)
+            .set_archived(ipam.tenant_id, true)
+            .await
+            .unwrap();
+
+        let settled =
+            settle_join_against_owner(app.state.network(), NodeIdentity::Agent(agent_id), &node)
+                .await;
+        assert_eq!(settled, JoinSettlement::Released);
+        assert_released(&ipam, &node, 1).await;
+        let row = app
+            .state
+            .fleet()
+            .agents
+            .find_any_in_tenant(ipam.tenant_id, agent_id)
+            .await
+            .unwrap();
+        assert!(row.deleted_at.is_none(), "the org's flag decided it");
+    }
+
+    /// The tunnel client's row is tombstoned when the check reads it: the
+    /// check releases its node, as for a device.
+    #[tokio::test]
+    async fn the_check_after_a_join_releases_the_node_of_a_removed_tunnel_client() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree6").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let client_id = enroll_tunnel_client(&app, &seeded, "mach-client-removed").await;
+        assert_eq!(ipam.alloc().await.unwrap(), 1);
+        let node = ipam
+            .nodes
+            .create(joined_node(
+                &ipam,
+                NodeRef::TunnelClient {
+                    tunnel_client_id: client_id,
+                },
+                "mach-client-removed",
+                "client-removed",
+                "100.64.0.1",
+            ))
+            .await
+            .unwrap();
+        assert!(
+            TunnelClientDao::new(&app.db)
+                .soft_delete(ipam.tenant_id, client_id)
+                .await
+                .unwrap()
+        );
+
+        let settled = settle_join_against_owner(
+            app.state.network(),
+            NodeIdentity::TunnelClient(client_id),
+            &node,
+        )
+        .await;
+        assert_eq!(settled, JoinSettlement::Released);
+        assert_released(&ipam, &node, 1).await;
+    }
+
+    // ── The removal's release after its row ─────────────────────────────────
+
+    /// What the test holder does when a removal's holders run.
+    enum AtTheHolders {
+        /// Nothing.
+        Nothing,
+        /// Writes this node of the device's machine.
+        Writes(Box<NewOverlayNode>),
+        /// Fails.
+        Fails,
+    }
+
+    /// The device's row when the holders are told it is gone.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum RowWhenTold {
+        Tombstoned,
+        Gone,
+        Live,
+    }
+
+    /// What the test holder saw.
+    #[derive(Default)]
+    struct Saw {
+        /// The device's first node when the holders ran.
+        first_at_the_holders: Option<OverlayNode>,
+        /// The node it wrote when the holders ran.
+        written: Option<OverlayNode>,
+        /// The device's row when it was told the row is gone. `None`: never
+        /// told.
+        row_when_told: Option<RowWhenTold>,
+    }
+
+    /// A removal's holder, registered for the test under `saas`. `saas`
+    /// registers no hooks, so nothing is replaced, and it runs last in
+    /// `HOOK_ORDER`: its `agent_removed` runs after network's release and
+    /// before fleet's row, its `agent_row_removed` after network's.
+    struct TestHolder {
+        agents: AgentDao,
+        nodes: OverlayNodeDao,
+        first: ObjectId,
+        at_the_holders: Mutex<Option<AtTheHolders>>,
+        saw: Mutex<Saw>,
+    }
+
+    #[async_trait::async_trait]
+    impl FleetLifecycle for TestHolder {
+        async fn agent_removed(
+            &self,
+            _tenant_id: ObjectId,
+            _agent_id: ObjectId,
+            _machine_id: &str,
+            _reason: &str,
+        ) -> anyhow::Result<Option<ReleasedLease>> {
+            let first = self.nodes.base.find_by_id(self.first).await?;
+            self.saw.lock().unwrap().first_at_the_holders = Some(first);
+            let step = self.at_the_holders.lock().unwrap().take();
+            match step {
+                Some(AtTheHolders::Writes(node)) => {
+                    let written = self.nodes.create(*node).await?;
+                    self.saw.lock().unwrap().written = Some(written);
+                }
+                Some(AtTheHolders::Fails) => anyhow::bail!("the test holder fails"),
+                Some(AtTheHolders::Nothing) | None => {}
+            }
+            Ok(None)
+        }
+
+        async fn agent_row_removed(
+            &self,
+            tenant_id: ObjectId,
+            agent_id: ObjectId,
+            _machine_id: &str,
+            _reason: &str,
+        ) -> anyhow::Result<()> {
+            let row = match self.agents.find_any_in_tenant(tenant_id, agent_id).await {
+                Ok(agent) if agent.deleted_at.is_some() => RowWhenTold::Tombstoned,
+                Ok(_) => RowWhenTold::Live,
+                Err(DaoError::NotFound) => RowWhenTold::Gone,
+                Err(e) => return Err(e.into()),
+            };
+            self.saw.lock().unwrap().row_when_told = Some(row);
+            Ok(())
+        }
+    }
+
+    /// What a removal through the admin's route answered and what the test
+    /// holder saw.
+    struct Removal {
+        status: u16,
+        body: Value,
+        agent_id: ObjectId,
+        first: OverlayNode,
+        saw: Saw,
+    }
+
+    /// Remove, through the admin's route, a device on `machine` whose node
+    /// holds host 1, with the test holder doing `at_the_holders`. Host 2 is
+    /// issued too, for a node the holder writes.
+    async fn remove_with_a_test_holder(
+        app: &TestApp,
+        seeded: &SeededTenant,
+        ipam: &Ipam,
+        machine: &str,
+        temporary: bool,
+        at_the_holders: fn(&Ipam, ObjectId, &str) -> AtTheHolders,
+    ) -> Removal {
+        let agent_id = enroll_device(app, seeded, machine).await;
+        if temporary {
+            assert!(
+                app.state
+                    .fleet()
+                    .agents
+                    .set_ephemeral(agent_id, None)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(ipam.alloc().await.unwrap(), 1);
+        assert_eq!(ipam.alloc().await.unwrap(), 2);
+        let first = ipam
+            .nodes
+            .create(joined_node(
+                ipam,
+                NodeRef::Agent { agent_id },
+                machine,
+                "first",
+                "100.64.0.1",
+            ))
+            .await
+            .unwrap();
+        let holder = Arc::new(TestHolder {
+            agents: AgentDao::new(&app.db),
+            nodes: OverlayNodeDao::new(&app.db),
+            first: first.id.unwrap(),
+            at_the_holders: Mutex::new(Some(at_the_holders(ipam, agent_id, machine))),
+            saw: Mutex::default(),
+        });
+        app.state.core.hooks.register(
+            "saas",
+            Hooks {
+                fleet: Some(holder.clone() as Arc<dyn FleetLifecycle>),
+                ..Default::default()
+            },
+        );
+        let resp = app
+            .auth_delete(
+                &format!(
+                    "/api/tenant/{}/agent/{}",
+                    seeded.tenant_id,
+                    agent_id.to_hex()
+                ),
+                &seeded.admin.access_token,
+            )
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body = resp.json().await.unwrap_or(Value::Null);
+        let saw = std::mem::take(&mut *holder.saw.lock().unwrap());
+        Removal {
+            status,
+            body,
+            agent_id,
+            first,
+            saw,
+        }
+    }
+
+    /// The test holder writes the device's second node, on host 2.
+    fn writes_a_node(ipam: &Ipam, agent_id: ObjectId, machine: &str) -> AtTheHolders {
+        AtTheHolders::Writes(Box::new(joined_node(
+            ipam,
+            NodeRef::Agent { agent_id },
+            machine,
+            "second",
+            "100.64.0.2",
+        )))
+    }
+
+    /// The machine has no live node, and the pool holds `hosts`.
+    async fn assert_the_machine_holds_nothing(ipam: &Ipam, machine: &str, hosts: &[u32]) {
+        assert!(
+            ipam.nodes
+                .find_live_by_tenant_and_machine(ipam.tenant_id, machine)
+                .await
+                .unwrap()
+                .is_none(),
+            "the machine of a removed device has no live node"
+        );
+        let mut pool = ipam.network().await.free_hosts;
+        pool.sort_unstable();
+        assert_eq!(pool, hosts, "the released hosts are back in the pool");
+    }
+
+    /// A removal releases the machine's node a second time after the row,
+    /// through the one release. The node the test holder writes while the
+    /// holders run is released by that second release, and the route answers
+    /// the first release's lease.
+    #[tokio::test]
+    async fn a_removal_releases_the_machines_node_again_after_its_row() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree7").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let removal =
+            remove_with_a_test_holder(&app, &seeded, &ipam, "mach-again", false, writes_a_node)
+                .await;
+
+        assert_eq!(removal.status, 200, "{}", removal.body);
+        assert_eq!(removal.body["overlay_released"], true);
+        assert_eq!(
+            removal.body["overlay_ip"], "100.64.0.1",
+            "the answer is the first release's lease"
+        );
+        assert_eq!(
+            removal.saw.row_when_told,
+            Some(RowWhenTold::Tombstoned),
+            "the holders are told after the row"
+        );
+        let written = removal.saw.written.expect("the test holder wrote a node");
+        let after = ipam
+            .nodes
+            .base
+            .find_by_id(written.id.unwrap())
+            .await
+            .unwrap();
+        assert!(after.deleted_at.is_some(), "the second release released it");
+        assert_eq!(after.status, AgentStatus::Unenrolled);
+        assert_the_machine_holds_nothing(&ipam, "mach-again", &[1, 2]).await;
+    }
+
+    /// The same for a temporary device, whose row the removal hard-deletes.
+    #[tokio::test]
+    async fn a_temporary_device_removal_releases_the_machines_node_again_after_its_row() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree8").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let removal =
+            remove_with_a_test_holder(&app, &seeded, &ipam, "mach-temporary", true, writes_a_node)
+                .await;
+
+        assert_eq!(removal.status, 200, "{}", removal.body);
+        assert_eq!(
+            removal.body["overlay_ip"], "100.64.0.1",
+            "the answer is the first release's lease"
+        );
+        assert_eq!(
+            removal.saw.row_when_told,
+            Some(RowWhenTold::Gone),
+            "the holders are told after the row is deleted"
+        );
+        let written = removal.saw.written.expect("the test holder wrote a node");
+        let after = ipam
+            .nodes
+            .base
+            .find_by_id(written.id.unwrap())
+            .await
+            .unwrap();
+        assert!(after.deleted_at.is_some(), "the second release released it");
+        assert_the_machine_holds_nothing(&ipam, "mach-temporary", &[1, 2]).await;
+    }
+
+    /// The control: the test holder writes nothing, so the second release
+    /// finds no node and writes nothing. The first node is as its release
+    /// wrote it, its host is pooled once, and the route answers its lease.
+    #[tokio::test]
+    async fn a_removal_with_no_node_after_its_row_writes_nothing_more() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree9").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let removal =
+            remove_with_a_test_holder(&app, &seeded, &ipam, "mach-control", false, |_, _, _| {
+                AtTheHolders::Nothing
+            })
+            .await;
+
+        assert_eq!(removal.status, 200, "{}", removal.body);
+        assert_eq!(removal.body["overlay_ip"], "100.64.0.1");
+        assert_eq!(removal.saw.row_when_told, Some(RowWhenTold::Tombstoned));
+        let at_the_holders = removal
+            .saw
+            .first_at_the_holders
+            .expect("the test holder read the first node");
+        assert!(
+            at_the_holders.deleted_at.is_some(),
+            "network's release runs before the test holder"
+        );
+        let after = ipam
+            .nodes
+            .base
+            .find_by_id(removal.first.id.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(after.deleted_at, at_the_holders.deleted_at);
+        assert_eq!(
+            after.updated_at, at_the_holders.updated_at,
+            "the second release wrote nothing"
+        );
+        assert_the_machine_holds_nothing(&ipam, "mach-control", &[1]).await;
+    }
+
+    /// A holder that fails stops the removal before its row: the route
+    /// answers an error, the device's row stays live, and no holder is told
+    /// that the row is gone.
+    #[tokio::test]
+    async fn a_failing_holder_stops_the_removal_before_its_row() {
+        let app = TestApp::spawn().await;
+        let seeded = app.seed_tenant("ovagree10").await;
+        let ipam = Ipam::new(&app, tid(&seeded.tenant_id)).await;
+        let removal =
+            remove_with_a_test_holder(&app, &seeded, &ipam, "mach-fails", false, |_, _, _| {
+                AtTheHolders::Fails
+            })
+            .await;
+
+        assert!(
+            !(200..300).contains(&removal.status),
+            "the removal fails: {} {}",
+            removal.status,
+            removal.body
+        );
+        let row = app
+            .state
+            .fleet()
+            .agents
+            .find_any_in_tenant(ipam.tenant_id, removal.agent_id)
+            .await
+            .unwrap();
+        assert!(row.deleted_at.is_none(), "the device's row stays");
+        assert_eq!(
+            removal.saw.row_when_told, None,
+            "no holder is told that the row is gone"
+        );
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
 // Multi-org P2b — tenant blocks + the renumber migration
 // ────────────────────────────────────────────────────────────────────────────
 

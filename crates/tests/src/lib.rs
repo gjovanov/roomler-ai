@@ -93,12 +93,20 @@ mod agent_crash_tests;
 mod agent_e2e_tests;
 #[cfg(test)]
 mod agent_exec_tests;
+/// FR-22 Part 5 — the server tells a device that asks how far it accepts a
+/// control socket's hand-over, and tells no other device anything.
+#[cfg(test)]
+mod agent_handover_tests;
 #[cfg(test)]
 mod agent_presence_tests;
 /// FR-28 — the control socket's redial on the load balancer's 502, through the
 /// real signaling loop and a scripted front.
 #[cfg(test)]
 mod agent_redial_tests;
+/// #4685 — a device's control socket registers only while its row is live:
+/// every registration reads the row on the primary after the Hub admits it.
+#[cfg(test)]
+mod agent_registration_tests;
 /// #2267 — a removal (or an archive) tells a connected device at once with
 /// `rc:goodbye AgentDeleted`, instead of leaving it its socket.
 #[cfg(test)]
@@ -115,6 +123,10 @@ mod agent_self_tests;
 /// #3517 — the agent socket's disconnect line says how the socket ended.
 #[cfg(test)]
 mod agent_socket_end_tests;
+/// #4675 — the agent socket's writer, its queue and its send deadline, on a
+/// real server.
+#[cfg(test)]
+mod agent_socket_writer_tests;
 #[cfg(test)]
 mod agent_tests;
 /// #4189 — four answers that sent a stored id or time raw, read through the
@@ -437,6 +449,10 @@ mod setup_features_tests;
 /// next hello, and only the connection that said hello can say so.
 #[cfg(test)]
 mod sleep_announce_tests;
+/// FR-162 P0 — the socket table on a real server: the pod's status shows
+/// what it holds, an hour reaches `stats_sockets`, and the two switches.
+#[cfg(test)]
+mod socket_budget_tests;
 #[cfg(test)]
 mod ssh_grant_ack_tests;
 #[cfg(test)]
@@ -482,6 +498,11 @@ mod tunnel_enroll_tests;
 /// the policy's to decide.
 #[cfg(test)]
 mod tunnel_policy_permission_tests;
+/// FR-158 P2a — a live quic-v1 tunnel session kept across a drop of either
+/// device's control socket for a window: the record, the detach, and every
+/// end (the pod's timer, the sweep, a refused claim, a removed device).
+#[cfg(test)]
+mod tunnel_resume_tests;
 /// #3635 — a tunnel policy whose subject is a role forwards for the people who
 /// hold that role in the policy's org, read on every forward request.
 #[cfg(test)]
@@ -504,5 +525,10 @@ mod tutorial_tests;
 mod upgrade_credential_tests;
 #[cfg(test)]
 mod usage_ledger_tests;
+/// #4657, #4600 — the user socket's writer, its Ping and its receive deadline
+/// on a real server: a client that reads every frame stays, a silent one is
+/// ended, and the server ignores a client's `presence:update`.
+#[cfg(test)]
+mod user_socket_tests;
 #[cfg(test)]
 mod ws_auth_tests;

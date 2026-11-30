@@ -67,7 +67,7 @@ pub fn refusal_reason(agent: &Agent) -> Option<&'static str> {
 /// struct literal in a test breaks every time the model gains a field — the
 /// failure mode this repo has already been bitten by. Do not "simplify" this
 /// back into one function; the seam is what keeps the rule tested.
-fn refusal_reason_parts(deleted: bool, status: AgentStatus) -> Option<&'static str> {
+pub(crate) fn refusal_reason_parts(deleted: bool, status: AgentStatus) -> Option<&'static str> {
     if deleted {
         // Deletion wins over status: the cascade tombstones the row without
         // necessarily rewriting `status`, so an Online-looking tombstone must

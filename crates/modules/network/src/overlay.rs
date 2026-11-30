@@ -58,7 +58,7 @@ use tunnel_core::policy::{
 
 use roomler_core::turn::build_turn_config;
 
-use crate::NetworkState;
+use crate::{NetworkState, tunnel::Pushed};
 
 /// Which underlying host an overlay message arrived from, captured at
 /// the WS handler so the broker can resolve the node + route replies.
@@ -422,12 +422,22 @@ async fn handle_overlay_join(
         }
     }
 
-    let self_node = match state
+    let live = match state
         .overlay_nodes
         .find_live_by_tenant_and_machine(tenant_id, &machine_id)
         .await
     {
-        Ok(Some(existing)) => {
+        Ok(live) => live,
+        Err(e) => {
+            warn!(%tenant_id, %e, "overlay.join: node lookup failed");
+            return;
+        }
+    };
+    // #4674 — the rehydrate writes only while the node is live. A node released
+    // since the lookup answers `None`: nothing was written, and the join takes a
+    // fresh lease below, as for no live node.
+    let rehydrated = match live {
+        Some(existing) => {
             let Some(id) = existing.id else { return };
             // Keep the existing stable name (DNS mustn't churn on rejoin);
             // backfill a freshly-deduped one for a pre-Phase-0 empty row.
@@ -476,14 +486,23 @@ async fn handle_overlay_join(
                 )
                 .await
             {
-                Ok(n) => n,
+                Ok(Some(n)) => Some(n),
+                Ok(None) => {
+                    debug!(%tenant_id, %machine_id, node = %id,
+                        "overlay.join: the live node it found is released; taking a fresh lease");
+                    None
+                }
                 Err(e) => {
                     warn!(%tenant_id, %e, "overlay.join: rehydrate failed");
                     return;
                 }
             }
         }
-        Ok(None) => {
+        None => None,
+    };
+    let self_node = match rehydrated {
+        Some(n) => n,
+        None => {
             // Fresh node — a per-network-unique name from the base label.
             let name = unique_node_name(state, tenant_id, network_id, &base_name, None).await;
             // Bounded retry: a `DuplicateKey` here means the address we were
@@ -602,11 +621,14 @@ async fn handle_overlay_join(
                 None => return,
             }
         }
-        Err(e) => {
-            warn!(%tenant_id, %e, "overlay.join: node lookup failed");
-            return;
-        }
     };
+    // #4674 — the owner's row and its org once more, on the primary, now that
+    // the node is written: the start's two gates again. A refusal releases the
+    // node through the one release, and the join sends nothing, as the start
+    // sends nothing for a removed row.
+    if settle_join_against_owner(state, ident, &self_node).await == JoinSettlement::Released {
+        return;
+    }
     // FR-19 P3c — what the join said beyond the row, for the mint: whether
     // this is the device's PRIMARY org and which port its relay server
     // listens on. Pod-local by design (the mint runs on this pod, by tenant
@@ -1921,6 +1943,14 @@ pub fn spawn_removes_applier(
 /// `machine_id`, and the unique index means only ONE of them can own the
 /// overlay node — so deleting the agent must not release a node the
 /// still-enrolled tunnel-client owns.
+///
+/// #4674 — the lookup reads the primary, whatever the connection string
+/// prefers, because the release acts on what it reads: the release a removal
+/// makes after its row (`agent_row_removed`, and a tunnel client's
+/// `end_tunnel_client`) sees every node written before that row went, which
+/// is what a join's check after its write ([`settle_join_against_owner`])
+/// relies on. No live node: `None`, said at no level. A failed read: `None`,
+/// logged at `warn`.
 pub async fn release_overlay_node_for(
     state: &NetworkState,
     tenant_id: ObjectId,
@@ -1928,12 +1958,19 @@ pub async fn release_overlay_node_for(
     expect: &NodeRef,
     reason: &str,
 ) -> Option<ReleasedNode> {
-    let node = state
+    let node = match state
         .overlay_nodes
-        .find_live_by_tenant_and_machine(tenant_id, machine_id)
+        .find_live_by_tenant_and_machine_on_the_primary(tenant_id, machine_id)
         .await
-        .ok()
-        .flatten()?;
+    {
+        Ok(Some(node)) => node,
+        Ok(None) => return None,
+        Err(e) => {
+            warn!(%tenant_id, machine_id, reason, %e,
+                "overlay release: the machine's node could not be read; nothing released");
+            return None;
+        }
+    };
     if &node.node_ref != expect {
         debug!(%tenant_id, machine_id,
             "overlay release: the node on this machine belongs to another role; skipping");
@@ -2209,7 +2246,7 @@ enum Delivery {
     /// that pod's own refresh.
     NotHere,
     /// A socket on this pod that did not take the push, its queue full: a
-    /// live node missed this delta.
+    /// live node missed this delta. A tunnel-client node's socket ends for it.
     QueueFull,
 }
 
@@ -2305,32 +2342,45 @@ async fn push_to_node(
             }
         },
         NodeRef::TunnelClient { tunnel_client_id } => {
-            // Clone the Sender out of the DashMap Ref so the shard guard
-            // isn't held across the `.await` (the established pattern in
-            // `remote_control::relay_to_client`).
-            let tx = state
-                .overlay_nodes_by_id
-                .get(tunnel_client_id)
-                .map(|e| e.value().clone());
-            match tx {
-                Some(tx) => match tx.send(msg).await {
-                    Ok(()) => Delivery::Sent,
-                    Err(e) => {
-                        miss_line!(
-                            miss_at_debug(in_fan, Delivery::NotHere),
-                            %tunnel_client_id, %e, "overlay: client node channel closed; skipped"
-                        );
-                        Delivery::NotHere
-                    }
-                },
-                None => {
-                    miss_line!(
-                        miss_at_debug(in_fan, Delivery::NotHere),
-                        %tunnel_client_id, "overlay: client node not connected; skipped"
-                    );
-                    Delivery::NotHere
-                }
-            }
+            push_to_client_node(&state.overlay_nodes_by_id, tunnel_client_id, msg, in_fan).await
+        }
+    }
+}
+
+/// #4662 — [`push_to_node`] for a tunnel-client node: `msg` onto the queue
+/// `nodes` holds for it, which returns at once
+/// ([`crate::tunnel::OriginQueue::send`]). A full queue ends the node's socket
+/// and counts as [`Delivery::QueueFull`].
+async fn push_to_client_node(
+    nodes: &crate::TunnelClientOutbound,
+    tunnel_client_id: &ObjectId,
+    msg: ServerMsg,
+    in_fan: bool,
+) -> Delivery {
+    // Clone the queue out of the DashMap Ref, so the shard guard is held for
+    // the clone alone.
+    let Some(queue) = nodes.get(tunnel_client_id).map(|e| e.value().clone()) else {
+        miss_line!(
+            miss_at_debug(in_fan, Delivery::NotHere),
+            %tunnel_client_id, "overlay: client node not connected; skipped"
+        );
+        return Delivery::NotHere;
+    };
+    match queue.send(msg) {
+        Pushed::Queued => Delivery::Sent,
+        Pushed::Full => {
+            miss_line!(
+                miss_at_debug(in_fan, Delivery::QueueFull),
+                %tunnel_client_id, "overlay: client node queue full; skipped"
+            );
+            Delivery::QueueFull
+        }
+        Pushed::Closed => {
+            miss_line!(
+                miss_at_debug(in_fan, Delivery::NotHere),
+                %tunnel_client_id, "overlay: client node channel closed; skipped"
+            );
+            Delivery::NotHere
         }
     }
 }
@@ -3567,6 +3617,96 @@ async fn resolve_pick_worker(host: &str, port: u16, pair_key: &str) -> Option<Ip
     pick_worker_fnv1a(pair_key, ips)
 }
 
+/// What a join's check of its owner after its write decided
+/// ([`settle_join_against_owner`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinSettlement {
+    /// The owner's row is live and its org is not archived: the join goes on
+    /// to the netmap and the fan.
+    Admitted,
+    /// The owner's row is removed or gone or could not be read, or its org is
+    /// archived: the node the join wrote is released, and the join sends
+    /// nothing.
+    Released,
+}
+
+/// The release reason when the owner's row is removed or gone at the check.
+const JOIN_OWNER_REMOVED: &str = "join_owner_removed";
+/// The release reason when the owner's row could not be read at the check.
+const JOIN_OWNER_UNREAD: &str = "join_owner_unread";
+/// The release reason when the owner's org is archived at the check.
+const JOIN_ORG_ARCHIVED: &str = "join_org_archived";
+
+/// #4674 — a join's check of its owner, after it wrote its node and before it
+/// builds the netmap or fans the node (`handle_overlay_join`).
+///
+/// The join's start reads the owner's row (the agent's or the tunnel
+/// client's) and its org once, and refuses a removed row (#1829) or an
+/// archived org (#3042). This reads both again, on the primary, and applies
+/// the same two gates. When one refuses, the node is released through
+/// [`release_overlay_node`] (the tombstone, then the pool, then the peers'
+/// `removes`) and the answer is [`JoinSettlement::Released`]: the join
+/// returns and sends nothing else, no netmap, no fan and no refusal frame, as
+/// the start sends nothing for a removed row.
+///
+/// A removal releases the machine's node again after its row
+/// (`agent_row_removed`), a tunnel client's removal tombstones its row before
+/// it releases, and an archive sets its flag before it releases the org's
+/// nodes, each reading them on the primary. So they agree with a join in any
+/// order: this read sees the row or the flag, or that release sees the node.
+///
+/// A failed read does what the start's does. An owner row that cannot be read
+/// refuses, as the start admits no join whose owner it could not read; an org
+/// that cannot be read admits, as the start's archive read goes on.
+pub async fn settle_join_against_owner(
+    state: &NetworkState,
+    ident: NodeIdentity,
+    node: &OverlayNode,
+) -> JoinSettlement {
+    let tenant_id = node.tenant_id;
+    let owner_removed = match ident {
+        NodeIdentity::Agent(id) => state
+            .fleet
+            .agents
+            .find_any_in_tenant_on_the_primary(tenant_id, id)
+            .await
+            .map(|a| a.deleted_at.is_some()),
+        NodeIdentity::TunnelClient(id) => state
+            .tunnel_clients
+            .find_any_in_tenant_on_the_primary(tenant_id, id)
+            .await
+            .map(|c| c.deleted_at.is_some()),
+    };
+    let refusal = match owner_removed {
+        Ok(false) => None,
+        Ok(true) | Err(DaoError::NotFound) => Some(JOIN_OWNER_REMOVED),
+        Err(e) => {
+            warn!(?ident, %tenant_id, %e,
+                "overlay.join: the owner's row could not be read at the check after the write");
+            Some(JOIN_OWNER_UNREAD)
+        }
+    };
+    let refusal = match refusal {
+        Some(reason) => Some(reason),
+        None => match state.tenants.find_by_id_on_the_primary(tenant_id).await {
+            Ok(t) if t.is_archived => Some(JOIN_ORG_ARCHIVED),
+            Ok(_) => None,
+            Err(e) => {
+                debug!(%tenant_id, %e,
+                    "overlay.join: the org could not be read at the check after the write; admitted");
+                None
+            }
+        },
+    };
+    let Some(reason) = refusal else {
+        return JoinSettlement::Admitted;
+    };
+    warn!(?ident, %tenant_id, node = ?node.id, reason,
+        "overlay.join: refused at the check after the write; releasing the node it wrote");
+    release_overlay_node(state, node, reason).await;
+    JoinSettlement::Released
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3627,6 +3767,82 @@ mod tests {
         assert_eq!(Delivery::Sent.label(), "sent");
         assert_eq!(Delivery::NotHere.label(), "not_here");
         assert_eq!(Delivery::QueueFull.label(), "queue_full");
+    }
+
+    /// A pass's delta that removes node `n`.
+    fn delta(n: u64) -> ServerMsg {
+        ServerMsg::OverlayNetmapDelta {
+            epoch: n,
+            upserts: Vec::new(),
+            removes: vec![ObjectId::new()],
+        }
+    }
+
+    /// One push to tunnel-client node `id`, as a fan-out pass pushes, which
+    /// returns at once.
+    async fn push_now(
+        nodes: &crate::TunnelClientOutbound,
+        id: ObjectId,
+        msg: ServerMsg,
+    ) -> Delivery {
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            push_to_client_node(nodes, &id, msg, true),
+        )
+        .await
+        .expect("the push returns at once")
+    }
+
+    /// #4662 — an overlay push to a tunnel-client node whose queue is full
+    /// returns at once, ends that node's socket, once, and counts as a full
+    /// queue; a later push finds the socket ended, as one to a node with no
+    /// socket here finds none.
+    #[tokio::test]
+    async fn an_overlay_push_to_a_full_tunnel_client_node_ends_that_socket_once() {
+        let id = ObjectId::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let write_side = tokio::spawn(std::future::pending::<()>());
+        let nodes = crate::TunnelClientOutbound::default();
+        nodes.insert(
+            id,
+            crate::tunnel::OriginQueue::tunnel_client(
+                id,
+                tx,
+                crate::tunnel::QueuedBytes::new(usize::MAX),
+                write_side.abort_handle(),
+            ),
+        );
+
+        let mut fanned = FanCount::default();
+        for n in 0..2 {
+            fanned.note(push_now(&nodes, id, delta(n)).await);
+        }
+
+        assert_eq!(
+            fanned,
+            FanCount {
+                sent: 1,
+                not_here: 0,
+                queue_full: 1
+            }
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(5), write_side)
+            .await
+            .expect("the full queue ends the node's socket");
+        assert!(ended.is_err_and(|e| e.is_cancelled()));
+        assert_eq!(push_now(&nodes, id, delta(2)).await, Delivery::NotHere);
+        assert_eq!(
+            push_now(&nodes, ObjectId::new(), delta(3)).await,
+            Delivery::NotHere
+        );
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(ServerMsg::OverlayNetmapDelta { epoch: 0, .. })
+            ),
+            "the first delta is queued"
+        );
+        assert!(rx.try_recv().is_err(), "nothing more is queued");
     }
 
     /// A node row with just enough shape for `to_netmap_peer`.

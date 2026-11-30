@@ -19,14 +19,15 @@
 
 use axum::extract::ws::{Message, WebSocket};
 use bson::oid::ObjectId;
-use futures::{SinkExt, StreamExt, stream::SplitSink};
+use futures::{SinkExt, StreamExt};
 use roomler_ai_remote_control::{
     models::{ConsentMode, RpcCap},
     signaling::{AgentSysStats, ClientMsg, Owner, RelayRegionRtt, Role, ServerMsg},
     turn_creds::relay_regions_wire,
 };
-use std::sync::Arc;
-use tokio::sync::{Mutex, mpsc};
+use roomler_ai_services::dao::base::{DaoError, DaoResult};
+use std::num::NonZeroU32;
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::FleetState;
@@ -34,11 +35,16 @@ use crate::hub::DispatchCtx;
 use crate::socket_end::SocketEnd;
 use axum::{extract::WebSocketUpgrade, response::Response};
 use roomler_core::ws::upgrade::{MAX_WS_MESSAGE_BYTES, send_goodbye_and_close, tid_matches_claim};
+use roomler_core::ws::writer::{
+    Queued, SendDeadline, USER_SOCKET_QUEUE_BYTES, WRITER_ENDS_WITHIN, WriteEnd, WsSender,
+    write_side,
+};
 
 /// Handle a socket that authenticated as an agent.
 ///
 /// Lifecycle: verify + look up agent, expect `rc:agent.hello`, register with
 /// the Hub, then relay `rc:*` traffic in both directions until the socket closes.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_agent_socket(
     state: FleetState,
     socket: WebSocket,
@@ -52,15 +58,19 @@ pub async fn handle_agent_socket(
     // FR-155 P1b — the token generation the upgrade admitted this
     // connection under (its `gen` claim).
     generation: u32,
+    // FR-162 — this socket's place in the pod's table of sockets, held to the
+    // end of this task. `None`: the socket budget is off.
+    permit: Option<roomler_core::ws::budget::Permit>,
 ) {
     info!(%agent_id, %tenant_id, "remote-control agent WS connected");
     let conn_established_ms = bson::DateTime::now().timestamp_millis();
 
+    // #4675 — the write half goes to the socket's writer once the Hub holds
+    // the device (below); nothing writes to the socket before that.
     let (socket_tx, mut socket_rx) = socket.split();
-    let socket_tx = Arc::new(Mutex::new(socket_tx));
 
     // Wait for the agent's hello message — it announces OS + capabilities.
-    let hello = match read_next_rc(&mut socket_rx).await {
+    let hello = match read_hello(&mut socket_rx, HELLO_WAIT).await {
         Ok(ClientMsg::AgentHello {
             machine_name,
             os,
@@ -76,6 +86,8 @@ pub async fn handle_agent_socket(
             // FR-138 — the sessions the device kept through the loss of its
             // last control socket, which this hello claims back.
             kept_sessions,
+            // FR-158 P2 — the tunnel sessions the device kept, claimed back.
+            kept_tunnels,
         }) => (
             machine_name,
             os,
@@ -85,7 +97,7 @@ pub async fn handle_agent_socket(
             caps,
             advertised_routes,
             supports_relay_regions,
-            (ssh_host_pubkey, peer_auth_key, kept_sessions),
+            (ssh_host_pubkey, peer_auth_key, kept_sessions, kept_tunnels),
         ),
         Ok(other) => {
             warn!(%agent_id, ?other, "agent opened WS without rc:agent.hello — closing");
@@ -116,7 +128,7 @@ pub async fn handle_agent_socket(
         caps,
         advertised_routes,
         supports_relay_regions,
-        (ssh_host_pubkey, peer_auth_key, kept_sessions),
+        (ssh_host_pubkey, peer_auth_key, kept_sessions, kept_tunnels),
     ) = hello;
     // FR-155 P1c — a registration admits only the device's current
     // generation. While the rotation is on, the row is read on the primary
@@ -133,6 +145,11 @@ pub async fn handle_agent_socket(
                     %agent_id, %tenant_id, at = "registration",
                     "refusing agent WS: row gone (a reaped ephemeral device?)"
                 );
+                // #4685 — answered as the registration answers a row that is
+                // gone after its admit: the typed goodbye, then the close
+                // frame. No writer runs yet, so both go straight onto the
+                // socket, within `WRITER_ENDS_WITHIN`.
+                write_refusal(socket_tx).await;
                 return;
             }
             RegistrationGeneration::Other { reason, row_gen } => {
@@ -167,8 +184,8 @@ pub async fn handle_agent_socket(
     // writes `Offline` only while no newer hello has replaced it.
     let conn_id = uuid::Uuid::new_v4().to_string();
 
-    // Persist: mark online, update hello fields on the Mongo row. Best-effort —
-    // signaling still works if Mongo lags.
+    // Persist: mark online, update hello fields on the Mongo row, while it is live
+    // and not quarantined (#4685). Best-effort: signaling still works if Mongo lags.
     if let Err(e) = state
         .agents
         .update_hello(
@@ -226,8 +243,11 @@ pub async fn handle_agent_socket(
     // the registration, which holds a place for each session the hello claims
     // back only under one. With the window at 0, or no `rc-resume`, nothing
     // is read.
-    let resume =
-        crate::resume_scope::resume_hello(&state, tenant_id, agent_id, &caps, kept_sessions).await;
+    let crate::resume_scope::HelloWindows {
+        resume,
+        tunnel_advertised,
+        tunnel: tunnel_window,
+    } = crate::resume_scope::resume_hello(&state, tenant_id, agent_id, &caps, kept_sessions).await;
     let resume_window = resume.window;
     let crate::hub::Registration {
         tx: registered_tx,
@@ -264,12 +284,129 @@ pub async fn handle_agent_socket(
             return;
         }
     };
+    // #4675 — the socket's one writer, which alone owns its write half, and
+    // the queue in front of it: as many messages as the Hub's channel to the
+    // device holds, and a full queue drops a message as that channel does.
+    // The pump (below) puts the Hub's messages on it; the loop's `sender`
+    // keeps it open until the teardown.
+    let (sender, queue) =
+        WsSender::dropping(crate::hub::SERVER_TX_CAPACITY, USER_SOCKET_QUEUE_BYTES);
+    let deadline = send_deadline(&state.settings.rc);
+    let mut writer = tokio::spawn(write_side(socket_tx, queue, None, deadline));
+    // The cell that holds this connection's tunnel resume, built here for
+    // `actx` and announced below.
+    let tunnel_cell = roomler_core::TunnelWindow::new(tunnel_window.unwrap_or(0));
+    let kept_tunnel_claims = kept_tunnels.len();
+    // FR-69 P5c — what the other modules' arms need about this connection,
+    // built once. `conn_id` is per CONNECTION (a displacing connection for
+    // the same agent gets its own), which is the key a module uses for the
+    // state it creates on `hello` and releases on `closing`: the tunnel
+    // originator with its sessions and transports, the probe-persist
+    // throttle. The lifecycles run in HOOK_ORDER.
+    let actx = roomler_core::AgentCtx {
+        conn_id: conn_id.clone(),
+        agent_id,
+        tenant_id,
+        owner_user_id,
+        agent_version: agent_version.clone(),
+        os,
+        dialed_tid,
+        conn_established_ms,
+        generation,
+        tx: registered_tx.clone(),
+        resume: roomler_core::AgentResume {
+            window_secs: resume_window.unwrap_or(0),
+            claims: resume_claims,
+            registered_at: resume_window.map(|_| registered_at),
+            reaped: reaped_at_registration,
+        },
+        tunnel: roomler_core::TunnelResume {
+            window: tunnel_cell.clone(),
+            claims: crate::resume_scope::tunnel_claims(kept_tunnels),
+            registered_at: tunnel_window.map(|_| registered_at),
+        },
+        server_ended: cancel.server_ended(),
+    };
+    let lifecycles = state.agent_socket.lifecycles();
+    // #4685 — every registration reads the device's row on the primary after
+    // its admit, whatever the token rotation says, and before the connection
+    // is announced: the ONLINE transition, the presence claim and the
+    // holders' `hello` all come after it. A row the upgrade refuses (removed
+    // or quarantined), or a row that is gone, ends this connection as a
+    // kicked one ends: its own entry leaves the Hub by its tx identity, so a
+    // newer connection of the device is never taken out by it; the typed
+    // goodbye and the close frame go out through the writer; and the teardown
+    // runs, which finds the entry gone and so writes no Offline. Its pump
+    // never starts, so nothing the Hub queued for this connection reaches the
+    // device. A read that fails admits, as the rotation's read does. The
+    // removal writes the row before its kick, on every pod
+    // (`removal::remove_agent_device`), so in any order of the two a removed
+    // device's connection is taken by the kick or ends here.
+    if let Some(pause) = state.settings.rc.registration_row_check_pause {
+        tokio::time::sleep(pause).await;
+    }
+    if let RowVerdict::Refuse(reason) = registration_row(&state, tenant_id, agent_id).await {
+        let own_entry = state
+            .rc_hub
+            .end_refused_registration(agent_id, &registered_tx);
+        info!(
+            %agent_id, %tenant_id, reason, own_entry, at = "registration",
+            "refusing agent WS with rc:goodbye"
+        );
+        queue_refusal(&sender);
+        teardown(
+            Teardown {
+                state: &state,
+                agent_id,
+                tenant_id,
+                machine_name: &machine_name,
+                conn_id: &conn_id,
+                actx: &actx,
+                lifecycles: &lifecycles,
+                registered_tx: &registered_tx,
+                sender,
+                writer,
+                pump: None,
+                presence_token: None,
+                announced_sleep: None,
+            },
+            SocketEnd::Refused,
+        )
+        .await;
+        return;
+    }
+    // FR-162 — the hello registered: from here the socket carries work, and
+    // the socket budget never ends it.
+    if let Some(permit) = &permit {
+        permit.working();
+    }
     // FR-138 — the window goes out before anything answers a claim, and a
     // claim refused at once (no window, or past the device's capacity) is
     // answered now.
     if let Some(secs) = resume_window {
         let _ = registered_tx.try_send(ServerMsg::AgentResumeWindow { secs });
-        info!(%agent_id, secs, claims = resume_claims.len(), "rc resume window announced");
+        info!(%agent_id, secs, claims = actx.resume.claims.len(), "rc resume window announced");
+    }
+    // FR-158 P2 — the tunnel window, right after FR-138's and before anything
+    // answers a tunnel claim (the network module's `hello`, below). Only a
+    // connection that advertises `tunnel-resume` is told one. Then its cell
+    // goes on the hub's entry, so a scope change can set it: a re-announce
+    // that finds the cell comes after this frame, and one that ran before
+    // found none and the next reading corrects it.
+    if let Some(secs) = tunnel_window {
+        let _ = registered_tx.try_send(ServerMsg::AgentTunnelResumeWindow { secs });
+        info!(%agent_id, secs, claims = kept_tunnel_claims, "tunnel resume window announced");
+    }
+    if tunnel_advertised {
+        state
+            .rc_hub
+            .set_agent_tunnel_resume(agent_id, &registered_tx, &tunnel_cell);
+    }
+    // FR-22 Part 5 — what this server accepts of the device's hand-over, for a
+    // device that asked. Silence reads as `off` on the device.
+    if let Some(say) = crate::handover::announcement(&state.settings.rc.control_ws_handover, &caps)
+    {
+        let _ = registered_tx.try_send(say);
     }
     for session_id in &refused_claims {
         let _ = registered_tx.try_send(ServerMsg::Terminate {
@@ -338,8 +475,8 @@ pub async fn handle_agent_socket(
     state
         .rc_hub
         .set_agent_config_support(agent_id, caps.has_rpc(RpcCap::Config));
-    let pump_socket_tx = socket_tx.clone();
-    let pump = tokio::spawn(pump_server_messages(rx, pump_socket_tx));
+    // The pump puts the Hub's messages on the writer's queue (above).
+    let pump = tokio::spawn(pump_server_messages(rx, sender.clone(), agent_id));
 
     debug!(%agent_id, %machine_name, "agent registered in Hub");
 
@@ -487,31 +624,8 @@ pub async fn handle_agent_socket(
         state.agent_presence_tokens.insert(agent_id, token.clone());
     }
 
-    // FR-69 P5c — what the other modules' arms need about this connection,
-    // built once. `conn_id` is per CONNECTION (a displacing connection for
-    // the same agent gets its own), which is the key a module uses for the
-    // state it creates on `hello` and releases on `closing`: the tunnel
-    // originator with its sessions and transports, the probe-persist
-    // throttle. The lifecycles run in HOOK_ORDER.
-    let actx = roomler_core::AgentCtx {
-        conn_id: conn_id.clone(),
-        agent_id,
-        tenant_id,
-        owner_user_id,
-        agent_version: agent_version.clone(),
-        os,
-        dialed_tid,
-        conn_established_ms,
-        tx: registered_tx.clone(),
-        resume: roomler_core::AgentResume {
-            window_secs: resume_window.unwrap_or(0),
-            claims: resume_claims,
-            registered_at: resume_window.map(|_| registered_at),
-            reaped: reaped_at_registration,
-        },
-        server_ended: cancel.server_ended(),
-    };
-    let lifecycles = state.agent_socket.lifecycles();
+    // The holders learn of the connection (`actx`, above), in HOOK_ORDER,
+    // once the registration's read of the row has admitted it.
     for (_, lc) in &lifecycles {
         lc.hello(&actx).await;
     }
@@ -552,13 +666,13 @@ pub async fn handle_agent_socket(
     // Phase A-1 — server-side receive-liveness, symmetric to the agent's
     // rc.293 deadline: reconnect/reap must key on frames RECEIVED, because
     // a TLS-inspecting middlebox keeps the TCP leg alive (ACKing) long
-    // after the peer is gone, and the server never pings (deliberately:
-    // a ping arm would need the pump's shared sink mutex, which can be
-    // held while blocked on that same half-open peer — wedging the read
-    // loop in exactly the failure mode being detected). The agent's own
-    // 25 s pings + 30 s heartbeats mean a healthy inbound leg is never
-    // silent for 90 s. Breaking the loop runs the normal teardown below —
-    // the read loop IS the reaper; no registry, no sweeper task.
+    // after the peer is gone. The device's own frames feed this deadline:
+    // its 25 s pings and 30 s heartbeats mean a healthy inbound leg is
+    // never silent for 90 s. The server sends no Ping on this socket (its
+    // writer runs with no Ping period, #4675). Breaking the loop runs the
+    // normal teardown below — the read loop IS the reaper; no registry, no
+    // sweeper task. The writer's own end (a write that failed or missed its
+    // send deadline) ends the loop too, in the arm after the cancel.
     let rx_deadline = std::time::Duration::from_secs(state.settings.rc.ws_rx_deadline_secs.max(2));
     let mut liveness = tokio::time::interval(std::time::Duration::from_secs(
         state.settings.rc.ws_liveness_tick_secs.max(1),
@@ -591,6 +705,18 @@ pub async fn handle_agent_socket(
                     %agent_id,
                     by = end.by().map(tracing::field::display),
                     "agent connection cancelled by Hub; exiting read-loop"
+                );
+                break end;
+            }
+            // #4675 — the writer's end: a write that failed or did not
+            // complete within its send deadline, a lost link. The device
+            // dials again, as after any close.
+            ended = &mut writer => {
+                let end = SocketEnd::Writer(ended.ok());
+                info!(
+                    %agent_id,
+                    cause = %end.cause(),
+                    "agent WS writer ended; exiting read-loop"
                 );
                 break end;
             }
@@ -1031,10 +1157,9 @@ pub async fn handle_agent_socket(
                             debug!(%agent_id, %e, "ignoring non-rc:* message on agent socket");
                         }
                     },
-                    Ok(Message::Ping(data)) => {
-                        let mut guard = socket_tx.lock().await;
-                        let _ = guard.send(Message::Pong(data)).await;
-                    }
+                    // The WebSocket library's own Pong answers the Ping. A
+                    // Pong that the loop wrote would be a second one.
+                    Ok(Message::Ping(_)) => {}
                     Ok(Message::Close(frame)) => break SocketEnd::of_close(frame),
                     Err(e) => break SocketEnd::of_error(&e),
                     _ => {}
@@ -1043,6 +1168,75 @@ pub async fn handle_agent_socket(
         }
     };
 
+    teardown(
+        Teardown {
+            state: &state,
+            agent_id,
+            tenant_id,
+            machine_name: &machine_name,
+            conn_id: &conn_id,
+            actx: &actx,
+            lifecycles: &lifecycles,
+            registered_tx: &registered_tx,
+            sender,
+            writer,
+            pump: Some(pump),
+            presence_token,
+            announced_sleep,
+        },
+        end,
+    )
+    .await;
+}
+
+/// #4685 — what a registered connection's [`teardown`] needs. The read
+/// loop's ends and the registration's refusal end through the same one.
+struct Teardown<'a> {
+    state: &'a FleetState,
+    agent_id: ObjectId,
+    tenant_id: ObjectId,
+    machine_name: &'a str,
+    /// The connection's id, which its hello wrote on the row.
+    conn_id: &'a str,
+    actx: &'a roomler_core::AgentCtx,
+    lifecycles: &'a [(
+        &'static str,
+        std::sync::Arc<dyn roomler_core::AgentSocketLifecycle>,
+    )],
+    /// The Hub's channel to this connection: its tx identity.
+    registered_tx: &'a roomler_ai_remote_control::session::ClientTx,
+    sender: WsSender,
+    writer: tokio::task::JoinHandle<WriteEnd>,
+    /// `None` at a refused registration, whose pump never started.
+    pump: Option<tokio::task::JoinHandle<()>>,
+    /// The presence claim this connection made, if it made one.
+    presence_token: Option<String>,
+    /// The device's goodbye before a sleep, when it said one.
+    announced_sleep: Option<roomler_ai_remote_control::models::SleepView>,
+}
+
+/// The teardown of a registered connection, written once: the holders
+/// release, the Hub entry goes (only while it is this connection's), the
+/// writer writes what is queued, and while the removal was ours the row's
+/// Offline, the presence release and the offline event follow. Then the
+/// disconnect line says how the socket ended.
+async fn teardown(t: Teardown<'_>, end: SocketEnd) {
+    let Teardown {
+        state,
+        agent_id,
+        tenant_id,
+        machine_name,
+        conn_id,
+        actx,
+        lifecycles,
+        registered_tx,
+        sender,
+        mut writer,
+        pump,
+        presence_token,
+        announced_sleep,
+    } = t;
+    let agent_hex = agent_id.to_hex();
     // Teardown: unregister + mark offline. rc.53: thread `registered_tx`
     // into unregister_agent so a displaced-handler late unregister
     // doesn't evict the newer connection's registry entry
@@ -1051,30 +1245,51 @@ pub async fn handle_agent_socket(
     // explicitly — but the `pump.abort()` is kept as a belt-and-
     // suspenders for the case where the tx-identity check skipped
     // the removal and the pump is still wired to the live channel.
+    // #4675 — then, unless the writer's own end ended the loop, the writer
+    // writes what is queued, within 1 s, then ends; a device that does not
+    // read is cut at the bound.
     // FR-69 P5c — the holders release first, BEFORE the Hub unregistration
     // and regardless of who owns the slot: `network` tears down the tunnel
     // sessions this connection originated (P3b-2 — they live on its peers)
     // and terminates every session targeting the agent (P7 flap resilience:
     // a reconnected instance rejects every forward on them forever).
-    for (_, lc) in &lifecycles {
-        lc.closing(&actx).await;
+    for (_, lc) in lifecycles {
+        lc.closing(actx).await;
     }
 
     // Phase A-1 — the Mongo Offline write + presence release are GATED on
     // the hub removal being OURS: a displaced handler's late teardown must
     // not clobber the displacing connection's Online status or its fresh
     // presence claim (the status-race twin of the rc.53 registry fix).
-    let removal_was_ours = state
-        .rc_hub
-        .unregister_agent(agent_id, Some(&registered_tx));
-    pump.abort();
+    // #4685 — a refused registration took its own entry out before this, so
+    // its removal here is never ours.
+    let removal_was_ours = state.rc_hub.unregister_agent(agent_id, Some(registered_tx));
+    if let Some(pump) = &pump {
+        pump.abort();
+    }
+    if !matches!(end, SocketEnd::Writer(_)) {
+        // The pump's clone and the loop's `sender` are the queue's only
+        // senders, so dropping both closes the queue. The writer then writes
+        // what is queued and ends with `QueueClosed`. A new holder of a sender
+        // must drop before this point, or every teardown waits its full second.
+        if let Some(pump) = pump {
+            let _ = pump.await;
+        }
+        drop(sender);
+        if tokio::time::timeout(WRITER_ENDS_WITHIN, &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
+        }
+    }
     // FR-69 P5c — the holders learn whether this removal was ours: `network`
     // runs the overlay leave only then (rc.307 B — a displaced connection's
     // late teardown must not mark the overlay row Offline AFTER the replacing
     // connection's re-join set it Online; the fleet gate right below is the
     // same pattern for the Mongo status and the presence claim).
-    for (_, lc) in &lifecycles {
-        lc.closed(&actx, removal_was_ours).await;
+    for (_, lc) in lifecycles {
+        lc.closed(actx, removal_was_ours).await;
     }
     if removal_was_ours {
         // #2552 — and only while the row still names THIS connection. The
@@ -1082,7 +1297,7 @@ pub async fn handle_agent_socket(
         // `Online` write, so the gate above can answer "ours" between that
         // write and the new registration; a newer hello's `conn_id` makes
         // this write match nothing, in whichever order the two land.
-        match state.agents.mark_offline_if_conn(agent_id, &conn_id).await {
+        match state.agents.mark_offline_if_conn(agent_id, conn_id).await {
             Ok(true) => {}
             Ok(false) => {
                 debug!(%agent_id, "agent offline write skipped: a newer hello holds the row")
@@ -1115,17 +1330,17 @@ pub async fn handle_agent_socket(
         if !foreign_claim {
             // FR-55 P4 — with the reason, when the device gave one.
             crate::presence::note_transition_with(
-                &state,
+                state,
                 tenant_id,
                 agent_id,
-                &machine_name,
+                machine_name,
                 crate::presence::OFFLINE,
                 announced_sleep,
             )
             .await;
         }
     } else {
-        debug!(%agent_id, "teardown skipped Offline+presence (newer connection owns the slot)");
+        debug!(%agent_id, "teardown skipped Offline+presence (this connection did not hold the hub entry)");
     }
     // #3517 — how the socket ended (`socket_end`). A field that does not
     // apply to this end is left off the line.
@@ -1397,6 +1612,124 @@ async fn registration_generation(
     }
 }
 
+/// #4685 — what the registration's read of the device's row, after its
+/// admit, decides ([`handle_agent_socket`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowVerdict {
+    /// The row is one the upgrade admits, or the read failed.
+    Admit,
+    /// The row is removed or quarantined (`refusal_reason`'s words), or it is
+    /// gone: the connection is answered with the typed goodbye.
+    Refuse(&'static str),
+}
+
+/// #4685 — the verdict on the registration's read, from the read's result
+/// alone: `Ok` carries the row as `refusal_reason` judges it (`Some` refuses).
+/// A row it refuses and a row that is gone refuse; a row it admits admits,
+/// and so does a read that failed, as the rotation's read does, so a database
+/// error never reads as a removed row.
+fn row_verdict(read: DaoResult<Option<&'static str>>) -> RowVerdict {
+    match read {
+        Ok(None) => RowVerdict::Admit,
+        Ok(Some(reason)) => RowVerdict::Refuse(reason),
+        Err(DaoError::NotFound) => RowVerdict::Refuse("no such device"),
+        Err(_) => RowVerdict::Admit,
+    }
+}
+
+/// #4685 — the registration's read of the device's row, on the primary,
+/// after its admit, and its verdict ([`row_verdict`]).
+async fn registration_row(
+    state: &FleetState,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+) -> RowVerdict {
+    let read = state
+        .agents
+        .find_any_in_tenant_on_the_primary(tenant_id, agent_id)
+        .await;
+    if let Err(e) = &read
+        && !matches!(e, DaoError::NotFound)
+    {
+        warn!(
+            %agent_id, %e, at = "registration",
+            "agent row unreadable after the admit: admitted, as at the upgrade"
+        );
+    }
+    row_verdict(read.map(|row| crate::auth_agent::refusal_reason(&row)))
+}
+
+/// The typed goodbye a device whose row the server refuses is answered with,
+/// at the upgrade and at the registration (#4685): `rc:goodbye AgentDeleted`,
+/// which its daemon stops on (exit 7).
+fn refused_goodbye() -> ServerMsg {
+    ServerMsg::Goodbye {
+        reason: roomler_ai_remote_control::signaling::AgentCloseReason::AgentDeleted,
+        message: "This device's server-side row was deleted (or quarantined). \
+              Re-enrol with a fresh enrollment token from the admin UI to \
+              revive (soft-deleted rows rehydrate by (tenant_id, machine_id))."
+            .into(),
+    }
+}
+
+/// The close frame that follows [`refused_goodbye`].
+const REFUSED_CLOSE_CODE: u16 = 4003;
+const REFUSED_CLOSE_REASON: &str = "agent_deleted";
+
+/// [`refused_goodbye`] as its text frame. A goodbye that does not serialise
+/// is left out, with a WARN, and the close frame still goes.
+fn refused_goodbye_text() -> Option<Message> {
+    match serde_json::to_string(&refused_goodbye()) {
+        Ok(json) => Some(Message::Text(json.into())),
+        Err(e) => {
+            warn!(%e, "failed to serialise Goodbye payload; closing without it");
+            None
+        }
+    }
+}
+
+fn refused_close() -> Message {
+    Message::Close(Some(axum::extract::ws::CloseFrame {
+        code: REFUSED_CLOSE_CODE,
+        reason: REFUSED_CLOSE_REASON.into(),
+    }))
+}
+
+/// #4685 — a refused registration's answer, on its writer's queue: the typed
+/// goodbye, then the close frame. The queue is empty, so both are taken, and
+/// the writer sends them in that order; the teardown gives it
+/// [`WRITER_ENDS_WITHIN`].
+fn queue_refusal(sender: &WsSender) {
+    if let Some(text) = refused_goodbye_text() {
+        let _ = sender.send(text);
+    }
+    let _ = sender.send(refused_close());
+}
+
+/// #4685 — [`queue_refusal`]'s two frames written straight onto the socket's
+/// write half, for a refusal before any writer runs (the rotation's read of
+/// a row that is gone, before the admit): both within
+/// [`WRITER_ENDS_WITHIN`], and the socket is dropped after.
+async fn write_refusal<S>(mut sink: S)
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    let frames = async {
+        if let Some(text) = refused_goodbye_text()
+            && sink.send(text).await.is_err()
+        {
+            return;
+        }
+        let _ = sink.send(refused_close()).await;
+    };
+    if tokio::time::timeout(WRITER_ENDS_WITHIN, frames)
+        .await
+        .is_err()
+    {
+        debug!("refusal frames did not go out within their bound; dropping the socket");
+    }
+}
+
 /// Parse the next inbound WS text frame as [`ClientMsg`]. Skips non-text frames.
 /// #3517 — a socket that ends first says how, as the read loop's ends do.
 async fn read_next_rc(
@@ -1417,13 +1750,60 @@ async fn read_next_rc(
     Err(SocketEnd::StreamEnd)
 }
 
-/// Forwards [`ServerMsg`] values from a Hub-owned [`mpsc::Receiver`] to a
-/// WebSocket sink. Exits when the channel closes or a send fails.
+/// #4675 — the base of how long one write to a device's control socket may
+/// take: 30 s, as on a user socket (`USER_SOCKET_SEND_DEADLINE`) and a tunnel
+/// client's (`TUNNEL_SEND_DEADLINE`). Each write also gets the time its bytes
+/// take at [`AGENT_SOCKET_SEND_FLOOR`]. A write that has not completed by then
+/// ends the socket as a lost link, and the device dials again.
+pub(crate) const AGENT_SOCKET_SEND_DEADLINE: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+/// #4675 — the rate each write to a device's control socket is given for its
+/// bytes, on top of [`AGENT_SOCKET_SEND_DEADLINE`]: 32 KiB/s, about
+/// 256 kbit/s. Most frames here are a few KB, which adds well under a second.
+/// The largest is the overlay netmap a device gets at each join, which grows
+/// with its organisation, at about 0.3 to 0.75 KB a peer: 7.5 MB for 10,000
+/// peers, which gets 30 s + 229 s. A relayed message, such as an SDP offer,
+/// is at most the 8 MiB a socket takes in one message (`MAX_WS_MESSAGE_BYTES`),
+/// which gets 30 s + 256 s. A link that carries 256 kbit/s completes each.
+pub(crate) const AGENT_SOCKET_SEND_FLOOR: NonZeroU32 = NonZeroU32::new(32 * 1024).unwrap();
+
+/// The send deadline the agent socket runs: [`AGENT_SOCKET_SEND_DEADLINE`],
+/// or a test's (`rc.agent_socket_send_deadline`, which no deployment can
+/// set), plus each write's bytes at [`AGENT_SOCKET_SEND_FLOOR`].
+pub(crate) fn send_deadline(rc: &roomler_ai_config::RcSettings) -> SendDeadline {
+    SendDeadline::scaled(
+        rc.agent_socket_send_deadline
+            .unwrap_or(AGENT_SOCKET_SEND_DEADLINE),
+        AGENT_SOCKET_SEND_FLOOR,
+    )
+}
+
+/// #4675 — the agent socket's pump: each of the Hub's messages to the device
+/// goes on the socket's queue, serialised, and the socket's writer sends it.
+/// A message that does not serialise is skipped, with a WARN. A full queue
+/// drops the message, as the Hub's channel to a device does, and the socket
+/// stays: a WARN says how many were dropped, once a second at most. The pump
+/// ends with the Hub's sender, or once the socket takes nothing more.
 pub async fn pump_server_messages(
     mut rx: mpsc::Receiver<ServerMsg>,
-    socket_tx: Arc<Mutex<SplitSink<WebSocket, Message>>>,
+    sender: WsSender,
+    agent_id: ObjectId,
 ) {
-    while let Some(msg) = rx.recv().await {
+    let mut drops = Drops::default();
+    loop {
+        let due = drops.due();
+        let msg = tokio::select! {
+            msg = rx.recv() => msg,
+            // The drops no WARN has said yet, once their second is up.
+            () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)),
+                if due.is_some() =>
+            {
+                say_drops(agent_id, drops.say(tokio::time::Instant::now()));
+                continue;
+            }
+        };
+        let Some(msg) = msg else { break };
         let json = match serde_json::to_string(&msg) {
             Ok(s) => s,
             Err(e) => {
@@ -1431,10 +1811,59 @@ pub async fn pump_server_messages(
                 continue;
             }
         };
-        let mut guard = socket_tx.lock().await;
-        if guard.send(Message::text(json)).await.is_err() {
-            break;
+        match sender.send(Message::text(json)) {
+            Queued::Yes => {}
+            Queued::Dropped => {
+                say_drops(agent_id, drops.dropped(tokio::time::Instant::now()));
+            }
+            Queued::Full | Queued::Ended => break,
         }
+    }
+}
+
+/// #4675 — how often, at most, the pump says how many messages the socket's
+/// queue dropped.
+const DROPS_SAID_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// #4675 — the messages a socket's queue dropped that no WARN has said yet,
+/// and when the last WARN was written: one each [`DROPS_SAID_EVERY`] at most.
+#[derive(Debug, Default)]
+struct Drops {
+    unsaid: u64,
+    said_at: Option<tokio::time::Instant>,
+}
+
+impl Drops {
+    /// One more message dropped, at `now`: the count to say now, if a WARN
+    /// is due.
+    fn dropped(&mut self, now: tokio::time::Instant) -> Option<u64> {
+        self.unsaid += 1;
+        self.say(now)
+    }
+
+    /// The count no WARN has said yet, if there is one and a WARN is due at
+    /// `now`. It starts again from zero.
+    fn say(&mut self, now: tokio::time::Instant) -> Option<u64> {
+        if self.unsaid == 0 || self.said_at.is_some_and(|at| now < at + DROPS_SAID_EVERY) {
+            return None;
+        }
+        self.said_at = Some(now);
+        Some(std::mem::take(&mut self.unsaid))
+    }
+
+    /// When a WARN is next due for the drops no WARN has said yet, if any.
+    fn due(&self) -> Option<tokio::time::Instant> {
+        if self.unsaid == 0 {
+            return None;
+        }
+        self.said_at.map(|at| at + DROPS_SAID_EVERY)
+    }
+}
+
+/// The pump's WARN for `dropped` messages, when one is due.
+fn say_drops(agent_id: ObjectId, dropped: Option<u64>) {
+    if let Some(dropped) = dropped {
+        warn!(%agent_id, dropped, "agent WS queue full: messages dropped");
     }
 }
 
@@ -1623,6 +2052,19 @@ pub async fn ws_upgrade_agent(
     let token_exp = claims.exp;
     // FR-155 P1b — what the hub keeps for the rotation's sweep and floor.
     let generation = claims.generation;
+    // FR-162 — counted from here to the end of the socket's task, and waiting
+    // until its hello registers. Taken after every refusal that answers
+    // before the upgrade, so a credential turned away there takes no place
+    // in the table; a device refused after it holds its place until its
+    // goodbye is written. An upgrade that never completes drops the permit
+    // with the closure below.
+    let permit = state.core.socket_budget.admit(
+        roomler_core::ws::budget::Role::Device,
+        agent_id,
+        roomler_core::ws::budget::Policy::waiting_at_most(
+            state.settings.ws.device_waiting_at_most(),
+        ),
+    );
 
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
@@ -1659,14 +2101,13 @@ pub async fn ws_upgrade_agent(
                 // the SCM supervisor's rc.53 code-7 fast-alarm fires on the
                 // FIRST exit.
                 info!(%agent_id, reason, "refusing WS with rc:goodbye");
-                let goodbye = roomler_ai_remote_control::signaling::ServerMsg::Goodbye {
-                    reason: roomler_ai_remote_control::signaling::AgentCloseReason::AgentDeleted,
-                    message: "This device's server-side row was deleted (or quarantined). \
-                          Re-enrol with a fresh enrollment token from the admin UI to \
-                          revive (soft-deleted rows rehydrate by (tenant_id, machine_id))."
-                        .into(),
-                };
-                send_goodbye_and_close(socket, &goodbye, 4003, "agent_deleted").await;
+                send_goodbye_and_close(
+                    socket,
+                    &refused_goodbye(),
+                    REFUSED_CLOSE_CODE,
+                    REFUSED_CLOSE_REASON,
+                )
+                .await;
                 return;
             }
             // FR-103 — what the device list shows as "the credential expires".
@@ -1685,9 +2126,35 @@ pub async fn ws_upgrade_agent(
                 agent.owner_user_id,
                 tid,
                 generation,
+                permit,
             )
             .await;
         })
+}
+
+/// FR-22 P5a — how long a control socket has to say its hello.
+///
+/// A device says it right after the upgrade. Before it, it closes only the
+/// sessions whose deadline has passed, 5 s each at the most, and its own
+/// watchdog calls a setup of 90 s a stall. So this ends no socket a working
+/// device is still setting up. What it ends is a socket nothing will speak
+/// on, and since P5a a network change can leave one: a hand-over probe whose
+/// path went away before its close frame was read. Its end is the warning
+/// before a hello, with `cause=no_hello` (`SocketEnd::NoHello`).
+pub(crate) const HELLO_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A control socket's first message, within `wait`. The time is the whole
+/// wait's: frames that are no hello do not start it again.
+async fn read_hello(
+    socket_rx: &mut futures::stream::SplitStream<WebSocket>,
+    wait: std::time::Duration,
+) -> Result<ClientMsg, SocketEnd> {
+    match tokio::time::timeout(wait, read_next_rc(socket_rx)).await {
+        Ok(read) => read,
+        Err(_) => Err(SocketEnd::NoHello {
+            waited_s: wait.as_secs(),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -1766,11 +2233,21 @@ mod tests {
 
     // ─── #3517: how a socket ended, read off a real axum socket ──────
 
-    /// Serve axum WebSockets on loopback, each answering with what its first
-    /// `read_next_rc` returned. The client side is raw TCP, so a test decides
-    /// exactly what reaches the server: a close frame with or without a
-    /// status, or a FIN with no frame at all.
+    /// Serve axum WebSockets on loopback, each answering with what its hello
+    /// wait returned. The client side is raw TCP, so a test decides exactly
+    /// what reaches the server: a close frame with or without a status, or a
+    /// FIN with no frame at all.
     async fn hello_wait_on_loopback() -> (
+        std::net::SocketAddr,
+        mpsc::UnboundedReceiver<Result<ClientMsg, SocketEnd>>,
+    ) {
+        hello_wait_of(HELLO_WAIT).await
+    }
+
+    /// The same, with `wait` as the time a socket has for its hello.
+    async fn hello_wait_of(
+        wait: std::time::Duration,
+    ) -> (
         std::net::SocketAddr,
         mpsc::UnboundedReceiver<Result<ClientMsg, SocketEnd>>,
     ) {
@@ -1782,7 +2259,7 @@ mod tests {
                 async move {
                     ws.on_upgrade(move |socket| async move {
                         let (_sink, mut stream) = socket.split();
-                        let _ = tx.send(read_next_rc(&mut stream).await);
+                        let _ = tx.send(read_hello(&mut stream, wait).await);
                     })
                 }
             }),
@@ -1884,24 +2361,69 @@ mod tests {
         }
     }
 
+    /// FR-22 P5a — a socket that upgrades and then says nothing is ended when
+    /// its time for a hello runs out, with the cause `no_hello` and the time
+    /// it was given.
+    #[tokio::test]
+    async fn a_socket_that_says_no_hello_is_ended_at_its_wait() {
+        let wait = std::time::Duration::from_millis(300);
+        let (addr, mut ends) = hello_wait_of(wait).await;
+        let asked = std::time::Instant::now();
+        let _open = raw_upgrade(addr).await;
+        let end = next_end(&mut ends).await;
+        assert_eq!(end, SocketEnd::NoHello { waited_s: 0 });
+        assert_eq!(end.cause(), "no_hello");
+        assert!(asked.elapsed() >= wait, "not before its time");
+    }
+
+    /// The time is the whole wait's. A socket that goes on sending frames
+    /// that are no hello (pings, and text that parses as no message) is ended
+    /// at the same moment as a silent one.
+    #[tokio::test]
+    async fn frames_that_are_no_hello_do_not_extend_the_wait() {
+        use tokio::io::AsyncWriteExt;
+        let wait = std::time::Duration::from_millis(400);
+        let (addr, mut ends) = hello_wait_of(wait).await;
+        let mut tcp = raw_upgrade(addr).await;
+        let asked = std::time::Instant::now();
+        let chatter = tokio::spawn(async move {
+            // A masked ping, then a masked text frame that is no message.
+            let ping = [0x89u8, 0x80, 0, 0, 0, 0];
+            let text = [0x81u8, 0x82, 0, 0, 0, 0, b'{', b'}'];
+            loop {
+                if tcp.write_all(&ping).await.is_err() || tcp.write_all(&text).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        });
+        let end = next_end(&mut ends).await;
+        chatter.abort();
+        assert_eq!(end.cause(), "no_hello", "{end:?}");
+        assert!(
+            asked.elapsed() < std::time::Duration::from_secs(3),
+            "ended at its wait, {:?} after the upgrade",
+            asked.elapsed()
+        );
+    }
+
     /// FR-133 P2b: a removed device's daemon quotes this goodbye to a person
     /// (its server-side-close notice), so the text names the device, never an
-    /// "agent". It sits inline in the WS upgrade path, which only a live
-    /// database row reaches, and docs anchor this file's lines, so the test
-    /// reads the literal from the source rather than moving it.
+    /// "agent". #4685 — the upgrade's refusal, the registration's read after
+    /// its admit and the rotation's check all send this one goodbye.
     #[test]
     fn device_deleted_goodbye_names_the_device_not_an_agent() {
-        let src = include_str!("socket.rs");
-        let code = &src[..src.find("#[cfg(test)]").expect("the tests module")];
-        let goodbye = code
-            .split_once("AgentCloseReason::AgentDeleted,")
-            .expect("the AgentDeleted goodbye")
-            .1;
-        let text = goodbye
-            .split_once("message: \"")
-            .and_then(|(_, rest)| rest.split_once('"'))
-            .expect("its message literal")
-            .0;
+        let ServerMsg::Goodbye {
+            reason,
+            message: text,
+        } = refused_goodbye()
+        else {
+            panic!("the refusal is a goodbye");
+        };
+        assert_eq!(
+            reason,
+            roomler_ai_remote_control::signaling::AgentCloseReason::AgentDeleted
+        );
         let says_agent = text
             .replace("agent_id", "")
             .split(|c: char| !c.is_alphanumeric())
@@ -1996,5 +2518,299 @@ mod tests {
                 assert!(!code.contains(words), "{file} says {words} again");
             }
         }
+    }
+
+    // ─── #4675: the socket's writer, its queue and its send deadline ─────
+
+    /// What a cell allows the runtime.
+    const SLACK: std::time::Duration = std::time::Duration::from_secs(1);
+    /// A deadline no cell reaches.
+    const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+
+    /// A sink whose writes never complete.
+    struct NeverWrites;
+
+    impl futures::Sink<Message> for NeverWrites {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _: Message) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// The agent socket's queue: the Hub channel's 64 messages and 16 MiB,
+    /// dropping a message that does not fit.
+    fn agent_queue() -> (WsSender, roomler_core::ws::writer::Queue) {
+        WsSender::dropping(crate::hub::SERVER_TX_CAPACITY, USER_SOCKET_QUEUE_BYTES)
+    }
+
+    /// The next frame the writer wrote.
+    async fn next_written(
+        written: &mut futures::channel::mpsc::UnboundedReceiver<Message>,
+    ) -> Message {
+        tokio::time::timeout(SLACK, written.next())
+            .await
+            .expect("the frame is written")
+            .expect("the writer runs")
+    }
+
+    /// The Hub's messages to a device go on its socket's queue, serialised
+    /// and in order, and the socket's writer sends them. The pump ends with
+    /// the Hub's sender.
+    #[tokio::test]
+    async fn the_pump_puts_the_hubs_messages_on_the_queue_in_order() {
+        let (tx, rx) = mpsc::channel(crate::hub::SERVER_TX_CAPACITY);
+        let (sender, queue) = agent_queue();
+        let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
+        let _writer = tokio::spawn(write_side(sink, queue, None, SendDeadline::fixed(HOUR)));
+        let pump = tokio::spawn(pump_server_messages(rx, sender, ObjectId::new()));
+
+        for id in 1..=3 {
+            tx.send(ServerMsg::Pong { id }).await.unwrap();
+        }
+        for id in 1..=3 {
+            let frame = next_written(&mut written).await;
+            let Message::Text(text) = &frame else {
+                panic!("not a text frame: {frame:?}");
+            };
+            let want = serde_json::to_string(&ServerMsg::Pong { id }).unwrap();
+            assert_eq!(text.as_str(), want);
+        }
+
+        drop(tx);
+        tokio::time::timeout(SLACK, pump)
+            .await
+            .expect("the pump ends with the Hub's sender")
+            .unwrap();
+    }
+
+    /// While a write to the socket is in progress, the pump goes on taking
+    /// the Hub's messages off its channel to the device: each goes on the
+    /// queue, or is dropped once the queue is full, and the channel always
+    /// has room for the next. The socket stays.
+    #[tokio::test]
+    async fn the_hubs_channel_keeps_draining_while_a_write_is_in_progress() {
+        let capacity = crate::hub::SERVER_TX_CAPACITY;
+        let (tx, rx) = mpsc::channel(capacity);
+        let (sender, queue) = agent_queue();
+        let writer = tokio::spawn(write_side(
+            NeverWrites,
+            queue,
+            None,
+            SendDeadline::fixed(HOUR),
+        ));
+        let pump = tokio::spawn(pump_server_messages(rx, sender.clone(), ObjectId::new()));
+
+        // Ten channels' worth: the first message is the write in progress,
+        // the next 64 fill the queue, and the rest are dropped.
+        for round in 0..10 {
+            for n in 0..capacity {
+                let id = u32::try_from(round * capacity + n).unwrap();
+                assert!(
+                    tx.try_send(ServerMsg::Pong { id }).is_ok(),
+                    "the Hub's channel takes message {id}"
+                );
+            }
+            tokio::time::timeout(SLACK, async {
+                while tx.capacity() < tx.max_capacity() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the pump takes everything on the Hub's channel");
+        }
+
+        assert!(!writer.is_finished(), "the write is still in progress");
+        assert!(!pump.is_finished(), "the pump still runs");
+        assert_eq!(
+            sender.send(Message::text("one more")),
+            Queued::Dropped,
+            "the queue is full, and the socket stays"
+        );
+    }
+
+    /// The pump's WARN says the drops once a second at most: the first at
+    /// once, then the ones since in one WARN a second after the last, with
+    /// their count.
+    #[test]
+    fn the_drops_are_said_once_a_second_at_most_with_the_count_since_the_last() {
+        let t0 = tokio::time::Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut drops = Drops::default();
+        assert_eq!(drops.due(), None, "nothing dropped, nothing due");
+
+        assert_eq!(drops.dropped(at(0)), Some(1), "the first is said at once");
+        assert_eq!(drops.due(), None, "and nothing is left to say");
+
+        assert_eq!(drops.dropped(at(100)), None);
+        assert_eq!(drops.dropped(at(900)), None);
+        assert_eq!(drops.due(), Some(at(1000)), "due a second after the last");
+        assert_eq!(drops.say(at(999)), None, "and not before");
+        assert_eq!(drops.say(at(1000)), Some(2), "both in one WARN");
+        assert_eq!(drops.due(), None);
+        assert_eq!(drops.say(at(1500)), None, "nothing left to say");
+
+        assert_eq!(drops.dropped(at(1500)), None);
+        assert_eq!(drops.dropped(at(2000)), Some(2), "a second after the last");
+        assert_eq!(
+            drops.dropped(at(5000)),
+            Some(1),
+            "after a quiet second, at once"
+        );
+    }
+
+    /// A deployment gives each write to a device's control socket 30 s plus
+    /// its bytes at 32 KiB/s. A test's setting replaces the 30 s only.
+    #[test]
+    fn the_send_deadline_grows_with_the_size_of_the_write() {
+        let secs = std::time::Duration::from_secs;
+        let mut rc = roomler_ai_config::RcSettings::default();
+        let deadline = send_deadline(&rc);
+        assert_eq!(deadline.for_len(0), secs(30));
+        assert_eq!(deadline.for_len(32 * 1024), secs(31));
+        assert_eq!(deadline.for_len(MAX_WS_MESSAGE_BYTES), secs(30 + 256));
+
+        rc.agent_socket_send_deadline = Some(std::time::Duration::from_millis(250));
+        let deadline = send_deadline(&rc);
+        assert_eq!(deadline.for_len(0), std::time::Duration::from_millis(250));
+        assert_eq!(
+            deadline.for_len(32 * 1024),
+            std::time::Duration::from_millis(1250)
+        );
+    }
+
+    // ─── #4685: the registration's read of the row after its admit ───────
+
+    /// The verdict is `refusal_reason`'s on the row: a live row admits, a
+    /// removed row refuses whatever its status reads (a removal leaves the
+    /// status as it was), and a quarantined row refuses. A row that
+    /// is gone refuses; a read that fails admits, as the rotation's read does.
+    #[test]
+    fn the_registrations_read_admits_only_a_row_the_upgrade_admits() {
+        use crate::auth_agent::refusal_reason_parts as rule;
+        use roomler_ai_remote_control::models::AgentStatus;
+        for status in [
+            AgentStatus::Online,
+            AgentStatus::Offline,
+            AgentStatus::Unenrolled,
+        ] {
+            assert_eq!(
+                row_verdict(Ok(rule(false, status))),
+                RowVerdict::Admit,
+                "a live row that reads {status:?}"
+            );
+        }
+        for status in [
+            AgentStatus::Online,
+            AgentStatus::Offline,
+            AgentStatus::Unenrolled,
+            AgentStatus::Quarantined,
+        ] {
+            assert_eq!(
+                row_verdict(Ok(rule(true, status))),
+                RowVerdict::Refuse("device has been deleted"),
+                "a removed row that reads {status:?}"
+            );
+        }
+        assert_eq!(
+            row_verdict(Ok(rule(false, AgentStatus::Quarantined))),
+            RowVerdict::Refuse("device is quarantined")
+        );
+        assert_eq!(
+            row_verdict(Err(DaoError::NotFound)),
+            RowVerdict::Refuse("no such device")
+        );
+        assert_eq!(
+            row_verdict(Err(DaoError::Validation("unreadable".into()))),
+            RowVerdict::Admit,
+            "a read that fails admits"
+        );
+    }
+
+    /// The refusal's two frames, in order: `rc:goodbye` with `agent_deleted`,
+    /// then the close frame 4003 `agent_deleted`, and nothing after them.
+    async fn the_refusal_is_written(
+        written: &mut futures::channel::mpsc::UnboundedReceiver<Message>,
+    ) {
+        let frame = next_written(written).await;
+        let Message::Text(text) = &frame else {
+            panic!("the goodbye first, not {frame:?}");
+        };
+        let goodbye: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+        assert_eq!(goodbye["t"], "rc:goodbye");
+        assert_eq!(goodbye["reason"], "agent_deleted");
+        let frame = next_written(written).await;
+        let Message::Close(Some(close)) = &frame else {
+            panic!("then the close frame, not {frame:?}");
+        };
+        assert_eq!(close.code, 4003);
+        assert_eq!(close.reason.as_str(), "agent_deleted");
+        let after = tokio::time::timeout(SLACK, written.next())
+            .await
+            .expect("the write half is dropped after the refusal");
+        assert!(after.is_none(), "nothing after the close frame: {after:?}");
+    }
+
+    /// A refused registration's answer goes through its writer, which sends
+    /// the two frames and ends once the teardown drops the sender.
+    #[tokio::test]
+    async fn a_refused_registration_hears_the_goodbye_then_the_close_through_its_writer() {
+        let (sender, queue) = agent_queue();
+        let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
+        let writer = tokio::spawn(write_side(sink, queue, None, SendDeadline::fixed(HOUR)));
+        queue_refusal(&sender);
+        drop(sender);
+        the_refusal_is_written(&mut written).await;
+        let ended = tokio::time::timeout(WRITER_ENDS_WITHIN, writer)
+            .await
+            .expect("the writer ends within its bound")
+            .expect("the writer runs");
+        assert_eq!(ended, WriteEnd::QueueClosed);
+    }
+
+    /// The rotation's read of a row that is gone answers before any writer
+    /// runs: the same two frames, straight on the socket's write half.
+    #[tokio::test]
+    async fn a_refusal_before_the_writer_runs_writes_the_same_two_frames() {
+        let (sink, mut written) = futures::channel::mpsc::unbounded::<Message>();
+        tokio::time::timeout(WRITER_ENDS_WITHIN + SLACK, write_refusal(sink))
+            .await
+            .expect("the refusal is written within its bound");
+        the_refusal_is_written(&mut written).await;
+    }
+
+    /// A socket that takes no write holds that refusal for its bound, then
+    /// the socket is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_before_the_writer_runs_gives_up_at_its_bound() {
+        let started = tokio::time::Instant::now();
+        write_refusal(NeverWrites).await;
+        let took = started.elapsed();
+        assert!(
+            took >= WRITER_ENDS_WITHIN
+                && took < WRITER_ENDS_WITHIN + std::time::Duration::from_millis(10),
+            "gave up after {took:?}"
+        );
     }
 }

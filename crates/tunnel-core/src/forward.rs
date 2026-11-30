@@ -1939,7 +1939,8 @@ mod tests {
     }
 
     /// A QUIC connection over loopback, both ends, with the endpoints that
-    /// carry it (kept for the test's life).
+    /// carry it (kept for the test's life). Both endpoints are on the
+    /// loopback test socket, so nothing binds off loopback (#4548).
     async fn quic_pair() -> (
         quinn::Connection,
         quinn::Connection,
@@ -1948,10 +1949,10 @@ mod tests {
             crate::transport::quic::QuicPeer,
         ),
     ) {
-        use crate::transport::quic::QuicPeer;
-        let (server, fp) = QuicPeer::server(loopback()).unwrap();
+        use crate::transport::quic::{QuicPeer, QuicSocket};
+        let (server, fp) = QuicPeer::server_with(loopback(), QuicSocket::Loopback).unwrap();
         let server_addr = server.local_addr().unwrap();
-        let client = QuicPeer::client(loopback(), &fp).unwrap();
+        let client = QuicPeer::client_with(loopback(), &fp, QuicSocket::Loopback).unwrap();
         let accepting = tokio::spawn(async move {
             let conn = server.accept().await.unwrap().unwrap();
             (conn, server)

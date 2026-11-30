@@ -1175,6 +1175,7 @@ mod tests {
             is_keyframe: key,
             duration_us: 0,
             qp: None,
+            discardable: false,
         }
     }
 

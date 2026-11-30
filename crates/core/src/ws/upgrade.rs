@@ -9,9 +9,12 @@
 //! also share where their credential is found and the challenge a refusal of
 //! it carries (#3656): [`native_credential`], [`with_challenge`].
 
+use std::time::Duration;
+
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::Response;
+use futures::{Sink, SinkExt};
 use roomler_ai_remote_control::upgrade_auth::{self, Carrier};
 use serde::Deserialize;
 use tracing::{debug, warn};
@@ -131,45 +134,69 @@ pub fn with_challenge(mut resp: Response, presented: bool) -> Response {
 /// rc.53: push a server-initiated close frame WITH a structured
 /// `ServerMsg` text frame in front of it, so the agent / tunnel-client
 /// learns WHY the connection is being closed before the socket
-/// drops. Used at the WS-handler refusal sites (the agent and
-/// tunnel-client upgrades) when the row is deleted or quarantined.
+/// drops. Used at the WS-handler refusal sites: the agent upgrade on a deleted
+/// or quarantined row, the tunnel-client upgrade on any admission-rule refusal.
 ///
 /// Tungstenite serialises both frames into the same outbound TCP
 /// buffer; the OS delivers them in order. No `sleep` guard is needed
 /// — the `.await` on `send(Close)` completes the underlying flush.
 /// On send-error we still attempt the close so the agent at least
 /// gets the TCP FIN; on close-send-error we just drop (the socket
-/// is already dead, nothing further to do).
+/// is already dead, nothing further to do). #4662 — both frames go out
+/// within [`GOODBYE_WITHIN`]; past it the socket drops without them.
 pub async fn send_goodbye_and_close<M: serde::Serialize>(
     socket: WebSocket,
     msg: &M,
     close_code: u16,
     close_reason: &str,
 ) {
-    let mut socket = socket;
-    let json = match serde_json::to_string(msg) {
-        Ok(s) => s,
-        Err(e) => {
-            warn!(%e, "failed to serialise Goodbye payload; closing without it");
-            let _ = socket.send(Message::Close(None)).await;
-            return;
+    goodbye(socket, msg, close_code, close_reason, GOODBYE_WITHIN).await;
+}
+
+/// #4662 — how long a goodbye's two frames have to go out
+/// ([`send_goodbye_and_close`]): 5 s, what a tunnel client's socket gives its
+/// write side for what is queued and the close at the server's end
+/// (`END_CLOSE_WITHIN`, in `network`). The two frames are small.
+const GOODBYE_WITHIN: Duration = Duration::from_secs(5);
+
+/// [`send_goodbye_and_close`] onto `sink`, both frames within `within`.
+async fn goodbye<S, M>(mut sink: S, msg: &M, close_code: u16, close_reason: &str, within: Duration)
+where
+    S: Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+    M: serde::Serialize,
+{
+    let frames = async {
+        let json = match serde_json::to_string(msg) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(%e, "failed to serialise Goodbye payload; closing without it");
+                let _ = sink.send(Message::Close(None)).await;
+                return;
+            }
+        };
+        if let Err(e) = sink.send(Message::Text(json.into())).await {
+            warn!(%e, "Goodbye text-send failed; attempting close anyway");
+        }
+        if let Err(e) = sink
+            .send(Message::Close(Some(CloseFrame {
+                code: close_code,
+                reason: close_reason.to_string().into(),
+            })))
+            .await
+        {
+            debug!(%e, "Goodbye close-send failed (socket may already be dropped)");
         }
     };
-    if let Err(e) = socket.send(Message::Text(json.into())).await {
-        warn!(%e, "Goodbye text-send failed; attempting close anyway");
+    if tokio::time::timeout(within, frames).await.is_err() {
+        debug!(
+            within_s = within.as_secs(),
+            "Goodbye frames did not go out within their bound; dropping the socket"
+        );
     }
-    if let Err(e) = socket
-        .send(Message::Close(Some(CloseFrame {
-            code: close_code,
-            reason: close_reason.to_string().into(),
-        })))
-        .await
-    {
-        debug!(%e, "Goodbye close-send failed (socket may already be dropped)");
-    }
-    // socket drops here; tungstenite has flushed both frames into
-    // the outbound TCP buffer before the close-send `.await`
-    // returned.
+    // The sink drops here: tungstenite has flushed both frames into the
+    // outbound TCP buffer before the close-send `.await` returned, or the
+    // bound has passed.
 }
 
 #[cfg(test)]
@@ -258,5 +285,79 @@ mod tests {
             assert_eq!(resp.status().as_u16(), status);
             assert_eq!(challenge(&resp), None, "{status}");
         }
+    }
+
+    // ─── #4662: the goodbye's bound ──
+
+    /// A sink whose writes never complete.
+    struct NeverWrites;
+
+    impl Sink<Message> for NeverWrites {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _: Message) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// A goodbye onto a sink whose writes never complete returns once its
+    /// bound has passed.
+    #[tokio::test]
+    async fn a_goodbye_returns_within_its_bound() {
+        let bound = Duration::from_millis(200);
+        let started = tokio::time::Instant::now();
+
+        tokio::time::timeout(
+            bound + Duration::from_secs(1),
+            goodbye(NeverWrites, &"why", 4003, "refused", bound),
+        )
+        .await
+        .expect("the goodbye returns within its bound");
+
+        assert!(started.elapsed() >= bound, "the frames had their bound");
+    }
+
+    /// A goodbye onto a sink that takes its frames sends the text, then the
+    /// close, within a deployment's bound.
+    #[tokio::test]
+    async fn a_goodbye_sends_its_text_then_the_close() {
+        use futures::StreamExt;
+        let (sink, read) = futures::channel::mpsc::unbounded::<Message>();
+
+        goodbye(sink, &"why", 4003, "refused", GOODBYE_WITHIN).await;
+
+        let written: Vec<Message> = read.collect().await;
+        assert_eq!(
+            written,
+            vec![
+                Message::Text(String::from("\"why\"").into()),
+                Message::Close(Some(CloseFrame {
+                    code: 4003,
+                    reason: String::from("refused").into(),
+                })),
+            ]
+        );
+        assert_eq!(GOODBYE_WITHIN, Duration::from_secs(5));
     }
 }
