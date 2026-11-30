@@ -1367,7 +1367,7 @@ A session that stays whole for 30 days without one drop loses its row, and at it
 |---|---|---|
 | the opener's | its half is detached: `client.conn` cleared, `resume_by = now + window`, the reply path and the by-origin index dropped | `on_client_teardown` (`tunnel_resume.rs:644`), from `teardown_agent_originated_sessions` (`crates/modules/network/src/tunnel.rs:2718`) |
 | the exit's | its half is detached the same way and leaves the device's by-target set, so today's path does not end it | `on_exit_teardown` (`tunnel_resume.rs:768`), before `terminate_sessions_targeting_agent` (`crates/modules/network/src/agent_socket.rs:352`) |
-| either, on a connection with no window (a scope change can withdraw one), or one the server ended | the session ends as today, and its record ends (`drop`, or `removed`) | the same |
+| either, on a connection with no window (a scope change can withdraw one), or one the server ended | the session ends as today, and its record ends (`drop`, or `removed`). At the exit's, today's path tells only an attached client, whose own terminate audits the close; when the client half is away, the teardown audits it, as `finish_entry` does (`exit_teardown`, `tunnel_resume.rs:780`; #4706) | the same |
 | either, for a session whole for 30 days | the session ends as today, and nothing is written: the record may be gone | the same |
 
 The detach's write is spawned and fenced (`TunnelSessionDao::detach`, `crates/services/src/dao/tunnel_session.rs:93`):
@@ -1386,7 +1386,7 @@ half (`finish_entry`, `tunnel_resume.rs:1144`):
 | a record no pod ended by `resume_by` (its pod went away): the sweep, every `rc.presence_sweep_secs`, on one pod a cycle | `sweep` | the same, from the sweeping pod | the same | `run_sweep` (`:1679`), spawned by `spawn` (`:1647`) only while the window is on |
 | a claim the server refuses at a check past the newest-connection gate: `resume_by` passed, a device removed, or a policy that no longer admits it ([the claim](#the-claim-p2b)) | `claim` | `true`: its refusal, or told when the client claimed | `false`: its refusal, or told when the exit claimed | `refuse_and_end` (`:2008`), from `answer_claims` (`:1733`) |
 | a device's hello that does not claim it, while that connection is the device's newest, for a record created before that registration | `registration` | `true` | `false` | `spawn_registration_read` (`:2480`), from `answer_claims` (`:1733`) |
-| one of its devices is removed, at once, connected or not (O7 a), while the window is on (`removal_reads`, `:2548`): at 0 a removal reads nothing | `removed` | `true` | `false` | `end_removed` (`:2572`), from `NetworkHooks::agent_removed` (`crates/modules/network/src/hooks.rs:47`), before the row delete and the kick. Like every end the server decides, the exit is asked to close and the end is audited once; the removed device's own client half, when attached to this pod, ends with its kick's teardown, which does both |
+| one of its devices is removed, at once, connected or not (O7 a), while the window is on (`removal_reads`, `:2548`): at 0 a removal reads nothing | `removed` | `true` | `false` | `end_removed` (`:2572`), from `NetworkHooks::agent_removed` (`crates/modules/network/src/hooks.rs:47`), before the row delete and the kick. Like every end the server decides, the exit is asked to close and the end is audited once; the removed device's own client half, when attached to this pod, ends with its kick's teardown, which does both. What the removal does not finish here, past its `REMOVAL_BUDGET` (5 s, `tunnel_resume.rs:74`) or on another pod, ends at the kick's teardown or at `resume_by`, and is audited there too (#4706) |
 | a device's own terminate | `client` or `exit` | relayed as today | relayed as today; an exit's own end of a kept session whose client is away ends the session there, and with no client to tell, nothing is relayed (its close is audited there) | `asked_end` (`:1084`); the exit's from `on_exit_frame` (`:1050`), before the relay |
 
 Each end the server decides is fenced at the number the pod holds or read (`EndFence`,
@@ -1553,7 +1553,11 @@ removed exit whose client is away) and R2 (a hello's claims are answered in the 
 `crates/tests/src/tunnel_resume_tests.rs`: a session claimed on the other pod after a roll that forwards again (B1),
 a forward that waits for the exit's claim (B2) or is refused once the session ends (B3), a claim the policy no longer
 admits (B4) or whose other device was removed (B5), a late detach from the older pod (B6), the registration read
-(B7), and an exit's end that reaches its attached client (B8).
+(B7), and an exit's end that reaches its attached client (B8). The audit at an exit's teardown (#4706):
+`an_exits_teardown_with_no_window_audits_the_close_of_a_session_whose_client_is_away`,
+`after_the_servers_end_each_close_an_exits_teardown_meets_is_audited_once` and
+`an_exits_teardown_audits_no_close_that_a_client_answers_or_that_does_not_end` (`tunnel_resume.rs`), each a teardown
+run on the pod's two maps with what it starts recorded (`Spawns`, `tunnel_resume.rs:1346`).
 
 ### An update waits for a flow that moves bytes (FR-156 P1)
 
