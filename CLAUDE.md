@@ -318,7 +318,7 @@ Suites and harnesses: **`docs/testing.md`**. The lane's assertions and the E2E r
   some tests build seven servers, and without it a green suite dies with
   `has overflowed its stack`. Add `RUST_LOG` + `--nocapture`, or refusals are silent.
   CI runs this lane on master pushes touching `crates/**` or `agents/roomlerd/**`, on
-  PRs touching `crates/tests/**`, and on dispatch. It does not run on every PR.
+  PRs touching its `pull_request.paths`, and on dispatch. It does not run on every PR.
 - **E2E** (`ui/e2e/`, Playwright): set `E2E_API_URL` (default `:5001`); Mailpit specs
   need `E2E_MAILPIT_URL`. Against a deployment the browser is the **`pwrunner` sidecar
   in the app pod**, and `ROOMLER__APP__FRONTEND_URL` must equal its origin (port
