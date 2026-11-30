@@ -999,15 +999,15 @@ WireGuard, carriers and `CarrierPlane` are not compiled into the test binary at 
 exists anywhere. Put the round trip in a **`tunnel-core` in-crate test over three loopback
 UDP sockets** — no TUN, no `CAP_NET_ADMIN`, which `ubuntu-latest` does not grant.
 
-⚠️ CI: the lane's floor is `MIN=200` against ~294 (`integration-tests.yml:445`), so +11 tests
+⚠️ CI: the lane's floor is `MIN=200` against ~294 (`integration-tests.yml:453`), so +11 tests
 changes nothing detectable. **The real gap was the `pull_request: paths:` filter**, which
 listed `crates/tests`, `crates/db`, `crates/services/src/dao`, `crates/api/src/routes`,
 `crates/api/src/ws` and **not** `crates/tunnel-core/**` or `crates/remote_control/**` — so
 every P2/P4 PR would skip this lane entirely. The workflow's own comment says to fix exactly
 this: *"If a new crate becomes part of what these tests drive, add it here."* #823 added both
-paths, after P1a (#816) skipped the lane (`integration-tests.yml:51-58`). ⚠️ The filter still
-names `crates/api/src/ws/**`, which since FR-69 holds only `handler.rs` and `mod.rs`. The
-server's FR-19 code is in `crates/modules/network/src/`, which the filter lists since #4723.
+paths, after P1a (#816) skipped the lane (`integration-tests.yml:59-66`). The server's FR-19
+code is in `crates/modules/network/src/`, which the filter lists since #4723, and the filter
+names `crates/api/**` whole since that issue's second PR.
 ⚠️ Set `RUST_LOG` — the harness installs a subscriber only when it is set
 (`fixtures/test_app.rs:71`) — and use `--nocapture`.
 
