@@ -1391,6 +1391,30 @@ impl Hub {
         }
     }
 
+    /// #4685 — the registration's read of the device's row, after its admit,
+    /// refused the connection whose channel is `tx`: the row is removed,
+    /// quarantined or gone (`crate::socket`). Only that connection's entry
+    /// leaves the hub, by its tx identity: a newer connection of the device
+    /// is never taken out by it. As at a kick, the end is the server's, and
+    /// the device's sessions end, none of them detached for a resume. The
+    /// socket answers the device itself and runs its teardown at once.
+    ///
+    /// Whether the entry was this connection's: `false` when a kick took it
+    /// first, or a newer connection holds the slot.
+    pub fn end_refused_registration(&self, agent_id: ObjectId, tx: &ClientTx) -> bool {
+        let Some((_, entry)) = self
+            .inner
+            .agents
+            .remove_if(&agent_id, |_, a| ptr_eq(&a.tx, tx))
+        else {
+            return false;
+        };
+        info!("agent {} offline (refused at its registration)", agent_id);
+        entry.cancel.server_ended.set();
+        self.end_agent_sessions(agent_id);
+        true
+    }
+
     /// C-2 — the idle-agent nudge: close an agent's WS (via its
     /// displacement-cancel notify — the read loop exits within
     /// milliseconds and runs the normal teardown) so its reconnect
@@ -8040,6 +8064,79 @@ mod tests {
             assert!(fired(&cancel), "goodbye {goodbye}: once it passes");
             assert_eq!(cancel.reason(), Some(CancelReason::Removed));
         }
+    }
+
+    // ─── #4685: a registration its read of the row refuses ───────────────
+
+    /// A session on `agent_id`'s device, and its controller's queue.
+    fn session_on(hub: &Hub, agent_id: ObjectId) -> (ObjectId, mpsc::Receiver<ServerMsg>) {
+        let user = ObjectId::new();
+        let (tx, rx) = hub.register_controller(user);
+        let sid = hub
+            .create_session(
+                agent_id,
+                user,
+                "tab".into(),
+                tx,
+                Permissions::default(),
+                Vec::new(),
+                None,
+                None,
+                None, // chunk_framing
+                false,
+                ConsentMode::Prompt,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        (sid, rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_registration_takes_only_its_own_entry() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let (older_tx, _older, _older_rx) = connect(&hub, agent_id);
+        let (tx, cancel, _rx) = connect(&hub, agent_id);
+        let (sid, _controller) = session_on(&hub, agent_id);
+
+        assert!(
+            !hub.end_refused_registration(agent_id, &older_tx),
+            "a newer connection holds the slot"
+        );
+        assert!(hub.is_agent_online(agent_id), "it takes out no other entry");
+        assert!(hub.session_snapshot(sid).is_some(), "nor its session");
+        assert!(!cancel.server_ended().get());
+
+        assert!(hub.end_refused_registration(agent_id, &tx));
+        assert!(!hub.is_agent_online(agent_id));
+        assert!(cancel.server_ended().get(), "the end is the server's");
+        assert!(hub.session_snapshot(sid).is_none(), "the session ends");
+        assert!(
+            !hub.end_refused_registration(agent_id, &tx),
+            "the entry leaves once"
+        );
+        // The socket ends itself, at once: no timer is the refusal's.
+        tokio::time::sleep(REMOVED_CLOSE_WITHIN * 2).await;
+        assert!(!fired(&cancel));
+        assert_eq!(cancel.reason(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_registration_finds_nothing_once_the_kick_took_its_entry() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let (tx, cancel, _rx) = connect(&hub, agent_id);
+        assert_eq!(hub.kick_removed_agent(agent_id, true), KickOutcome::Told);
+        assert!(!hub.end_refused_registration(agent_id, &tx));
+        assert!(cancel.server_ended().get(), "the kick's end stands");
+        // A connection opened after a re-enrollment is not the refusal's to take.
+        let (_later_tx, later, _later_rx) = connect(&hub, agent_id);
+        assert!(!hub.end_refused_registration(agent_id, &tx));
+        assert!(hub.is_agent_online(agent_id));
+        assert!(!later.server_ended().get());
     }
 
     /// FR-132 P1b — the document a test pushes: a managed key at `revision`,

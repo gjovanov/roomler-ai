@@ -63,6 +63,11 @@ pub(crate) enum SocketEnd {
     /// panicked. The agent socket's queue drops a message that does not fit,
     /// so a full queue does not end it.
     Writer(Option<WriteEnd>),
+    /// #4685 — the registration's read of the device's row, after its admit,
+    /// found the row removed, quarantined or gone. The connection's own entry
+    /// left the Hub, its writer was given the typed goodbye and the close
+    /// frame, and the read loop never ran.
+    Refused,
 }
 
 impl SocketEnd {
@@ -102,6 +107,7 @@ impl SocketEnd {
             SocketEnd::Writer(Some(WriteEnd::Ended)) => "writer_ended",
             SocketEnd::Writer(Some(WriteEnd::QueueClosed)) => "queue_closed",
             SocketEnd::Writer(None) => "writer_panicked",
+            SocketEnd::Refused => "refused",
         }
     }
 
@@ -267,6 +273,7 @@ mod tests {
             SocketEnd::Writer(Some(WriteEnd::Ended)),
             SocketEnd::Writer(Some(WriteEnd::QueueClosed)),
             SocketEnd::Writer(None),
+            SocketEnd::Refused,
         ];
         let rendered: Vec<String> = ends.iter().map(fields).collect();
         assert_eq!(
@@ -286,6 +293,7 @@ mod tests {
                 "cause=writer_ended",
                 "cause=queue_closed",
                 "cause=writer_panicked",
+                "cause=refused",
             ]
         );
     }
