@@ -1,12 +1,17 @@
 # FR-152: A cold hub continues from its handoff — a prompt nobody typed starts a fresh context, not a full re-read
 
-**Issue:** [#4290](https://github.com/gjovanov/roomler-ai/issues/4290) · **Status:** live on every hub since
-2026-11-23 18:17:35Z, and AC8's seven days are running. Claimed 2026-11-22; D1 decided the same day (allow); P0 done
-the same day; P1, P2 and P3's lab done 2026-11-23; P4 is the docs. Builds on [FR-131](FR-131-hub-coordinator.md)
+**Issue:** [#4290](https://github.com/gjovanov/roomler-ai/issues/4290) · **Status:** closed 2026-11-30, with every
+criterion verified. P3's lab covered AC1 to AC7. AC8 held over seven days on the live hubs, from 2026-11-23 18:17:35Z
+to 11-30 18:17:35Z: every prompt nobody typed that met a cold cache with a re-read of 150k or more has its
+`events.log` line. Claimed 2026-11-22; D1 decided the same day (allow); P0 done the same day; P1, P2, P3's lab and P4
+(the docs) done 2026-11-23. Builds on [FR-131](FR-131-hub-coordinator.md)
 (the hub) and [FR-136](FR-136-hub-process-hygiene.md) (hub-guard, the idle handoff and its gate). The engineering
 reference is [`agent-hub.md` §12.5](../agent-hub.md#125-the-cold-rotation), beside §12.4, the idle handoff. Like
 FR-136, it changes the operator's tooling under `~/.claude/` and no product code, so the design names files and
 functions there rather than repository lines.
+
+**Anchors:** master `d885918c3` (closed 2026-11-30): this spec is the record of the work, and its links read at that
+commit.
 
 ## Goal
 
@@ -230,31 +235,102 @@ file, or `HUB_GUARD=off`, turns off the whole guard. `HUB_GUARD_COLD_MIN_K=0` al
 | P0 | Prove the engine points (P0's questions) on throwaway sessions in the pty harness, at no model cost where a question allows | **done 2026-11-22**: every answer allows the design (P0's answers above, and the field log) | — (nothing changes) |
 | P1 | The hub skill: the person-turn line, the handoff's newest block and its archive, `/hub resume <id> cold` with its three reads, a tick that resumes first, the note on schedules | **done 2026-11-23**, in the skill's own repository outside roomler, and installed live: it is backward compatible (field log) | the skill's previous commit |
 | P2 | hub-guard 0.6.0, the `cold` part: the pure functions with their unit tests, the hook, the steps, the inbox, the toast and the `events.log` lines. **D1 decided 2026-11-22: allow.** | **done 2026-11-23**: 113 tests and a smoke pass. Installed dark at 13:17Z, the part off in every session by the word `cold` in hub-guard's off file (field log) | the part `cold`; `HUB_GUARD_COLD_MIN_K=0`; the hub flag |
-| P3 | Field: a lab hub through each condition, with a seam that judges the cache cold sooner so that no cell waits an hour; then a live hub's next real cold prompt, and seven days of its `events.log` | **the lab done 2026-11-23**: GREEN on every cell of AC1 to AC7 (field log). **Live on every hub since 2026-11-23 18:17:35Z**, and AC8's seven days are running | as P2 |
-| P4 | Docs: a §12 section of `agent-hub.md` with the flowchart, the conditions, the inbox and the kill switches; the FR-131 and FR-136 cross-links | this PR: [`agent-hub.md` §12.5](../agent-hub.md#125-the-cold-rotation), these rows, and the FR-131 and FR-136 cross-links | — |
+| P3 | Field: a lab hub through each condition, with a seam that judges the cache cold sooner so that no cell waits an hour; then a live hub's next real cold prompt, and seven days of its `events.log` | **done**: the lab on 2026-11-23, GREEN on every cell of AC1 to AC7. **Live on every hub since 2026-11-23 18:17:35Z**, and AC8 held over the seven days to 2026-11-30 18:17:35Z (field log) | as P2 |
+| P4 | Docs: a §12 section of `agent-hub.md` with the flowchart, the conditions, the inbox and the kill switches; the FR-131 and FR-136 cross-links | **done 2026-11-23** in #4360: [`agent-hub.md` §12.5](../agent-hub.md#125-the-cold-rotation), these rows, and the FR-131 and FR-136 cross-links. At the close, §12.5 gained the seven days' result and the login change as a known limit | — |
 
 ## Acceptance criteria
 
-- [ ] **AC1** A cron tick that reaches a hub coordinator whose cache is cold, whose re-read is at least 150k and whose
+- [x] **AC1** A cron tick that reaches a hub coordinator whose cache is cold, whose re-read is at least 150k and whose
   handoff is current makes no model request in the old context. The hub continues through `/hub resume <id> cold`, and
   the fresh context's first request is under 120k tokens. Evidence: the old session's snapshot (`lastAt` unchanged after
   the tick), the new session's first request, and the `events.log` line.
-- [ ] **AC2** A worker's message that arrives on a cold cache reaches the fresh context word for word, and the hub
+  - *The lab, 2026-11-23: a tick with a 212k re-read was dropped at 14:54:34Z.*
+    - *The old context made no model request: no assistant record followed the drop, and its Cache Keeper snapshot
+      was not rewritten.*
+    - *`/clear` followed 9 s later, and `/hub resume <id> cold` ran.*
+    - *The fresh context's first request was 73,176 tokens.*
+  - *The field, 2026-11-23 to 11-30: eight cold ticks were rotated on the live hubs, with re-reads of 171k to 338k.*
+    - *For the six that a coordinator transcript covers, the old session made 0 model requests after the drop.*
+    - *The two of 11-24 came before those transcripts began. For them, handoff-guard's records show that the old
+      session's last turn ended 20 minutes before the drop, and that the session ended at the clear.*
+    - *Each fresh context's first answered request was under 120k: 95k to 113k for the five that a transcript covers
+      and that had one by the close.*
+- [x] **AC2** A worker's message that arrives on a cold cache reaches the fresh context word for word, and the hub
   answers it there.
-- [ ] **AC3** A task notification that arrives on a cold cache reaches the fresh context, and a task started before the
+  - *The lab, 2026-11-23: a worker's message on a cold cache was kept word for word in the cold inbox at 15:28:01Z and
+    dropped. The fresh context read it with `hub.mjs cold` and answered through the hub's mail, and the worker had the
+    answer at 15:33:15Z.*
+  - *The field: in the seven days no worker's message met a cold hub cache with a re-read of 150k or more. Every
+    rotation was a tick's, with 0 files in the cold inbox.*
+- [x] **AC3** A task notification that arrives on a cold cache reaches the fresh context, and a task started before the
   rotation that reports after it is named in `tasks.md`.
-- [ ] **AC4** The cron, the hub's background tasks and its workers carry on: `CronList` shows the tick once, and
+  - *The lab, 2026-11-23:*
+    - *A tick rotated at 16:57:49Z while two of the old context's background tasks ran, and `tasks.md` named both. One
+      reported into the fresh context during its resume.*
+    - *The other one's notification met a cold cache at 17:12:12Z. It was kept and started the fourth rotation, and a
+      fresh context's `hub.mjs cold` printed it at 17:19:36Z.*
+  - *The field: three live rotations named the old context's running tasks in `tasks.md`: bb's of 11-24 (1 task) and
+    11-26 (2), and bl1's of 11-26 (3).*
+- [x] **AC4** The cron, the hub's background tasks and its workers carry on: `CronList` shows the tick once, and
   `hub.mjs status` shows the same workers.
-- [ ] **AC5** Each condition failing on its own sends the prompt as today and clears nothing: a session that is not a
+  - *The lab, 2026-11-23: after each rotation the resume's `CronList` showed exactly one heartbeat, and no resume made
+    a second. `hub.mjs status` showed the same worker row across the rotations.*
+  - *The field: the cron ticked on in the fresh contexts.*
+    - *After the three rotations of 11-26, each fresh context took the same cron's next ticks on schedule, refused at
+      the usage limit, until the host went down.*
+    - *After bb's rotation of 11-29, the ticks of 15:02Z and 15:22Z were refused, and the one of 15:42Z resumed the
+      hub. That context then took 45 ticks of the same cron, up to its own rotation on 11-30.*
+- [x] **AC5** Each condition failing on its own sends the prompt as today and clears nothing: a session that is not a
   hub's coordinator, a hub worker, a stale snapshot, a warm cache, a re-read under 150k, a handoff older than the last
   person turn, a draft in the box, a rotation ten minutes earlier, the part off. One lab cell each.
-- [ ] **AC6** hub-guard never drops, holds or rotates a person's prompt, on a cold cache or a warm one.
-- [ ] **AC7** No loop: a fresh context under the threshold is never rotated, and a resume refused at a usage limit leads
+  - *The lab, 2026-11-23: twelve cells, one for each condition or switch failing alone. Each prompt went in with no
+    `/clear`, and each logged let-through named its condition.*
+  - *The field: hub-guard logged seven let-throughs on the live hubs, each with no `/clear`:*
+    - *condition 5 (a re-read under 150k) five times, at 107k four times and at 144k once;*
+    - *condition 3 (the cache snapshot older than the last turn) once;*
+    - *condition 6 (the handoff older than the last person turn) once.*
+- [x] **AC6** hub-guard never drops, holds or rotates a person's prompt, on a cold cache or a warm one.
+  - *The lab, 2026-11-23: a typed prompt went straight in on a cold cache (16:14:41Z) and on a warm one (16:52:13Z).*
+  - *The field: every drop in `cold.log` was a tick's. The 24 prompts a person typed into the three coordinators in
+    the covered time all went straight in.*
+- [x] **AC7** No loop: a fresh context under the threshold is never rotated, and a resume refused at a usage limit leads
   to one resume when requests go through again, not to another rotation.
-- [ ] **AC8** Over seven days on a live hub, every prompt nobody typed that met a cold cache with a re-read of 150k or
+  - *The lab, 2026-11-23:*
+    - *A fresh context at 92k was let through by condition 5 and not rotated.*
+    - *A resume cut short by Esc was followed by exactly one resume at the next tick, and the tick after that was a
+      plain tick.*
+  - *The field:*
+    - *Five resumes were refused at the usage limit: bb's, orph's and bl1's on 11-26, and bb's on 11-29 and 11-30.
+      None led to another rotation.*
+    - *bb's of 11-29 resumed once, at the 15:42Z tick, when requests went through again.*
+    - *No context under 150k was rotated. bl1's four ticks at 107k on 11-29, and orph's at 144k on 11-28, were let
+      through on condition 5.*
+- [x] **AC8** Over seven days on a live hub, every prompt nobody typed that met a cold cache with a re-read of 150k or
   more has an `events.log` line: a rotation, or the condition that let it through. The baseline is the 90 cold
   re-reads of bl1's 11-04 → 11-19 transcript, none of them stopped.
-- [ ] **AC9** Docs: the `agent-hub.md` section with its flowchart, written before the close.
+  - *2026-11-30, the final read, over the 168 hours from 2026-11-23 18:17:35Z to 11-30 18:17:35Z.*
+    - *An audit script, read only and with 50 tests, read the 490 transcripts. It matched each prompt nobody typed
+      that met a cold cache with a re-read of 150k or more to `cold.log` and to the hub's `events.log`.*
+    - *The result: "8 in scope, 0 gaps, 1 to rule". Seven have their line: six rotations and one let-through on
+      condition 6.*
+    - *The eighth is bl1's tick of 11-28 09:49:56Z. It was warm by the clock, 57 min 54 s after the last request, but
+      it re-read 249k because the login had changed 6 minutes earlier. It was ruled not a gap, because AC8's cold is
+      the clock's. It is a known limit in §12.5.*
+  - *Coverage of the 168 hours by a coordinator transcript: bb 115.0 h, bl1 126.7 h, orph 117.0 h.*
+    - *The rest is first the window's start, before FR-154's transcripts began (to 11-25 08:26–11:11Z). That stretch
+      rests on hub-guard's own three lines there: the 11-24 rotations of bl1 and bb, and orph's let-through of 11-25.*
+    - *For bb and orph it is also the window's last 12 hours, from 11-30 06:02Z and 05:28Z, in which no prompt reached
+      their coordinators and hub-guard wrote no line.*
+  - *Against the baseline: the request side finds 2 cold re-reads of 150k or more in all three coordinators'
+    transcripts over the covered time.*
+    - *One is orph's condition-6 let-through.*
+    - *The other is hub-guard's own idle handoff on 11-30, which ran 13 hours after the hub's last request. It is a
+      plugin's prompt, not one of AC8's three kinds, and FR-154 follows it up.*
+    - *The baseline was 90 in bl1's transcript alone, over 11-04 → 11-19.*
+- [x] **AC9** Docs: the `agent-hub.md` section with its flowchart, written before the close.
+  - *#4360, merged 2026-11-23 22:34:55Z: `agent-hub.md` §12.5, with its flowchart, the eight conditions, the cold
+    inbox, the toasts, the kill switches and the lab's known limits.*
+  - *At the close, §12.5 gained the seven days' result and the login change as a known limit.*
 
 ## Open decisions
 
@@ -305,6 +381,14 @@ with links to FR-131 and FR-136. `agent-hub.md` already has its `docs/README.md`
 | 2026-11-23 | P3, AC6: a prompt a person typed | Typed on a cold cache with every other condition holding (16:14:41Z), and on a warm one (16:52:13Z): each went straight in, with no drop, hold, `/clear` or log line. |
 | 2026-11-23 | P3, AC7: no loop | A fresh context at its real 92k was let through at the next tick by condition 5 (the gap held it too) and not rotated. A resume cut short by Esc, standing in for one refused at a usage limit, was followed at the next tick by exactly one resume in that tick's own turn (17:17:49Z), and the tick after it was a plain tick: no second rotation. |
 | 2026-11-23 | The flip, 18:17:35Z: the off file under `~/.claude/hub-guard/` was deleted; it held only the word `cold` | **The part is live on every hub.** AC8's seven days on the live hubs run from here. |
+| 2026-11-24 | The first live rotations: bl1's tick at 07:11:43Z and bb's at 07:15:57Z | Both caches were cold, with re-reads of 338k and 336k. Each tick was dropped, `/clear` followed within 2 s, and `/hub resume <id> cold` ran. `cold.log` has the drop, clear, cleared and resumed lines, and `events.log` has `cold: rotated (tick; re-read 338k; inbox 0 files)` and `cold: rotated (tick; re-read 336k; inbox 0 files; 1 task in tasks.md)`. No coordinator transcript existed yet. handoff-guard's records show that each old session's last turn had ended 20 minutes before the drop, and that the session ended at the clear. |
+| 2026-11-25 | orph's tick at 07:50:46Z | Let through on condition 3 (the cache snapshot predates the last turn), and logged. |
+| 2026-11-26 | Three cold ticks: bb's at 07:35:57Z (171k), orph's at 07:39:14Z (271k) and bl1's at 07:51:43Z (226k) | All three rotated. Each fresh context's resume was refused at the usage limit. The cron's next ticks arrived on schedule and were refused too, and no second rotation followed. The host was then reset, and no prompt reached a coordinator until 11-27 08:17Z, after crestore had restarted the hubs' processes at about 07:25Z. Their first answered requests were 111k to 113k. |
+| 2026-11-27 | The interim AC8 read, 11-23 18:17:35Z → 11-27 20:02:07Z. It used an audit script, read only and with 50 tests, that starts from the coordinators' own transcripts rather than from hub-guard's lines | "3 in scope, 0 gaps, 0 to rule": the three rotations of 11-26. Two rows were re-derived by hand from the raw transcript lines. |
+| 2026-11-28 | bb's tick at 09:44:50Z, and bl1's at 09:49:56Z | bb's rotated (246k), and its fresh context's first request was 95,559 tokens. bl1's tick came 57 min 54 s after its last request, so the clock read warm and hub-guard let it in with no line, as designed. It re-read 249k at 11 % from the cache: the login had changed at 09:44Z, and the prompt cache belongs to the login. It was ruled not an AC8 gap and is stated as a known limit in §12.5; FR-161 gives the warmth rule the login. orph's tick at 09:47:27Z was let through on condition 5 (144k). |
+| 2026-11-29 | bb's tick at 14:42:20Z, bl1's ticks from 14:31Z to 15:31Z, and orph's at 18:23:50Z | bb's rotated (296k). Its resume and the next two ticks were refused at the usage limit. The third tick, at 15:42Z, went through at 95,244 tokens and resumed the hub once. bl1's four ticks re-read 107k each and were let through on condition 5. orph's tick met a cache that had been cold for 18 h 50 min. It was let through on condition 6 (the handoff is older than the last person turn) and re-read 258k: condition 6 accepts that cost rather than lose a person's turn that the handoff does not hold. |
+| 2026-11-30 | bb's tick at 06:02:20Z | It rotated (301k), and the resume was refused at the usage limit: the session's status line read the 7-day usage at 100 %. For the rest of the window no prompt reached bb's coordinator after 06:02Z, nor orph's after 05:28Z, and none reached bl1's from 05:29Z until 17:54Z. The silence came from the limit, not the rotation: the two coordinators that were not rotated went quiet too. |
+| 2026-11-30 | The final AC8 read, 2026-11-23 18:17:35Z → 11-30 18:17:35Z (490 transcripts, 3.6 GB, 14 s) | "8 in scope, 0 gaps, 1 to rule". Six rotations and one let-through matched their lines. The eighth is bl1's login-change tick of 11-28, ruled not a gap. The 50 tests pass, and two new rows were re-derived by hand. Every drop in the covered time has 0 model requests after it in the old session. FR-161's ledger, which takes each request's start by one rule, gives the same rows. AC8 holds, and FR-152 closes. |
 
 ## Related
 

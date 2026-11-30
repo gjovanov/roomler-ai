@@ -57,7 +57,7 @@ The shared rules live in `crates/remote_control/src/upgrade_auth.rs`.
 
 From 0.4.210 every native dial puts its credential in an `Authorization: Bearer`
 header whose value is marked sensitive: the daemon's control socket
-(`agents/roomlerd/src/signaling.rs:2185`), its central and regional DERP sockets
+(`agents/roomlerd/src/signaling.rs:2188`), its central and regional DERP sockets
 (`agents/roomlerd/src/derp.rs:424`) and the CLI's tunnel-client socket. The URL
 names the role and the tenant only. The rule is one function in each client
 (`agents/roomlerd/src/ws_connect.rs:224`, `agents/roomler-cli/src/forward.rs:523`):
@@ -1020,11 +1020,11 @@ UDP-blocked:
     an admission ticket, whatever ticket the org loop's slot already holds, and no
     later list on that connection asks again (`DerpTicketConn::on_regions`,
     `agents/roomlerd/src/relay_probe.rs:176`, from the arm at
-    `agents/roomlerd/src/signaling.rs:5880`). The arm that takes the reply fills the
+    `agents/roomlerd/src/signaling.rs:5879`). The arm that takes the reply fills the
     slot, which the regional dialer reads at each connect attempt
     (`agents/roomlerd/src/derp.rs:366`), and schedules the ticket's renewal on the same
     connection, at about 90 % of its remaining validity
-    (`agents/roomlerd/src/signaling.rs:5922`, `relay_probe.rs:193`).
+    (`agents/roomlerd/src/signaling.rs:5921`, `relay_probe.rs:193`).
     The renewal ends with its connection, so a later connection's ask never waits on
     it. So while a daemon is connected it holds a regional relay ticket that has not
     ended, after any number of reconnects, and the tickets minted stay about one per
@@ -1060,9 +1060,9 @@ A registration that a rotation ended closes with
 - A `401` on upgrade (after [the one query-form redial](#how-the-daemon-and-the-cli-dial-3656)
   where that applies) is not fatal. It closes the sessions the agent kept, and
   FR-103 looks for a newer token in the config file, else renews this one, and
-  retries once (`agents/roomlerd/src/signaling.rs:1589`). Otherwise the agent
+  retries once (`agents/roomlerd/src/signaling.rs:1592`). Otherwise the agent
   waits 30 s, 60 s, 5 min, then an hour between tries
-  (`agents/roomlerd/src/signaling.rs:1926`), and the third refusal in a row raises
+  (`agents/roomlerd/src/signaling.rs:1929`), and the third refusal in a row raises
   the re-enrollment prompt on the primary org.
 - Agents also enforce **receive-liveness**: no inbound frame for 80 s ⇒ reconnect —
   this heals half-open sockets that TLS-inspecting middleboxes keep artificially
@@ -1164,7 +1164,7 @@ When the network monitor reports a MAJOR change (the default route moved or addr
 vanished, as when a VPN comes up or goes away), the loop does not wait for its keepalive to
 learn whether the control socket survived it. It pings at once and reads the answer at two
 ticks of 10 s (`WS_NETCHANGE_PROBE_DEADLINE`, `agents/roomlerd/src/signaling.rs:530`;
-the arm, `:2907`). A frame since the ping keeps the socket. A first silent tick
+the arm, `:2912`). A frame since the ping keeps the socket. A first silent tick
 pings again, and a second ends the connection as `netchange_probe`, about 20 s after the
 change. The two windows are deliberate: behind a throttling VPN a healthy socket answers in
 6 to 15 s, and the first cut, one window of 5 s, cycled working sockets all over such a
@@ -1225,14 +1225,14 @@ it what it sees and goes on: the probe, each first frame, the connection's end, 
 
 | Step | Code |
 |---|---|
-| The hello says `ws-handover`, unless the device's key says `off` | `Handover::began` (`agents/roomlerd/src/handover.rs:907`), read once per connection (`agents/roomlerd/src/signaling.rs:2271`) |
-| The server's word arrives, silence is `off`, and a word the hello did not ask for is not stored | the `rc:agent.handover` arm (`agents/roomlerd/src/signaling.rs:5863`), `Handover::server_said` (`agents/roomlerd/src/handover.rs:917`) |
-| The probe starts a race where both say `shadow` or more | the MAJOR arm (`agents/roomlerd/src/signaling.rs:2946`), `Handover::probe` (`agents/roomlerd/src/handover.rs:1078`) |
+| The hello says `ws-handover`, unless the device's key says `off` | `Handover::began` (`agents/roomlerd/src/handover.rs:907`), read once per connection (`agents/roomlerd/src/signaling.rs:2274`) |
+| The server's word arrives, silence is `off`, and a word the hello did not ask for is not stored | the `rc:agent.handover` arm (`agents/roomlerd/src/signaling.rs:5862`), `Handover::server_said` (`agents/roomlerd/src/handover.rs:917`) |
+| The probe starts a race where both say `shadow` or more | the MAJOR arm (`agents/roomlerd/src/signaling.rs:2951`), `Handover::probe` (`agents/roomlerd/src/handover.rs:1078`) |
 | The old socket's first frame, and its first pong that answers the probe's own ping | `Handover::frame` (`agents/roomlerd/src/handover.rs:952`), at the loop's four receive arms |
-| The connection's end, stamped when its exit is named | `SessionTable::end_connection` (`agents/roomlerd/src/session_table.rs:1651`), taken by `run` (`agents/roomlerd/src/signaling.rs:1551`) |
+| The connection's end, stamped when its exit is named | `SessionTable::end_connection` (`agents/roomlerd/src/session_table.rs:1651`), taken by `run` (`agents/roomlerd/src/signaling.rs:1554`) |
 | The replacement's dial and its goodbye | `dial_replacement` (`agents/roomlerd/src/handover.rs:595`), `close_unused` (`:627`) |
 | The race on the clock, and the verdict | `race` (`agents/roomlerd/src/handover.rs:440`), `Facts::record` (`:270`) |
-| At `act`: the offer, the loop's last look at its socket, and its take or its no | the offer arm (`agents/roomlerd/src/signaling.rs:2963`), `Handover::took` (`agents/roomlerd/src/handover.rs:1032`), `Handover::declined` (`:1059`) |
+| At `act`: the offer, the loop's last look at its socket, and its take or its no | the offer arm (`agents/roomlerd/src/signaling.rs:2968`), `Handover::took` (`agents/roomlerd/src/handover.rs:1032`), `Handover::declined` (`:1059`) |
 | After a take: the old socket read for what it says, and acted on by nothing | `look_after` (`agents/roomlerd/src/handover.rs:697`) |
 | A wrong hand-over counted, and the hold | `Handover::finished` (`agents/roomlerd/src/handover.rs:1244`), `State::wrong_at` (`:815`) |
 
@@ -1403,7 +1403,7 @@ flowchart LR
 | `cause` | its fields | what ended the socket |
 |---|---|---|
 | `close` | `code`, `reason` (quoted) | the device sent a close frame with a status code |
-| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2629`) |
+| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2634`) |
 | `error` | `kind`, `error` (quoted) | the read failed; `kind` below |
 | `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:736`). The check runs on a tick, so `elapsed_s` reads past the deadline |
 | `send_deadline` | — | a write to the device did not complete within its send deadline, 30 s plus the write's size at 32 KiB/s ([above](#connection-hygiene), #4675): a lost link. The loop sees the writer's end in the arm right after the cancel's (`socket.rs:721`), and the device dials again |
@@ -1699,12 +1699,12 @@ stateDiagram-v2
   during a slow registration.
 - **A socket the budget ended is dropped, and the server writes nothing to it.** No
   close frame, and no typed goodbye. A daemon that still holds such a socket reads a
-  lost connection (`agents/roomlerd/src/signaling.rs:3900`). Every version counts that
+  lost connection (`agents/roomlerd/src/signaling.rs:3899`). Every version counts that
   as a failed attempt and answers by its reconnect ladder: a wait of at least 1 s that
   doubles up to 60 s, until a connection lasts 30 s (`ladder_after_drop`,
   `agents/roomlerd/src/signaling.rs:691`). So a device whose sockets a pod keeps ending
   dials that pod more and more slowly. ⚠️ A close frame would undo that. A daemon reads
-  one as a clean end (`agents/roomlerd/src/signaling.rs:3892`): its backoff goes back
+  one as a clean end (`agents/roomlerd/src/signaling.rs:3891`): its backoff goes back
   to 1 s and it dials again with no wait. Most such sockets are attempts the daemon
   gave up, and nothing reads their end.
 - **A device that is refused hears the refusal, whatever the budget did.** A socket
