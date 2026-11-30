@@ -651,6 +651,15 @@ fold's counts over that seed are
 `OUT races 15 devices 5 …`, `OUT acted 2 wrong 1 bye 1 | not acted by held=1 no_window=1` and
 `OUT holds 1`.
 
+**A rehearsal is fenced from production.** Its seed step writes, and the host it runs on may
+hold a way into production: a cluster context, or the port-forward another read has open on
+the loopback address. So the rehearsal's server is a container named for the run, with that
+name as its hostname, on a port Docker picks, bound to 127.0.0.1. Ahead of the seed, the
+server the URI reaches must report that hostname (`db.hostInfo().system.hostname`) and hold
+no database of its own, and the call runs with `KUBECONFIG=/dev/null`. The container is
+removed with its volumes (`docker rm -fv`): the `mongo` image declares two, and a removal
+with no `-v` leaves both on the host.
+
 ## 10. The close census: what a peer's close did, across the fleet
 
 A WebRTC peer's close that stalls, or that is given up, shows on no test host: it needs a path
