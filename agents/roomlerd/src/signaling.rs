@@ -3536,7 +3536,7 @@ async fn connect_once(
                 // map holds is the ordinary case, not an error — a peer
                 // closed by the terminate arm reports its OWN close (the
                 // DCs' EOF, then `Closed`), and a parked QUIC peer's report
-                // can arrive after the reclaim already dropped it.
+                // can arrive after the reclaim already ended it.
                 let sid = reap.session_id;
                 let Some(held) = take_reaped_tunnel_peer(sid, tunnel_peers, tunnel_quic_peers) else {
                     debug!(session_id = %sid, signal = %reap.signal, "tunnel reap for a session no map holds — already gone");
@@ -3593,13 +3593,7 @@ async fn connect_once(
                             addrs: peer.addrs(),
                             derp_pubkey: None,
                         };
-                        if let Some(displaced) = hold_tunnel_quic_peer(tunnel_quic_peers, sid, peer) {
-                            // Only an R3-reclaimed peer could already sit
-                            // here. One peer per session: closed, so its
-                            // accept task cannot later reap the new one.
-                            warn!(session_id = %sid, "tunnel quic: a peer already held this session — closing the displaced one");
-                            displaced.close();
-                        }
+                        hold_tunnel_quic_peer(tunnel_quic_peers, sid, peer);
                         let _ = outbound_tx.send(ready).await;
                         info!(session_id = %sid, buffered_candidates = candidates.len(), "agent QUIC peer ready; rc:tunnel.quic.ready sent");
                     }
@@ -7306,7 +7300,7 @@ const STRANDED_SWEEP: &str = "connection_ended";
 ///
 /// Such a way out is a path that ended, and a dial follows it: the WebRTC
 /// peers close together and off the loop, and the QUIC peers are parked or
-/// closed as a transient exit does. Before, both maps were locals of
+/// ended as a transient exit does. Before, both maps were locals of
 /// `connect_once`, so a `?` dropped them, and dropping a WebRTC tunnel peer
 /// closes nothing (see [`close_all_tunnel_peers`]).
 async fn close_stranded_tunnel_peers<P: TunnelPeerClose>(
@@ -7405,14 +7399,17 @@ impl ReapedTunnelPeer {
     }
 }
 
-/// #1754 — the reap arm's decision, kept pure so it can be locked by a test:
-/// remove `session_id` from BOTH maps and hand back what was held, or `None`
-/// when neither held it — in which case the arm does nothing at all, and in
-/// particular sends no `rc:tunnel.terminate`. A session lives on one data
-/// plane, but both maps are cleared regardless so a stale entry can never
-/// survive its twin. Removing (not reading) is what makes a second report
-/// for the same session — a peer's own close fires the same handlers — a
-/// no-op rather than a second close and a second terminate.
+/// #1754 — the reap arm's decision, kept apart from the arm so it can be
+/// locked by a test: remove `session_id` from BOTH maps and hand back what was
+/// held, or `None` when neither held it — in which case the arm does nothing
+/// at all, and in particular sends no `rc:tunnel.terminate`. A session lives
+/// on one data plane, but both maps are cleared regardless so a stale entry
+/// can never survive its twin. When both held it, the WebRTC peer is handed
+/// back and the QUIC one is ended here
+/// ([`crate::tunnel::quic_peer::AgentQuicPeer::end`], #4721). Removing (not
+/// reading) is what makes a second report for the same session — a peer's
+/// own close fires the same handlers — a no-op rather than a second close and
+/// a second terminate.
 fn take_reaped_tunnel_peer(
     session_id: bson::oid::ObjectId,
     tunnel_peers: &mut HashMap<bson::oid::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>>,
@@ -7421,7 +7418,12 @@ fn take_reaped_tunnel_peer(
     let webrtc = tunnel_peers.remove(&session_id);
     let quic = tunnel_quic_peers.remove(&session_id);
     match (webrtc, quic) {
-        (Some(peer), _) => Some(ReapedTunnelPeer::WebRtc(peer)),
+        (Some(peer), twin) => {
+            if let Some(twin) = twin {
+                twin.end();
+            }
+            Some(ReapedTunnelPeer::WebRtc(peer))
+        }
         (None, Some(peer)) => Some(ReapedTunnelPeer::Quic(peer)),
         (None, None) => None,
     }
@@ -7429,29 +7431,43 @@ fn take_reaped_tunnel_peer(
 
 /// #4721 — put `peer` in the org loop's map for `session_id`, as each
 /// flavour's ready does (relay, direct, quic-derp-v1) and the R3 reclaim.
-/// The map holds one peer a session; this returns the one it displaced.
+/// The map holds one peer a session, and the same peer held again stays. A
+/// peer that a new one displaces leaves the map ended
+/// ([`crate::tunnel::quic_peer::AgentQuicPeer::end`]), its accept loop
+/// stopped before the end closes anything: that loop reports its end by
+/// session alone, and the session is the new peer's now, so its report
+/// would reap the new peer.
 fn hold_tunnel_quic_peer(
     map: &mut TunnelQuicPeers,
     session_id: bson::oid::ObjectId,
     peer: Arc<crate::tunnel::quic_peer::AgentQuicPeer>,
-) -> Option<Arc<crate::tunnel::quic_peer::AgentQuicPeer>> {
-    map.insert(session_id, peer)
+) {
+    if let Some(displaced) = map.insert(session_id, Arc::clone(&peer))
+        && !Arc::ptr_eq(&displaced, &peer)
+    {
+        warn!(%session_id, "tunnel quic: a peer already held this session — ending the displaced one");
+        displaced.close();
+        displaced.end();
+    }
 }
 
-/// Phase 1d (quic-v1): tear down every QUIC tunnel peer on WS
-/// disconnect. `AgentQuicPeer::close` is synchronous (aborts the
-/// accept task; the quinn endpoint drops with the last `Arc`), so
-/// unlike [`close_all_tunnel_peers`] there's no per-peer `.await`.
-/// Cheap no-op when the map is empty (normal for non-QUIC agents).
+/// Phase 1d (quic-v1): at a control connection's end, take every QUIC
+/// tunnel peer out of the map, then end each
+/// ([`crate::tunnel::quic_peer::AgentQuicPeer::end`], #4721). `end` is
+/// synchronous, so unlike [`close_all_tunnel_peers`] there's no per-peer
+/// `.await`. Cheap no-op when the map is empty (normal for non-QUIC agents).
 async fn close_all_tunnel_quic_peers(tunnel_quic_peers: &mut TunnelQuicPeers) {
     if tunnel_quic_peers.is_empty() {
         return;
     }
-    let count = tunnel_quic_peers.len();
-    for (_, peer) in tunnel_quic_peers.drain() {
-        peer.close();
+    let peers: Vec<_> = tunnel_quic_peers.drain().map(|(_, peer)| peer).collect();
+    for peer in &peers {
+        peer.end();
     }
-    info!(count, "torn down agent QUIC tunnel peers on ws disconnect");
+    info!(
+        count = peers.len(),
+        "torn down agent QUIC tunnel peers on ws disconnect"
+    );
 }
 
 /// Per tenant, the QUIC sessions a terminate or a reap took out of the map
@@ -7609,9 +7625,10 @@ fn end_parked_quic_corpses(map: &mut TunnelQuicPeers) -> usize {
 
 /// On a TRANSIENT control-WS exit (RX deadline, resume-skew, netstate probe,
 /// pong-RTT, read/write/pong error): STASH the QUIC peers so they survive to
-/// the next session (flag on), or close them as today (flag off). TERMINAL
-/// exits — shutdown and `Goodbye` — call [`close_all_tunnel_quic_peers`]
-/// directly instead (a re-registration or a delete must not keep peers).
+/// the next session (flag on), or end them (flag off, #4721). TERMINAL
+/// exits — shutdown, `Goodbye` and a key rotation — call
+/// [`close_all_tunnel_quic_peers`] directly instead (a re-registration or a
+/// delete must not keep peers).
 async fn park_survived_quic_peers(tunnel_quic_peers: &mut TunnelQuicPeers, tenant: &str) {
     park_quic_peers(tunnel_quic_peers, tenant, tunnel_peers_survive_enabled()).await;
 }
