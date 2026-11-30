@@ -769,6 +769,12 @@ pub struct OrgCtx {
     /// inert unless `run_cmd` gave it one ([`Self::with_rekey`]), which root's
     /// daemon on a Mac does for each `[[orgs]]` loop.
     pub rekey: crate::credential_rotation::Rekey,
+    /// FR-155 P3-3 — this loop's key orders: one kept while the entry's
+    /// overlay is off and the host holds live work, and the last one carried
+    /// out ([`crate::key_order`]). Inert unless `run_cmd` passes an `[[orgs]]`
+    /// loop of root's daemon on a Mac its own ([`Self::with_key_orders`]).
+    /// Every clone of the context is the same loop's.
+    pub key_orders: crate::key_order::KeyOrders,
 }
 
 impl OrgCtx {
@@ -788,6 +794,7 @@ impl OrgCtx {
             flat_redial: crate::ws_connect::FlatRedial::from_config(),
             rc_gather: Gather::AllInterfaces,
             rekey: Default::default(),
+            key_orders: crate::key_order::KeyOrders::inert(),
         }
     }
 
@@ -809,6 +816,7 @@ impl OrgCtx {
             flat_redial: crate::ws_connect::FlatRedial::from_config(),
             rc_gather: Gather::AllInterfaces,
             rekey: Default::default(),
+            key_orders: crate::key_order::KeyOrders::inert(),
         }
     }
 
@@ -847,6 +855,13 @@ impl OrgCtx {
     /// daemon's on a Mac; every other loop keeps the inert default).
     pub fn with_rekey(mut self, rekey: crate::credential_rotation::Rekey) -> Self {
         self.rekey = rekey;
+        self
+    }
+
+    /// FR-155 P3-3 — this loop's own key-order handle (`run_cmd` passes one
+    /// to each `[[orgs]]` loop; a test passes its own).
+    pub fn with_key_orders(mut self, key_orders: crate::key_order::KeyOrders) -> Self {
+        self.key_orders = key_orders;
         self
     }
 
@@ -1322,6 +1337,9 @@ pub async fn run(
     let mut tunnel_peers: HashMap<bson::oid::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>> =
         HashMap::new();
     let mut tunnel_quic_peers: TunnelQuicPeers = HashMap::new();
+    // #4719 — what this org parked in R3's stash ends with this loop, however
+    // the loop ends: no connection of it comes back to reclaim it.
+    let _parked = EndParkedQuicPeers(cfg.tenant_id.clone());
     // FR-138 P2a — this org's remote-control sessions, owned here and lent to
     // each connection, so a live one can outlive the socket it was built on.
     // Every return below closes it first.
@@ -1409,6 +1427,9 @@ pub async fn run(
         ctx.renewal,
         ctx.renewal_connected.clone(),
     )));
+    // FR-155 P3-3 — the registry this loop's key orders read live work from:
+    // the daemon's own, as every `busy::now` reads it. Inert handles keep none.
+    ctx.key_orders.bind(rc_sessions.clone());
     // FR-155 P3-2 — what this loop's re-key reads, where it carries one.
     ctx.rekey.bind(crate::credential_rotation::Bound {
         label: ctx.label.clone(),
@@ -1474,9 +1495,12 @@ pub async fn run(
         // ends that connection for the re-key once the look may ask. A permit
         // that step 2 carries follows only a `Rekey` exit, after which
         // `handed` is None, so no permit waits on an attempt with no look.
+        // FR-155 P3-3 (R1) — live work counts what this loop's table holds:
+        // on a one-row Mac the GUI worker's sessions are there, and in no
+        // registry of this process.
         if ctx.rekey.active() && handed.is_none() {
             tokio::select! {
-                () = serving_kept(ctx.rekey.before_connect(), &mut table, &mut side, &mut kill_rx, &mut idle_rx, &indicator) => {},
+                () = serving_kept(ctx.rekey.before_connect(table.len()), &mut table, &mut side, &mut kill_rx, &mut idle_rx, &indicator) => {},
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         table.close_all(ConnExit::Shutdown.label()).await;
@@ -2489,7 +2513,9 @@ async fn connect_once(
     // The tunnel peers' two maps are `run`'s (#4592), empty at this point.
     // R3 — reclaim any QUIC peers stashed by a prior session's TRANSIENT exit
     // (empty unless `tunnel_peers_survive_reattach` is on ⇒ pre-R3 identical).
-    tunnel_quic_peers.extend(reclaim_survived_quic_peers(&cfg.tenant_id));
+    for (sid, peer) in reclaim_survived_quic_peers(&cfg.tenant_id) {
+        hold_tunnel_quic_peer(tunnel_quic_peers, sid, peer);
+    }
     // #1761 — the TURN-relayed QUIC setups this connection has in flight,
     // each on its own task, with the candidates that arrived meanwhile and
     // a cancel flag. Fresh per connection like the maps above: a setup
@@ -2524,6 +2550,9 @@ async fn connect_once(
     let mut sys_sampler = crate::telemetry::SysSampler::new();
     // #3439 — session requests that came before the probe's first answer.
     let mut held = crate::held_requests::HeldRequests::default();
+    // FR-155 P3-3 — the look at a kept key order: first `LOOK_EVERY` after the
+    // connection opens, so the server's delivery at connect is handled first.
+    let mut key_order_look = crate::key_order::look_interval();
 
     // Receive-liveness stamp: refreshed on EVERY inbound frame (the Pongs the
     // server auto-sends for our keepalive Pings count), checked against
@@ -3022,6 +3051,44 @@ async fn connect_once(
                 }
                 watchdog::tick(ctx.pump);
             }
+            // FR-155 P3-3 — a key order kept until the host's live work ends. Each
+            // look hands it to the same arm as an order that arrives now: once no
+            // live work is left it runs on FR-40's path, in FR-40's order, and
+            // while some is it stays kept. Only on a loop whose key orders can wait.
+            _ = key_order_look.tick(), if ctx.key_orders.active() => {
+                let _stage = watchdog::enter(ctx.pump, "key_order.look");
+                if let Some(request_id) = ctx.key_orders.kept() {
+                    handle_server_msg(
+                        ctx,
+                        &cfg.tenant_id,
+                        &mut ws,
+                        ServerMsg::KeyRotate { request_id },
+                        peers,
+                        setups,
+                        tunnel_peers,
+                        tunnel_quic_peers,
+                        &outbound_tx,
+                        tunnel_reap_tx,
+                        &mut pending_quic_setups,
+                        quic_setup_tx,
+                        idle_tx,
+                        encoder_preference,
+                        &indicator,
+                        &consent_broker,
+                        &cfg.forward_acl,
+                        &relay_regions_slot,
+                        &mut derp_ticket,
+                        cfg,
+                        remote_cfg,
+                        delegate.as_ref(),
+                        // Delivered on our own control WS: its replies belong here.
+                        None,
+                        carrier_ready_tx,
+                    )
+                    .await?;
+                }
+                watchdog::tick(ctx.pump);
+            }
             // #3992 — the attached worker said a word after the hello: its caps,
             // the person's floor, or its leaving. FR-157 P1 — or the
             // screen-worker word moved: the channel attached or ended, or the
@@ -3038,10 +3105,11 @@ async fn connect_once(
             // FR-155 P3-2 — step 2 of the re-key: once the loop's entry may ask
             // and the one-row lock is free, this connection ends as at a lost
             // path, and the look before the next one asks. This socket is
-            // closed before the request.
+            // closed before the request. Live work counts what this loop's
+            // table holds (FR-155 P3-3, R1).
             () = &mut rekey_poll, if ctx.rekey.active() => {
                 let _stage = watchdog::enter(ctx.pump, "rekey");
-                if ctx.rekey.reconnect_due().await {
+                if ctx.rekey.reconnect_due(peers.len()).await {
                     info!(
                         org = %ctx.label,
                         "re-key: ending this connection; the look before the next one asks for new credentials (FR-155 P3-2)"
@@ -3468,7 +3536,7 @@ async fn connect_once(
                 // map holds is the ordinary case, not an error — a peer
                 // closed by the terminate arm reports its OWN close (the
                 // DCs' EOF, then `Closed`), and a parked QUIC peer's report
-                // can arrive after the reclaim already dropped it.
+                // can arrive after the reclaim already ended it.
                 let sid = reap.session_id;
                 let Some(held) = take_reaped_tunnel_peer(sid, tunnel_peers, tunnel_quic_peers) else {
                     debug!(session_id = %sid, signal = %reap.signal, "tunnel reap for a session no map holds — already gone");
@@ -3525,13 +3593,7 @@ async fn connect_once(
                             addrs: peer.addrs(),
                             derp_pubkey: None,
                         };
-                        if let Some(displaced) = tunnel_quic_peers.insert(sid, peer) {
-                            // Only an R3-reclaimed peer could already sit
-                            // here. One peer per session: closed, so its
-                            // accept task cannot later reap the new one.
-                            warn!(session_id = %sid, "tunnel quic: a peer already held this session — closing the displaced one");
-                            displaced.close();
-                        }
+                        hold_tunnel_quic_peer(tunnel_quic_peers, sid, peer);
                         let _ = outbound_tx.send(ready).await;
                         info!(session_id = %sid, buffered_candidates = candidates.len(), "agent QUIC peer ready; rc:tunnel.quic.ready sent");
                     }
@@ -4052,6 +4114,207 @@ fn key_rotation_ceiling_ok(tenant_id: &str) -> bool {
     }
     last.insert(tenant_id.to_string(), now);
     true
+}
+
+/// What a key order leaves the connection with ([`key_order`]).
+enum KeyOrderStep {
+    /// The connection stays: the order was refused or failed (each reported),
+    /// kept until the host's live work ends, or answered again.
+    Stays,
+    /// The new key and its epoch are saved and reported: the connection ends,
+    /// and the loop reconnects under them.
+    Rotated {
+        secret_base64: String,
+        key_epoch: u32,
+    },
+}
+
+/// FR-40 — `rc:agent.key_rotate` on THIS org's overlay key: the checks, the
+/// mint, the save and the reports, in that order. The arm runs the teardown
+/// on [`KeyOrderStep::Rotated`].
+///
+/// FR-155 P3-3 — on an active handle ([`crate::key_order`]), an order this
+/// loop carried out last is answered again, and one that finds the entry's
+/// overlay off and live work on the host is kept, with nothing minted, saved
+/// or reported, until the connection's look finds that work ended.
+///
+/// `table_sessions`, `live_work` and `mint` are the seams: the arm passes the
+/// sessions the loop's table holds, FR-156's reading and
+/// [`crate::key_rotation::mint_wg_identity`].
+#[allow(clippy::too_many_arguments)]
+async fn key_order(
+    ctx: &OrgCtx,
+    tenant_id: &str,
+    request_id: &str,
+    agent_cfg: &AgentConfig,
+    remote_cfg: &crate::remote_config::RemoteConfigServices,
+    outbound_tx: &mpsc::Sender<ClientMsg>,
+    table_sessions: usize,
+    live_work: impl FnOnce() -> crate::busy::Busy,
+    mint: impl FnOnce() -> Option<(String, String)>,
+) -> KeyOrderStep {
+    use roomler_ai_remote_control::models::KeyRotationOutcome;
+
+    if agent_cfg.overlay_key_rotation == Some(false) {
+        warn!(
+            %request_id,
+            "rc:agent.key_rotate refused — overlay_key_rotation=false on this device"
+        );
+        report_key_rotated(
+            outbound_tx,
+            request_id,
+            KeyRotationOutcome::Disabled,
+            None,
+            None,
+            agent_cfg.overlay_wg_key_epoch,
+            Some("overlay_key_rotation=false on the device"),
+        );
+        return KeyOrderStep::Stays;
+    }
+    // FR-155 P3-3 — the order this loop carried out last, delivered again: the
+    // same answer, and no second rotation.
+    if let Some(done) = ctx.key_orders.carried(request_id) {
+        info!(
+            org = %ctx.label,
+            %request_id,
+            key_epoch = done.key_epoch,
+            "rc:agent.key_rotate — this order was carried out on this entry; its report is sent again"
+        );
+        report_key_rotated(
+            outbound_tx,
+            request_id,
+            KeyRotationOutcome::Rotated,
+            done.old_public_key.as_deref(),
+            Some(&done.new_public_key),
+            done.key_epoch,
+            None,
+        );
+        return KeyOrderStep::Stays;
+    }
+    // FR-155 P3-3 — kept while the entry's overlay is off and the host holds
+    // live work: carried out by the connection's look when that work ends.
+    // Before the ceiling, which stamps when it passes.
+    if ctx.key_orders.arrived(
+        request_id,
+        agent_cfg.overlay_enabled,
+        table_sessions,
+        live_work,
+    ) == crate::key_order::When::AfterLiveWork
+    {
+        return KeyOrderStep::Stays;
+    }
+    // The device's OWN ceiling. The server has one too, but a bound
+    // that exists only on the ordering side is not a bound.
+    if !key_rotation_ceiling_ok(tenant_id) {
+        warn!(
+            %request_id,
+            "rc:agent.key_rotate refused — a rotation ran less than a minute ago"
+        );
+        report_key_rotated(
+            outbound_tx,
+            request_id,
+            KeyRotationOutcome::RateLimited,
+            None,
+            None,
+            agent_cfg.overlay_wg_key_epoch,
+            Some("rotated less than 60 s ago"),
+        );
+        return KeyOrderStep::Stays;
+    }
+    // A build with no overlay surface has nothing to rotate. The mint
+    // lives in `crate::key_rotation`, which carries the feature split,
+    // so this arm — and `ConnectError::KeyRotated` — compiles the same
+    // in every feature set (see that module's doc for why that is not
+    // merely tidy).
+    let Some((new_secret, new_public)) = mint() else {
+        warn!(
+            %request_id,
+            "rc:agent.key_rotate refused — this build has no overlay surface"
+        );
+        report_key_rotated(
+            outbound_tx,
+            request_id,
+            KeyRotationOutcome::Unsupported,
+            None,
+            None,
+            0,
+            Some("no overlay surface in this build"),
+        );
+        return KeyOrderStep::Stays;
+    };
+    let old_public = agent_cfg
+        .overlay_wg_secret_key
+        .as_deref()
+        .and_then(crate::key_rotation::wg_public_of);
+    // Persist FIRST. If this fails the identity stays and the
+    // device says so: a key that is not written down would be
+    // lost at the next restart, and the device would come back as
+    // the key it just retired.
+    let key_epoch = match remote_cfg
+        .rotate_overlay_key(ctx.is_primary, tenant_id, new_secret.clone())
+        .await
+    {
+        Ok(epoch) => epoch,
+        Err(e) => {
+            warn!(
+                %request_id,
+                error = %e,
+                "rc:agent.key_rotate failed — identity unchanged"
+            );
+            report_key_rotated(
+                outbound_tx,
+                request_id,
+                KeyRotationOutcome::Failed,
+                old_public.as_deref(),
+                None,
+                agent_cfg.overlay_wg_key_epoch,
+                Some(&e),
+            );
+            return KeyOrderStep::Stays;
+        }
+    };
+    info!(
+        org = %ctx.label,
+        %request_id,
+        old_public_key = old_public.as_deref().unwrap_or("-"),
+        new_public_key = %new_public,
+        key_epoch,
+        "rc:agent.key_rotate — new overlay key persisted; reconnecting under it"
+    );
+    // P1c — queue the same report for the NEXT session first
+    // (the copy below rides a socket that is about to close).
+    pending_rotation_reports()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            tenant_id.to_string(),
+            PendingRotationReport {
+                request_id: request_id.to_string(),
+                old_public_key: old_public.clone(),
+                new_public_key: new_public.clone(),
+                key_epoch,
+            },
+        );
+    report_key_rotated(
+        outbound_tx,
+        request_id,
+        KeyRotationOutcome::Rotated,
+        old_public.as_deref(),
+        Some(&new_public),
+        key_epoch,
+        None,
+    );
+    // FR-155 P3-3 — what was just reported, for a later delivery of this order.
+    ctx.key_orders.note_carried(crate::key_order::Carried {
+        request_id: request_id.to_string(),
+        old_public_key: old_public,
+        new_public_key: new_public,
+        key_epoch,
+    });
+    KeyOrderStep::Rotated {
+        secret_base64: new_secret,
+        key_epoch,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5870,7 +6133,7 @@ async fn handle_server_msg(
                             addrs: peer.addrs(),
                             derp_pubkey: peer.derp_pubkey_hex().map(str::to_string),
                         };
-                        tunnel_quic_peers.insert(session_id, Arc::new(peer));
+                        hold_tunnel_quic_peer(tunnel_quic_peers, session_id, Arc::new(peer));
                         let _ = outbound_tx.send(ready).await;
                         info!(%session_id, "agent QUIC-over-DERP peer ready; rc:tunnel.quic.ready sent");
                     }
@@ -5972,7 +6235,7 @@ async fn handle_server_msg(
                         addrs: peer.addrs(),
                         derp_pubkey: None,
                     };
-                    tunnel_quic_peers.insert(session_id, Arc::new(peer));
+                    hold_tunnel_quic_peer(tunnel_quic_peers, session_id, Arc::new(peer));
                     let _ = outbound_tx.send(ready).await;
                     info!(%session_id, "agent QUIC peer ready; rc:tunnel.quic.ready sent");
                 }
@@ -6753,150 +7016,53 @@ async fn handle_server_msg(
         // `rc:agent.update` / `rc:agent.config`, which drive machine-wide
         // state. Every branch reports, refusals included: the operator is
         // looking at a security action "in flight" and each refusal has a
-        // different fix.
+        // different fix. One branch sends no report: FR-155 P3-3's wait
+        // ([`key_order`]), where an `[[orgs]]` loop of root's daemon on a Mac
+        // keeps the order while the entry's overlay is off and the host holds
+        // live work. The order stays on the server's row, delivered and
+        // unanswered, and the connection's look carries it out when that work
+        // ends.
         ServerMsg::KeyRotate { request_id } => {
-            use roomler_ai_remote_control::models::KeyRotationOutcome;
-
-            if agent_cfg.overlay_key_rotation == Some(false) {
-                warn!(
-                    %request_id,
-                    "rc:agent.key_rotate refused — overlay_key_rotation=false on this device"
-                );
-                report_key_rotated(
-                    outbound_tx,
-                    &request_id,
-                    KeyRotationOutcome::Disabled,
-                    None,
-                    None,
-                    agent_cfg.overlay_wg_key_epoch,
-                    Some("overlay_key_rotation=false on the device"),
-                );
-                return Ok(());
-            }
-            // The device's OWN ceiling. The server has one too, but a bound
-            // that exists only on the ordering side is not a bound.
-            if !key_rotation_ceiling_ok(tenant_id) {
-                warn!(
-                    %request_id,
-                    "rc:agent.key_rotate refused — a rotation ran less than a minute ago"
-                );
-                report_key_rotated(
-                    outbound_tx,
-                    &request_id,
-                    KeyRotationOutcome::RateLimited,
-                    None,
-                    None,
-                    agent_cfg.overlay_wg_key_epoch,
-                    Some("rotated less than 60 s ago"),
-                );
-                return Ok(());
-            }
-            // A build with no overlay surface has nothing to rotate. The mint
-            // lives in `crate::key_rotation`, which carries the feature split,
-            // so this arm — and `ConnectError::KeyRotated` — compiles the same
-            // in every feature set (see that module's doc for why that is not
-            // merely tidy).
-            let Some((new_secret, new_public)) = crate::key_rotation::mint_wg_identity() else {
-                warn!(
-                    %request_id,
-                    "rc:agent.key_rotate refused — this build has no overlay surface"
-                );
-                report_key_rotated(
-                    outbound_tx,
-                    &request_id,
-                    KeyRotationOutcome::Unsupported,
-                    None,
-                    None,
-                    0,
-                    Some("no overlay surface in this build"),
-                );
+            let step = key_order(
+                ctx,
+                tenant_id,
+                &request_id,
+                agent_cfg,
+                remote_cfg,
+                outbound_tx,
+                peers.len(),
+                || ctx.key_orders.live_work(),
+                crate::key_rotation::mint_wg_identity,
+            )
+            .await;
+            let KeyOrderStep::Rotated {
+                secret_base64,
+                key_epoch,
+            } = step
+            else {
                 return Ok(());
             };
-            {
-                let old_public = agent_cfg
-                    .overlay_wg_secret_key
-                    .as_deref()
-                    .and_then(crate::key_rotation::wg_public_of);
-                // Persist FIRST. If this fails the identity stays and the
-                // device says so: a key that is not written down would be
-                // lost at the next restart, and the device would come back as
-                // the key it just retired.
-                let key_epoch = match remote_cfg
-                    .rotate_overlay_key(ctx.is_primary, tenant_id, new_secret.clone())
-                    .await
-                {
-                    Ok(epoch) => epoch,
-                    Err(e) => {
-                        warn!(
-                            %request_id,
-                            error = %e,
-                            "rc:agent.key_rotate failed — identity unchanged"
-                        );
-                        report_key_rotated(
-                            outbound_tx,
-                            &request_id,
-                            KeyRotationOutcome::Failed,
-                            old_public.as_deref(),
-                            None,
-                            agent_cfg.overlay_wg_key_epoch,
-                            Some(&e),
-                        );
-                        return Ok(());
-                    }
-                };
-                info!(
-                    org = %ctx.label,
-                    %request_id,
-                    old_public_key = old_public.as_deref().unwrap_or("-"),
-                    new_public_key = %new_public,
-                    key_epoch,
-                    "rc:agent.key_rotate — new overlay key persisted; reconnecting under it"
-                );
-                // P1c — queue the same report for the NEXT session first
-                // (the copy below rides a socket that is about to close).
-                pending_rotation_reports()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        tenant_id.to_string(),
-                        PendingRotationReport {
-                            request_id: request_id.clone(),
-                            old_public_key: old_public.clone(),
-                            new_public_key: new_public.clone(),
-                            key_epoch,
-                        },
-                    );
-                report_key_rotated(
-                    outbound_tx,
-                    &request_id,
-                    KeyRotationOutcome::Rotated,
-                    old_public.as_deref(),
-                    Some(&new_public),
-                    key_epoch,
-                    None,
-                );
-                // Let the report leave on this session before it ends — the
-                // pump drains the outbound queue concurrently. Even if it is
-                // lost, the join under the new key is what the server verifies.
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                // Same teardown as `Goodbye`: the `?`-propagated Err below
-                // would otherwise skip it and leave peers to a 10–30 s
-                // silence-detect instead of a clean close.
-                peers.end_connection(ConnExit::KeyRotated).await;
-                close_all_tunnel_peers(tunnel_peers, ConnExit::KeyRotated).await;
-                close_all_tunnel_quic_peers(tunnel_quic_peers).await;
-                // #4690 — the setups are left to the sweep after this
-                // connection (`run`). This teardown closes every remote-control
-                // peer, kept ones included, so those sessions' setups go there; a
-                // session still waiting for its offer keeps its own, for its
-                // offer under the new key, since the device's standing goes on.
-                // A GUI worker's delegated sessions keep theirs while its side
-                // holds their peers.
-                return Err(ConnectError::KeyRotated {
-                    secret_base64: new_secret,
-                    key_epoch,
-                });
-            }
+            // Let the report leave on this session before it ends — the
+            // pump drains the outbound queue concurrently. Even if it is
+            // lost, the join under the new key is what the server verifies.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // Same teardown as `Goodbye`: the `?`-propagated Err below
+            // would otherwise skip it and leave peers to a 10–30 s
+            // silence-detect instead of a clean close.
+            peers.end_connection(ConnExit::KeyRotated).await;
+            close_all_tunnel_peers(tunnel_peers, ConnExit::KeyRotated).await;
+            close_all_tunnel_quic_peers(tunnel_quic_peers).await;
+            // #4690 — the setups are left to the sweep after this
+            // connection (`run`). This teardown closes every remote-control
+            // peer, kept ones included, so those sessions' setups go there; a
+            // session still waiting for its offer keeps its own, for its
+            // offer under the new key, since the device's standing goes on.
+            // A GUI worker's delegated sessions keep theirs while its side
+            // holds their peers.
+            return Err(ConnectError::KeyRotated {
+                secret_base64,
+                key_epoch,
+            });
         }
 
         // Multi-org — "Add to another organization" from the admin UI: enroll
@@ -7134,7 +7300,7 @@ const STRANDED_SWEEP: &str = "connection_ended";
 ///
 /// Such a way out is a path that ended, and a dial follows it: the WebRTC
 /// peers close together and off the loop, and the QUIC peers are parked or
-/// closed as a transient exit does. Before, both maps were locals of
+/// ended as a transient exit does. Before, both maps were locals of
 /// `connect_once`, so a `?` dropped them, and dropping a WebRTC tunnel peer
 /// closes nothing (see [`close_all_tunnel_peers`]).
 async fn close_stranded_tunnel_peers<P: TunnelPeerClose>(
@@ -7233,14 +7399,17 @@ impl ReapedTunnelPeer {
     }
 }
 
-/// #1754 — the reap arm's decision, kept pure so it can be locked by a test:
-/// remove `session_id` from BOTH maps and hand back what was held, or `None`
-/// when neither held it — in which case the arm does nothing at all, and in
-/// particular sends no `rc:tunnel.terminate`. A session lives on one data
-/// plane, but both maps are cleared regardless so a stale entry can never
-/// survive its twin. Removing (not reading) is what makes a second report
-/// for the same session — a peer's own close fires the same handlers — a
-/// no-op rather than a second close and a second terminate.
+/// #1754 — the reap arm's decision, kept apart from the arm so it can be
+/// locked by a test: remove `session_id` from BOTH maps and hand back what was
+/// held, or `None` when neither held it — in which case the arm does nothing
+/// at all, and in particular sends no `rc:tunnel.terminate`. A session lives
+/// on one data plane, but both maps are cleared regardless so a stale entry
+/// can never survive its twin. When both held it, the WebRTC peer is handed
+/// back and the QUIC one is ended here
+/// ([`crate::tunnel::quic_peer::AgentQuicPeer::end`], #4721). Removing (not
+/// reading) is what makes a second report for the same session — a peer's
+/// own close fires the same handlers — a no-op rather than a second close and
+/// a second terminate.
 fn take_reaped_tunnel_peer(
     session_id: bson::oid::ObjectId,
     tunnel_peers: &mut HashMap<bson::oid::ObjectId, Arc<crate::tunnel::peer::AgentTunnelPeer>>,
@@ -7249,26 +7418,56 @@ fn take_reaped_tunnel_peer(
     let webrtc = tunnel_peers.remove(&session_id);
     let quic = tunnel_quic_peers.remove(&session_id);
     match (webrtc, quic) {
-        (Some(peer), _) => Some(ReapedTunnelPeer::WebRtc(peer)),
+        (Some(peer), twin) => {
+            if let Some(twin) = twin {
+                twin.end();
+            }
+            Some(ReapedTunnelPeer::WebRtc(peer))
+        }
         (None, Some(peer)) => Some(ReapedTunnelPeer::Quic(peer)),
         (None, None) => None,
     }
 }
 
-/// Phase 1d (quic-v1): tear down every QUIC tunnel peer on WS
-/// disconnect. `AgentQuicPeer::close` is synchronous (aborts the
-/// accept task; the quinn endpoint drops with the last `Arc`), so
-/// unlike [`close_all_tunnel_peers`] there's no per-peer `.await`.
-/// Cheap no-op when the map is empty (normal for non-QUIC agents).
+/// #4721 — put `peer` in the org loop's map for `session_id`, as each
+/// flavour's ready does (relay, direct, quic-derp-v1) and the R3 reclaim.
+/// The map holds one peer a session, and the same peer held again stays. A
+/// peer that a new one displaces leaves the map ended
+/// ([`crate::tunnel::quic_peer::AgentQuicPeer::end`]), its accept loop
+/// stopped before the end closes anything: that loop reports its end by
+/// session alone, and the session is the new peer's now, so its report
+/// would reap the new peer.
+fn hold_tunnel_quic_peer(
+    map: &mut TunnelQuicPeers,
+    session_id: bson::oid::ObjectId,
+    peer: Arc<crate::tunnel::quic_peer::AgentQuicPeer>,
+) {
+    if let Some(displaced) = map.insert(session_id, Arc::clone(&peer))
+        && !Arc::ptr_eq(&displaced, &peer)
+    {
+        warn!(%session_id, "tunnel quic: a peer already held this session — ending the displaced one");
+        displaced.close();
+        displaced.end();
+    }
+}
+
+/// Phase 1d (quic-v1): at a control connection's end, take every QUIC
+/// tunnel peer out of the map, then end each
+/// ([`crate::tunnel::quic_peer::AgentQuicPeer::end`], #4721). `end` is
+/// synchronous, so unlike [`close_all_tunnel_peers`] there's no per-peer
+/// `.await`. Cheap no-op when the map is empty (normal for non-QUIC agents).
 async fn close_all_tunnel_quic_peers(tunnel_quic_peers: &mut TunnelQuicPeers) {
     if tunnel_quic_peers.is_empty() {
         return;
     }
-    let count = tunnel_quic_peers.len();
-    for (_, peer) in tunnel_quic_peers.drain() {
-        peer.close();
+    let peers: Vec<_> = tunnel_quic_peers.drain().map(|(_, peer)| peer).collect();
+    for peer in &peers {
+        peer.end();
     }
-    info!(count, "torn down agent QUIC tunnel peers on ws disconnect");
+    info!(
+        count = peers.len(),
+        "torn down agent QUIC tunnel peers on ws disconnect"
+    );
 }
 
 /// Per tenant, the QUIC sessions a terminate or a reap took out of the map
@@ -7354,8 +7553,12 @@ fn reap_quic_peer(
 /// keeps the session from being terminated meanwhile. Gated on
 /// `tunnel_peers_survive_reattach` (default off ⇒ pre-R3 byte-identical).
 /// Size-capped so a long agent outage (client re-opened elsewhere ⇒ orphaned
-/// peers) can't leak sockets without bound; a dropped peer self-closes via
-/// its #602 Drop.
+/// peers) can't leak sockets without bound. #4719 — every way out of the
+/// stash but a reclaim's re-adoption ends the peer
+/// ([`crate::tunnel::quic_peer::AgentQuicPeer::end`]) once the stash's lock is
+/// released: past the cap, displaced by a park for its own session, at a
+/// reclaim that reads the switch off or finds its accept loop ended, and at
+/// the end of its org's loop ([`EndParkedQuicPeers`]).
 /// A control-WS session's live QUIC tunnel peers, keyed by tunnel session id.
 type TunnelQuicPeers = HashMap<bson::oid::ObjectId, Arc<crate::tunnel::quic_peer::AgentQuicPeer>>;
 
@@ -7373,22 +7576,21 @@ fn tunnel_peers_survive_enabled() -> bool {
 }
 
 /// Reclaim the tenant's stashed QUIC peers at the start of a control-WS
-/// session. Empty when the flag is off — pre-R3 behaviour byte-identical.
+/// session. Empty when the flag is off: what an earlier exit parked for the
+/// tenant is then ended (#4719), and a device that never turns R3 on has
+/// parked none.
 fn reclaim_survived_quic_peers(tenant: &str) -> TunnelQuicPeers {
     reclaim_quic_peers(tenant, tunnel_peers_survive_enabled())
 }
 
 /// [`reclaim_survived_quic_peers`], with the R3 gate read by the caller.
 fn reclaim_quic_peers(tenant: &str, survive: bool) -> TunnelQuicPeers {
+    let mut map = take_parked_quic_peers(tenant);
     if !survive {
+        end_quic_peers_out_of_stash(map.into_values(), "r3_off");
         return HashMap::new();
     }
-    let mut map = TUNNEL_QUIC_SURVIVAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(tenant)
-        .unwrap_or_default();
-    drop_parked_quic_corpses(&mut map, tenant);
+    end_parked_quic_corpses(&mut map);
     if !map.is_empty() {
         info!(
             count = map.len(),
@@ -7398,38 +7600,43 @@ fn reclaim_quic_peers(tenant: &str, survive: bool) -> TunnelQuicPeers {
     map
 }
 
-/// #1754 — drop from a reclaimed R3 stash every peer whose one connection
+/// #1754 — take out of a reclaimed R3 stash every peer whose one connection
 /// already ended while it was parked (the client gave up during the
 /// outage). Such a peer is a corpse: re-adopted into the new session's map,
 /// its endpoint socket and, on the relayed flavours, its TURN allocation
 /// would live until a terminate that a client already gone never sends.
-/// Its own report on the reap channel is answered by an empty map. Each is
-/// reaped as the reap arm does ([`reap_quic_peer`]). Returns how many were
-/// dropped.
-fn drop_parked_quic_corpses(map: &mut TunnelQuicPeers, tenant: &str) -> usize {
-    let before = map.len();
+/// Its own report on the reap channel is answered by an empty map. #4719 —
+/// each is ended ([`crate::tunnel::quic_peer::AgentQuicPeer::end`]). Returns
+/// how many were ended.
+fn end_parked_quic_corpses(map: &mut TunnelQuicPeers) -> usize {
+    let mut corpses = Vec::new();
     map.retain(|sid, peer| {
-        if peer.accept_ended() {
-            info!(session_id = %sid, "R3: dropping a parked QUIC tunnel peer whose client left during the reattach (#1754)");
-            reap_quic_peer(tenant, *sid, peer);
-            false
-        } else {
-            true
+        if !peer.accept_ended() {
+            return true;
         }
+        info!(session_id = %sid, "R3: ending a parked QUIC tunnel peer whose client left during the reattach (#1754)");
+        corpses.push(Arc::clone(peer));
+        false
     });
-    before - map.len()
+    let ended = corpses.len();
+    end_quic_peers_out_of_stash(corpses, "accept_ended");
+    ended
 }
 
 /// On a TRANSIENT control-WS exit (RX deadline, resume-skew, netstate probe,
 /// pong-RTT, read/write/pong error): STASH the QUIC peers so they survive to
-/// the next session (flag on), or close them as today (flag off). TERMINAL
-/// exits — shutdown and `Goodbye` — call [`close_all_tunnel_quic_peers`]
-/// directly instead (a re-registration or a delete must not keep peers).
+/// the next session (flag on), or end them (flag off, #4721). TERMINAL
+/// exits — shutdown, `Goodbye` and a key rotation — call
+/// [`close_all_tunnel_quic_peers`] directly instead (a re-registration or a
+/// delete must not keep peers).
 async fn park_survived_quic_peers(tunnel_quic_peers: &mut TunnelQuicPeers, tenant: &str) {
     park_quic_peers(tunnel_quic_peers, tenant, tunnel_peers_survive_enabled()).await;
 }
 
-/// [`park_survived_quic_peers`], with the R3 gate read by the caller.
+/// [`park_survived_quic_peers`], with the R3 gate read by the caller. The
+/// stash holds one peer a session and [`TUNNEL_QUIC_SURVIVAL_CAP`] a tenant:
+/// a peer that a park displaces for its own session, and each one past the
+/// cap, leaves it ended (#4719).
 async fn park_quic_peers(tunnel_quic_peers: &mut TunnelQuicPeers, tenant: &str, survive: bool) {
     if !survive {
         close_all_tunnel_quic_peers(tunnel_quic_peers).await;
@@ -7439,25 +7646,79 @@ async fn park_quic_peers(tunnel_quic_peers: &mut TunnelQuicPeers, tenant: &str, 
         return;
     }
     let count = tunnel_quic_peers.len();
-    let mut stash = TUNNEL_QUIC_SURVIVAL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let slot = stash.entry(tenant.to_string()).or_default();
-    for (sid, peer) in tunnel_quic_peers.drain() {
-        slot.insert(sid, peer);
-    }
-    while slot.len() > TUNNEL_QUIC_SURVIVAL_CAP {
-        let Some(k) = slot.keys().next().cloned() else {
-            break;
-        };
-        slot.remove(&k); // dropped peer self-closes (#602 Drop)
-    }
-    let stashed = slot.len();
-    drop(stash);
+    let mut out = Vec::new();
+    let stashed = {
+        let mut stash = TUNNEL_QUIC_SURVIVAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let slot = stash.entry(tenant.to_string()).or_default();
+        for (sid, peer) in tunnel_quic_peers.drain() {
+            // The same peer parked again stays; another one leaves.
+            if let Some(held) = slot.insert(sid, Arc::clone(&peer))
+                && !Arc::ptr_eq(&held, &peer)
+            {
+                out.push(held);
+            }
+        }
+        while slot.len() > TUNNEL_QUIC_SURVIVAL_CAP {
+            let Some(k) = slot.keys().next().cloned() else {
+                break;
+            };
+            out.extend(slot.remove(&k));
+        }
+        slot.len()
+    };
+    // The stash's lock is released here.
+    end_quic_peers_out_of_stash(out, "park");
     info!(
         count,
         stashed, "R3: parked QUIC tunnel peers to survive the control-WS reattach"
     );
+}
+
+/// #4719 — `tenant`'s slot taken out of R3's stash
+/// ([`TUNNEL_QUIC_SURVIVAL`]), under its lock and for no longer.
+fn take_parked_quic_peers(tenant: &str) -> TunnelQuicPeers {
+    TUNNEL_QUIC_SURVIVAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(tenant)
+        .unwrap_or_default()
+}
+
+/// #4719 — end each peer that leaves R3's stash and is not re-adopted
+/// ([`crate::tunnel::quic_peer::AgentQuicPeer::end`]), with one line that says
+/// how many and which way out. The caller took them out under the stash's
+/// lock and calls this once it is released.
+fn end_quic_peers_out_of_stash(
+    peers: impl IntoIterator<Item = Arc<crate::tunnel::quic_peer::AgentQuicPeer>>,
+    way: &'static str,
+) {
+    let peers: Vec<_> = peers.into_iter().collect();
+    if peers.is_empty() {
+        return;
+    }
+    for peer in &peers {
+        peer.end();
+    }
+    info!(
+        count = peers.len(),
+        way, "R3: ended QUIC tunnel peers that left the stash"
+    );
+}
+
+/// #4719 — what an org's loop (`run`) parked in R3's stash ends with the
+/// loop, however the loop ends: a return, a `?`, or its task dropped. No
+/// connection of it comes back to reclaim it.
+struct EndParkedQuicPeers(String);
+
+impl Drop for EndParkedQuicPeers {
+    fn drop(&mut self) {
+        end_quic_peers_out_of_stash(
+            take_parked_quic_peers(&self.0).into_values(),
+            "org_loop_ended",
+        );
+    }
 }
 
 type Ws =
@@ -9969,8 +10230,8 @@ mod tests {
     }
 
     /// #1754 — the R3 reclaim re-adopts only parked peers whose connection
-    /// is still open; one whose accept task ended while parked is closed and
-    /// dropped instead of living on until a terminate that never comes.
+    /// is still open; one whose accept task ended while parked is ended
+    /// instead of re-adopted (#4719).
     #[tokio::test(flavor = "multi_thread")]
     async fn the_reclaim_drops_a_parked_quic_peer_whose_connection_ended() {
         let (reap_tx, _reap_rx) = mpsc::channel(8);
@@ -9991,11 +10252,7 @@ mod tests {
         assert!(!live.accept_ended(), "the live one has not");
 
         let mut map: TunnelQuicPeers = HashMap::from([(live_sid, live), (dead_sid, dead)]);
-        assert_eq!(
-            drop_parked_quic_corpses(&mut map, &bson::oid::ObjectId::new().to_hex()),
-            1,
-            "one corpse dropped"
-        );
+        assert_eq!(end_parked_quic_corpses(&mut map), 1, "one corpse ended");
         assert!(map.contains_key(&live_sid), "the live peer is re-adopted");
         assert!(!map.contains_key(&dead_sid), "the corpse is not");
         map[&live_sid].close();
@@ -10296,8 +10553,10 @@ mod tests {
         }
     }
 
+    /// A control connection's end keeps the session in service where R3
+    /// parks its peer; with R3 off it ends the session (#4721, `org_map`).
     #[tokio::test(flavor = "multi_thread")]
-    async fn terminates_that_do_not_ask_and_a_control_socket_drop_keep_the_connection_open() {
+    async fn terminates_that_do_not_ask_and_a_drop_that_r3_parks_keep_the_connection_open() {
         for reason in ["server_terminated", "client_shutdown"] {
             for field in [None, Some(false)] {
                 let mut rig = exit_rig(false).await;
@@ -10305,16 +10564,12 @@ mod tests {
                 rig.flow_runs().await;
             }
         }
-        for survive in [false, true] {
-            let mut rig = exit_rig(false).await;
-            park_quic_peers(&mut rig.map, &rig.tenant, survive).await;
-            rig.flow_runs().await;
-            if survive {
-                rig.map = reclaim_quic_peers(&rig.tenant, true);
-                assert!(rig.map.contains_key(&rig.sid), "R3 re-adopts the peer");
-                rig.flow_runs().await;
-            }
-        }
+        let mut rig = exit_rig(false).await;
+        park_quic_peers(&mut rig.map, &rig.tenant, true).await;
+        rig.flow_runs().await;
+        rig.map = reclaim_quic_peers(&rig.tenant, true);
+        assert!(rig.map.contains_key(&rig.sid), "R3 re-adopts the peer");
+        rig.flow_runs().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -11778,6 +12033,505 @@ mod tests {
         assert!(took_about(before.elapsed(), Duration::from_millis(1)));
         assert!(logs.lines_with(TUNNELS_TORN_DOWN).is_empty());
     }
+
+    // ─── #4719: every way out of R3's stash ends the peer ───────────────
+
+    /// #4719 — R3's stash ([`TUNNEL_QUIC_SURVIVAL`]): every way a peer leaves
+    /// it, but a reclaim that re-adopts it, ends the peer
+    /// ([`crate::tunnel::quic_peer::AgentQuicPeer::end`]). A cell reads the end
+    /// on the peer's own link, which only an end stops
+    /// ([`crate::tunnel::quic_peer::SessionLink::ended`]). The stash is the
+    /// process's, so each cell parks for a tenant of its own.
+    mod r3_stash {
+        use super::*;
+        use crate::tunnel::quic_peer::{AgentQuicPeer, SessionLink};
+        use bson::oid::ObjectId;
+
+        /// The sessions the stash holds for `tenant`, or `None` when it holds
+        /// no slot for it.
+        fn stashed(tenant: &str) -> Option<Vec<ObjectId>> {
+            TUNNEL_QUIC_SURVIVAL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(tenant)
+                .map(|slot| slot.keys().copied().collect())
+        }
+
+        /// The peer the stash holds for `tenant`'s session `sid`.
+        fn stashed_peer(tenant: &str, sid: ObjectId) -> Option<Arc<AgentQuicPeer>> {
+            TUNNEL_QUIC_SURVIVAL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(tenant)
+                .and_then(|slot| slot.get(&sid))
+                .cloned()
+        }
+
+        /// A peer on loopback for a session of its own, and its link.
+        fn peer_and_link(
+            reap_tx: &crate::tunnel::reap::ReapSender,
+        ) -> (ObjectId, Arc<AgentQuicPeer>, SessionLink) {
+            let sid = ObjectId::new();
+            let peer = quic_peer_for(sid, reap_tx);
+            let link = peer.link();
+            (sid, peer, link)
+        }
+
+        /// What the stash still holds for `tenant` ends with the cell.
+        fn end_stashed(tenant: &str) {
+            for peer in reclaim_quic_peers(tenant, true).into_values() {
+                peer.end();
+            }
+        }
+
+        /// Parked past the cap: the stash keeps the cap's worth, and each peer
+        /// it does not keep is ended.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_peer_evicted_past_the_cap_is_ended() {
+            let tenant = ObjectId::new().to_hex();
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let mut map = TunnelQuicPeers::new();
+            let mut links = HashMap::new();
+            for _ in 0..TUNNEL_QUIC_SURVIVAL_CAP + 2 {
+                let (sid, peer, link) = peer_and_link(&reap_tx);
+                map.insert(sid, peer);
+                links.insert(sid, link);
+            }
+            park_quic_peers(&mut map, &tenant, true).await;
+            let kept = stashed(&tenant).expect("the stash holds the tenant's slot");
+            assert_eq!(kept.len(), TUNNEL_QUIC_SURVIVAL_CAP, "the cap holds");
+            let evicted: Vec<&ObjectId> = links.keys().filter(|s| !kept.contains(s)).collect();
+            assert_eq!(evicted.len(), 2, "two went past the cap");
+            for sid in evicted {
+                assert!(links[sid].ended(), "a peer evicted past the cap is ended");
+            }
+            for sid in &kept {
+                assert!(!links[sid].ended(), "a peer the stash keeps is not");
+            }
+            end_stashed(&tenant);
+        }
+
+        /// Two parks with no reclaim between them, each with a peer for the
+        /// same session: the stash holds one peer a session, and the one a
+        /// park displaced is ended.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_peer_a_park_displaces_for_its_own_session_is_ended() {
+            let tenant = ObjectId::new().to_hex();
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let (sid, first, first_link) = peer_and_link(&reap_tx);
+            park_quic_peers(&mut HashMap::from([(sid, first)]), &tenant, true).await;
+            let second = quic_peer_for(sid, &reap_tx);
+            let second_link = second.link();
+            park_quic_peers(&mut HashMap::from([(sid, second)]), &tenant, true).await;
+            assert!(
+                first_link.ended(),
+                "the peer a park displaced for its own session is ended"
+            );
+            assert!(!second_link.ended(), "the one the stash holds now is not");
+            end_stashed(&tenant);
+        }
+
+        /// The same peer parked twice stays the one the stash holds for its
+        /// session: it does not leave the stash, and it is not ended.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_peer_parked_again_is_not_ended() {
+            let tenant = ObjectId::new().to_hex();
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let (sid, peer, link) = peer_and_link(&reap_tx);
+            park_quic_peers(
+                &mut HashMap::from([(sid, Arc::clone(&peer))]),
+                &tenant,
+                true,
+            )
+            .await;
+            park_quic_peers(&mut HashMap::from([(sid, peer)]), &tenant, true).await;
+            assert!(!link.ended(), "a peer parked again is not ended");
+            assert_eq!(
+                stashed(&tenant),
+                Some(vec![sid]),
+                "and the stash still holds it"
+            );
+            end_stashed(&tenant);
+        }
+
+        /// A reclaim that reads R3's switch off re-adopts nothing, and what the
+        /// stash held for the tenant leaves it ended.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_reclaim_that_reads_r3_off_ends_what_the_stash_held() {
+            let tenant = ObjectId::new().to_hex();
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let (sid, peer, link) = peer_and_link(&reap_tx);
+            park_quic_peers(&mut HashMap::from([(sid, peer)]), &tenant, true).await;
+            assert!(
+                reclaim_quic_peers(&tenant, false).is_empty(),
+                "with R3 off nothing is re-adopted"
+            );
+            assert!(
+                link.ended(),
+                "a peer the stash held is ended at a reclaim that reads R3 off"
+            );
+            assert_eq!(
+                stashed(&tenant),
+                None,
+                "and the stash keeps nothing for the tenant"
+            );
+        }
+
+        /// A device that never turns R3 on: its park puts nothing in the
+        /// stash, and its reclaim and the end of its org's loop find nothing
+        /// there and say nothing of R3.
+        #[tokio::test]
+        async fn with_r3_never_on_the_stash_holds_and_ends_nothing() {
+            let logs = Logged::start();
+            let tenant = ObjectId::new().to_hex();
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let sid = ObjectId::new();
+            let mut peers = HashMap::from([(sid, quic_peer_for(sid, &reap_tx))]);
+            park_quic_peers(&mut peers, &tenant, false).await;
+            assert_eq!(stashed(&tenant), None, "nothing is parked");
+            assert!(
+                reclaim_quic_peers(&tenant, false).is_empty(),
+                "nothing is reclaimed"
+            );
+            drop(EndParkedQuicPeers(tenant));
+            let said = logs.lines_with("R3:");
+            assert!(said.is_empty(), "nothing of R3 is said: {said:?}");
+        }
+
+        /// A parked peer whose accept loop ended is not re-adopted at the
+        /// reclaim, and it leaves the stash ended: one whose client closed the
+        /// connection, and one whose accept loop the cell stops by hand.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_parked_peer_whose_accept_loop_ended_leaves_the_stash_ended() {
+            for client_closed in [true, false] {
+                let mut rig = exit_rig(false).await;
+                let link = rig.map[&rig.sid].link();
+                park_quic_peers(&mut rig.map, &rig.tenant, true).await;
+                let parked = stashed_peer(&rig.tenant, rig.sid).expect("the stash holds the peer");
+                if client_closed {
+                    rig.conn.close(0u32.into(), b"done");
+                } else {
+                    parked.close();
+                }
+                tokio::time::timeout(EXIT_WITHIN, async {
+                    while !parked.accept_ended() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("its accept loop ends");
+                drop(parked);
+                rig.map = reclaim_quic_peers(&rig.tenant, true);
+                assert!(
+                    rig.map.is_empty(),
+                    "a peer whose accept loop ended is not re-adopted"
+                );
+                assert!(
+                    link.ended(),
+                    "it leaves the stash ended (client closed: {client_closed})"
+                );
+                if !client_closed {
+                    rig.closed_by_session_end().await;
+                }
+            }
+        }
+
+        /// An org loop that ends: no connection of it comes back for what its
+        /// tenant parked. This loop's stop is given before it starts, so it
+        /// ends at its first look and dials nothing.
+        #[test]
+        fn an_org_loop_that_ends_ends_what_its_tenant_parked() {
+            let probe = crate::encode::caps::loop_fixture();
+            probe.block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let mut cfg = crate::config::test_fixture();
+                cfg.tenant_id = ObjectId::new().to_hex();
+                let tenant = cfg.tenant_id.clone();
+                let (reap_tx, _reap_rx) = mpsc::channel(8);
+                let (sid, peer, link) = peer_and_link(&reap_tx);
+                park_quic_peers(&mut HashMap::from([(sid, peer)]), &tenant, true).await;
+                assert_eq!(stashed(&tenant), Some(vec![sid]), "parked for the tenant");
+                let (_stop, stopped) = tokio::sync::watch::channel(true);
+                let (view_tx, _view) = tokio::sync::watch::channel(OverlayView::default());
+                let ended = tokio::time::timeout(
+                    EXIT_WITHIN,
+                    crate::signaling::run(
+                        OrgCtx::secondary("r3", crate::token_slot::TokenSlot::new("tok")),
+                        crate::delegate::Delegation::Off,
+                        cfg,
+                        crate::encode::EncoderPreference::Software,
+                        stopped,
+                        Arc::new(AtomicBool::new(false)),
+                        view_tx,
+                        Default::default(),
+                        crate::consent::ConsentBroker::new(
+                            crate::consent::Mode::AutoGrant,
+                            dir.path().join("consent"),
+                        )
+                        .unwrap(),
+                        crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                        crate::remote_config::RemoteConfigServices::new(
+                            dir.path().join("config.toml"),
+                            Arc::new(tokio::sync::Mutex::new(())),
+                            false,
+                            false,
+                        ),
+                        crate::rc_sessions::RcSessionRegistry::new(),
+                    ),
+                )
+                .await;
+                assert!(
+                    matches!(ended, Ok(Ok(()))),
+                    "the loop ends at its first look: {ended:?}"
+                );
+                assert!(
+                    link.ended(),
+                    "an org loop that ends ends what its tenant parked"
+                );
+                assert_eq!(
+                    stashed(&tenant),
+                    None,
+                    "and the stash keeps nothing for the tenant"
+                );
+            });
+        }
+    }
+
+    // ─── #4721: every way out of the org loop's map ends the peer ───────
+
+    /// #4721 — the org loop's map of QUIC tunnel peers (`tunnel_quic_peers`,
+    /// owned by `run`): every way a peer leaves it ends the peer
+    /// ([`crate::tunnel::quic_peer::AgentQuicPeer::end`]). A cell reads the end
+    /// on the peer's own link, which only an end stops
+    /// ([`crate::tunnel::quic_peer::SessionLink::ended`]).
+    mod org_map {
+        use super::*;
+        use crate::tunnel::quic_peer::{AgentQuicPeer, SessionLink};
+        use bson::oid::ObjectId;
+
+        /// This file's code above its tests, without whitespace.
+        fn code() -> String {
+            include_str!("signaling.rs")
+                .split("\nmod tests {")
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .collect()
+        }
+
+        /// `n` peers on loopback, each for a session of its own, held as the
+        /// org loop holds them, and their links.
+        fn held_peers(
+            n: usize,
+            reap_tx: &crate::tunnel::reap::ReapSender,
+        ) -> (TunnelQuicPeers, Vec<SessionLink>) {
+            let mut map = TunnelQuicPeers::new();
+            let mut links = Vec::new();
+            for _ in 0..n {
+                let sid = ObjectId::new();
+                let peer = quic_peer_for(sid, reap_tx);
+                links.push(peer.link());
+                map.insert(sid, peer);
+            }
+            (map, links)
+        }
+
+        /// A peer for `sid` on loopback, as the ready of `flavour` builds it:
+        /// on a socket of its own, over a relay conn, or over DERP's conn.
+        async fn peer_of(
+            flavour: &str,
+            sid: ObjectId,
+            reap_tx: &crate::tunnel::reap::ReapSender,
+        ) -> Arc<AgentQuicPeer> {
+            if flavour == "direct" {
+                return quic_peer_for(sid, reap_tx);
+            }
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let conn: Arc<dyn relay::RelayConn> = Arc::new(relay::UdpRelayConn(sock));
+            let peer = if flavour == "relay" {
+                AgentQuicPeer::setup_over_relay(sid, "tok".into(), conn, reap_tx.clone())
+            } else {
+                AgentQuicPeer::setup_over_derp(
+                    sid,
+                    "tok".into(),
+                    conn,
+                    "00".repeat(32),
+                    reap_tx.clone(),
+                )
+            };
+            Arc::new(peer.expect("a peer on loopback"))
+        }
+
+        /// A shutdown, a goodbye and a key rotation each take the peers out
+        /// of the map with its sweep ([`close_all_tunnel_quic_peers`]), and
+        /// the sweep ends every peer it takes.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_shutdown_a_goodbye_and_a_key_rotation_end_every_peer() {
+            let code = code();
+            for (exit, teardown, until) in [
+                (
+                    "a shutdown",
+                    "peers.end_connection(ConnExit::Shutdown).await;",
+                    "returnOk(());",
+                ),
+                (
+                    "a goodbye",
+                    "peers.end_connection(ConnExit::Goodbye).await;",
+                    "returnmatchreason{",
+                ),
+                (
+                    "a key rotation",
+                    "peers.end_connection(ConnExit::KeyRotated).await;",
+                    "returnErr(ConnectError::KeyRotated{",
+                ),
+            ] {
+                let arm = code
+                    .split(teardown)
+                    .nth(1)
+                    .unwrap_or_else(|| panic!("{exit}: its teardown"))
+                    .split(until)
+                    .next()
+                    .unwrap();
+                assert!(
+                    arm.contains("close_all_tunnel_quic_peers(tunnel_quic_peers).await;"),
+                    "{exit} sweeps the map"
+                );
+            }
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let (mut map, links) = held_peers(3, &reap_tx);
+            close_all_tunnel_quic_peers(&mut map).await;
+            assert!(map.is_empty(), "the sweep takes every peer");
+            for link in &links {
+                assert!(link.ended(), "a peer the sweep takes is ended");
+            }
+        }
+
+        /// A control connection's end with R3's switch off, its default (a
+        /// transient exit, a sleep, a hand-over, and a connection that ended
+        /// without its exit arm, each through the park): the peer leaves the
+        /// map ended, R3's stash keeps nothing, and the session in service
+        /// ends as a terminate that asks to close ends it.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_control_connection_end_with_r3_off_ends_its_peers() {
+            let mut rig = exit_rig(false).await;
+            let link = rig.map[&rig.sid].link();
+            park_quic_peers(&mut rig.map, &rig.tenant, false).await;
+            assert!(rig.map.is_empty(), "the park takes every peer");
+            assert!(link.ended(), "a peer the park takes with R3 off is ended");
+            assert!(
+                TUNNEL_QUIC_SURVIVAL
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&rig.tenant)
+                    .is_none(),
+                "R3's stash keeps nothing"
+            );
+            rig.closed_by_session_end().await;
+        }
+
+        /// A new ready for a session the map holds, on each flavour: the map
+        /// holds one peer a session, and the one the new peer displaced is
+        /// ended. Each flavour's ready and the R3 reclaim put their peers in
+        /// the map this way ([`hold_tunnel_quic_peer`]), and nothing else puts
+        /// one there.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_peer_a_new_ready_displaces_is_ended_on_each_flavour() {
+            let code = code();
+            assert_eq!(
+                code.matches("hold_tunnel_quic_peer(tunnel_quic_peers,")
+                    .count(),
+                4,
+                "three readies and the reclaim hold their peers"
+            );
+            for put in ["tunnel_quic_peers.insert(", "tunnel_quic_peers.extend("] {
+                assert!(
+                    !code.contains(put),
+                    "nothing else puts a peer in the map: {put}"
+                );
+            }
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            for flavour in ["direct", "relay", "quic-derp-v1"] {
+                let sid = ObjectId::new();
+                let mut map = TunnelQuicPeers::new();
+                let first = peer_of(flavour, sid, &reap_tx).await;
+                let first_link = first.link();
+                hold_tunnel_quic_peer(&mut map, sid, first);
+                let second = peer_of(flavour, sid, &reap_tx).await;
+                let second_link = second.link();
+                hold_tunnel_quic_peer(&mut map, sid, second);
+                assert!(
+                    first_link.ended(),
+                    "{flavour}: the peer a new ready displaced is ended"
+                );
+                assert!(!second_link.ended(), "{flavour}: the one held now is not");
+                close_all_tunnel_quic_peers(&mut map).await;
+            }
+        }
+
+        /// The same peer held again stays the one the map holds for its
+        /// session, and it is not ended.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_peer_held_again_is_not_ended() {
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let sid = ObjectId::new();
+            let peer = quic_peer_for(sid, &reap_tx);
+            let link = peer.link();
+            let mut map = TunnelQuicPeers::new();
+            hold_tunnel_quic_peer(&mut map, sid, Arc::clone(&peer));
+            hold_tunnel_quic_peer(&mut map, sid, peer);
+            assert!(!link.ended(), "a peer held again is not ended");
+            assert_eq!(map.len(), 1, "and the map still holds it");
+            close_all_tunnel_quic_peers(&mut map).await;
+        }
+
+        /// A reaped session that both data planes' maps held: the reap takes
+        /// it out of both and hands back the WebRTC peer, and the QUIC peer
+        /// held beside it is ended.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_reaped_session_both_maps_held_ends_its_quic_peer() {
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let sid = ObjectId::new();
+            let offerer = tunnel_core::transport::webrtc_dc::TunnelPeer::new_with(
+                vec![],
+                Gather::LoopbackOnly,
+            )
+            .await
+            .unwrap();
+            let offer = offerer.create_offer().await.unwrap();
+            let (outbound_tx, _outbound_rx) = mpsc::channel(64);
+            let (webrtc, _answer) = crate::tunnel::peer::AgentTunnelPeer::accept_offer(
+                sid,
+                &offer.sdp,
+                vec![],
+                outbound_tx,
+                reap_tx.clone(),
+                Gather::LoopbackOnly,
+            )
+            .await
+            .unwrap();
+            let quic = quic_peer_for(sid, &reap_tx);
+            let link = quic.link();
+            let mut tunnel_peers = HashMap::from([(sid, Arc::new(webrtc))]);
+            let mut quic_peers = TunnelQuicPeers::from([(sid, quic)]);
+            let held = take_reaped_tunnel_peer(sid, &mut tunnel_peers, &mut quic_peers)
+                .expect("the held session is taken");
+            assert_eq!(
+                held.transport(),
+                "webrtc-dc",
+                "the WebRTC peer is handed back"
+            );
+            assert!(
+                tunnel_peers.is_empty() && quic_peers.is_empty(),
+                "taken out of both maps"
+            );
+            let ended = link.ended();
+            if let ReapedTunnelPeer::WebRtc(peer) = held {
+                peer.close().await;
+            }
+            offerer.close().await;
+            assert!(ended, "the QUIC peer held beside it is ended");
+        }
+    }
 }
 
 /// #3857 — FR-93 P6f's notification for an RC prompt, off the WS loop, with
@@ -13164,5 +13918,621 @@ mod last_look_tests {
             "{ready:?}"
         );
         assert!(answers(&ready));
+    }
+}
+
+#[cfg(test)]
+mod key_order_tests {
+    //! FR-155 P3-3 — a key order on an `[[orgs]]` entry whose overlay is off
+    //! waits while the host holds live work, and is carried out when that
+    //! work ends (`docs/fr/FR-155-one-row-new-credentials.md`, M18 and M43 to
+    //! M48). On fakes: a config in a temp folder, the server as a channel, the
+    //! mint and the live work handed in.
+    use super::*;
+    use crate::busy::Busy;
+    use crate::credential_rotation::testing::each_kind_of_live_work;
+    use crate::key_order::KeyOrders;
+    use roomler_ai_remote_control::models::KeyRotationOutcome;
+
+    /// Each entry's epoch before any order.
+    const EPOCH: u32 = 7;
+
+    /// An active handle: an `[[orgs]]` loop of root's daemon on a Mac, with
+    /// the switch on.
+    fn active() -> KeyOrders {
+        KeyOrders::for_orgs_entry(true, true)
+    }
+
+    fn secret_for(request_id: &str) -> String {
+        format!("NEW-{request_id}")
+    }
+
+    fn public_for(request_id: &str) -> String {
+        format!("PUB-{request_id}")
+    }
+
+    fn old_secret(tenant: &str) -> String {
+        format!("OLD-{tenant}")
+    }
+
+    /// The server's end of one control connection.
+    fn connection() -> (mpsc::Sender<ClientMsg>, mpsc::Receiver<ClientMsg>) {
+        mpsc::channel(16)
+    }
+
+    /// One key-rotation report, as the device sent it.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Sent {
+        request_id: String,
+        outcome: KeyRotationOutcome,
+        old_public_key: Option<String>,
+        new_public_key: Option<String>,
+        key_epoch: u32,
+    }
+
+    /// The report of `request_id` carried out on `tenant`'s entry.
+    fn rotated_report(tenant: &str, request_id: &str) -> Sent {
+        Sent {
+            request_id: request_id.to_string(),
+            outcome: KeyRotationOutcome::Rotated,
+            old_public_key: crate::key_rotation::wg_public_of(&old_secret(tenant)),
+            new_public_key: Some(public_for(request_id)),
+            key_epoch: EPOCH + 1,
+        }
+    }
+
+    /// Every key-rotation report sent on this connection so far.
+    fn reports(rx: &mut mpsc::Receiver<ClientMsg>) -> Vec<Sent> {
+        let mut sent = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let ClientMsg::KeyRotated {
+                request_id,
+                outcome,
+                old_public_key,
+                new_public_key,
+                key_epoch,
+                ..
+            } = msg
+            {
+                sent.push(Sent {
+                    request_id,
+                    outcome,
+                    old_public_key,
+                    new_public_key,
+                    key_epoch,
+                });
+            }
+        }
+        sent
+    }
+
+    /// The key and epoch the step ends the connection under, if it does.
+    fn rotated(step: &KeyOrderStep) -> Option<(String, u32)> {
+        match step {
+            KeyOrderStep::Rotated {
+                secret_base64,
+                key_epoch,
+            } => Some((secret_base64.clone(), *key_epoch)),
+            KeyOrderStep::Stays => None,
+        }
+    }
+
+    /// A config with one `[[orgs]]` entry per tenant, in its own temp folder.
+    struct Rig {
+        dir: std::path::PathBuf,
+        path: std::path::PathBuf,
+        base: AgentConfig,
+        remote_cfg: crate::remote_config::RemoteConfigServices,
+    }
+
+    impl Rig {
+        /// `entries`: each tenant id, and whether its overlay is on.
+        fn new(cell: &str, entries: &[(&str, bool)]) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("fr155-p3-3-{cell}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("config.toml");
+            let mut base = crate::config::test_fixture();
+            for (i, (tenant, overlay_on)) in entries.iter().enumerate() {
+                base.orgs.push(crate::config::OrgEntry {
+                    label: format!("org-{i}"),
+                    server_url: base.server_url.clone(),
+                    ws_url: None,
+                    agent_token: format!("tok-{tenant}"),
+                    agent_id: format!("aid-{tenant}"),
+                    tenant_id: tenant.to_string(),
+                    enabled: true,
+                    overlay_mode: if *overlay_on {
+                        crate::config::OrgOverlayMode::Netstack
+                    } else {
+                        crate::config::OrgOverlayMode::Off
+                    },
+                    overlay_wg_secret_key: Some(old_secret(tenant)),
+                    overlay_wg_key_epoch: EPOCH,
+                    overlay_advertised_routes: Vec::new(),
+                    overlay_exit_node_enabled: false,
+                    advertise_routes: Vec::new(),
+                    netstack_socks_port: overlay_on.then_some(21080 + i as u16),
+                });
+            }
+            crate::config::save(&path, &base).unwrap();
+            let remote_cfg = crate::remote_config::RemoteConfigServices::new(
+                path.clone(),
+                Arc::new(tokio::sync::Mutex::new(())),
+                false,
+                true,
+            );
+            Self {
+                dir,
+                path,
+                base,
+                remote_cfg,
+            }
+        }
+
+        fn entry(&self, tenant: &str) -> &crate::config::OrgEntry {
+            self.base
+                .orgs
+                .iter()
+                .find(|o| o.tenant_id == tenant)
+                .unwrap()
+        }
+
+        /// The entry's config, as its loop holds it.
+        fn agent_cfg(&self, tenant: &str) -> AgentConfig {
+            self.base.for_org(self.entry(tenant))
+        }
+
+        /// The entry's loop context, with `key_orders` as its handle.
+        fn ctx(&self, tenant: &str, key_orders: KeyOrders) -> OrgCtx {
+            let org = self.entry(tenant);
+            OrgCtx::secondary(
+                &org.label,
+                crate::token_slot::TokenSlot::new(org.agent_token.clone()),
+            )
+            .with_key_orders(key_orders)
+        }
+
+        /// The entry's key and epoch, as the file holds them.
+        fn saved(&self, tenant: &str) -> (Option<String>, u32) {
+            let back = crate::config::load(&self.path).unwrap();
+            let org = back.orgs.iter().find(|o| o.tenant_id == tenant).unwrap();
+            (org.overlay_wg_secret_key.clone(), org.overlay_wg_key_epoch)
+        }
+
+        /// One key order to the entry's loop, with `live_work` on the host.
+        async fn order(
+            &self,
+            ctx: &OrgCtx,
+            tenant: &str,
+            request_id: &str,
+            live_work: Busy,
+            outbound: &mpsc::Sender<ClientMsg>,
+        ) -> KeyOrderStep {
+            let cfg = self.agent_cfg(tenant);
+            key_order(
+                ctx,
+                tenant,
+                request_id,
+                &cfg,
+                &self.remote_cfg,
+                outbound,
+                0,
+                || live_work,
+                || Some((secret_for(request_id), public_for(request_id))),
+            )
+            .await
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// M18 (P3-3) — a key order that finds live work, while the entry's
+    /// overlay is off, is carried out when that work ends; with the overlay
+    /// on, at once.
+    #[tokio::test]
+    async fn a_rekey_waits_while_the_entry_holds_a_session() {
+        let kinds = each_kind_of_live_work();
+        let tenants: Vec<String> = (0..kinds.len())
+            .map(|i| format!("ko-m18-off-{i}"))
+            .collect();
+        let mut entries: Vec<(&str, bool)> = tenants.iter().map(|t| (t.as_str(), false)).collect();
+        entries.push(("ko-m18-on", true));
+        let rig = Rig::new("m18", &entries);
+
+        for (tenant, live) in tenants.iter().zip(kinds) {
+            assert!(!rig.agent_cfg(tenant).overlay_enabled, "the overlay is off");
+            let ctx = rig.ctx(tenant, active());
+            let (tx, mut rx) = connection();
+            let id = format!("{tenant}-order");
+
+            let step = rig.order(&ctx, tenant, &id, live, &tx).await;
+            assert_eq!(reports(&mut rx), Vec::new(), "{live}: nothing is sent");
+            assert_eq!(rotated(&step), None, "{live}: the connection stays");
+            assert_eq!(
+                rig.saved(tenant),
+                (Some(old_secret(tenant)), EPOCH),
+                "{live}: nothing is saved"
+            );
+            assert_eq!(
+                ctx.key_orders.kept().as_deref(),
+                Some(id.as_str()),
+                "{live}: the order is kept"
+            );
+
+            // The connection's look, once that work has ended.
+            let step = rig.order(&ctx, tenant, &id, Busy::IDLE, &tx).await;
+            assert_eq!(
+                rotated(&step),
+                Some((secret_for(&id), EPOCH + 1)),
+                "{live}: carried out when the work ends"
+            );
+            assert_eq!(rig.saved(tenant), (Some(secret_for(&id)), EPOCH + 1));
+            assert_eq!(reports(&mut rx), vec![rotated_report(tenant, &id)]);
+            assert_eq!(
+                ctx.key_orders.kept(),
+                None,
+                "{live}: nothing is kept after it"
+            );
+        }
+
+        // The overlay on: at once, under live work.
+        let tenant = "ko-m18-on";
+        assert!(rig.agent_cfg(tenant).overlay_enabled, "the overlay is on");
+        let ctx = rig.ctx(tenant, active());
+        let (tx, mut rx) = connection();
+        let id = "ko-m18-on-order";
+        let live = Busy {
+            rc_sessions: 1,
+            ..Busy::IDLE
+        };
+        let step = rig.order(&ctx, tenant, id, live, &tx).await;
+        assert_eq!(rotated(&step), Some((secret_for(id), EPOCH + 1)), "at once");
+        assert_eq!(reports(&mut rx), vec![rotated_report(tenant, id)]);
+        assert_eq!(ctx.key_orders.kept(), None);
+    }
+
+    /// M43 — with `ROOMLERD_CREDENTIAL_ROTATION=0`, and on every loop whose
+    /// handle is inert (the primary, every other daemon), a key order runs at
+    /// once, as FR-40 runs it; the same order on an active handle waits.
+    #[tokio::test]
+    async fn a_key_order_runs_at_once_with_the_switch_off() {
+        let live = Busy {
+            ssh_connections: 1,
+            ..Busy::IDLE
+        };
+        let rig = Rig::new(
+            "m43",
+            &[
+                ("ko-m43-switch-off", false),
+                ("ko-m43-inert", false),
+                ("ko-m43-switch-on", false),
+            ],
+        );
+        for (tenant, handle) in [
+            ("ko-m43-switch-off", KeyOrders::for_orgs_entry(true, false)),
+            ("ko-m43-inert", KeyOrders::inert()),
+        ] {
+            let ctx = rig.ctx(tenant, handle);
+            let (tx, mut rx) = connection();
+            let id = format!("{tenant}-order");
+            let step = rig.order(&ctx, tenant, &id, live, &tx).await;
+            assert_eq!(
+                rotated(&step),
+                Some((secret_for(&id), EPOCH + 1)),
+                "{tenant}: at once"
+            );
+            assert_eq!(reports(&mut rx), vec![rotated_report(tenant, &id)]);
+            assert_eq!(rig.saved(tenant), (Some(secret_for(&id)), EPOCH + 1));
+            assert_eq!(ctx.key_orders.kept(), None);
+        }
+
+        let tenant = "ko-m43-switch-on";
+        let ctx = rig.ctx(tenant, active());
+        let (tx, mut rx) = connection();
+        let step = rig
+            .order(&ctx, tenant, "ko-m43-switch-on-order", live, &tx)
+            .await;
+        assert_eq!(rotated(&step), None, "the switch on: it waits");
+        assert_eq!(reports(&mut rx), Vec::new());
+    }
+
+    /// M44 — a kept key order keeps FR-40's order when it is carried out: its
+    /// key and epoch are on disk when its report is read. A kept order whose
+    /// save fails reports `failed` with no key, saves nothing, and is neither
+    /// kept nor answered again.
+    #[tokio::test]
+    async fn a_kept_key_order_is_saved_before_it_is_reported() {
+        let rig = Rig::new("m44", &[("ko-m44", false)]);
+        let tenant = "ko-m44";
+        let live = Busy {
+            tunnel_flows: 1,
+            ..Busy::IDLE
+        };
+        let ctx = rig.ctx(tenant, active());
+        let (tx, mut rx) = connection();
+        let id = "ko-m44-order";
+        rig.order(&ctx, tenant, id, live, &tx).await;
+        assert_eq!(reports(&mut rx), Vec::new());
+        assert_eq!(ctx.key_orders.kept().as_deref(), Some(id), "kept");
+
+        // Carried out. The server reads the file the moment the report reaches
+        // it; the test runs on one thread, so that read runs at the step's
+        // first await after the report is sent.
+        let (spy_tx, mut spy_rx) = mpsc::channel::<ClientMsg>(16);
+        let path = rig.path.clone();
+        let reader = tokio::spawn(async move {
+            let msg = spy_rx.recv().await;
+            let back = crate::config::load(&path).unwrap();
+            let on_disk = (
+                back.orgs[0].overlay_wg_secret_key.clone(),
+                back.orgs[0].overlay_wg_key_epoch,
+            );
+            (msg, on_disk)
+        });
+        let step = rig.order(&ctx, tenant, id, Busy::IDLE, &spy_tx).await;
+        assert_eq!(rotated(&step), Some((secret_for(id), EPOCH + 1)));
+        let (msg, on_disk) = reader.await.unwrap();
+        assert!(
+            matches!(
+                msg,
+                Some(ClientMsg::KeyRotated {
+                    outcome: KeyRotationOutcome::Rotated,
+                    key_epoch,
+                    ..
+                }) if key_epoch == EPOCH + 1
+            ),
+            "the Rotated report"
+        );
+        assert_eq!(
+            on_disk,
+            (Some(secret_for(id)), EPOCH + 1),
+            "saved when its report was read"
+        );
+
+        // A kept order whose save fails: the file holds no entry for the
+        // tenant this loop is given.
+        let missing = "ko-m44-missing";
+        let mut cfg = rig.agent_cfg(tenant);
+        cfg.tenant_id = missing.to_string();
+        let ctx = rig.ctx(tenant, active());
+        let (tx, mut rx) = connection();
+        let id = "ko-m44-fails";
+        let mint = || Some((secret_for(id), public_for(id)));
+        let step = key_order(
+            &ctx,
+            missing,
+            id,
+            &cfg,
+            &rig.remote_cfg,
+            &tx,
+            0,
+            || live,
+            mint,
+        )
+        .await;
+        assert_eq!(rotated(&step), None);
+        assert_eq!(ctx.key_orders.kept().as_deref(), Some(id), "kept");
+        let step = key_order(
+            &ctx,
+            missing,
+            id,
+            &cfg,
+            &rig.remote_cfg,
+            &tx,
+            0,
+            || Busy::IDLE,
+            mint,
+        )
+        .await;
+        assert_eq!(rotated(&step), None, "the connection stays");
+        let sent = reports(&mut rx);
+        assert_eq!(sent.len(), 1, "one report: {sent:?}");
+        assert_eq!(sent[0].request_id, id);
+        assert_eq!(sent[0].outcome, KeyRotationOutcome::Failed);
+        assert_eq!(sent[0].new_public_key, None, "no key it has not saved");
+        assert_eq!(sent[0].key_epoch, EPOCH, "the epoch it holds");
+        assert_eq!(
+            rig.saved(tenant),
+            (Some(secret_for("ko-m44-order")), EPOCH + 1),
+            "the file is as the first order left it"
+        );
+        assert_eq!(ctx.key_orders.kept(), None, "not kept");
+        assert_eq!(ctx.key_orders.carried(id), None, "nothing to answer again");
+    }
+
+    /// M45 — a second key order during the wait replaces the kept one, and
+    /// only the newest is carried out. One that arrives once the work has
+    /// ended runs at once, and nothing stays kept.
+    #[tokio::test]
+    async fn a_second_key_order_replaces_the_kept_one() {
+        let rig = Rig::new("m45", &[("ko-m45", false), ("ko-m45-b", false)]);
+        let live = Busy {
+            exec_runs: 1,
+            ..Busy::IDLE
+        };
+
+        let tenant = "ko-m45";
+        let ctx = rig.ctx(tenant, active());
+        let (tx, mut rx) = connection();
+        rig.order(&ctx, tenant, "ko-m45-x", live, &tx).await;
+        rig.order(&ctx, tenant, "ko-m45-y", live, &tx).await;
+        assert_eq!(
+            ctx.key_orders.kept().as_deref(),
+            Some("ko-m45-y"),
+            "the newest is kept"
+        );
+        assert_eq!(reports(&mut rx), Vec::new(), "nothing is sent for either");
+        assert_eq!(rig.saved(tenant), (Some(old_secret(tenant)), EPOCH));
+        // The look, once the work has ended: the kept one alone.
+        let kept = ctx.key_orders.kept().unwrap();
+        let step = rig.order(&ctx, tenant, &kept, Busy::IDLE, &tx).await;
+        assert_eq!(rotated(&step), Some((secret_for("ko-m45-y"), EPOCH + 1)));
+        assert_eq!(reports(&mut rx), vec![rotated_report(tenant, "ko-m45-y")]);
+        assert_eq!(ctx.key_orders.kept(), None);
+
+        // X kept, then Y once the work has ended: Y at once, X no longer kept.
+        let tenant = "ko-m45-b";
+        let ctx = rig.ctx(tenant, active());
+        let (tx, mut rx) = connection();
+        rig.order(&ctx, tenant, "ko-m45-b-x", live, &tx).await;
+        assert_eq!(ctx.key_orders.kept().as_deref(), Some("ko-m45-b-x"));
+        let step = rig.order(&ctx, tenant, "ko-m45-b-y", Busy::IDLE, &tx).await;
+        assert_eq!(rotated(&step), Some((secret_for("ko-m45-b-y"), EPOCH + 1)));
+        assert_eq!(reports(&mut rx), vec![rotated_report(tenant, "ko-m45-b-y")]);
+        assert_eq!(ctx.key_orders.kept(), None, "X is not kept");
+    }
+
+    /// M46 — a kept key order is kept through a disconnect: the loop's next
+    /// connection holds it, a delivery of it there while the work lasts keeps
+    /// it, and the look carries it out on that connection when the work ends.
+    /// A re-spawned loop starts with nothing kept.
+    #[tokio::test]
+    async fn a_kept_key_order_is_carried_out_on_a_later_connection() {
+        let rig = Rig::new("m46", &[("ko-m46", false)]);
+        let tenant = "ko-m46";
+        let live = Busy {
+            work: 1,
+            ..Busy::IDLE
+        };
+        let id = "ko-m46-order";
+        let ctx = rig.ctx(tenant, active());
+        {
+            let (tx, mut rx) = connection();
+            rig.order(&ctx, tenant, id, live, &tx).await;
+            assert_eq!(reports(&mut rx), Vec::new());
+        }
+        // The first connection has ended; `run()` keeps the loop's context.
+        let ctx = ctx.clone();
+        assert_eq!(
+            ctx.key_orders.kept().as_deref(),
+            Some(id),
+            "kept through the disconnect"
+        );
+        let (tx, mut rx) = connection();
+        // The reconcile delivers it again at connect, while the work lasts.
+        let step = rig.order(&ctx, tenant, id, live, &tx).await;
+        assert_eq!(rotated(&step), None);
+        assert_eq!(ctx.key_orders.kept().as_deref(), Some(id));
+        assert_eq!(reports(&mut rx), Vec::new());
+        // The look on this connection, once the work has ended.
+        let step = rig.order(&ctx, tenant, id, Busy::IDLE, &tx).await;
+        assert_eq!(rotated(&step), Some((secret_for(id), EPOCH + 1)));
+        assert_eq!(
+            reports(&mut rx),
+            vec![rotated_report(tenant, id)],
+            "reported on the later connection"
+        );
+
+        assert_eq!(
+            rig.ctx(tenant, active()).key_orders.kept(),
+            None,
+            "a re-spawned loop's handle"
+        );
+    }
+
+    /// M47 — while kept, the device sends no report: the order stays on the
+    /// server's row unanswered, and the reconcile at connect delivers it again
+    /// from 120 s after its last delivery (FR-40 P1b). A stop of the daemon
+    /// during the wait leaves the device's file as it was and the order to
+    /// that delivery.
+    #[tokio::test]
+    async fn a_kept_key_order_stays_on_the_row() {
+        use roomler_ai_remote_control::models::{
+            KEY_ROTATION_TRIGGER_CREDENTIAL_ROTATION, KeyRotationReport, KeyRotationRequest,
+            REDELIVER_AFTER_SECS, order_in_flight, should_redeliver,
+        };
+
+        let rig = Rig::new("m47", &[("ko-m47", false)]);
+        let tenant = "ko-m47";
+        let ctx = rig.ctx(tenant, active());
+        let (tx, mut rx) = connection();
+        let id = "ko-m47-order";
+        let live = Busy {
+            rc_sessions: 1,
+            ..Busy::IDLE
+        };
+        rig.order(&ctx, tenant, id, live, &tx).await;
+
+        let now = bson::DateTime::now();
+        // The report the server's row holds from the device, if any.
+        let report: Option<KeyRotationReport> = reports(&mut rx).pop().map(|s| KeyRotationReport {
+            request_id: s.request_id,
+            outcome: s.outcome,
+            old_public_key: s.old_public_key,
+            new_public_key: s.new_public_key,
+            key_epoch: s.key_epoch,
+            detail: None,
+            reported_at: now,
+        });
+        assert_eq!(report, None, "no report while kept");
+        let delivered = |secs_ago: i64| KeyRotationRequest {
+            request_id: id.to_string(),
+            requested_by: bson::oid::ObjectId::from_bytes([0; 12]),
+            requested_at: bson::DateTime::from_millis(now.timestamp_millis() - 3_600_000),
+            trigger: Some(KEY_ROTATION_TRIGGER_CREDENTIAL_ROTATION.to_string()),
+            delivered_at: Some(bson::DateTime::from_millis(
+                now.timestamp_millis() - secs_ago * 1000,
+            )),
+            public_key_before: None,
+        };
+        assert!(
+            !should_redeliver(&delivered(REDELIVER_AFTER_SECS - 1), report.as_ref(), now),
+            "inside 120 s the delivery is trusted"
+        );
+        assert!(
+            should_redeliver(&delivered(REDELIVER_AFTER_SECS), report.as_ref(), now),
+            "delivered again from 120 s"
+        );
+        assert!(!order_in_flight(
+            &delivered(REDELIVER_AFTER_SECS),
+            report.as_ref(),
+            None,
+            now
+        ));
+        assert_eq!(
+            rig.saved(tenant),
+            (Some(old_secret(tenant)), EPOCH),
+            "nothing on disk"
+        );
+    }
+
+    /// M48 — an order this loop carried out, delivered again (its report not
+    /// yet written when the reconnect's reconcile ran), is answered with the
+    /// same report, and is not carried out a second time, live work or not.
+    #[tokio::test]
+    async fn a_carried_out_key_order_delivered_again_is_answered_again() {
+        let rig = Rig::new("m48", &[("ko-m48", false)]);
+        let tenant = "ko-m48";
+        let ctx = rig.ctx(tenant, active());
+        let id = "ko-m48-order";
+        let (tx, mut rx) = connection();
+        let step = rig.order(&ctx, tenant, id, Busy::IDLE, &tx).await;
+        assert_eq!(rotated(&step), Some((secret_for(id), EPOCH + 1)));
+        let first = reports(&mut rx);
+        assert_eq!(first, vec![rotated_report(tenant, id)]);
+
+        // The reconnect: the same order delivered again, with live work on
+        // the host.
+        let (tx, mut rx) = connection();
+        let live = Busy {
+            ssh_connections: 1,
+            ..Busy::IDLE
+        };
+        let step = rig.order(&ctx, tenant, id, live, &tx).await;
+        assert_eq!(rotated(&step), None, "no second rotation");
+        assert_eq!(reports(&mut rx), first, "the same report again");
+        assert_eq!(
+            rig.saved(tenant),
+            (Some(secret_for(id)), EPOCH + 1),
+            "no second save"
+        );
+        assert_eq!(ctx.key_orders.kept(), None, "nothing kept");
+        assert_eq!(ctx.key_orders.carried("ko-m48-another"), None);
     }
 }

@@ -5213,6 +5213,7 @@
     "rc:agent.handover",
     "rc:agent.tunnel_resume_window",
     "rc:session.resumed",
+    "rc:tunnel.resumed",
     "rc:session.detached",
     "rc:pong",
     "rc:error",

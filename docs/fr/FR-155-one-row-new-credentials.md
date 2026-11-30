@@ -478,6 +478,40 @@ first connection at the new generation opens. If it finds the entry holding live
 while its overlay is off, when that work ends; with the overlay on, at once. With the switch off (below), it runs at
 once.
 
+**As built (2026-11-29, P3-3, #4708).** `agents/roomlerd/src/key_order.rs` gives each `[[orgs]]` loop of root's daemon on a
+Mac an active handle while the switch is on: P3-2's gate, `carries_rekey`, and P3-2's switch, read once
+(`agents/roomlerd/src/app.rs:4720-4721`, `:4729-4735`), at both places a loop's context is made (`:4749`, `:5600`).
+The handler (`agents/roomlerd/src/signaling.rs:4098-4284`) reads it after its `disabled` check and before its
+ceiling, which stamps when it passes:
+
+- the entry's overlay off (`overlay_enabled`, the value `overlay::maybe_start` reads) and live work: the order's id is
+  kept, in place of any kept one, and nothing is minted, saved or reported
+  (`agents/roomlerd/src/signaling.rs:4160-4171`, `agents/roomlerd/src/key_order.rs:155-207`);
+- the connection's look (`LOOK_EVERY`, 10 s, the first 10 s after the connection opens,
+  `agents/roomlerd/src/signaling.rs:2999-3042`) hands the kept id to the same handler, which carries it out on
+  FR-40's path once no live work is left;
+- the kept id stays across a disconnect (the handle is the loop's);
+- an order the loop carried out, delivered again, gets the same `rotated` report again, and the key is not rotated a
+  second time (`agents/roomlerd/src/signaling.rs:4140-4159`).
+
+Live work is one reading in both phases: FR-156's counts, process-wide, with the remote-control sessions raised to
+what the loop's session table holds (`SessionTable::len`, `agents/roomlerd/src/key_order.rs:66-74`). On a one-row
+Mac the GUI worker serves those sessions, and root's registry holds none of them, while the key order's terminal
+exit closes every record the table holds, and P3-2's transient exit closes them when no window keeps them (FR-138).
+P3-2's steps 1 and 2 read it (`agents/roomlerd/src/credential_rotation.rs:988`, `:1014`), with the table's count
+handed over at `agents/roomlerd/src/signaling.rs:1446` and `:3063`, and so does the key order (`:6993-6994`).
+
+The kept id lives in the loop's memory. A stop or a re-spawn leaves the order on the row, delivered and unanswered.
+The reconcile delivers it again at the first connect 120 s or more after its last delivery. A restart inside those
+120 s defers it to a later connect. While the entry's overlay stays off, its key is in no runtime and no join.
+
+The control connection of an overlay-off entry carries no WireGuard key. The reconnect is FR-40's
+adopt-at-reconnect, the path the field has proven.
+
+The read-then-act window (the save and FR-40's 300 ms sleep) has the same bound as FR-156's update gate.
+
+Every other loop, and every loop with the switch at 0, runs FR-40's handler as before.
+
 **`Status`** gains one field per enrollment, `credentials`: `current`, `rekey_pending` or `rekey_refused`. It is an
 additive default in `OrgStatus` (`crates/localapi/src/lib.rs:735-774`), and absent means "not reported". It feeds
 the conversion's report, `roomler status` and the companion.
@@ -774,10 +808,11 @@ depend on the key mint, which a build without an overlay feature does not have
 (`agents/roomlerd/src/key_rotation.rs:19-29`).
 
 The lanes: `one_row::` and `one_row_home::` run on macOS in `macos-overlay-check`, step "cargo check + test the
-agent's Mac-only units" (`ci.yml:1661-1664`, whose filter lists both), on Linux in `rust-agent`, step "Test agent
-under vp9-444" (`:673`), and on Windows in `windows-agent-sessions`, step "Agent unit tests on Windows (the whole
---lib suite)" (`:2135-2139`). A new module (`credential_rotation::`) runs in the whole-`--lib` steps on Linux and
-Windows, and joins the macOS step's filter (`:1664`) in the same PR.
+agent's Mac-only units" (`.github/workflows/ci.yml:1686-1689`, whose filter lists both), on Linux in `rust-agent`,
+step "Test agent under vp9-444" (`:682`), and on Windows in `windows-agent-sessions`, step "Agent unit tests on
+Windows (the whole --lib suite)" (`:2160-2164`). A new module (`credential_rotation::`) runs in the whole-`--lib`
+steps on Linux and Windows, and joins the macOS step's filter (`:1689`) in the same PR. P3-3's `key_order::` does
+the same, with `signaling::key_order_tests::` and M16's `remote_config::tests::a_key_order_changes_an_overlay_off_orgs_entry`.
 
 M1 to M5, and M4's part in the child, fail at P2's cells, before its change, by their assertions in all three lanes
 (run [46181048983](https://github.com/gjovanov/roomler-ai/actions/runs/46181048983): Linux
@@ -830,9 +865,9 @@ the HTTP client.
 | M13 | `a_server_that_does_not_rotate_now_leaves_the_rekey_pending` | P3-2 | a 404, a 429 or a 400 to the first request with a new key: the entry goes back to `pending`, its key dropped, and `Status` reads `rekey_pending`; neither a reconnect nor a request before the retry period, and the reconnect after it |
 | M14 | `the_report_names_new_credentials` | P3-4 | the description and the report name new credentials, or new credentials pending, for each moved label; where live work holds the re-key after the wait, the line says they come when that work ends, and never that they are in place |
 | M15 | `status_carries_each_enrollments_credentials_state` | P3-2 | `crates/localapi`: the field round-trips, and an older peer's answer reads "not reported" (lanes: `rust-unit` "Run the remaining crates' unit tests", `-p roomler-localapi`; macOS "cargo test the LocalAPI on a real Mac (#3736)", `ci.yml:1720-1721`) |
-| M16 | `a_key_order_changes_an_overlay_off_orgs_entry` | P3-3 | `rotate_overlay_key` on an `[[orgs]]` entry whose overlay is off, the secret handed in: the epoch +1, saved. It pins what P3 rests on |
+| M16 | `a_key_order_changes_an_overlay_off_orgs_entry` | P3-3 | `rotate_overlay_key` on an `[[orgs]]` entry whose overlay is off, the secret handed in: the epoch +1, saved; the primary and the other entry as they were (`remote_config::tests::`). It pins what P3 rests on |
 | M17 | `a_renewed_token_of_the_same_generation_leaves_the_rekey_pending` | P3-2 | root's file holds a renewed token at `from_gen`: the entry stays `pending`. A token above `from_gen`: `done`. A renewal saved between the request and the save does not keep the new generation's token out of the file |
-| M18 | `a_rekey_waits_while_the_entry_holds_a_session` | P3-2, P3-3 | live work on the entry as FR-156 counts it (a remote-control session, an SSH connection, a tunnel flow, an exec run or a transfer): no planned reconnect and no request. A natural reconnect with a session kept connects with the current token. With none, the re-key runs. A `requested` entry with live work asks again only after its token is refused. A key order that finds live work is carried out, while the entry's overlay is off, when that work ends; with the overlay on, at once (P3-3) |
+| M18 | `a_rekey_waits_while_the_entry_holds_a_session` | P3-2, P3-3 | live work on the entry as FR-156 counts it (a remote-control session, an SSH connection, a tunnel flow, an exec run or a transfer): no planned reconnect and no request. A natural reconnect with a session kept connects with the current token. With none, the re-key runs. A `requested` entry with live work asks again only after its token is refused. A key order that finds live work is carried out, while the entry's overlay is off, when that work ends; with the overlay on, at once (P3-3, `signaling::key_order_tests::`: with the overlay off, each of the five kinds keeps the order, nothing sent and nothing saved, and with none left it is carried out). The two cells read the same five kinds (`credential_rotation::testing::each_kind_of_live_work`) |
 | M19 | `a_revert_waits_for_a_rekey_in_flight` | P3-1 | an entry `requested`, alone or beside a `done` one: the revert writes nothing, names that label and no other with `roomler status`, and exits with an error. `pending`, `done`, `refused` or `moot`: the revert runs, and `rekey.json` goes with root's records |
 | M20 | `a_mac_converted_earlier_records_its_moved_enrollments_once` | P4 | records exist and `rekey.json` does not: after the clean-run gate, `pending` entries for the moved labels by each identification rule, never the primary. A second start changes nothing |
 | M21 | `the_existing_mac_switch_off_records_nothing` | P4 | the switch off: no `rekey.json` |
@@ -855,6 +890,13 @@ the HTTP client.
 | M38 | `a_revert_begun_is_followed_by_no_request` | P3-2 | a revert stopped right after its first effect (each `pending` entry `moot`), then root's daemon's look, with the switch off and on: no request; stopped at each later point: no request; stopped before that first effect: nothing changed, and the look asks. The revert reads no switch: with no `rekey.json`, as a conversion run with the switch off leaves none, it writes none |
 | M39 | `a_conversion_with_the_switch_off_writes_no_rekey_record` | P3-4 | `ROOMLERD_CREDENTIAL_ROTATION=0`: the conversion writes no `rekey.json`, and its effects are a conversion's before P3 |
 | M40 | `with_the_switch_off_no_first_request_is_made_and_a_requested_entry_is_asked` | P3-2 | `ROOMLERD_CREDENTIAL_ROTATION=0`: a `pending` entry makes no request and plans no reconnect, stays recorded and `Status` reads `rekey_pending`; a `requested` one is asked again with its key, and finishes |
+| M43 | `a_key_order_runs_at_once_with_the_switch_off` | P3-3 | with the switch off, or on a loop P3-3 does not cover, under live work with the overlay off: the order runs at once. The same entry with the switch on waits. The gate (`key_order::tests::a_key_order_waits_only_on_the_orgs_entries_of_roots_daemon_on_a_mac`): only root's daemon on a Mac with the switch on keeps an order (P3-2's `carries_rekey` and `Settings.enabled`), and each loop's handle is its own |
+| M44 | `a_kept_key_order_is_saved_before_it_is_reported` | P3-3 | a kept order carried out: when its `rotated` report is read, the file holds the new key and epoch. A kept order whose save fails: one `failed` report, the file as it was, nothing kept and nothing answered again |
+| M45 | `a_second_key_order_replaces_the_kept_one` | P3-3 | X kept, then Y under live work: Y is kept and nothing is sent; with no work left, the look carries out Y alone. Y arriving once the work has ended runs at once, and nothing stays kept |
+| M46 | `a_kept_key_order_is_carried_out_on_a_later_connection` | P3-3 | X kept on one connection; on the next (a new outbound), a delivery of X under live work stays kept, and the look with no work left carries X out there. A new loop's handle keeps nothing. The look (`key_order::tests::a_kept_key_order_is_looked_at_every_ten_seconds`, on tokio's paused clock): first at 10 s, then every 10 s |
+| M47 | `a_kept_key_order_stays_on_the_row` | P3-3 | while kept, the device has sent no report, so the server's `should_redeliver` delivers the order again 120 s after its delivery and not before, `order_in_flight` reads false, and nothing is saved |
+| M48 | `a_carried_out_key_order_delivered_again_is_answered_again` | P3-3 | X carried out; X delivered again on a new connection under live work: the same `rotated` report (the same keys and epoch), no second save, nothing kept |
+| M49 | `live_work_counts_the_sessions_the_loops_table_holds` | P3-2, P3-3 | in both phases, the remote-control sessions the loop's table holds count as live work: the larger of the table's count and the registry's. `key_order::tests::`: one session in the table and none in the registry keeps a key order while the overlay is off; with none in either, or with the overlay on, it runs. `credential_rotation::tests::`: a record in the table that root's registry does not count gives no planned reconnect (step 2) and no first request (step 1); with the record gone, the re-key runs. Each cell also reads the source: the key order's arm and P3-2's two steps hand over the table's count |
 
 ### Lab cells
 
@@ -926,7 +968,7 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
 | P2b | Device: a `--revert` that stops in its step 2 leaves what a run again gives back: `next.json` written in full before a person's records change and removed after them, read first by the plan; step 2's lines say what is left | none of its own: P2's `ROOMLERD_ONE_ROW_SPLICE=0` governs the splice; back-out, the PR reverted | MERGED (#4655) |
 | P3-1 | Device: `rekey.json` is one of root's records: `--revert` reads it in its plan, is refused before anything changes while an entry is `requested` or the file is one it cannot read, and removes it last; a conversion run again names it among the leftovers. The one-row lock, held by the conversion and `--revert` from before their read to their end, waited for 60 s at most | none of its own: no release writes `rekey.json` yet, and the lock orders only one-row runs; back-out, the PR reverted | MERGED (#4660) |
 | P3-2 | Device: root's daemon carries the re-key in each moved enrollment's loop (Q1): the `gen` claim, the rotate request, the save that compares generations, `Status`'s `credentials`. A first request only while the token is not due for renewal; an entry back to `pending` only when no request with its key can have committed; no first request once a revert has begun. Before any agent rotates, a daemon's first connection at its new generation holds a ticket of that generation (#4569) | `ROOMLERD_CREDENTIAL_ROTATION=0` | in review (#4691) |
-| P3-3 | Device: a key order that finds live work on an entry whose overlay is off is carried out when that work ends; with the overlay on, at once | `ROOMLERD_CREDENTIAL_ROTATION=0`: a key order runs at once | — |
+| P3-3 | Device: a key order that finds live work on an entry whose overlay is off is carried out when that work ends; with the overlay on, at once. The loop keeps the order's id, the connection's look carries it out, a second order replaces it, and an order carried out and delivered again is answered again. Live work counts the sessions the loop's table holds, in P3-2's two steps too (M16, M18's P3-3 part, M43 to M49) | `ROOMLERD_CREDENTIAL_ROTATION=0`: a key order runs at once | — |
 | P3-4 | Device: the conversion writes `rekey.json`, holds the lock to its report, waits 90 s at most (D6) and names what is true after the wait; the undo leaves no `rekey.json`; the release notes' line on `--revert` | `ROOMLERD_CREDENTIAL_ROTATION=0`: a conversion writes no `rekey.json` | — |
 | P3b | Device: every root-daemon config write takes the one-row lock (D2); an `org remove`, `org promote` or rename of a label that `rekey.json` names marks that entry `moot`, under the lock, in the same write path | its own PR names it | — |
 | P4 | Device: Macs converted by an earlier release, at start; D4's count | `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` | — |
@@ -1079,6 +1121,9 @@ Decided by the coordinator on 2026-11-29, for P3:
 - Enrollments a conversion does not move (the "retired" fate, kept for `--revert`).
 - Proof of possession beyond the bearer token (FR-103 §7).
 - Linux and Windows, which have no one-row conversion.
+- The GUI worker's own count of live work, over the delegation channel, for the re-key and the key order (P3-3). With
+  the loop's session table in both phases, each exit waits for every session it can end, and this loop's exit ends no
+  session of another loop.
 
 ## Field log
 

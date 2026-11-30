@@ -205,7 +205,7 @@ sequenceDiagram
 heartbeat as an optional `power`
 ([`signaling.rs:727`](../crates/remote_control/src/signaling.rs#L727)). It is a
 claim by the device, shown and never enforced on. The keeper publishes it before
-anything connects ([`app.rs:5130`](../agents/roomlerd/src/app.rs#L5130)) and
+anything connects ([`app.rs:5138`](../agents/roomlerd/src/app.rs#L5138)) and
 after every pass, with what it actually holds, not what it wanted
 ([`power.rs:371`](../agents/roomlerd/src/power.rs#L371)). A request the OS has
 not answered yet holds nothing (§1.1).
@@ -237,9 +237,9 @@ every live control connection its goodbye
 
 The connection's own arm sends the frame, says it has gone out, closes every
 WebRTC peer and tunnel peer, and closes the socket
-([`signaling.rs:2614`](../agents/roomlerd/src/signaling.rs#L2614)). Then the run
+([`signaling.rs:2643`](../agents/roomlerd/src/signaling.rs#L2643)). Then the run
 loop holds every new dial until the wake
-([`signaling.rs:1439`](../agents/roomlerd/src/signaling.rs#L1439),
+([`signaling.rs:1460`](../agents/roomlerd/src/signaling.rs#L1460),
 [`sleep_notice.rs:329`](../agents/roomlerd/src/sleep_notice.rs#L329)
 `hold_while_asleep`). A dial inside the window the OS gave the computer to go to
 sleep would say hello again and erase the reason.
@@ -247,7 +247,7 @@ sleep would say hello again and erase the reason.
 ### 3.3 The server
 
 - The fleet socket treats `rc:agent.sleeping` as the goodbye
-  ([`socket.rs:882`](../crates/modules/fleet/src/socket.rs#L882)). It records the
+  ([`socket.rs:886`](../crates/modules/fleet/src/socket.rs#L886)). It records the
   notice first, then leaves its loop, so the ordinary teardown runs at once: the
   hub unregistration, the `Offline` write, and the offline transition. Without
   the goodbye the device would read online until the receive deadline reaped a
