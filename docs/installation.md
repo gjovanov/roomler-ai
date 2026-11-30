@@ -1991,7 +1991,7 @@ error chain in the file (`crates/agent-core/src/logging.rs:2215`); run with a co
 step shows what it always showed (`crates/agent-core/src/logging.rs:2245`). A daemon's `init`,
 run in a child with a log file and a console, leaves tracing at the default filter's own level,
 INFO, not TRACE (`crates/agent-core/src/logging.rs:2288`). The Windows lane runs the module
-beside `stderr_capture` (`.github/workflows/ci.yml:1991`). In `roomlerd`,
+beside `stderr_capture` (`.github/workflows/ci.yml:2000`). In `roomlerd`,
 `the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:8166`) and
 `a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:8199`)
 pin the role per command and the end line of a failure.
@@ -2326,7 +2326,7 @@ neither line: its CLI names itself after an install (`installed: roomler <v>`, `
 dash, bash 5 and bash 3.2 (macOS's `/bin/sh`), both bashes in POSIX mode, against stand-ins for the
 feed, the downloads, `sudo` and the daemon. It checks every line above, that no control byte but newline
 and tab reaches the output, and that each case runs the commands `scripts/install-sh-output-check.calls`
-records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3176-3187`).
+records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3185-3196`).
 Since #3931 it also runs every mode with every stand-in reading its stdin on every call, under dash
 with the script padded so that one of dash's 8 KiB reads ends inside the main block (from the
 `# ─── main ─` line to the end), and with the script cut short at sampled lines above the main block,
@@ -4331,7 +4331,7 @@ SIGPIPE, and the failed pipe read as "idle", as did a print that failed.
 container: a case for each reading, one where launchctl writes its answer in
 pieces, and a daemon that hangs on shutdown. CI's "macOS post-install roads"
 job runs it under the container's bash and again under bash 3.2, the version
-macOS ships (`--bash 3.2`, `.github/workflows/ci.yml:3174-3175`), and "macOS overlay
+macOS ships (`--bash 3.2`, `.github/workflows/ci.yml:3183-3184`), and "macOS overlay
 compile check" parses the script with a Mac's own `/bin/bash` (`bash -n`,
 `:1573-1578`).
 

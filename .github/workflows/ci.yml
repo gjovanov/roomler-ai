@@ -1738,6 +1738,15 @@ jobs:
           grep -q 'as_root::a_root_process_on_a_mac_declines_the_files_channel \.\.\. ok' /tmp/files3757-root.log \
             || { echo "::error::the root test did not run and pass under sudo"; exit 1; }
 
+      # FR-158 P3a — the exit's kept tunnel sessions on a Mac: the kept table's
+      # cells, the arms that feed it, the hello's `tunnel-resume` and the reap's
+      # `kept_deadline`. None of it is Mac-only, but this job runs no other
+      # tunnel cell of the agent, so without this step a green Mac lane would
+      # say only that P3a compiles here. In the step above's build.
+      - name: cargo test the exit's kept tunnel sessions on a Mac (FR-158 P3a)
+        run: |
+          cargo test -p roomlerd --lib --features clipboard,enigo-input -- tunnel::kept:: tunnel::reap:: signaling::tests::tunnel_keep:: signaling::announce_tests::the_hello_says_tunnel_resume_exactly_while_the_switch_is_on
+
       # #3736 — the LocalAPI on a real Mac: the per-user socket lives in the
       # person's own temp folder and nowhere shared, a client keeps a socket
       # only when its own account or root serves it (getpeereid), and the
