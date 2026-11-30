@@ -48,7 +48,10 @@
 //!   call is tied to the connection that joined it, and its page may be
 //!   taking that call over on the new socket. The budget ends a replaced
 //!   socket only once [`REPLACED_FOR`] has passed, or when its seat keeps
-//!   [`REPLACED_KEPT`] and the page replaces one more.
+//!   [`REPLACED_KEPT`] and the page replaces one more. Its time does not end
+//!   it while a call or a session runs on it ([`Mark`]), and the count takes
+//!   one that carries one only when each of them does: a seat keeps no more
+//!   than [`REPLACED_KEPT`], whatever runs on them.
 //! - **The number is a ceiling of seats.** One page more is let in, and the
 //!   seat open longest that carries no call and no session ([`Mark`]) is the
 //!   one ended, with its page told ([`Ended::Told`]).
@@ -61,7 +64,7 @@
 //! With no number given for persons, all of this is counted and nothing ends.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -162,7 +165,9 @@ impl Policy {
 }
 
 /// How many sockets a page's seat keeps beside its newest one. A page that
-/// replaces one more has the oldest of them ended.
+/// replaces one more has the oldest of them that carries no call and no
+/// session ended, and the oldest of them all when each carries one: a seat
+/// keeps no more than this, whatever runs on its sockets.
 ///
 /// Past what a page does in the time a call's join needs. A join that went
 /// into a dead socket is made again about 18 s later (10 s for its answer,
@@ -232,6 +237,21 @@ pub enum Admit {
     /// Answered ahead of the upgrade: a socket that names no page, with its
     /// person at the ceiling. No seat ends for it, and nothing is held.
     Answered,
+}
+
+/// What [`Permit::replaced_long`] finds of a socket its page replaced, once
+/// its time is up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplacedLong {
+    /// The budget ends it here: its task drops it with nothing written.
+    Ends,
+    /// It stays: counted, as with no number for persons and at `shadow`, or
+    /// not replaced at all.
+    Stays,
+    /// A call or a session runs on it ([`Mark`]), so it stays and nothing
+    /// is counted. Its task asks again once none does
+    /// ([`Permit::unmarked`]).
+    Carries,
 }
 
 /// A socket's end signal: raised once by the table, heard by the socket's
@@ -427,9 +447,12 @@ struct Tally {
 struct SeatTally {
     /// Sockets let in that named no page.
     unnamed: u64,
-    /// Replaced sockets still held when [`REPLACED_FOR`] had passed.
+    /// Replaced sockets still held when [`REPLACED_FOR`] had passed, each
+    /// once no call and no session ran on it.
     replaced_late: u64,
-    /// Replaced sockets that were the oldest of more than [`REPLACED_KEPT`].
+    /// Replaced sockets a seat held beyond [`REPLACED_KEPT`]: for each one
+    /// over, the oldest with no call and no session on it, and the oldest of
+    /// them all when each carried one.
     replaced_over: u64,
     /// Newest pages told, with every seat carrying a call or a session.
     newest_told: u64,
@@ -483,9 +506,6 @@ struct Table {
 
 struct Shared {
     level: Level,
-    /// How far a person's seats go: the table's level, or less where the
-    /// build does less for a person ([`SocketBudget::persons_at_most`]).
-    persons: AtomicU8,
     /// How long a socket its page replaced is left, in milliseconds.
     replaced_for_ms: AtomicU64,
     next: AtomicU64,
@@ -493,14 +513,6 @@ struct Shared {
 }
 
 impl Shared {
-    fn persons(&self) -> Level {
-        match self.persons.load(Ordering::Relaxed) {
-            0 => Level::Off,
-            1 => Level::Shadow,
-            _ => Level::Act,
-        }
-    }
-
     /// The table, also after a panic under the lock: every write to it is
     /// whole before the next statement, so a poisoned table is still right.
     fn table(&self) -> MutexGuard<'_, Table> {
@@ -537,7 +549,6 @@ impl SocketBudget {
     pub fn starting_at(level: Level, since_ms: i64) -> Self {
         Self(Arc::new(Shared {
             level,
-            persons: AtomicU8::new(level as u8),
             replaced_for_ms: AtomicU64::new(
                 u64::try_from(REPLACED_FOR.as_millis()).unwrap_or(u64::MAX),
             ),
@@ -573,39 +584,6 @@ impl SocketBudget {
 
     pub fn level(&self) -> Level {
         self.0.level
-    }
-
-    /// The same table, with a person's seats going no further than
-    /// `at_most` (FR-162 P2): the most this build does for a person, as
-    /// [`from_setting`](Self::from_setting)'s `at_most` is for every role.
-    /// Said once, here, where the table's level is above it: that is what
-    /// the build does, and no setting is wrong.
-    pub fn persons_at_most(self, at_most: Level) -> Self {
-        if self.0.level > at_most {
-            info!(
-                level = self.0.level.word(),
-                persons = at_most.word(),
-                "socket budget: this build takes a person's seats no further than this level"
-            );
-        }
-        self.set_persons_level(at_most);
-        self
-    }
-
-    /// A test's own level for a person's seats, on a table in use, never
-    /// above the table's. A deployment never calls it:
-    /// [`persons_at_most`](Self::persons_at_most) says what the build does,
-    /// once, where the table is made.
-    #[doc(hidden)]
-    pub fn set_persons_level(&self, level: Level) {
-        self.0
-            .persons
-            .store(self.0.level.min(level) as u8, Ordering::Relaxed);
-    }
-
-    /// How far a person's seats go on this pod.
-    pub fn persons_level(&self) -> Level {
-        self.0.persons()
     }
 
     /// How long a socket its page replaced is left before the budget ends
@@ -777,7 +755,7 @@ impl SocketBudget {
         if level == Level::Off {
             return Admit::In(None);
         }
-        let acts = self.0.persons() == Level::Act && policy.seats_at_most.is_some();
+        let acts = self.0.level == Level::Act && policy.seats_at_most.is_some();
         let id = self.0.next.fetch_add(1, Ordering::Relaxed);
         let end = Arc::new(End::default());
         let key = (Role::Person, identity);
@@ -835,7 +813,12 @@ impl SocketBudget {
                     older.end.replaced.store(true, Ordering::SeqCst);
                     to_wake.push(older.end.clone());
                 }
-                // The oldest of more than the seat keeps. One turn takes one
+                // The oldest of more than the seat keeps that carries no call
+                // and no session: a page that has dialed again has its call on
+                // an older socket until it takes it over. When each carries
+                // one, the oldest of them all: a seat keeps no more than
+                // `REPLACED_KEPT` whatever runs on them, so what one person
+                // holds here has a bound for any page. One turn takes one
                 // socket out of the count, so the turns are bounded.
                 let kept = |s: &Slot| of_page(s) && !s.marked && s.replaced.is_some();
                 for _ in 0..slots.len() {
@@ -845,7 +828,7 @@ impl SocketBudget {
                     let Some(oldest) = slots
                         .iter_mut()
                         .filter(|s| kept(s))
-                        .min_by_key(|s| (s.replaced, s.id))
+                        .min_by_key(|s| (s.marks > 0, s.replaced, s.id))
                     else {
                         break;
                     };
@@ -989,7 +972,6 @@ impl SocketBudget {
         let [device, person, tunnel_client, relay] = self.all_gauges();
         serde_json::json!({
             "level": self.0.level.word(),
-            "person_level": self.0.persons().word(),
             "device": device,
             "person": person,
             "tunnel_client": tunnel_client,
@@ -1081,7 +1063,7 @@ impl SocketBudget {
                 ..
             } = &mut *table;
             let tally = std::mem::take(seat_hour);
-            of_seats.level = self.0.persons().word();
+            of_seats.level = self.0.level.word();
             of_seats.unnamed = tally.unnamed;
             of_seats.replaced_late = tally.replaced_late;
             of_seats.replaced_over = tally.replaced_over;
@@ -1157,9 +1139,12 @@ pub struct SeatGauges {
     /// Sockets that name no page.
     pub unnamed: usize,
     pub unnamed_total: u64,
-    /// Replaced sockets still held when [`REPLACED_FOR`] had passed.
+    /// Replaced sockets still held when [`REPLACED_FOR`] had passed, each
+    /// once no call and no session ran on it.
     pub replaced_late_total: u64,
-    /// Replaced sockets that were the oldest of more than [`REPLACED_KEPT`].
+    /// Replaced sockets a seat held beyond [`REPLACED_KEPT`]: for each one
+    /// over, the oldest with no call and no session on it, and the oldest of
+    /// them all when each carried one.
     pub replaced_over_total: u64,
     /// Newest pages told, with every seat carrying a call or a session.
     pub newest_told_total: u64,
@@ -1364,15 +1349,20 @@ impl Permit {
         self.end.heard_replaced().await
     }
 
-    /// A socket its page replaced has had its time. `true`: the budget ends
-    /// it here, and its task drops it with nothing written. `false`: it is
-    /// counted and it stays, as with no number for persons and at `shadow`.
+    /// A socket its page replaced has had its time. [`ReplacedLong::Ends`]:
+    /// the budget ends it here, and its task drops it with nothing written.
+    /// [`ReplacedLong::Stays`]: it is counted and it stays, as with no number
+    /// for persons and at `shadow`. [`ReplacedLong::Carries`]: a call or a
+    /// session runs on it, so it is neither ended nor counted, and its task
+    /// asks again once none does ([`unmarked`](Self::unmarked)). A page that
+    /// has dialed again has its call on the older socket until it takes it
+    /// over.
     ///
     /// The table keeps no clock for it: the socket's task does, so that a
     /// socket that ends by itself first costs nothing.
     #[must_use = "a replaced socket the budget ended is dropped by its task"]
-    pub fn replaced_long(&self) -> bool {
-        let level = self.shared.persons();
+    pub fn replaced_long(&self) -> ReplacedLong {
+        let level = self.shared.level;
         let mut table = self.shared.table();
         let Table {
             held,
@@ -1386,23 +1376,53 @@ impl Permit {
             .get_mut(&(self.role, self.identity))
             .and_then(|slots| slots.iter_mut().find(|s| s.id == self.id))
         else {
-            return false;
+            return ReplacedLong::Stays;
         };
         if slot.ending {
-            return true;
+            return ReplacedLong::Ends;
         }
         if slot.replaced.is_none() || slot.marked {
-            return false;
+            return ReplacedLong::Stays;
+        }
+        if slot.marks > 0 {
+            return ReplacedLong::Carries;
         }
         seat_boot.replaced_late += 1;
         seat_hour.replaced_late += 1;
         if acts {
             slot.ending = true;
             slot.end.raised.store(true, Ordering::SeqCst);
+            ReplacedLong::Ends
         } else {
             slot.marked = true;
+            ReplacedLong::Stays
         }
-        acts
+    }
+
+    /// Resolves once no call and no session runs on this socket, at once
+    /// when none does. A replaced socket's task waits here while
+    /// [`replaced_long`](Self::replaced_long) answers
+    /// [`ReplacedLong::Carries`]: the drop of its last [`Mark`] wakes it.
+    pub async fn unmarked(&self) {
+        loop {
+            // As `End::heard`: made before the count is read, so a mark's
+            // drop after the read is heard.
+            let told = self.end.told.notified();
+            if !self.carries() {
+                return;
+            }
+            told.await;
+        }
+    }
+
+    /// A call or a session runs on this socket.
+    fn carries(&self) -> bool {
+        let table = self.shared.table();
+        table
+            .held
+            .get(&(self.role, self.identity))
+            .and_then(|slots| slots.iter().find(|s| s.id == self.id))
+            .is_some_and(|slot| slot.marks > 0)
     }
 
     /// What this socket's connection goes by where a module names it, so
@@ -1420,8 +1440,10 @@ impl Permit {
 }
 
 /// A call or a session that runs on a person's connection. While it is held
-/// that connection's seat is never the one ended at the ceiling. Its drop
-/// takes the mark off, and so does the socket's own end.
+/// that connection's seat is never the one ended at the ceiling. A socket
+/// its page replaced is not ended by its time while it carries one, and is
+/// the last its seat's count takes. Its drop takes the mark off, and so
+/// does the socket's own end.
 pub struct Mark {
     shared: Arc<Shared>,
     identity: ObjectId,
@@ -1430,13 +1452,21 @@ pub struct Mark {
 
 impl Drop for Mark {
     fn drop(&mut self) {
-        let mut table = self.shared.table();
-        if let Some(slot) = table
-            .held
-            .get_mut(&(Role::Person, self.identity))
-            .and_then(|slots| slots.iter_mut().find(|s| s.id == self.id))
-        {
-            slot.marks = slot.marks.saturating_sub(1);
+        // The last mark of a replaced socket wakes its task, which waits for
+        // it in `Permit::unmarked`. Woken after the lock.
+        let freed = {
+            let mut table = self.shared.table();
+            table
+                .held
+                .get_mut(&(Role::Person, self.identity))
+                .and_then(|slots| slots.iter_mut().find(|s| s.id == self.id))
+                .and_then(|slot| {
+                    slot.marks = slot.marks.saturating_sub(1);
+                    (slot.marks == 0 && slot.replaced.is_some()).then(|| slot.end.clone())
+                })
+        };
+        if let Some(end) = freed {
+            end.told.notify_waiters();
         }
     }
 }
@@ -2096,12 +2126,21 @@ mod tests {
             let who = who();
             let first = seat(&budget, who, Some("a"), most);
             let second = seat(&budget, who, Some("a"), most);
-            assert!(!second.replaced_long(), "the newest was not replaced");
+            assert_eq!(
+                second.replaced_long(),
+                ReplacedLong::Stays,
+                "the newest was not replaced"
+            );
             assert_eq!(budget.seat_gauges().replaced_late_total, 0);
-            assert_eq!(first.replaced_long(), ends, "{level:?} {most:?}");
+            let answer = if ends {
+                ReplacedLong::Ends
+            } else {
+                ReplacedLong::Stays
+            };
+            assert_eq!(first.replaced_long(), answer, "{level:?} {most:?}");
             assert_eq!(first.end(), ends.then_some(Ended::Dropped));
             // Asked again, it is counted once.
-            assert_eq!(first.replaced_long(), ends);
+            assert_eq!(first.replaced_long(), answer);
             assert_eq!(budget.seat_gauges().replaced_late_total, 1);
             assert!(!second.is_ended());
         }
@@ -2124,6 +2163,166 @@ mod tests {
         assert!(!newest.is_ended());
         assert_eq!(budget.seat_gauges().replaced_over_total, 1);
         assert_eq!(budget.seat_gauges().seats, 1);
+    }
+
+    #[test]
+    fn a_replaced_socket_with_a_call_on_it_is_not_ended_by_its_time_and_is_once_the_call_goes() {
+        for (level, ends) in [(Level::Act, true), (Level::Shadow, false)] {
+            let budget = SocketBudget::new(level);
+            let who = who();
+            let first = seat(&budget, who, Some("a"), Some(4));
+            first.connection("conn-first");
+            let Marked::Carries(call) = budget.mark(who, "conn-first") else {
+                panic!("the connection is held here");
+            };
+            // The page dials again: its call is still on the socket it replaced.
+            let second = seat(&budget, who, Some("a"), Some(4));
+            assert_eq!(first.replaced_long(), ReplacedLong::Carries, "{level:?}");
+            assert!(!first.is_ended(), "{level:?}: the call is on it");
+            assert_eq!(
+                budget.seat_gauges().replaced_late_total,
+                0,
+                "{level:?}: nothing is counted while the call is on it"
+            );
+            // With the call gone, it is asked again and goes as a replaced
+            // socket with nothing on it does.
+            drop(call);
+            let answer = if ends {
+                ReplacedLong::Ends
+            } else {
+                ReplacedLong::Stays
+            };
+            assert_eq!(first.replaced_long(), answer, "{level:?}");
+            assert_eq!(first.is_ended(), ends, "{level:?}");
+            assert_eq!(budget.seat_gauges().replaced_late_total, 1, "{level:?}");
+            assert!(!second.is_ended());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replaced_socket_hears_the_drop_of_the_last_mark_on_it() {
+        let budget = SocketBudget::new(Level::Act);
+        let who = who();
+        let first = seat(&budget, who, Some("a"), Some(4));
+        first.connection("conn-first");
+        let Marked::Carries(call) = budget.mark(who, "conn-first") else {
+            panic!("the connection is held here");
+        };
+        let Marked::Carries(session) = budget.mark(who, "conn-first") else {
+            panic!("the connection is held here");
+        };
+        let _second = seat(&budget, who, Some("a"), Some(4));
+        let unmarked = first.unmarked();
+        tokio::pin!(unmarked);
+        let quiet = Duration::from_millis(50);
+        assert!(
+            tokio::time::timeout(quiet, &mut unmarked).await.is_err(),
+            "a call and a session run on it"
+        );
+        drop(call);
+        assert!(
+            tokio::time::timeout(quiet, &mut unmarked).await.is_err(),
+            "the session still runs on it"
+        );
+        drop(session);
+        tokio::time::timeout(Duration::from_secs(5), &mut unmarked)
+            .await
+            .expect("the last mark's drop wakes it");
+        tokio::time::timeout(Duration::from_secs(5), first.unmarked())
+            .await
+            .expect("with nothing on it, at once");
+        assert_eq!(first.replaced_long(), ReplacedLong::Ends);
+    }
+
+    #[test]
+    fn over_what_a_seat_keeps_the_oldest_replaced_socket_with_no_call_is_the_one_ended() {
+        let budget = SocketBudget::new(Level::Act);
+        let who = who();
+        // The page's first socket carries a call, and the page dials again
+        // until its seat keeps one replaced socket more than it keeps.
+        let first = seat(&budget, who, Some("a"), Some(4));
+        first.connection("conn-first");
+        let Marked::Carries(call) = budget.mark(who, "conn-first") else {
+            panic!("the connection is held here");
+        };
+        let mut held = vec![first];
+        held.extend((0..=REPLACED_KEPT).map(|_| seat(&budget, who, Some("a"), Some(4))));
+        let mut want = vec![false; REPLACED_KEPT + 2];
+        want[1] = true;
+        assert_eq!(ended(&held), want, "the oldest with no call on it");
+        assert_eq!(held[1].end(), Some(Ended::Dropped));
+        assert_eq!(budget.seat_gauges().replaced_over_total, 1);
+        drop(call);
+    }
+
+    #[test]
+    fn over_what_a_seat_keeps_the_oldest_ends_when_each_replaced_socket_carries_a_call() {
+        let budget = SocketBudget::new(Level::Act);
+        let who = who();
+        let mut held = Vec::new();
+        let mut calls = Vec::new();
+        // The newest and as many replaced ones as the seat keeps, each with
+        // a call on it.
+        for n in 0..=REPLACED_KEPT {
+            let socket = seat(&budget, who, Some("a"), Some(4));
+            let conn = format!("conn-{n}");
+            socket.connection(&conn);
+            let Marked::Carries(call) = budget.mark(who, &conn) else {
+                panic!("the connection is held here");
+            };
+            held.push(socket);
+            calls.push(call);
+        }
+        assert!(
+            ended(&held).iter().all(|ended| !ended),
+            "as many as the seat keeps"
+        );
+        assert_eq!(budget.seat_gauges().replaced_over_total, 0);
+        // One dial more. A seat keeps no more than it keeps, whatever runs on
+        // its sockets: the oldest goes, and it is the only one.
+        let newer = seat(&budget, who, Some("a"), Some(4));
+        let mut want = vec![false; REPLACED_KEPT + 1];
+        want[0] = true;
+        assert_eq!(ended(&held), want, "the oldest, when each carries a call");
+        assert_eq!(held[0].end(), Some(Ended::Dropped));
+        assert!(!newer.is_ended());
+        let seats = budget.seat_gauges();
+        assert_eq!(
+            (seats.replaced, seats.replaced_over_total),
+            (REPLACED_KEPT, 1)
+        );
+        // One call goes: at the page's next dial that socket is the one ended,
+        // ahead of every older one that carries a call.
+        drop(calls.remove(5));
+        let newest = seat(&budget, who, Some("a"), Some(4));
+        want[5] = true;
+        assert_eq!(ended(&held), want, "the one with no call on it");
+        assert!(!newer.is_ended() && !newest.is_ended());
+        let seats = budget.seat_gauges();
+        assert_eq!(
+            (seats.replaced, seats.replaced_over_total),
+            (REPLACED_KEPT, 2)
+        );
+    }
+
+    #[test]
+    fn at_shadow_a_seat_over_what_it_keeps_is_counted_and_no_socket_ends() {
+        let budget = SocketBudget::new(Level::Shadow);
+        let who = who();
+        let mut held = Vec::new();
+        let mut calls = Vec::new();
+        for n in 0..=REPLACED_KEPT + 1 {
+            let socket = seat(&budget, who, Some("a"), Some(4));
+            let conn = format!("conn-{n}");
+            socket.connection(&conn);
+            let Marked::Carries(call) = budget.mark(who, &conn) else {
+                panic!("the connection is held here");
+            };
+            held.push(socket);
+            calls.push(call);
+        }
+        assert!(ended(&held).iter().all(|ended| !ended), "counting only");
+        assert_eq!(budget.seat_gauges().replaced_over_total, 1);
     }
     #[test]
     fn one_page_more_than_the_ceiling_is_let_in_and_the_idle_seat_open_longest_is_told() {
@@ -2396,40 +2595,31 @@ mod tests {
         assert_eq!((next.seats.unnamed, next.person.would_end), (0, 0));
     }
     #[test]
-    fn a_build_that_does_less_for_a_person_counts_seats_and_ends_none_at_act() {
-        let budget = SocketBudget::new(Level::Act).persons_at_most(Level::Shadow);
-        assert_eq!(
-            (budget.level(), budget.persons_level()),
-            (Level::Act, Level::Shadow)
-        );
-        let who = who();
-        let a = seat(&budget, who, Some("a"), Some(1));
-        let a2 = seat(&budget, who, Some("a"), Some(1));
-        assert!(
-            !a.replaced_long(),
-            "a replaced socket whose time is up stays"
-        );
-        let b = seat(&budget, who, Some("b"), Some(1));
-        assert!(matches!(
-            dial(&budget, who, None, Some(1)),
-            Admit::In(Some(_))
-        ));
-        assert_eq!(ended(&[a, a2, b]), [false, false, false]);
-        let person = budget.gauges(Role::Person);
-        assert_eq!((person.would_end_total, person.ended_total), (1, 0));
-        let seats = budget.seat_gauges();
-        assert_eq!((seats.answered_total, seats.replaced_late_total), (1, 1));
-        assert_eq!(budget.take_hour(wall_ms()).seats.level, "shadow");
-        // A device's sockets go as far as the table does.
-        let device = ObjectId::new();
-        let held: Vec<_> = (0..2)
-            .filter_map(|_| budget.admit(Role::Device, device, Policy::waiting_at_most(1)))
-            .collect();
-        assert_eq!(ended(&held), [true, false]);
-        // A cap above the table's level changes nothing.
-        let shadow = SocketBudget::new(Level::Shadow).persons_at_most(Level::Act);
-        assert_eq!(shadow.persons_level(), Level::Shadow);
-        assert_eq!(SocketBudget::new(Level::Act).persons_level(), Level::Act);
+    fn a_persons_seats_go_as_far_as_the_tables_level_and_the_hour_says_it() {
+        for (level, ends) in [(Level::Shadow, false), (Level::Act, true)] {
+            let budget = SocketBudget::new(level);
+            let who = who();
+            let a = seat(&budget, who, Some("a"), Some(1));
+            let a2 = seat(&budget, who, Some("a"), Some(1));
+            assert_eq!(
+                a.replaced_long() == ReplacedLong::Ends,
+                ends,
+                "{level:?}: a replaced socket whose time is up"
+            );
+            let b = seat(&budget, who, Some("b"), Some(1));
+            assert_eq!(
+                (a2.is_ended(), b.is_ended()),
+                (ends, false),
+                "{level:?}: the idle seat open longest"
+            );
+            let person = budget.gauges(Role::Person);
+            assert_eq!(
+                (person.would_end_total, person.ended_total),
+                if ends { (0, 1) } else { (1, 0) },
+                "{level:?}"
+            );
+            assert_eq!(budget.take_hour(wall_ms()).seats.level, level.word());
+        }
     }
 
     #[test]

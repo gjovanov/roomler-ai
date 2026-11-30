@@ -14,12 +14,14 @@
 //! P2's cells do the same for a person's pages: a page that dials again
 //! takes its own seat, one page more than the ceiling is let in and the idle
 //! seat open longest reads the line and the close code, a dial that names no
-//! page is answered at the ceiling, and a seat with a call on it stays.
+//! page is answered at the ceiling, and a seat with a call or a remote-control
+//! session on it stays: a real `media:join` and a real `rc:session.request`
+//! mark it until the call or the session ends.
 
 use std::time::Duration;
 
 use bson::{Document, doc, oid::ObjectId};
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use roomler_core::ws::budget::{
     Gauges, Level, Marked, Policy, Role, SEAT_ENDED_CODE, SEAT_ENDED_REASON, SEAT_ENDED_TYPE,
     SocketBudget, wall_ms,
@@ -28,7 +30,8 @@ use roomler_core::ws::budget_record::{HOUR_MS, RECORD_VERSION, record_now};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::agent_presence_tests::{enroll, open_agent_socket, say_hello, urlencode};
+use crate::agent_presence_tests::{connect_agent, enroll, open_agent_socket, say_hello, urlencode};
+use crate::fixtures::seed::SeededTenant;
 use crate::fixtures::test_app::TestApp;
 use crate::tunnel_tests::{enroll_tunnel_client_with_token, wait_agent_online};
 
@@ -99,7 +102,6 @@ async fn a_pods_status_shows_its_sockets_and_its_hour_is_written() {
         .unwrap();
     let sockets = &body["local"]["sockets"];
     assert_eq!(sockets["level"], "shadow", "{body}");
-    assert_eq!(sockets["person_level"], "shadow", "{body}");
     assert!(sockets["person_seats"]["seats"].is_u64(), "{sockets}");
     for role in ["device", "person", "tunnel_client", "relay"] {
         assert!(sockets[role]["sockets"].is_u64(), "{role}: {sockets}");
@@ -656,6 +658,12 @@ async fn told(socket: &mut PersonSocket, first: bool) -> Result<(), String> {
 /// A server at `act` with a person's number given, and the person it seeds.
 /// `ceiling` is what the server reads the number as.
 async fn person_at_act(slug: &str) -> (TestApp, String, ObjectId, usize) {
+    let (app, seeded, person, ceiling) = seeded_person_at_act(slug).await;
+    (app, seeded.member.access_token, person, ceiling)
+}
+
+/// [`person_at_act`], with the tenant it seeds: its member is the person.
+async fn seeded_person_at_act(slug: &str) -> (TestApp, SeededTenant, ObjectId, usize) {
     let app = TestApp::spawn_with_settings(|s| {
         s.ws.socket_budget = "act".to_string();
         s.ws.socket_budget_person = Some(1);
@@ -670,7 +678,7 @@ async fn person_at_act(slug: &str) -> (TestApp, String, ObjectId, usize) {
         .expect("a number is given");
     assert_eq!(ceiling, 8, "a number under the floor is read as the floor");
     let person = ObjectId::parse_str(&seeded.member.id).unwrap();
-    (app, seeded.member.access_token, person, ceiling)
+    (app, seeded, person, ceiling)
 }
 
 /// `ceiling` pages of one person, each with its connection id.
@@ -743,22 +751,27 @@ async fn a_persons_sockets_are_counted_by_their_pages_seats() {
     assert_eq!(budget.seat_gauges().seats, 0);
 }
 
-/// FR-162 P2 — this build counts a person's seats and ends none, at `act`
-/// with a number given too. One page more than the number, a page's own next
-/// socket whose older one has had its time, a dial that names no page: each
-/// is let in, each stays, and each is counted.
+/// FR-162 P2 — with no number given for a person, as a deployment runs by
+/// default, a person's seats are counted at `act` and none is ended. Pages
+/// past any ceiling, a page's own next socket whose older one has had its
+/// time, a dial that names no page: each is let in, each stays, and each is
+/// counted.
 #[tokio::test]
-async fn this_build_counts_a_persons_seats_and_ends_none() {
-    let (app, token, _person, ceiling) = person_at_act("sockcount").await;
+async fn with_no_number_a_persons_seats_are_counted_at_act_and_none_ends() {
+    let app = TestApp::spawn_with_settings(|s| {
+        s.ws.socket_budget = "act".to_string();
+        s.ws.socket_budget_person = None;
+    })
+    .await;
+    let seeded = app.seed_tenant("sockcount").await;
+    let token = seeded.member.access_token.clone();
+    assert_eq!(app.state.settings.ws.person_seats_at_most(), None);
     let budget = &app.state.socket_budget;
-    assert_eq!(
-        (budget.level(), budget.persons_level()),
-        (Level::Act, Level::Shadow)
-    );
+    assert_eq!(budget.level(), Level::Act);
     budget.set_replaced_for(Duration::from_millis(300));
 
-    let mut pages = pages_at_the_ceiling(&app, &token, ceiling).await;
-    let (mut one_more, _) = open_page(&app, &token, Some(&page(ceiling + 1))).await;
+    let opened = 9;
+    let mut pages = pages_at_the_ceiling(&app, &token, opened).await;
     let (mut again, _) = open_page(&app, &token, Some(&page(2))).await;
     let (mut unnamed, _) = open_page(&app, &token, None).await;
     // Past a replaced socket's time.
@@ -766,7 +779,7 @@ async fn this_build_counts_a_persons_seats_and_ends_none() {
     for (socket, _) in pages.iter_mut() {
         assert!(is_not_told(socket).await, "a page was told");
     }
-    for socket in [&mut one_more, &mut again, &mut unnamed] {
+    for socket in [&mut again, &mut unnamed] {
         assert!(is_not_told(socket).await, "a newer socket was told");
     }
 
@@ -778,38 +791,30 @@ async fn this_build_counts_a_persons_seats_and_ends_none() {
             now.ended_total,
             now.ending
         ),
-        (ceiling + 3, 1, 0, 0),
+        (opened + 2, 0, 0, 0),
         "{now:?}"
     );
     let seats = budget.seat_gauges();
     assert_eq!(
         (seats.seats, seats.replaced, seats.replaced_late_total),
-        (ceiling + 2, 1, 1),
+        (opened + 1, 1, 1),
         "{seats:?}"
     );
     assert_eq!(
         (seats.answered_total, seats.newest_told_total),
-        (1, 0),
+        (0, 0),
         "{seats:?}"
     );
-
-    // The pod's status says how far a person's seats go.
-    assert_eq!(budget.snapshot()["person_level"], "shadow");
 }
 
 /// FR-162 AC6 — at `act`, through the real upgrade and the real socket task:
 /// one page more than the ceiling is let in, and the seat open longest that
 /// carries no call and no session reads the line and the close frame with
 /// the code of its own. A seat that carries one is passed over.
-///
-/// This build's server takes a person's seats no further than `shadow`, so
-/// the cell sets the level itself, as the build that marks calls and
-/// sessions will.
 #[tokio::test]
 async fn at_act_one_page_more_than_the_ceiling_is_let_in_and_the_idle_seat_open_longest_is_told() {
     let (app, token, person, ceiling) = person_at_act("sockceil").await;
     let budget = &app.state.socket_budget;
-    budget.set_persons_level(Level::Act);
 
     let mut pages = pages_at_the_ceiling(&app, &token, ceiling).await;
     let now = budget.gauges(Role::Person);
@@ -856,7 +861,6 @@ async fn at_act_one_page_more_than_the_ceiling_is_let_in_and_the_idle_seat_open_
 async fn at_act_a_page_at_the_ceiling_dials_again_and_no_other_page_ends() {
     let (app, token, _person, ceiling) = person_at_act("sockagain").await;
     let budget = &app.state.socket_budget;
-    budget.set_persons_level(Level::Act);
     budget.set_replaced_for(Duration::from_secs(3));
 
     let mut pages = pages_at_the_ceiling(&app, &token, ceiling).await;
@@ -911,7 +915,6 @@ async fn at_act_a_page_at_the_ceiling_dials_again_and_no_other_page_ends() {
 async fn at_act_a_dial_that_names_no_page_is_answered_at_the_ceiling() {
     let (app, token, _person, ceiling) = person_at_act("sockunnamed").await;
     let budget = &app.state.socket_budget;
-    budget.set_persons_level(Level::Act);
 
     let mut pages = pages_at_the_ceiling(&app, &token, ceiling).await;
     let answered = connect_async(person_url(&app, &token, None)).await;
@@ -944,7 +947,6 @@ async fn at_act_a_dial_that_names_no_page_is_answered_at_the_ceiling() {
 async fn at_act_with_every_seat_carrying_a_call_the_newest_page_is_told() {
     let (app, token, person, ceiling) = person_at_act("sockbusy").await;
     let budget = &app.state.socket_budget;
-    budget.set_persons_level(Level::Act);
 
     let mut pages = pages_at_the_ceiling(&app, &token, ceiling).await;
     let calls: Vec<Marked> = pages
@@ -969,4 +971,201 @@ async fn at_act_with_every_seat_carrying_a_call_the_newest_page_is_told() {
         "{seats:?}"
     );
     drop(calls);
+}
+
+/// A frame sent on a person's socket.
+async fn send_frame(socket: &mut PersonSocket, frame: serde_json::Value) {
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .expect("the frame is sent");
+}
+
+/// The first text frame on `socket` that `is` picks, each within 10 s.
+async fn frame_where(
+    socket: &mut PersonSocket,
+    is: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    loop {
+        let frame = next_text(socket).await.expect("a frame within 10 s");
+        if is(&frame) {
+            return frame;
+        }
+    }
+}
+
+/// FR-162 AC6 — a real call: at `act`, a person at the ceiling whose page
+/// open longest is in a call (`media:join`) opens one page more, and the
+/// seat told is the idle one open longest after it. Its `media:leave` makes
+/// the seat idle again, and one page more then tells it.
+#[tokio::test]
+async fn at_act_the_seat_in_a_call_is_never_the_one_told() {
+    let (app, seeded, _person, ceiling) = seeded_person_at_act("sockcall").await;
+    let budget = &app.state.socket_budget;
+    let (tid, room) = (seeded.tenant_id.clone(), seeded.rooms[0].id.clone());
+    let token = seeded.member.access_token.clone();
+    let mut pages = pages_at_the_ceiling(&app, &token, ceiling).await;
+
+    let call = |action: &str| format!("/api/tenant/{tid}/room/{room}/call/{action}");
+    let started = app
+        .auth_post(&call("start"), &seeded.admin.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status().as_u16(), 200);
+    let joined = app
+        .auth_post(&call("join"), &token)
+        .json(&serde_json::json!({ "connection_id": pages[0].1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(joined.status().as_u16(), 200);
+    let join = serde_json::json!({ "type": "media:join", "data": { "room_id": room } });
+    send_frame(&mut pages[0].0, join).await;
+    frame_where(&mut pages[0].0, |f| f["type"] == "media:transport_created").await;
+
+    let (mut newest, _) = open_page(&app, &token, Some(&page(ceiling + 1))).await;
+    let (mut in_call, _) = pages.remove(0);
+    let (mut idle, _) = pages.remove(0);
+    told(&mut idle, false)
+        .await
+        .expect("the idle seat open longest after the call's");
+    assert!(is_not_told(&mut in_call).await, "the seat in the call");
+    assert!(is_not_told(&mut newest).await, "the newest page is let in");
+    let now = eventually(budget, Role::Person, |g| g.sockets == ceiling).await;
+    assert_eq!((now.ended_total, now.ended_then_worked_total), (1, 0));
+
+    let leave = serde_json::json!({ "type": "media:leave", "data": { "room_id": room } });
+    send_frame(&mut in_call, leave).await;
+    // The pong comes after all that the leave caused on this socket.
+    send_frame(
+        &mut in_call,
+        serde_json::json!({ "type": "ping", "data": null }),
+    )
+    .await;
+    frame_where(&mut in_call, |f| f["type"] == "pong").await;
+    let (_after, _) = open_page(&app, &token, Some(&page(ceiling + 2))).await;
+    told(&mut in_call, false)
+        .await
+        .expect("idle again, the seat open longest");
+}
+
+/// FR-162 P2 — a page in a call dials again with its own name, and its older
+/// socket stays open: the call is on that socket until the page takes it
+/// over, so at `act` it is not dropped when its time is up. After that time
+/// the older socket still answers, and the call is still on it.
+#[tokio::test]
+async fn at_act_a_replaced_socket_in_a_call_stays_past_its_time() {
+    let (app, seeded, _person, _ceiling) = seeded_person_at_act("sockreplcall").await;
+    let budget = &app.state.socket_budget;
+    budget.set_replaced_for(Duration::from_millis(300));
+    let (tid, room) = (seeded.tenant_id.clone(), seeded.rooms[0].id.clone());
+    let token = seeded.member.access_token.clone();
+    let (mut older, older_id) = open_page(&app, &token, Some(&page(1))).await;
+
+    let call = |action: &str| format!("/api/tenant/{tid}/room/{room}/call/{action}");
+    let started = app
+        .auth_post(&call("start"), &seeded.admin.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status().as_u16(), 200);
+    let joined = app
+        .auth_post(&call("join"), &token)
+        .json(&serde_json::json!({ "connection_id": older_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(joined.status().as_u16(), 200);
+    let join = serde_json::json!({ "type": "media:join", "data": { "room_id": room } });
+    send_frame(&mut older, join).await;
+    frame_where(&mut older, |f| f["type"] == "media:transport_created").await;
+
+    let (mut newer, _) = open_page(&app, &token, Some(&page(1))).await;
+    assert_eq!(
+        budget.seat_gauges().replaced,
+        1,
+        "the older socket is replaced"
+    );
+    // Three times past the replaced socket's time.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    send_frame(
+        &mut older,
+        serde_json::json!({ "type": "ping", "data": null }),
+    )
+    .await;
+    frame_where(&mut older, |f| f["type"] == "pong").await;
+    assert!(is_not_told(&mut newer).await);
+    assert_eq!(
+        crate::cluster_tests::conf(&app)
+            .room_manager
+            .get_connection_room(&older_id),
+        Some(ObjectId::parse_str(&room).unwrap()),
+        "the call is still on the older socket"
+    );
+    let now = budget.gauges(Role::Person);
+    assert_eq!((now.sockets, now.ended_total), (2, 0), "{now:?}");
+    let seats = budget.seat_gauges();
+    assert_eq!(
+        (seats.seats, seats.replaced, seats.replaced_late_total),
+        (1, 1, 0),
+        "{seats:?}"
+    );
+}
+
+/// FR-162 AC6 — a real remote-control session: at `act`, a person at the
+/// ceiling whose page open longest has a session (`rc:session.request`)
+/// opens one page more, and the seat told is the idle one open longest
+/// after it. The session's end makes the seat idle again, and one page more
+/// then tells it.
+#[tokio::test]
+async fn at_act_the_seat_with_a_remote_control_session_is_never_the_one_told() {
+    let (app, seeded, _member, ceiling) = seeded_person_at_act("sockrc").await;
+    let budget = &app.state.socket_budget;
+    let token = seeded.admin.access_token.clone();
+    let (agent_id, agent_token) = enroll(&app, &seeded, "sockrc-machine").await;
+    let _device = connect_agent(&app, &agent_token).await;
+    wait_agent_online(&app, &seeded, &agent_id).await;
+    let mut pages = pages_at_the_ceiling(&app, &token, ceiling).await;
+
+    let request = serde_json::json!({
+        "t": "rc:session.request",
+        "agent_id": agent_id,
+        "permissions": "VIEW | INPUT",
+    });
+    send_frame(&mut pages[0].0, request).await;
+    let answer = frame_where(&mut pages[0].0, |f| {
+        f["t"] == "rc:session.created" || f["t"] == "rc:error"
+    })
+    .await;
+    assert_eq!(answer["t"], "rc:session.created", "{answer}");
+    let session = answer["session_id"].as_str().unwrap().to_string();
+
+    let (mut newest, _) = open_page(&app, &token, Some(&page(ceiling + 1))).await;
+    let (mut viewing, _) = pages.remove(0);
+    let (mut idle, _) = pages.remove(0);
+    told(&mut idle, false)
+        .await
+        .expect("the idle seat open longest after the session's");
+    assert!(is_not_told(&mut viewing).await, "the seat with the session");
+    assert!(is_not_told(&mut newest).await, "the newest page is let in");
+    let now = eventually(budget, Role::Person, |g| g.sockets == ceiling).await;
+    assert_eq!((now.ended_total, now.ended_then_worked_total), (1, 0));
+
+    let ended = app
+        .auth_post(
+            &format!(
+                "/api/tenant/{}/session/{session}/terminate",
+                seeded.tenant_id
+            ),
+            &token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ended.status().as_u16(), 200);
+    let (_after, _) = open_page(&app, &token, Some(&page(ceiling + 2))).await;
+    told(&mut viewing, false)
+        .await
+        .expect("idle again, the seat open longest");
 }
