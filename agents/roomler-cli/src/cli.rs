@@ -850,6 +850,169 @@ where
         ))
 }
 
+/// #4639 — what a write to a closed pipe or socket does to this process:
+/// SIGPIPE's disposition, which is the whole process's. [`run_from`] sets it
+/// for the command it runs ([`Command::on_broken_pipe`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnBrokenPipe {
+    /// SIGPIPE at its default: the write ends the process, quietly, as a Unix
+    /// CLI ends. Rust starts with it ignored, and then `roomler peers | head`
+    /// panics with "failed printing to stdout: Broken pipe" the moment `head`
+    /// closes the pipe (field-hit at rc.368, through `roomlerd cli`).
+    EndQuietly,
+    /// SIGPIPE ignored, as Rust starts: the write hands EPIPE back, and the
+    /// command ends by its own path. A command that holds a tunnel for the
+    /// process's life needs it: rustls writes every TLS record with `writev`,
+    /// which takes no `MSG_NOSIGNAL`, so under the default a write to a socket
+    /// the server had already closed ended `roomler forward` by the signal
+    /// (141 through the shim) before it read the refusal that ends it with 7.
+    ReturnError,
+}
+
+impl OnBrokenPipe {
+    /// Make this the process's SIGPIPE disposition. Nothing off Unix, which
+    /// has no SIGPIPE.
+    fn apply(self) {
+        #[cfg(unix)]
+        {
+            let disposition = match self {
+                OnBrokenPipe::EndQuietly => libc::SIG_DFL,
+                OnBrokenPipe::ReturnError => libc::SIG_IGN,
+            };
+            // SAFETY: SIG_DFL and SIG_IGN install no handler, so no code of
+            // ours ever runs in a signal's context.
+            unsafe {
+                libc::signal(libc::SIGPIPE, disposition);
+            }
+        }
+    }
+}
+
+impl Command {
+    /// #4639 — what a write to a closed peer does while this command runs
+    /// ([`OnBrokenPipe`]). Every command and subcommand is named, with no
+    /// wildcard, so a new one says which it is.
+    ///
+    /// `forward` and `socks5` run their tunnel in this process: the control
+    /// socket, the data plane and the local listener live as long as it does,
+    /// and the command ends by its own path (a refusal that cannot heal exits
+    /// 7, [`forward::REFUSED_EXIT_CODE`]). With `--daemon` each is one LocalAPI
+    /// request. Every other command prints and exits. `proxy` holds a TCP
+    /// socket, but writes it with `send(MSG_NOSIGNAL)` (tokio's `copy`), and
+    /// its stdout is `ssh`'s pipe, whose close is the end it should have; each
+    /// of `restart`'s polls across the daemon's restart is one request.
+    fn on_broken_pipe(&self) -> OnBrokenPipe {
+        use OnBrokenPipe::{EndQuietly, ReturnError};
+        match self {
+            Command::Forward { daemon, .. } | Command::Socks5 { daemon, .. } => {
+                if *daemon {
+                    EndQuietly
+                } else {
+                    ReturnError
+                }
+            }
+            Command::Enroll { .. }
+            | Command::Kill { .. }
+            | Command::Route {
+                action:
+                    RouteAction::Add { .. }
+                    | RouteAction::Rm { .. }
+                    | RouteAction::Ls { .. }
+                    | RouteAction::Enable { .. }
+                    | RouteAction::Disable { .. }
+                    | RouteAction::Edit { .. },
+            }
+            | Command::Run {}
+            | Command::Diagnose { .. }
+            | Command::SelfUpdate { .. }
+            | Command::Status { .. }
+            | Command::Logs { .. }
+            | Command::Peers { .. }
+            | Command::Devices { .. }
+            | Command::Why { .. }
+            | Command::Netcheck { .. }
+            | Command::Flows { .. }
+            | Command::Rename { .. }
+            | Command::Config {
+                action:
+                    ConfigAction::Ls { .. } | ConfigAction::Set { .. } | ConfigAction::Clear { .. },
+            }
+            | Command::Record {
+                action:
+                    RecordAction::Start { .. }
+                    | RecordAction::Stop { .. }
+                    | RecordAction::Status { .. }
+                    | RecordAction::Ls { .. }
+                    | RecordAction::Rm { .. },
+            }
+            | Command::KeepBusy {
+                action:
+                    KeepBusyAction::Status { .. }
+                    | KeepBusyAction::Off { .. }
+                    | KeepBusyAction::On { .. },
+            }
+            | Command::Hive {
+                action: HiveAction::Hook,
+            }
+            | Command::Restart { .. }
+            | Command::Rc {
+                action:
+                    RcAction::Password {
+                        action:
+                            RcPasswordAction::Set { .. }
+                            | RcPasswordAction::Clear
+                            | RcPasswordAction::Status { .. },
+                    },
+            }
+            | Command::Ping { .. }
+            | Command::Exec { .. }
+            | Command::Ssh { .. }
+            | Command::Proxy { .. }
+            | Command::Diag {
+                action: DiagAction::Host { .. } | DiagAction::Pair { .. },
+            } => EndQuietly,
+        }
+    }
+}
+
+/// #4639 — the CLI's log on Unix: this process's stdout, where a line that
+/// meets a reader who has gone (EPIPE) is dropped. Under
+/// [`OnBrokenPipe::ReturnError`] the write hands EPIPE back, and
+/// tracing-subscriber reports a failed write with `eprintln!`, which panics
+/// when stderr is the same closed pipe (`roomler forward … 2>&1 | head`).
+/// Dropped, the line costs a forward nothing, and it serves on. Under
+/// [`OnBrokenPipe::EndQuietly`] the write ends the process before it returns,
+/// as before.
+#[cfg(unix)]
+struct LogStdout;
+
+#[cfg(unix)]
+impl std::io::Write for LogStdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        unless_epipe(
+            std::io::Write::write(&mut std::io::stdout(), buf),
+            buf.len(),
+        )
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        unless_epipe(std::io::Write::write_all(&mut std::io::stdout(), buf), ())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        unless_epipe(std::io::Write::flush(&mut std::io::stdout()), ())
+    }
+}
+
+/// `written`, or `dropped` when the write met a reader who has gone.
+#[cfg(unix)]
+fn unless_epipe<T>(written: std::io::Result<T>, dropped: T) -> std::io::Result<T> {
+    match written {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(dropped),
+        written => written,
+    }
+}
+
 /// Entry point for the standalone `roomler` binary — parses the process's
 /// own argv.
 pub async fn run() -> Result<()> {
@@ -871,26 +1034,29 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    // Rust starts with SIGPIPE ignored, so `roomler peers | head` PANICS with
-    // "failed printing to stdout: Broken pipe" the moment `head` closes the
-    // pipe (field-hit on buildhost, rc.368, via `roomlerd cli`). Restore the
-    // normal Unix CLI contract — die quietly on EPIPE — for BOTH callers:
-    // this entry is only ever a CLI invocation (the daemon's `run` path never
-    // comes through here), so the process-wide reset is exactly scoped.
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
+    // The normal Unix CLI contract until the command says otherwise below: a
+    // write to a closed pipe ends the process quietly
+    // ([`OnBrokenPipe::EndQuietly`]), parsing included (clap's help and usage).
+    // For BOTH callers: this entry is only ever a CLI invocation (the daemon's
+    // `run` path never comes through here), so the process-wide disposition is
+    // exactly scoped.
+    OnBrokenPipe::EndQuietly.apply();
 
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    #[cfg(unix)]
+    let log_writer = || LogStdout;
+    #[cfg(not(unix))]
+    let log_writer = std::io::stdout;
     let _ = tracing_subscriber::util::SubscriberInitExt::try_init(log_subscriber(
         env_filter,
-        std::io::stdout,
+        log_writer,
         stdout_colour(), // #3938: a terminal, and NO_COLOR unset or empty
     ));
 
     let cli = Cli::parse_from(args);
+    // #4639 — the command's own: `forward` and `socks5` keep SIGPIPE ignored.
+    cli.command.on_broken_pipe().apply();
     match cli.command {
         Command::Enroll {
             server,
@@ -1816,6 +1982,124 @@ mod tests {
             "--json",
         ]);
         assert!(r.is_err(), "--json must not be accepted on `forward`");
+    }
+
+    /// #4639 — what a write to a closed peer does while each command runs
+    /// ([`Command::on_broken_pipe`]). Only `forward` and `socks5` that run
+    /// their tunnel in this process keep SIGPIPE ignored; with `--daemon` each
+    /// is one LocalAPI request, which prints and exits as every other command
+    /// does. Every command the parser knows has a row, and every subcommand.
+    #[test]
+    fn only_a_command_that_runs_a_tunnel_keeps_sigpipe_ignored() {
+        use OnBrokenPipe::{EndQuietly, ReturnError};
+        const A: &str = "507f1f77bcf86cd799439011";
+        let forward = ["forward", "--agent", A, "--local", "1", "--remote", "h:1"];
+        let forward_quic = [&forward[..], &["--transport", "quic"]].concat();
+        let forward_daemon = [&forward[..], &["--daemon"]].concat();
+        let cells: &[(&[&str], OnBrokenPipe)] = &[
+            (&forward, ReturnError),
+            (&forward_quic, ReturnError),
+            (&forward_daemon, EndQuietly),
+            (&["socks5", "--agent", A, "--local", "1"], ReturnError),
+            (&["socks5", "--local", "1"], ReturnError),
+            (
+                &["socks5", "--agent", A, "--local", "1", "--daemon"],
+                EndQuietly,
+            ),
+            (
+                &[
+                    "enroll",
+                    "--server",
+                    "https://roomler.invalid",
+                    "--token",
+                    "t",
+                    "--name",
+                    "n",
+                ],
+                EndQuietly,
+            ),
+            (&["kill", "f"], EndQuietly),
+            (&["route", "add", "--agent", A, "--local", "1"], EndQuietly),
+            (&["route", "rm", "r"], EndQuietly),
+            (&["route", "ls"], EndQuietly),
+            (&["route", "enable", "r"], EndQuietly),
+            (&["route", "disable", "r"], EndQuietly),
+            (&["route", "edit", "r"], EndQuietly),
+            (&["run"], EndQuietly),
+            (&["diagnose"], EndQuietly),
+            (&["self-update"], EndQuietly),
+            (&["status"], EndQuietly),
+            (&["logs"], EndQuietly),
+            (&["peers"], EndQuietly),
+            (&["devices"], EndQuietly),
+            (&["why", "p"], EndQuietly),
+            (&["netcheck"], EndQuietly),
+            (&["flows"], EndQuietly),
+            (&["rename", "n"], EndQuietly),
+            (&["config", "ls"], EndQuietly),
+            (&["config", "set", "k", "v"], EndQuietly),
+            (&["config", "clear", "k"], EndQuietly),
+            (&["record", "start"], EndQuietly),
+            (&["record", "stop"], EndQuietly),
+            (&["record", "status"], EndQuietly),
+            (&["record", "ls"], EndQuietly),
+            (&["record", "rm", "f"], EndQuietly),
+            (&["keep-busy", "status"], EndQuietly),
+            (&["keep-busy", "off"], EndQuietly),
+            (&["keep-busy", "on"], EndQuietly),
+            (&["hive", "hook"], EndQuietly),
+            (&["restart"], EndQuietly),
+            (&["rc", "password", "set"], EndQuietly),
+            (&["rc", "password", "clear"], EndQuietly),
+            (&["rc", "password", "status"], EndQuietly),
+            (&["ping", "p"], EndQuietly),
+            (&["exec", "d", "--", "uptime"], EndQuietly),
+            (&["ssh", "d"], EndQuietly),
+            (&["proxy", "h", "22"], EndQuietly),
+            (&["diag", "host", "d"], EndQuietly),
+            (&["diag", "pair", "a", "b"], EndQuietly),
+        ];
+        for (argv, want) in cells {
+            let cli = Cli::try_parse_from(std::iter::once("roomler").chain(argv.iter().copied()))
+                .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(cli.command.on_broken_pipe(), *want, "{argv:?}");
+        }
+        // Every command the parser knows, down to its last subcommand, has a
+        // row above.
+        fn leaves(command: &clap::Command, path: Vec<String>, out: &mut Vec<Vec<String>>) {
+            let subs: Vec<&clap::Command> = command
+                .get_subcommands()
+                .filter(|c| c.get_name() != "help")
+                .collect();
+            if subs.is_empty() {
+                out.push(path);
+                return;
+            }
+            for sub in subs {
+                let mut deeper = path.clone();
+                deeper.push(sub.get_name().to_string());
+                leaves(sub, deeper, out);
+            }
+        }
+        let mut known = Vec::new();
+        leaves(
+            &<Cli as clap::CommandFactory>::command(),
+            Vec::new(),
+            &mut known,
+        );
+        assert!(
+            known.iter().any(|path| path.join(" ") == "rc password set"),
+            "the walk reaches the deepest subcommand: {known:?}"
+        );
+        for path in &known {
+            assert!(
+                cells.iter().any(|(argv, _)| {
+                    argv.len() >= path.len() && argv.iter().zip(path).all(|(a, p)| *a == p.as_str())
+                }),
+                "`{}` has no row",
+                path.join(" ")
+            );
+        }
     }
 
     /// #3938 — the CLI's log colour. Each test writes one event with a field
