@@ -835,7 +835,7 @@ either. From P1 on it also holds one whose registration was then refused, and it
 hold one marked while it registered, which is at work by then. So the two kinds of hours are
 read apart. The measure changes at the roll's hour, and a pod's line says how many processes
 it had: read the hours before the roll and those after it in two reads (`SOCKETS_SINCE`,
-`SOCKETS_UNTIL`).
+`SOCKETS_UNTIL`). The roll's own hour holds both measures, so it belongs in neither read.
 
 ```bash
 scripts/prod-mongo-read.sh --mars --yes scripts/socket-budget-read.cjs | grep -o 'OUT .*'                        # the last 7 days

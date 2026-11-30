@@ -1477,13 +1477,11 @@ A second end before the hello writes no warning either, and it is the server's o
 (FR-162 P1). At `act` the socket budget ends a device's oldest socket that has said no
 hello, once the device holds more of them than its number
 ([below](#the-sockets-an-identity-holds-on-a-pod-fr-162)). The hello wait hears that end
-beside its read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2246`), and
+beside its read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2253`), and
 the upgrade's wait on the database before it is over at that end (`unless_budget_ended`,
-`crates/modules/fleet/src/socket.rs:2336`). The
-server writes the close frame 4029 with the reason `socket-budget` (`SOCKET_BUDGET`,
-`crates/remote_control/src/ws_close.rs:31`; `write_budget_close`,
-`crates/modules/fleet/src/socket.rs:2296`), with no typed goodbye in front of it, reads
-on for the rest of a second, and drops the socket. Its line is one debug line,
+`crates/modules/fleet/src/socket.rs:2292`). The
+server drops the socket and writes nothing to it: no close frame, and no typed goodbye.
+Its line is one debug line,
 `agent WS closed before its hello: ended by the socket budget`, with `cause=budget`
 (`SocketEnd::log_before_hello`, `crates/modules/fleet/src/socket_end.rs:191`). It is at
 debug because the table has said it already, at info and by device: at a device's 1st,
@@ -1622,7 +1620,7 @@ ends a device's oldest waiting socket, once the device holds more of them than i
 
 | Role | Its upgrade, and where the permit is taken | The identity | Let in | Carries work |
 |---|---|---|---|---|
-| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1961`, `:2061`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:316`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2246`) |
+| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1961`, `:2061`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:316`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2253`) |
 | `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:120`, `:190`) | the signed-in user | at work (`admit_working`, `crates/core/src/ws/budget.rs:327`) | from its first frame |
 | `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:2772`, `:2828`) | the tunnel client | at work | from its first frame |
 | `relay` | `admit` (`crates/modules/network/src/derp.rs:327`, `:444`) | the device, as a role of its own | at work | from its first frame |
@@ -1633,7 +1631,7 @@ stateDiagram-v2
     [*] --> working: a person's, a tunnel client's or a relay socket's upgrade
     waiting --> working: its hello is read
     waiting --> ending: at act, its device is over its number and this is the oldest that waits
-    ending --> [*]: the close frame 4029, and its task ends
+    ending --> [*]: its socket is dropped, and its task ends
     waiting --> [*]: its task ends
     working --> [*]: its task ends
 ```
@@ -1649,11 +1647,11 @@ stateDiagram-v2
   names the permit (`let _permit = permit;`), because a capture the body never names is
   not moved in at all.
 - **Dropping the permit is the one way out of the table** (`impl Drop for Permit`,
-  `crates/core/src/ws/budget.rs:714`), so every end of a socket's task gives the place
+  `crates/core/src/ws/budget.rs:717`), so every end of a socket's task gives the place
   back, and none has a line of its own to forget.
 - **A device's socket stops waiting when its hello is read** (`hello_under_budget`,
-  `crates/modules/fleet/src/socket.rs:2246`, over `Permit::working`,
-  `crates/core/src/ws/budget.rs:654`). From there the table never chooses it. The step
+  `crates/modules/fleet/src/socket.rs:2253`, over `Permit::working`,
+  `crates/core/src/ws/budget.rs:657`). From there the table never chooses it. The step
   comes before anything registers, so no connection the Hub holds is one the budget
   ended.
 - **Only a device's waiting sockets are held against a number**
@@ -1664,42 +1662,40 @@ stateDiagram-v2
 - **At `act` a socket is ended or it carries work, and never both.** `Permit::working`
   decides in one step under the table's lock, and a socket told to end first hears
   `false` there and closes. The hello wait looks for the hello first and for the end
-  second, so a hello that is there to read when the end is heard is read, and that step
-  counts the socket (`ended_then_worked`). The socket closes all the same. The count
-  says the budget ended a socket that had work to carry, which is what a number that is
-  too low does. It is the case `would_end_then_worked` foretells at `shadow`, and a
-  number is turned on only where that one stayed 0 through the role's read. One stray
-  count is the time between a hello's arrival and its read on a busy pod. A count that
-  keeps growing is the number.
+  second, so a hello that has already arrived when the end is heard is read, and that
+  step counts the socket (`ended_then_worked`). The socket closes all the same.
+  ⚠️ That count is a sign and no measure. It holds an attempt its daemon gave up after
+  its hello was sent: a daemon gives a connection up after 80 s with nothing received
+  (`WS_RX_DEADLINE`), and a pod that reads slowly reads the hello later than that. It
+  does not hold a hello that was still on its way when the socket ended. So it is not
+  `would_end_then_worked` under another name. That one counts, at `shadow`, a marked
+  socket whose hello is read at any later time, and a number is turned on only where it
+  stayed 0 through the role's read. At `act` the first thing to read is `ended` itself,
+  against the `shadow` hours of the same fleet.
 - **The end is heard at every wait between the refusal check and the hello.** That is
   the hello wait, and before it the upgrade's write of the credential's expiry
-  (`stamp_unless_budget_ended`, `crates/modules/fleet/src/socket.rs:2366`, over
-  `unless_budget_ended`, `crates/modules/fleet/src/socket.rs:2336`). The upgrade's task
+  (`stamp_unless_budget_ended`, `crates/modules/fleet/src/socket.rs:2322`, over
+  `unless_budget_ended`, `crates/modules/fleet/src/socket.rs:2292`). The upgrade's task
   waits there for as long as the database takes, and a slow database is when a daemon
   gives an attempt up and dials again. For a socket the budget ended that wait is over at
-  once, and the socket's own task then hears the end in its hello wait: the one place
-  where such a socket is closed, and where a hello it had sent is counted. The write is
+  once, and the socket's own task then hears the end in its hello wait. No other place
+  ends a socket on the budget's word, and a hello that has reached it is counted there. The write is
   not cut off: it goes on to its answer on a task of its own, because a write dropped in
   the middle costs the pool its connection. A socket that is already ended starts none.
   ⚠️ A new wait there needs the same.
 - **A socket whose hello is read is at work from there, also while its registration
   waits on the database.** The budget does not take it back: a live daemon is never cut
   during a slow registration.
-- **A socket the budget ended is told why, in a close frame alone.** The server writes
-  the close frame 4029 with the reason `socket-budget` (`SOCKET_BUDGET`,
-  `crates/remote_control/src/ws_close.rs:31`; `write_budget_close`,
-  `crates/modules/fleet/src/socket.rs:2296`), reads on to the peer's close or its end,
-  and drops the socket, all within 1 s. No typed goodbye goes in front of the frame. A
-  daemon of any version reads a close frame as the end of that connection
-  (`agents/roomlerd/src/signaling.rs:3829`), so on a socket it still holds it counts one
-  failed attempt and dials again. No released daemon reads the frame's code or its
-  reason: they say why to whoever reads a capture. Most such sockets are attempts the
-  daemon gave up, and nothing reads the frame.
-- **After its close frame the server reads on.** That is the closing order of RFC 6455
-  (7.1.1). A socket dropped with bytes unread is reset where it would have been closed,
-  and a reset can cost the peer the frame just written. A daemon sends its hello right
-  after its upgrade, so those bytes can be on their way. What is read is dropped unseen,
-  and a hello among it is not counted.
+- **A socket the budget ended is dropped, and the server writes nothing to it.** No
+  close frame, and no typed goodbye. A daemon that still holds such a socket reads a
+  lost connection (`agents/roomlerd/src/signaling.rs:3837`). Every version counts that
+  as a failed attempt and answers by its reconnect ladder: a wait of at least 1 s that
+  doubles up to 60 s, until a connection lasts 30 s (`ladder_after_drop`,
+  `agents/roomlerd/src/signaling.rs:691`). So a device whose sockets a pod keeps ending
+  dials that pod more and more slowly. ⚠️ A close frame would undo that. A daemon reads
+  one as a clean end (`agents/roomlerd/src/signaling.rs:3829`): its backoff goes back
+  to 1 s and it dials again with no wait. Most such sockets are attempts the daemon
+  gave up, and nothing reads their end.
 - **A device that is refused hears the refusal, whatever the budget did.** A socket
   whose row is removed or quarantined gets `rc:goodbye AgentDeleted` and the close frame
   4003 from its upgrade, which comes before every wait the budget's end is heard in. The
@@ -1714,7 +1710,7 @@ stateDiagram-v2
 - **At `ROOMLER__WS__SOCKET_BUDGET=off` no permit exists.** `admit` answers `None`, and
   every site carries an `Option`.
 - **Where it shows.** Live, to a platform admin, as `local.sockets` of
-  `GET /api/cluster/status` (`snapshot`, `crates/core/src/ws/budget.rs:449`). Kept, as
+  `GET /api/cluster/status` (`snapshot`, `crates/core/src/ws/budget.rs:452`). Kept, as
   one `stats_sockets` document per pod and hour
   ([production-mongo-reads.md](production-mongo-reads.md#11-the-socket-hours-what-each-identity-held)).
   Both carry counts, and no identity: `ended` and `ended_then_worked` are what the
@@ -1724,20 +1720,23 @@ stateDiagram-v2
   1st, 2nd, 4th, 8th… time in an hour, and each ended socket has one debug line
   ([above](#how-an-agent-socket-ended-3517)).
 
-Eight integration cells hold it against a real pod (`crates/tests/src/socket_budget_tests.rs`).
-Four of them open real sockets:
+Nine integration cells hold it against a real pod (`crates/tests/src/socket_budget_tests.rs`).
+Five of them open real sockets:
 `a_devices_socket_waits_until_its_hello_and_leaves_the_table_with_its_task`,
 `a_persons_a_tunnel_clients_and_the_relays_sockets_are_counted_at_work`,
 `with_the_budget_off_a_real_socket_takes_no_permit` and, at `act`,
 `at_act_a_device_over_its_number_holds_the_number_and_its_newest_socket_registers`: a
-device opens one socket more than its number and says no hello, the oldest is closed
-with 4029 `socket-budget`, the newest stays, and a hello on it registers.
+device opens one socket more than its number and says no hello, the oldest is dropped
+with nothing written to it, the newest stays, and a hello on it registers. The fifth,
+`at_act_the_upgrades_write_does_not_hold_a_socket_the_budget_ended`, pauses each
+upgrade in front of its database write (`rc.token_exp_stamp_pause`, which no deployment
+sets): the oldest is dropped, and its place given back, while that write is still out.
 
 Six unit tests drive the hello wait under a budget on a loopback socket
-(`budgeted_hello_on_loopback`, `crates/modules/fleet/src/socket.rs:3081`): the oldest
-waiting socket is closed and the newest stays, at `shadow` every socket stays, a socket
-whose hello is read is never the one ended, a socket told to end closes with its hello
-already sent, and is counted, one whose first frame is no hello ends as the budget's,
-and after its close frame the server reads on. Two more hold the upgrade's wait: the
-end is heard while the work is out and the work goes on, and a socket that is already
-ended starts none.
+(`budgeted_hello_on_loopback`, `crates/modules/fleet/src/socket.rs:3044`): the oldest
+waiting socket is dropped and the newest stays, at `shadow` every socket stays, a socket
+whose hello is read is never the one ended, a socket told to end is dropped with its
+hello already sent, and is counted, one whose first frame is no hello ends as the
+budget's, and such a frame on a socket that is not ended is its caller's. Two more hold
+the upgrade's wait: the end is heard while the work is out and the work goes on, and a
+socket that is already ended starts none.
