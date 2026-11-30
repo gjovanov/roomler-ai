@@ -408,15 +408,18 @@ async fn at_act_a_device_over_its_number_holds_the_number_and_its_newest_socket_
     );
 
     // One more. The oldest is dropped and the newest is let in. Nothing is
-    // written to the oldest: its client reads a lost connection, which every
-    // daemon counts as a failed attempt and answers by its reconnect ladder.
+    // written to the oldest. A WebSocket client reads a stream that ends
+    // with no close frame as an error, and a daemon answers an error by its
+    // reconnect ladder. Only an error will do here: a close frame reads as
+    // `Some(Ok(_))`, and that is what a daemon takes for a clean end and
+    // answers with no wait.
     let mut newest = open_agent_socket(&app, &agent_token).await;
     let mut oldest = held.remove(0);
     let ended = tokio::time::timeout(Duration::from_secs(10), oldest.next())
         .await
         .expect("the oldest socket was not closed within 10 s: every socket stays");
     assert!(
-        matches!(ended, None | Some(Err(_))),
+        matches!(ended, Some(Err(_))),
         "the server wrote to the oldest socket: {ended:?}"
     );
     let now = eventually(budget, Role::Device, |g| g.sockets == number).await;
@@ -513,7 +516,7 @@ async fn at_act_the_upgrades_write_does_not_hold_a_socket_the_budget_ended() {
         .await
         .expect("the oldest socket's upgrade held it for 10 s: it waits for its write");
     assert!(
-        matches!(ended, None | Some(Err(_))),
+        matches!(ended, Some(Err(_))),
         "the server wrote to the oldest socket: {ended:?}"
     );
     let now = eventually(budget, Role::Device, |g| g.sockets == number).await;
