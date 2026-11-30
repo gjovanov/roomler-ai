@@ -130,6 +130,12 @@ impl SessionLink {
         self.0.stop.cancel();
         conn.is_some()
     }
+
+    /// Whether the session was ended ([`Self::end`]).
+    #[cfg(test)]
+    pub(crate) fn ended(&self) -> bool {
+        self.0.stop.is_cancelled()
+    }
 }
 
 /// How long a session a terminate took out of the map without closing its

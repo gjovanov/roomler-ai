@@ -11778,6 +11778,225 @@ mod tests {
         assert!(took_about(before.elapsed(), Duration::from_millis(1)));
         assert!(logs.lines_with(TUNNELS_TORN_DOWN).is_empty());
     }
+
+    // ─── #4719: every way out of R3's stash ends the peer ───────────────
+
+    /// #4719 — R3's stash ([`TUNNEL_QUIC_SURVIVAL`]): every way a peer leaves
+    /// it, but a reclaim that re-adopts it, ends the peer
+    /// ([`crate::tunnel::quic_peer::AgentQuicPeer::end`]). A cell reads the end
+    /// on the peer's own link, which only an end stops
+    /// ([`crate::tunnel::quic_peer::SessionLink::ended`]). The stash is the
+    /// process's, so each cell parks for a tenant of its own.
+    mod r3_stash {
+        use super::*;
+        use crate::tunnel::quic_peer::{AgentQuicPeer, SessionLink};
+        use bson::oid::ObjectId;
+
+        /// The sessions the stash holds for `tenant`, or `None` when it holds
+        /// no slot for it.
+        fn stashed(tenant: &str) -> Option<Vec<ObjectId>> {
+            TUNNEL_QUIC_SURVIVAL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(tenant)
+                .map(|slot| slot.keys().copied().collect())
+        }
+
+        /// The peer the stash holds for `tenant`'s session `sid`.
+        fn stashed_peer(tenant: &str, sid: ObjectId) -> Option<Arc<AgentQuicPeer>> {
+            TUNNEL_QUIC_SURVIVAL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(tenant)
+                .and_then(|slot| slot.get(&sid))
+                .cloned()
+        }
+
+        /// A peer on loopback for a session of its own, and its link.
+        fn peer_and_link(
+            reap_tx: &crate::tunnel::reap::ReapSender,
+        ) -> (ObjectId, Arc<AgentQuicPeer>, SessionLink) {
+            let sid = ObjectId::new();
+            let peer = quic_peer_for(sid, reap_tx);
+            let link = peer.link();
+            (sid, peer, link)
+        }
+
+        /// What the stash still holds for `tenant` ends with the cell.
+        fn end_stashed(tenant: &str) {
+            for peer in reclaim_quic_peers(tenant, true).into_values() {
+                peer.end();
+            }
+        }
+
+        /// Parked past the cap: the stash keeps the cap's worth, and each peer
+        /// it does not keep is ended.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_peer_evicted_past_the_cap_is_ended() {
+            let tenant = ObjectId::new().to_hex();
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let mut map = TunnelQuicPeers::new();
+            let mut links = HashMap::new();
+            for _ in 0..TUNNEL_QUIC_SURVIVAL_CAP + 2 {
+                let (sid, peer, link) = peer_and_link(&reap_tx);
+                map.insert(sid, peer);
+                links.insert(sid, link);
+            }
+            park_quic_peers(&mut map, &tenant, true).await;
+            let kept = stashed(&tenant).expect("the stash holds the tenant's slot");
+            assert_eq!(kept.len(), TUNNEL_QUIC_SURVIVAL_CAP, "the cap holds");
+            let evicted: Vec<&ObjectId> = links.keys().filter(|s| !kept.contains(s)).collect();
+            assert_eq!(evicted.len(), 2, "two went past the cap");
+            for sid in evicted {
+                assert!(links[sid].ended(), "a peer evicted past the cap is ended");
+            }
+            for sid in &kept {
+                assert!(!links[sid].ended(), "a peer the stash keeps is not");
+            }
+            end_stashed(&tenant);
+        }
+
+        /// Two parks with no reclaim between them, each with a peer for the
+        /// same session: the stash holds one peer a session, and the one a
+        /// park displaced is ended.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_peer_a_park_displaces_for_its_own_session_is_ended() {
+            let tenant = ObjectId::new().to_hex();
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let (sid, first, first_link) = peer_and_link(&reap_tx);
+            park_quic_peers(&mut HashMap::from([(sid, first)]), &tenant, true).await;
+            let second = quic_peer_for(sid, &reap_tx);
+            let second_link = second.link();
+            park_quic_peers(&mut HashMap::from([(sid, second)]), &tenant, true).await;
+            assert!(
+                first_link.ended(),
+                "the peer a park displaced for its own session is ended"
+            );
+            assert!(!second_link.ended(), "the one the stash holds now is not");
+            end_stashed(&tenant);
+        }
+
+        /// A reclaim that reads R3's switch off re-adopts nothing, and what the
+        /// stash held for the tenant leaves it ended.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_reclaim_that_reads_r3_off_ends_what_the_stash_held() {
+            let tenant = ObjectId::new().to_hex();
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let (sid, peer, link) = peer_and_link(&reap_tx);
+            park_quic_peers(&mut HashMap::from([(sid, peer)]), &tenant, true).await;
+            assert!(
+                reclaim_quic_peers(&tenant, false).is_empty(),
+                "with R3 off nothing is re-adopted"
+            );
+            assert!(
+                link.ended(),
+                "a peer the stash held is ended at a reclaim that reads R3 off"
+            );
+            assert_eq!(
+                stashed(&tenant),
+                None,
+                "and the stash keeps nothing for the tenant"
+            );
+        }
+
+        /// A parked peer whose accept loop ended is not re-adopted at the
+        /// reclaim, and it leaves the stash ended: one whose client closed the
+        /// connection, and one whose accept loop the cell stops by hand.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_parked_peer_whose_accept_loop_ended_leaves_the_stash_ended() {
+            for client_closed in [true, false] {
+                let mut rig = exit_rig(false).await;
+                let link = rig.map[&rig.sid].link();
+                park_quic_peers(&mut rig.map, &rig.tenant, true).await;
+                let parked = stashed_peer(&rig.tenant, rig.sid).expect("the stash holds the peer");
+                if client_closed {
+                    rig.conn.close(0u32.into(), b"done");
+                } else {
+                    parked.close();
+                }
+                tokio::time::timeout(EXIT_WITHIN, async {
+                    while !parked.accept_ended() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("its accept loop ends");
+                drop(parked);
+                rig.map = reclaim_quic_peers(&rig.tenant, true);
+                assert!(
+                    rig.map.is_empty(),
+                    "a peer whose accept loop ended is not re-adopted"
+                );
+                assert!(
+                    link.ended(),
+                    "it leaves the stash ended (client closed: {client_closed})"
+                );
+                if !client_closed {
+                    rig.closed_by_session_end().await;
+                }
+            }
+        }
+
+        /// An org loop that ends: no connection of it comes back for what its
+        /// tenant parked. This loop's stop is given before it starts, so it
+        /// ends at its first look and dials nothing.
+        #[test]
+        fn an_org_loop_that_ends_ends_what_its_tenant_parked() {
+            let probe = crate::encode::caps::loop_fixture();
+            probe.block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let mut cfg = crate::config::test_fixture();
+                cfg.tenant_id = ObjectId::new().to_hex();
+                let tenant = cfg.tenant_id.clone();
+                let (reap_tx, _reap_rx) = mpsc::channel(8);
+                let (sid, peer, link) = peer_and_link(&reap_tx);
+                park_quic_peers(&mut HashMap::from([(sid, peer)]), &tenant, true).await;
+                assert_eq!(stashed(&tenant), Some(vec![sid]), "parked for the tenant");
+                let (_stop, stopped) = tokio::sync::watch::channel(true);
+                let (view_tx, _view) = tokio::sync::watch::channel(OverlayView::default());
+                let ended = tokio::time::timeout(
+                    EXIT_WITHIN,
+                    crate::signaling::run(
+                        OrgCtx::secondary("r3", crate::token_slot::TokenSlot::new("tok")),
+                        crate::delegate::Delegation::Off,
+                        cfg,
+                        crate::encode::EncoderPreference::Software,
+                        stopped,
+                        Arc::new(AtomicBool::new(false)),
+                        view_tx,
+                        Default::default(),
+                        crate::consent::ConsentBroker::new(
+                            crate::consent::Mode::AutoGrant,
+                            dir.path().join("consent"),
+                        )
+                        .unwrap(),
+                        crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+                        crate::remote_config::RemoteConfigServices::new(
+                            dir.path().join("config.toml"),
+                            Arc::new(tokio::sync::Mutex::new(())),
+                            false,
+                            false,
+                        ),
+                        crate::rc_sessions::RcSessionRegistry::new(),
+                    ),
+                )
+                .await;
+                assert!(
+                    matches!(ended, Ok(Ok(()))),
+                    "the loop ends at its first look: {ended:?}"
+                );
+                assert!(
+                    link.ended(),
+                    "an org loop that ends ends what its tenant parked"
+                );
+                assert_eq!(
+                    stashed(&tenant),
+                    None,
+                    "and the stash keeps nothing for the tenant"
+                );
+            });
+        }
+    }
 }
 
 /// #3857 — FR-93 P6f's notification for an RC prompt, off the WS loop, with
