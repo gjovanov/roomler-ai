@@ -184,7 +184,7 @@ widened it class by class (D4). The staged entries stay beside `all`, so a `PUT`
 alone returns the scope to its last stage. From the agent release that carries FR-138 P4-1 every
 device's switch is on unless someone turned it off, so every device on such a release is told the window.
 Whatever the setting says, the server announces at most 120 s (`MAX_WINDOW_SECS`,
-`crates/modules/fleet/src/resume_scope.rs:489`), and the device keeps a peer no longer than that
+`crates/modules/fleet/src/resume_scope.rs:493`), and the device keeps a peer no longer than that
 either (`WINDOW_CAP`, `agents/roomlerd/src/session_table.rs:71`).
 
 ⚠️ **The `PUT` replaces the whole list.** Read the list first and send it back with your change: a

@@ -314,6 +314,10 @@ pub async fn handle_agent_socket(
         conn_established_ms,
         generation,
         tx: registered_tx.clone(),
+        // FR-158 P2b — the writer's queue, for an answer that waits for room.
+        // It does not hold the queue open; a wait in progress does, until its
+        // message is queued.
+        socket: roomler_core::SocketQueue::new(&sender),
         resume: roomler_core::AgentResume {
             window_secs: resume_window.unwrap_or(0),
             claims: resume_claims,
@@ -387,12 +391,12 @@ pub async fn handle_agent_socket(
         let _ = registered_tx.try_send(ServerMsg::AgentResumeWindow { secs });
         info!(%agent_id, secs, claims = actx.resume.claims.len(), "rc resume window announced");
     }
-    // FR-158 P2 — the tunnel window, right after FR-138's and before anything
-    // answers a tunnel claim (the network module's `hello`, below). Only a
-    // connection that advertises `tunnel-resume` is told one. Then its cell
-    // goes on the hub's entry, so a scope change can set it: a re-announce
-    // that finds the cell comes after this frame, and one that ran before
-    // found none and the next reading corrects it.
+    // FR-158 P2 — the tunnel window, right after FR-138's, queued before the network module's
+    // `hello` (below) answers a tunnel claim. Its answers go into the socket's queue directly,
+    // not through the Hub's channel, so one can reach the device first: P3 takes either order.
+    // Only a connection that advertises `tunnel-resume` is told one. Then its cell goes on the
+    // hub's entry, so a scope change can set it: a re-announce that finds the cell comes after
+    // this frame, and one that ran before found none and the next reading corrects it.
     if let Some(secs) = tunnel_window {
         let _ = registered_tx.try_send(ServerMsg::AgentTunnelResumeWindow { secs });
         info!(%agent_id, secs, claims = kept_tunnel_claims, "tunnel resume window announced");

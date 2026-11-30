@@ -100,7 +100,7 @@ answered:
 
 | Where the answer comes from | The device it passes |
 |---|---|
-| The device's control connection: fleet's read loop, on `rc:rpc.result` ([`socket.rs:787-804`](../crates/modules/fleet/src/socket.rs#L787)) | the connection's own agent id, from its authenticated socket |
+| The device's control connection: fleet's read loop, on `rc:rpc.result` ([`socket.rs:791-808`](../crates/modules/fleet/src/socket.rs#L791)) | the connection's own agent id, from its authenticated socket |
 | The device's SYSTEM service: `POST /api/agent/service/rpc/{request_id}/result` ([`exec_service.rs:410-441`](../crates/modules/fleet/src/exec_service.rs#L410)) | the service credential's device, once `complete` matched the shared row to it |
 
 `Hub::deliver_exec_result`
@@ -119,7 +119,7 @@ does with the delivery:
 |---|---|---|---|
 | `Resolved` | The answer came from the waiter's target, and its caller has the outcome. | nothing more | `delivered_here: true` |
 | `Unknown` | No caller on this pod waits on the request: it gave up, or it waits on another pod. | a DEBUG line | `delivered_here: false`; the shared row holds the outcome |
-| `NotTheTarget` | A caller waits on the request, and the answer did not come from its target. The waiter stays. | a WARN, once a second at most per connection, with the count since the last (`ResultLines`, [`socket.rs:2173`](../crates/modules/fleet/src/socket.rs#L2173)) | a WARN, and `delivered_here: false`; the shared row holds the outcome |
+| `NotTheTarget` | A caller waits on the request, and the answer did not come from its target. The waiter stays. | a WARN, once a second at most per connection, with the count since the last (`ResultLines`, [`socket.rs:2177`](../crates/modules/fleet/src/socket.rs#L2177)) | a WARN, and `delivered_here: false`; the shared row holds the outcome |
 
 **The prompt names the asking org** (#2815). `rc:rpc.exec` carries the org's
 display name, `tenant_name`, as `rc:request` does for a session. `authorize`
@@ -666,7 +666,7 @@ Exit status mirrors the remote command's, so `roomler exec` composes in a
 script: a refusal or failure is non-zero here too, never a silent 0.
 
 The target is a device name or a hex agent id, resolved by the server within
-the caller's org (`crates/modules/fleet/src/socket.rs:1509` `resolve_exec_target`:
+the caller's org (`crates/modules/fleet/src/socket.rs:1513` `resolve_exec_target`:
 hex id → exact name → case-insensitive name). A dashboard **display name** is
 turned into the hex id by the CLI before the request leaves — only when no
 device name matches it, and refused when two devices share it

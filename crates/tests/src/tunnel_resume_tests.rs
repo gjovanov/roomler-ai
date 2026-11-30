@@ -18,7 +18,13 @@
 //!   exit without the verb, nothing is kept and a socket loss ends the
 //!   session at once.
 //!
-//! In P2a every claim is refused (the claim that resumes is P2b).
+//! FR-158 P2b (B1-B8) — the claim that resumes: a device's hello claims its
+//! kept session back, on this pod or another, and hears `rc:tunnel.resumed`
+//! before its read loop starts; the session carries forwards again; a forward
+//! asked for while the exit is away waits for the exit's claim, bounded by
+//! `resume_by`; a claim the org's policy or a removed device no longer allows
+//! is refused; a late write from an older pod loses to the claim; and a
+//! hello ends the rows it does not claim.
 
 use std::time::{Duration, Instant};
 
@@ -30,9 +36,10 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use crate::fixtures::seed::SeededTenant;
 use crate::fixtures::test_app::TestApp;
 use crate::rc_resume_claim_tests::{
-    QUIET, WITHIN, Ws, drop_socket, hello_frame, next_of, oid, scope_all, urlencode,
+    QUIET, WITHIN, Ws, drop_socket, hello_frame, next_of, now_ms, oid, scope_all, urlencode,
 };
 use crate::tunnel_tests::{enroll_agent, read_until, wait_agent_online};
+use roomler_ai_remote_control::signaling::REJECT_REASON_NO_SESSION;
 
 /// The window these cells run under, in seconds (D2's 60).
 const WINDOW: u64 = 60;
@@ -206,7 +213,12 @@ struct Live {
 }
 
 async fn live(window: u64, tag: &str, expect_window: bool) -> Live {
-    let app = pod(window).await;
+    live_on(pod(window).await, tag, expect_window).await
+}
+
+/// [`live`] on the pod `app`.
+async fn live_on(app: TestApp, tag: &str, expect_window: bool) -> Live {
+    let window = app.settings.rc.tunnel_resume_secs;
     scope_all(&app).await;
     let seeded = app.seed_tenant(tag).await;
     let client = device(&app, &seeded, &format!("{tag}-client")).await;
@@ -799,4 +811,631 @@ async fn a_hellos_claims_are_answered_in_the_hello_and_its_added_time_is_reporte
         assert_eq!(before, n, "the claims are answered before the read loop");
         drop_socket(ws).await;
     }
+}
+
+// ─── B1–B8 (P2b) ─────────────────────────────────────────────────────────
+
+const RESUMED: &str = "rc:tunnel.resumed";
+const FORWARD: &str = "rc:tunnel.tcp.forward";
+const REJECT: &str = "rc:tunnel.tcp.reject";
+
+/// Two pods over one database and one Redis, each with the tunnel window
+/// `window`.
+async fn pods(window: u64) -> (TestApp, TestApp) {
+    TestApp::spawn_pair(move |s| {
+        s.rc.tunnel_resume_secs = window;
+        s.rc.presence_batch_ms = 50;
+    })
+    .await
+}
+
+/// The policy the forward cells run under (`live_quic_forward`'s): any
+/// principal may reach any loopback port on any device of the org. Its id.
+async fn allow_loopback(app: &TestApp, seeded: &SeededTenant) -> String {
+    let created: Value = app
+        .auth_post(
+            &format!("/api/tenant/{}/tunnel-policy", seeded.tenant_id),
+            &seeded.admin.access_token,
+        )
+        .json(&json!({
+            "name": "allow-loopback",
+            "subjects": [{ "kind": "all_users" }],
+            "targets": [{ "kind": "all_agents" }],
+            "allowlist": [{
+                "host_pattern": { "kind": "cidr", "value": "127.0.0.0/8" },
+                "port_range": { "low": 1, "high": 65535 }
+            }],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    created["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the policy is created: {created}"))
+        .to_string()
+}
+
+/// How long a hello's claims and its read loop's first answer may take: the
+/// claims' deadline and grace, then [`WITHIN`].
+const CLAIMED_WITHIN: Duration = Duration::from_secs(
+    roomler_ai_mod_network::tunnel_resume::CLAIM_DEADLINE.as_secs()
+        + roomler_ai_mod_network::tunnel_resume::ANSWER_GRACE.as_secs()
+        + WITHIN.as_secs(),
+);
+
+/// How many hellos a cell gives a claim whose refusal wrote nothing.
+const CLAIM_TRIES: usize = 3;
+
+/// The device's hello on `app`, claiming `kept`, read up to R2's marker: the
+/// device then asks for an open of a device that does not exist, and the read
+/// loop's answer (`rc:error` `agent_not_found`) goes out on the connection's
+/// one outbound queue behind the claims' answers. Every frame read before
+/// that answer, in order; each claim's answer is among them.
+async fn claim(app: &TestApp, token: &str, kept: &[(ObjectId, &str)]) -> (Ws, Vec<Value>) {
+    let mut ws = hello_tunnel(app, token, &[VERB], kept).await;
+    send(
+        &mut ws,
+        json!({
+            "t": "rc:tunnel.open", "agent_id": ObjectId::new().to_hex(),
+            "transport": "quic-v1",
+        }),
+    )
+    .await;
+    let mut frames = Vec::new();
+    let deadline = Instant::now() + CLAIMED_WITHIN;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the read loop answers within {CLAIMED_WITHIN:?}: {frames:?}"
+        );
+        let Ok(Some(Ok(Message::Text(text)))) =
+            tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+        else {
+            continue;
+        };
+        let Ok(f) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if f["t"] == "rc:error" && f["code"] == "agent_not_found" {
+            break;
+        }
+        frames.push(f);
+    }
+    for (sid, _) in kept {
+        let _ = answer_of(&frames, *sid);
+    }
+    (ws, frames)
+}
+
+/// The row's number and whether it ended: what a refusal that wrote nothing
+/// leaves as it was.
+async fn written(app: &TestApp, sid: ObjectId) -> (Option<i64>, bool) {
+    row(app, sid)
+        .await
+        .map_or((None, false), |d| (seq_of(&d), ended(&d)))
+}
+
+/// The device's claim of `sid` as `role`, on a new hello each time its refusal
+/// wrote nothing (a fact the claim reads within its bound, the device's
+/// presence among them, was not read in time: R3), until it resumes. The
+/// connection whose claim resumed, and its frames.
+async fn claim_resumed(app: &TestApp, token: &str, sid: ObjectId, role: &str) -> (Ws, Vec<Value>) {
+    for _ in 1..CLAIM_TRIES {
+        let before = written(app, sid).await;
+        let (ws, frames) = claim(app, token, &[(sid, role)]).await;
+        if answer_of(&frames, sid)["t"] == RESUMED {
+            return (ws, frames);
+        }
+        assert_eq!(
+            written(app, sid).await,
+            before,
+            "a refusal that resumes nothing writes nothing: {frames:?}"
+        );
+        drop_socket(ws).await;
+    }
+    claim(app, token, &[(sid, role)]).await
+}
+
+/// The device's claim of `sid` as `role`, on a new hello each time its refusal
+/// wrote nothing, until the refusal ends the row. The refusal's frames and the
+/// ended row.
+async fn claim_refused_and_ended(
+    app: &TestApp,
+    token: &str,
+    sid: ObjectId,
+    role: &str,
+) -> (Vec<Value>, Document) {
+    for n in 1..=CLAIM_TRIES {
+        let (ws, frames) = claim(app, token, &[(sid, role)]).await;
+        let refused = answer_of(&frames, sid);
+        assert_eq!(refused["t"], TERMINATE, "refused: {refused}");
+        if let Some(d) = row(app, sid).await.filter(ended) {
+            return (frames, d);
+        }
+        assert!(
+            n < CLAIM_TRIES,
+            "a refusal that ends the row within {CLAIM_TRIES} hellos: {frames:?}"
+        );
+        drop_socket(ws).await;
+    }
+    unreachable!("the loop returns or fails")
+}
+
+/// The answer to the claim of `sid` among `frames`: its `rc:tunnel.resumed`
+/// or its `rc:tunnel.terminate`.
+fn answer_of(frames: &[Value], sid: ObjectId) -> &Value {
+    frames
+        .iter()
+        .find(|f| (f["t"] == RESUMED || f["t"] == TERMINATE) && f["session_id"] == sid.to_hex())
+        .unwrap_or_else(|| {
+            panic!("the claim of {sid} is answered before the read loop: {frames:?}")
+        })
+}
+
+/// Every frame on `ws` for `within`.
+async fn frames_for(ws: &mut Ws, within: Duration) -> Vec<Value> {
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout_at(deadline, ws.next()).await
+        else {
+            continue;
+        };
+        if let Ok(f) = serde_json::from_str::<Value>(&text) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+fn tcp_request(sid: ObjectId, flow: u32) -> Value {
+    json!({
+        "t": "rc:tunnel.tcp.request", "session_id": sid.to_hex(), "flow_id": flow,
+        "dst_host": "127.0.0.1", "dst_port": 9000,
+    })
+}
+
+/// R5 — the exit answers the forward of `flow`, and its answer reaches the
+/// client.
+async fn exit_answer_reaches_client(exit: &mut Ws, client: &mut Ws, sid: ObjectId, flow: u32) {
+    send(
+        exit,
+        json!({
+            "t": "rc:tunnel.tcp.accept", "session_id": sid.to_hex(), "flow_id": flow,
+            "dc_index": 1,
+        }),
+    )
+    .await;
+    let accepted = next_of(client, "rc:tunnel.tcp.accept", WITHIN)
+        .await
+        .expect("the exit's answer reaches the client");
+    assert_eq!(accepted["session_id"], sid.to_hex(), "{accepted}");
+    assert_eq!(accepted["flow_id"], json!(flow), "{accepted}");
+}
+
+/// A forward the client asks for reaches the exit, and the exit's answer
+/// reaches the client.
+async fn forward_and_answer(client: &mut Ws, exit: &mut Ws, sid: ObjectId, flow: u32) {
+    send(client, tcp_request(sid, flow)).await;
+    let fwd = next_of(exit, FORWARD, WITHIN)
+        .await
+        .expect("the forward reaches the exit");
+    assert_eq!(fwd["session_id"], sid.to_hex(), "{fwd}");
+    assert_eq!(fwd["flow_id"], json!(flow), "{fwd}");
+    exit_answer_reaches_client(exit, client, sid, flow).await;
+}
+
+fn seq_of(d: &Document) -> Option<i64> {
+    match d.get("attach_seq") {
+        Some(Bson::Int64(n)) => Some(*n),
+        Some(Bson::Int32(n)) => Some(i64::from(*n)),
+        _ => None,
+    }
+}
+
+fn pod_of(d: &Document, half: &str) -> String {
+    d.get_document(half)
+        .ok()
+        .and_then(|h| h.get_str("pod").ok())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn has_resume_by(d: &Document) -> bool {
+    matches!(d.get("resume_by"), Some(Bson::DateTime(_)))
+}
+
+/// B1 — both devices' sockets drop with pod 1, and both hello on pod 2
+/// claiming the session, the client first: each hears `rc:tunnel.resumed`
+/// in its hello, before its read loop; the row is at `attach_seq` 2 with no
+/// `resume_by` and both halves on pod 2; and a new forward reaches the exit,
+/// whose answer reaches the client.
+#[tokio::test]
+async fn a_session_whose_halves_drop_with_their_pod_is_claimed_on_the_other_and_forwards_again() {
+    let (pod1, pod2) = pods(WINDOW).await;
+    let l = live_on(pod1, "fr158-b1", false).await;
+    allow_loopback(&l.app, &l.seeded).await;
+    settle(&l).await;
+    let first = pod_of(&row(&l.app, l.sid).await.expect("the row"), "exit");
+    drop_socket(l.client_ws).await;
+    drop_socket(l.exit_ws).await;
+    row_when(&l.app, l.sid, |d| {
+        half_away(d, "client") && half_away(d, "exit")
+    })
+    .await
+    .expect("both halves detached");
+
+    let (mut client_ws, frames) = claim_resumed(&pod2, &l.client.token, l.sid, "client").await;
+    let answer = answer_of(&frames, l.sid);
+    assert_eq!(answer["t"], RESUMED, "the client's claim resumes: {answer}");
+    let (mut exit_ws, frames) = claim_resumed(&pod2, &l.exit.token, l.sid, "exit").await;
+    let answer = answer_of(&frames, l.sid);
+    assert_eq!(answer["t"], RESUMED, "the exit's claim resumes: {answer}");
+
+    let d = row_when(&pod2, l.sid, |d| seq_of(d) == Some(2))
+        .await
+        .expect("the row is at attach_seq 2");
+    assert!(!has_resume_by(&d) && !ended(&d), "whole again: {d}");
+    assert!(!half_away(&d, "client") && !half_away(&d, "exit"), "{d}");
+    assert_eq!(pod_of(&d, "client"), pod_of(&d, "exit"), "one pod: {d}");
+    assert_ne!(pod_of(&d, "exit"), first, "the other pod: {d}");
+    forward_and_answer(&mut client_ws, &mut exit_ws, l.sid, 1).await;
+}
+
+/// B2 — the exit's socket drops; a forward the client asks for meanwhile is
+/// neither refused nor relayed while the exit is away; the exit's claim is
+/// answered `rc:tunnel.resumed`, the held request then reaches the exit, and
+/// the exit's answer reaches the client.
+#[tokio::test]
+async fn a_forward_while_the_exit_is_away_waits_for_its_claim_and_then_reaches_it() {
+    let mut l = live(WINDOW, "fr158-b2", false).await;
+    allow_loopback(&l.app, &l.seeded).await;
+    settle(&l).await;
+    drop_socket(l.exit_ws).await;
+    row_when(&l.app, l.sid, |d| half_away(d, "exit"))
+        .await
+        .expect("the exit's half is detached");
+    send(&mut l.client_ws, tcp_request(l.sid, 7)).await;
+    held_once(&l.app, l.sid).await;
+    let meanwhile = frames_for(&mut l.client_ws, QUIET).await;
+    assert!(
+        !meanwhile
+            .iter()
+            .any(|f| f["t"] == REJECT || f["t"] == TERMINATE),
+        "the request waits, unrefused, while the exit is away: {meanwhile:?}"
+    );
+
+    let (mut exit_ws, frames) = claim_resumed(&l.app, &l.exit.token, l.sid, "exit").await;
+    let resumed = frames
+        .iter()
+        .position(|f| f["t"] == RESUMED && f["session_id"] == l.sid.to_hex());
+    assert!(resumed.is_some(), "the exit's claim resumes: {frames:?}");
+    let fwd = match frames.iter().position(|f| f["t"] == FORWARD) {
+        Some(at) => {
+            assert!(
+                at > resumed.unwrap(),
+                "the claim's answer first: {frames:?}"
+            );
+            frames[at].clone()
+        }
+        None => next_of(&mut exit_ws, FORWARD, WITHIN)
+            .await
+            .expect("the held request reaches the exit"),
+    };
+    assert_eq!(fwd["session_id"], l.sid.to_hex(), "{fwd}");
+    assert_eq!(fwd["flow_id"], json!(7), "{fwd}");
+    exit_answer_reaches_client(&mut exit_ws, &mut l.client_ws, l.sid, 7).await;
+}
+
+/// The pod's entry for `sid` once it holds one forward request while its
+/// exit is away, within [`WITHIN`].
+async fn held_once(app: &TestApp, sid: ObjectId) {
+    let deadline = Instant::now() + WITHIN;
+    loop {
+        let held = app.state.network().tunnel_kept.get(&sid).map(|k| {
+            assert_eq!(k.exit.conn, None, "the exit is away");
+            k.held.len()
+        });
+        if held == Some(1) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the request is held within {WITHIN:?}: {held:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// B3's window: long enough that the request is held, and seen held, well
+/// before `resume_by`.
+const B3_WINDOW: u64 = 6;
+
+/// B3 — the exit never comes back (window 6 s): a forward the client asks for
+/// while it is away is held, and neither refused nor relayed before
+/// `resume_by`; then the client hears the session's end, and after it the
+/// request's refusal as a missing session.
+#[tokio::test]
+async fn a_forward_while_the_exit_is_away_is_refused_once_the_session_ends() {
+    let mut l = live(B3_WINDOW, "fr158-b3", false).await;
+    allow_loopback(&l.app, &l.seeded).await;
+    settle(&l).await;
+    drop_socket(l.exit_ws).await;
+    let d = row_when(&l.app, l.sid, |d| half_away(d, "exit"))
+        .await
+        .expect("the exit's half is detached");
+    send(&mut l.client_ws, tcp_request(l.sid, 3)).await;
+    held_once(&l.app, l.sid).await;
+    let left = ms(&d, "resume_by") - now_ms() - 300;
+    assert!(
+        left > 0,
+        "the request is held before resume_by, {left} ms ahead"
+    );
+    let early = frames_for(&mut l.client_ws, Duration::from_millis(left.unsigned_abs())).await;
+    assert!(
+        !early
+            .iter()
+            .any(|f| f["t"] == REJECT || f["t"] == TERMINATE),
+        "nothing before resume_by: {early:?}"
+    );
+    let mut after = Vec::new();
+    let deadline = Instant::now() + WITHIN;
+    while Instant::now() < deadline && !after.iter().any(|f: &Value| f["t"] == REJECT) {
+        after.extend(frames_for(&mut l.client_ws, Duration::from_millis(200)).await);
+    }
+    let end = after
+        .iter()
+        .position(|f| f["t"] == TERMINATE)
+        .unwrap_or_else(|| panic!("the client hears the end: {after:?}"));
+    let refused = after
+        .iter()
+        .position(|f| f["t"] == REJECT)
+        .unwrap_or_else(|| panic!("and the request's refusal: {after:?}"));
+    assert!(end < refused, "the end first, then the refusal: {after:?}");
+    assert_eq!(
+        told(&after[end], l.sid),
+        ("server_terminated".into(), false)
+    );
+    assert_eq!(after[refused]["flow_id"], json!(3), "{after:?}");
+    assert_eq!(
+        after[refused]["reason"], REJECT_REASON_NO_SESSION,
+        "{after:?}"
+    );
+}
+
+/// B4 — while the exit's org admits the session, the exit's claim resumes;
+/// once the only policy is deleted, the exit's next claim is refused and asked
+/// to close, the client is told (and not asked to close), and the row ends at
+/// the claim.
+#[tokio::test]
+async fn a_claim_the_policy_no_longer_admits_is_refused_and_the_other_half_is_told() {
+    let mut l = live(WINDOW, "fr158-b4", false).await;
+    let policy = allow_loopback(&l.app, &l.seeded).await;
+    settle(&l).await;
+    drop_socket(l.exit_ws).await;
+    row_when(&l.app, l.sid, |d| half_away(d, "exit"))
+        .await
+        .expect("the exit's half is detached");
+    let (exit_ws, frames) = claim_resumed(&l.app, &l.exit.token, l.sid, "exit").await;
+    let answer = answer_of(&frames, l.sid);
+    assert_eq!(answer["t"], RESUMED, "admitted, it resumes: {answer}");
+    drop_socket(exit_ws).await;
+    row_when(&l.app, l.sid, |d| {
+        half_away(d, "exit") && seq_of(d) == Some(1)
+    })
+    .await
+    .expect("the exit's half is detached again, at 1");
+
+    let resp = l
+        .app
+        .auth_delete(
+            &format!("/api/tenant/{}/tunnel-policy/{policy}", l.seeded.tenant_id),
+            &l.seeded.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        resp.status().is_success(),
+        "the policy's delete: {}",
+        resp.status()
+    );
+    let (frames, d) = claim_refused_and_ended(&l.app, &l.exit.token, l.sid, "exit").await;
+    assert_eq!(
+        told(answer_of(&frames, l.sid), l.sid),
+        ("server_terminated".into(), true),
+        "refused, and asked to close"
+    );
+    let end = next_of(&mut l.client_ws, TERMINATE, WITHIN)
+        .await
+        .expect("the client is told");
+    assert_eq!(told(&end, l.sid), ("server_terminated".into(), false));
+    assert_eq!(d.get_str("end_source").ok(), Some("claim"), "{d}");
+}
+
+/// B5 — both devices' sockets drop with pod 1; the exit's claim on pod 2
+/// resumes, waiting for its client; the exit drops again, and the client
+/// device is removed during the gap (its row as the removal leaves it, before
+/// any end of its sessions); the exit's next claim is refused, asked to close,
+/// and the row ends at the claim.
+#[tokio::test]
+async fn a_claim_whose_other_device_was_removed_during_the_gap_is_refused() {
+    let (pod1, pod2) = pods(WINDOW).await;
+    let l = live_on(pod1, "fr158-b5", false).await;
+    allow_loopback(&l.app, &l.seeded).await;
+    settle(&l).await;
+    drop_socket(l.client_ws).await;
+    drop_socket(l.exit_ws).await;
+    row_when(&l.app, l.sid, |d| {
+        half_away(d, "client") && half_away(d, "exit")
+    })
+    .await
+    .expect("both halves detached");
+    let (exit_ws, frames) = claim_resumed(&pod2, &l.exit.token, l.sid, "exit").await;
+    let answer = answer_of(&frames, l.sid);
+    assert_eq!(
+        answer["t"], RESUMED,
+        "it resumes, waiting for its client: {answer}"
+    );
+    let d = row_when(&pod2, l.sid, |d| seq_of(d) == Some(1))
+        .await
+        .expect("the row at 1");
+    assert!(
+        has_resume_by(&d),
+        "its client is away: the wait is bounded: {d}"
+    );
+    drop_socket(exit_ws).await;
+    row_when(&pod2, l.sid, |d| half_away(d, "exit"))
+        .await
+        .expect("the exit's half is detached again");
+
+    pod2.db
+        .collection::<Document>("agents")
+        .update_one(
+            doc! { "_id": l.client.id },
+            doc! { "$set": { "deleted_at": DateTime::now() } },
+        )
+        .await
+        .expect("the client device removed");
+    let (frames, d) = claim_refused_and_ended(&pod2, &l.exit.token, l.sid, "exit").await;
+    assert_eq!(
+        told(answer_of(&frames, l.sid), l.sid),
+        ("server_terminated".into(), true),
+        "refused, and asked to close"
+    );
+    assert_eq!(d.get_str("end_source").ok(), Some("claim"), "{d}");
+}
+
+/// B6 — the exit's socket to pod 1 stays open while the exit hellos on pod 2
+/// claiming the session: it resumes at `attach_seq` 1 with the exit's half on
+/// pod 2. When pod 1's socket then drops, its late write loses: the row keeps
+/// `attach_seq` 1, the exit's connection and no exit `detached_at`, and the
+/// client on pod 1 hears no end.
+#[tokio::test]
+async fn a_claim_on_the_other_pod_survives_the_first_pods_late_detach() {
+    let (pod1, pod2) = pods(WINDOW).await;
+    let mut l = live_on(pod1, "fr158-b6", false).await;
+    allow_loopback(&l.app, &l.seeded).await;
+    settle(&l).await;
+    let (_exit2, frames) = claim_resumed(&pod2, &l.exit.token, l.sid, "exit").await;
+    let answer = answer_of(&frames, l.sid);
+    assert_eq!(answer["t"], RESUMED, "the claim on pod 2 resumes: {answer}");
+    let claimed = row_when(&pod2, l.sid, |d| seq_of(d) == Some(1))
+        .await
+        .expect("the row at attach_seq 1");
+    let exit_conn = claimed
+        .get_document("exit")
+        .ok()
+        .and_then(|h| h.get_str("conn").ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| panic!("the exit's half is attached: {claimed}"));
+
+    drop_socket(l.exit_ws).await;
+    // Pod 1's late detach has run once its entry has the exit away and the
+    // number its lost write read back.
+    let deadline = Instant::now() + WITHIN;
+    loop {
+        let late = l
+            .app
+            .state
+            .network()
+            .tunnel_kept
+            .get(&l.sid)
+            .map(|k| (k.exit.conn.clone(), k.seq));
+        if late == Some((None, 1)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pod 1's late detach runs within {WITHIN:?}: {late:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        next_of(&mut l.client_ws, TERMINATE, QUIET).await.is_none(),
+        "the client hears no end from pod 1's drop"
+    );
+    let d = row(&pod2, l.sid).await.expect("the row");
+    assert_eq!(seq_of(&d), Some(1), "{d}");
+    let exit = d.get_document("exit").unwrap();
+    assert_eq!(exit.get_str("conn").ok(), Some(exit_conn.as_str()), "{d}");
+    assert!(
+        matches!(exit.get("detached_at"), None | Some(Bson::Null)),
+        "the late detach did not touch the claimed half: {d}"
+    );
+    assert!(!ended(&d), "{d}");
+}
+
+/// B7 — a row a dead pod left attached, naming the exit, that the exit's
+/// hello does not claim ends at the hello's registration (`registration`); a
+/// row the same hello claims is resumed, and the registration leaves it open.
+#[tokio::test]
+async fn a_session_the_devices_hello_does_not_claim_ends_at_its_registration() {
+    let app = pod(WINDOW).await;
+    scope_all(&app).await;
+    let seeded = app.seed_tenant("fr158-b7").await;
+    allow_loopback(&app, &seeded).await;
+    let exit = device(&app, &seeded, "fr158-b7-exit").await;
+    let client = device(&app, &seeded, "fr158-b7-client").await;
+    let tenant = oid(&seeded.tenant_id);
+    let (unclaimed, claimed) = (ObjectId::new(), ObjectId::new());
+    insert(&app, leftover(unclaimed, tenant, client.id, exit.id, None)).await;
+    insert(&app, leftover(claimed, tenant, client.id, exit.id, None)).await;
+    // The registration read reads the device's presence first, within its
+    // bound: one not read in time reads nothing, and the device's next hello
+    // reads again. Each hello's claim resumes the claimed row once more.
+    let mut resumed = 0;
+    let (_ws, d) = loop {
+        let (ws, frames) = claim_resumed(&app, &exit.token, claimed, "exit").await;
+        let answer = answer_of(&frames, claimed);
+        assert_eq!(answer["t"], RESUMED, "the claimed row resumes: {answer}");
+        resumed += 1;
+        if let Some(d) = row_when(&app, unclaimed, ended).await {
+            break (ws, d);
+        }
+        assert!(
+            resumed < CLAIM_TRIES,
+            "the row the hello does not claim ends within {CLAIM_TRIES} hellos"
+        );
+        drop_socket(ws).await;
+        row_when(&app, claimed, |d| half_away(d, "exit"))
+            .await
+            .expect("the claimed row's exit half is detached again");
+    };
+    assert_eq!(d.get_str("end_source").ok(), Some("registration"), "{d}");
+    let d = row(&app, claimed).await.expect("the claimed row");
+    assert!(
+        !ended(&d) && seq_of(&d) == i64::try_from(resumed).ok(),
+        "{d}"
+    );
+}
+
+/// B8 — the exit's device ends a kept session while its half is away: back
+/// on a connection that holds no tunnel window (it advertises no
+/// `tunnel-resume`), it sends its own `rc:tunnel.terminate`. The attached
+/// client hears that end (not asked to close anything), and the row records
+/// it (`exit`).
+#[tokio::test]
+async fn an_exits_end_of_a_kept_session_reaches_its_attached_client() {
+    let mut l = live(WINDOW, "fr158-b8", false).await;
+    settle(&l).await;
+    drop_socket(l.exit_ws).await;
+    row_when(&l.app, l.sid, |d| half_away(d, "exit"))
+        .await
+        .expect("the exit's half is detached");
+    let mut exit_ws = hello_tunnel(&l.app, &l.exit.token, &[], &[]).await;
+    send(
+        &mut exit_ws,
+        json!({ "t": TERMINATE, "session_id": l.sid.to_hex(), "reason": "idle_timeout" }),
+    )
+    .await;
+    let end = next_of(&mut l.client_ws, TERMINATE, WITHIN)
+        .await
+        .expect("the client hears the exit's end");
+    assert_eq!(told(&end, l.sid), ("idle_timeout".into(), false));
+    let d = row_when(&l.app, l.sid, ended).await.expect("the row ends");
+    assert_eq!(d.get_str("end_source").ok(), Some("exit"), "{d}");
 }
