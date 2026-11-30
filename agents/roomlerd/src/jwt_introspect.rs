@@ -83,6 +83,26 @@ pub fn parse_unverified(token: &str) -> Result<JwtView, IntrospectError> {
     })
 }
 
+/// FR-155 P3-2 — the token generation an agent token carries (its `gen`
+/// claim), read without verifying it, as the server reads it: absent is 0.
+/// `None` when the token does not parse, or its `gen` is not a `u32`, which
+/// the server never mints.
+pub fn generation(token: &str) -> Option<u32> {
+    let mut parts = token.split('.');
+    let (_header, payload, _signature) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let claims: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes).ok()?;
+    match claims.get("gen") {
+        None => Some(0),
+        Some(value) => value.as_u64().and_then(|g| u32::try_from(g).ok()),
+    }
+}
+
 /// `true` when the token's `exp` claim is in the past (or missing —
 /// missing-exp tokens are treated as expired to avoid the wizard
 /// presenting a "valid forever" enrollment token).
@@ -212,6 +232,30 @@ mod tests {
         assert!(is_likely_expired(&view, 1001));
         assert!(is_likely_expired(&view, 1000)); // boundary: exp <= now
         assert!(!is_likely_expired(&view, 999));
+    }
+
+    /// FR-155 P3-2 — `gen` as the server reads it: absent is 0, and a value
+    /// the server never mints reads as `None`.
+    #[test]
+    fn generation_reads_the_gen_claim_as_the_server_does() {
+        let gen_of = |claims: serde_json::Value| generation(&forge_token(claims));
+        assert_eq!(gen_of(serde_json::json!({ "exp": 1 })), Some(0));
+        assert_eq!(gen_of(serde_json::json!({ "gen": 3 })), Some(3));
+        for not_minted in [
+            serde_json::json!(-1),
+            serde_json::json!(4_294_967_296_u64),
+            serde_json::json!("1"),
+            serde_json::json!(1.5),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(
+                gen_of(serde_json::json!({ "gen": not_minted })),
+                None,
+                "{not_minted}"
+            );
+        }
+        assert_eq!(generation("aaa.bbb"), None);
+        assert_eq!(generation("aaa.!!!.ccc"), None);
     }
 
     #[test]

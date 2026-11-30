@@ -836,6 +836,98 @@ impl RemoteConfigServices {
         .ok()
         .flatten()
     }
+
+    /// FR-155 P3-2 — the agent token the config file holds for the
+    /// `[[orgs]]` entry `label`, where that entry is the enrollment of
+    /// `(server_url, tenant_id)` and of device `agent_id`. `Ok(None)` when the
+    /// file holds no such entry: another label, another identity or another
+    /// device. `Err` when the file cannot be read.
+    ///
+    /// Read under the write lock so it never sees a save half-applied.
+    pub async fn held_agent_token(
+        &self,
+        label: &str,
+        server_url: &str,
+        tenant_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<String>, String> {
+        let _guard = self.lock.lock().await;
+        let path = self.path.clone();
+        let (label, server_url) = (label.to_string(), server_url.to_string());
+        let (tenant_id, agent_id) = (tenant_id.to_string(), agent_id.to_string());
+
+        tokio::task::spawn_blocking(move || {
+            let cfg = crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
+            Ok(cfg
+                .find_org(&label)
+                .filter(|o| {
+                    o.server_url == server_url && o.tenant_id == tenant_id && o.agent_id == agent_id
+                })
+                .map(|o| o.agent_token.clone()))
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("token read task join: {e}")))
+    }
+
+    /// FR-155 P3-2 — save `new_token`, the next generation's token of the
+    /// enrollment `(server_url, tenant_id)` of device `agent_id`, wherever
+    /// the file holds it now (as [`Self::persist_agent_token`] finds it),
+    /// under the same write lock and the same atomic `config::save`.
+    ///
+    /// Generations are compared, never bytes: a file that already holds a
+    /// token of this generation or a later one keeps it, and that token is
+    /// returned ([`Saved::Kept`]). A renewal saved meanwhile changed the
+    /// file's bytes at the earlier generation, so it is written over. A file
+    /// with no such enrollment, or one of another device, writes nothing
+    /// ([`Saved::NotHeld`]).
+    ///
+    /// The re-key saves only under the one-row lock: `_permit` is the proof
+    /// that this process holds it ([`crate::one_row::WritePermit`]).
+    ///
+    /// [`Saved::Kept`]: crate::credential_rotation::Saved::Kept
+    /// [`Saved::NotHeld`]: crate::credential_rotation::Saved::NotHeld
+    pub async fn persist_rotated_token(
+        &self,
+        _permit: &crate::one_row::WritePermit,
+        server_url: &str,
+        tenant_id: &str,
+        agent_id: &str,
+        new_token: String,
+    ) -> Result<crate::credential_rotation::Saved, String> {
+        use crate::credential_rotation::Saved;
+        let _guard = self.lock.lock().await;
+        let path = self.path.clone();
+        let (server_url, tenant_id) = (server_url.to_string(), tenant_id.to_string());
+        let agent_id = agent_id.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let mut cfg =
+                crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
+            let (token, stored_id) = if cfg.is_primary_identity(&server_url, &tenant_id) {
+                (&mut cfg.agent_token, &cfg.agent_id)
+            } else {
+                match cfg.find_org_by_identity_mut(&server_url, &tenant_id) {
+                    Some(org) => (&mut org.agent_token, &org.agent_id),
+                    None => return Ok(Saved::NotHeld),
+                }
+            };
+            if *stored_id != agent_id {
+                return Ok(Saved::NotHeld);
+            }
+            let held = crate::jwt_introspect::generation(token);
+            let new = crate::jwt_introspect::generation(&new_token);
+            if let (Some(held), Some(new)) = (held, new)
+                && held >= new
+            {
+                return Ok(Saved::Kept(token.clone()));
+            }
+            *token = new_token;
+            crate::config::save(&path, &cfg).map_err(|e| format!("saving config: {e:#}"))?;
+            Ok(Saved::Saved)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("token save task join: {e}")))
+    }
 }
 
 /// FR-103 — what [`RemoteConfigServices::persist_agent_token`] did.

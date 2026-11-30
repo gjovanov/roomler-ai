@@ -78,7 +78,7 @@ sequenceDiagram
 
 ### On a 401: recover before backing off
 
-When the server refuses the token at the socket (`agents/roomlerd/src/signaling.rs:1465`), the loop tries two things before its back-off ladder:
+When the server refuses the token at the socket (`agents/roomlerd/src/signaling.rs:1508`), the loop tries two things before its back-off ladder:
 
 1. **A newer token in the config file**, matched by server, tenant *and* device id. `roomlerd re-enroll` (or the companion's Re-enroll) wrote it while the daemon ran. Before FR-103 the daemon ignored it until a restart.
 2. **A renewal**, which the server grants up to **90 days past `exp`** (`RENEWAL_GRACE_SECS`, `crates/services/src/auth/mod.rs:116`). On the renew routes only; every other route enforces `exp` as before.
@@ -148,7 +148,7 @@ The server logs each revive: `enroll: a removed device enrolled again and starts
 
 ### A connected device is told at once, and its socket ends within 5 s (#2267, #4670)
 
-A removal ends with a **kick**, run on the pod the request landed on and, through the control channel, on the pod that holds the device's socket (`kick`, `crates/modules/fleet/src/removal.rs:121`). It takes the device out of the hub and queues `rc:goodbye AgentDeleted` on its socket (`Hub::kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1354`). The daemon stops on it exactly as it does when a connection is refused: it closes its peers, raises the needs-attention sentinel, drops any exit-node routes and exits 7 (`agents/roomlerd/src/signaling.rs:1579`).
+A removal ends with a **kick**, run on the pod the request landed on and, through the control channel, on the pod that holds the device's socket (`kick`, `crates/modules/fleet/src/removal.rs:121`). It takes the device out of the hub and queues `rc:goodbye AgentDeleted` on its socket (`Hub::kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1354`). The daemon stops on it exactly as it does when a connection is refused: it closes its peers, raises the needs-attention sentinel, drops any exit-node routes and exits 7 (`agents/roomlerd/src/signaling.rs:1622`).
 
 Before #2267 the kick took the device out of the hub, with no goodbye.
 
@@ -253,12 +253,14 @@ The cells. Unit: `the_registrations_read_admits_only_a_row_the_upgrade_admits` (
 | server | `rc.removal_goodbye` (`ROOMLER__RC__REMOVAL_GOODBYE`) | on | the device is not told at the kick. Its socket still ends within 5 s of the kick, and the device hears of its removal at its next connection, which is refused |
 | device | `ROOMLERD_TOKEN_RENEWAL=0` | on | no renewal and no adopting a token from the file: the token it started with, as before FR-103 |
 | device | `ROOMLERD_TOKEN_RENEW_BEFORE_DAYS=N` | unset | renew exactly *N* days before expiry (testing) |
+| device | `ROOMLERD_CREDENTIAL_ROTATION=0` | on | root's daemon on a one-row Mac makes no first request for a moved enrollment's new credentials: its `rekey.json` entry stays `pending` and visible, and one already `requested` is asked again with its key (FR-155 P3) |
 
 > ⚠️ On an attended Windows install the signalling loop runs in the per-user **worker**, which does not inherit a service's environment. To set a device knob there, set a machine-wide environment variable and restart the machine.
 
 ## 6. Seeing it
 
 - **`roomler status`** prints `credential  expires in N days` for the primary enrollment, and one line per enrollment on a multi-org device. It is read from the token in use, so it moves the moment a renewal lands. An expired token says how much grace is left.
+- **`roomler status`** also prints `credentials <word>` under each `[[orgs]]` enrollment of root's daemon on a one-row Mac, in the words `Status` carries: `current` (nothing pending), `rekey_pending` (root's daemon asks for the moved enrollment's new credentials once no live work holds the device and the server answers) or `rekey_refused` (the server refused them; the enrollment goes on with its current token). A word this release does not know prints as `?`. Every other daemon reports none, and none is printed (FR-155 P3-2, `agents/roomlerd/src/credential_rotation.rs`).
 - **The dashboard** stays quiet for a healthy device. A device within 60 days of expiry gets an amber "credential expires in N d" chip in its Status cell (it is not renewing: an agent too old, or a refused renewal). An expired one gets a red chip that says whether the grace still covers it.
 - **The device row** records the `exp` of the newest token the device holds (`token_exp`), and the API returns it as `token_expires_at`. A renewal records it at once: the device keeps its socket and presents the new token only when it reconnects, which can be weeks away. Every connect then records the token actually presented, so a device that lost a renewal's answer is corrected at its next connect (`agent.rs` `self_renew`, `socket.rs` at the upgrade).
 
@@ -269,3 +271,4 @@ The cells. Unit: `the_registrations_read_admits_only_a_row_the_upgrade_admits` (
 - [`security-baseline.md`](security-baseline.md) — the device plane.
 - [`multi-org.md`](multi-org.md) — one token per enrollment.
 - `docs/fr/FR-103-device-credentials-renew-themselves.md` — the spec, decisions and field log.
+- `docs/fr/FR-155-one-row-new-credentials.md` — a one-row conversion's new credentials: root's daemon carries the re-key (P3).
