@@ -29,8 +29,8 @@
 //! At [`Level::Act`] a socket is ended or it carries work, and never both:
 //! [`Permit::working`] is the one step that decides, under the table's lock.
 //! A socket told to end before it takes that step hears `false` there and
-//! closes. It is counted too, because it is the same case seen at `act`: the
-//! budget cut a socket that had work to carry.
+//! closes. It is counted too: its hello had arrived. That count is a sign
+//! and no measure: `docs/real-time.md` says what it holds and what it misses.
 //!
 //! What a socket does when it is told to end ([`Permit::ended`]), which
 //! sockets count as working and how many an identity may hold are its role's
@@ -176,7 +176,7 @@ struct Slot {
     /// The one `act` would have ended (`shadow`). It stays, and is not
     /// counted against the number again.
     marked: bool,
-    /// Told to end, and it had work to carry by then: [`Permit::working`]
+    /// Told to end, and its hello had arrived by then: [`Permit::working`]
     /// answered `false`. Counted once.
     late: bool,
     end: Arc<End>,
@@ -393,6 +393,9 @@ impl SocketBudget {
                         u64::try_from(oldest.since.elapsed().as_millis()).unwrap_or(u64::MAX);
                     if level == Level::Act {
                         oldest.ending = true;
+                        // The flag in the same step, so `is_ended` and the
+                        // table never differ. `raise`, after the lock, wakes.
+                        oldest.end.raised.store(true, Ordering::SeqCst);
                         to_end.push(oldest.end.clone());
                         boot[r].ended += 1;
                         hour[r].ended += 1;
@@ -571,8 +574,8 @@ pub struct Gauges {
     /// Marked at shadow, and then went on to carry work.
     pub would_end_then_worked_total: u64,
     pub ended_total: u64,
-    /// Ended at act, and had work to carry by then: the socket closed all
-    /// the same.
+    /// Ended at act, and its hello had arrived by then: the socket closed
+    /// all the same.
     pub ended_then_worked_total: u64,
 }
 
@@ -643,8 +646,8 @@ impl Permit {
     ///
     /// `false` if the budget ended this socket first (`act`). Its end is
     /// already told, so its task closes it and takes the work up nowhere.
-    /// That socket is counted (`ended_then_worked`): the budget ended a
-    /// socket with work to carry, which a number that is too low does.
+    /// That socket is counted (`ended_then_worked`): a hello had reached a
+    /// socket the budget ended, from a daemon that may still hold it.
     ///
     /// One step under the table's lock, so a socket is ended or at work and
     /// never both. Without it, a socket told to end between its task's last

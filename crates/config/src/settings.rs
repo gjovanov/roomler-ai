@@ -1213,6 +1213,14 @@ pub struct RcSettings {
     /// integration tests set it to change the row during the pause.
     #[serde(skip)]
     pub registration_row_check_pause: Option<std::time::Duration>,
+    /// FR-162 P1 — a test's pause in the upgrade of a device's control
+    /// socket: in front of the write of the credential's expiry, which the
+    /// upgrade waits for unless the socket budget ended the socket. `None`
+    /// everywhere else: a deployment never pauses there, and `serde(skip)`
+    /// keeps this out of the environment and every config file. The
+    /// integration tests set it to end a socket during the pause.
+    #[serde(skip)]
+    pub token_exp_stamp_pause: Option<std::time::Duration>,
     /// #4704 — each pod's round, once a period of `presence_sweep_secs`,
     /// reads the rows of the device control sockets it holds, whatever the
     /// token rotation says, and ends a socket whose row is removed or
@@ -1268,6 +1276,7 @@ impl Default for RcSettings {
             user_socket_send_deadline: None,
             agent_socket_send_deadline: None,
             registration_row_check_pause: None,
+            token_exp_stamp_pause: None,
             row_liveness_check: true,
         }
     }

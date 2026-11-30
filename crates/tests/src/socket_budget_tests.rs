@@ -16,11 +16,9 @@ use std::time::Duration;
 
 use bson::{Document, doc, oid::ObjectId};
 use futures::StreamExt;
-use roomler_ai_remote_control::ws_close::{SOCKET_BUDGET, SOCKET_BUDGET_CODE};
 use roomler_core::ws::budget::{Gauges, Level, Policy, Role, SocketBudget, wall_ms};
 use roomler_core::ws::budget_record::{HOUR_MS, RECORD_VERSION, record_now};
 use tokio_tungstenite::connect_async;
-use tokio_tungstenite::tungstenite::Message;
 
 use crate::agent_presence_tests::{enroll, open_agent_socket, say_hello, urlencode};
 use crate::fixtures::test_app::TestApp;
@@ -384,9 +382,9 @@ async fn stays_open_and_quiet(
 
 /// FR-162 AC3 — through the real upgrade and the real socket task, at `act`:
 /// a device that opens one socket more than its number, and says no hello on
-/// any of them, holds its number at most. The oldest is closed with the
-/// budget's own close frame, the newest is one that stays, and a hello on the
-/// newest registers. Before P1 every one of them stays.
+/// any of them, holds its number at most. The oldest is dropped with nothing
+/// written to it, the newest is one that stays, and a hello on the newest
+/// registers. Before P1 every one of them stays.
 #[tokio::test]
 async fn at_act_a_device_over_its_number_holds_the_number_and_its_newest_socket_registers() {
     clear_of_the_hours_end().await;
@@ -409,19 +407,18 @@ async fn at_act_a_device_over_its_number_holds_the_number_and_its_newest_socket_
         "{now:?}"
     );
 
-    // One more. The oldest is closed and told why, and the newest is let in.
+    // One more. The oldest is dropped and the newest is let in. Nothing is
+    // written to the oldest: its client reads a lost connection, which every
+    // daemon counts as a failed attempt and answers by its reconnect ladder.
     let mut newest = open_agent_socket(&app, &agent_token).await;
     let mut oldest = held.remove(0);
-    let closed = tokio::time::timeout(Duration::from_secs(10), oldest.next())
+    let ended = tokio::time::timeout(Duration::from_secs(10), oldest.next())
         .await
         .expect("the oldest socket was not closed within 10 s: every socket stays");
-    match closed {
-        Some(Ok(Message::Close(Some(frame)))) => {
-            assert_eq!(u16::from(frame.code), SOCKET_BUDGET_CODE);
-            assert_eq!(frame.reason.as_str(), SOCKET_BUDGET);
-        }
-        other => panic!("the oldest socket read {other:?}"),
-    }
+    assert!(
+        matches!(ended, None | Some(Err(_))),
+        "the server wrote to the oldest socket: {ended:?}"
+    );
     let now = eventually(budget, Role::Device, |g| g.sockets == number).await;
     assert_eq!(
         (now.sockets, now.waiting, now.ending),
@@ -482,5 +479,52 @@ async fn at_act_a_device_over_its_number_holds_the_number_and_its_newest_socket_
         (hour.device.number, hour.device.most_waiting),
         (Some(4), 5),
         "five waited for the moment between the fifth's upgrade and the first's end"
+    );
+}
+
+/// FR-162 P1 — the upgrade's wait on the database does not hold a socket the
+/// budget ended, through the real upgrade. Each upgrade here pauses in front
+/// of its write of the credential's expiry, for longer than the cell runs
+/// (`rc.token_exp_stamp_pause`, which no deployment sets). A device opens one
+/// socket more than its number: the oldest is dropped while its upgrade's
+/// write is still out, and its place in the table is given back. With that
+/// write awaited in the upgrade itself, the oldest stays for the whole pause.
+#[tokio::test]
+async fn at_act_the_upgrades_write_does_not_hold_a_socket_the_budget_ended() {
+    const PAUSE: Duration = Duration::from_secs(60);
+    let app = TestApp::spawn_with_settings(|s| {
+        s.ws.socket_budget = "act".to_string();
+        s.rc.token_exp_stamp_pause = Some(PAUSE);
+    })
+    .await;
+    let seeded = app.seed_tenant("sockwait").await;
+    let (_agent_id, agent_token) = enroll(&app, &seeded, "sockwait-machine").await;
+    let budget = &app.state.socket_budget;
+    let number = app.state.settings.ws.device_waiting_at_most();
+
+    let started = std::time::Instant::now();
+    let mut held = Vec::new();
+    for _ in 0..number {
+        held.push(open_agent_socket(&app, &agent_token).await);
+    }
+    let _newest = open_agent_socket(&app, &agent_token).await;
+    let mut oldest = held.remove(0);
+    let ended = tokio::time::timeout(Duration::from_secs(10), oldest.next())
+        .await
+        .expect("the oldest socket's upgrade held it for 10 s: it waits for its write");
+    assert!(
+        matches!(ended, None | Some(Err(_))),
+        "the server wrote to the oldest socket: {ended:?}"
+    );
+    let now = eventually(budget, Role::Device, |g| g.sockets == number).await;
+    assert_eq!(
+        (now.sockets, now.ending, now.ended_total),
+        (number, 0, 1),
+        "the ended socket's place is given back while its write is out: {now:?}"
+    );
+    assert!(
+        started.elapsed() < PAUSE,
+        "all of it inside the pause: {:?}",
+        started.elapsed()
     );
 }
