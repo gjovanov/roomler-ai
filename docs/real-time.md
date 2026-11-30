@@ -1089,7 +1089,12 @@ A registration that a rotation ended closes with
   channel to a device (`SERVER_TX_CAPACITY`, `crates/modules/fleet/src/hub.rs:46`), and
   16 MiB. A full queue drops the message, as a full channel to a device does, and the
   socket stays; one WARN a second at most counts the drops (`agent WS queue full:
-  messages dropped`, with `dropped`). Each write has a send deadline of 30 s plus its
+  messages dropped`, with `dropped`). The one sender that waits instead is a hello's
+  answers to its tunnel claims (FR-158 P2b): each waits for room in this queue, up to
+  the hello's answer deadline, and goes in directly, not through the Hub's channel
+  (`SocketQueue`, `crates/core/src/agent_socket.rs:94`; `WsSender::send_when_room`,
+  `crates/core/src/ws/writer.rs:327`; [tunnels.md](tunnels.md#the-claim-p2b)). Each
+  write has a send deadline of 30 s plus its
   size at 32 KiB/s (`AGENT_SOCKET_SEND_DEADLINE`, `AGENT_SOCKET_SEND_FLOOR`,
   `socket.rs:1758`, `:1769`), so the netmap a large organisation sends at each join,
   several MB, gets the time a slow link needs. A write that misses it ends the socket as

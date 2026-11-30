@@ -1243,7 +1243,7 @@ it ends itself, and no other:
 | a tunnel-client connection the server ends: the connection loop tells the exit at once, or the end does once 5 s pass without the loop's answer; the exit is told once, whoever gets there first, and the client is told after it | `true` | `exit_end` (`crates/modules/network/src/tunnel.rs:1909`), from the end-signal arm of `handle_tunnel_client_socket` (`:302`) and from `end_socket` (`:2166`); `signal_end` (`:1927`) sets the flag first and waits for that arm at most 5 s (`END_TOLD_WITHIN`, `:104`) |
 | that connection's teardown, for a session the end has not told (one opened after it) | `true` | `Originator::exit_terminate` (`crates/modules/network/src/tunnel.rs:781`), which reads `Originator::server_ended`; a session the end told is told nothing more, on the client's ack or at the teardown (`Held::terminate`, `:674`) |
 | an agent connection the server ends itself: `Hub::kick_removed_agent`, and a pod's round for a row it reads removed or quarantined (#4704), set the connection's `ServerEnded` in one step (`Hub::end_within_the_bound`, `crates/modules/fleet/src/hub/row_check.rs:128`), which `AgentCtx::server_ended` shares (`crates/core/src/agent_socket.rs:79`); the agent's relays from then on, and its teardown, which runs within 5 s of that step (#4670) | `true` | `relay_tunnel_client_msg_from_agent` (`crates/modules/network/src/tunnel.rs:2385`), `teardown_agent_originated_sessions` (`:2626`) |
-| a kept session the server ends (FR-158 P2): nobody claimed it by `resume_by`, the sweep, a removed device (whose own client half on this pod ends with its connection's teardown, the row above), the other half of a refused claim, or a device's hello that did not claim it (the registration read) | `true` to the exit, `false` to the client | `exit_end_terminate` and `client_terminate` (`crates/modules/network/src/tunnel_resume.rs:353`, `:362`), from `finish_entry` (`:982`) |
+| a kept session the server ends (FR-158 P2): nobody claimed it by `resume_by`, the sweep, a removed device (whose own client half on this pod ends with its connection's teardown, the row above), the other half of a refused claim, or a device's hello that did not claim it (the registration read) | `true` to the exit, `false` to the client | `exit_end_terminate` and `client_terminate` (`crates/modules/network/src/tunnel_resume.rs:353`, `:362`), from `finish_entry` (`:1126`) |
 | a claim the server refuses (FR-158 P2), to the device that claimed | `true` for a claim as `exit`, `false` for one as `client` | `refusal` (`crates/modules/network/src/tunnel_resume.rs:219`) |
 | every other relay and teardown: a socket that drops, a roll, a replacement, for a session that is not kept (a kept session's drop sends nothing, [below](#a-tunnel-session-outlives-its-control-sockets-for-a-window-fr-158-p2)) | `false` | the same sites |
 | a push to a client (`terminate_agent_sessions_now`, the relays in `agent_arms.rs`) | `false` | `crates/modules/network/src/tunnel.rs:2729`, `crates/modules/network/src/agent_arms.rs` |
@@ -1384,8 +1384,8 @@ half (`finish_entry`, `tunnel_resume.rs:812`):
 |---|---|---|---|---|
 | nobody claims it by `resume_by`: the pod's timer, which reads the record and ends it at the number read | `timer` | told, `close_connection: true` | told, `false` | `on_timer` (`tunnel_resume.rs:1010`), armed at the detach |
 | a record no pod ended by `resume_by` (its pod went away): the sweep, every `rc.presence_sweep_secs`, on one pod a cycle | `sweep` | the same, from the sweeping pod | the same | `run_sweep` (`:1111`), spawned by `spawn` (`:1079`) only while the window is on |
-| a claim the server refuses at a check past the newest-connection gate: `resume_by` passed, a device removed, or a policy that no longer admits it ([the claim](#the-claim-p2b)) | `claim` | `true`: its refusal, or told when the client claimed | `false`: its refusal, or told when the exit claimed | `refuse_and_end` (`:1746`), from `answer_claims` (`:1466`) |
-| a device's hello that does not claim it, while that connection is the device's newest, for a record created before that registration | `registration` | `true` | `false` | `spawn_registration_read` (`:2123`), from `answer_claims` (`:1466`) |
+| a claim the server refuses at a check past the newest-connection gate: `resume_by` passed, a device removed, or a policy that no longer admits it ([the claim](#the-claim-p2b)) | `claim` | `true`: its refusal, or told when the client claimed | `false`: its refusal, or told when the exit claimed | `refuse_and_end` (`:1933`), from `answer_claims` (`:1658`) |
+| a device's hello that does not claim it, while that connection is the device's newest, for a record created before that registration | `registration` | `true` | `false` | `spawn_registration_read` (`:2405`), from `answer_claims` (`:1658`) |
 | one of its devices is removed, at once, connected or not (O7 a), while the window is on (`removal_reads`, `:1253`): at 0 a removal reads nothing | `removed` | `true` | `false` | `end_removed` (`:1277`), from `NetworkHooks::agent_removed` (`crates/modules/network/src/hooks.rs:47`), before the row delete and the kick. Like every end the server decides, the exit is asked to close and the end is audited once; the removed device's own client half, when attached to this pod, ends with its kick's teardown, which does both |
 | a device's own terminate | `client` or `exit` | relayed as today | relayed as today; an exit's own end of a kept session whose client is away ends the session there, and with no client to tell, nothing is relayed (its close is audited there) | `asked_end` (`:773`); the exit's from `on_exit_frame` (`:742`), before the relay |
 
@@ -1401,39 +1401,46 @@ the entry only by compare-and-set, while its half is still away at a number no n
 #### The claim (P2b)
 
 A device names the sessions it kept in its hello
-(`kept_tunnels: [{session_id, role: client | exit}]`, `crates/remote_control/src/signaling.rs:101`), each session once
-(the first naming wins, `tunnel_claims`, `crates/modules/fleet/src/resume_scope.rs:461`). Each claim is answered
-once, in network's lifecycle `hello`, before the read loop starts (`answer_claims`,
-`crates/modules/network/src/tunnel_resume.rs:1466`, from `crates/modules/network/src/agent_socket.rs:291`). At window
-0 it is refused at once, with nothing read. With a window, the first 256 claims (`MAX_TUNNEL_CLAIMS`,
-`resume_scope.rs:456`; the rest are refused at once) are decided from their records, eight at a time, under one 5 s
-deadline (`CLAIM_DEADLINE`, `tunnel_resume.rs:69`). A decision only reads, so a claim not decided by then is refused
-with nothing written. A refusal is `rc:tunnel.terminate {server_terminated}`, with `close_connection` true for a claim
-as `exit` and false for one as `client` (`refusal`, `:344`). A claim that resumes is answered
+(`kept_tunnels: [{session_id, role: client | exit}]`, `crates/remote_control/src/signaling.rs:101`). A hello's claims
+are its first 256 ids, each session once, the first naming winning (`MAX_TUNNEL_CLAIMS` and `tunnel_claims`,
+`crates/modules/fleet/src/resume_scope.rs:459`, `:464`). The ids past them are treated as absent: they get no answer,
+so the work a hello does stays bounded, as FR-138 leaves the ids past its `MAX_KEPT_READ` unread, and the
+registration read ends their records as it ends every record the hello did not claim. Each claim is answered once, in
+network's lifecycle `hello`, before the read loop starts (`answer_claims`,
+`crates/modules/network/src/tunnel_resume.rs:1658`, from `crates/modules/network/src/agent_socket.rs:309`). At window
+0 each is refused at once, with nothing read. With a window, each is decided from its record, eight at a time, under
+one 5 s deadline (`CLAIM_DEADLINE`, `tunnel_resume.rs:69`). A decision only reads, so a claim not decided by then is
+refused with nothing written. A refusal is `rc:tunnel.terminate {server_terminated}`, with `close_connection` true for
+a claim as `exit` and false for one as `client` (`refusal`, `:344`). A claim that resumes is answered
 `rc:tunnel.resumed {session_id}`. `decide_claim` (`:289`) asks for each fact only once every check before it has
-passed (`decide_one`, `:1627`), and a fact that cannot be read counts as false:
+passed (`decide_one`, `:1814`), and a fact that cannot be read counts as false:
 
 | Check, in order | When it fails | The record |
 |---|---|---|
 | the record is read, is in the device's org, and names the device in the role the claim names | refused | nothing is written |
 | it is open | refused | nothing is written |
-| this connection is still the device's newest: the hub's entry for the device on this pod is this connection (`Hub::is_current_connection`, `crates/modules/fleet/src/hub/resume.rs:487`), and the device's presence names no other pod, read within 250 ms (`newest_connection`, `tunnel_resume.rs:1673`) | refused | nothing is written: a displaced connection's claims never write |
+| this connection is still the device's newest: the hub's entry for the device on this pod is this connection (`Hub::is_current_connection`, `crates/modules/fleet/src/hub/resume.rs:487`), and the device's presence names no other pod, read within 250 ms (`newest_connection`, `tunnel_resume.rs:1860`) | refused | nothing is written: a displaced connection's claims never write |
 | `resume_by` has not passed, when the record has one | refused | ended at the number read (`claim`), and its other half on this pod is told |
-| neither device was removed: both rows read as the agent socket checks them, in the session's org (`devices_live`, `:1698`) | refused | the same |
-| the exit's org still admits the opener toward the exit: an active policy names the subject, built as each forward builds it (`forward_subject`, `crates/modules/network/src/tunnel.rs:1341`), and the exit, and allows a destination (`admits_any`, `crates/tunnel-core/src/policy.rs:158`; `admitted`, `tunnel_resume.rs:1720`) | refused | the same |
+| neither device was removed: both rows read as the agent socket checks them, in the session's org (`devices_live`, `:1885`) | refused | the same |
+| the exit's org still admits the opener toward the exit: an active policy names the subject, built as each forward builds it (`forward_subject`, `crates/modules/network/src/tunnel.rs:1341`), and the exit, and allows a destination (`admits_any`, `crates/tunnel-core/src/policy.rs:158`; `admitted`, `tunnel_resume.rs:1907`) | refused | the same |
 | every check passed | `rc:tunnel.resumed` | the commit, below |
 
 A claim refused with the record's end goes on in a task of its own: the end, the other half's tell, then the
-claimant's refusal (`refuse_and_end`, `:1746`). A claim that resumes does too (`commit_and_rebuild`, `:1808`). The
+claimant's refusal (`refuse_and_end`, `:1933`). A claim that resumes does too (`commit_and_rebuild`, `:1995`). The
 hello's deadline never cuts such a task short. The hello waits for them up to 2 s past it (`ANSWER_GRACE`, `:77`), and
-one still running then answers its own claim. Every answer is an awaited send into the connection's queue, bounded by
-that time, with no guard held.
+one still running then answers its own claim. Each answer waits for room in the socket's own queue until that time,
+with no guard held (`Claimant::answer`, `:1791`; `SocketQueue`, `crates/core/src/agent_socket.rs:94`;
+`WsSender::send_when_room`, `crates/core/src/ws/writer.rs:327`). A message the server's other parts send a device goes
+through the Hub's channel into that queue, and is dropped while the queue is full (#4687); an answer waits there
+instead, so a hello's answers are written in order as the socket's writer drains them, and one is counted lost only
+when the writer has made no room for it by then. An answer goes into the queue directly, so it can be written before a
+message that the Hub's channel to the device still holds.
 
 **The commit** (`TunnelSessionDao::commit_claim`, `crates/services/src/dao/tunnel_session.rs:136`, in the shape of
 FR-138's `commit_resume`): one conditional update from the number read to the next, matching the open record at that
 number whose `resume_by` has not passed. The claimed half takes the claiming connection and this pod, attached now.
 Whether the session is whole is read from this pod's memory, never from the record (`whole_here`,
-`tunnel_resume.rs:1789`):
+`tunnel_resume.rs:1976`):
 
 | The other half | The commit writes |
 |---|---|
@@ -1444,42 +1451,52 @@ A commit that matched nothing reads the record once more. Ended or gone, the cla
 past `resume_by`, it is refused with the record's end; otherwise, while this connection is still the device's newest,
 it commits once more at the number read, and if not, it is refused with nothing written.
 
-**The rebuild** (`rebuild`, `:1925`), under the entry's guard: the entry, made from the record when this pod holds
+**The rebuild** (`rebuild`, `:2120`), under the entry's guard: the entry, made from the record when this pod holds
 none (after a roll, the first claim on the survivor; `Kept::from_row`, `:137`); the claimed half's connection; the
 entry's number, which only goes up; a client half's reply path and by-origin index; an exit half indexed again, as at
 the open. A session whole on this pod loses its `resume_by`; one that waits keeps the earliest and arms its timer at
 the new number. Then, outside the guard: a client half's session goes into its connection's map, out of an older
-connection's on this pod (`ClientSessions::adopt`, `agent_socket.rs:71`); the directory record is claimed for this
-pod; a session that became whole here after its commit waited is written whole (`whole_again`,
-`tunnel_session.rs:191`); `rc:tunnel.resumed` is queued; and the forward requests held while the exit was away are
-released.
+connection's on this pod (`ClientSessions::adopt`, `crates/modules/network/src/agent_socket.rs:72`); the directory
+record is claimed for this pod; a session that became whole here after its commit waited is written whole
+(`whole_again`, `tunnel_session.rs:191`); `rc:tunnel.resumed` is queued; and the forward requests held while the exit
+was away are released. Three cases go otherwise:
+
+| When | What happens |
+|---|---|
+| the commit made the session whole here, and the entry has gone since: an end took it | the entry is not made again from the record (`claimed_entry`, `tunnel_resume.rs:2258`). The record ends at the committed number (`claim`); both halves are told, whatever the write says: an exit claimant's client through its reply path, a client claimant's exit asked to close its connection; then the claimant hears its refusal (`whole_claim_lost`, `:2279`). A client claimant's half is in no connection's map, so the close's audit is written there, when that end matched |
+| an exit half's connection is no longer open once the half is back in the device's set | the half is detached compare-and-set on that connection, as the connection's teardown detaches a half it holds (`exit_gone`, `:871`), and its id leaves the device's set; with no window, the session ends as that teardown ends it (`exit_claim_gone`, `:915`; `exit_conn_gone`, `:955`). Its held requests go through the forward path again |
+| a client half's connection has closed before the session reached its map | `adopt` reads the connection under its lock before the insert, so the session goes into no map that the connection's teardown reads, and what that teardown does for a session in its map is done here, its `PeerClose` audit included (`claimed_conn_gone`, `:2085`) |
 
 **Fencing.** Every write a pod decides carries the number it holds, and a write on a half the connection that held
 it, so a late write from an older connection or pod matches nothing. After a claim on another pod, the first pod's
 late detach changes nothing, and its entry gives the half up. An entry adopts a number only upward (`adopted`,
-`tunnel_resume.rs:1219`): a claim on this pod can raise the entry's number between a lost write's read and its
+`tunnel_resume.rs:1406`): a claim on this pod can raise the entry's number between a lost write's read and its
 adopt, and that number stands.
 
-**A forward request while the exit is away** (`hold_forward`, `:1042`, from `handle_forward_request`,
+**A forward request while the exit is away** (`hold_forward`, `:1186`, from `handle_forward_request`,
 `crates/modules/network/src/tunnel.rs:1449`, after the session's id checks and before the device's re-read):
 
 | When | What happens |
 |---|---|
 | the session is kept, its exit is away, `resume_by` is ahead, and the request comes on the connection that holds the client half | it waits in the session's entry, neither refused nor relayed; nothing waits on the connection's lock |
-| 64 are waiting already (`MAX_HELD`, `tunnel_resume.rs:1245`) | it goes on as today, and is answered as an absent device is |
-| the exit's claim | after `rc:tunnel.resumed` is queued, each is replayed in order, in a task, through the whole forward path: the device's re-read, the policy, the roles and the gate decide every flow again (`spawn_replay`, `:2099`; `replay_forward`, `tunnel.rs:1378`). One whose connection closed is skipped |
-| the session ends first | the client hears the terminate, then each one is refused as a request for a missing session (`spawn_refuse_held`, `tunnel_resume.rs:1024`; `REJECT_REASON_NO_SESSION`) |
+| 64 are waiting already (`MAX_HELD`, `tunnel_resume.rs:1434`) | it goes on as today: it is relayed when the exit device has a connection, which does not hold the session's half, and answered as an absent device is when it has none |
+| the exit's claim | after `rc:tunnel.resumed` is queued, each is replayed in order, in a task, through the whole forward path: the device's re-read, the policy, the roles and the gate decide every flow again (`spawn_replay`, `:2381`; `replay_forward`, `tunnel.rs:1378`). One whose connection closed is skipped |
+| the session ends first | the client hears the terminate, then each one is refused as a request for a missing session (`spawn_refuse_held`, `tunnel_resume.rs:1168`; `REJECT_REASON_NO_SESSION`) |
 | the client half's connection drops | what that connection asked for goes with it |
 
-**The registration read** (`spawn_registration_read`, `:2123`; `open_unclaimed_before`, `tunnel_session.rs:217`).
-After the claims, while this connection is the device's newest, every open record naming the device in either role
-that its hello did not claim, created before this registration, ends at the number read (`registration`), oldest
-first, at most 256 a hello. The halves this pod holds are told, and the exit is asked to close. FR-138's registration
-read is the model.
+**The registration read** (`spawn_registration_read`, `tunnel_resume.rs:2405`; `open_unclaimed_before`,
+`tunnel_session.rs:217`). After the claims, while this connection is the device's newest, every open record naming the
+device in either role that its hello did not claim, created before this registration, ends at the number read
+(`registration`), oldest first, at most 256 a hello. The halves this pod holds are told, and the exit is asked to
+close. FR-138's registration read is the model. The ids past a hello's first 256 count as not claimed.
+
+So **a hello claims every session the device holds, attached or away** (P3's contract). A session the hello leaves
+out is ended here, even one whose half is still attached on the device's older connection on this pod, as at a
+hand-over, when the new connection's hello runs while the old one is still up.
 
 **A split pair (O2).** A claim that finds the session's other half attached on another pod commits it waiting, so the
 session ends at `resume_by` unless that half drops and is claimed here first. Each such claim is counted
-(`split_claims`, `tunnel_resume.rs:88`) and logged with both pods (`note_split`, `:2049`).
+(`split_claims`, `tunnel_resume.rs:88`) and logged with both pods (`note_split`, `:2331`).
 
 Nobody claims the session:
 
