@@ -866,11 +866,11 @@ pub struct HubInner {
     /// timeout.
     consent_tx: Option<mpsc::Sender<ConsentEvent>>,
 
-    /// Fleet RPC — callers parked on a `rc:rpc.result`, keyed by request id.
-    /// Same-pod only: the agent's WS receive path and the awaiting HTTP
-    /// handler live in one process; a pod without the device's socket answers
-    /// offline (`agent_exec.rs`), and FR-94's service path uses `exec_pending`.
-    exec_waiters: DashMap<String, oneshot::Sender<ExecOutcome>>,
+    /// Fleet RPC — callers parked on a `rc:rpc.result`, keyed by request id, each with its
+    /// command's target ([`ExecWaiters`], #4676). Same-pod only: the agent's WS receive path
+    /// and the awaiting HTTP handler live in one process; a pod without the device's socket
+    /// answers offline (`agent_exec.rs`), and FR-94's service path uses `exec_pending`.
+    exec_waiters: ExecWaiters,
 
     /// FR-115 P3b — the cluster-wide slot record, set once at startup when
     /// the deployment has Redis (`roomler_core::cluster::session_slots`).
@@ -917,7 +917,7 @@ impl Hub {
                 relay_load,
                 audit,
                 consent_tx,
-                exec_waiters: DashMap::new(),
+                exec_waiters: ExecWaiters::default(),
                 session_slots: std::sync::OnceLock::new(),
                 slotted: DashMap::new(),
                 floors: DashMap::new(),
@@ -3302,8 +3302,7 @@ impl Hub {
             }
         }
 
-        let (tx, rx) = oneshot::channel();
-        self.inner.exec_waiters.insert(request_id.clone(), tx);
+        let rx = self.inner.exec_waiters.park(request_id.clone(), agent_id);
         // Deregister on EVERY exit from here on, so an early error or an
         // expired deadline can't leave a slot a later id would deliver into.
         let _guard = ExecWaiterGuard {
@@ -3350,8 +3349,7 @@ impl Hub {
                 return Err(Error::ExecUnsupported(agent_id.to_hex()));
             }
         }
-        let (tx, rx) = oneshot::channel();
-        self.inner.exec_waiters.insert(request_id.clone(), tx);
+        let rx = self.inner.exec_waiters.park(request_id.clone(), agent_id);
         let guard = ExecWaiterGuard {
             hub: self.clone(),
             request_id,
@@ -3361,13 +3359,15 @@ impl Hub {
         Ok(StartedExec { rx, _guard: guard })
     }
 
-    /// Hand a `rc:rpc.result` to whoever is parked on it. `false` = nobody
-    /// was, which just means that caller already gave up.
-    pub fn deliver_exec_result(&self, request_id: &str, outcome: ExecOutcome) -> bool {
-        match self.inner.exec_waiters.remove(request_id) {
-            Some((_, tx)) => tx.send(outcome).is_ok(),
-            None => false,
-        }
+    /// Hand a `rc:rpc.result` that device `from` sent to the caller parked on
+    /// `request_id`: only its command's target resolves it (#4676).
+    pub fn deliver_exec_result(
+        &self,
+        from: ObjectId,
+        request_id: &str,
+        outcome: ExecOutcome,
+    ) -> ExecDelivery {
+        self.inner.exec_waiters.deliver(from, request_id, outcome)
     }
 
     /// Push `rc:rpc.cancel`. The device still answers with a `rc:rpc.result`
@@ -3851,6 +3851,76 @@ pub use hold::HeldParties;
 // registration below it.
 mod rotation;
 pub use rotation::{BelowFloor, ROTATION_FLOOR_SECS};
+
+// #4676 — Fleet RPC's waiters, each holding the device its command went to,
+// and what a delivered answer did. At the end of the file so no anchor above
+// moves.
+
+/// The Fleet RPC callers parked on a `rc:rpc.result`, keyed by request id
+/// (`HubInner::exec_waiters`). Each waiter holds the device its command went
+/// to, and only that device's answer resolves it ([`Self::deliver`]). Its
+/// caller's [`ExecWaiterGuard`] removes it on every exit, answered or not.
+#[derive(Default)]
+struct ExecWaiters(DashMap<String, ExecWaiter>);
+
+/// A caller parked on its command's `rc:rpc.result`.
+struct ExecWaiter {
+    /// The device the command went to. An agent id is one device's row in one
+    /// org, so the id alone names the device.
+    agent_id: ObjectId,
+    tx: oneshot::Sender<ExecOutcome>,
+}
+
+/// #4676 — what [`Hub::deliver_exec_result`] did with a `rc:rpc.result`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecDelivery {
+    /// It came from the waiter's target, and the caller has its outcome.
+    Resolved,
+    /// No caller on this pod is parked on the request: it already gave up, or
+    /// it waits on another pod.
+    Unknown,
+    /// A caller is parked on the request, and the answer did not come from
+    /// its target. The waiter is left where it is, for its target's answer or
+    /// its caller's deadline.
+    NotTheTarget,
+}
+
+impl ExecWaiters {
+    /// Park the caller of the command `request_id` sent to `agent_id`: the
+    /// receiver resolves with that device's answer.
+    fn park(&self, request_id: String, agent_id: ObjectId) -> oneshot::Receiver<ExecOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.0.insert(request_id, ExecWaiter { agent_id, tx });
+        rx
+    }
+
+    /// Take the waiter out, whoever answered: its caller is leaving
+    /// ([`ExecWaiterGuard`]).
+    fn remove(&self, request_id: &str) {
+        self.0.remove(request_id);
+    }
+
+    /// Resolve the caller parked on `request_id` with `outcome` when `from` is
+    /// the device its command went to. The check and the removal are one step
+    /// (`remove_if`, under the map's shard lock): the target's answer resolves
+    /// the caller once, and every other answer leaves the waiter in place.
+    fn deliver(&self, from: ObjectId, request_id: &str, outcome: ExecOutcome) -> ExecDelivery {
+        let mut not_the_target = false;
+        let taken = self.0.remove_if(request_id, |_, waiter| {
+            not_the_target = waiter.agent_id != from;
+            !not_the_target
+        });
+        match taken {
+            Some((_, waiter)) => match waiter.tx.send(outcome) {
+                Ok(()) => ExecDelivery::Resolved,
+                // Its caller left between its deadline and its guard.
+                Err(_) => ExecDelivery::Unknown,
+            },
+            None if not_the_target => ExecDelivery::NotTheTarget,
+            None => ExecDelivery::Unknown,
+        }
+    }
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Tests
@@ -8283,14 +8353,18 @@ mod tests {
             other => panic!("expected RpcExec, got {other:?}"),
         }
         // ...and the result must resolve the parked caller.
-        assert!(hub.deliver_exec_result(
-            "req-1",
-            ExecOutcome {
-                exit_code: Some(0),
-                stdout: "uid=0(root)".into(),
-                ..Default::default()
-            },
-        ));
+        assert_eq!(
+            hub.deliver_exec_result(
+                agent_id,
+                "req-1",
+                ExecOutcome {
+                    exit_code: Some(0),
+                    stdout: "uid=0(root)".into(),
+                    ..Default::default()
+                },
+            ),
+            ExecDelivery::Resolved
+        );
 
         let out = waiter.await.unwrap().expect("exec resolved");
         assert_eq!(out.exit_code, Some(0));
@@ -8392,7 +8466,10 @@ mod tests {
             }
             other => panic!("expected RpcExec, got {other:?}"),
         }
-        assert!(hub.deliver_exec_result("req-p2", ExecOutcome::default()));
+        assert_eq!(
+            hub.deliver_exec_result(agent_id, "req-p2", ExecOutcome::default()),
+            ExecDelivery::Resolved
+        );
         waiter.await.unwrap().expect("exec resolved");
     }
 
@@ -8452,9 +8529,275 @@ mod tests {
 
         // The slot must be gone — otherwise a late result (or a reused id)
         // would be delivered into an abandoned waiter.
-        assert!(
-            !hub.deliver_exec_result("req-4", ExecOutcome::default()),
+        assert_eq!(
+            hub.deliver_exec_result(agent_id, "req-4", ExecOutcome::default()),
+            ExecDelivery::Unknown,
             "waiter must have been deregistered"
+        );
+    }
+
+    /// #4676 — the outcome a device answers with, named by `text`.
+    fn said(text: &str) -> ExecOutcome {
+        ExecOutcome {
+            exit_code: Some(0),
+            stdout: text.into(),
+            ..Default::default()
+        }
+    }
+
+    /// #4676 — a command's waiter holds its target: only the device the
+    /// command went to resolves it, once, through either insert
+    /// (`exec_on_agent`, and FR-94's `start_exec`), and its caller gets that
+    /// device's outcome.
+    #[tokio::test]
+    async fn only_the_target_devices_answer_resolves_its_command() {
+        let hub = test_hub().await;
+        let tenant = ObjectId::new();
+        let (target, second) = (ObjectId::new(), ObjectId::new());
+        let (_tx, _cancel, mut target_rx) = hub.register_agent(
+            target,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+        let (_tx2, _cancel2, _rx2) = hub.register_agent(
+            second,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+
+        let h = hub.clone();
+        let waiter = tokio::spawn(async move {
+            let msg = exec_msg("req-t1");
+            h.exec_on_agent(target, tenant, "req-t1".into(), msg, Duration::from_secs(5))
+                .await
+        });
+        assert!(matches!(
+            target_rx.recv().await,
+            Some(ServerMsg::RpcExec { .. })
+        ));
+        assert_eq!(
+            hub.deliver_exec_result(second, "req-t1", said("second")),
+            ExecDelivery::NotTheTarget
+        );
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-t1", said("target")),
+            ExecDelivery::Resolved
+        );
+        let out = waiter.await.unwrap().expect("exec resolved");
+        assert_eq!(out.stdout, "target");
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-t1", said("again")),
+            ExecDelivery::Unknown,
+            "resolved once"
+        );
+
+        // FR-94's insert holds its target the same way.
+        let started = hub
+            .start_exec(target, tenant, "req-t2".into(), exec_msg("req-t2"))
+            .expect("pushed");
+        assert_eq!(
+            hub.deliver_exec_result(second, "req-t2", said("second")),
+            ExecDelivery::NotTheTarget
+        );
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-t2", said("target")),
+            ExecDelivery::Resolved
+        );
+        assert_eq!(started.rx.await.expect("resolved").stdout, "target");
+    }
+
+    /// #4676 — an answer that does not come from the target leaves the
+    /// command waiting: the waiter stays in place and its caller stays
+    /// parked, and the target's own answer then resolves it with the
+    /// target's outcome.
+    #[tokio::test]
+    async fn an_answer_not_from_the_target_leaves_the_command_waiting_for_its_target() {
+        let hub = test_hub().await;
+        let tenant = ObjectId::new();
+        let (target, second) = (ObjectId::new(), ObjectId::new());
+        let (_tx, _cancel, mut target_rx) = hub.register_agent(
+            target,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+        let (_tx2, _cancel2, _rx2) = hub.register_agent(
+            second,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+
+        let h = hub.clone();
+        let waiter = tokio::spawn(async move {
+            let msg = exec_msg("req-w1");
+            h.exec_on_agent(target, tenant, "req-w1".into(), msg, Duration::from_secs(5))
+                .await
+        });
+        assert!(matches!(
+            target_rx.recv().await,
+            Some(ServerMsg::RpcExec { .. })
+        ));
+        for _ in 0..2 {
+            assert_eq!(
+                hub.deliver_exec_result(second, "req-w1", said("second")),
+                ExecDelivery::NotTheTarget,
+                "the waiter stays in place"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "the caller is still parked");
+
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-w1", said("target")),
+            ExecDelivery::Resolved
+        );
+        let out = waiter.await.unwrap().expect("exec resolved");
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout, "target");
+    }
+
+    /// #4676 — an unknown request id changes nothing: whichever device sends
+    /// it, no caller resolves, and the command in flight still waits for its
+    /// target.
+    #[tokio::test]
+    async fn an_unknown_request_id_changes_nothing() {
+        let hub = test_hub().await;
+        let tenant = ObjectId::new();
+        let (target, second) = (ObjectId::new(), ObjectId::new());
+        let (_tx, _cancel, mut target_rx) = hub.register_agent(
+            target,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+        let (_tx2, _cancel2, _rx2) = hub.register_agent(
+            second,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+
+        let h = hub.clone();
+        let waiter = tokio::spawn(async move {
+            let msg = exec_msg("req-u1");
+            h.exec_on_agent(target, tenant, "req-u1".into(), msg, Duration::from_secs(5))
+                .await
+        });
+        assert!(matches!(
+            target_rx.recv().await,
+            Some(ServerMsg::RpcExec { .. })
+        ));
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-none", said("target")),
+            ExecDelivery::Unknown
+        );
+        assert_eq!(
+            hub.deliver_exec_result(second, "req-none", said("second")),
+            ExecDelivery::Unknown
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "the command in flight still waits");
+
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-u1", said("target")),
+            ExecDelivery::Resolved
+        );
+        assert_eq!(
+            waiter.await.unwrap().expect("exec resolved").stdout,
+            "target"
+        );
+    }
+
+    /// #4676 — the deadline still removes a waiter that no answer resolved:
+    /// an answer that does not come from the target leaves it in place, the
+    /// caller's deadline then ends the wait as it does with no answer at all,
+    /// and the guard takes the waiter out. A dropped [`StartedExec`] takes
+    /// FR-94's waiter out the same way.
+    #[tokio::test]
+    async fn the_deadline_still_removes_a_waiter_no_answer_resolved() {
+        let hub = test_hub().await;
+        let tenant = ObjectId::new();
+        let (target, second) = (ObjectId::new(), ObjectId::new());
+        let (_tx, _cancel, mut target_rx) = hub.register_agent(
+            target,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+        let (_tx2, _cancel2, _rx2) = hub.register_agent(
+            second,
+            tenant,
+            ObjectId::new(),
+            OsKind::Linux,
+            3,
+            false,
+            true,
+        );
+
+        let h = hub.clone();
+        let waiter = tokio::spawn(async move {
+            let msg = exec_msg("req-d1");
+            h.exec_on_agent(
+                target,
+                tenant,
+                "req-d1".into(),
+                msg,
+                Duration::from_millis(200),
+            )
+            .await
+        });
+        assert!(matches!(
+            target_rx.recv().await,
+            Some(ServerMsg::RpcExec { .. })
+        ));
+        assert_eq!(
+            hub.deliver_exec_result(second, "req-d1", said("second")),
+            ExecDelivery::NotTheTarget
+        );
+        let err = waiter.await.unwrap().expect_err("no answer resolved it");
+        assert!(matches!(err, Error::ExecTimeout(_)), "got {err:?}");
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-d1", said("target")),
+            ExecDelivery::Unknown,
+            "the guard removed the waiter"
+        );
+
+        let started = hub
+            .start_exec(target, tenant, "req-d2".into(), exec_msg("req-d2"))
+            .expect("pushed");
+        assert_eq!(
+            hub.deliver_exec_result(second, "req-d2", said("second")),
+            ExecDelivery::NotTheTarget
+        );
+        drop(started);
+        assert_eq!(
+            hub.deliver_exec_result(target, "req-d2", said("target")),
+            ExecDelivery::Unknown,
+            "the guard removed the waiter"
         );
     }
 

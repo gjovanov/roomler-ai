@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::FleetState;
-use crate::hub::DispatchCtx;
+use crate::hub::{DispatchCtx, ExecDelivery};
 use crate::socket_end::SocketEnd;
 use axum::{extract::WebSocketUpgrade, response::Response};
 use roomler_core::ws::upgrade::{MAX_WS_MESSAGE_BYTES, send_goodbye_and_close, tid_matches_claim};
@@ -623,6 +623,9 @@ pub async fn handle_agent_socket(
     // teardown's offline transition carries it, so a dashboard learns why the
     // device went in the same event that tells it the device went.
     let mut announced_sleep: Option<roomler_ai_remote_control::models::SleepView> = None;
+    // #4676 — what this connection writes for the `rc:rpc.result`s the Hub
+    // did not resolve ([`ResultLines`]).
+    let mut results = ResultLines::default();
 
     // Read loop. rc.53: wrapped in `tokio::select!` so the Hub's
     // displacement-cancel notify exits this loop within milliseconds
@@ -709,8 +712,9 @@ pub async fn handle_agent_socket(
                             // Hub dispatch below.
                             let parsed = match parsed {
                                 // A command's answer — resolve whoever is
-                                // parked on it. An unknown id is normal: that
-                                // caller already hit its deadline and gave up.
+                                // parked on it, when this device is the one its
+                                // command went to (#4676). An unknown id is
+                                // normal: that caller already hit its deadline.
                                 ClientMsg::RpcResult {
                                     request_id,
                                     exit_code,
@@ -720,7 +724,8 @@ pub async fn handle_agent_socket(
                                     duration_ms,
                                     error,
                                 } => {
-                                    let delivered = state.rc_hub.deliver_exec_result(
+                                    let delivery = state.rc_hub.deliver_exec_result(
+                                        agent_id,
                                         &request_id,
                                         roomler_ai_remote_control::models::ExecOutcome {
                                             exit_code,
@@ -736,12 +741,7 @@ pub async fn handle_agent_socket(
                                             ran_as: None,
                                         },
                                     );
-                                    if !delivered {
-                                        debug!(
-                                            %agent_id, %request_id,
-                                            "rc:rpc.result for an unknown request — caller gave up"
-                                        );
-                                    }
+                                    results.say(agent_id, &request_id, delivery);
                                     continue;
                                 }
                                 // A device asking to run something on ANOTHER
@@ -1907,6 +1907,61 @@ async fn read_hello(
     }
 }
 
+/// #4676 — how often, at most, a connection's read loop writes its WARN for
+/// the results the Hub left for their target ([`ExecDelivery::NotTheTarget`]).
+const NOT_THE_TARGET_SAID_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// #4676 — what a connection's read loop writes for each `rc:rpc.result` it
+/// hands the Hub: nothing for one that resolved its caller, a DEBUG for an
+/// unknown request (its caller already gave up), and a WARN for one that did
+/// not come from its request's target, one each [`NOT_THE_TARGET_SAID_EVERY`]
+/// at most, with the count since the last, as the pump says its drops
+/// ([`Drops`]). The loop has no timer arm for it, so the ones a WARN did not
+/// say are said with the next. At the end of the file so no anchor above
+/// moves.
+#[derive(Debug, Default)]
+struct ResultLines {
+    /// The results left for their target that no WARN has said yet.
+    unsaid: u64,
+    /// When the last WARN was written.
+    said_at: Option<tokio::time::Instant>,
+}
+
+impl ResultLines {
+    /// What the Hub did with one result from this connection's device.
+    fn say(&mut self, agent_id: ObjectId, request_id: &str, delivery: ExecDelivery) {
+        match delivery {
+            ExecDelivery::Resolved => {}
+            ExecDelivery::Unknown => debug!(
+                %agent_id, %request_id,
+                "rc:rpc.result for an unknown request — caller gave up"
+            ),
+            ExecDelivery::NotTheTarget => {
+                if let Some(results) = self.not_the_target(tokio::time::Instant::now()) {
+                    warn!(
+                        %agent_id, %request_id, results,
+                        "rc:rpc.result not from its request's target — the command waits for its target"
+                    );
+                }
+            }
+        }
+    }
+
+    /// One more result left for its target, at `now`: the count to say now,
+    /// if a WARN is due.
+    fn not_the_target(&mut self, now: tokio::time::Instant) -> Option<u64> {
+        self.unsaid += 1;
+        if self
+            .said_at
+            .is_some_and(|at| now < at + NOT_THE_TARGET_SAID_EVERY)
+        {
+            return None;
+        }
+        self.said_at = Some(now);
+        Some(std::mem::take(&mut self.unsaid))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2448,6 +2503,40 @@ mod tests {
         assert_eq!(
             deadline.for_len(32 * 1024),
             std::time::Duration::from_millis(1250)
+        );
+    }
+
+    /// #4676 — the read loop's WARN for the results left for their target
+    /// says them once a second at most: the first at once, then the ones
+    /// since with the next WARN a second after the last, with their count. A
+    /// result that resolved its caller, or named an unknown request, counts
+    /// for nothing here.
+    #[test]
+    fn the_results_left_for_their_target_are_said_once_a_second_at_most_with_the_count_since_the_last()
+     {
+        let t0 = tokio::time::Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut results = ResultLines::default();
+        results.say(ObjectId::new(), "req-a", ExecDelivery::Resolved);
+        results.say(ObjectId::new(), "req-b", ExecDelivery::Unknown);
+
+        assert_eq!(
+            results.not_the_target(at(0)),
+            Some(1),
+            "the first is said at once"
+        );
+        assert_eq!(results.not_the_target(at(100)), None);
+        assert_eq!(results.not_the_target(at(999)), None);
+        assert_eq!(
+            results.not_the_target(at(1000)),
+            Some(3),
+            "a second after the last, with the ones since"
+        );
+        assert_eq!(results.not_the_target(at(1500)), None);
+        assert_eq!(
+            results.not_the_target(at(5000)),
+            Some(2),
+            "after a quiet second, at once, with the one not said yet"
         );
     }
 }
