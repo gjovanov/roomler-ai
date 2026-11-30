@@ -667,6 +667,14 @@ const KEYS: &[KeyMeta] = &[
         description: "R3 — keep established tunnel QUIC peers alive across a control-WS reattach instead of tearing them down on every transient WS drop, so a QUIC/derp data plane survives a corp-VPN control-WS blip. Needs the server-side grace. Daemon (target) side. Built-in default: off.",
     },
     KeyMeta {
+        key: "tunnel_sessions_survive_reattach",
+        group: Group::Tunnels,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "FR-158: keep this device's live quic-v1 tunnel sessions through the loss of the control socket (a server roll, a path that drops) until the server answers their claim on the next connection, for the window the server announces at most (capped at 120 s), instead of ending them with the socket. This build keeps the sessions the device serves as their exit. Default OFF. On, it keeps nothing unless the server announced a window, so the server's resume scope decides. A stop, an update, sleep, rc:goodbye or a key rotation still end every session. Device-only: never pushable through remote config. Env: ROOMLERD_TUNNEL_SESSIONS_SURVIVE_REATTACH. Restart required.",
+    },
+    KeyMeta {
         key: "overlay_mbb",
         group: Group::NetworkCarriers,
         tier: Tier::Advanced,
@@ -2073,6 +2081,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "tunnel_derp_fallback" => cfg.tunnel_derp_fallback.map(fmt_bool),
         "tunnel_reupgrade" => cfg.tunnel_reupgrade.map(fmt_bool),
         "tunnel_peers_survive_reattach" => cfg.tunnel_peers_survive_reattach.map(fmt_bool),
+        "tunnel_sessions_survive_reattach" => cfg.tunnel_sessions_survive_reattach.map(fmt_bool),
         "overlay_mbb" => cfg.overlay_mbb.map(fmt_bool),
         "overlay_lan_iface_filter" => cfg.overlay_lan_iface_filter.map(fmt_bool),
         "overlay_wsl_mirrored_guard" => cfg.overlay_wsl_mirrored_guard.map(fmt_bool),
@@ -2506,6 +2515,9 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "tunnel_reupgrade" => cfg.tunnel_reupgrade = parse_tribool(value)?,
         "tunnel_peers_survive_reattach" => {
             cfg.tunnel_peers_survive_reattach = parse_tribool(value)?
+        }
+        "tunnel_sessions_survive_reattach" => {
+            cfg.tunnel_sessions_survive_reattach = parse_tribool(value)?
         }
         "overlay_mbb" => cfg.overlay_mbb = parse_tribool(value)?,
         "overlay_lan_iface_filter" => cfg.overlay_lan_iface_filter = parse_tribool(value)?,
@@ -4257,6 +4269,41 @@ mod tests {
         apply(&mut cfg, "rc_sessions_survive_reattach", None).unwrap();
         assert_eq!(
             cfg.rc_sessions_survive_reattach, None,
+            "clear → built-in default"
+        );
+    }
+
+    /// FR-158 P3 — keeping the tunnel sessions through the control socket's
+    /// loss is opt-in, reaches the daemon through the env bridge under the
+    /// spelling the daemon's switch reads, and clears back to the built-in
+    /// default.
+    #[test]
+    fn tunnel_sessions_survive_reattach_set_echo_clear() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(
+            cfg.tunnel_sessions_survive_reattach, None,
+            "built-in default is OFF"
+        );
+        assert!(
+            !crate::config::env_fallbacks(&cfg).contains_key("TUNNEL_SESSIONS_SURVIVE_REATTACH"),
+            "an unset key must not reach the daemon's env at all"
+        );
+        apply(&mut cfg, "tunnel_sessions_survive_reattach", Some("on")).unwrap();
+        assert_eq!(cfg.tunnel_sessions_survive_reattach, Some(true));
+        assert_eq!(
+            current_value(&cfg, "tunnel_sessions_survive_reattach").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("TUNNEL_SESSIONS_SURVIVE_REATTACH")
+                .map(String::as_str),
+            Some("1"),
+            "what the bridge writes for true, which the switch reads as on"
+        );
+        apply(&mut cfg, "tunnel_sessions_survive_reattach", None).unwrap();
+        assert_eq!(
+            cfg.tunnel_sessions_survive_reattach, None,
             "clear → built-in default"
         );
     }

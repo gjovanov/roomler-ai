@@ -442,6 +442,7 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         tunnel_derp_fallback: None,
         tunnel_reupgrade: None,
         tunnel_peers_survive_reattach: None,
+        tunnel_sessions_survive_reattach: None,
         overlay_mbb: None,
         overlay_lan_iface_filter: None,
         overlay_wsl_mirrored_guard: None,

@@ -765,6 +765,12 @@ pub struct OrgCtx {
     /// docs/testing.md, "How tests bind"). Nothing reads it from the
     /// environment, the config or the wire.
     rc_gather: Gather,
+    /// FR-158 P3a — this loop's tunnel-session switch, when a test sets it
+    /// through [`Self::with_tunnel_keep`]. `None`, production's value, reads
+    /// `tunnel_sessions_survive_reattach` from the environment once per
+    /// connection: an in-process test cannot set the environment for one loop.
+    #[cfg_attr(not(test), allow(dead_code))]
+    tunnel_keep: Option<bool>,
     /// FR-155 P3-2 — this loop's re-key ([`crate::credential_rotation`]):
     /// inert unless `run_cmd` gave it one ([`Self::with_rekey`]), which root's
     /// daemon on a Mac does for each `[[orgs]]` loop.
@@ -793,6 +799,7 @@ impl OrgCtx {
             renewal_connected: Arc::new(tokio::sync::Notify::new()),
             flat_redial: crate::ws_connect::FlatRedial::from_config(),
             rc_gather: Gather::AllInterfaces,
+            tunnel_keep: None,
             rekey: Default::default(),
             key_orders: crate::key_order::KeyOrders::inert(),
         }
@@ -815,6 +822,7 @@ impl OrgCtx {
             renewal_connected: Arc::new(tokio::sync::Notify::new()),
             flat_redial: crate::ws_connect::FlatRedial::from_config(),
             rc_gather: Gather::AllInterfaces,
+            tunnel_keep: None,
             rekey: Default::default(),
             key_orders: crate::key_order::KeyOrders::inert(),
         }
@@ -848,6 +856,14 @@ impl OrgCtx {
     /// never calls it, so a daemon's sessions gather on every interface.
     pub fn with_rc_gather(mut self, gather: Gather) -> Self {
         self.rc_gather = gather;
+        self
+    }
+
+    /// FR-158 P3a — this loop's tunnel-session switch (`tunnel_keep`, the
+    /// field), for a test's in-process daemon. Production never calls it, so
+    /// a daemon reads `tunnel_sessions_survive_reattach` per connection.
+    pub fn with_tunnel_keep(mut self, on: bool) -> Self {
+        self.tunnel_keep = Some(on);
         self
     }
 
@@ -2287,6 +2303,8 @@ async fn connect_once(
         multi_org_tun: cfg.overlay_multi_org,
         is_primary: ctx.is_primary,
         survive,
+        // FR-158 P3a — the tunnel switch (read in the next commit).
+        tunnel_resume: false,
         handover: handover_word,
         // FR-157 P1 (D1) — a Mac's daemon says the screen-worker word on every
         // loop, the worker none, and no other platform one.
@@ -7545,6 +7563,47 @@ fn reap_quic_peer(
     }
 }
 
+/// FR-158 P3a — the exit's kept table for this org loop's QUIC tunnel peers
+/// ([`crate::tunnel::kept`]).
+type KeptQuicPeers = crate::tunnel::kept::KeptTunnels<crate::tunnel::quic_peer::AgentQuicPeer>;
+
+/// FR-158 P3a — `rc:tunnel.terminate` on the QUIC data plane, the kept table
+/// first: a terminate for a session whose claim the table holds, a refused
+/// claim among them, ends the session with its deadline. Then
+/// [`terminate_quic_session`], as before.
+#[cfg_attr(not(test), allow(dead_code))]
+fn terminate_tunnel_quic_session(
+    tunnel_quic_peers: &mut TunnelQuicPeers,
+    kept_quic_peers: &mut KeptQuicPeers,
+    tenant: &str,
+    session_id: bson::oid::ObjectId,
+    close_connection: bool,
+) -> bool {
+    let close_connection =
+        close_connection || kept_quic_peers.settle(session_id, tunnel_quic_peers);
+    terminate_quic_session(tunnel_quic_peers, tenant, session_id, close_connection)
+}
+
+/// FR-158 P3a — what the exit answers to `rc:tunnel.resumed`: nothing for a
+/// claim it settles, or for a repeated answer, and `rc:tunnel.terminate` for a
+/// session it no longer holds. With the switch off the frame is not this
+/// connection's, and it answers nothing.
+#[cfg_attr(not(test), allow(dead_code))]
+fn answer_tunnel_resumed(
+    kept_quic_peers: &mut KeptQuicPeers,
+    tunnel_quic_peers: &mut TunnelQuicPeers,
+    session_id: bson::oid::ObjectId,
+) -> Option<ClientMsg> {
+    use crate::tunnel::kept::Resumed;
+    match kept_quic_peers.resumed(session_id, tunnel_quic_peers) {
+        Resumed::NotHeld => Some(ClientMsg::TunnelTerminate {
+            session_id,
+            reason: CloseReason::IoError,
+        }),
+        Resumed::Settled | Resumed::Duplicate | Resumed::Ignored => None,
+    }
+}
+
 /// R3 — per-tenant stash of QUIC tunnel peers that SURVIVE a transient
 /// control-WS reattach. QUIC flows self-signal over their own streams (no
 /// welded control-WS sender — see `tunnel_core::forward::run_flow_quic`), so
@@ -8117,6 +8176,9 @@ struct Announced {
     /// FR-138 — `rc-resume`: the switch as this connection read it, the same
     /// for its whole life.
     resume: bool,
+    /// FR-158 P3a — `tunnel-resume`: the tunnel switch as this connection
+    /// read it, the same for its whole life.
+    tunnel_resume: bool,
     /// FR-22 Part 5 — `ws-handover`: the device's own key as this connection
     /// read it, the same for its whole life ([`crate::handover`]).
     handover: bool,
@@ -8151,6 +8213,8 @@ struct Announcer<'a> {
     is_primary: bool,
     /// FR-138 — the switch, read once for this connection.
     survive: bool,
+    /// FR-158 P3a — the tunnel switch, read once for this connection.
+    tunnel_resume: bool,
     /// FR-22 Part 5 — whether this connection's hello says `ws-handover`
     /// ([`crate::handover::Handover::began`]), read once at its start.
     handover: bool,
@@ -8210,6 +8274,7 @@ impl Announcer<'_> {
                 ),
             ),
             resume: self.survive,
+            tunnel_resume: self.tunnel_resume,
             handover: self.handover,
             // FR-157 P1 — the host's word on a loop that holds it; the word
             // without one on a loop that does not; none where this process
@@ -8231,6 +8296,7 @@ impl Announcer<'_> {
     fn caps(&self, words: &Announced) -> AgentCaps {
         let mut caps = stub_caps(self.multi_org_tun, self.is_primary, words);
         crate::session_table::apply_resume_word(&mut caps.rpc, words.resume);
+        crate::tunnel::kept::apply_tunnel_resume_word(&mut caps.rpc, words.tunnel_resume);
         crate::handover::apply_word(&mut caps.rpc, words.handover);
         crate::exec_service::apply_word(&mut caps.rpc, words.exec_system);
         crate::ssh_service::apply_word(&mut caps.rpc, words.ssh_system);
@@ -12531,6 +12597,164 @@ mod tests {
             assert!(ended, "the QUIC peer held beside it is ended");
         }
     }
+
+    /// FR-158 P3a — the exit's kept table in the org loop: the seam a test's
+    /// daemon takes its switch through, the park arms, and the answers to a
+    /// claim. The table itself is `crate::tunnel::kept`'s.
+    mod tunnel_keep {
+        use super::*;
+        use bson::oid::ObjectId;
+
+        /// This file's code above its tests, without whitespace.
+        fn code() -> String {
+            include_str!("signaling.rs")
+                .split("\nmod tests {")
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .collect()
+        }
+
+        /// A connection's table with the switch on and a 60 s window.
+        fn keeping_table(reap_tx: &crate::tunnel::reap::ReapSender) -> KeptQuicPeers {
+            let mut kept = KeptQuicPeers::new(reap_tx.clone());
+            kept.begin_connection(true);
+            kept.set_window(60);
+            kept
+        }
+
+        /// FR-158 P3a — every `OrgCtx` a daemon builds leaves `tunnel_keep`
+        /// unset, so each connection reads the switch from the environment;
+        /// only a test's `with_tunnel_keep` sets it, and no daemon code calls
+        /// that.
+        #[test]
+        fn production_never_sets_tunnel_keep() {
+            let slot = || crate::token_slot::TokenSlot::new("t");
+            let renewal = crate::token_renewal::Settings::default;
+            for (what, ctx) in [
+                ("primary", OrgCtx::primary(slot())),
+                (
+                    "primary, renewal, unenrolled",
+                    OrgCtx::primary(slot()).with_renewal(renewal()).unenrolled(),
+                ),
+                ("secondary", OrgCtx::secondary("acme", slot())),
+                (
+                    "secondary, renewal",
+                    OrgCtx::secondary("acme", slot()).with_renewal(renewal()),
+                ),
+            ] {
+                assert_eq!(ctx.tunnel_keep, None, "{what}");
+                assert_eq!(ctx.clone().tunnel_keep, None, "{what}, cloned");
+            }
+            let test_daemon = OrgCtx::primary(slot()).with_tunnel_keep(true);
+            assert_eq!(test_daemon.tunnel_keep, Some(true));
+            assert_eq!(
+                test_daemon
+                    .with_rc_gather(Gather::LoopbackOnly)
+                    .with_renewal(renewal())
+                    .tunnel_keep,
+                Some(true),
+                "the other builders leave a test's choice alone"
+            );
+            let code = code();
+            assert!(
+                code.contains("ctx.tunnel_keep.unwrap_or_else(tunnel_sessions_survive_enabled)"),
+                "a connection reads the seam, else the switch"
+            );
+            for (file, src) in [
+                ("app.rs", include_str!("app.rs")),
+                ("unenrolled.rs", include_str!("unenrolled.rs")),
+                ("signaling.rs", code.as_str()),
+            ] {
+                assert!(!src.contains(".with_tunnel_keep("), "{file} sets the seam");
+            }
+        }
+
+        /// FR-158 P3a — each of the sixteen arms that park the QUIC peers names
+        /// its exit, which decides what the table keeps: a park with no exit
+        /// would read as none.
+        #[test]
+        fn every_park_names_its_exit() {
+            let code = code();
+            let named = code
+                .matches(
+                    "park_survived_quic_peers(tunnel_quic_peers,kept_quic_peers,&cfg.tenant_id,ConnExit::",
+                )
+                .count();
+            assert_eq!(named, 16, "the sixteen park arms each name their exit");
+            assert_eq!(
+                code.matches("park_survived_quic_peers(").count(),
+                named + 1,
+                "and nothing else parks (the one more is the definition)"
+            );
+        }
+
+        /// FR-158 P3a — `rc:tunnel.resumed` for a session the exit no longer
+        /// holds is answered with `rc:tunnel.terminate`. With the switch off
+        /// the frame is not the connection's to answer.
+        #[tokio::test]
+        async fn a_resumed_answer_for_a_session_no_longer_held_is_answered_with_terminate() {
+            let (reap_tx, _reap_rx) = mpsc::channel(8);
+            let mut map = TunnelQuicPeers::new();
+            let sid = ObjectId::new();
+            let mut kept = keeping_table(&reap_tx);
+            let answer = answer_tunnel_resumed(&mut kept, &mut map, sid);
+            assert!(
+                matches!(
+                    answer,
+                    Some(ClientMsg::TunnelTerminate {
+                        session_id,
+                        reason: CloseReason::IoError,
+                    }) if session_id == sid
+                ),
+                "{answer:?}"
+            );
+            let mut off = KeptQuicPeers::new(reap_tx.clone());
+            off.begin_connection(false);
+            assert!(
+                answer_tunnel_resumed(&mut off, &mut map, sid).is_none(),
+                "the switch off: not answered"
+            );
+        }
+
+        /// FR-158 P3a — a refused claim, `rc:tunnel.terminate` asking to close
+        /// the connection, ends the claimed session and its deadline. A
+        /// terminate for a claimed session that does not ask so ends it too:
+        /// every way out of the table ends the peer.
+        #[tokio::test]
+        async fn a_refused_exit_claim_ends_the_peer_and_its_deadline() {
+            for close_connection in [true, false] {
+                let (reap_tx, _reap_rx) = mpsc::channel(8);
+                let tenant = format!("fr158-refused-{close_connection}");
+                let sid = ObjectId::new();
+                let peer = quic_peer_for(sid, &reap_tx);
+                let link = peer.link();
+                let mut map = TunnelQuicPeers::from([(sid, Arc::clone(&peer))]);
+                let mut kept = keeping_table(&reap_tx);
+                assert!(
+                    kept.detach(&mut map, Some(ConnExit::ReadError)),
+                    "kept at a read error"
+                );
+                assert_eq!(kept.begin_connection(true), vec![sid], "claimed");
+                for (sid, adopted) in kept.adopt() {
+                    hold_tunnel_quic_peer(&mut map, sid, adopted);
+                }
+                assert!(kept.is_claimed(sid), "the claim waits for its answer");
+
+                terminate_tunnel_quic_session(&mut map, &mut kept, &tenant, sid, close_connection);
+
+                assert!(link.ended(), "close_connection {close_connection}: ended");
+                assert!(
+                    !map.contains_key(&sid),
+                    "close_connection {close_connection}"
+                );
+                assert!(
+                    !kept.is_claimed(sid) && !kept.is_kept(sid) && kept.deadline(sid).is_none(),
+                    "close_connection {close_connection}: its deadline went with it"
+                );
+            }
+        }
+    }
 }
 
 /// #3857 — FR-93 P6f's notification for an RC prompt, off the WS loop, with
@@ -12978,6 +13202,7 @@ mod announce_tests {
             multi_org_tun: false,
             is_primary: true,
             survive: false,
+            tunnel_resume: false,
             handover: false,
             gui_worker: None,
         }
@@ -13631,6 +13856,36 @@ mod announce_tests {
             .expect("the promotion is news");
         assert_eq!(beat.crash_health.as_ref(), Some(&ok));
         assert!(announcer.beat(&mut hello.last, None).is_none(), "once");
+    }
+
+    /// FR-158 P3a — the hello says `tunnel-resume` exactly while the
+    /// connection's tunnel switch is on, once, and the word stays its own:
+    /// FR-138's switch says only `rc-resume`.
+    #[test]
+    fn the_hello_says_tunnel_resume_exactly_while_the_switch_is_on() {
+        let _probe = crate::encode::caps::loop_fixture();
+        let said = |announcer: &Announcer<'_>, word: &str| {
+            announcer
+                .hello(None)
+                .caps
+                .rpc
+                .iter()
+                .filter(|w| *w == word)
+                .count()
+        };
+        assert_eq!(said(&primary(), "tunnel-resume"), 0, "off: not said");
+        let on = Announcer {
+            tunnel_resume: true,
+            ..primary()
+        };
+        assert_eq!(said(&on, "tunnel-resume"), 1, "on: said once");
+        assert_eq!(said(&on, "rc-resume"), 0, "and no other switch's word");
+        let rc_only = Announcer {
+            survive: true,
+            ..primary()
+        };
+        assert_eq!(said(&rc_only, "tunnel-resume"), 0);
+        assert_eq!(said(&rc_only, "rc-resume"), 1);
     }
 }
 #[cfg(test)]
