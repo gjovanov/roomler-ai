@@ -1071,9 +1071,9 @@ A registration that a rotation ended closes with
   every 30 s and a 90 s receive deadline of their own. The server pings that socket
   every 30 s as well and ends one that has delivered no frame for 90 s, as a lost
   link (#4571, [tunnels.md](tunnels.md#a-socket-that-goes-silent-is-ended-4571)).
-  Each write the server makes to it has a 30 s send deadline, and one that misses it
-  ends the socket the same way; the server's own end of the socket completes within
-  10 s (#4649,
+  Each write the server makes to it has a send deadline of 30 s plus its size at
+  32 KiB/s (#4680), and one that misses it ends the socket the same way; the server's
+  own end of the socket completes within 10 s (#4649,
   [tunnels.md](tunnels.md#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)).
   A frame from outside the connection (what the session's exit relays, an overlay
   push) is put on its queue at once, and a full queue (4,096 frames, or 16 MiB) ends
@@ -1603,7 +1603,7 @@ records: **the table refuses no socket and ends none.**
 |---|---|---|---|---|
 | `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1961`, `:2061`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:307`) | once its hello registers (`crates/modules/fleet/src/socket.rs:380`) |
 | `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:120`, `:190`) | the signed-in user | at work (`admit_working`, `crates/core/src/ws/budget.rs:318`) | from its first frame |
-| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:2772`, `:2828`) | the tunnel client | at work | from its first frame |
+| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:2811`, `:2867`) | the tunnel client | at work | from its first frame |
 | `relay` | `admit` (`crates/modules/network/src/derp.rs:327`, `:444`) | the device, as a role of its own | at work | from its first frame |
 
 ```mermaid
