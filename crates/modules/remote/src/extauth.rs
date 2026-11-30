@@ -1131,10 +1131,26 @@ async fn open_session(
     let Some(device) = agent.id else {
         return Some(unknown(attempt_id));
     };
+    // FR-162 P2 — the session marks the seat of the connection this frame came
+    // on before it is opened, here or on the pod the frame is forwarded to
+    // (`crate::seat`). On a connection the budget ended first nothing is done
+    // and nothing answered: its socket is closing.
+    let mark = match &hop {
+        Hop::Origin { connection_id, .. } => {
+            match crate::seat::take(&state.core.socket_budget, principal, connection_id) {
+                crate::seat::Seat::Busy(mark) => mark,
+                crate::seat::Seat::Ended => return None,
+            }
+        }
+        Hop::Relayed => None,
+    };
     // Before any forward, for `finish`'s reason.
     let gate = gates(state, &agent, device, principal).await;
     if !state.fleet.rc_hub.is_agent_online(device) {
         if gate.is_ok() && forward(state, &hop, device, principal, actor).await {
+            if let (Some(mark), Hop::Origin { connection_id, .. }) = (mark, &hop) {
+                crate::seat::keep_relayed(&state.rc_relay_marks, connection_id, tx, mark);
+            }
             return None;
         }
         // `finish`'s rule too: `unavailable` only for a login this principal
@@ -1335,6 +1351,9 @@ async fn open_session(
     }
     match session {
         Ok(session_id) => {
+            if let Some(mark) = mark {
+                state.fleet.rc_hub.keep_mark(session_id, tx, mark);
+            }
             info!(%principal, agent = %device, %attempt_id, %session_id, "extauth: session opened");
             audit_session(
                 state,

@@ -2524,7 +2524,7 @@ async fn agent_daemon_originated_forward_reaches_target() {
     // Origin A: its REAL signaling loop + the hub we drive.
     let a_cfg = enrol_agent_lib(&app, &seeded, "mach-p3b2c-A", "origin-A").await;
     let a_id = a_cfg.agent_id.clone();
-    let hub = TunnelClientHub::new("0.3.0-test".into());
+    let hub = TunnelClientHub::new_with("0.3.0-test".into(), Gather::LoopbackOnly);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let sig = spawn_origin_signaling(a_cfg, hub.clone(), stop_rx);
     wait_agent_online(&app, &seeded, &a_id).await;

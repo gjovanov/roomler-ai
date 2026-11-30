@@ -758,12 +758,12 @@ pub struct OrgCtx {
     /// the race a MAJOR network change starts. One per loop, and every clone
     /// of the context is the same loop's.
     handover: crate::handover::Handover,
-    /// #4611 — where this loop's remote-desktop session peers gather their
-    /// host candidates: on every interface, production's value, which
-    /// [`Self::primary`] and [`Self::secondary`] write out. On loopback only
-    /// when a test asks through [`Self::with_rc_gather`] (#4500,
-    /// docs/testing.md, "How tests bind"). Nothing reads it from the
-    /// environment, the config or the wire.
+    /// #4611 — where this loop's remote-desktop session peers, and since
+    /// #4631 its tunnel answerers, gather their host candidates: on every
+    /// interface, production's value, which [`Self::primary`] and
+    /// [`Self::secondary`] write out. On loopback only when a test asks
+    /// through [`Self::with_rc_gather`] (#4500, docs/testing.md, "How tests
+    /// bind"). Nothing reads it from the environment, the config or the wire.
     rc_gather: Gather,
     /// FR-158 P3a — this loop's tunnel-session switch, when a test sets it
     /// through [`Self::with_tunnel_keep`]. `None`, production's value, reads
@@ -850,9 +850,9 @@ impl OrgCtx {
         self
     }
 
-    /// #4611 — where this loop's session peers gather (`rc_gather`, the
-    /// field). A test passes [`Gather::LoopbackOnly`] (#4500); production
-    /// never calls it, so a daemon's sessions gather on every interface.
+    /// #4611 — where the loop's session peers and tunnel answerers gather
+    /// (`rc_gather`). A test passes [`Gather::LoopbackOnly`] (#4500, #4631);
+    /// production never calls it: a daemon's peers gather on every interface.
     pub fn with_rc_gather(mut self, gather: Gather) -> Self {
         self.rc_gather = gather;
         self
@@ -6246,10 +6246,9 @@ async fn handle_server_msg(
             });
         }
 
-        // rc:tunnel.sdp.offer — controller's offer for the WebRTC
-        // peer. Build an AgentTunnelPeer, accept the offer, ship the
-        // answer back as `rc:tunnel.sdp.answer`. The peer takes care
-        // of its own ICE trickle via the outbound channel.
+        // rc:tunnel.sdp.offer — controller's offer for the WebRTC peer. Build an AgentTunnelPeer,
+        // accept the offer, ship the answer back as `rc:tunnel.sdp.answer`. The peer trickles its
+        // own ICE via the outbound channel and gathers where the loop's sessions do (#4631).
         ServerMsg::TunnelSdpOffer { session_id, sdp } => {
             match crate::tunnel::peer::AgentTunnelPeer::accept_offer(
                 session_id,
@@ -6257,6 +6256,7 @@ async fn handle_server_msg(
                 Vec::new(),
                 outbound_tx.clone(),
                 tunnel_reap_tx.clone(),
+                ctx.rc_gather,
             )
             .await
             {
@@ -12763,7 +12763,7 @@ mod tests {
             let sid = ObjectId::new();
             let offerer = tunnel_core::transport::webrtc_dc::TunnelPeer::new_with(
                 vec![],
-                crate::test_net::GATHER,
+                Gather::LoopbackOnly,
             )
             .await
             .unwrap();
@@ -12775,6 +12775,7 @@ mod tests {
                 vec![],
                 outbound_tx,
                 reap_tx.clone(),
+                Gather::LoopbackOnly,
             )
             .await
             .unwrap();

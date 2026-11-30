@@ -41,6 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tunnel_core::transport::webrtc_dc::Gather;
 
 /// The load balancer in one process. Each agent dials its own front, and the
 /// front pipes every connection to the pod it points at when the dial lands.
@@ -224,7 +225,7 @@ async fn live_quic_forward(tag: &str, keep: bool) -> LiveForward {
     // The exit serves; the hub it is handed is never driven.
     loops.push(spawn_origin_signaling(
         exit_cfg,
-        TunnelClientHub::new("0.3.0-test".into()),
+        TunnelClientHub::new_with("0.3.0-test".into(), Gather::LoopbackOnly),
         stop_rx,
     ));
     wait_agent_online(&pod1, &seeded, &exit_id).await;
@@ -233,7 +234,7 @@ async fn live_quic_forward(tag: &str, keep: bool) -> LiveForward {
         enrol_agent_lib(&pod1, &seeded, &format!("mach-{tag}-client"), "client").await;
     client_cfg.ws_url = Some(client_front.ws_url());
     let client_id = client_cfg.agent_id.clone();
-    let hub = TunnelClientHub::new("0.3.0-test".into());
+    let hub = TunnelClientHub::new_with("0.3.0-test".into(), Gather::LoopbackOnly);
     let (stop, stop_rx) = tokio::sync::watch::channel(false);
     stops.push(stop);
     loops.push(spawn_origin_signaling(client_cfg, hub.clone(), stop_rx));
