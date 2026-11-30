@@ -250,7 +250,7 @@ Once a period of `rc.presence_sweep_secs` (30 s by default, never under 5 s), ea
 | The row the round reads | The connection |
 |---|---|
 | removed | the removal's `rc:goodbye AgentDeleted` is queued on it, unless `rc.removal_goodbye` is off, and it ends 5 s on with `by=removed`, through the step the removal's kick runs (`Hub::end_for_its_row`, `crates/modules/fleet/src/hub/row_check.rs:81`) |
-| quarantined | the upgrade's `rc:goodbye AgentDeleted` is queued on it, and it ends 5 s on with `by=quarantined`; its teardown closes the socket with the upgrade's close frame 4003 `agent_deleted` (`close_queue`, `crates/modules/fleet/src/socket.rs:2221`) |
+| quarantined | the upgrade's `rc:goodbye AgentDeleted` is queued on it, and it ends 5 s on with `by=quarantined`; its teardown closes the socket with the upgrade's close frame 4003 `agent_deleted` (`close_queue`, `crates/modules/fleet/src/socket.rs:2225`) |
 | not returned (a temporary device's deleted row) | the first read that misses it logs `agent row check: no row read` at info; the second in a row, on the same connection, ends it as a removed row's. A read that returns the row clears the count |
 | of another tenant than the entry | left as it is, with a warning |
 | live, at a generation above the entry's, with the rotation on | the rotation's end, `by=rotated` (`Hub::end_below_generation`) |
