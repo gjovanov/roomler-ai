@@ -1703,11 +1703,11 @@ pub enum ClientMsg {
         supports_overlay_echo: bool,
         /// FR-19 — this node UNDERSTANDS `rc:overlay.relay_session` /
         /// `rc:overlay.relay_revoke` and the `org-relay` verdict. The server
-        /// never pushes those to a node that has not said so: an unknown
-        /// `ServerMsg` tag is dropped at `debug!` on the agent, which would make
-        /// a minted session evaporate silently. Absent from an older node ⇒
-        /// `false`. ⚠️ Distinct from the `relay-server` RPC verb, which says
-        /// "I SERVE relays" — this says "I can USE one".
+        /// never pushes those to a node that has not said so: a build older than
+        /// them drops such a frame at `debug!` (every such build predates #1129,
+        /// which made the drop `warn!`), so a minted session would evaporate silently.
+        /// Absent from an older node ⇒ `false`. ⚠️ Distinct from the `relay-server`
+        /// RPC verb, which says "I SERVE relays" — this says "I can USE one".
         #[serde(default)]
         supports_org_relay: bool,
         /// FR-47 — this node understands [`ServerMsg::OverlayJoinRefused`], so
@@ -8683,10 +8683,10 @@ mod tests {
     ///
     /// Without `relay_strategy_lenient` the unknown tag is a hard serde error
     /// on the enclosing `ServerMsg` — the frame is lost, not the field — and
-    /// the agent's parse arm swallows it at `debug!`. That is a fleet-wide,
-    /// silent peer-install outage triggered by a server-side deploy, which is
-    /// why this asserts the surviving peer's other fields too: "it parsed" is
-    /// the claim, not merely "the enum was None".
+    /// the agent's parse arm drops it, at `warn!` since #1129 (`debug!`
+    /// before). That is a fleet-wide peer-install outage triggered by a
+    /// server-side deploy, which is why this asserts the surviving peer's other
+    /// fields too: "it parsed" is the claim, not merely "the enum was None".
     #[test]
     fn unknown_relay_strategy_tag_keeps_the_whole_netmap_parseable() {
         let json = r#"{

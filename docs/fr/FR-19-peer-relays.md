@@ -335,6 +335,10 @@ Plus a **per-source bind-attempt limiter** modelled on `unknown_init_fresh`
   `wg.rs:2942`, `crates/modules/network/src/derp.rs:603`. For WireGuard's `mac1` that is
   defensible; its own doc calls it *"a ROUTER's pre-filter … not an authenticator"*. Here the
   MAC **is** the authenticator, so "model it on the existing one" would propagate the defect.
+  P2a (#881) built the relay's bind check that way: `tag₁`, the cookie and `tag₂` are each
+  compared by `ct_eq`, over `subtle`'s `ConstantTimeEq`
+  (`crates/tunnel-core/src/overlay/orgrelay/bind.rs:266-267`, called at `:226`, `:243-247` and
+  `:251`). The three compares named above are still plain ones.
 - **Membership.** A node may bind only into a session naming its own key in `members`.
 - **Re-bind is permitted only under a valid `tag₁`.** ⚠️ This is load-bearing in *both*
   directions: forbid it and a symmetric-NAT host that rebinds its mapping — the symmetric-NAT laptop,
@@ -449,6 +453,13 @@ for the new gate, with the two existing callers keeping their posture via an exp
 decision. Same for `overlay_source_of` (`crates/modules/network/src/overlay.rs:2799`), which swallows both errors
 (`.ok()` → `owner_user_id: None`; `unwrap_or_default()` → empty roles), silently failing to
 match a `UserId`/`RoleId`-scoped grant with no log — against `feedback_log_every_silent_drop`.
+Both landed in P3b (#893): `try_load_acl(…, PolicyLoad) -> Result<AclCtx, DaoError>`
+(`crates/modules/network/src/overlay.rs:2660`) and `try_overlay_source_of` (`:2709`). The mint
+reads through both and refuses on any error (`plan_mint`,
+`crates/modules/network/src/org_relay.rs:402-420`). `load_acl` and `overlay_source_of` keep
+their open posture as wrappers that log what they swallow: `load_acl` in one explicit
+`unwrap_or_else`, at `error!` (`crates/modules/network/src/overlay.rs:2690-2696`), and
+`overlay_source_of` at `warn!`, once for each error (`:2822-2826`, `:2831-2835`).
 
 **Permissions.** ⚠️ Exit-node approval requires `MANAGE_AGENTS`
 (`crates/modules/network/src/routes/overlay_route.rs:372`, checked at `:388`), which **is** in `DEFAULT_ADMIN`
@@ -870,7 +881,9 @@ kill switch. That is what makes E2E-3 executable before P2.
       mint with `warn_only: true` and pushes nothing. The `roomler why --json` diff is the
       P4 field check.)*
 - [x] A relay forwards only between the two bound `addr:port`s for a VNI; a packet from an
-      unbound source is dropped and counted by `ORG_RELAY_FORWARD_UNBOUND_SRC`.
+      unbound source is dropped and counted by `ORG_RELAY_FORWARD_UNBOUND_SRC`. *(The code's
+      counter is `drop_unbound_source`, `crates/tunnel-core/src/overlay/orgrelay/server.rs:60`;
+      the name above was never in the code.)*
 - [x] **Shape disjointness over WG × STUN × disco × Geneve**, all 256 byte-0 values; a frame
       with `Opt Len ≠ 0` is rejected; `VNI = 0x2112A4` is never minted.
 - [x] A **re-bind under a valid `tag₁` from a new source succeeds** (symmetric-NAT rebind)
