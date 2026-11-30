@@ -69,6 +69,30 @@ pub struct WsParams {
     /// Absent = legacy client → accepted (the LB pins those to pod 1).
     #[serde(default)]
     pub tid: Option<String>,
+    /// FR-162 P2 — the page this dial comes from: an id the page makes when
+    /// it loads and sends with every dial, so a pod knows a page's next
+    /// socket from another page's ([`page_named`]). It is no credential and
+    /// grants nothing: it is matched within one person, on one pod. Absent
+    /// from a client that is no page, and from a page loaded earlier.
+    #[serde(default)]
+    pub page: Option<String>,
+}
+
+/// The fewest and the most characters a page's id has ([`page_named`]). A
+/// page sends 22: sixteen random bytes as unpadded base64url.
+pub const PAGE_ID_LEN: std::ops::RangeInclusive<usize> = 16..=64;
+
+/// FR-162 P2 — the page a dial names, or `None` for a dial that names none.
+/// An id is [`PAGE_ID_LEN`] characters of the base64url alphabet. Anything
+/// else is read as no id: the dial is let in as one that names no page, and
+/// is never refused for it.
+pub fn page_named(page: Option<&str>) -> Option<&str> {
+    page.filter(|id| {
+        PAGE_ID_LEN.contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
 }
 
 /// Validate a claimed affinity `tid` against a token-derived tenant id.
@@ -202,6 +226,40 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FR-162 P2 — a page's id is read when it is one, and a dial is never
+    /// refused for what it sends there.
+    #[test]
+    fn a_page_is_named_by_an_id_of_its_alphabet_and_length_and_by_nothing_else() {
+        // What a page sends: sixteen bytes as unpadded base64url.
+        let sent = "q83vEjRWeJCrze8SNFZ4kA";
+        assert_eq!(sent.len(), 22);
+        assert_eq!(page_named(Some(sent)), Some(sent));
+        assert_eq!(
+            page_named(Some("a-b_c-d_e-f_g-h_")),
+            Some("a-b_c-d_e-f_g-h_")
+        );
+        let longest = "x".repeat(64);
+        assert_eq!(page_named(Some(&longest)), Some(longest.as_str()));
+        for other in [
+            String::new(),
+            "x".repeat(15),
+            "x".repeat(65),
+            "q83vEjRWeJCrze8SNFZ4k=".to_string(),
+            "q83vEjRWeJCrze8SNFZ4k+".to_string(),
+            "q83vEjRWeJCrze8 NFZ4kA".to_string(),
+            "q83vEjRWeJCrze8SNFZ4k\u{e9}".to_string(),
+        ] {
+            assert_eq!(page_named(Some(&other)), None, "{other:?}");
+        }
+        assert_eq!(page_named(None), None);
+
+        // The query reads with it and without it.
+        let with: WsParams = serde_json::from_value(serde_json::json!({ "page": sent })).unwrap();
+        assert_eq!(page_named(with.page.as_deref()), Some(sent));
+        let without: WsParams = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(without.page, None);
+    }
 
     fn authorization(value: &[u8]) -> HeaderMap {
         let mut headers = HeaderMap::new();

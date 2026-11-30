@@ -1147,11 +1147,11 @@ A registration that a rotation ended closes with
   `socket:seat_ended`, or a close with code 4030, arms no redial (FR-162 P2, `:311`
   `park`): it dials once when it comes into view again, or when its person presses
   Reconnect on its notice (`:339` `resume`). Every dial names its page (`:142`). Every
-  end of the socket runs its cleanup once (`crates/api/src/ws/handler.rs:339`).
+  end of the socket runs its cleanup once (`crates/api/src/ws/handler.rs:447`).
 - One rule holds on an agent's control socket and on a browser tab's socket: the
   WebSocket library answers a Ping with one Pong, with the Ping's payload, and neither
   read loop sends a Pong (#4675, `crates/modules/fleet/src/socket.rs:1166`; #4692,
-  `crates/api/src/ws/handler.rs:373`).
+  `crates/api/src/ws/handler.rs:488`).
 - Every socket holds a place in its pod's table of sockets, under its identity, from
   its upgrade to the end of its task. The table is counted and recorded, and it
   refuses no socket. At `act` it ends one kind: a device's oldest socket that has said
@@ -1620,18 +1620,20 @@ kubectl get --raw "$D/0.log.<ts>" | sed -E 's/\x1b\[[0-9;]*m//g' | grep 'remote-
 ### The sockets an identity holds on a pod (FR-162)
 
 A pod keeps one table of the sockets it holds, by identity, for every socket role
-(`SocketBudget`, `crates/core/src/ws/budget.rs:264`). A socket takes its place in the
+(`SocketBudget`, `crates/core/src/ws/budget.rs:529`). A socket takes its place in the
 table as a **permit** in its upgrade function, and gives the place back when its task
 ends. [FR-162](fr/FR-162-socket-budget-per-identity.md) counts and records every role's
 sockets, and **the table refuses no socket.** How far it goes is its level
 (`ROOMLER__WS__SOCKET_BUDGET`). At `shadow`, the default, it ends no socket. At `act` it
 ends a device's oldest waiting socket, once the device holds more of them than its number.
+A person's sockets are counted as the seats of their pages
+([below](#a-persons-sockets-are-the-seats-of-their-pages-fr-162-p2)).
 
 | Role | Its upgrade, and where the permit is taken | The identity | Let in | Carries work |
 |---|---|---|---|---|
-| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1965`, `:2065`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:316`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2257`) |
-| `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:120`, `:190`) | the signed-in user | at work (`admit_working`, `crates/core/src/ws/budget.rs:327`) | from its first frame |
-| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:2864`, `:2920`) | the tunnel client | at work | from its first frame |
+| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1965`, `:2065`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:635`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2257`) |
+| `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:120`, `:190`) | the signed-in user | at work, as its page's seat (`admit_person`, `crates/core/src/ws/budget.rs:770`) | from its first frame |
+| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:2864`, `:2920`) | the tunnel client | at work (`admit_working`, `crates/core/src/ws/budget.rs:646`) | from its first frame |
 | `relay` | `admit` (`crates/modules/network/src/derp.rs:327`, `:444`) | the device, as a role of its own | at work | from its first frame |
 
 ```mermaid
@@ -1656,11 +1658,11 @@ stateDiagram-v2
   names the permit (`let _permit = permit;`), because a capture the body never names is
   not moved in at all.
 - **Dropping the permit is the one way out of the table** (`impl Drop for Permit`,
-  `crates/core/src/ws/budget.rs:717`), so every end of a socket's task gives the place
+  `crates/core/src/ws/budget.rs:1517`), so every end of a socket's task gives the place
   back, and none has a line of its own to forget.
 - **A device's socket stops waiting when its hello is read** (`hello_under_budget`,
   `crates/modules/fleet/src/socket.rs:2257`, over `Permit::working`,
-  `crates/core/src/ws/budget.rs:657`). From there the table never chooses it. The step
+  `crates/core/src/ws/budget.rs:1288`). From there the table never chooses it. The step
   comes before anything registers, so no connection the Hub holds is one the budget
   ended.
 - **Only a device's waiting sockets are held against a number**
@@ -1712,14 +1714,15 @@ stateDiagram-v2
   goodbye is what stops the device's dialing, and a socket ended in front of it would
   only bring the next one.
 - **The level a pod runs at is the setting's** (`from_setting`,
-  `crates/core/src/ws/budget.rs:287`, read at `crates/api/src/state.rs:340`). The build's
+  `crates/core/src/ws/budget.rs:556`, read at `crates/api/src/state.rs:345`). The build's
   ceiling is `act` since P1, because a device's waiting socket hears its end and closes.
-  A person's, a tunnel client's and the relay's sockets are let in at work and have no
-  number, so at `act` they are counted as before.
+  A tunnel client's and the relay's sockets are let in at work and have no number, so at
+  `act` they are counted as before. A person's seats go no further than `shadow` in this
+  build (`persons_at_most`, `crates/api/src/state.rs:349`).
 - **At `ROOMLER__WS__SOCKET_BUDGET=off` no permit exists.** `admit` answers `None`, and
   every site carries an `Option`.
 - **Where it shows.** Live, to a platform admin, as `local.sockets` of
-  `GET /api/cluster/status` (`snapshot`, `crates/core/src/ws/budget.rs:452`). Kept, as
+  `GET /api/cluster/status` (`snapshot`, `crates/core/src/ws/budget.rs:988`). Kept, as
   one `stats_sockets` document per pod and hour
   ([production-mongo-reads.md](production-mongo-reads.md#11-the-socket-hours-what-each-identity-held)).
   Both carry counts, and no identity: `ended` and `ended_then_worked` are what the
@@ -1729,8 +1732,65 @@ stateDiagram-v2
   1st, 2nd, 4th, 8th… time in an hour, and each ended socket has one debug line
   ([above](#how-an-agent-socket-ended-3517)).
 
-Nine integration cells hold it against a real pod (`crates/tests/src/socket_budget_tests.rs`).
-Five of them open real sockets:
+#### A person's sockets are the seats of their pages (FR-162 P2)
+
+A page names itself on every dial with `page=<id>`, an id it makes once per load
+(`ui/src/stores/ws.ts:142`, `:36`). The server reads 16 to 64 characters of the base64url
+alphabet as a page's name and anything else as no name, and refuses no dial for the word
+(`page_named`, `crates/core/src/ws/upgrade.rs:89`). A person's sockets are counted by
+**seats**: one for each page, and one for each socket that names no page (`admit_person`,
+`crates/core/src/ws/budget.rs:770`). ⚠️ This seat is a page's place in the pod's socket
+table. It is not the seat a connection holds in a call's media
+([above](#a-seat-ends-with-the-membership-that-admitted-it)).
+
+```mermaid
+stateDiagram-v2
+    [*] --> seated: a page's dial, or a dial that names no page
+    seated --> replaced: its page dials again
+    replaced --> [*]: its task ends, or at act it is dropped once its time is up
+    seated --> told: at act, one page more than the ceiling, and this is the idle seat open longest
+    told --> [*]: the line, the close frame 4030, then the page's own close
+    seated --> [*]: its task ends
+```
+
+- **A page that dials again takes its own seat, at any count.** Its newest socket holds
+  the seat, and the socket it replaced shares it until that socket's task ends. A replaced
+  socket is left 90 s (`REPLACED_FOR`, `crates/core/src/ws/budget.rs:176`), and a seat
+  keeps sixteen of them (`REPLACED_KEPT`, `:172`). Past either, `act` drops the socket
+  with nothing written, as it drops a device's (`seat_end`,
+  `crates/api/src/ws/handler.rs:379`).
+- **The ceiling is a number of seats** (`ROOMLER__WS__SOCKET_BUDGET_PERSON`, unset by
+  default and never under 8: `person_seats_at_most`,
+  `crates/config/src/settings.rs:1780`). With no number, nothing is held against one.
+- **At `act`, one page more than the ceiling is let in**, and the seat open longest that
+  carries no call and no session ends for it (`idle_seat`,
+  `crates/core/src/ws/budget.rs:367`). Its page reads the line
+  `{"type":"socket:seat_ended"}` and then a close frame with the code 4030 and the reason
+  `seat-ended`, on its connection's queue behind what that holds (`tell_page`,
+  `crates/api/src/ws/handler.rs:512`). The page answers with its own close, within 5 s or
+  the socket is dropped, and waits for its person (`park`, `ui/src/stores/ws.ts:311`).
+- **When every seat carries a call or a session, the newest page is the one told**, as
+  its socket's first frames and with no `connected` frame ahead of them, and nothing live
+  is cut.
+- **A dial that names no page is a seat of its own.** At the ceiling `act` answers it 429
+  ahead of its upgrade (`at_the_ceiling`, `crates/api/src/ws/handler.rs:105`), and no seat
+  ends for it.
+- **A seat carries work while a module holds a mark on one of its connections**
+  (`SocketBudget::mark`, `crates/core/src/ws/budget.rs:1466`). The module names the
+  connection by the id its `connected` frame gave (`Permit::connection`, `:1410`), the
+  table sets the mark under its own lock, and the mark's drop takes it off. A mark asked
+  for on a seat that is already ended is refused, and counted.
+- ⚠️ **This build counts a person's seats and ends none**, at `act` and with a number
+  too: its table is made with `persons_at_most(Level::Shadow)`
+  (`crates/api/src/state.rs:349`), as P0's build counted devices. The marks of a call and
+  of a remote-control session come with the next step, which lifts it. Until then a seat
+  that `act` would have ended is marked once and counted (`would_end` under `person`), a
+  socket `act` would not have let in is marked too, and the hour's record carries the
+  seats (`seats_document`, `crates/core/src/ws/budget_record.rs:90`;
+  [production-mongo-reads.md](production-mongo-reads.md#11-the-socket-hours-what-each-identity-held)).
+
+Fifteen integration cells hold it against a real pod (`crates/tests/src/socket_budget_tests.rs`).
+Five of them open real sockets of the four roles:
 `a_devices_socket_waits_until_its_hello_and_leaves_the_table_with_its_task`,
 `a_persons_a_tunnel_clients_and_the_relays_sockets_are_counted_at_work`,
 `with_the_budget_off_a_real_socket_takes_no_permit` and, at `act`,
@@ -1741,6 +1801,15 @@ with nothing written to it, the newest stays, and a hello on it registers. The f
 upgrade in front of its database write (`rc.token_exp_stamp_pause`, which no deployment
 sets): the oldest is dropped, and its place given back, while that write is still out.
 
+Six more go through a person's real upgrade (FR-162 P2).
+`a_persons_sockets_are_counted_by_their_pages_seats` and
+`this_build_counts_a_persons_seats_and_ends_none` hold what a pod of this build does. The
+other four set the level of a person's seats themselves, as the build with the marks
+will, and hold `act`: one page more than the ceiling is let in and the idle seat open
+longest reads the line and the close frame, a page at the ceiling dials again and no
+other page ends, a dial that names no page is answered 429 at the ceiling, and with a
+call on every seat the newest page is the one told.
+
 Six unit tests drive the hello wait under a budget on a loopback socket
 (`budgeted_hello_on_loopback`, `crates/modules/fleet/src/socket.rs:3048`): the oldest
 waiting socket is dropped and the newest stays, at `shadow` every socket stays, a socket
@@ -1749,3 +1818,13 @@ hello already sent, and is counted, one whose first frame is no hello ends as th
 budget's, and such a frame on a socket that is not ended is its caller's. Two more hold
 the upgrade's wait: the end is heard while the work is out and the work goes on, and a
 socket that is already ended starts none.
+
+Eight unit tests hold the end of a person's socket by the budget (`serve`,
+`crates/api/src/ws/handler.rs:447`, and `seat_end`, `:379`). A told page reads what its
+connection had queued, then the line and the close frame, and its own close ends the
+socket. A page that does not answer is dropped at the bound, the writer's end ends that
+wait at once, and a dropped socket is written nothing. The seat's end is heard as told at
+the ceiling and as dropped for a replaced socket past its time, and it is never heard
+where seats are only counted, or by a socket with no permit. A ninth test reads the page's
+store (`ui/src/stores/ws.ts:26`, `:27`) and holds its line and its close code to the
+constants this server writes.
