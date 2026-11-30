@@ -2152,6 +2152,11 @@ async fn quic_dispatch_loop(
 /// a reply of any kind resets the session's streak of timed-out requests, a
 /// timeout adds one, and the [`MAX_CONSECUTIVE_FLOW_TIMEOUTS`]th in a row
 /// fires `session_dead`.
+///
+/// FR-158 P3b — a timeout counts only when the request timed out on the
+/// control socket it went out on: the sink's [`TunnelSignalingSink::epoch`]
+/// did not move between the send and the timeout. A request whose socket was
+/// lost meanwhile lost its answer with it, which says nothing of the far side.
 async fn request_forward(
     sink: &dyn TunnelSignalingSink,
     request: ClientMsg,
@@ -2161,6 +2166,7 @@ async fn request_forward(
     flow_timeout_streak: &std::sync::atomic::AtomicU32,
     session_dead: &Notify,
 ) -> Result<ForwardReply> {
+    let epoch = sink.epoch();
     sink.send(request).await.context("send TcpForwardRequest")?;
     match tokio::time::timeout(FLOW_OPEN_TIMEOUT, reply_rx).await {
         Ok(Ok(r)) => {
@@ -2173,7 +2179,13 @@ async fn request_forward(
         }
         Err(_) => {
             reply_registry.lock().await.remove(&flow_id);
-            if record_flow_timeout(flow_timeout_streak) {
+            if sink.epoch() != epoch {
+                warn!(
+                    flow_id,
+                    "TcpForwardRequest timed out after the control socket it went out on was lost; \
+                     not counted toward the session's backstop (FR-158)"
+                );
+            } else if record_flow_timeout(flow_timeout_streak) {
                 warn!(
                     flow_id,
                     streak = MAX_CONSECUTIVE_FLOW_TIMEOUTS,
