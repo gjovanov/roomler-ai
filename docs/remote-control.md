@@ -8576,13 +8576,13 @@ otherwise keep (§11.16). The reconnect is the same either way.
   it, so a loop held by one wedged send keeps none. The exits read
   the larger of it and the keepalive's overdue time, and the floor
   still applies to the result. The tests are
-  `a_session_reset_during_a_freeze_names_the_pause` (`:8942`),
-  `a_reset_after_the_thaw_tick_names_the_remembered_pause` (`:9030`),
-  `a_reset_with_no_remembered_pause_keeps_its_error` (`:9066`),
-  `an_on_time_tick_forgets_the_pause` (`:9079`),
-  `a_session_starts_with_no_remembered_pause` (`:9100`),
-  `a_session_reset_while_running_keeps_its_error` (`:9111`) and
-  `the_pause_floor_matches_the_rx_deadline_line` (`:9138`).
+  `a_session_reset_during_a_freeze_names_the_pause` (`agents/roomlerd/src/signaling.rs:11087`),
+  `a_reset_after_the_thaw_tick_names_the_remembered_pause` (`:11175`),
+  `a_reset_with_no_remembered_pause_keeps_its_error` (`:11211`),
+  `an_on_time_tick_forgets_the_pause` (`:11224`),
+  `a_session_starts_with_no_remembered_pause` (`:11245`),
+  `a_session_reset_while_running_keeps_its_error` (`:11256`) and
+  `the_pause_floor_matches_the_rx_deadline_line` (`:11283`).
 - **In the field** (the same lab guest). In the 40 rounds of 70 s,
   `/derp` tripped 3 times and read "did not run" each time, while the
   control WS's 80 s and the relay's 90 s deadlines never tripped. In
