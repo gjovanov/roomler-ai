@@ -157,6 +157,20 @@ is the exact property this pillar exists to provide.
 `grant_id`. **An empty activity result is not evidence of inactivity** — the
 device-owned `ssh_activity_log` defaults to off.
 
+**The socket budget** (`docs/real-time.md`, "The sockets an identity holds on a pod";
+FR-162) — a pod counts every socket by identity. At `act` it ends a device's oldest
+control socket that has said no hello, once the device holds more of them than its
+number. The newest is never refused and never the one ended, and the key is the
+identity, never the address: a whole office reconnects from one address after a roll.
+⚠️ **A device's socket turns to working when its hello is READ**, in the one step
+`Permit::working()` takes under the table's lock, **before anything registers**. After
+the registration, a socket the budget had ended could first replace the device's live
+connection in the Hub.
+⚠️ **A socket the budget ended gets a close frame ALONE** (4029 `socket-budget`), never
+a typed `rc:goodbye`. Every goodbye a daemon knows ends its sessions' peers, two of the
+three make it exit, and a goodbye of a new kind is a frame an older daemon cannot
+decode. A bare close is one failed attempt to a daemon of any version.
+
 **Fleet RPC** (`docs/fleet-rpc.md`) — `roomler exec` over the agent's **existing
 control WS**, deliberately not the overlay: the diagnostics this exists for are most
 needed when the mesh is broken. Four independent default-deny gates, the last of
