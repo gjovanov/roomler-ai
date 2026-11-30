@@ -17,6 +17,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 #[cfg(target_os = "windows")]
 use roomlerd::dpi;
+use roomlerd::one_row::root_verb::RootVerb;
+use roomlerd::one_row::write::start::{Change, StartSaves};
 #[cfg(target_os = "macos")]
 use roomlerd::tcc;
 #[cfg(target_os = "linux")]
@@ -2892,6 +2894,17 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     // aside, and a fresh config is written in its place. A config there that
     // is absent, does not load or may not be read is nothing to fold, as the
     // probe reads it.
+    //
+    // FR-155 P3b — on a Mac, as root on root's file: the one-row lock first,
+    // before the file is read and before the single-use token is spent, held
+    // to the verb's end.
+    let mut verb = {
+        let path = target_path.clone();
+        let is_root = euid_is_root();
+        tokio::task::spawn_blocking(move || RootVerb::take(&path, "enroll", is_root))
+            .await
+            .context("waiting for the one-row lock")??
+    };
     let existing = if machine_global {
         match config::read_merge_base(&target_path) {
             config::MergeBase::Loaded(cfg) => Some(cfg),
@@ -2967,6 +2980,8 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
     // secondary org (with its own freshly minted WG key); `--replace` →
     // legacy whole-primary rebind.
     let folds = existing.is_some();
+    // FR-155 P3b — the file as the verb read it, for the marks of its write.
+    let read = existing.clone();
     // #4352 — a refusal (an ephemeral answer for a second org) leaves the file
     // as it was, and the row the enrollment made is removed again.
     let (mut cfg, outcome) = match enrollment::apply_enrollment(existing, fresh, label, replace) {
@@ -3056,23 +3071,30 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
 
     // #3666 — nothing folded, nothing kept: at the machine location a config
     // that was not the machine's leaves no `.prev` and no unknown key behind.
-    if folds {
-        config::save(&target_path, &cfg)
-    } else {
-        config::save_fresh(&target_path, &cfg)
-    }
-    .map_err(|e| {
-        if machine_global {
-            anyhow::anyhow!(
-                "{e}\n\nWriting the machine-global config requires an elevated \
-                 (Administrator) terminal. Re-run this command from an elevated \
-                 prompt — do not retry without --machine-global, that would write \
-                 a config the SystemContext service cannot read."
-            )
+    // FR-155 P3b — through the verb, which marks a `rekey.json` entry whose
+    // label this write takes, under the same lock.
+    let marked = verb.save(read.as_ref(), &cfg, |c| {
+        if folds {
+            config::save(&target_path, c)
         } else {
-            anyhow::anyhow!(e).context("saving config")
+            config::save_fresh(&target_path, c)
         }
+        .map_err(|e| {
+            if machine_global {
+                anyhow::anyhow!(
+                    "{e}\n\nWriting the machine-global config requires an elevated \
+                     (Administrator) terminal. Re-run this command from an elevated \
+                     prompt — do not retry without --machine-global, that would write \
+                     a config the SystemContext service cannot read."
+                )
+            } else {
+                anyhow::anyhow!(e).context("saving config")
+            }
+        })
     })?;
+    for line in marked {
+        println!("{line}");
+    }
     use enrollment::EnrollOutcome;
     let (enrolled_agent_id, _) = enrollment::enrolled_identity(&cfg, &outcome);
     tracing::info!(
@@ -3213,6 +3235,10 @@ fn adopt_enrollment_cmd(config_path: &Path, from: &Path, take: &[String]) -> Res
         taken.push((key.to_string(), entry.value));
     }
     let target = config_path.to_path_buf();
+    // FR-155 P3b — on a Mac, as root on root's file: the one-row lock before
+    // the file is read (or an unreadable one is set aside), held to the
+    // verb's end.
+    let mut verb = RootVerb::take(&target, "adopt-enrollment", euid_is_root())?;
     let (found, existing) = match config::read_merge_base(&target) {
         config::MergeBase::Absent => (adopt_line::Found::Absent, None),
         config::MergeBase::Loaded(cfg) => (adopt_line::Found::Loaded, Some(cfg)),
@@ -3277,12 +3303,16 @@ fn adopt_enrollment_cmd(config_path: &Path, from: &Path, take: &[String]) -> Res
     }
     // #3666 — nothing folded, nothing kept: at the machine location a config
     // that was not the machine's leaves no `.prev` and no unknown key behind.
-    if previous.is_none() {
-        config::save_fresh(&target, &cfg)
-    } else {
-        config::save(&target, &cfg)
-    }
-    .context("saving the adopted config")?;
+    // FR-155 P3b — through the verb, which marks a `rekey.json` entry whose
+    // label this write takes, under the same lock.
+    let marked = verb.save(previous.as_ref(), &cfg, |c| {
+        if previous.is_none() {
+            config::save_fresh(&target, c)
+        } else {
+            config::save(&target, c)
+        }
+        .context("saving the adopted config")
+    })?;
     let what = match &outcome {
         EnrollOutcome::FreshPrimary => adopt_line::fresh_primary(&found),
         EnrollOutcome::RefreshedPrimary => {
@@ -3296,8 +3326,9 @@ fn adopt_enrollment_cmd(config_path: &Path, from: &Path, take: &[String]) -> Res
         }
     };
     tracing::info!(path = %target.display(), ?outcome, taken = taken.len(), "enrollment adopted");
+    let marked: String = marked.iter().map(|line| format!("\n{line}")).collect();
     Ok(format!(
-        "Enrollment adopted: {what}{}. Config written to: {}",
+        "Enrollment adopted: {what}{}. Config written to: {}{marked}",
         if taken.is_empty() {
             String::new()
         } else {
@@ -3373,7 +3404,18 @@ async fn re_enroll_cmd(
     // #3666 — a machine config is loaded, and its server sent a token, only
     // when it was the machine's as found.
     config::machine_config_as_found(config_path)?;
+    // FR-155 P3b — on a Mac, as root on root's file: the one-row lock before
+    // the file is read and before the single-use token is spent, held to the
+    // verb's end.
+    let mut verb = {
+        let path = config_path.clone();
+        let is_root = euid_is_root();
+        tokio::task::spawn_blocking(move || RootVerb::take(&path, "re-enroll", is_root))
+            .await
+            .context("waiting for the one-row lock")??
+    };
     let existing = config::load(config_path).context("loading existing config")?;
+    let read = existing.clone();
     // rc.52 BLOCKER-6: preserve the EXISTING machine_id verbatim — do
     // NOT re-derive from `config_path`. `derive_machine_id` hashes the
     // config path; after rc.52 a SystemContext host's config lives at
@@ -3462,11 +3504,18 @@ async fn re_enroll_cmd(
             .map(|o| o.agent_id.clone())
             .unwrap_or_default()
     };
-    config::save(config_path, &merged).context("saving updated config")?;
+    // FR-155 P3b — through the verb, which marks a `rekey.json` entry whose
+    // label this write takes (a refresh to another row), under the same lock.
+    let marked = verb.save(Some(&read), &merged, |c| {
+        config::save(config_path, c).context("saving updated config")
+    })?;
     if is_primary {
         notify::clear_all_attention();
     }
     println!("Re-enrollment successful for {org_label:?}. Device id: {refreshed_agent_id}");
+    for line in marked {
+        println!("{line}");
+    }
     // #2293 — what actually brings this daemon back depends on its install:
     // systemd never restarts the removal's exit 7, and `roomlerd run` by
     // hand beside a unit is an orphan.
@@ -3485,12 +3534,27 @@ fn org_cmd(config_path: &PathBuf, action: OrgAction) -> Result<()> {
     // #3666 — a machine config is loaded, and changed or its servers sent a
     // token, only when it was the machine's as found.
     config::machine_config_as_found(config_path)?;
-    let mut cfg = config::load(config_path).with_context(|| {
+    // FR-155 P3b — every verb but `ls` writes the file: on a Mac, as root on
+    // root's file, it takes the one-row lock before it reads it and holds it
+    // to its end. `ls` writes nothing, so it takes no lock.
+    let mut verb = match &action {
+        OrgAction::Ls => None,
+        _ => Some(RootVerb::take(config_path, "org", euid_is_root())?),
+    };
+    let loaded = if verb.is_some() {
+        config::load(config_path)
+    } else {
+        config::load_without_writing(config_path)
+    };
+    let mut cfg = loaded.with_context(|| {
         format!(
             "loading config at {} (run `roomlerd enroll` first)",
             config_path.display()
         )
     })?;
+    let read = cfg.clone();
+    // What the verb did, said once its write has gone through.
+    let mut told: Vec<String> = Vec::new();
     match action {
         OrgAction::Ls => {
             // FR-49 — OVERLAY is here because its absence was the defect: an
@@ -3562,10 +3626,10 @@ fn org_cmd(config_path: &PathBuf, action: OrgAction) -> Result<()> {
             if cfg.orgs.len() == before {
                 bail!("no org labelled {label:?} — see `roomlerd org ls`");
             }
-            println!(
+            told.push(format!(
                 "Removed org {label:?} from this machine. NOTE: the device row in that \
                  org remains until one of its admins removes it (Devices page)."
-            );
+            ));
         }
         OrgAction::Enable { label } => set_org_enabled(&mut cfg, &label, true)?,
         OrgAction::Disable { label } => set_org_enabled(&mut cfg, &label, false)?,
@@ -3575,11 +3639,11 @@ fn org_cmd(config_path: &PathBuf, action: OrgAction) -> Result<()> {
         } => {
             let done = config::promote_org_to_primary(&mut cfg, &label, demoted_label.as_deref())?;
             let demoted = &done.demoted_label;
-            println!(
+            told.push(format!(
                 "Org {label:?} is now the PRIMARY enrollment; the previous primary moved \
                  into [[orgs]] as {demoted:?}."
-            );
-            println!(
+            ));
+            told.push(format!(
                 "Mesh: the primary is {}; {demoted:?} is {}.",
                 if done.primary_on {
                     "on (its own OS TUN)"
@@ -3587,29 +3651,41 @@ fn org_cmd(config_path: &PathBuf, action: OrgAction) -> Result<()> {
                     "off"
                 },
                 done.demoted_mode.wire()
-            );
+            ));
             if done.primary_was_netstack {
-                println!(
+                told.push(format!(
                     "  {label:?} was on the mesh through the userspace netstack, which a \
                      primary cannot take from config: `roomler config set overlay_enabled \
                      true` puts it on its own OS TUN instead."
-                );
+                ));
             }
             if done.demoted_lost_mesh {
-                println!(
+                told.push(format!(
                     "  {demoted:?} was on the mesh as the primary and cannot stay on it as \
                      `tun` (that needs `overlay_multi_org` and the primary's control plane): \
                      `roomlerd org overlay {demoted} netstack` keeps it on through the \
                      userspace stack."
-                );
+                ));
             }
-            println!("Restart the daemon to apply.");
+            told.push("Restart the daemon to apply.".to_string());
         }
         OrgAction::Overlay { label, mode } => {
             roomlerd::org_join::set_org_overlay(&mut cfg, &label, &mode)?
         }
     }
-    config::save(config_path, &cfg).context("saving config")?;
+    // FR-155 P3b — the verb's one write, which marks a `rekey.json` entry
+    // whose label it takes, under the same lock.
+    let save = |c: &config::AgentConfig| config::save(config_path, c).context("saving config");
+    let lines = match verb.as_mut() {
+        Some(verb) => verb.save(Some(&read), &cfg, save)?,
+        None => {
+            save(&cfg)?;
+            Vec::new()
+        }
+    };
+    for line in told.into_iter().chain(lines) {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -4180,6 +4256,10 @@ async fn run_cmd(
             "a GUI worker with no enrollment: sessions come from the root daemon alone (FR-43 P3a)"
         );
     }
+    // FR-155 P3b — each startup save below also takes the one-row lock,
+    // without waiting: while another run holds it, the save is kept for the
+    // settle that writes it once the lock is free (`one_row::write::start`).
+    let mut start_saves = StartSaves::new(&write_gate);
 
     // FR-84 D3 — who will relaunch this process if it exits, decided once, at
     // the top (#4157's check reads it), from evidence the supervisor left
@@ -4267,13 +4347,15 @@ async fn run_cmd(
     // server_url, resets cross-branch crash counters, and signals the
     // caller (us, here) to persist if anything actually changed.
     if config::migrate(&mut cfg) {
-        if let Err(e) = startup_writes.save(&cfg) {
-            tracing::warn!(error = %e, "config migration succeeded but persist failed; in-memory config still up-to-date");
-        } else {
-            tracing::info!(
+        match start_saves.save(Change::Migration, || startup_writes.save(&cfg)) {
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "config migration succeeded but persist failed; in-memory config still up-to-date");
+            }
+            Some(Ok(())) => tracing::info!(
                 schema_version = %config::CURRENT_SCHEMA_VERSION,
                 "config migrated and persisted"
-            );
+            ),
+            None => {}
         }
     }
 
@@ -4307,9 +4389,10 @@ async fn run_cmd(
     if cfg.overlay_enabled && cfg.overlay_wg_secret_key.is_none() {
         let kp = tunnel_core::overlay::WgKeypair::generate();
         cfg.overlay_wg_secret_key = Some(kp.secret_base64());
-        match startup_writes.save(&cfg) {
-            Ok(()) => tracing::info!("overlay: generated + persisted node WireGuard key"),
-            Err(e) => tracing::warn!(error = %e, "overlay: failed to persist WG key"),
+        match start_saves.save(Change::WgKey, || startup_writes.save(&cfg)) {
+            Some(Ok(())) => tracing::info!("overlay: generated + persisted node WireGuard key"),
+            Some(Err(e)) => tracing::warn!(error = %e, "overlay: failed to persist WG key"),
+            None => {}
         }
     }
 
@@ -4318,7 +4401,7 @@ async fn run_cmd(
     // whose key a new device row retired, has none and would join nothing.
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     if roomlerd::org_join::heal_org_keys(&mut cfg)
-        && let Err(e) = startup_writes.save(&cfg)
+        && let Some(Err(e)) = start_saves.save(Change::OrgKeys, || startup_writes.save(&cfg))
     {
         tracing::warn!(error = %e, "overlay: failed to persist the orgs' WG keys");
     }
@@ -4328,7 +4411,7 @@ async fn run_cmd(
     // it gets the first free port now, persisted like the key above.
     #[cfg(feature = "overlay-netstack")]
     if roomlerd::org_join::heal_netstack_ports(&mut cfg)
-        && let Err(e) = startup_writes.save(&cfg)
+        && let Some(Err(e)) = start_saves.save(Change::NetstackPorts, || startup_writes.save(&cfg))
     {
         tracing::warn!(error = %e, "overlay: failed to persist the netstack orgs' SOCKS ports");
     }
@@ -4340,7 +4423,7 @@ async fn run_cmd(
     // `ssh_mint::at_start`.
     #[cfg(feature = "ssh-server")]
     roomlerd::ssh_mint::at_start(&mut cfg, roomlerd::ssh::generate_host_key, |c| {
-        startup_writes.save(c)
+        start_saves.save_or_fail(|| startup_writes.save(c))
     });
 
     // P5 exit-node crash-safety (A2) — boot-time stale-route reconciler. Purge
@@ -4453,7 +4536,18 @@ async fn run_cmd(
     let now_unix = unix_now();
     let current_pkg = env!("CARGO_PKG_VERSION");
     let boot_now = roomlerd::boot_id::current();
-    match config::previous_run(&cfg, boot_now.as_deref(), prior_end.is_some()) {
+    // FR-155 P3b (W7) — the bookkeeping takes the one-row lock once, and
+    // keeps it to the rollback's last mark. Held by another run (a conversion
+    // or a `--revert` restarting this daemon inside its hold, or a root verb),
+    // the previous run reads as ended by its host: no crash is counted and no
+    // rollback runs.
+    let lock_held = start_saves.take_for_run();
+    match roomlerd::one_row::write::start::previous_run_at_start(
+        &cfg,
+        boot_now.as_deref(),
+        prior_end.is_some(),
+        lock_held,
+    ) {
         config::PreviousRun::Clean => {}
         config::PreviousRun::Crashed => {
             config::record_crash_at(&mut cfg, now_unix);
@@ -4465,23 +4559,31 @@ async fn run_cmd(
         ended => tracing::info!(
             ?ended,
             prior_end,
+            lock_held,
             crash_count = cfg.crash_count,
             "previous run did not reach clean-run threshold, but it did not crash — not counting it"
         ),
     }
     config::mark_run_starting(&mut cfg);
     cfg.last_run_boot = boot_now;
-    if let Err(e) = startup_writes.save(&cfg) {
-        tracing::warn!(error = %format!("{e:#}"), "could not persist crash-tracking state");
-    } else if !unenrolled {
-        roomlerd::run_end::open(config_path);
+    match start_saves.save(Change::RunMarks, || startup_writes.save(&cfg)) {
+        Some(Err(e)) => {
+            tracing::warn!(error = %format!("{e:#}"), "could not persist crash-tracking state");
+        }
+        // Kept for the settle, the run is still this run to end: a deliberate
+        // end marks it clean, and the settle then writes no marks over that.
+        Some(Ok(())) | None => {
+            if !unenrolled {
+                roomlerd::run_end::open(config_path);
+            }
+        }
     }
 
     // If the crash counter has tripped the rollback threshold AND we
     // have a known-good fallback to roll back TO that isn't this same
     // version: go back to it where the installer can, and raise the
     // attention sentinel where it cannot or when the attempt fails.
-    if config::should_rollback(&cfg, current_pkg, now_unix)
+    if roomlerd::one_row::write::start::may_roll_back(&cfg, current_pkg, now_unix, lock_held)
         && let Some(target) = cfg.last_known_good_version.clone()
     {
         // Mark attempted FIRST so a crash during the rollback
@@ -4489,7 +4591,7 @@ async fn run_cmd(
         // rollback fetch / install fails, the operator still gets
         // the attention sentinel below and can act manually.
         config::mark_rollback_attempted(&mut cfg);
-        let _ = startup_writes.save(&cfg);
+        let _ = start_saves.save(Change::RunMarks, || startup_writes.save(&cfg));
 
         if updater::ROLLBACK_CAN_DOWNGRADE {
             let target_tag = format!("agent-v{target}");
@@ -4534,7 +4636,7 @@ async fn run_cmd(
                         // can surface it on next start. #3289 — this exit is
                         // our own, so the next start must not count it.
                         config::mark_clean_shutdown(&mut cfg);
-                        let _ = startup_writes.save(&cfg);
+                        let _ = start_saves.save(Change::RunMarks, || startup_writes.save(&cfg));
                         return Ok(None);
                     }
                 }
@@ -4583,6 +4685,11 @@ async fn run_cmd(
             );
         }
     }
+    // FR-155 P3b — the bookkeeping's hold ends with the rollback's last mark.
+    // What the start kept while another run held the lock is written by its
+    // settle, started with the LocalAPI below, once that lock is free.
+    start_saves.end_of_run_marks();
+    let start_settle = start_saves.settle(cfg.clone(), startup_writes, config_path.clone());
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -5461,6 +5568,20 @@ async fn run_cmd(
         }
     });
 
+    // FR-155 P3b — the start saves kept while another run held the one-row
+    // lock, written once it is free, beside the daemon's stop. The clean-run
+    // promotion below waits for this to end, so this run's marks never land
+    // over its promotion.
+    let (start_settled_tx, start_settled) = tokio::sync::watch::channel(start_settle.is_none());
+    if let Some(settle) = start_settle {
+        let write_lock = cfg_write_lock.clone();
+        let shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            settle.run(write_lock, shutdown).await;
+            let _ = start_settled_tx.send(true);
+        });
+    }
+
     // Loopback-TURN corp-relay (Phase 2b): when opted in via
     // ROOMLERD_LOCAL_TURN, serve the browser's loopback probe with a
     // descriptor for a locally-hosted TURN bound to this host's overlay IP — so
@@ -5645,7 +5766,8 @@ async fn run_cmd(
                 // The per-org config is synthesized from the CURRENT on-disk
                 // config, so operator knobs (including `overlay_multi_org`)
                 // apply to the newcomer exactly as they do to boot-time orgs.
-                let base = match config::load(&config_path_for_join) {
+                // FR-155 P3b — a read: it writes nothing, so it takes no lock.
+                let base = match config::load_without_writing(&config_path_for_join) {
                     Ok(c) => c,
                     Err(e) => {
                         // The join already wrote this file, so a failure here
@@ -5803,11 +5925,36 @@ async fn run_cmd(
         let mut shutdown = shutdown_rx.clone();
         let pkg = current_pkg.to_string();
         let write_lock = cfg_write_lock.clone();
+        let write_gate = write_gate.clone();
+        let mut start_settled = start_settled;
         async move {
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(
                     config::CLEAN_RUN_THRESHOLD_SECS,
                 )) => {
+                    // FR-155 P3b (W10) — after the start's settle has ended,
+                    // so this run's marks never land over its promotion; then
+                    // the one-row lock, tried every `RETRY_EVERY` until it is
+                    // free or the daemon stops.
+                    let go_on = tokio::select! {
+                        _ = start_settled.wait_for(|ended| *ended) => true,
+                        _ = shutdown.changed() => false,
+                    };
+                    let taken = if go_on {
+                        write_gate
+                            .take_within(
+                                std::time::Duration::MAX,
+                                roomlerd::one_row::write::RETRY_EVERY,
+                                Some(shutdown.clone()),
+                            )
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    };
+                    let Some(_permit) = taken else {
+                        return;
+                    };
                     // P6: reload-modify-save under the daemon-wide write
                     // lock so this save can't drop a route the LocalAPI
                     // just persisted (and vice versa).
@@ -5830,6 +5977,7 @@ async fn run_cmd(
                         Err(e) => tracing::warn!(error = %e, "could not reload config for clean-run promotion"),
                     }
                     drop(_write_guard);
+                    drop(_permit);
                     // #3302 — a watcher stopped before its verdict leaves the record
                     // at InProgress for good. Healthy this long, this daemon can say.
                     // FR-67 P5 — and the install word says what it settled.
@@ -6001,11 +6149,26 @@ async fn run_cmd(
     // have just promoted the version, in which case the unhealthy
     // flag is already false — load+save is a no-op).
     if graceful_shutdown {
+        // FR-155 P3b (W11) — the one-row lock first, for `MARK_BUDGET` at
+        // most. Held by another run all that time (a conversion or a
+        // `--revert` stopping this daemon inside its hold), the stop reads the
+        // file without writing it and marks nothing: the next start reads this
+        // run as ended by its host while that lock is held.
+        let stop_permit = roomlerd::run_end::stop_take(&write_gate).await;
         // P6: same daemon-wide write lock as the other runtime writers.
         // The LocalAPI task is already aborted at this point, but the
         // clean-run promotion task may still be mid-save.
         let _write_guard = cfg_write_lock.lock().await;
-        let current = config::load(config_path).ok();
+        let current = if stop_permit.is_some() {
+            config::load(config_path).ok()
+        } else {
+            tracing::info!(
+                lock = roomlerd::one_row::ONE_ROW_LOCK,
+                "shutdown: another run holds the one-row lock; this stop reads the config \
+                 without writing it, and marks nothing (FR-155)"
+            );
+            config::load_without_writing(config_path).ok()
+        };
         // FR-51 P3 — an EPHEMERAL device leaving on an OS stop removes
         // itself NOW instead of waiting out the reap deadline. Bounded
         // and best-effort (the fn caps at 3 s; the reaper is the backstop
@@ -6073,7 +6236,9 @@ async fn run_cmd(
             }
             None => {}
         }
-        if let Some(mut current) = current {
+        if let Some(mut current) = current
+            && stop_permit.is_some()
+        {
             config::mark_clean_shutdown(&mut current);
             if let Err(e) = config::save(config_path, &current) {
                 tracing::warn!(error = %e, "could not mark clean shutdown");

@@ -2613,6 +2613,9 @@ async fn connect_once(
     // FR-155 P3-3 — the look at a kept key order: first `LOOK_EVERY` after the
     // connection opens, so the server's delivery at connect is handled first.
     let mut key_order_look = crate::key_order::look_interval();
+    // FR-155 P3b (W14) — the retry of a key order kept while another run held
+    // the one-row lock.
+    let mut write_kept_retry = crate::one_row::write::retry_interval();
 
     // Receive-liveness stamp: refreshed on EVERY inbound frame (the Pongs the
     // server auto-sends for our keepalive Pings count), checked against
@@ -3176,6 +3179,44 @@ async fn connect_once(
             _ = key_order_look.tick(), if ctx.key_orders.active() => {
                 let _stage = watchdog::enter(ctx.pump, "key_order.look");
                 if let Some(request_id) = ctx.key_orders.kept() {
+                    handle_server_msg(
+                        ctx,
+                        &cfg.tenant_id,
+                        &mut ws,
+                        ServerMsg::KeyRotate { request_id },
+                        peers,
+                        setups,
+                        tunnel_peers,
+                        tunnel_quic_peers,
+                        kept_quic_peers,
+                        &outbound_tx,
+                        tunnel_reap_tx,
+                        &mut pending_quic_setups,
+                        quic_setup_tx,
+                        idle_tx,
+                        encoder_preference,
+                        &indicator,
+                        &consent_broker,
+                        &cfg.forward_acl,
+                        &relay_regions_slot,
+                        &mut derp_ticket,
+                        cfg,
+                        remote_cfg,
+                        delegate.as_ref(),
+                        // Delivered on our own control WS: its replies belong here.
+                        None,
+                        carrier_ready_tx,
+                    )
+                    .await?;
+                }
+                watchdog::tick(ctx.pump);
+            }
+            // FR-155 P3b (W14) — a key order kept while another run held the one-row
+            // lock: each retry hands it to the same arm as an order that arrives now,
+            // which carries it out once the lock is free and keeps it while it is not.
+            _ = write_kept_retry.tick(), if ctx.write_kept.kept().is_some() => {
+                let _stage = watchdog::enter(ctx.pump, "key_order.write_kept");
+                if let Some(request_id) = ctx.write_kept.kept() {
                     handle_server_msg(
                         ctx,
                         &cfg.tenant_id,
@@ -4294,14 +4335,109 @@ fn key_rotation_ceiling_ok(tenant_id: &str) -> bool {
 /// reconcile against the file on DISK, and report. Idempotent — an
 /// already-matching desired state writes nothing, which matters because this
 /// runs on every single reconnect.
+///
+/// FR-155 P3b (W13) — the write takes the one-row lock first. While another
+/// run holds it, a push that matches the file is answered at once, since it
+/// writes nothing, and one that differs writes nothing and is not answered:
+/// the newest such push is parked, then written and answered once the lock
+/// is free ([`write_parked_push`]), and an older one never is. A push
+/// supersedes any parked one of its revision or below. Every answer runs
+/// inside the parked slot's lock, so a parked push is never written over a
+/// newer push's answer.
 pub(crate) async fn answer_config_push(
     remote_cfg: &crate::remote_config::RemoteConfigServices,
     revision: u64,
     desired: &roomler_ai_remote_control::models::DesiredConfig,
     outbound_tx: &mpsc::Sender<ClientMsg>,
 ) {
+    let mut parked = remote_cfg.parked_pushes().await;
+    if parked
+        .newest
+        .as_ref()
+        .is_some_and(|push| push.revision <= revision)
+    {
+        parked.newest = None;
+    }
+    let taken = remote_cfg.write_gate().try_take();
+    let applied = match taken {
+        Ok(permit) => remote_cfg.apply_under(desired, &permit).await,
+        Err(_) => match remote_cfg.apply_if_no_write(desired).await {
+            Ok(Some(applied)) => Ok(applied),
+            Ok(None) => {
+                info!(
+                    revision,
+                    lock = crate::one_row::ONE_ROW_LOCK,
+                    "rc:agent.config — another run holds the one-row lock and this push differs \
+                     from the file: nothing is written yet; the newest such push is written and \
+                     answered once the lock is free (FR-155 P3b)"
+                );
+                if parked.newest.is_none() {
+                    parked.newest = Some(crate::remote_config::ParkedPush {
+                        revision,
+                        desired: desired.clone(),
+                        outbound: outbound_tx.clone(),
+                    });
+                }
+                if !std::mem::replace(&mut parked.waiter, true) {
+                    tokio::spawn(write_parked_push(remote_cfg.clone()));
+                }
+                return;
+            }
+            Err(e) => Err(e),
+        },
+    };
+    drop(parked);
+    report_applied(outbound_tx, revision, applied);
+}
+
+/// FR-155 P3b (W13) — the wait for the one-row lock on behalf of the parked
+/// push: every [`crate::one_row::write::RETRY_EVERY`] it tries the lock, and
+/// once it holds it, it writes the newest parked push and answers it on the
+/// connection that push came on. It ends when nothing is parked, or when that
+/// connection has closed: the server pushes again on the next.
+async fn write_parked_push(remote_cfg: crate::remote_config::RemoteConfigServices) {
+    let mut every = crate::one_row::write::retry_interval();
+    loop {
+        every.tick().await;
+        let mut parked = remote_cfg.parked_pushes().await;
+        let Some(push) = parked.newest.take() else {
+            parked.waiter = false;
+            return;
+        };
+        if push.outbound.is_closed() {
+            debug!(
+                revision = push.revision,
+                "rc:agent.config — the parked push's connection has closed: dropped, and the \
+                 server pushes again on the next"
+            );
+            parked.waiter = false;
+            return;
+        }
+        let taken = remote_cfg.write_gate().try_take();
+        let Ok(permit) = taken else {
+            parked.newest = Some(push);
+            continue;
+        };
+        parked.waiter = false;
+        info!(
+            revision = push.revision,
+            "rc:agent.config — the one-row lock is free: the parked push is written now (FR-155 P3b)"
+        );
+        let applied = remote_cfg.apply_under(&push.desired, &permit).await;
+        drop(permit);
+        report_applied(&push.outbound, push.revision, applied);
+        return;
+    }
+}
+
+/// The report of one push's reconcile ([`answer_config_push`]).
+fn report_applied(
+    outbound_tx: &mpsc::Sender<ClientMsg>,
+    revision: u64,
+    applied: Result<crate::remote_config::Applied, String>,
+) {
     use roomler_ai_remote_control::models::ConfigOutcome;
-    match remote_cfg.apply(desired).await {
+    match applied {
         Ok(applied) if applied.is_noop() => {
             debug!(revision, "rc:agent.config — already matches; nothing to do");
             // Still reported. A converged device and a device that has
@@ -4441,8 +4577,31 @@ async fn key_order(
         live_work,
     ) == crate::key_order::When::AfterLiveWork
     {
+        // FR-155 P3b — the look carries it from here, so the one-row lock's
+        // retry lets go of it.
+        ctx.write_kept.clear();
         return KeyOrderStep::Stays;
     }
+    // FR-155 P3b (W14) — the save takes the one-row lock first. While another
+    // run holds it, nothing is minted, saved or reported: the order is kept on
+    // the loop, and the connection's retry carries it out once the lock is
+    // free. Before the ceiling, which stamps when it passes, so a try that
+    // wrote nothing does not spend it.
+    let taken = remote_cfg.write_gate().try_take();
+    let Ok(permit) = taken else {
+        if ctx.write_kept.kept().as_deref() != Some(request_id) {
+            info!(
+                org = %ctx.label,
+                %request_id,
+                lock = crate::one_row::ONE_ROW_LOCK,
+                "rc:agent.key_rotate — kept: another run holds the one-row lock; it is carried \
+                 out once the lock is free (FR-155 P3b)"
+            );
+        }
+        ctx.write_kept.keep(request_id);
+        return KeyOrderStep::Stays;
+    };
+    ctx.write_kept.clear();
     // The device's OWN ceiling. The server has one too, but a bound
     // that exists only on the ordering side is not a bound.
     if !key_rotation_ceiling_ok(tenant_id) {
@@ -4491,7 +4650,7 @@ async fn key_order(
     // lost at the next restart, and the device would come back as
     // the key it just retired.
     let key_epoch = match remote_cfg
-        .rotate_overlay_key(ctx.is_primary, tenant_id, new_secret.clone())
+        .rotate_overlay_key(&permit, ctx.is_primary, tenant_id, new_secret.clone())
         .await
     {
         Ok(epoch) => epoch,
@@ -4513,6 +4672,7 @@ async fn key_order(
             return KeyOrderStep::Stays;
         }
     };
+    drop(permit);
     info!(
         org = %ctx.label,
         %request_id,
@@ -7231,12 +7391,14 @@ async fn handle_server_msg(
         // `rc:agent.update` / `rc:agent.config`, which drive machine-wide
         // state. Every branch reports, refusals included: the operator is
         // looking at a security action "in flight" and each refusal has a
-        // different fix. One branch sends no report: FR-155 P3-3's wait
+        // different fix. Two branches send no report. FR-155 P3-3's wait
         // ([`key_order`]), where an `[[orgs]]` loop of root's daemon on a Mac
         // keeps the order while the entry's overlay is off and the host holds
-        // live work. The order stays on the server's row, delivered and
+        // live work: the order stays on the server's row, delivered and
         // unanswered, and the connection's look carries it out when that work
-        // ends.
+        // ends. And FR-155 P3b's, where another run holds the one-row lock:
+        // the order is kept the same way, and the connection's retry carries
+        // it out once the lock is free.
         ServerMsg::KeyRotate { request_id } => {
             let step = key_order(
                 ctx,

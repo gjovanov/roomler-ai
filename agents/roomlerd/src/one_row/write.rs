@@ -131,8 +131,26 @@ impl Gate {
 
     /// One try, without waiting.
     pub fn try_take(&self) -> Result<WritePermit, Held> {
-        let _ = &self.warned;
-        Ok(WritePermit::unlocked())
+        let Some(lock) = &self.lock else {
+            return Ok(WritePermit::unlocked());
+        };
+        match lock.try_once() {
+            Tried::Taken(held) => Ok(WritePermit { _held: held }),
+            Tried::Held => Err(Held),
+            Tried::Unusable(why) => {
+                // Fails open: a lock file that fails the open's checks fails
+                // them for a conversion and a revert too. Said once a run.
+                if !self.warned.swap(true, Ordering::SeqCst) {
+                    tracing::warn!(
+                        lock = ONE_ROW_LOCK,
+                        error = %why,
+                        "FR-155 P3b: the one-row lock cannot be used; this run's writes to \
+                         root's config take the config write lock alone"
+                    );
+                }
+                Ok(WritePermit::unlocked())
+            }
+        }
     }
 
     /// Tries every `every` for `bound` at most; `Err` once `bound` has passed,
@@ -143,8 +161,36 @@ impl Gate {
         every: Duration,
         shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<WritePermit, Held> {
-        let _ = (bound, every, shutdown);
-        self.try_take()
+        let mut shutdown = shutdown;
+        let start = tokio::time::Instant::now();
+        loop {
+            if shutdown.as_ref().is_some_and(|stop| *stop.borrow()) {
+                return Err(Held);
+            }
+            if let Ok(permit) = self.try_take() {
+                return Ok(permit);
+            }
+            // Never `start + bound`: a wait with no end passes `Duration::MAX`.
+            let waited = start.elapsed();
+            if waited >= bound {
+                return Err(Held);
+            }
+            let pause = every.min(bound - waited);
+            match shutdown.as_mut() {
+                Some(stop) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(pause) => {}
+                        changed = stop.changed() => {
+                            // A stop, or no daemon left to send one.
+                            if changed.is_err() || *stop.borrow() {
+                                return Err(Held);
+                            }
+                        }
+                    }
+                }
+                None => tokio::time::sleep(pause).await,
+            }
+        }
     }
 
     /// [`Gate::take_within`] on a thread of its own, for a writer that is not
@@ -154,9 +200,27 @@ impl Gate {
         bound: Duration,
         every: Duration,
     ) -> Result<WritePermit, Held> {
-        let _ = (bound, every);
-        self.try_take()
+        let start = std::time::Instant::now();
+        loop {
+            if let Ok(permit) = self.try_take() {
+                return Ok(permit);
+            }
+            let waited = start.elapsed();
+            if waited >= bound {
+                return Err(Held);
+            }
+            std::thread::sleep(every.min(bound - waited));
+        }
     }
+}
+
+/// The ticks of a deferred write's tries: the first [`RETRY_EVERY`] from now,
+/// and none bunched up after a stall.
+pub fn retry_interval() -> tokio::time::Interval {
+    let mut every =
+        tokio::time::interval_at(tokio::time::Instant::now() + RETRY_EVERY, RETRY_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    every
 }
 
 /// An order kept while another run holds the one-row lock (a key order): its
@@ -180,23 +244,22 @@ impl Kept {
         self.slot().clone()
     }
 
-    /// `id` was carried out (or answered): it is kept no longer.
-    pub fn done(&self, id: &str) {
-        let mut slot = self.slot();
-        if slot.as_deref() == Some(id) {
-            *slot = None;
-        }
+    /// An order was taken up with the lock in hand (carried out or
+    /// answered), or handed to the live-work look: the server delivers only
+    /// its current order, so whatever was kept before is kept no longer.
+    pub fn clear(&self) {
+        *self.slot() = None;
     }
 }
 
-/// The line a local change is refused with while another run holds the lock.
+/// The line a local change is refused with while the lock is held elsewhere.
 /// `not_done` says what did not happen, as "the device's name was not
 /// changed" or "the external-access password was not cleared".
 pub fn refused_line(not_done: &str) -> String {
     format!(
-        "{not_done}: root's config is being changed by `roomlerd one-row` or its `--revert`, \
-         which holds {ONE_ROW_LOCK}; waited {} s for it. Nothing has changed: run this again \
-         once that run ends",
+        "{not_done}: {ONE_ROW_LOCK} is held by a `roomlerd one-row` run or its `--revert`, by a \
+         root `roomlerd` verb, or by another write of root's daemon; waited {} s for it. Nothing \
+         has changed: run this again once it is free",
         INTERACTIVE_WITHIN.as_secs()
     )
 }

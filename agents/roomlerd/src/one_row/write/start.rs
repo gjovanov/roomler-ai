@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
 //! FR-155 P3b (D2) — what a start of root's daemon writes to root's file
-//! while another run (a conversion, or its `--revert`, which restart the
-//! daemon inside their hold) may hold the one-row lock.
+//! while another run (a conversion or its `--revert`, which restart the daemon
+//! inside their hold, or a root `roomlerd` verb) may hold the one-row lock.
 //!
 //! | Write | Lock held by another run |
 //! |---|---|
@@ -18,8 +18,8 @@
 
 use std::path::PathBuf;
 
-use crate::config::{self, AgentConfig, PreviousRun, StartupWrites, WriteLock};
-use crate::one_row::WritePermit;
+use crate::config::{self, AgentConfig, OrgEntry, PreviousRun, StartupWrites, WriteLock};
+use crate::one_row::{ONE_ROW_LOCK, WritePermit};
 
 use super::{Gate, RETRY_EVERY};
 
@@ -62,15 +62,66 @@ impl StartSaves {
         change: Change,
         save: impl FnOnce() -> anyhow::Result<()>,
     ) -> Option<anyhow::Result<()>> {
-        let _ = (&self.gate, &self.waiting, change);
-        Some(save())
+        if self.run_permit.is_some() {
+            return Some(self.written(save()));
+        }
+        let taken = self.gate.try_take();
+        match taken {
+            Ok(_permit) => Some(self.written(save())),
+            Err(_) => {
+                if !self.waiting.contains(&change) {
+                    self.waiting.push(change);
+                }
+                tracing::info!(
+                    ?change,
+                    lock = ONE_ROW_LOCK,
+                    "FR-155 P3b: another run holds the one-row lock; this start save is kept \
+                     and written once the lock is free"
+                );
+                None
+            }
+        }
+    }
+
+    /// W6 — a save that is made now or not at all: with the lock held, an
+    /// error that says so, and nothing kept (the SSH host key then serves
+    /// nothing this run, `ssh_mint`'s rule for a key that is not saved).
+    pub fn save_or_fail(
+        &mut self,
+        save: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if self.run_permit.is_some() {
+            return self.written(save());
+        }
+        let taken = self.gate.try_take();
+        match taken {
+            Ok(_permit) => self.written(save()),
+            Err(_) => Err(anyhow::anyhow!(
+                "{ONE_ROW_LOCK} is held by a `roomlerd one-row` run or its `--revert`, or by a \
+                 root `roomlerd` verb: not saved"
+            )),
+        }
+    }
+
+    /// Each save writes the start's whole copy, so one that lands writes
+    /// every change kept before it too.
+    fn written(&mut self, saved: anyhow::Result<()>) -> anyhow::Result<()> {
+        if saved.is_ok() {
+            self.waiting.clear();
+        }
+        saved
     }
 
     /// W7 — the crash bookkeeping's take, kept to the rollback's last mark:
     /// `true` when another run holds the lock.
     pub fn take_for_run(&mut self) -> bool {
-        let _ = &self.run_permit;
-        false
+        match self.gate.try_take() {
+            Ok(permit) => {
+                self.run_permit = Some(permit);
+                false
+            }
+            Err(_) => true,
+        }
     }
 
     /// After the rollback's last mark: the crash bookkeeping's permit is let
@@ -92,8 +143,16 @@ impl StartSaves {
         writes: StartupWrites,
         path: PathBuf,
     ) -> Option<Settle> {
-        let _ = (start, writes, path);
-        None
+        if self.waiting.is_empty() {
+            return None;
+        }
+        Some(Settle {
+            gate: self.gate,
+            waiting: self.waiting,
+            start,
+            writes,
+            path,
+        })
     }
 }
 
@@ -107,15 +166,13 @@ pub fn previous_run_at_start(
     prior_end: bool,
     held: bool,
 ) -> PreviousRun {
-    let _ = held;
-    config::previous_run(cfg, boot_now, prior_end)
+    config::previous_run(cfg, boot_now, prior_end || held)
 }
 
 /// Whether this start may roll the binary back: never while another run
 /// holds the lock, since its count is not this binary's to judge.
 pub fn may_roll_back(cfg: &AgentConfig, current_version: &str, now_unix: u64, held: bool) -> bool {
-    let _ = held;
-    config::should_rollback(cfg, current_version, now_unix)
+    !held && config::should_rollback(cfg, current_version, now_unix)
 }
 
 /// The kept changes, written once the lock is free.
@@ -148,17 +205,147 @@ impl Settle {
         write_lock: WriteLock,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Settled {
-        let _ = (
-            &self.gate,
-            &self.waiting,
-            &self.start,
-            &self.writes,
-            &self.path,
-            write_lock,
-            shutdown,
-            RETRY_EVERY,
-        );
-        Settled::Stopped
+        let mut shutdown = shutdown;
+        loop {
+            if *shutdown.borrow() {
+                return self.said(Settled::Stopped);
+            }
+            let taken = self.gate.try_take();
+            if let Ok(_permit) = taken {
+                let _guard = write_lock.lock().await;
+                // A stop, or a deliberate end, that came first marks the run
+                // itself (#4292): the start's marks are not written over it.
+                if *shutdown.borrow() || crate::run_end::ending() {
+                    return self.said(Settled::Stopped);
+                }
+                return self.write();
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(RETRY_EVERY) => {}
+                changed = shutdown.changed() => {
+                    // No daemon left to say so is a stop too.
+                    if changed.is_err() {
+                        return self.said(Settled::Stopped);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Under both locks: the start's copy where the file is as the start
+    /// loaded it, else each kept change again on the file as it is now.
+    fn write(mut self) -> Settled {
+        let settled = match self.writes.save(&self.start) {
+            Ok(()) => Settled::Written,
+            Err(changed) => {
+                tracing::info!(
+                    error = %format!("{changed:#}"),
+                    "FR-155 P3b: the start's copy is not written over the file; its kept \
+                     changes are made again on the file as it is now"
+                );
+                match write_again(&self.path, &self.waiting, &self.start) {
+                    Ok(()) => Settled::WrittenAgain,
+                    Err(e) => Settled::Failed(format!("{e:#}")),
+                }
+            }
+        };
+        self.said(settled)
+    }
+
+    /// The one line the settle leaves.
+    fn said(&self, settled: Settled) -> Settled {
+        match &settled {
+            Settled::Written | Settled::WrittenAgain => tracing::info!(
+                ?settled,
+                kept = ?self.waiting,
+                "FR-155 P3b: the start saves that waited for the one-row lock are written"
+            ),
+            Settled::Failed(error) => tracing::warn!(
+                %error,
+                kept = ?self.waiting,
+                "FR-155 P3b: the start saves that waited for the one-row lock could not be \
+                 written; the next start makes them again"
+            ),
+            Settled::Stopped => tracing::info!(
+                kept = ?self.waiting,
+                "FR-155 P3b: the daemon stopped before the one-row lock was free; the start \
+                 saves it kept are not written"
+            ),
+        }
+        settled
+    }
+}
+
+/// Each kept change again on the file at `path` as it is now. A file that
+/// is gone or does not parse is not written: the settle never puts back one
+/// that an uninstall, an unenroll or another writer took away.
+fn write_again(path: &PathBuf, waiting: &[Change], start: &AgentConfig) -> anyhow::Result<()> {
+    let mut now = config::load_without_restore(path)?;
+    apply_again(waiting, start, &mut now);
+    config::save(path, &now)
+}
+
+/// The same org in two copies: its label, its server and its tenant.
+fn same_org(a: &OrgEntry, b: &OrgEntry) -> bool {
+    a.label == b.label && a.server_url == b.server_url && a.tenant_id == b.tenant_id
+}
+
+/// The kept changes, made on `now` from the start's copy: a key or a port
+/// only where `now` has none (and for the identity the start minted it for),
+/// the newer file's values kept everywhere else.
+fn apply_again(waiting: &[Change], start: &AgentConfig, now: &mut AgentConfig) {
+    for change in waiting {
+        match change {
+            Change::Migration => {
+                config::migrate(now);
+            }
+            Change::WgKey => {
+                let same_primary = now.server_url == start.server_url
+                    && now.tenant_id == start.tenant_id
+                    && now.agent_id == start.agent_id;
+                if same_primary && now.overlay_wg_secret_key.is_none() {
+                    now.overlay_wg_secret_key = start.overlay_wg_secret_key.clone();
+                }
+            }
+            Change::OrgKeys => {
+                for org in now
+                    .orgs
+                    .iter_mut()
+                    .filter(|org| org.overlay_wg_secret_key.is_none())
+                {
+                    if let Some(minted) = start.orgs.iter().find(|s| same_org(s, org)) {
+                        org.overlay_wg_secret_key = minted.overlay_wg_secret_key.clone();
+                    }
+                }
+            }
+            Change::NetstackPorts => {
+                for i in 0..now.orgs.len() {
+                    if now.orgs[i].netstack_socks_port.is_some() {
+                        continue;
+                    }
+                    let Some(port) = start
+                        .orgs
+                        .iter()
+                        .find(|s| same_org(s, &now.orgs[i]))
+                        .and_then(|s| s.netstack_socks_port)
+                    else {
+                        continue;
+                    };
+                    let claimed = now
+                        .orgs
+                        .iter()
+                        .enumerate()
+                        .any(|(j, o)| j != i && o.netstack_socks_port == Some(port));
+                    if !claimed {
+                        now.orgs[i].netstack_socks_port = Some(port);
+                    }
+                }
+            }
+            Change::RunMarks => {
+                now.last_run_unhealthy = start.last_run_unhealthy;
+                now.last_run_boot = start.last_run_boot.clone();
+            }
+        }
     }
 }
 

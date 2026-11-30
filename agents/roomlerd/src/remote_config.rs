@@ -175,6 +175,11 @@ pub struct RemoteConfigServices {
     /// FR-155 P3b — the run's one-row gate: each writer below is handed a
     /// permit from it by its entry point, taken before `lock`.
     write_gate: crate::one_row::write::Gate,
+    /// FR-155 P3b (W13) — the newest push that differs from the file while
+    /// another run holds the one-row lock, written and answered once it is
+    /// free (`signaling::answer_config_push`). Each push's answer runs
+    /// inside this lock, the parked push's write too.
+    parked_push: Arc<tokio::sync::Mutex<ParkedPushes>>,
     /// FR-132 P1c — what this process started on ([`Self::running_on`]).
     running: Option<Arc<RunningKeys>>,
     /// #3353 — this run's start could not mint the SSH host key
@@ -273,6 +278,7 @@ impl RemoteConfigServices {
             path,
             lock,
             write_gate: crate::one_row::write::Gate::off(),
+            parked_push: Arc::default(),
             running: None,
             ssh_off_this_run: false,
             exec_enabled: Arc::new(AtomicBool::new(exec_enabled)),
@@ -299,6 +305,11 @@ impl RemoteConfigServices {
     /// FR-155 P3b — the gate the writers' entry points take a permit from.
     pub fn write_gate(&self) -> &crate::one_row::write::Gate {
         &self.write_gate
+    }
+
+    /// FR-155 P3b (W13) — the parked push's slot, shared by every clone.
+    pub(crate) async fn parked_pushes(&self) -> tokio::sync::MutexGuard<'_, ParkedPushes> {
+        self.parked_push.lock().await
     }
 
     /// FR-135 §7.1 — what the session opening now runs, path by path. The ONE
@@ -452,7 +463,8 @@ impl RemoteConfigServices {
         let _guard = self.lock.lock().await;
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
-            let cfg = crate::config::load(&path).ok()?;
+            // FR-155 P3b — a read writes nothing.
+            let cfg = crate::config::load_without_writing(&path).ok()?;
             if !cfg.external_access_enabled {
                 return None;
             }
@@ -480,7 +492,8 @@ impl RemoteConfigServices {
         let _guard = self.lock.lock().await;
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
-            let cfg = crate::config::load(&path).ok()?;
+            // FR-155 P3b — a read writes nothing.
+            let cfg = crate::config::load_without_writing(&path).ok()?;
             let password_set =
                 cfg.external_access_setup.is_some() && cfg.external_access_verifier.is_some();
             (cfg.external_access_enabled && password_set).then_some(ExternalSessionConfig {
@@ -551,7 +564,46 @@ impl RemoteConfigServices {
     /// Reloads from DISK rather than mutating the startup snapshot: another
     /// writer (the CLI, the desktop companion) may have changed the file since
     /// this process started, and clobbering their edit is not ours to do.
+    ///
+    /// FR-155 P3b — written inside the caller's hold of the one-row lock
+    /// (`_permit`, taken before the write lock).
+    pub async fn apply_under(
+        &self,
+        desired: &DesiredConfig,
+        _permit: &crate::one_row::WritePermit,
+    ) -> Result<Applied, String> {
+        self.reconcile(desired, true)
+            .await
+            .map(|applied| applied.unwrap_or_default())
+    }
+
+    /// FR-155 P3b (W13) — [`Self::apply_under`] while another run holds the
+    /// one-row lock: the push answered as it is when it writes nothing (the
+    /// file already matches; a live flag may still move), and `None`, with
+    /// nothing written and no flag moved, when it would write.
+    pub async fn apply_if_no_write(
+        &self,
+        desired: &DesiredConfig,
+    ) -> Result<Option<Applied>, String> {
+        self.reconcile(desired, false).await
+    }
+
+    /// The tests' [`Self::apply_under`], with a permit of no lock.
+    #[cfg(test)]
     pub async fn apply(&self, desired: &DesiredConfig) -> Result<Applied, String> {
+        let permit = crate::one_row::write::Gate::off()
+            .try_take()
+            .map_err(|_| "a gate that is off is never held".to_string())?;
+        self.apply_under(desired, &permit).await
+    }
+
+    /// The pushed document on the file: `None` when `may_write` is false
+    /// and the push would write.
+    async fn reconcile(
+        &self,
+        desired: &DesiredConfig,
+        may_write: bool,
+    ) -> Result<Option<Applied>, String> {
         let _guard = self.lock.lock().await;
         let path = self.path.clone();
         let desired = desired.clone();
@@ -560,8 +612,12 @@ impl RemoteConfigServices {
         let running = self.running.clone();
 
         tokio::task::spawn_blocking(move || {
-            let mut cfg =
-                crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
+            let loaded = if may_write {
+                crate::config::load(&path)
+            } else {
+                crate::config::load_without_writing(&path)
+            };
+            let mut cfg = loaded.map_err(|e| format!("loading config: {e:#}"))?;
             let mut applied = Applied::default();
 
             if let Some(want) = desired.exec_enabled
@@ -672,6 +728,11 @@ impl RemoteConfigServices {
             }
 
             applied.wrote = !applied.live.is_empty() || !applied.needs_restart.is_empty();
+            if applied.wrote && !may_write {
+                // Nothing written, and no live flag moved for a file that
+                // does not say so yet.
+                return Ok(None);
+            }
             if applied.wrote {
                 crate::config::save(&path, &cfg).map_err(|e| format!("saving config: {e:#}"))?;
             }
@@ -710,7 +771,7 @@ impl RemoteConfigServices {
             if let Some(running) = running.as_deref() {
                 applied.needs_restart = running.waiting_on_restart(&desired, &cfg);
             }
-            Ok(applied)
+            Ok(Some(applied))
         })
         .await
         .unwrap_or_else(|e| Err(format!("config apply task join: {e}")))
@@ -725,8 +786,11 @@ impl RemoteConfigServices {
     /// The caller adopts the key in memory ONLY after this succeeds — a key
     /// that is not written down would be lost at the next restart, and the
     /// device would come back as the identity it just retired.
+    ///
+    /// FR-155 P3b — inside the caller's hold of the one-row lock (`_permit`).
     pub async fn rotate_overlay_key(
         &self,
+        _permit: &crate::one_row::WritePermit,
         is_primary: bool,
         tenant_id: &str,
         new_secret: String,
@@ -774,8 +838,11 @@ impl RemoteConfigServices {
     /// enrollment is refused with nothing written: the renewed token belongs
     /// to this one, and saving it there would pair one device's token with
     /// another's id.
+    ///
+    /// FR-155 P3b — inside the caller's hold of the one-row lock (`_permit`).
     pub async fn persist_agent_token(
         &self,
+        _permit: &crate::one_row::WritePermit,
         server_url: &str,
         tenant_id: &str,
         agent_id: &str,
@@ -816,8 +883,10 @@ impl RemoteConfigServices {
 
     /// FR-103 — the agent token the config file holds for this device's
     /// enrollment, found as [`Self::persist_agent_token`] finds it. `None`
-    /// when the file cannot be read, has no such enrollment, or now names
-    /// another device for it.
+    /// when neither the file nor its last good copy can be read, or when the
+    /// one read has no such enrollment or now names another device for it.
+    /// FR-155 P3b — read without writing: a file that does not load is
+    /// answered from its last good copy and is not put back.
     ///
     /// Read under the write lock so it never sees a save half-applied.
     pub async fn stored_agent_token(
@@ -832,7 +901,8 @@ impl RemoteConfigServices {
         let agent_id = agent_id.to_string();
 
         tokio::task::spawn_blocking(move || {
-            let mut cfg = match crate::config::load(&path) {
+            // FR-155 P3b — a read writes nothing.
+            let mut cfg = match crate::config::load_without_writing(&path) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::debug!(error = %format!("{e:#}"), "token: config unreadable");
@@ -872,7 +942,9 @@ impl RemoteConfigServices {
         let (tenant_id, agent_id) = (tenant_id.to_string(), agent_id.to_string());
 
         tokio::task::spawn_blocking(move || {
-            let cfg = crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))?;
+            // FR-155 P3b — a read writes nothing.
+            let cfg = crate::config::load_without_writing(&path)
+                .map_err(|e| format!("loading config: {e:#}"))?;
             Ok(cfg
                 .find_org(&label)
                 .filter(|o| {
@@ -945,6 +1017,22 @@ impl RemoteConfigServices {
     }
 }
 
+/// FR-155 P3b (W13) — a push kept while another run holds the one-row lock.
+pub(crate) struct ParkedPush {
+    pub(crate) revision: u64,
+    pub(crate) desired: DesiredConfig,
+    /// The connection to answer on; closed, the push is dropped.
+    pub(crate) outbound: tokio::sync::mpsc::Sender<roomler_ai_remote_control::signaling::ClientMsg>,
+}
+
+/// FR-155 P3b (W13) — the newest parked push, and whether a task waits for
+/// the lock on its behalf.
+#[derive(Default)]
+pub(crate) struct ParkedPushes {
+    pub(crate) newest: Option<ParkedPush>,
+    pub(crate) waiter: bool,
+}
+
 /// FR-103 — what [`RemoteConfigServices::persist_agent_token`] did.
 #[derive(PartialEq, Eq)]
 pub enum TokenWrite {
@@ -968,6 +1056,13 @@ impl std::fmt::Debug for TokenWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A permit of no lock, for the writers' cells that are not about it.
+    fn no_lock() -> crate::one_row::WritePermit {
+        crate::one_row::write::Gate::off()
+            .try_take()
+            .expect("a gate that is off is never held")
+    }
 
     fn svc(exec: bool) -> RemoteConfigServices {
         svc_with(exec, true)
@@ -1653,7 +1748,7 @@ mod tests {
 
         // A secondary org: only its entry moves.
         let epoch = svc
-            .rotate_overlay_key(false, "tid-beta", "BETA-NEW".into())
+            .rotate_overlay_key(&no_lock(), false, "tid-beta", "BETA-NEW".into())
             .await
             .unwrap();
         assert_eq!(epoch, 1);
@@ -1668,7 +1763,7 @@ mod tests {
 
         // The primary: the scalar moves, the org stays.
         let epoch = svc
-            .rotate_overlay_key(true, "tid-primary", "PRIMARY-NEW".into())
+            .rotate_overlay_key(&no_lock(), true, "tid-primary", "PRIMARY-NEW".into())
             .await
             .unwrap();
         assert_eq!(epoch, 5);
@@ -1682,7 +1777,7 @@ mod tests {
 
         // An org this device is not enrolled in: refused, nothing written.
         assert!(
-            svc.rotate_overlay_key(false, "tid-nope", "X".into())
+            svc.rotate_overlay_key(&no_lock(), false, "tid-nope", "X".into())
                 .await
                 .is_err()
         );
@@ -1736,7 +1831,7 @@ mod tests {
         );
 
         let epoch = svc
-            .rotate_overlay_key(false, "tid-moved", "moved-NEW".into())
+            .rotate_overlay_key(&no_lock(), false, "tid-moved", "moved-NEW".into())
             .await
             .unwrap();
         assert_eq!(epoch, 7, "the epoch + 1");

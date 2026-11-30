@@ -873,6 +873,22 @@ impl DaemonState {
         self
     }
 
+    /// FR-155 P3b — a local change's take of the one-row lock, before its
+    /// write lock: waited for `INTERACTIVE_WITHIN`, then the change is refused
+    /// with a line that starts with `not_done` and says nothing has changed.
+    async fn take_for_change(
+        &self,
+        not_done: &str,
+    ) -> Result<crate::one_row::WritePermit, Response> {
+        use crate::one_row::write::{INTERACTIVE_EVERY, INTERACTIVE_WITHIN, refused_line};
+        self.write_gate
+            .take_within(INTERACTIVE_WITHIN, INTERACTIVE_EVERY, None)
+            .await
+            .map_err(|_| Response::Error {
+                message: refused_line(not_done),
+            })
+    }
+
     /// Attach the daemon's live gate-4 flags so a `ConfigSet` through this
     /// LocalAPI takes effect at the same moment a SERVER push would.
     ///
@@ -1523,6 +1539,14 @@ impl LocalApiState for DaemonState {
         // lock across load→mutate→save so a concurrent config writer (route
         // add, graceful shutdown) can't have its field dropped by our
         // full-struct save. Load FRESH — the boot-time snapshot may be stale.
+        // FR-155 P3b — the one-row lock first.
+        let _permit = match self
+            .take_for_change("the device's name was not changed")
+            .await
+        {
+            Ok(permit) => permit,
+            Err(refused) => return refused,
+        };
         let _guard = lock.lock().await;
         let path = path.clone();
         let new_name = trimmed.to_string();
@@ -1600,8 +1624,9 @@ impl LocalApiState for DaemonState {
         };
         let _guard = lock.lock().await;
         let path = path.clone();
+        // FR-155 P3b — a read writes nothing, so it takes no one-row lock.
         let loaded = tokio::task::spawn_blocking(move || {
-            crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))
+            crate::config::load_without_writing(&path).map_err(|e| format!("loading config: {e:#}"))
         })
         .await
         .unwrap_or_else(|e| Err(format!("config load task join: {e}")));
@@ -1643,6 +1668,14 @@ impl LocalApiState for DaemonState {
             }
         } else {
             None
+        };
+        // FR-155 P3b — the one-row lock first.
+        let _permit = match self
+            .take_for_change(&format!("{key} was not changed"))
+            .await
+        {
+            Ok(permit) => permit,
+            Err(refused) => return refused,
         };
         let _guard = lock.lock().await;
         let path = path.clone();
@@ -1782,6 +1815,14 @@ impl LocalApiState for DaemonState {
         }
         #[cfg(feature = "external-access")]
         {
+            // FR-155 P3b — the one-row lock first.
+            let _permit = match self
+                .take_for_change("the external-access password was not set")
+                .await
+            {
+                Ok(permit) => permit,
+                Err(refused) => return refused,
+            };
             let _guard = lock.lock().await;
             let path = path.clone();
             let password = password.expose().to_string();
@@ -1837,6 +1878,14 @@ impl LocalApiState for DaemonState {
                 message: "config editing is not available on this daemon".into(),
             };
         };
+        // FR-155 P3b — the one-row lock first.
+        let _permit = match self
+            .take_for_change("the external-access password was not cleared")
+            .await
+        {
+            Ok(permit) => permit,
+            Err(refused) => return refused,
+        };
         let _guard = lock.lock().await;
         let path = path.clone();
         let saved = tokio::task::spawn_blocking(move || {
@@ -1886,8 +1935,9 @@ impl LocalApiState for DaemonState {
         };
         let _guard = lock.lock().await;
         let path = path.clone();
+        // FR-155 P3b — a read writes nothing, so it takes no one-row lock.
         let loaded = tokio::task::spawn_blocking(move || {
-            crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))
+            crate::config::load_without_writing(&path).map_err(|e| format!("loading config: {e:#}"))
         })
         .await
         .unwrap_or_else(|e| Err(format!("config load task join: {e}")));
@@ -2051,7 +2101,10 @@ impl LocalApiState for DaemonState {
         let enabled = {
             let _guard = lock.lock().await;
             let path = config_path.clone();
-            match tokio::task::spawn_blocking(move || crate::config::load(&path)).await {
+            // FR-155 P3b — a read writes nothing, so it takes no one-row lock.
+            match tokio::task::spawn_blocking(move || crate::config::load_without_writing(&path))
+                .await
+            {
                 Ok(Ok(cfg)) => cfg.local_restart_enabled,
                 Ok(Err(e)) => {
                     return refuse(format!(
@@ -2508,7 +2561,8 @@ impl LocalApiState for DaemonState {
             };
         }
         let _guard = lock.lock().await;
-        let live = match crate::config::load(live_path) {
+        // FR-155 P3b — the live file is read, never written, here.
+        let live = match crate::config::load_without_writing(live_path) {
             Ok(c) => c,
             Err(e) => {
                 return Response::Error {

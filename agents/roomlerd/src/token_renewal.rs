@@ -224,7 +224,15 @@ pub struct Enrollment {
 /// one-row lock, the save waits, and [`run`] tries it again every
 /// [`crate::one_row::write::RETRY_EVERY`] without asking the server again.
 #[derive(Clone, Default)]
-pub struct SaveWaits(Arc<std::sync::Mutex<Option<Unsaved>>>);
+pub struct SaveWaits(Arc<Waiting>);
+
+#[derive(Default)]
+struct Waiting {
+    unsaved: std::sync::Mutex<Option<Unsaved>>,
+    /// Rung when a save starts to wait, so that [`run`] retries one the
+    /// recovery kept too.
+    kept: tokio::sync::Notify,
+}
 
 /// Hand-written: whether a save waits, and no token.
 impl std::fmt::Debug for SaveWaits {
@@ -233,6 +241,7 @@ impl std::fmt::Debug for SaveWaits {
     }
 }
 
+#[derive(Clone)]
 struct Unsaved {
     /// The token the renewal was asked with: the file's, for the save's
     /// compare.
@@ -242,9 +251,37 @@ struct Unsaved {
 }
 
 impl SaveWaits {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Unsaved>> {
+        self.0.unsaved.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Whether a renewed token waits for its save.
     pub fn waiting(&self) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        self.slot().is_some()
+    }
+
+    /// Keep `unsaved` until its save lands, in place of one kept before.
+    fn keep(&self, unsaved: Unsaved) {
+        *self.slot() = Some(unsaved);
+        self.0.kept.notify_one();
+    }
+
+    fn peek(&self) -> Option<Unsaved> {
+        self.slot().clone()
+    }
+
+    /// The save of `renewed` ended: it waits no longer, unless a later
+    /// renewal took its place meanwhile.
+    fn ended(&self, renewed: &str) {
+        let mut slot = self.slot();
+        if slot.as_ref().is_some_and(|u| u.renewed == renewed) {
+            *slot = None;
+        }
+    }
+
+    /// Resolves once a save starts to wait.
+    fn kept(&self) -> tokio::sync::futures::Notified<'_> {
+        self.0.kept.notified()
     }
 }
 
@@ -303,17 +340,44 @@ pub async fn renew(enrollment: &Enrollment, remote_cfg: &RemoteConfigServices) -
     };
     // Teach the redactor before the token can reach any output.
     crate::exec::register_secret(&fresh);
-    let expires = expires_at(&fresh);
-    match remote_cfg
+    // FR-155 P3b (W15) — the save takes the one-row lock. While another run
+    // holds it, the renewed token waits unsaved and the slot keeps the token
+    // in use, which stays valid until its own `exp`: [`run`] tries the save
+    // again every RETRY_EVERY, asking the server nothing.
+    let taken = remote_cfg.write_gate().try_take();
+    let Ok(permit) = taken else {
+        enrollment.save_waits.keep(Unsaved {
+            renewed_from: current,
+            renewed: fresh,
+        });
+        info!(
+            org = %enrollment.label,
+            lock = crate::one_row::ONE_ROW_LOCK,
+            "token renewal: renewed; another run holds the one-row lock, so the save waits and \
+             the token in use stays until it lands (FR-155 P3b)"
+        );
+        return Outcome::SaveWaits;
+    };
+    let written = remote_cfg
         .persist_agent_token(
+            &permit,
             &enrollment.server_url,
             &enrollment.tenant_id,
             &enrollment.agent_id,
             &current,
             fresh.clone(),
         )
-        .await
-    {
+        .await;
+    drop(permit);
+    adopt(enrollment, fresh, written)
+}
+
+/// What a renewed token's save came to, with the slot set to match: saved,
+/// the renewed token; the file already held a newer one, that one; the save
+/// failed, the renewed token until the daemon restarts.
+fn adopt(enrollment: &Enrollment, fresh: String, written: Result<TokenWrite, String>) -> Outcome {
+    let expires = expires_at(&fresh);
+    match written {
         Ok(TokenWrite::Saved) => {
             enrollment.token.set(fresh);
             info!(
@@ -384,10 +448,24 @@ pub async fn recover(
         );
         return true;
     }
-    matches!(
-        renew(enrollment, remote_cfg).await,
-        Outcome::Renewed | Outcome::RenewedUnsaved | Outcome::AdoptedFromFile | Outcome::SaveWaits
-    )
+    match renew(enrollment, remote_cfg).await {
+        Outcome::Renewed | Outcome::RenewedUnsaved | Outcome::AdoptedFromFile => true,
+        // FR-155 P3b — the token in use was refused, so it cannot wait for the
+        // save: the renewed token is used at once, and [`run`] saves it once
+        // the one-row lock is free.
+        Outcome::SaveWaits => {
+            if let Some(unsaved) = enrollment.save_waits.peek() {
+                enrollment.token.set(unsaved.renewed);
+                info!(
+                    org = %enrollment.label,
+                    "token renewal: the refused token's renewal is in use now; its save waits for \
+                     the one-row lock (FR-155 P3b)"
+                );
+            }
+            true
+        }
+        Outcome::Unsupported | Outcome::Refused | Outcome::Failed => false,
+    }
 }
 
 /// FR-155 P3b — the waiting save, tried once: `None` while it still waits
@@ -397,8 +475,29 @@ pub async fn save_waiting(
     enrollment: &Enrollment,
     remote_cfg: &RemoteConfigServices,
 ) -> Option<Outcome> {
-    let _ = (enrollment, remote_cfg);
-    None
+    if !enrollment.save_waits.waiting() {
+        return None;
+    }
+    // The lock first, then the token: two tries cannot both save one.
+    let permit = remote_cfg.write_gate().try_take().ok()?;
+    let unsaved = enrollment.save_waits.peek()?;
+    let written = remote_cfg
+        .persist_agent_token(
+            &permit,
+            &enrollment.server_url,
+            &enrollment.tenant_id,
+            &enrollment.agent_id,
+            &unsaved.renewed_from,
+            unsaved.renewed.clone(),
+        )
+        .await;
+    enrollment.save_waits.ended(&unsaved.renewed);
+    drop(permit);
+    info!(
+        org = %enrollment.label,
+        "token renewal: the one-row lock is free; the renewed token's save ran (FR-155 P3b)"
+    );
+    Some(adopt(enrollment, unsaved.renewed, written))
 }
 
 /// What one look decided.
@@ -470,15 +569,34 @@ pub async fn run(
     }
     let mut last: Option<Look> = None;
     loop {
+        // FR-155 P3b — a renewed token whose save waits, this task's or the
+        // recovery's: tried every RETRY_EVERY until it lands, asking the
+        // server nothing meanwhile.
+        while enrollment.save_waits.waiting() {
+            tokio::time::sleep(crate::one_row::write::RETRY_EVERY).await;
+            save_waiting(&enrollment, &remote_cfg).await;
+        }
+        let kept = enrollment.save_waits.kept();
         match last {
-            None => connected.notified().await,
+            None => {
+                tokio::select! {
+                    _ = connected.notified() => {},
+                    _ = kept => continue,
+                }
+            }
             // After a failure, the full retry delay: reconnects meanwhile
             // leave one stored wake-up, which the next look's wait consumes.
-            Some(look) if look.failed => tokio::time::sleep(look.next).await,
+            Some(look) if look.failed => {
+                tokio::select! {
+                    _ = tokio::time::sleep(look.next) => {},
+                    _ = kept => continue,
+                }
+            }
             Some(look) => {
                 tokio::select! {
                     _ = tokio::time::sleep(look.next) => {},
                     _ = connected.notified() => {},
+                    _ = kept => continue,
                 }
             }
         }

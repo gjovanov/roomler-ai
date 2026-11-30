@@ -1951,9 +1951,16 @@ mod tests {
         impl super::Server for Renews {
             async fn rotate(&self, _url: &str, token: &str, _key: &str) -> Answer {
                 *self.asked.lock().unwrap() += 1;
+                // FR-155 P3b — a renewal saved while the look's request is out,
+                // as with the one-row write lock's switch at 0: a permit of
+                // no lock.
+                let unlocked = crate::one_row::write::Gate::off()
+                    .try_take()
+                    .expect("a gate that is off is never held");
                 let renewed = self
                     .remote_cfg
                     .persist_agent_token(
+                        &unlocked,
                         SERVER,
                         "t2",
                         "user-2",

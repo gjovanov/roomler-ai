@@ -2413,9 +2413,9 @@ async fn take_one_row_lock<H: Host>(host: &mut H) -> Result<()> {
         }
         if host.now().saturating_sub(start) >= LOCK_WITHIN {
             bail!(
-                "another `roomlerd one-row`, or root's daemon finishing new credentials, holds \
-                 {ONE_ROW_LOCK}: waited {} s for it. Nothing has changed: run this again once \
-                 it is done",
+                "{ONE_ROW_LOCK} is held by another `roomlerd one-row` run or its `--revert`, by a \
+                 root `roomlerd` verb, or by a write of root's daemon: waited {} s for it. Nothing \
+                 has changed: run this again once it is free",
                 LOCK_WITHIN.as_secs()
             );
         }
@@ -4726,8 +4726,15 @@ async fn revert_said<H: Host>(
     for line in describe_revert(&r) {
         host.say(&line);
     }
-    // FR-155 P3 — the first refusal: a re-key in flight.
-    if let Some(line) = rekey_in_flight(&r) {
+    // FR-155 P3 — the first refusal: a re-key in flight. P3b: one whose
+    // enrollment root's file, as it is now, still holds.
+    let root_now = host
+        .read_root(RootFile::Config)
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| crate::config::parse_text(&text, ROOT_CONFIG).ok());
+    if let Some(line) = rekey_in_flight(&r, root_now.as_ref()) {
         bail!("{line}");
     }
     if r.only_unread() {
@@ -4810,13 +4817,18 @@ fn rekey_moot<H: Host>(host: &mut H, r: &Revert) -> Result<()> {
 /// release whose daemon does not finish the request reads no such state, so
 /// the line names roomlerd's latest release too, which finishes it. `None`
 /// for every other state.
-fn rekey_in_flight(r: &Revert) -> Option<String> {
+fn rekey_in_flight(r: &Revert, root_now: Option<&crate::config::AgentConfig>) -> Option<String> {
     let labels: Vec<String> = r
         .rekey
         .as_ref()?
         .entries
         .iter()
         .filter(|e| e.state == RekeyState::Requested)
+        // FR-155 P3b — one whose enrollment root's file holds nowhere (a root
+        // verb took it and stopped before its `rekey.json` write) can never
+        // finish, so it holds nothing back. A file that cannot be read now
+        // counts every one, as before.
+        .filter(|e| root_now.is_none_or(|cfg| root_verb::holds_enrollment(cfg, e).is_some()))
         .map(|e| e.label.clone())
         .collect();
     if labels.is_empty() {
@@ -5661,6 +5673,20 @@ mod mac {
         }
     }
 
+    /// FR-155 P3b — `rekey.json` as a root verb reads it and replaces it, in
+    /// one durable step, under the verb's hold of the one-row lock.
+    pub(crate) struct RootRekey;
+
+    impl super::root_verb::RekeyFile for RootRekey {
+        fn read(&mut self) -> Result<Option<Vec<u8>>> {
+            read_root_file(RootFile::Rekey)
+        }
+
+        fn replace(&mut self, _permit: &WritePermit, bytes: &[u8]) -> Result<()> {
+            put_root(RootFile::Rekey, bytes, true)
+        }
+    }
+
     fn tried(taken: Result<Option<crate::instance_lock::InstanceLock>>) -> super::write::Tried {
         match taken {
             Ok(Some(lock)) => super::write::Tried::Taken(Box::new(lock)),
@@ -5697,9 +5723,12 @@ pub(crate) use mac::FlockAt;
 /// FR-151 — the update helper starts the console person's `live-work` child
 /// with FR-147's own spawn and account lookup. #4379 — the root daemon starts
 /// its sweep. FR-155 P3-2 — and its loops carry the re-key on root's records.
-/// FR-155 P3b — and its config writes take the one-row lock.
+/// FR-155 P3b — and its config writes take the one-row lock, as the root
+/// verbs do, which mark `rekey.json` too.
 #[cfg(target_os = "macos")]
-pub(crate) use mac::{DaemonRecords, OneRowFlock, person_account, spawn_person, sweep_at_start};
+pub(crate) use mac::{
+    DaemonRecords, OneRowFlock, RootRekey, person_account, spawn_person, sweep_at_start,
+};
 
 #[cfg(test)]
 mod tests {

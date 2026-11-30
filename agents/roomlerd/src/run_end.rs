@@ -66,6 +66,20 @@ use crate::one_row::write::Gate;
 /// a second at most (`logging::finish`).
 pub const MARK_BUDGET: Duration = Duration::from_secs(2);
 
+/// FR-155 P3b — between two tries of a mark's take of the one-row lock. The
+/// mark's thread stops trying two of these before [`MARK_BUDGET`], so it
+/// answers inside the budget that the exit waits.
+const MARK_EVERY: Duration = Duration::from_millis(100);
+
+/// FR-155 P3b — set as a deliberate end starts to mark its run: the start's
+/// settle (`one_row::write::start`) then writes no run marks over the end's.
+static ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a deliberate end has started to mark this run.
+pub fn ending() -> bool {
+    ENDING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// What a deliberate end did to its run's mark.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Marked {
@@ -100,9 +114,10 @@ struct Book {
 
 static BOOK: OnceLock<Book> = OnceLock::new();
 
-/// `run_cmd` calls this once the start's mark is saved: from here, a
-/// deliberate end marks this run clean. Once a process; a later call changes
-/// nothing.
+/// `run_cmd` calls this once the start's mark is saved, or kept for the
+/// start's settle while another run holds the one-row lock (FR-155 P3b): from
+/// here, a deliberate end marks this run clean. Once a process; a later call
+/// changes nothing.
 pub fn open(config_path: &Path) {
     let _ = BOOK.set(Book {
         path: config_path.to_path_buf(),
@@ -132,7 +147,7 @@ pub fn share_write_gate(gate: &Gate) {
 /// [`MARK_BUDGET`]: `None` when another run holds it all that time, and the
 /// stop then marks nothing.
 pub async fn stop_take(gate: &Gate) -> Option<WritePermit> {
-    gate.try_take().ok()
+    gate.take_within(MARK_BUDGET, MARK_EVERY, None).await.ok()
 }
 
 /// Before a deliberate end: mark this run clean, at most [`MARK_BUDGET`],
@@ -141,6 +156,7 @@ pub fn mark_deliberate_end(why: &str) -> Marked {
     let Some(book) = BOOK.get() else {
         return Marked::NoRun;
     };
+    ENDING.store(true, std::sync::atomic::Ordering::SeqCst);
     let gate = book.gate.get().cloned().unwrap_or_default();
     let marked = mark_within(
         book.path.clone(),
@@ -198,13 +214,21 @@ pub(crate) fn mark_within(
     gate: &Gate,
     budget: Duration,
 ) -> Marked {
-    let _ = gate;
+    let gate = gate.clone();
     let (done, marked) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("roomlerd-deliberate-end".into())
         .spawn(move || {
             // A thread of its own, outside any runtime, so the wait for the
             // lock blocks nothing else, and an exit may leave it behind.
+            // FR-155 P3b — the one-row lock first, then the write lock, and
+            // they are let go of in the other order (the guard drops first).
+            let Ok(_permit) =
+                gate.take_within_blocking(budget.saturating_sub(MARK_EVERY * 2), MARK_EVERY)
+            else {
+                let _ = done.send(Marked::OneRowHeld);
+                return;
+            };
             let _guard = lock.as_ref().map(|lock| lock.blocking_lock());
             let _ = done.send(mark(path));
         });
@@ -257,7 +281,9 @@ fn say(marked: &Marked, why: &str) {
         Marked::OneRowHeld => tracing::warn!(
             why,
             lock = crate::one_row::ONE_ROW_LOCK,
-            "a deliberate end: another run held the one-row lock all through the budget, so              this run is not marked clean; the next start reads it as ended by its host while              that lock is held (FR-155)"
+            "a deliberate end: another run held the one-row lock all through the budget, so \
+             this run is not marked clean; the next start reads it as ended by its host while \
+             that lock is held (FR-155)"
         ),
         Marked::OutOfTime => tracing::warn!(
             why,

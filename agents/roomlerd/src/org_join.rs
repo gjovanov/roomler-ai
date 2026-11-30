@@ -124,8 +124,26 @@ pub async fn join_org(
     label: Option<&str>,
     overlay_mode: Option<&str>,
 ) -> Result<JoinOutcome> {
-    let _ = gate;
-    let fresh = crate::enrollment::enroll(EnrollInputs {
+    use crate::one_row::write::{JOIN_EVERY, JOIN_EXCHANGE_WITHIN, JOIN_WITHIN};
+    // FR-155 P3b (W16) — the one-row lock before the exchange. The pushed
+    // token is single-use: one spent and then not saved would leave a server
+    // row this device does not keep, so the join waits for the lock first,
+    // up to JOIN_WITHIN (the token lives 600 s), and is refused with its token
+    // unused when another run holds the lock that long.
+    let Ok(permit) = gate.take_within(JOIN_WITHIN, JOIN_EVERY, None).await else {
+        warn!(
+            lock = crate::one_row::ONE_ROW_LOCK,
+            waited_secs = JOIN_WITHIN.as_secs(),
+            "rc:agent.join_org refused — another run held the one-row lock for the whole wait; \
+             the pushed token was not used (FR-155 P3b)"
+        );
+        bail!(
+            "another run held {} for {} s: the join is refused, and the pushed token was not used",
+            crate::one_row::ONE_ROW_LOCK,
+            JOIN_WITHIN.as_secs()
+        );
+    };
+    let exchange = crate::enrollment::enroll(EnrollInputs {
         server_url: &cfg.server_url,
         enrollment_token,
         machine_id: &cfg.machine_id,
@@ -136,8 +154,20 @@ pub async fn join_org(
         install: None,
         // #3565 — the daemon joins the org itself, so it names itself.
         program: EnrollingProgram::new(EnrollingProgramName::Roomlerd, env!("CARGO_PKG_VERSION")),
-    })
-    .await
+    });
+    // The exchange runs inside the hold of the one-row lock, so a slow server
+    // must not stretch that hold: it is bounded while the lock is on.
+    let fresh = if gate.is_on() {
+        match tokio::time::timeout(JOIN_EXCHANGE_WITHIN, exchange).await {
+            Ok(fresh) => fresh,
+            Err(_) => Err(anyhow::anyhow!(
+                "the server did not answer within {} s",
+                JOIN_EXCHANGE_WITHIN.as_secs()
+            )),
+        }
+    } else {
+        exchange.await
+    }
     .context("exchanging the pushed enrollment token")?;
 
     // Serialize with every other config writer (CLI re-enroll, updater,
@@ -154,6 +184,7 @@ pub async fn join_org(
             // answer's own server and token, off the write lock: the removal
             // is a network call.
             drop(_guard);
+            drop(permit);
             return Err(crate::enrollment::remove_refused_row(e).await);
         }
     };
@@ -266,6 +297,7 @@ pub async fn join_org(
         .cloned()
         .context("appended org vanished from the merged config")?;
     drop(_guard);
+    drop(permit);
 
     // A NEW org needs a supervisor. An EXISTING one needs a RE-start, and
     // only when something it was spawned with actually changed: a running

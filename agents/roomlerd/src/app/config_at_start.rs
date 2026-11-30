@@ -125,10 +125,29 @@ pub(super) fn load(
     gate: &roomlerd::one_row::write::Gate,
 ) -> anyhow::Result<config::AgentConfig> {
     use anyhow::Context as _;
-    let _ = gate;
     let path = path.to_path_buf();
     if restores_a_config_that_does_not_load(unenrolled, supervision) {
-        return config::load(&path).context("loading config");
+        // FR-155 P3b (W1) — a file that loads is read as it is. Only its
+        // restore writes, and that takes the one-row lock first: while another
+        // run holds it, this start runs on the copy's values and writes
+        // nothing.
+        if let Ok(cfg) = config::load_without_restore(&path) {
+            return Ok(cfg);
+        }
+        let taken = gate.try_take();
+        return match taken {
+            Ok(_permit) => config::load(&path).context("loading config"),
+            Err(_) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    lock = roomlerd::one_row::ONE_ROW_LOCK,
+                    "FR-155 P3b: the config does not load and another run holds the one-row \
+                     lock: this start runs on its previous good copy's values and restores \
+                     nothing"
+                );
+                config::load_without_writing(&path).context("loading config")
+            }
+        };
     }
     config::load_without_restore(&path)
         .map_err(|e| anyhow::Error::new(ConfigDoesNotLoad::at(&path, &e)))

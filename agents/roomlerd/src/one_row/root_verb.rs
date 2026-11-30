@@ -2,10 +2,10 @@
 // Copyright (C) 2026 G ROX EOOD
 //! FR-155 P3b — the root verbs that write root's file on a Mac
 //! (`roomlerd org`, `enroll`, `re-enroll` and `adopt-enrollment`, run as root
-//! on [`ROOT_CONFIG`]) take the one-row lock before they read that file, as a
-//! conversion and its `--revert` take it: tried every 500 ms for
-//! [`super::LOCK_WITHIN`], and refused with nothing changed past it. They
-//! hold it to their end.
+//! on [`ROOT_CONFIG`], whatever path names it) take the one-row lock before
+//! they read that file, as a conversion and its `--revert` take it: tried
+//! every 500 ms for [`super::LOCK_WITHIN`], and refused with nothing changed
+//! past it. They hold it to their end.
 //!
 //! A verb's write that takes an `[[orgs]]` enrollment away from the label a
 //! `rekey.json` entry names (the label removed, promoted, given to another
@@ -21,6 +21,10 @@
 //! | `refused` | `moot`, and a line | `moot`, and a line |
 //! | `done`, `moot` | as it is | as it is |
 //!
+//! A refusal under `enroll` or `re-enroll`, which use their enrollment token
+//! at the server before their write, says that nothing has changed on this
+//! device and that the next run needs a new token.
+//!
 //! A write that takes no enrollment reads no `rekey.json`. An absent one is
 //! not made; one that cannot be read refuses only a write that takes an
 //! enrollment.
@@ -33,12 +37,11 @@ use anyhow::Result;
 use crate::config::AgentConfig;
 
 use super::write::Gate;
-#[allow(unused_imports)]
-use super::{ONE_ROW_LOCK, RECORDS, REKEY_NAME, ROOT_CONFIG};
+use super::{ONE_ROW_LOCK, RECORDS, REKEY_NAME};
 use super::{RekeyEntry, RekeyRecord, RekeyState, WritePermit};
 
 /// `rekey.json`, as a root verb reads and replaces it.
-pub trait RekeyFile {
+pub trait RekeyFile: Send {
     /// Its bytes; `None` when it is not there.
     fn read(&mut self) -> Result<Option<Vec<u8>>>;
     /// Replaced in one step, made durable, under the verb's permit.
@@ -61,9 +64,27 @@ pub enum Kept {
 }
 
 impl RootVerb {
-    /// `verb`'s take: on a Mac, as root, on root's file; elsewhere no lock
-    /// and no records, the verb as before P3b.
+    /// `verb`'s take: on a Mac, as root, on root's file, whatever path names
+    /// it (`names_root_config`); elsewhere no lock and no records, the verb as
+    /// before P3b.
     pub fn take(config_path: &Path, verb: &str, is_root: bool) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        if is_root && names_root_config(config_path, Path::new(super::ROOT_CONFIG)) {
+            // The switch is read here, once a verb, as the daemon reads it
+            // once a run: at `0` the verb takes no lock and marks nothing.
+            let gate = Gate::new(
+                true,
+                || tunnel_core::env::flag(super::write::SWITCH, true),
+                std::sync::Arc::new(super::OneRowFlock),
+            );
+            return Self::take_with(
+                &gate,
+                Box::new(super::RootRekey),
+                verb,
+                super::LOCK_WITHIN,
+                super::POLL,
+            );
+        }
         let _ = (config_path, is_root);
         Ok(Self::off(verb))
     }
@@ -84,8 +105,21 @@ impl RootVerb {
         within: Duration,
         every: Duration,
     ) -> Result<Self> {
-        let _ = (gate, rekey, within, every);
-        Ok(Self::off(verb))
+        if !gate.is_on() {
+            return Ok(Self::off(verb));
+        }
+        let Ok(permit) = gate.take_within_blocking(within, every) else {
+            anyhow::bail!(
+                "{verb}: {ONE_ROW_LOCK} is held by a `roomlerd one-row` run or its `--revert`, \
+                 by another root `roomlerd` verb, or by a write of root's daemon; waited {} for \
+                 it. Nothing has changed: run this again once it is free",
+                said_duration(within)
+            );
+        };
+        Ok(Self {
+            verb: verb.to_string(),
+            held: Some((permit, rekey)),
+        })
     }
 
     /// The verb's one write of root's file: `read` is the file as the verb
@@ -98,9 +132,66 @@ impl RootVerb {
         written: &AgentConfig,
         save: impl FnOnce(&AgentConfig) -> Result<()>,
     ) -> Result<Vec<String>> {
-        let _ = (&self.verb, &self.held, read);
+        let verb = self.verb.as_str();
+        let Some((permit, rekey)) = self.held.as_mut() else {
+            save(written)?;
+            return Ok(Vec::new());
+        };
+        // A write that takes no enrollment away from its label reads nothing.
+        let Some(read) = read.filter(|read| takes_an_enrollment(read, written)) else {
+            save(written)?;
+            return Ok(Vec::new());
+        };
+        let bytes = match rekey.read() {
+            Ok(Some(bytes)) => bytes,
+            // An absent `rekey.json` is not made.
+            Ok(None) => {
+                save(written)?;
+                return Ok(Vec::new());
+            }
+            Err(e) => anyhow::bail!(
+                "{verb}: this write takes an enrollment away from its label, and \
+                 {RECORDS}/{REKEY_NAME}, which may name that label, could not be read ({e:#}). \
+                 Nothing has changed"
+            ),
+        };
+        let record = super::rekey_of(&bytes).map_err(|e| {
+            anyhow::anyhow!("{verb}: this write takes an enrollment away from its label, and {e:#}")
+        })?;
+        let stamp = super::written_by();
+        let marks = marks(&record, read, written, &stamp, verb).map_err(anyhow::Error::msg)?;
+        // Root's file first: a stop between the two leaves an entry that
+        // names an enrollment root's file holds nowhere, which holds nothing
+        // back (`rekey_in_flight`) and which the look closes.
         save(written)?;
-        Ok(Vec::new())
+        let mut lines = marks.lines;
+        if let Some(next) = marks.record {
+            let replaced = super::json(&next).and_then(|bytes| rekey.replace(permit, &bytes));
+            if let Err(e) = replaced {
+                let labels: Vec<String> = next
+                    .entries
+                    .iter()
+                    .zip(&record.entries)
+                    .filter(|(now, before)| now != before)
+                    .map(|(now, _)| format!("`{}`", now.label))
+                    .collect();
+                lines.push(format!(
+                    "{verb}: root's config is written, and {RECORDS}/{REKEY_NAME} could not be \
+                     ({e:#}): its entry for {} still says what it said before",
+                    labels.join(", ")
+                ));
+            }
+        }
+        Ok(lines)
+    }
+}
+
+/// A wait's bound as a line says it.
+fn said_duration(d: Duration) -> String {
+    if d >= Duration::from_secs(1) && d.subsec_millis() == 0 {
+        format!("{} s", d.as_secs())
+    } else {
+        format!("{} ms", d.as_millis())
     }
 }
 
@@ -143,9 +234,28 @@ pub fn holds_enrollment(cfg: &AgentConfig, e: &RekeyEntry) -> Option<Kept> {
 /// followed); or, while neither is made yet, a file of `root`'s name in the
 /// folder that `root`'s folder resolves to. On a Mac `/etc` is a link to
 /// `/private/etc`, so `/private/etc/roomler/config.toml` names root's file.
-#[cfg(all(test, unix))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn names_root_config(path: &Path, root: &Path) -> bool {
-    path == root
+    use std::io::ErrorKind::NotFound;
+    use std::os::unix::fs::MetadataExt;
+    if path == root {
+        return true;
+    }
+    match (std::fs::metadata(path), std::fs::metadata(root)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        // Neither is made yet: the same name, in the same folder once each
+        // folder's links and `..` are resolved.
+        (Err(a), Err(b)) if a.kind() == NotFound && b.kind() == NotFound => {
+            let folder = |p: &Path| match p.parent() {
+                Some(d) if !d.as_os_str().is_empty() => std::fs::canonicalize(d).ok(),
+                _ => std::fs::canonicalize(".").ok(),
+            };
+            path.file_name().is_some()
+                && path.file_name() == root.file_name()
+                && folder(path).is_some_and(|f| Some(f) == folder(root))
+        }
+        _ => false,
+    }
 }
 
 /// Whether a write from `read` to `written` takes any `[[orgs]]` enrollment
@@ -161,6 +271,20 @@ pub fn takes_an_enrollment(read: &AgentConfig, written: &AgentConfig) -> bool {
     })
 }
 
+/// What a refused write of `verb` says it left as it was. `enroll` and
+/// `re-enroll` use their enrollment token at the server before their write:
+/// for them nothing has changed on this device, and the next run needs a new
+/// token. The verbs are matched by their whole name.
+fn left_as_it_was(verb: &str) -> &'static str {
+    match verb {
+        "enroll" | "re-enroll" => {
+            "Nothing has changed on this device, and the enrollment token is used: the next run \
+             needs a new one"
+        }
+        _ => "Nothing has changed",
+    }
+}
+
 /// The marks of `verb`'s write from `read` to `written`, each changed entry
 /// stamped with `stamp` (the release, the time); `Err` is the refusal's line.
 pub fn marks(
@@ -170,11 +294,65 @@ pub fn marks(
     stamp: &(String, String),
     verb: &str,
 ) -> std::result::Result<Marks, String> {
-    let _ = (record, read, written, stamp, verb);
-    let _ = holds_under_its_label;
+    let mut next = record.clone();
+    let mut lines = Vec::new();
+    let mut changed = false;
+    for e in next.entries.iter_mut() {
+        let taken = holds_under_its_label(read, e) && !holds_under_its_label(written, e);
+        if !taken {
+            continue;
+        }
+        let kept = holds_enrollment(written, e);
+        match e.state {
+            RekeyState::Done | RekeyState::Moot => continue,
+            RekeyState::Requested => {
+                if kept.is_some() {
+                    // Kept, the enrollment lives on where no loop of its label
+                    // sends the key again: a committed rotation would leave it
+                    // a token the server refuses.
+                    return Err(format!(
+                        "{verb} is refused for now: the re-key of `{label}` is in flight, and \
+                         this write keeps its enrollment on this device but not under `{label}`, \
+                         where the re-key finishes. Run it again once `roomler status` reads \
+                         `current` for `{label}`. {unchanged}",
+                        label = e.label,
+                        unchanged = left_as_it_was(verb),
+                    ));
+                }
+                lines.push(format!(
+                    "{verb}: the re-key of `{}` was in flight; it ends with that enrollment's \
+                     removal from this device",
+                    e.label
+                ));
+            }
+            RekeyState::Pending => match kept {
+                None => {}
+                Some(Kept::Primary) => lines.push(format!(
+                    "{verb}: the re-key of `{}` was not asked, and as the primary it is not \
+                     asked: its credentials stay as the conversion moved them",
+                    e.label
+                )),
+                Some(Kept::Label(under)) => lines.push(format!(
+                    "{verb}: the re-key of `{}` was not asked, and under `{under}` it is not \
+                     asked: its credentials stay as the conversion moved them",
+                    e.label
+                )),
+            },
+            RekeyState::Refused => lines.push(format!(
+                "{verb}: the server had refused the re-key of `{}`, as `roomler status` said; \
+                 its record is closed",
+                e.label
+            )),
+        }
+        e.state = RekeyState::Moot;
+        e.rotation_key = None;
+        e.release = stamp.0.clone();
+        e.at = stamp.1.clone();
+        changed = true;
+    }
     Ok(Marks {
-        record: None,
-        lines: Vec::new(),
+        record: changed.then_some(next),
+        lines,
     })
 }
 

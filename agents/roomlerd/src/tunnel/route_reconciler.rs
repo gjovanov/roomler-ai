@@ -767,6 +767,8 @@ impl RouteReconciler {
     /// it, so the route's flow exists (or its create failure is recorded).
     pub async fn add(&self, mut route: RouteDescriptor) -> Result<RouteDescriptor, String> {
         validate_shape(&route)?;
+        // FR-155 P3b — the one-row lock before anything changes.
+        let permit = self.take_for("the route was not added").await?;
 
         let (effective, revision) = {
             let mut declared = self.inner.declared.lock().unwrap();
@@ -801,7 +803,9 @@ impl RouteReconciler {
             (declared.routes.clone(), revision)
         };
 
-        if let Err(e) = self.persist(&effective).await {
+        let persisted = self.persist(&effective, &permit).await;
+        drop(permit);
+        if let Err(e) = persisted {
             // Roll the in-memory add back so memory matches disk. A pass may
             // have built the route's flow meanwhile; the next one stops it.
             {
@@ -836,6 +840,8 @@ impl RouteReconciler {
             return Err("a route update needs the id of the route to replace".to_string());
         }
         validate_shape(&route)?;
+        // FR-155 P3b — the one-row lock before anything changes.
+        let permit = self.take_for("the route was not updated").await?;
 
         // Swap the descriptor in memory (remembering the old one), then
         // persist; on a failed save put the old one back so memory matches
@@ -864,7 +870,9 @@ impl RouteReconciler {
             let revision = declared.bump(&route.id);
             (previous, declared.routes.clone(), revision)
         };
-        if let Err(e) = self.persist(&snapshot).await {
+        let persisted = self.persist(&snapshot, &permit).await;
+        drop(permit);
+        if let Err(e) = persisted {
             {
                 let mut declared = self.inner.declared.lock().unwrap();
                 if let Some(slot) = declared.routes.iter_mut().find(|r| r.id == route.id) {
@@ -889,22 +897,32 @@ impl RouteReconciler {
     /// answers after (#1035) stops the route's flow, and any flow the map had
     /// lost for it. `Ok(false)` when the id was unknown.
     pub async fn remove(&self, id: &str) -> Result<bool, String> {
-        let (found, snapshot, revision) = {
+        // FR-155 P3b — the one-row lock before anything changes.
+        let permit = self.take_for("the route was not removed").await?;
+        let (removed, snapshot, revision) = {
             let mut declared = self.inner.declared.lock().unwrap();
-            let before = declared.routes.len();
-            declared.routes.retain(|r| r.id != id);
-            let found = declared.routes.len() != before;
-            let revision = if found {
-                declared.forget(id)
-            } else {
-                declared.revision
+            let Some(at) = declared.routes.iter().position(|r| r.id == id) else {
+                return Ok(false);
             };
-            (found, declared.routes.clone(), revision)
+            let removed = declared.routes.remove(at);
+            let revision = declared.forget(id);
+            ((at, removed), declared.routes.clone(), revision)
         };
-        if !found {
-            return Ok(false);
+        let persisted = self.persist(&snapshot, &permit).await;
+        drop(permit);
+        if let Err(e) = persisted {
+            // FR-155 P3b — put it back where it was, so memory matches disk;
+            // its new generation has the next pass build its flow again.
+            {
+                let (at, route) = removed;
+                let mut declared = self.inner.declared.lock().unwrap();
+                let at = at.min(declared.routes.len());
+                declared.routes.insert(at, route);
+                declared.bump(id);
+            }
+            self.inner.kick.notify_one();
+            return Err(e);
         }
-        self.persist(&snapshot).await?;
         self.inner.kick.notify_one();
         self.await_applied(revision).await;
         info!(route = %id, "route removed");
@@ -918,11 +936,20 @@ impl RouteReconciler {
     /// an older generation wrote), and an enable of a route that is already
     /// live keeps its flow. The verb answers after the pass that applies it.
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<bool, String> {
-        let (snapshot, revision) = {
+        // FR-155 P3b — the one-row lock before anything changes.
+        let permit = self
+            .take_for(if enabled {
+                "the route was not enabled"
+            } else {
+                "the route was not disabled"
+            })
+            .await?;
+        let (was, snapshot, revision) = {
             let mut declared = self.inner.declared.lock().unwrap();
             let Some(r) = declared.routes.iter_mut().find(|r| r.id == id) else {
                 return Ok(false);
             };
+            let was = r.enabled;
             r.enabled = enabled;
             // NB a re-enable that now clashes on `local` with another
             // enabled route isn't rejected here — the reconcile pass
@@ -930,9 +957,22 @@ impl RouteReconciler {
             // route loses the bind, which is honest about the runtime
             // reality (the add-time check prevents the common case).
             let revision = declared.bump(id);
-            (declared.routes.clone(), revision)
+            (was, declared.routes.clone(), revision)
         };
-        self.persist(&snapshot).await?;
+        let persisted = self.persist(&snapshot, &permit).await;
+        drop(permit);
+        if let Err(e) = persisted {
+            // FR-155 P3b — as it was, so memory matches disk.
+            {
+                let mut declared = self.inner.declared.lock().unwrap();
+                if let Some(r) = declared.routes.iter_mut().find(|r| r.id == id) {
+                    r.enabled = was;
+                }
+                declared.bump(id);
+            }
+            self.inner.kick.notify_one();
+            return Err(e);
+        }
         self.inner.kick.notify_one();
         self.await_applied(revision).await;
         info!(route = %id, enabled, "route enabled-state changed");
@@ -964,10 +1004,26 @@ impl RouteReconciler {
         }
     }
 
+    /// FR-155 P3b — a route verb's take of the one-row lock: waited for
+    /// [`crate::one_row::write::INTERACTIVE_WITHIN`], then refused with a line
+    /// that starts with `not_done` and says nothing has changed.
+    async fn take_for(&self, not_done: &str) -> Result<crate::one_row::WritePermit, String> {
+        use crate::one_row::write::{INTERACTIVE_EVERY, INTERACTIVE_WITHIN, refused_line};
+        let gate = self.inner.write_gate.get().cloned().unwrap_or_default();
+        gate.take_within(INTERACTIVE_WITHIN, INTERACTIVE_EVERY, None)
+            .await
+            .map_err(|_| refused_line(not_done))
+    }
+
     /// Persist `routes` as the config's `tunnel_routes` under the
     /// daemon-wide write lock (reload-modify-save so concurrent writers'
-    /// OTHER fields are preserved).
-    async fn persist(&self, routes: &[RouteDescriptor]) -> Result<(), String> {
+    /// OTHER fields are preserved), inside the verb's hold of the one-row
+    /// lock (`_permit`).
+    async fn persist(
+        &self,
+        routes: &[RouteDescriptor],
+        _permit: &crate::one_row::WritePermit,
+    ) -> Result<(), String> {
         let _guard = self.inner.cfg_lock.lock().await;
         let mut cfg = crate::config::load(&self.inner.config_path)
             .map_err(|e| format!("could not reload config to persist routes: {e:#}"))?;

@@ -560,7 +560,8 @@ impl RecordingManager {
 
     /// The configured folder, if any (read fresh — `record_dir` is live).
     fn configured_dir(&self) -> Option<PathBuf> {
-        roomler_node_core::config::load(&self.config_path)
+        // FR-155 P3b — a read writes nothing.
+        roomler_node_core::config::load_without_writing(&self.config_path)
             .ok()
             .and_then(|c| c.record_dir)
             .map(PathBuf::from)

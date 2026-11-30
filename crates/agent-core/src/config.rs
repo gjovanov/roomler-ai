@@ -5375,7 +5375,29 @@ pub fn load_without_restore(path: &PathBuf) -> Result<AgentConfig> {
 /// run holds the one-row lock) or need not write (a read): the next writer,
 /// which holds the right to write, restores the file.
 pub fn load_without_writing(path: &PathBuf) -> Result<AgentConfig> {
-    load(path)
+    let err = match try_load(path) {
+        Ok(cfg) => {
+            note_unknown_keys(path);
+            return Ok(cfg);
+        }
+        Err(e) => e,
+    };
+    let prev = prev_path(path);
+    match load_copy(path, &prev, &err) {
+        Ok((mut cfg, _)) => {
+            tracing::warn!(
+                path = %path.display(),
+                read_from = %prev.display(),
+                error = %format!("{err:#}"),
+                "config unreadable or missing: read from the previous good copy, and nothing \
+                 written; the next save puts the file back"
+            );
+            // #4157 — the copy's run marks say nothing of how its run ended.
+            clear_run_marks(&mut cfg);
+            Ok(cfg)
+        }
+        Err(_) => Err(err),
+    }
 }
 
 /// #4176 — what the machine config under `tree`, which is not there, can be
