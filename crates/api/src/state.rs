@@ -337,10 +337,16 @@ impl AppState {
             agent_socket: roomler_core::AgentSocketRegistry::default(),
             // FR-162 P1 — a device's waiting socket hears its end and closes,
             // so the level runs as high as the setting asks, `act` included.
+            // P2 — this build counts a person's seats and ends none, whatever
+            // the setting asks. A seat that carries a call or a
+            // remote-control session is never the one ended at the ceiling,
+            // and the marks that say so are set by the modules that own
+            // them: a ceiling is acted on only by a build that sets them.
             socket_budget: roomler_core::ws::budget::SocketBudget::from_setting(
                 &settings.ws.socket_budget,
                 roomler_core::ws::budget::Level::Act,
-            ),
+            )
+            .persons_at_most(roomler_core::ws::budget::Level::Shadow),
             // FR-115 — plans bind only where they are sold (`saas` compiled
             // in and switched on); self-hosting stays free and unlimited.
             plans_sold: cfg!(feature = "saas") && settings.modules.saas,

@@ -1677,6 +1677,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// FR-155 M16 — what P3 rests on: a key order on an `[[orgs]]` entry whose
+    /// overlay is off, with the secret handed in, bumps that entry's epoch by
+    /// one and saves it, the overlay still off, and leaves every other
+    /// identity as it was.
+    #[tokio::test]
+    async fn a_key_order_changes_an_overlay_off_orgs_entry() {
+        let dir = std::env::temp_dir().join(format!("fr155-m16-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.overlay_wg_secret_key = Some("PRIMARY-KEY".into());
+        cfg.overlay_wg_key_epoch = 2;
+        for (label, epoch) in [("moved", 6), ("other", 3)] {
+            cfg.orgs.push(crate::config::OrgEntry {
+                label: label.into(),
+                server_url: cfg.server_url.clone(),
+                ws_url: None,
+                agent_token: format!("tok-{label}"),
+                agent_id: format!("aid-{label}"),
+                tenant_id: format!("tid-{label}"),
+                enabled: true,
+                overlay_mode: crate::config::OrgOverlayMode::Off,
+                overlay_wg_secret_key: Some(format!("{label}-KEY")),
+                overlay_wg_key_epoch: epoch,
+                overlay_advertised_routes: Vec::new(),
+                overlay_exit_node_enabled: false,
+                advertise_routes: Vec::new(),
+                netstack_socks_port: None,
+            });
+        }
+        assert!(
+            !cfg.for_org(&cfg.orgs[0]).overlay_enabled,
+            "the entry's overlay is off"
+        );
+        crate::config::save(&path, &cfg).unwrap();
+        let svc = RemoteConfigServices::new(
+            path.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            true,
+        );
+
+        let epoch = svc
+            .rotate_overlay_key(false, "tid-moved", "moved-NEW".into())
+            .await
+            .unwrap();
+        assert_eq!(epoch, 7, "the epoch + 1");
+        let back = crate::config::load(&path).unwrap();
+        let entry = |tenant: &str| {
+            back.orgs
+                .iter()
+                .find(|o| o.tenant_id == tenant)
+                .unwrap()
+                .clone()
+        };
+        let moved = entry("tid-moved");
+        assert_eq!(moved.overlay_wg_secret_key.as_deref(), Some("moved-NEW"));
+        assert_eq!(moved.overlay_wg_key_epoch, 7, "saved");
+        assert_eq!(moved.overlay_mode, crate::config::OrgOverlayMode::Off);
+        let other = entry("tid-other");
+        assert_eq!(other.overlay_wg_secret_key.as_deref(), Some("other-KEY"));
+        assert_eq!(other.overlay_wg_key_epoch, 3);
+        assert_eq!(back.overlay_wg_secret_key.as_deref(), Some("PRIMARY-KEY"));
+        assert_eq!(back.overlay_wg_key_epoch, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_live_flag_is_what_the_gate_reads() {
         assert!(!svc(false).exec_enabled());
