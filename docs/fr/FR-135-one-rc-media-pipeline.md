@@ -1412,7 +1412,7 @@ R6, B2, B3 and A4 carry the switch and proof their own specs give them: FR-70's 
 
 | Phase | Arms and sessions read before the flip | A worker's canary: guests, neo16 in an agreed window | macOS: the operator or an OK | QSV corporate laptop: a person; `agent_logs`, no exec | Office desktops: a person with the owner's agreement, else by release, last |
 |---|---|---|---|---|---|
-| R4a | DXGI CPU under SYSTEM, GDI at a lock edge, WGC, scrap, X11, DRM, portal, mutter. Attended, locked, SYSTEM, nobody signed in | every arm off macOS | untouched: its wake is R12's | a person | by release, last |
+| R4a | DXGI CPU under SYSTEM, GDI at a lock edge, WGC, scrap, X11, DRM, portal, mutter. Attended, locked, SYSTEM, nobody signed in | every arm off macOS, a Linux Wayland host only on 0.4.241 or later ([#4570](https://github.com/gjovanov/roomler-ai/issues/4570)) | untouched: its wake is R12's | a person | by release, last |
 | R4b | As R4a, CPU form only | every arm off macOS | needed for the stage on Quartz | a person | by release, last |
 | R5 | DXGI GPU per cell, Intel by S13, an NVIDIA-driven panel. Attended, locked, SYSTEM | none today: no worker holds an Intel host or an NVIDIA-driven panel | untouched | a person, after `gpu-shared` | only after D16 |
 | R7 | Direct, TURN UDP, TURN TCP, DERP, overlay direct, two viewers | all, by forced path | needed | `agent_logs` | by release, last |
