@@ -165,7 +165,7 @@ fn rc_overlay_auto_wire(
 /// it" is several events with different fixes: a second install displacing
 /// the first, an idle nudge re-hashing through the LB, an overlay renumber, a
 /// pod going down, a token rotation (FR-155) ending an earlier generation, a
-/// device's removal ending its connection (#4670).
+/// device's removal ending its connection (#4670), or its quarantine (#4704).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CancelReason {
@@ -185,6 +185,9 @@ pub enum CancelReason {
     /// #4670 — the device was removed, and [`REMOVED_CLOSE_WITHIN`] passed
     /// since its kick ([`Hub::kick_removed_agent`]).
     Removed = 6,
+    /// #4704 — the device's row read quarantined in its pod's round, and
+    /// [`REMOVED_CLOSE_WITHIN`] passed since ([`Hub::end_for_its_row`]).
+    Quarantined = 7,
 }
 
 impl CancelReason {
@@ -197,19 +200,16 @@ impl CancelReason {
             CancelReason::Shutdown => "shutdown",
             CancelReason::Rotated => "rotated",
             CancelReason::Removed => "removed",
+            CancelReason::Quarantined => "quarantined",
         }
     }
 
+    /// The reason a trigger recorded, read back from the value it stored
+    /// ([`AgentCancel::set_reason`]): the reason of [`Self::ALL`] with that
+    /// discriminant, or `None` for 0, the value before any trigger records
+    /// one.
     fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            1 => Some(CancelReason::Replaced),
-            2 => Some(CancelReason::IdleNudge),
-            3 => Some(CancelReason::Renumber),
-            4 => Some(CancelReason::Shutdown),
-            5 => Some(CancelReason::Rotated),
-            6 => Some(CancelReason::Removed),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|reason| *reason as u8 == v)
     }
 }
 
@@ -228,8 +228,8 @@ impl CancelReason {
 pub struct AgentCancel {
     notify: Notify,
     reason: AtomicU8,
-    /// Set by [`Hub::kick_removed_agent`]; the connection's
-    /// [`roomler_core::AgentCtx::server_ended`].
+    /// Set by [`Hub::kick_removed_agent`] and [`Hub::end_for_its_row`]; the
+    /// connection's [`roomler_core::AgentCtx::server_ended`].
     server_ended: roomler_core::ServerEnded,
 }
 
@@ -1358,26 +1358,26 @@ impl Hub {
         info!("agent {} offline (removed)", agent_id);
         // Before anything else reaches the connection: what its arms send
         // from here on, and its teardown, carry an end the server decided.
-        entry.cancel.server_ended.set();
-        self.end_agent_sessions(agent_id);
-        // The bound starts here, and the goodbye below is queued in this same
-        // call. `notify_one` latches a permit for a loop that is mid-dispatch;
-        // on a connection that already ended, nobody reads it.
-        let cancel = entry.cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(REMOVED_CLOSE_WITHIN).await;
-            cancel.set_reason(CancelReason::Removed);
-            cancel.notify_one();
-        });
+        // Then the device's sessions end, and the bound starts: once
+        // `REMOVED_CLOSE_WITHIN` has passed, the connection's cancel fires
+        // with `CancelReason::Removed`. The goodbye below is queued in this
+        // same call. `notify_one` latches a permit for a loop that is
+        // mid-dispatch; on a connection that already ended, nobody reads it.
+        // #4704 — a pod's round shares the step ([`Self::end_for_its_row`]):
+        // it takes its entry by the connection's channel, and ends it with
+        // the reason the device's row reads. The kick takes the entry by the
+        // device's id alone, as `unregister_agent` with no tx identity does:
+        // the removal is the device's, whichever connection it holds.
+        self.end_within_the_bound(agent_id, &entry, CancelReason::Removed);
         if !goodbye {
             return KickOutcome::NotTold;
         }
+        // #4704 — the text is the one a pod's round queues too, on the
+        // connection of a device whose row reads removed, or that two of its
+        // reads in a row do not return ([`REMOVED_GOODBYE`]).
         let msg = ServerMsg::Goodbye {
             reason: AgentCloseReason::AgentDeleted,
-            message: "This device was removed from its organization. Re-enrol it with a \
-                      fresh enrollment token from the admin UI \
-                      (`roomlerd re-enroll --token <jwt>`)."
-                .into(),
+            message: REMOVED_GOODBYE.into(),
         };
         match entry.tx.try_send(msg) {
             Ok(()) => KickOutcome::Told,
@@ -3944,6 +3944,28 @@ impl ExecWaiters {
             None => ExecDelivery::Unknown,
         }
     }
+}
+
+// #4704 — a pod's round over the rows of the device sockets it holds: the
+// entries it reads, and the end of one whose row reads removed or
+// quarantined, or that two of its reads in a row do not return. At the end of
+// the file so no anchor above moves.
+mod row_check;
+pub use row_check::{HeldEntry, REMOVED_GOODBYE, removed_goodbye};
+
+impl CancelReason {
+    /// #4704 — every reason, in the order of its discriminant: what
+    /// [`Self::from_u8`] reads back. At the end of the file so no anchor above
+    /// moves.
+    const ALL: [CancelReason; 7] = [
+        CancelReason::Replaced,
+        CancelReason::IdleNudge,
+        CancelReason::Renumber,
+        CancelReason::Shutdown,
+        CancelReason::Rotated,
+        CancelReason::Removed,
+        CancelReason::Quarantined,
+    ];
 }
 
 // ────────────────────────────────────────────────────────────────────────────
