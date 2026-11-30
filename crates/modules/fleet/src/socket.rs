@@ -1275,7 +1275,7 @@ async fn teardown(t: Teardown<'_>, end: SocketEnd) {
         if let Some(pump) = pump {
             let _ = pump.await;
         }
-        drop(sender);
+        close_queue(sender, &end);
         if tokio::time::timeout(WRITER_ENDS_WITHIN, &mut writer)
             .await
             .is_err()
@@ -1300,7 +1300,7 @@ async fn teardown(t: Teardown<'_>, end: SocketEnd) {
         match state.agents.mark_offline_if_conn(agent_id, conn_id).await {
             Ok(true) => {}
             Ok(false) => {
-                debug!(%agent_id, "agent offline write skipped: a newer hello holds the row")
+                debug!(%agent_id, "agent offline write skipped: a newer hello, or a refused row")
             }
             Err(e) => warn!(%agent_id, %e, "agent mark_offline_if_conn failed"),
         }
@@ -1653,7 +1653,7 @@ async fn registration_row(
     {
         warn!(
             %agent_id, %e, at = "registration",
-            "agent row unreadable after the admit: admitted, as at the upgrade"
+            "agent row unreadable after the admit: admitted, as the rotation's read does"
         );
     }
     row_verdict(read.map(|row| crate::auth_agent::refusal_reason(&row)))
@@ -1662,7 +1662,7 @@ async fn registration_row(
 /// The typed goodbye a device whose row the server refuses is answered with,
 /// at the upgrade and at the registration (#4685): `rc:goodbye AgentDeleted`,
 /// which its daemon stops on (exit 7).
-fn refused_goodbye() -> ServerMsg {
+pub(crate) fn refused_goodbye() -> ServerMsg {
     ServerMsg::Goodbye {
         reason: roomler_ai_remote_control::signaling::AgentCloseReason::AgentDeleted,
         message: "This device's server-side row was deleted (or quarantined). \
@@ -2209,6 +2209,21 @@ impl ResultLines {
         }
         self.said_at = Some(now);
         Some(std::mem::take(&mut self.unsaid))
+    }
+}
+
+/// #4704 — the teardown's last frame on the writer's queue, then the queue
+/// closes: a connection that a pod's round ended for its quarantined row
+/// closes with the upgrade's close frame (4003 `agent_deleted`), behind the
+/// upgrade's goodbye the round queued. Any other end closes the queue with
+/// nothing more. Matched by the variant, never by a label. At the end of the
+/// file so no anchor above moves.
+fn close_queue(sender: WsSender, end: &SocketEnd) {
+    if matches!(
+        end,
+        SocketEnd::Cancelled(Some(crate::hub::CancelReason::Quarantined))
+    ) {
+        let _ = sender.send(refused_close());
     }
 }
 

@@ -1213,6 +1213,15 @@ pub struct RcSettings {
     /// integration tests set it to change the row during the pause.
     #[serde(skip)]
     pub registration_row_check_pause: Option<std::time::Duration>,
+    /// #4704 — each pod's round, once a period of `presence_sweep_secs`,
+    /// reads the rows of the device control sockets it holds, whatever the
+    /// token rotation says, and ends a socket whose row is removed or
+    /// quarantined, or that two rounds in a row do not read. Default
+    /// **true**. `false` is the kill switch: the round is the token
+    /// rotation's alone, runs only while the rotation is on, and reads only
+    /// live rows. Env: `ROOMLER__RC__ROW_LIVENESS_CHECK`.
+    #[serde(default = "default_true")]
+    pub row_liveness_check: bool,
 }
 
 fn default_agent_token_ttl_secs() -> u64 {
@@ -1259,6 +1268,7 @@ impl Default for RcSettings {
             user_socket_send_deadline: None,
             agent_socket_send_deadline: None,
             registration_row_check_pause: None,
+            row_liveness_check: true,
         }
     }
 }
@@ -1826,6 +1836,7 @@ impl Settings {
             .set_default("rc.gui_worker_read", false)?
             .set_default("rc.tunnel_instance_id", true)?
             .set_default("rc.control_ws_handover", "shadow")?
+            .set_default("rc.row_liveness_check", true)?
             .set_default("s3.enabled", false)?
             .set_default("s3.endpoint", "http://localhost:9000")?
             .set_default("s3.access_key", "minioadmin")?
