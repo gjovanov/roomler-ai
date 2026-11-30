@@ -48,8 +48,10 @@
 //!   call is tied to the connection that joined it, and its page may be
 //!   taking that call over on the new socket. The budget ends a replaced
 //!   socket only once [`REPLACED_FOR`] has passed, or when its seat keeps
-//!   [`REPLACED_KEPT`] and the page replaces one more, and never while a
-//!   call or a session runs on it ([`Mark`]).
+//!   [`REPLACED_KEPT`] and the page replaces one more. Its time does not end
+//!   it while a call or a session runs on it ([`Mark`]), and the count takes
+//!   one that carries one only when each of them does: a seat keeps no more
+//!   than [`REPLACED_KEPT`], whatever runs on them.
 //! - **The number is a ceiling of seats.** One page more is let in, and the
 //!   seat open longest that carries no call and no session ([`Mark`]) is the
 //!   one ended, with its page told ([`Ended::Told`]).
@@ -164,7 +166,8 @@ impl Policy {
 
 /// How many sockets a page's seat keeps beside its newest one. A page that
 /// replaces one more has the oldest of them that carries no call and no
-/// session ended, and none when each carries one.
+/// session ended, and the oldest of them all when each carries one: a seat
+/// keeps no more than this, whatever runs on its sockets.
 ///
 /// Past what a page does in the time a call's join needs. A join that went
 /// into a dead socket is made again about 18 s later (10 s for its answer,
@@ -447,8 +450,9 @@ struct SeatTally {
     /// Replaced sockets still held when [`REPLACED_FOR`] had passed, each
     /// once no call and no session ran on it.
     replaced_late: u64,
-    /// Replaced sockets that were the oldest of more than [`REPLACED_KEPT`]
-    /// with no call and no session on them.
+    /// Replaced sockets a seat held beyond [`REPLACED_KEPT`]: for each one
+    /// over, the oldest with no call and no session on it, and the oldest of
+    /// them all when each carried one.
     replaced_over: u64,
     /// Newest pages told, with every seat carrying a call or a session.
     newest_told: u64,
@@ -812,8 +816,10 @@ impl SocketBudget {
                 // The oldest of more than the seat keeps that carries no call
                 // and no session: a page that has dialed again has its call on
                 // an older socket until it takes it over. When each carries
-                // one, none ends. One turn takes one socket out of the count,
-                // so the turns are bounded.
+                // one, the oldest of them all: a seat keeps no more than
+                // `REPLACED_KEPT` whatever runs on them, so what one person
+                // holds here has a bound for any page. One turn takes one
+                // socket out of the count, so the turns are bounded.
                 let kept = |s: &Slot| of_page(s) && !s.marked && s.replaced.is_some();
                 for _ in 0..slots.len() {
                     if slots.iter().filter(|s| kept(s)).count() <= REPLACED_KEPT {
@@ -821,8 +827,8 @@ impl SocketBudget {
                     }
                     let Some(oldest) = slots
                         .iter_mut()
-                        .filter(|s| kept(s) && s.marks == 0)
-                        .min_by_key(|s| (s.replaced, s.id))
+                        .filter(|s| kept(s))
+                        .min_by_key(|s| (s.marks > 0, s.replaced, s.id))
                     else {
                         break;
                     };
@@ -1136,8 +1142,9 @@ pub struct SeatGauges {
     /// Replaced sockets still held when [`REPLACED_FOR`] had passed, each
     /// once no call and no session ran on it.
     pub replaced_late_total: u64,
-    /// Replaced sockets that were the oldest of more than [`REPLACED_KEPT`]
-    /// with no call and no session on them.
+    /// Replaced sockets a seat held beyond [`REPLACED_KEPT`]: for each one
+    /// over, the oldest with no call and no session on it, and the oldest of
+    /// them all when each carried one.
     pub replaced_over_total: u64,
     /// Newest pages told, with every seat carrying a call or a session.
     pub newest_told_total: u64,
@@ -1433,9 +1440,10 @@ impl Permit {
 }
 
 /// A call or a session that runs on a person's connection. While it is held
-/// that connection's seat is never the one ended at the ceiling, and a
-/// socket its page replaced is not ended while it carries one. Its drop
-/// takes the mark off, and so does the socket's own end.
+/// that connection's seat is never the one ended at the ceiling. A socket
+/// its page replaced is not ended by its time while it carries one, and is
+/// the last its seat's count takes. Its drop takes the mark off, and so
+/// does the socket's own end.
 pub struct Mark {
     shared: Arc<Shared>,
     identity: ObjectId,
@@ -2248,8 +2256,58 @@ mod tests {
     }
 
     #[test]
-    fn over_what_a_seat_keeps_no_replaced_socket_ends_while_each_carries_a_call() {
+    fn over_what_a_seat_keeps_the_oldest_ends_when_each_replaced_socket_carries_a_call() {
         let budget = SocketBudget::new(Level::Act);
+        let who = who();
+        let mut held = Vec::new();
+        let mut calls = Vec::new();
+        // The newest and as many replaced ones as the seat keeps, each with
+        // a call on it.
+        for n in 0..=REPLACED_KEPT {
+            let socket = seat(&budget, who, Some("a"), Some(4));
+            let conn = format!("conn-{n}");
+            socket.connection(&conn);
+            let Marked::Carries(call) = budget.mark(who, &conn) else {
+                panic!("the connection is held here");
+            };
+            held.push(socket);
+            calls.push(call);
+        }
+        assert!(
+            ended(&held).iter().all(|ended| !ended),
+            "as many as the seat keeps"
+        );
+        assert_eq!(budget.seat_gauges().replaced_over_total, 0);
+        // One dial more. A seat keeps no more than it keeps, whatever runs on
+        // its sockets: the oldest goes, and it is the only one.
+        let newer = seat(&budget, who, Some("a"), Some(4));
+        let mut want = vec![false; REPLACED_KEPT + 1];
+        want[0] = true;
+        assert_eq!(ended(&held), want, "the oldest, when each carries a call");
+        assert_eq!(held[0].end(), Some(Ended::Dropped));
+        assert!(!newer.is_ended());
+        let seats = budget.seat_gauges();
+        assert_eq!(
+            (seats.replaced, seats.replaced_over_total),
+            (REPLACED_KEPT, 1)
+        );
+        // One call goes: at the page's next dial that socket is the one ended,
+        // ahead of every older one that carries a call.
+        drop(calls.remove(5));
+        let newest = seat(&budget, who, Some("a"), Some(4));
+        want[5] = true;
+        assert_eq!(ended(&held), want, "the one with no call on it");
+        assert!(!newer.is_ended() && !newest.is_ended());
+        let seats = budget.seat_gauges();
+        assert_eq!(
+            (seats.replaced, seats.replaced_over_total),
+            (REPLACED_KEPT, 2)
+        );
+    }
+
+    #[test]
+    fn at_shadow_a_seat_over_what_it_keeps_is_counted_and_no_socket_ends() {
+        let budget = SocketBudget::new(Level::Shadow);
         let who = who();
         let mut held = Vec::new();
         let mut calls = Vec::new();
@@ -2263,18 +2321,7 @@ mod tests {
             held.push(socket);
             calls.push(call);
         }
-        assert!(
-            ended(&held).iter().all(|ended| !ended),
-            "each replaced socket carries a call"
-        );
-        assert_eq!(budget.seat_gauges().replaced_over_total, 0);
-        // One call goes: at the page's next dial its socket is the one ended.
-        drop(calls.remove(5));
-        let newest = seat(&budget, who, Some("a"), Some(4));
-        let mut want = vec![false; REPLACED_KEPT + 2];
-        want[5] = true;
-        assert_eq!(ended(&held), want);
-        assert!(!newest.is_ended());
+        assert!(ended(&held).iter().all(|ended| !ended), "counting only");
         assert_eq!(budget.seat_gauges().replaced_over_total, 1);
     }
     #[test]

@@ -429,9 +429,11 @@ each item and its file, and the line numbers are in
   `crates/api/src/ws/handler.rs`). When every seat carries a mark the newest page is told and no seat ends. A dial
   that names no page is answered 429 at the ceiling, ahead of the upgrade.
 - **A replaced socket ends in two cases**, with nothing written to it: when 90 s have passed since it was replaced
-  (`REPLACED_FOR`), and as the oldest of its seat's replaced sockets when its page replaces one more than sixteen
-  (`REPLACED_KEPT`). Neither ends a socket that carries a mark, and neither counts it: its task asks again once the
-  mark has gone (`ReplacedLong`, `Permit::unmarked`).
+  (`REPLACED_FOR`), and when its page replaces one more than the sixteen its seat keeps (`REPLACED_KEPT`). Its time
+  does not end a socket that carries a mark, and does not count it: its task asks again once the mark has gone
+  (`ReplacedLong`, `Permit::unmarked`). The count takes the oldest that carries no mark, and the oldest of them all
+  when each carries one. So a seat keeps no more than sixteen replaced sockets whatever runs on them, and what one
+  person holds on a pod has a bound for any page.
 - **A seat that carries a call or a remote-control session carries a mark** (`SocketBudget::mark`, the same file).
   The mark is taken under the table's lock, where `Permit::working` decides for a device, and the answer is one of
   three. The connection carries the mark from there to the mark's drop. Or the table chose that connection to end
@@ -566,8 +568,9 @@ each item and its file, and the line numbers are in
   `act`, on one pod: a page that dials again is let in at any count, and no other page's socket ends. The socket it
   replaced shares its seat and is not counted again. The budget ends it only when 90 s have passed since it was
   replaced, or when its seat keeps sixteen replaced sockets and its page replaces one more. A seat with a call or a
-  session on a socket it replaced is not the one ended at the ceiling, and a replaced socket that carries one is not
-  ended by its time or by that count. One page more than the ceiling is let in, and
+  session on a socket it replaced is not the one ended at the ceiling. A replaced socket that carries one is not
+  ended by its time, and that count takes it only when each of its seat's replaced sockets carries one. One page
+  more than the ceiling is let in, and
   the seat that ends is the one open longest that carries no call and no remote-control session. Its page reads the
   line and the close code, and makes no dial by any of its paths until it comes into view again or its person presses
   the notice's button, so two pages do not end each other in turn. When every seat carries a call or a session the

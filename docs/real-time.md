@@ -1625,7 +1625,7 @@ kubectl get --raw "$D/0.log.<ts>" | sed -E 's/\x1b\[[0-9;]*m//g' | grep 'remote-
 ### The sockets an identity holds on a pod (FR-162)
 
 A pod keeps one table of the sockets it holds, by identity, for every socket role
-(`SocketBudget`, `crates/core/src/ws/budget.rs:537`). A socket takes its place in the
+(`SocketBudget`, `crates/core/src/ws/budget.rs:541`). A socket takes its place in the
 table as a **permit** in its upgrade function, and gives the place back when its task
 ends. [FR-162](fr/FR-162-socket-budget-per-identity.md) counts and records every role's
 sockets, and **the table refuses no socket.** How far it goes is its level
@@ -1637,9 +1637,9 @@ person `act` ends the idle seat open longest for one page more
 
 | Role | Its upgrade, and where the permit is taken | The identity | Let in | Carries work |
 |---|---|---|---|---|
-| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1965`, `:2065`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:609`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2257`) |
-| `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:146`, `:226`) | the signed-in user | at work, as its page's seat (`admit_person`, `crates/core/src/ws/budget.rs:744`) | from its first frame |
-| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:2864`, `:2920`) | the tunnel client | at work (`admit_working`, `crates/core/src/ws/budget.rs:620`) | from its first frame |
+| `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1965`, `:2065`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:613`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2257`) |
+| `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:146`, `:226`) | the signed-in user | at work, as its page's seat (`admit_person`, `crates/core/src/ws/budget.rs:748`) | from its first frame |
+| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:2864`, `:2920`) | the tunnel client | at work (`admit_working`, `crates/core/src/ws/budget.rs:624`) | from its first frame |
 | `relay` | `admit` (`crates/modules/network/src/derp.rs:327`, `:444`) | the device, as a role of its own | at work | from its first frame |
 
 ```mermaid
@@ -1664,11 +1664,11 @@ stateDiagram-v2
   names the permit (`let _permit = permit;`), because a capture the body never names is
   not moved in at all.
 - **Dropping the permit is the one way out of the table** (`impl Drop for Permit`,
-  `crates/core/src/ws/budget.rs:1539`), so every end of a socket's task gives the place
+  `crates/core/src/ws/budget.rs:1547`), so every end of a socket's task gives the place
   back, and none has a line of its own to forget.
 - **A device's socket stops waiting when its hello is read** (`hello_under_budget`,
   `crates/modules/fleet/src/socket.rs:2257`, over `Permit::working`,
-  `crates/core/src/ws/budget.rs:1266`). From there the table never chooses it. The step
+  `crates/core/src/ws/budget.rs:1273`). From there the table never chooses it. The step
   comes before anything registers, so no connection the Hub holds is one the budget
   ended.
 - **Only a device's waiting sockets are held against a number**
@@ -1720,7 +1720,7 @@ stateDiagram-v2
   goodbye is what stops the device's dialing, and a socket ended in front of it would
   only bring the next one.
 - **The level a pod runs at is the setting's** (`from_setting`,
-  `crates/core/src/ws/budget.rs:563`, read at `crates/api/src/state.rs:524`). The build's
+  `crates/core/src/ws/budget.rs:567`, read at `crates/api/src/state.rs:524`). The build's
   ceiling is `act` since P1, because a device's waiting socket hears its end and closes.
   A tunnel client's and the relay's sockets are let in at work and have no number, so at
   `act` they are counted as before. A person's seats go as far as the level since P2,
@@ -1730,7 +1730,7 @@ stateDiagram-v2
 - **At `ROOMLER__WS__SOCKET_BUDGET=off` no permit exists.** `admit` answers `None`, and
   every site carries an `Option`.
 - **Where it shows.** Live, to a platform admin, as `local.sockets` of
-  `GET /api/cluster/status` (`snapshot`, `crates/core/src/ws/budget.rs:965`). Kept, as
+  `GET /api/cluster/status` (`snapshot`, `crates/core/src/ws/budget.rs:971`). Kept, as
   one `stats_sockets` document per pod and hour
   ([production-mongo-reads.md](production-mongo-reads.md#11-the-socket-hours-what-each-identity-held)).
   Both carry counts, and no identity: `ended` and `ended_then_worked` are what the
@@ -1747,7 +1747,7 @@ A page names itself on every dial with `page=<id>`, an id it makes once per load
 alphabet as a page's name and anything else as no name, and refuses no dial for the word
 (`page_named`, `crates/core/src/ws/upgrade.rs:89`). A person's sockets are counted by
 **seats**: one for each page, and one for each socket that names no page (`admit_person`,
-`crates/core/src/ws/budget.rs:744`). ⚠️ This seat is a page's place in the pod's socket
+`crates/core/src/ws/budget.rs:748`). ⚠️ This seat is a page's place in the pod's socket
 table. It is not the seat a connection holds in a call's media
 ([above](#a-seat-ends-with-the-membership-that-admitted-it)).
 
@@ -1755,7 +1755,7 @@ table. It is not the seat a connection holds in a call's media
 stateDiagram-v2
     [*] --> seated: a page's dial, or a dial that names no page
     seated --> replaced: its page dials again
-    replaced --> [*]: its task ends, or at act it is dropped once its time is up and nothing runs on it
+    replaced --> [*]: its task ends, or at act it is dropped once its time is up and nothing runs on it, or as the one the count of its seat takes
     seated --> carrying: a call or a remote-control session marks one of its connections
     carrying --> seated: its last mark drops
     carrying --> [*]: its task ends
@@ -1766,23 +1766,24 @@ stateDiagram-v2
 
 - **A page that dials again takes its own seat, at any count.** Its newest socket holds
   the seat, and the socket it replaced shares it until that socket's task ends. A replaced
-  socket is left 90 s (`REPLACED_FOR`, `crates/core/src/ws/budget.rs:178`), and a seat
-  keeps sixteen of them (`REPLACED_KEPT`, `:174`). Past either, `act` drops the socket
+  socket is left 90 s (`REPLACED_FOR`, `crates/core/src/ws/budget.rs:181`), and a seat
+  keeps sixteen of them (`REPLACED_KEPT`, `:177`). Past either, `act` drops the socket
   with nothing written, as it drops a device's (`seat_end`,
   `crates/api/src/ws/handler.rs:382`).
-  A replaced socket that carries a call or a session is not ended by its time or by the
-  count of kept sockets: a page that has dialed again has its call on the older socket
-  until it takes it over. Past its time, its task asks the table again as soon as nothing
-  runs on it, and `act` drops it then (`Permit::unmarked`,
-  `crates/core/src/ws/budget.rs:1399`). Past the count, the oldest replaced socket with
-  nothing on it is the one dropped, and none is while each carries one
-  (`admit_person`, `:824`).
+  A replaced socket that carries a call or a session is not ended by its time: a page
+  that has dialed again has its call on the older socket until it takes it over. Past its
+  time, its task asks the table again as soon as nothing runs on it, and `act` drops it
+  then (`Permit::unmarked`, `crates/core/src/ws/budget.rs:1406`). Past the count, the
+  oldest replaced socket with nothing on it is the one dropped, and the oldest of them
+  all when each carries one (`admit_person`, `:831`). So a seat keeps no more than
+  sixteen replaced sockets whatever runs on them, and what one person holds on a pod has
+  a bound for any page.
 - **The ceiling is a number of seats** (`ROOMLER__WS__SOCKET_BUDGET_PERSON`, unset by
   default and never under 8: `person_seats_at_most`,
   `crates/config/src/settings.rs:1780`). With no number, nothing is held against one.
 - **At `act`, one page more than the ceiling is let in**, and the seat open longest that
   carries no call and no session ends for it (`idle_seat`,
-  `crates/core/src/ws/budget.rs:384`). Its page reads the line
+  `crates/core/src/ws/budget.rs:387`). Its page reads the line
   `{"type":"socket:seat_ended"}` and then a close frame with the code 4030 and the reason
   `seat-ended`, on its connection's queue behind what that holds (`tell_page`,
   `crates/api/src/ws/handler.rs:521`). The page answers with its own close, within 5 s or
@@ -1794,8 +1795,8 @@ stateDiagram-v2
   ahead of its upgrade (`at_the_ceiling`, `crates/api/src/ws/handler.rs:106`), and no seat
   ends for it.
 - **A seat carries work while a module holds a mark on one of its connections**
-  (`SocketBudget::mark`, `crates/core/src/ws/budget.rs:1488`). The module names the
-  connection by the id its `connected` frame gave (`Permit::connection`, `:1423`), the
+  (`SocketBudget::mark`, `crates/core/src/ws/budget.rs:1496`). The module names the
+  connection by the id its `connected` frame gave (`Permit::connection`, `:1430`), the
   table sets the mark under its own lock, and the mark's drop takes it off. A mark asked
   for on a seat that is already ended is refused, and counted.
 - **At `shadow`, and with no number at any level, a person's seats are counted and none
@@ -1825,7 +1826,8 @@ connection ends, as the session's end is that pod's to see: the seat may stay bu
 the session, and is never told while the session lives. So does a rejoin answered
 `rc:session.detached`, while the session waits for its device's claim. A mark kept when a
 frame is forwarded stays when the owner refuses the frame, as that refusal comes back over
-the relay later. A request's mark is kept as well when no answer came back from the owner,
+the relay later, and a request the owner's hub refuses in its answer keeps none. A
+request's mark is kept as well when no answer came back from the owner,
 or Redis failed the publish: the owner may have made the session for this connection. A
 session kept for its device's claim keeps its mark until its viewer's connection ends or
 asks to replace it. When a viewer's connection ends and its page dials again, the new
@@ -1899,7 +1901,9 @@ a person's idle seat at `act` and none at
 `shadow` (`at_act_the_pods_table_ends_a_persons_idle_seat_at_the_ceiling`,
 `crates/api/src/state.rs:619`), and the table's own test holds the same with the hour's
 `seats.level` (`a_persons_seats_go_as_far_as_the_tables_level_and_the_hour_says_it`,
-`crates/core/src/ws/budget.rs:2551`).
-The table keeps a replaced socket that carries a call past its time and past the count of
-kept sockets, wakes its task when its last mark drops, and ends it then
-(`crates/core/src/ws/budget.rs:2161`, `:2195`, `:2230`, `:2251`).
+`crates/core/src/ws/budget.rs:2598`).
+The table keeps a replaced socket that carries a call past its time, wakes its task when
+its last mark drops, and ends it then (`crates/core/src/ws/budget.rs:2169`, `:2203`).
+Past the count of kept sockets it ends the oldest with no call on it, and the oldest of
+them all when each carries one, and at `shadow` it counts and ends none (`:2238`,
+`:2259`, `:2309`).
