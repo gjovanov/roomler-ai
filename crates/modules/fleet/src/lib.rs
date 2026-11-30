@@ -450,9 +450,9 @@ impl Module for FleetState {
         // scope is read again on the same cadence, so a change whose event
         // was lost still reaches this pod's devices. Not spawned at window 0.
         resume_scope::spawn_reconciler(state.clone());
-        // FR-155 P1c — on the same cadence, every pod ends an entry below its
-        // row's generation, also a pod that the rotation's control event does
-        // not reach. Not spawned while the rotation is off.
+        // FR-155 P1c, #4704 — on the same cadence, every pod ends the device
+        // sockets whose rows read removed or quarantined, and, while the
+        // rotation is on, an entry below its row's generation.
         generation_check::spawn(state.clone());
         // C-2/PR-1 — the owner-side idle-agent nudge handler (P7b, from the
         // host): cycles an agent's socket iff every holder reads it idle.

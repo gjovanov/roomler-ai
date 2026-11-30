@@ -622,7 +622,7 @@ flowchart TB
 | The row | `KeepBusyEvent` (`crates/remote_control/src/models.rs`): `tenant_id`, `agent_id` (none for an org row), `agent_name`, `at`, `kind`, `source`, `actor_user_id`, `actor_name`, `pattern`, `reason` |
 | The server rows | `crates/modules/fleet/src/keep_busy.rs` `set_org_settings`: the settings before and after, a row per field that changed |
 | The device rows | `device_edge` (pure, the table below) and `record_device_edge`, on the agent's read loop right after the beat is stored |
-| The one round trip | `crates/services/src/dao/agent.rs` `touch_heartbeat`: one `find_one_and_update` that hands back the previous brief and the name, so an edge costs no second read |
+| The one round trip | `crates/services/src/dao/agent.rs` `touch_heartbeat`: one `find_one_and_update` that hands back the previous brief and the name, so an edge costs no second read. A removed or a quarantined row takes a second write, which leaves its `status` and hands back the row the same way (#4704) |
 | The route | `history`, `GET /api/tenant/{tid}/keep-busy-history` |
 | The indexes | `(tenant_id, at desc)`, `(tenant_id, agent_id, at desc)` — in the fleet module's `indexes()`, never the db crate's plan |
 
