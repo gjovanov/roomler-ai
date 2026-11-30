@@ -250,9 +250,9 @@ person's half on it and says why.
     stop can still show). It promises no layout: with P2's switch on, Setup gives a new Mac one device and no two-row
     choice, so "two devices" would be true only while the switch is off. A Mac that `sudo roomlerd
     one-row` made one row is also offered `sudo roomlerd one-row --revert`, but only while root's copy from before,
-    `/etc/roomler/config.toml.pre-one-row`, is there (`agents/roomlerd/src/one_row.rs:103-121`): only that command
-    writes it, a finished revert removes it (`:4342-4354`), and with no copy the revert says only "nothing to revert"
-    (`:4442-4447`). `/etc/roomler` is 0755, so the person's wizard can `stat` it. `roomlerd uninstall --as-service`
+    `/etc/roomler/config.toml.pre-one-row`, is there (`agents/roomlerd/src/one_row.rs:118-136`): only that command
+    writes it, a finished revert removes it (`:4603-4615`), and with no copy the revert says only "nothing to revert"
+    (`:4703-4708`). `/etc/roomler` is 0755, so the person's wizard can `stat` it. `roomlerd uninstall --as-service`
     is not named: it keeps the config. The words are `stop_text`'s (`agents/roomler-setup/src/reinstall_guard.rs`).
   - **A wizard started as root asks as well.** Root has no person socket (`crates/localapi/src/lib.rs:5972-5976`), so
     it asks the system socket (`:5028-5030`), the root daemon's own, through the same root-only connect
@@ -293,7 +293,7 @@ on the Devices page.
 - [ ] **AC1**: macOS 15 or later, the released wizard, **pairing**, the default choice, one-row switch on: **one**
   row, online. From that row on the Devices page: its overlay address(es) shown, a remote-desktop session that
   streams and takes input; `sudo roomler peers` lists the mesh; a ping over the overlay both ways; `roomler ssh`
-  once the device's `ssh_enabled` is on (`docs/installation.md:3209-3210`).
+  once the device's `ssh_enabled` is on (`docs/installation.md:3210-3211`).
 - [ ] **AC2**: the same with a **pasted** token: one field, one token, one row.
   P0 read, cell M2 ([the read](https://github.com/gjovanov/roomler-ai/issues/3679#issuecomment-6803951312)): the
   paste path with the default choice still asks for two tokens and leaves two rows, so AC2 is not held yet.
