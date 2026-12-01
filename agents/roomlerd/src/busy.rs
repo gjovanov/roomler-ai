@@ -14,8 +14,8 @@
 //!   Linux daemon) waits for it up to its 24 h ceiling.
 //!
 //! **Cut**: a remote-control session, an SSH connection, a Fleet RPC `exec`
-//! run, a file transfer or a recording. **Wedged**: a network transition in
-//! the last 10 min (R5b), an install of this daemon's own in flight.
+//! run, a file transfer or a recording. **Wedged**: a move of the control path
+//! in the last 10 min (R5b, FR-156 D6), an install of this daemon's own in flight.
 //!
 //! ⚠️ Only what THIS process serves. The Mac's root update helper reads it
 //! from each half it restarts, over the LocalAPI's `live_work`
@@ -43,8 +43,8 @@ pub struct Busy {
     /// File transfers in flight, plus a screen recording
     /// (`updater::active_work`).
     pub work: usize,
-    /// The network moved in the last 10 min (R5b: a restart beside a VPN
-    /// transition can lock the machine out).
+    /// The control path moved in the last 10 min (R5b: a restart beside a VPN
+    /// transition can lock the machine out; FR-156 D6: `net_transition_recent`).
     pub net_transition: bool,
     /// This daemon spawned an installer in the last 10 min: the in-process
     /// path restarts the daemon itself, and a restart now would kill the
