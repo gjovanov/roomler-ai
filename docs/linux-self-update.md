@@ -425,7 +425,7 @@ stateDiagram-v2
     Replaced --> Settled: unchanged for 2 min
     Settled --> Ignored: --version says the same release, or it does not run (asked again in 10 min)
     Settled --> Waiting: --version says another release
-    Waiting --> Waiting: a session, SSH, an exec run, a transfer or a recording (up to 24 h) — or a network transition, or its own install in flight (never forced)
+    Waiting --> Waiting: a session, SSH, an exec run, a transfer or a recording (up to 24 h) — or a move of the control path, or its own install in flight (never forced)
     Waiting --> Restart: idle, or the 24 h ceiling cuts the work
     Restart --> [*]: graceful exit 9, and systemd starts the new binary
 ```

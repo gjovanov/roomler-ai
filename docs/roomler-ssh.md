@@ -471,8 +471,8 @@ that timer. On Windows the stamp is the worker's, on the client's side of the
 carry to the service. `ROOMLERD_LIVE_WORK_PROOF=0` gives both servers no
 keepalive and counts every open connection, as before. On Windows the service
 hands the switch it reads to the worker it starts as the person (FR-156 P1c:
-`worker_switches` and `start_handing_on`, `crates/tunnel-core/src/env.rs:325`,
-`:350`, called at the worker's spawn,
+`worker_switches` and `start_handing_on`, `crates/tunnel-core/src/env.rs:331`,
+`:356`, called at the worker's spawn,
 `agents/roomlerd/src/win_service/supervisor.rs:2094-2118`), so the two
 servers agree, and `roomlerd set-service-env-var` sets it for both
 ([installation.md](installation.md#an-update-waits-for-live-work-3429)).
