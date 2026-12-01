@@ -6192,7 +6192,7 @@ fn media_waiting_hook(
 fn shared_media_waiting_hook(
     session_id: bson::oid::ObjectId,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
-    pipeline: &crate::media_share::Pipeline,
+    pipeline: &impl crate::media_share::CaptureOpens,
 ) -> crate::capture::OnOpenWait {
     shared_media_waiting_hook_as(session_id, control_dc, pipeline, media_waiting_enabled())
 }
@@ -6215,7 +6215,7 @@ fn shared_media_waiting_hook(
 pub(crate) fn shared_media_waiting_hook_as(
     session_id: bson::oid::ObjectId,
     control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
-    pipeline: &crate::media_share::Pipeline,
+    pipeline: &impl crate::media_share::CaptureOpens,
     notices: bool,
 ) -> crate::capture::OnOpenWait {
     pipeline.capture_opens_again();
@@ -6887,6 +6887,33 @@ async fn media_pump_ffmpeg_dc(
     // FR-93 P1 — and what its input will reach. After the capture opened: a
     // portal capture registers its input route as it opens.
     spawn_input_reach_notice(session_id, control_dc.clone());
+    // FR-135 R4b (#4769) — read once, as `pace_capture` is: on, the capture
+    // moves onto a stage of its own, which asks it at the cadence and reopens
+    // it (the old one dropped first), and this pump takes the newest frame.
+    // Off, the default, `stage` stays `None` and nothing below changes. A
+    // session R4a holds back (a Mac, GPU frames) never enters it.
+    let mut stage = None;
+    if capture::stage::dc_capture_stage(&media_paths, pace_capture)
+        && capturer.unavailable().is_none()
+    {
+        let (opens, cdc) = (pipeline.opens(), control_dc.clone());
+        (capturer, stage) = capture::stage::start(
+            capturer,
+            target_fps,
+            &session_id.to_hex()[18..],
+            Box::new(move |fps| {
+                Box::pin(capture::open_async(
+                    fps,
+                    downscale,
+                    pace_capture,
+                    shared_media_waiting_hook(session_id, cdc.clone(), &opens),
+                ))
+            }),
+            Box::new(move |from, to, why| {
+                crate::media_plan::capture_step(session_id, from, to, why)
+            }),
+        );
+    }
     // P3 — bounded reopen backoff for the capture-error arm (500 ms → 10 s
     // on consecutive failures; quiet spell resets). See `ReopenBackoff`.
     let mut reopen_backoff = capture::ReopenBackoff::new();
@@ -7854,24 +7881,31 @@ async fn media_pump_ffmpeg_dc(
                             // reopen as `recapture`, the drop (a thread join)
                             // as `close`.
                             let t = watch.start();
-                            // FR-135 R4a — on the waiting path the old capture
-                            // goes first: a paced open waits for a seat, and it
-                            // would wait on the one held here. Inside the
-                            // timer, where the assignment below dropped it.
-                            if pace_capture {
-                                drop(capturer);
+                            // FR-135 R4b — a staged capture is reopened on its
+                            // stage's thread, the old one dropped first; here
+                            // `recapture` times the ask alone.
+                            if let Some(s) = stage.as_ref() {
+                                s.reopen_at(target_fps);
+                            } else {
+                                // FR-135 R4a — on the waiting path the old capture
+                                // goes first: a paced open waits for a seat, and it
+                                // would wait on the one held here. Inside the
+                                // timer, where the assignment below dropped it.
+                                if pace_capture {
+                                    drop(capturer);
+                                }
+                                capturer = capture::open_async(
+                                    target_fps,
+                                    downscale,
+                                    pace_capture,
+                                    shared_media_waiting_hook(
+                                        session_id,
+                                        control_dc.clone(),
+                                        &pipeline,
+                                    ),
+                                )
+                                .await;
                             }
-                            capturer = capture::open_async(
-                                target_fps,
-                                downscale,
-                                pace_capture,
-                                shared_media_waiting_hook(
-                                    session_id,
-                                    control_dc.clone(),
-                                    &pipeline,
-                                ),
-                            )
-                            .await;
                             PassWatch::stop(t, &mut recapture_us);
                             let t = watch.start();
                             encoder = None;
@@ -8367,6 +8401,31 @@ async fn media_pump_ffmpeg_dc(
                 }
                 // Motion continues — the settle gate counts the episode.
                 settle_kf.note_real_frame();
+                // FR-135 R4b — a staged frame stands for every capture since
+                // the pump's last: its age starts at its own capture (N7), and
+                // the area leg below runs once per capture, at its capture
+                // instant, on the stage's count (§6.2: damage is judged on the
+                // stage), so a slow encode reads the motion a fast one does.
+                if let Some(took) = stage.as_ref().and_then(|s| s.took()) {
+                    frame_captured_at = Some(took.captured_at);
+                    area_judged = arc
+                        .damage
+                        .area_permille(arc.width as u64 * arc.height as u64)
+                        .is_some();
+                    frame_significant = capture::stage::replay_motion(
+                        &mut idle_refine,
+                        &took.motion,
+                        |flip, area_pm| {
+                            info!(
+                                %session_id,
+                                codec_label,
+                                ?flip,
+                                area_pm,
+                                "idle refine: motion burst (damage area) — restoring resolution cap"
+                            );
+                        },
+                    );
+                }
                 // P8a — AREA significance leg, judged at CAPTURE time on
                 // the pre-downscale frame (native coordinate space; also
                 // upstream of the viewer-rate divisor skip, so tracked
@@ -8377,7 +8436,7 @@ async fn media_pump_ffmpeg_dc(
                 // the cap; smaller damage — typing, popups, windowed
                 // terminal scrolls, PiP video — stays at native ("sharp
                 // all the time"; the encoder's maxrate + AIMD own load).
-                if let Some(area_pm) = arc
+                else if let Some(area_pm) = arc
                     .damage
                     .area_permille(arc.width as u64 * arc.height as u64)
                 {
@@ -8583,6 +8642,21 @@ async fn media_pump_ffmpeg_dc(
                 // ends the session (this pipeline's followers first).
                 if capture::stopped_at_screen(&e) {
                     match end_stopped_at_screen(session_id, &rc_sessions, Some(&pipeline)).await {}
+                }
+                // FR-135 R4b — a staged capture is reopened by its stage, so
+                // what reaches here is the stage's `Stopped`: the viewers are
+                // told why (FR-80), the plan says so, and the pump ends (§6.9).
+                if stage.is_some() {
+                    let reason = capture::stage::stopped_reason(&e);
+                    tracing::warn!(%session_id, codec_label, %e, "FFmpeg DC pump: the capture stage stopped — ending the pump");
+                    spawn_capture_unavailable_notice(
+                        session_id,
+                        control_dc.clone(),
+                        reason.clone(),
+                    );
+                    pipeline.tell_unavailable(&reason);
+                    crate::media_plan::capture_stopped(session_id, &reason);
+                    return;
                 }
                 tracing::warn!(%session_id, codec_label, %e, "FFmpeg DC pump: capture error — rebuilding capturer");
                 // FR-65 — the backoff and the reopen together: `recapture`.
@@ -10219,6 +10293,12 @@ async fn media_pump_ffmpeg_dc(
                     rate_stats.input.gpu,
                     rate_stats.input.reason,
                 );
+            }
+            // FR-135 R4b (§6.9) — the stage's capture rungs, into the window.
+            if let Some(s) = stage.as_ref()
+                && let Some(w) = media_window.as_mut()
+            {
+                w.on_capture_rungs(s.take_rungs());
             }
             // FR-135 R0 — the window, taken whole. `None` with `stats` on the
             // session's old path, and every field it feeds below reads `None`.

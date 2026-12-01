@@ -745,6 +745,58 @@ impl WaitTeller {
     }
 }
 
+/// #3918 — what an open of a registered pipeline's capture clears and tells
+/// (`peer::shared_media_waiting_hook`): the pipeline itself, or what a capture
+/// stage keeps of it to open the capture again from its own thread
+/// ([`Pipeline::opens`]).
+#[cfg_attr(
+    not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+    allow(dead_code)
+)]
+pub trait CaptureOpens {
+    /// [`Pipeline::capture_opens_again`].
+    fn capture_opens_again(&self);
+    /// [`Pipeline::wait_teller`].
+    fn wait_teller(&self) -> WaitTeller;
+}
+
+impl CaptureOpens for Pipeline {
+    fn capture_opens_again(&self) {
+        Pipeline::capture_opens_again(self);
+    }
+
+    fn wait_teller(&self) -> WaitTeller {
+        Pipeline::wait_teller(self)
+    }
+}
+
+impl Pipeline {
+    /// FR-135 R4b — what the FFmpeg pump's capture stage keeps of this
+    /// pipeline: each reopen it runs clears the published capture and tells
+    /// the followers what it waits for, as the pump's own opens do.
+    #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+    pub fn opens(&self) -> PipelineOpens {
+        PipelineOpens(self.wait_teller())
+    }
+}
+
+/// [`Pipeline::opens`]'s handle.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub struct PipelineOpens(WaitTeller);
+
+impl CaptureOpens for PipelineOpens {
+    fn capture_opens_again(&self) {
+        self.0.inner.lock().unwrap().capture_not_x = false;
+    }
+
+    fn wait_teller(&self) -> WaitTeller {
+        WaitTeller {
+            inner: self.0.inner.clone(),
+            runtime: self.0.runtime.clone(),
+        }
+    }
+}
+
 fn tell_waiting(
     inner: &Mutex<PipelineInner>,
     wait: crate::capture::OpenWait,

@@ -79,8 +79,11 @@ pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths) -> bool {
 }
 
 /// [`dc_capture_wait`] for a session that is `held` back, or is not: the switch
-/// first, then the hold.
-fn dc_capture_wait_on(paths: &crate::media_paths::MediaPaths, held: Option<&'static str>) -> bool {
+/// first, then the hold. (FR-135 R4b's stage stands on its answer.)
+pub(super) fn dc_capture_wait_on(
+    paths: &crate::media_paths::MediaPaths,
+    held: Option<&'static str>,
+) -> bool {
     let asked = paths.is_new(crate::media_paths::MediaPath::CaptureWait);
     if asked && let Some(why) = held {
         tracing::info!(
@@ -854,11 +857,17 @@ mod tests {
         want(pump, &arm, 1, "tokio::time::sleep(");
         want(pump, &arm, 1, &format!("{REST_FFMPEG} {SLEEP_FFMPEG}"));
         want(pump, &code, 1, &format!("let mut capturer = {OPEN}"));
+        // FR-135 R4b — the flip's reopen is the stage's on a staged session,
+        // and this pump's own on every other (`capture::stage`).
         want(
             pump,
             &code,
             1,
-            &format!("let t = watch.start(); {LET_GO} capturer = {OPEN}"),
+            &format!(
+                "let t = watch.start(); \
+                 if let Some(s) = stage.as_ref() {{ s.reopen_at(target_fps); }} else {{ \
+                 {LET_GO} capturer = {OPEN}"
+            ),
         );
         want(
             pump,
@@ -866,7 +875,8 @@ mod tests {
             1,
             &format!("let t = watch.start(); {LET_GO} {BACKOFF} capturer = {OPEN}"),
         );
-        want(pump, &code, 3, "capture::open_async(");
+        // The fourth is the capture stage's reopen, the same paced open.
+        want(pump, &code, 4, "capture::open_async(");
         want(
             pump,
             &code,

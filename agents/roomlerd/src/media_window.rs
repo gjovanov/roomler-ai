@@ -191,6 +191,10 @@ pub struct WindowReport {
     pub kf_ask_to_queued: LogHist,
     pub dc_lock: LogHist,
     pub idr_causes: [u32; IdrCause::COUNT],
+    /// FR-135 R4b (§6.9) — the capture rungs a capture stage took: a reopen
+    /// onto another backend, or onto none. Counted, not printed: the heartbeat
+    /// gained one field in R4b, `capture_stage`.
+    pub capture_rungs: u32,
 }
 
 /// The pump's window. One per pump instance; nothing else touches it.
@@ -206,6 +210,7 @@ pub struct MediaWindow {
     kf_ask_to_queued: LogHist,
     dc_lock: LogHist,
     idr_causes: [u32; IdrCause::COUNT],
+    capture_rungs: u32,
     /// The session fold's own clock and count, apart from the heartbeat's.
     fold: Fold,
 }
@@ -241,6 +246,7 @@ impl MediaWindow {
             kf_ask_to_queued: LogHist::default(),
             dc_lock: LogHist::default(),
             idr_causes: [0; IdrCause::COUNT],
+            capture_rungs: 0,
             fold: Fold {
                 since: now,
                 real_frames: 0,
@@ -296,6 +302,12 @@ impl MediaWindow {
         *slot = slot.saturating_add(1);
     }
 
+    /// FR-135 R4b — `n` capture rungs since the last call (`capture::stage`).
+    #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+    pub fn on_capture_rungs(&mut self, n: u32) {
+        let _ = n;
+    }
+
     /// A key-flagged packet entered the channel's queue, `waited` after the
     /// ask it answers.
     pub fn on_key_queued(&mut self, waited: Duration) {
@@ -315,6 +327,7 @@ impl MediaWindow {
             kf_ask_to_queued: self.kf_ask_to_queued,
             dc_lock: self.dc_lock,
             idr_causes: self.idr_causes,
+            capture_rungs: self.capture_rungs,
         };
         self.started = now;
         self.frames_keepalive = 0;
@@ -325,6 +338,7 @@ impl MediaWindow {
         self.kf_ask_to_queued = LogHist::default();
         self.dc_lock = LogHist::default();
         self.idr_causes = [0; IdrCause::COUNT];
+        self.capture_rungs = 0;
         report
     }
 
@@ -473,6 +487,19 @@ mod tests {
         assert_eq!(h.counts()[1], 1);
         assert_eq!(h.counts()[8], 1);
         assert_eq!(h.max_ms(), Some(250.0));
+    }
+
+    /// FR-135 R4b (§6.9) — each capture rung is one count in the window it
+    /// happened in, and the next window starts at none.
+    #[test]
+    fn capture_rungs_count_in_their_window() {
+        let t0 = Instant::now();
+        let mut w = MediaWindow::new(t0);
+        w.on_capture_rungs(1);
+        w.on_capture_rungs(0);
+        w.on_capture_rungs(2);
+        assert_eq!(w.take(t0 + Duration::from_secs(2)).capture_rungs, 3);
+        assert_eq!(w.take(t0 + Duration::from_secs(4)).capture_rungs, 0);
     }
 
     #[test]

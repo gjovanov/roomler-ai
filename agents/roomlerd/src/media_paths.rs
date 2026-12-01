@@ -577,6 +577,35 @@ mod tests {
         }
     }
 
+    /// FR-135 R4b (#4769) — `capture_stage` is built and off by default. It
+    /// takes only with the wait it stands on, and a pushed legacy entry for
+    /// either sends it back.
+    #[test]
+    fn capture_stage_is_built_and_off_until_a_device_s_canary_asks_with_the_wait() {
+        assert!(CaptureStage.built());
+        assert!(!MediaPaths::default().is_new(CaptureStage));
+
+        let s = resolve(&Entries::default(), &entries(&[CaptureWait, CaptureStage]));
+        assert!(s.is_new(CaptureWait) && s.is_new(CaptureStage));
+        assert!(s.refused_wire().is_empty());
+
+        let s = resolve(&Entries::default(), &entries(&[CaptureStage]));
+        assert!(!s.is_new(CaptureStage));
+        assert_eq!(
+            s.refused_wire(),
+            vec!["capture_stage:requires:capture_wait"]
+        );
+
+        for legacy in [CaptureWait, CaptureStage] {
+            let s = resolve(&entries(&[legacy]), &entries(&[CaptureWait, CaptureStage]));
+            assert!(!s.is_new(CaptureStage), "{legacy}");
+            assert!(
+                s.refused_wire()
+                    .contains(&"capture_stage:legacy".to_string())
+            );
+        }
+    }
+
     /// On a build where a path has new code but a path under it is still old
     /// by default, its canary entry is refused for that requirement, and a
     /// default stands on its requirements: neither branch can fire in this

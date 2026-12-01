@@ -96,8 +96,8 @@ pub struct Capture {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Stopped {
-    /// `no_encoder` or `encoder_fault`. A viewer shows an unknown word as it
-    /// came, as it does an unknown FR-80 code.
+    /// `no_encoder`, `encoder_fault` or (FR-135 R4b) `no_capture`. A viewer
+    /// shows an unknown word as it came, as it does an unknown FR-80 code.
     pub why: &'static str,
     /// The backend's own words.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -296,6 +296,16 @@ impl Plan {
             detail: bounded(error),
         });
     }
+
+    /// FR-135 R4b (§6.9) — the capture moved from one backend to another, or
+    /// to `none`.
+    fn capture_step(&mut self, from: &'static str, to: &'static str, why: &str, at_ms: u64) {
+        let _ = (from, to, why, at_ms);
+    }
+
+    fn no_capture(&mut self, detail: &str) {
+        let _ = detail;
+    }
 }
 
 /// One session's plan: written by its pump, read by [`start`]'s emitter.
@@ -453,6 +463,21 @@ pub(crate) fn no_encoder(session_id: ObjectId, error: &str, failed: &[(String, S
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 pub(crate) fn encoder_fault(session_id: ObjectId, error: &str) {
     with(session_id, |p, at| p.encoder_fault(error, at));
+}
+
+/// FR-135 R4b (§6.9) — a capture rung: the stage reopened its capture onto
+/// another backend, or onto none. Called from the stage's thread.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) fn capture_step(session_id: ObjectId, from: &'static str, to: &'static str, why: &str) {
+    with(session_id, |p, at| p.capture_step(from, to, why, at));
+}
+
+/// FR-135 R4b — the capture stage stopped for `reason`, and the pump is
+/// exiting: `no_capture`, with the FR-80 code and the backend's words.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) fn capture_stopped(session_id: ObjectId, reason: &crate::capture::CaptureUnavailable) {
+    let detail = format!("{}: {}", reason.code.wire(), reason.detail);
+    with(session_id, |p, _| p.no_capture(&detail));
 }
 
 thread_local! {
@@ -641,6 +666,27 @@ mod tests {
         assert_eq!(last.at_ms, 900);
         assert!(p.cell.is_none());
         assert!(p.input.is_none());
+    }
+
+    /// FR-135 R4b (§6.9) — a capture rung is one arrow, and the plan's capture
+    /// is the one it moved to; a stage that found no capture stops the plan
+    /// with its own word, which the viewer shows as it came.
+    #[test]
+    fn a_capture_rung_is_one_arrow_and_no_capture_stops_the_plan() {
+        let mut p = plan();
+        p.encoder_opened("h264_qsv", false, None, cap(), &[], 1);
+        let steps = p.ladder.len();
+        p.capture_step("dxgi", "scrap", "the duplication was lost", 500);
+        assert_eq!(p.ladder.len(), steps + 1);
+        let last = p.ladder.last().unwrap();
+        assert_eq!((last.from.as_str(), last.to.as_str()), ("dxgi", "scrap"));
+        assert_eq!(last.why, "the duplication was lost");
+        assert_eq!(p.capture.as_ref().unwrap().arm, "scrap");
+        p.capture_step("scrap", "none", "no display", 900);
+        p.no_capture("no_display: no display");
+        let stopped = p.stopped.as_ref().unwrap();
+        assert_eq!(stopped.why, "no_capture");
+        assert_eq!(stopped.detail, "no_display: no display");
     }
 
     /// A later open succeeds: the old reason must not stay on the page.
