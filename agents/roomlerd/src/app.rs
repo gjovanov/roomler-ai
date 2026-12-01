@@ -3395,15 +3395,11 @@ async fn re_enroll_cmd(
     enrollment_token: &str,
     org: Option<&str>,
 ) -> Result<()> {
-    if !config_path.exists() {
-        bail!(
-            "no existing config at {}; use `enroll` for first-time setup",
-            config_path.display()
-        );
-    }
-    // #3666 — a machine config is loaded, and its server sent a token, only
-    // when it was the machine's as found.
-    config::machine_config_as_found(config_path)?;
+    let no_config = format!(
+        "no existing config at {}; use `enroll` for first-time setup",
+        config_path.display()
+    );
+    anyhow::ensure!(config_path.exists(), no_config.clone());
     // FR-155 P3b — on a Mac, as root on root's file: the one-row lock before
     // the file is read and before the single-use token is spent, held to the
     // verb's end.
@@ -3414,7 +3410,11 @@ async fn re_enroll_cmd(
             .await
             .context("waiting for the one-row lock")??
     };
-    let existing = config::load(config_path).context("loading existing config")?;
+    // #3666 — at the machine-global location on Windows, only the config
+    // file judged as the machine's is loaded, read through one open.
+    let existing = config::load_existing_as_found(config_path)
+        .context("loading existing config")?
+        .context(no_config)?;
     let read = existing.clone();
     // rc.52 BLOCKER-6: preserve the EXISTING machine_id verbatim — do
     // NOT re-derive from `config_path`. `derive_machine_id` hashes the
@@ -3531,9 +3531,6 @@ async fn re_enroll_cmd(
 /// changes on its next start. Runtime org verbs over the LocalAPI land with
 /// the desktop org-management UI in a later phase.
 fn org_cmd(config_path: &PathBuf, action: OrgAction) -> Result<()> {
-    // #3666 — a machine config is loaded, and changed or its servers sent a
-    // token, only when it was the machine's as found.
-    config::machine_config_as_found(config_path)?;
     // FR-155 P3b — every verb but `ls` writes the file: on a Mac, as root on
     // root's file, it takes the one-row lock before it reads it and holds it
     // to its end. `ls` writes nothing, so it takes no lock.
@@ -3541,10 +3538,13 @@ fn org_cmd(config_path: &PathBuf, action: OrgAction) -> Result<()> {
         OrgAction::Ls => None,
         _ => Some(RootVerb::take(config_path, "org", euid_is_root())?),
     };
+    // #3666 — at the machine-global location on Windows, only the config
+    // file judged as the machine's is loaded, read through the same open
+    // file; with none there, the copy a start would restore it from.
     let loaded = if verb.is_some() {
-        config::load(config_path)
+        config::load_as_found(config_path)
     } else {
-        config::load_without_writing(config_path)
+        config::load_as_found_without_writing(config_path)
     };
     let mut cfg = loaded.with_context(|| {
         format!(

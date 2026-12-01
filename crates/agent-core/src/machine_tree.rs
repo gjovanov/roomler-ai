@@ -1253,8 +1253,8 @@ fn config_checked(tree: &MachineTree, config: &HeldFile) -> Result<(), Refusal> 
 /// any repair ([`the_machines`]): what R asks first, before it changes the tree
 /// ([`holds_the_machines`]), what an elevated writer asks before it folds into the config
 /// ([`may_fold`], through the handle it opened: [`config_as_found`]), and what
-/// `roomlerd re-enroll` and `roomlerd org` ask before
-/// they load it. [`Refusal::Absent`] with no config; an entry that is a link,
+/// `roomlerd re-enroll` and `roomlerd org` ask of the config they load
+/// ([`may_load`], the same way). [`Refusal::Absent`] with no config; an entry that is a link,
 /// or one this process may not open or read, is [`Refusal::NotPrivate`].
 #[cfg(windows)]
 pub fn as_found(tree: &MachineTree) -> Result<(), Refusal> {
@@ -1443,7 +1443,8 @@ pub fn machine_config_opens(tree: &MachineTree, switches: Switches) -> bool {
 }
 
 /// What [`open_config`] found at the path an elevated writer is about to fold
-/// an enrollment into.
+/// an enrollment into, or `roomlerd re-enroll` and `roomlerd org` are about to
+/// load.
 #[cfg(windows)]
 pub enum ConfigOpen {
     /// Nothing is there.
@@ -1451,19 +1452,21 @@ pub enum ConfigOpen {
     /// This process may not open it to read (#3116). The reason names it.
     Denied(String),
     /// It could not be opened for another reason, which names it. The writer
-    /// still judges it, by its path ([`may_recover`]).
+    /// still judges it, by its path ([`may_recover`]); a load refuses it.
     Failed(String),
     /// It is not a plain file of the machine folder itself: a link, a folder,
     /// or a path in a folder below the machine folder. The reason says which.
     NotAFile(String),
-    /// The file, open to read: [`may_fold`] judges it, and the writer reads
-    /// what it folds ([`HeldFile::read_bytes`]), through this one handle.
+    /// The file, open to read: [`may_fold`] or [`may_load`] judges it, and the
+    /// writer reads what it folds, or the load what it loads
+    /// ([`HeldFile::read_bytes`]), through this one handle.
     File(HeldFile),
 }
 
 /// Open the file at `path` that an elevated writer (Setup's machine write,
 /// `roomlerd enroll --machine-global`, `roomlerd adopt-enrollment`) is about
-/// to fold a new enrollment into: once, to read, never through a link
+/// to fold a new enrollment into, or that `roomlerd re-enroll` and `roomlerd
+/// org` are about to load: once, to read, never through a link
 /// ([`win::open`]). `path` is the machine config, or another file of `tree`'s
 /// machine folder itself, which is judged in the config's place. A path in a
 /// folder below the machine folder, or outside it, is
@@ -1547,21 +1550,36 @@ pub fn may_recover(tree: &MachineTree, path: &Path, switches: Switches) -> Resul
     fold_on(path_checked(tree, path), switches.check, Stage::Checked)
 }
 
-/// Which of the machine config's two judgments ([`may_fold`], [`may_recover`])
-/// a verdict is on: the one as found, or the check after the repair.
+/// May `roomlerd re-enroll` or `roomlerd org` load `config`, the file
+/// [`open_config`] opened in the machine folder under `tree`? The as-found rule
+/// only, with the file's owner and DACL read through that handle
+/// ([`config_as_found`]), and no repair: a verb that saves repairs in its save.
+/// The verb reads what it loads through the same handle
+/// ([`HeldFile::read_bytes`]), so it loads only the file judged. When the file
+/// could not be judged as the machine's, the load is refused, whatever the
+/// check's switch says ([`fold_on`]); with the check switched off, a verdict
+/// that the file was not the machine's is logged, and the load goes on.
+#[cfg(windows)]
+pub fn may_load(tree: &MachineTree, config: &HeldFile, switches: Switches) -> Result<(), String> {
+    fold_on(config_as_found(tree, config), switches.check, Stage::Load)
+}
+
+/// Which judgment of the machine config a verdict is on: [`may_fold`]'s and
+/// [`may_recover`]'s as found or after the repair, or [`may_load`]'s.
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     AsFound,
     Checked,
+    Load,
 }
 
-/// What [`may_fold`] and [`may_recover`] make of one judgment of the machine
-/// config: `Ok` lets the writer go on, `Err` is the reason it is refused. A
-/// judgment that could not judge the file as the machine's
-/// ([`Refusal::Absent`]) refuses it, whatever the check's switch says. With
-/// the check switched off, a verdict that the file is not the machine's is
-/// logged and the writer goes on.
+/// What [`may_fold`], [`may_recover`] and [`may_load`] make of one judgment of
+/// the machine config: `Ok` lets the writer, or the load, go on, `Err` is the
+/// reason it is refused. A judgment that could not judge the file as the
+/// machine's ([`Refusal::Absent`]) refuses it, whatever the check's switch
+/// says. With the check switched off, a verdict that the file is not the
+/// machine's is logged and the writer, or the load, goes on.
 #[cfg(windows)]
 fn fold_on(judged: Result<(), Refusal>, check: bool, stage: Stage) -> Result<(), String> {
     match judged {
@@ -1578,6 +1596,11 @@ fn fold_on(judged: Result<(), Refusal>, check: bool, stage: Stage) -> Result<(),
                     reason = %why,
                     "machine tree: the machine config is not private; \
                      ROOMLERD_MACHINE_TREE_CHECK=0, so an enrollment is folded into it anyway"
+                ),
+                Stage::Load => tracing::warn!(
+                    reason = %why,
+                    "machine tree: the machine config was not the machine's as found; \
+                     ROOMLERD_MACHINE_TREE_CHECK=0, so it is loaded anyway"
                 ),
             }
             Ok(())
