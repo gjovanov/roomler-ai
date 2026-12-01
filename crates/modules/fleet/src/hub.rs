@@ -220,11 +220,11 @@ impl CancelReason {
 /// notification lands.
 ///
 /// The reason is an atomic beside the `Notify` rather than a value sent
-/// through it, so every trigger keeps the notify call it had: `notify_one`
-/// latches a permit for a loop that is mid-dispatch, and `cancel_all_agents`'
-/// `notify_waiters` does not. With two triggers on one connection the later
-/// write wins. A notification with nothing recorded reads `None`
-/// (`by=unknown`), never a panic.
+/// through it. Every trigger notifies with `notify_one`, which latches a
+/// permit for a loop that is mid-dispatch: the loop builds `notified()` in
+/// each `select!` turn, so a wake that stores nothing misses it (#4742).
+/// With two triggers on one connection the later write wins. A notification
+/// with nothing recorded reads `None` (`by=unknown`), never a panic.
 #[derive(Default)]
 pub struct AgentCancel {
     notify: Notify,
@@ -1139,7 +1139,7 @@ impl Hub {
             // surfaces as a transient. Instead:
             //   1. Push a structured `ServerMsg::Goodbye {
             //      reason: ReplacedByNewerConnection }` via try_send.
-            //   2. `notify_waiters()` on the cancel so the read-loop
+            //   2. `notify_one()` on the cancel so the read-loop
             //      exits within milliseconds.
             //   3. drop(prev) — closes the channel; pump task exits
             //      cleanly after forwarding the Goodbye to the socket.
@@ -1489,17 +1489,17 @@ impl Hub {
     }
 
     /// Phase A-1 graceful shutdown: fire every registered agent's
-    /// displacement-cancel notify so each read loop exits within
-    /// milliseconds and runs its OWN teardown (unregister, gated
-    /// mark-offline, presence release) — the per-socket teardown is the
-    /// single source of cleanup truth, so shutdown reuses it instead of
-    /// duplicating it. Returns the notified agent ids for the caller's
-    /// belt-and-braces bulk cleanup.
+    /// displacement-cancel notify, which latches (#4742): a parked read loop
+    /// exits within milliseconds, and one that is mid-dispatch sees the
+    /// cancel on its next turn. Each runs its OWN teardown (unregister, gated
+    /// mark-offline, presence release), the single source of cleanup truth,
+    /// so shutdown reuses it instead of duplicating it. Returns the notified
+    /// agent ids for the caller's belt-and-braces bulk cleanup.
     pub fn cancel_all_agents(&self) -> Vec<ObjectId> {
         let ids: Vec<ObjectId> = self.inner.agents.iter().map(|a| *a.key()).collect();
         for entry in self.inner.agents.iter() {
             entry.value().cancel.set_reason(CancelReason::Shutdown);
-            entry.value().cancel.notify_waiters();
+            entry.value().cancel.notify_one();
         }
         ids
     }

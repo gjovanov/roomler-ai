@@ -1421,9 +1421,9 @@ flowchart LR
 | `budget` | — | the socket budget ended the socket before its hello (FR-162 P1): its device held more sockets that had said no hello than its number, and this was the oldest of them. Nothing was registered for it, so the disconnect line never says this. Only the line before a hello does, at debug (**Before the hello**, below) |
 
 `by`, for `cause=cancelled`. Each trigger records itself just before its notify
-(`AgentCancel`, `crates/modules/fleet/src/hub.rs:229`), with the notify call itself
-unchanged. The cancel arm's own line, `agent connection cancelled by Hub; exiting
-read-loop`, carries the same `by`.
+(`AgentCancel`, `crates/modules/fleet/src/hub.rs:229`), and each notifies with
+`notify_one`, which a loop busy with a message still sees on its next turn (#4742).
+The cancel arm's own line, `agent connection cancelled by Hub; exiting read-loop`, carries the same `by`.
 
 | `by` | the trigger |
 |---|---|
