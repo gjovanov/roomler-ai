@@ -125,6 +125,9 @@ pub mod install_detect;
 pub mod instance_lock;
 pub mod jwt_introspect;
 pub mod keep_busy;
+/// FR-155 P3-3 — a key order on an `[[orgs]]` entry of root's daemon on a Mac
+/// waits while the entry's overlay is off and the host holds live work.
+pub mod key_order;
 /// FR-40 — the overlay-key mint behind `rc:agent.key_rotate`. Ungated: it
 /// carries the overlay feature split inside so the handler compiles the same
 /// in every build (see the module doc for the rustc ICE that forced this).

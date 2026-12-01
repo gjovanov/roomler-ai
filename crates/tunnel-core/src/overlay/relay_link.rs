@@ -3702,6 +3702,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        windows,
+        ignore = "its subject, the single-relay dialer's build, binds its raw socket and its source probe on 0.0.0.0, which raises a firewall prompt on Windows (#4500)"
+    )]
     async fn single_relay_dialer_tracks_without_request_and_builds_raw_to_anchor_r() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         // We are UDP-capable and our pubkey is LARGER; the peer is also
@@ -5112,9 +5116,10 @@ mod tests {
         assert_eq!(link.relay_kind, RelayKind::Derp);
         assert!(c.dialing.is_empty());
 
-        // allocated → derping; the dead relay leaves the advertised set.
+        // allocated → derping; the dead relay leaves the advertised set. The
+        // allocation's stand-in socket binds loopback (#4500).
         let mut c = mk();
-        let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let sock = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         sock.set_nonblocking(true).unwrap();
         let conn: Arc<dyn RelayConn> = Arc::new(crate::transport::relay::UdpRelayConn(
             tokio::net::UdpSocket::from_std(sock).unwrap(),

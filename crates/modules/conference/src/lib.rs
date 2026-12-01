@@ -87,6 +87,13 @@ pub struct ConferenceState {
     /// (`connection_id → room_id`), so the socket close can tell the owner
     /// to drop the transports.
     pub remote_media_conns: Arc<DashMap<String, ObjectId>>,
+    /// FR-162 P2 — the connections on this pod that are in a call
+    /// (`connection_id → (room_id, mark)`). Each carries a mark in the pod's
+    /// socket table, so its seat is never the idle one the budget ends. Set by
+    /// a `media:join` that took; it goes at that connection's `media:leave`
+    /// of the room, at its socket's close, and when a later join's mark takes
+    /// its place.
+    pub call_marks: Arc<DashMap<String, (ObjectId, roomler_core::ws::budget::Mark)>>,
     /// The per-socket limit on `media:*` frames, for the sockets this pod
     /// holds ([`frame_limit`]).
     pub media_frames: Arc<frame_limit::MediaFrameLimiter>,
@@ -180,6 +187,7 @@ impl Module for ConferenceState {
             room_manager,
             media_claim_tokens: Arc::new(DashMap::new()),
             remote_media_conns: Arc::new(DashMap::new()),
+            call_marks: Arc::new(DashMap::new()),
             media_frames: Arc::new(frame_limit::MediaFrameLimiter::from_settings(
                 &settings.meetings,
             )),

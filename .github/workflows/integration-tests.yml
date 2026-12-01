@@ -45,9 +45,17 @@ on:
     paths:
       - 'crates/tests/**'
       - 'crates/db/**'
-      - 'crates/services/src/dao/**'
-      - 'crates/api/src/routes/**'
-      - 'crates/api/src/ws/**'
+      # Added 2026-11-30 (#4723, second PR): the suite builds the server
+      # from all of `crates/api`, `crates/services` and `crates/config`,
+      # not only from the routes, WS handlers and DAOs that the list named
+      # until then, so the three are named whole. Of master's 2,711 commits
+      # since 2026-09-01 (no merges), the list carries 582 (21.5%) without
+      # this change and 589 (21.7%) with it. The 7 in between, about one
+      # every two weeks, changed one of the three outside the old entries
+      # and nothing else on the list.
+      - 'crates/services/**'
+      - 'crates/api/**'
+      - 'crates/config/**'
       # Added 2026-08-28: these two carry the overlay/wire code the suite's
       # agent + DERP + relay-region tests actually drive, and their absence
       # was not theoretical — FR-19 P1a (#816) touched `crates/tunnel-core/**`
@@ -56,6 +64,21 @@ on:
       # this filter exists to prevent.
       - 'crates/tunnel-core/**'
       - 'crates/remote_control/**'
+      # Added 2026-11-30 (#4723): FR-69 moved most of the routes and WS
+      # handlers this suite drives out of `crates/api/src/` into
+      # `crates/modules/<name>/` and `crates/core/`, and this list did not
+      # follow them. #4720 changed only a doc and
+      # `crates/modules/network/src/tunnel_resume.rs`, and its PR got no run
+      # of this lane until one was dispatched by hand. Both crates as a
+      # whole, not a list of modules: the suite composes every module through
+      # `crates/api/src/compose.rs`, so no module is outside what it drives.
+      # Over master's 2,708 commits since 2026-09-01 (no merges; the module
+      # crates appeared on 09-04), the other paths in this list carry 561
+      # (20.7%), and these two add the 19 (0.7%) that touch none of them:
+      # 580 (21.4%), against 797 (29.4%) for all of `crates/**`. That is one
+      # or two more PRs a week.
+      - 'crates/modules/**'
+      - 'crates/core/**'
       - '.github/workflows/integration-tests.yml'
   workflow_dispatch:
     inputs:

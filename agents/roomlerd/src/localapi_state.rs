@@ -226,6 +226,13 @@ pub struct DaemonState {
     /// the `SetDeviceName` verb. `None` in unit tests / states built without a
     /// persist target — the verb then reports unsupported.
     config_persist: Option<(std::path::PathBuf, crate::config::WriteLock)>,
+    /// FR-155 P3b (D2) — the one-row lock each local change to the config
+    /// takes before the write lock: waited for [`INTERACTIVE_WITHIN`], then the
+    /// change is refused with nothing changed. Off unless the run's gate is
+    /// attached ([`Self::with_write_gate`]).
+    ///
+    /// [`INTERACTIVE_WITHIN`]: crate::one_row::write::INTERACTIVE_WITHIN
+    write_gate: crate::one_row::write::Gate,
     /// Multi-org P1: live per-enrollment rows surfaced as `NodeStatus.orgs`.
     /// `None` in unit tests / states built without one → the field is empty
     /// (old-daemon shape).
@@ -629,6 +636,7 @@ impl DaemonState {
             rtt_cache,
             routes: None,
             config_persist: None,
+            write_gate: crate::one_row::write::Gate::off(),
             orgs: None,
             org_views: None,
             remote_config: None,
@@ -855,6 +863,30 @@ impl DaemonState {
     ) -> Self {
         self.config_persist = Some((path, lock));
         self
+    }
+
+    /// FR-155 P3b (D2) — attach the run's one-row gate: each local change to
+    /// the config (the device's name, `ConfigSet`, the external password)
+    /// takes it before the write lock. The routes take it in the reconciler.
+    pub fn with_write_gate(mut self, gate: crate::one_row::write::Gate) -> Self {
+        self.write_gate = gate;
+        self
+    }
+
+    /// FR-155 P3b — a local change's take of the one-row lock, before its
+    /// write lock: waited for `INTERACTIVE_WITHIN`, then the change is refused
+    /// with a line that starts with `not_done` and says nothing has changed.
+    async fn take_for_change(
+        &self,
+        not_done: &str,
+    ) -> Result<crate::one_row::WritePermit, Response> {
+        use crate::one_row::write::{INTERACTIVE_EVERY, INTERACTIVE_WITHIN, refused_line};
+        self.write_gate
+            .take_within(INTERACTIVE_WITHIN, INTERACTIVE_EVERY, None)
+            .await
+            .map_err(|_| Response::Error {
+                message: refused_line(not_done),
+            })
     }
 
     /// Attach the daemon's live gate-4 flags so a `ConfigSet` through this
@@ -1507,6 +1539,14 @@ impl LocalApiState for DaemonState {
         // lock across load→mutate→save so a concurrent config writer (route
         // add, graceful shutdown) can't have its field dropped by our
         // full-struct save. Load FRESH — the boot-time snapshot may be stale.
+        // FR-155 P3b — the one-row lock first.
+        let _permit = match self
+            .take_for_change("the device's name was not changed")
+            .await
+        {
+            Ok(permit) => permit,
+            Err(refused) => return refused,
+        };
         let _guard = lock.lock().await;
         let path = path.clone();
         let new_name = trimmed.to_string();
@@ -1584,8 +1624,9 @@ impl LocalApiState for DaemonState {
         };
         let _guard = lock.lock().await;
         let path = path.clone();
+        // FR-155 P3b — a read writes nothing, so it takes no one-row lock.
         let loaded = tokio::task::spawn_blocking(move || {
-            crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))
+            crate::config::load_without_writing(&path).map_err(|e| format!("loading config: {e:#}"))
         })
         .await
         .unwrap_or_else(|e| Err(format!("config load task join: {e}")));
@@ -1627,6 +1668,14 @@ impl LocalApiState for DaemonState {
             }
         } else {
             None
+        };
+        // FR-155 P3b — the one-row lock first.
+        let _permit = match self
+            .take_for_change(&format!("{key} was not changed"))
+            .await
+        {
+            Ok(permit) => permit,
+            Err(refused) => return refused,
         };
         let _guard = lock.lock().await;
         let path = path.clone();
@@ -1766,6 +1815,14 @@ impl LocalApiState for DaemonState {
         }
         #[cfg(feature = "external-access")]
         {
+            // FR-155 P3b — the one-row lock first.
+            let _permit = match self
+                .take_for_change("the external-access password was not set")
+                .await
+            {
+                Ok(permit) => permit,
+                Err(refused) => return refused,
+            };
             let _guard = lock.lock().await;
             let path = path.clone();
             let password = password.expose().to_string();
@@ -1821,6 +1878,14 @@ impl LocalApiState for DaemonState {
                 message: "config editing is not available on this daemon".into(),
             };
         };
+        // FR-155 P3b — the one-row lock first.
+        let _permit = match self
+            .take_for_change("the external-access password was not cleared")
+            .await
+        {
+            Ok(permit) => permit,
+            Err(refused) => return refused,
+        };
         let _guard = lock.lock().await;
         let path = path.clone();
         let saved = tokio::task::spawn_blocking(move || {
@@ -1870,8 +1935,9 @@ impl LocalApiState for DaemonState {
         };
         let _guard = lock.lock().await;
         let path = path.clone();
+        // FR-155 P3b — a read writes nothing, so it takes no one-row lock.
         let loaded = tokio::task::spawn_blocking(move || {
-            crate::config::load(&path).map_err(|e| format!("loading config: {e:#}"))
+            crate::config::load_without_writing(&path).map_err(|e| format!("loading config: {e:#}"))
         })
         .await
         .unwrap_or_else(|e| Err(format!("config load task join: {e}")));
@@ -2035,7 +2101,10 @@ impl LocalApiState for DaemonState {
         let enabled = {
             let _guard = lock.lock().await;
             let path = config_path.clone();
-            match tokio::task::spawn_blocking(move || crate::config::load(&path)).await {
+            // FR-155 P3b — a read writes nothing, so it takes no one-row lock.
+            match tokio::task::spawn_blocking(move || crate::config::load_without_writing(&path))
+                .await
+            {
                 Ok(Ok(cfg)) => cfg.local_restart_enabled,
                 Ok(Err(e)) => {
                     return refuse(format!(
@@ -2492,7 +2561,8 @@ impl LocalApiState for DaemonState {
             };
         }
         let _guard = lock.lock().await;
-        let live = match crate::config::load(live_path) {
+        // FR-155 P3b — the live file is read, never written, here.
+        let live = match crate::config::load_without_writing(live_path) {
             Ok(c) => c,
             Err(e) => {
                 return Response::Error {
@@ -4236,6 +4306,108 @@ pub(crate) mod tests {
         let elsewhere: Arc<dyn LocalApiState> = Arc::new(half(consent_broker("refuses")));
         let answer = round_trip(elsewhere, person, scope, &say).await;
         assert!(matches!(answer, Some(Response::Error { .. })), "{answer:?}");
+    }
+
+    /// FR-155 P3b, M66 (the LocalAPI writers) — the device's name,
+    /// `ConfigSet`, the external password's set and clear, with the one-row
+    /// lock held by another run past their 10 s: each is refused with a line
+    /// that names the lock and says what did not happen; root's file and the
+    /// daemon's name are as before. Free, each lands. The routes' part is the
+    /// reconciler's cell of the same name.
+    #[tokio::test(start_paused = true)]
+    async fn a_local_change_with_the_lock_held_is_refused_and_changes_nothing() {
+        use crate::one_row::write::INTERACTIVE_WITHIN;
+        use crate::one_row::write::testing::{FakeLock, gate};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.machine_name = "old-name".into();
+        crate::config::save(&path, &cfg).unwrap();
+        let lock = FakeLock::new();
+        let (_tx, rx) = watch::channel(view());
+        let st = DaemonState::new(
+            "aid".into(),
+            "old-name".into(),
+            DaemonMode::Service,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            rx,
+            consent_broker("p3b-m66"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        )
+        .with_config_persist(path.clone(), Arc::new(tokio::sync::Mutex::new(())))
+        .with_write_gate(gate(&lock));
+        let bytes = std::fs::read(&path).unwrap();
+        lock.hold_elsewhere(true);
+
+        let start = tokio::time::Instant::now();
+        #[cfg_attr(not(feature = "external-access"), allow(unused_mut))]
+        let mut answers = vec![
+            (
+                "the device's name was not changed",
+                st.set_device_name("new-name").await,
+            ),
+            (
+                "local_restart_enabled was not changed",
+                st.config_set("local_restart_enabled", Some("true")).await,
+            ),
+            (
+                "the external-access password was not cleared",
+                st.external_password_clear().await,
+            ),
+        ];
+        #[cfg(feature = "external-access")]
+        answers.push((
+            "the external-access password was not set",
+            st.external_password_set(&Secret("a long enough passphrase".into()))
+                .await,
+        ));
+        let verbs = answers.len() as u32;
+        for (said, answer) in answers {
+            match answer {
+                Response::Error { message } => {
+                    assert!(message.starts_with(said), "{message}");
+                    assert!(
+                        message.contains(crate::one_row::ONE_ROW_LOCK)
+                            && message.contains("Nothing has changed"),
+                        "{message}"
+                    );
+                }
+                other => panic!("{said}: went through with the lock held: {other:?}"),
+            }
+        }
+        assert!(
+            start.elapsed() >= INTERACTIVE_WITHIN * verbs,
+            "each waited its 10 s"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "root's file as before"
+        );
+        assert_eq!(st.status().name, "old-name", "the daemon's name as before");
+
+        lock.hold_elsewhere(false);
+        assert!(matches!(
+            st.set_device_name("new-name").await,
+            Response::DeviceNameSet { .. }
+        ));
+        assert!(matches!(
+            st.config_set("local_restart_enabled", Some("true")).await,
+            Response::ConfigUpdated { .. }
+        ));
+        assert!(matches!(
+            st.external_password_clear().await,
+            Response::ExternalPassword(_)
+        ));
+        assert_eq!(crate::config::load(&path).unwrap().machine_name, "new-name");
+        assert_eq!(
+            lock.alive.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "let go after each change"
+        );
     }
 
     #[tokio::test]

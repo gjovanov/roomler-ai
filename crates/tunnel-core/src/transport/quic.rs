@@ -999,6 +999,10 @@ mod tests {
     /// tolerate an empty result (CI sandboxes with no egress route),
     /// asserting only the shape of whatever it does return.
     #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "its subject, host_candidates, finds the egress address with a connect() on a socket bound on 0.0.0.0, which raises a firewall prompt on Windows (#4500)"
+    )]
     fn host_candidates_are_dialable_or_empty() {
         let port = 51820;
         for addr in host_candidates(port) {
@@ -1019,6 +1023,10 @@ mod tests {
     /// round-trip a flow on loopback. Proves quinn's
     /// `Endpoint::new(socket, ..)` path + the shared config builders.
     #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(
+        windows,
+        ignore = "its subject gathers host candidates, whose egress query binds on 0.0.0.0, and hands quinn-udp the sockets, which probes GSO on a socket it binds to [::]:0; both raise a firewall prompt on Windows (#4500, #4548)"
+    )]
     async fn quic_from_socket_loopback_roundtrips() {
         use std::time::Duration;
 

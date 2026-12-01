@@ -922,9 +922,11 @@ const ROOT_HALF_READ: Duration = Duration::from_millis(1500);
 
 /// …and for a `ConfigSet`, which the person clicked for: long enough for a
 /// config load → validate → save on the root half, short enough that a
-/// wedged root half answers the click with an error, not a hang.
+/// wedged root half answers the click with an error, not a hang. FR-155 P3b
+/// — and long enough for the root half's wait for the one-row lock (up to
+/// 10 s, then a refusal that says why), so that refusal reaches the person.
 #[cfg(target_os = "macos")]
-const ROOT_HALF_WRITE: Duration = Duration::from_secs(5);
+const ROOT_HALF_WRITE: Duration = Duration::from_secs(20);
 
 /// #2871 — a client on the root half's person socket for this account
 /// (`/var/run/roomler-person/<uid>.sock`, FR-97 P2g), kept only when ROOT

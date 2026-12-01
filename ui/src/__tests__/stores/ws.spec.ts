@@ -76,6 +76,12 @@ class MockWebSocket {
     this.onmessage?.({ data: JSON.stringify(data) })
   }
 
+  // FR-162 P2 — the server's first frame on an accepted socket. The store is
+  // connected from it, not from the open.
+  simulateConnected(connectionId = 'conn-1') {
+    this.simulateMessage({ type: 'connected', user_id: 'u1', connection_id: connectionId })
+  }
+
   simulateClose() {
     this.readyState = MockWebSocket.CLOSED
     this.onclose?.()
@@ -138,10 +144,13 @@ describe('useWsStore', () => {
       expect(store.status).toBe('connecting')
     })
 
-    it('should transition to connected on WebSocket open', () => {
+    // FR-162 P2 — wsPageSeat.spec.ts has the rest of the page's part.
+    it("should transition to connected on the server's connected frame, not on the open", () => {
       const store = useWsStore()
       store.connect()
       mockWsInstance.simulateOpen()
+      expect(store.status).toBe('connecting')
+      mockWsInstance.simulateConnected()
       expect(store.status).toBe('connected')
     })
 
@@ -149,6 +158,7 @@ describe('useWsStore', () => {
       const store = useWsStore()
       store.connect()
       mockWsInstance.simulateOpen()
+      mockWsInstance.simulateConnected()
       expect(store.status).toBe('connected')
 
       mockWsInstance.simulateClose()
@@ -597,6 +607,7 @@ describe('useWsStore', () => {
       const store = useWsStore()
       store.connect()
       mockWsInstance.simulateOpen()
+      mockWsInstance.simulateConnected()
 
       vi.advanceTimersByTime(30_000)
 
@@ -794,6 +805,7 @@ describe('useWsStore tenant affinity (PR-1)', () => {
     const store = useWsStore()
     store.connect()
     mockWsInstance.simulateOpen()
+    mockWsInstance.simulateConnected()
     const live = mockWsInstance
     store.setTenantAffinity(other)
     expect(mockWsInstance).toBe(live)
