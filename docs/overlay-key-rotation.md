@@ -378,8 +378,8 @@ re-joins on a refusal.
 **DERP** still requires a registration's key to equal the row's. A mismatch that is a
 retired key is logged as `key_retired` rather than "stale row or rotation race"; a row
 whose **own** key is retired — admitted under `off` or `warn`, not re-joined since — is
-refused under `enforce` and logged under `warn` (`crates/modules/network/src/derp.rs:634-670`).
-The mode read fails **open** to `off` (`derp.rs:468`): the join enforces on the key the row
+refused under `enforce` and logged under `warn` (`crates/modules/network/src/derp.rs:673-709`).
+The mode read fails **open** to `off` (`derp.rs:490`): the join enforces on the key the row
 holds, and DERP is the floor that connects a node when nothing else does.
 
 ⚠️ Known limits, by design:
@@ -481,7 +481,7 @@ The server cannot see the device switch, so a switched-off device is still order
 | P2 wire: `key_retired` | `crates/remote_control/src/signaling.rs:496`, `:511`, test `:7582` |
 | P2 join: the check · the refusal · the ledger write · detail · reason · the self-heal | `crates/modules/network/src/overlay.rs:399-441`, `:472-503`, `:854`, `:875`, `:924` |
 | P2 order path: `OrderedBy` · `place_order` · the switch route | `crates/modules/network/src/routes/overlay_key.rs:114`, `:156`, `:353`, `:383`; nest `crates/modules/network/src/lib.rs:592`, `:650` |
-| P2 DERP | `crates/modules/network/src/derp.rs:468`, `:634-670` |
+| P2 DERP | `crates/modules/network/src/derp.rs:490`, `:673-709` |
 | P2 DAO: the check · the CAS write · the switch | `crates/services/src/dao/overlay_node.rs:170`, `:391-420`; `crates/services/src/dao/overlay_network.rs:326` |
 | P2 indexes | `crates/modules/network/src/lib.rs:850-854` |
 | P2 integration tests | `crates/tests/src/retired_key_tests.rs` |

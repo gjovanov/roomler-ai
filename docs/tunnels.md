@@ -2777,7 +2777,7 @@ pings every tunnel client's socket and ends one that has gone silent.
 
 Why these numbers: 30 s is the client's own keepalive (`WS_KEEPALIVE`,
 `agents/roomler-cli/src/forward.rs:67`) and the DERP socket's (`DERP_KEEPALIVE`,
-`crates/modules/network/src/derp.rs:92`), ten periods inside the 300 s idle timeout of
+`crates/modules/network/src/derp.rs:98`), ten periods inside the 300 s idle timeout of
 the proxy in front of the pods that `DERP_KEEPALIVE`'s note records. 3 periods is the
 client's own receive deadline (`WS_RX_DEADLINE`, `forward.rs:77`), so each side gives a
 dead link up in the same 90 s, and a client that vanished reads `offline` 90 s after
