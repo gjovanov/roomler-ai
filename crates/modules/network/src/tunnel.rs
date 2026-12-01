@@ -3570,12 +3570,14 @@ mod tests {
     /// #4680 — a write that takes longer than the base but completes within
     /// its frame's deadline does not end the socket: the frame is written, and
     /// the write side ends only with its queue. On the real clock, with the
-    /// test's base and the deployment's floor: the frame's deadline is the
-    /// base plus a second, and the link carries it in two and a half bases.
+    /// test's base and the deployment's floor: the link carries the frame in
+    /// the base plus a second, a second after the base alone would end the
+    /// write and a second before the frame's deadline (the base plus two), as
+    /// [`SLACK`] allows the runtime.
     #[tokio::test]
     async fn a_write_that_completes_after_the_base_within_its_deadline_keeps_the_socket() {
         let rc = test_base();
-        let after = 2 * BOUND + BOUND / 2;
+        let after = BOUND + Duration::from_secs(1);
         let (written, read) = futures::channel::mpsc::unbounded();
         let sink = WritesAfter {
             after,
@@ -3593,12 +3595,12 @@ mod tests {
             HOUR,
             send_deadline(&rc),
         ));
-        let frame = frame_of_32_kib();
+        let frame = frame_of_64_kib();
         let text = serde_json::to_string(&frame).unwrap();
         queue_tx.try_send(frame).unwrap();
         drop(queue_tx);
 
-        let ended = tokio::time::timeout(BOUND + Duration::from_secs(1) + SLACK, writer)
+        let ended = tokio::time::timeout(BOUND + Duration::from_secs(2) + SLACK, writer)
             .await
             .expect("the write side ends with its queue")
             .unwrap();
