@@ -780,6 +780,10 @@ pub struct OrgCtx {
     /// loop of root's daemon on a Mac its own ([`Self::with_key_orders`]).
     /// Every clone of the context is the same loop's.
     pub key_orders: crate::key_order::KeyOrders,
+    /// FR-155 P3b — a key order kept while another run holds the one-row
+    /// lock, on every loop: the connection's retry carries it out once the
+    /// lock is free. Every clone of the context is the same loop's.
+    pub write_kept: crate::one_row::write::Kept,
 }
 
 impl OrgCtx {
@@ -801,6 +805,7 @@ impl OrgCtx {
             tunnel_keep: None,
             rekey: Default::default(),
             key_orders: crate::key_order::KeyOrders::inert(),
+            write_kept: Default::default(),
         }
     }
 
@@ -824,6 +829,7 @@ impl OrgCtx {
             tunnel_keep: None,
             rekey: Default::default(),
             key_orders: crate::key_order::KeyOrders::inert(),
+            write_kept: Default::default(),
         }
     }
 
@@ -1440,6 +1446,7 @@ pub async fn run(
         tenant_id: cfg.tenant_id.clone(),
         agent_id: cfg.agent_id.clone(),
         token: ctx.token.clone(),
+        save_waits: Default::default(),
     };
     let _renewal_task = AbortOnDrop(tokio::spawn(crate::token_renewal::run(
         renewal.clone(),
@@ -2606,6 +2613,9 @@ async fn connect_once(
     // FR-155 P3-3 — the look at a kept key order: first `LOOK_EVERY` after the
     // connection opens, so the server's delivery at connect is handled first.
     let mut key_order_look = crate::key_order::look_interval();
+    // FR-155 P3b (W14) — the retry of a key order kept while another run held
+    // the one-row lock.
+    let mut write_kept_retry = crate::one_row::write::retry_interval();
 
     // Receive-liveness stamp: refreshed on EVERY inbound frame (the Pongs the
     // server auto-sends for our keepalive Pings count), checked against
@@ -3169,6 +3179,44 @@ async fn connect_once(
             _ = key_order_look.tick(), if ctx.key_orders.active() => {
                 let _stage = watchdog::enter(ctx.pump, "key_order.look");
                 if let Some(request_id) = ctx.key_orders.kept() {
+                    handle_server_msg(
+                        ctx,
+                        &cfg.tenant_id,
+                        &mut ws,
+                        ServerMsg::KeyRotate { request_id },
+                        peers,
+                        setups,
+                        tunnel_peers,
+                        tunnel_quic_peers,
+                        kept_quic_peers,
+                        &outbound_tx,
+                        tunnel_reap_tx,
+                        &mut pending_quic_setups,
+                        quic_setup_tx,
+                        idle_tx,
+                        encoder_preference,
+                        &indicator,
+                        &consent_broker,
+                        &cfg.forward_acl,
+                        &relay_regions_slot,
+                        &mut derp_ticket,
+                        cfg,
+                        remote_cfg,
+                        delegate.as_ref(),
+                        // Delivered on our own control WS: its replies belong here.
+                        None,
+                        carrier_ready_tx,
+                    )
+                    .await?;
+                }
+                watchdog::tick(ctx.pump);
+            }
+            // FR-155 P3b (W14) — a key order kept while another run held the one-row
+            // lock: each retry hands it to the same arm as an order that arrives now,
+            // which carries it out once the lock is free and keeps it while it is not.
+            _ = write_kept_retry.tick(), if ctx.write_kept.kept().is_some() => {
+                let _stage = watchdog::enter(ctx.pump, "key_order.write_kept");
+                if let Some(request_id) = ctx.write_kept.kept() {
                     handle_server_msg(
                         ctx,
                         &cfg.tenant_id,
@@ -4283,6 +4331,167 @@ fn key_rotation_ceiling_ok(tenant_id: &str) -> bool {
     true
 }
 
+/// The pushed config's answer on the primary loop of a device that opted in:
+/// reconcile against the file on DISK, and report. Idempotent — an
+/// already-matching desired state writes nothing, which matters because this
+/// runs on every single reconnect.
+///
+/// FR-155 P3b (W13) — the write takes the one-row lock first. While another
+/// run holds it, a push that matches the file is answered at once, since it
+/// writes nothing, and one that differs writes nothing and is not answered:
+/// the newest such push is parked, then written and answered once the lock
+/// is free ([`write_parked_push`]), and an older one never is. A push
+/// supersedes any parked one of its revision or below. Every answer runs
+/// inside the parked slot's lock, so a parked push is never written over a
+/// newer push's answer.
+pub(crate) async fn answer_config_push(
+    remote_cfg: &crate::remote_config::RemoteConfigServices,
+    revision: u64,
+    desired: &roomler_ai_remote_control::models::DesiredConfig,
+    outbound_tx: &mpsc::Sender<ClientMsg>,
+) {
+    let mut parked = remote_cfg.parked_pushes().await;
+    if parked
+        .newest
+        .as_ref()
+        .is_some_and(|push| push.revision <= revision)
+    {
+        parked.newest = None;
+    }
+    let taken = remote_cfg.write_gate().try_take();
+    let applied = match taken {
+        Ok(permit) => remote_cfg.apply_under(desired, &permit).await,
+        Err(_) => match remote_cfg.apply_if_no_write(desired).await {
+            Ok(Some(applied)) => Ok(applied),
+            Ok(None) => {
+                info!(
+                    revision,
+                    lock = crate::one_row::ONE_ROW_LOCK,
+                    "rc:agent.config — another run holds the one-row lock and this push differs \
+                     from the file: nothing is written yet; the newest such push is written and \
+                     answered once the lock is free (FR-155 P3b)"
+                );
+                if parked.newest.is_none() {
+                    parked.newest = Some(crate::remote_config::ParkedPush {
+                        revision,
+                        desired: desired.clone(),
+                        outbound: outbound_tx.clone(),
+                    });
+                }
+                if !std::mem::replace(&mut parked.waiter, true) {
+                    tokio::spawn(write_parked_push(remote_cfg.clone()));
+                }
+                return;
+            }
+            Err(e) => Err(e),
+        },
+    };
+    drop(parked);
+    report_applied(outbound_tx, revision, applied);
+}
+
+/// FR-155 P3b (W13) — the wait for the one-row lock on behalf of the parked
+/// push: every [`crate::one_row::write::RETRY_EVERY`] it tries the lock, and
+/// once it holds it, it writes the newest parked push and answers it on the
+/// connection that push came on. It ends when nothing is parked, or when that
+/// connection has closed: the server pushes again on the next.
+async fn write_parked_push(remote_cfg: crate::remote_config::RemoteConfigServices) {
+    let mut every = crate::one_row::write::retry_interval();
+    loop {
+        every.tick().await;
+        let mut parked = remote_cfg.parked_pushes().await;
+        let Some(push) = parked.newest.take() else {
+            parked.waiter = false;
+            return;
+        };
+        if push.outbound.is_closed() {
+            debug!(
+                revision = push.revision,
+                "rc:agent.config — the parked push's connection has closed: dropped, and the \
+                 server pushes again on the next"
+            );
+            parked.waiter = false;
+            return;
+        }
+        let taken = remote_cfg.write_gate().try_take();
+        let Ok(permit) = taken else {
+            parked.newest = Some(push);
+            continue;
+        };
+        parked.waiter = false;
+        info!(
+            revision = push.revision,
+            "rc:agent.config — the one-row lock is free: the parked push is written now (FR-155 P3b)"
+        );
+        let applied = remote_cfg.apply_under(&push.desired, &permit).await;
+        drop(permit);
+        report_applied(&push.outbound, push.revision, applied);
+        return;
+    }
+}
+
+/// The report of one push's reconcile ([`answer_config_push`]).
+fn report_applied(
+    outbound_tx: &mpsc::Sender<ClientMsg>,
+    revision: u64,
+    applied: Result<crate::remote_config::Applied, String>,
+) {
+    use roomler_ai_remote_control::models::ConfigOutcome;
+    match applied {
+        Ok(applied) if applied.is_noop() => {
+            debug!(revision, "rc:agent.config — already matches; nothing to do");
+            // Still reported. A converged device and a device that has
+            // not answered look identical otherwise, and the steady
+            // state of this feature is "everything already matches" —
+            // so the common case would be the one with no evidence.
+            report_config_status(outbound_tx, revision, ConfigOutcome::Noop, None);
+        }
+        Ok(applied) => {
+            // Two lists, deliberately never one: `exec_enabled` is in
+            // force NOW, while the ssh_* keys are only WRITTEN until
+            // the daemon restarts (the SSH server is spliced into the
+            // packet path at overlay-runtime build). Reporting them
+            // together would tell an operator SSH is on when it isn't.
+            info!(
+                revision,
+                live = ?applied.live,
+                needs_restart = ?applied.needs_restart,
+                "rc:agent.config applied"
+            );
+            if !applied.needs_restart.is_empty() {
+                warn!(
+                    keys = ?applied.needs_restart,
+                    "rc:agent.config — these need a daemon restart \
+                     to take effect"
+                );
+            }
+            let msg = ClientMsg::ConfigStatus {
+                revision,
+                outcome: ConfigOutcome::Applied,
+                live: applied.live.iter().map(|k| k.to_string()).collect(),
+                needs_restart: applied
+                    .needs_restart
+                    .iter()
+                    .map(|k| k.to_string())
+                    .collect(),
+                detail: None,
+            };
+            if outbound_tx.try_send(msg).is_err() {
+                debug!("rc:agent.config_status dropped (outbound queue full or closed)");
+            }
+        }
+        Err(e) => {
+            warn!(revision, %e, "rc:agent.config apply failed");
+            report_config_status(
+                outbound_tx,
+                revision,
+                ConfigOutcome::Failed,
+                Some(e.as_str()),
+            );
+        }
+    }
+}
+
 /// What a key order leaves the connection with ([`key_order`]).
 enum KeyOrderStep {
     /// The connection stays: the order was refused or failed (each reported),
@@ -4368,8 +4577,31 @@ async fn key_order(
         live_work,
     ) == crate::key_order::When::AfterLiveWork
     {
+        // FR-155 P3b — the look carries it from here, so the one-row lock's
+        // retry lets go of it.
+        ctx.write_kept.clear();
         return KeyOrderStep::Stays;
     }
+    // FR-155 P3b (W14) — the save takes the one-row lock first. While another
+    // run holds it, nothing is minted, saved or reported: the order is kept on
+    // the loop, and the connection's retry carries it out once the lock is
+    // free. Before the ceiling, which stamps when it passes, so a try that
+    // wrote nothing does not spend it.
+    let taken = remote_cfg.write_gate().try_take();
+    let Ok(permit) = taken else {
+        if ctx.write_kept.kept().as_deref() != Some(request_id) {
+            info!(
+                org = %ctx.label,
+                %request_id,
+                lock = crate::one_row::ONE_ROW_LOCK,
+                "rc:agent.key_rotate — kept: another run holds the one-row lock; it is carried \
+                 out once the lock is free (FR-155 P3b)"
+            );
+        }
+        ctx.write_kept.keep(request_id);
+        return KeyOrderStep::Stays;
+    };
+    ctx.write_kept.clear();
     // The device's OWN ceiling. The server has one too, but a bound
     // that exists only on the ordering side is not a bound.
     if !key_rotation_ceiling_ok(tenant_id) {
@@ -4418,7 +4650,7 @@ async fn key_order(
     // lost at the next restart, and the device would come back as
     // the key it just retired.
     let key_epoch = match remote_cfg
-        .rotate_overlay_key(ctx.is_primary, tenant_id, new_secret.clone())
+        .rotate_overlay_key(&permit, ctx.is_primary, tenant_id, new_secret.clone())
         .await
     {
         Ok(epoch) => epoch,
@@ -4440,6 +4672,7 @@ async fn key_order(
             return KeyOrderStep::Stays;
         }
     };
+    drop(permit);
     info!(
         org = %ctx.label,
         %request_id,
@@ -6608,61 +6841,7 @@ async fn handle_server_msg(
                 return Ok(());
             }
             // Opted in and primary: reconcile against the file on DISK.
-            // Idempotent — an already-matching desired state writes nothing,
-            // which matters because this runs on every single reconnect.
-            match remote_cfg.apply(&desired).await {
-                Ok(applied) if applied.is_noop() => {
-                    debug!(revision, "rc:agent.config — already matches; nothing to do");
-                    // Still reported. A converged device and a device that has
-                    // not answered look identical otherwise, and the steady
-                    // state of this feature is "everything already matches" —
-                    // so the common case would be the one with no evidence.
-                    report_config_status(outbound_tx, revision, ConfigOutcome::Noop, None);
-                }
-                Ok(applied) => {
-                    // Two lists, deliberately never one: `exec_enabled` is in
-                    // force NOW, while the ssh_* keys are only WRITTEN until
-                    // the daemon restarts (the SSH server is spliced into the
-                    // packet path at overlay-runtime build). Reporting them
-                    // together would tell an operator SSH is on when it isn't.
-                    info!(
-                        revision,
-                        live = ?applied.live,
-                        needs_restart = ?applied.needs_restart,
-                        "rc:agent.config applied"
-                    );
-                    if !applied.needs_restart.is_empty() {
-                        warn!(
-                            keys = ?applied.needs_restart,
-                            "rc:agent.config — these need a daemon restart \
-                             to take effect"
-                        );
-                    }
-                    let msg = ClientMsg::ConfigStatus {
-                        revision,
-                        outcome: ConfigOutcome::Applied,
-                        live: applied.live.iter().map(|k| k.to_string()).collect(),
-                        needs_restart: applied
-                            .needs_restart
-                            .iter()
-                            .map(|k| k.to_string())
-                            .collect(),
-                        detail: None,
-                    };
-                    if outbound_tx.try_send(msg).is_err() {
-                        debug!("rc:agent.config_status dropped (outbound queue full or closed)");
-                    }
-                }
-                Err(e) => {
-                    warn!(revision, %e, "rc:agent.config apply failed");
-                    report_config_status(
-                        outbound_tx,
-                        revision,
-                        ConfigOutcome::Failed,
-                        Some(e.as_str()),
-                    );
-                }
-            }
+            answer_config_push(remote_cfg, revision, &desired, outbound_tx).await;
         }
 
         // Fleet RPC — run one bounded command and answer with rc:rpc.result.
@@ -7212,12 +7391,14 @@ async fn handle_server_msg(
         // `rc:agent.update` / `rc:agent.config`, which drive machine-wide
         // state. Every branch reports, refusals included: the operator is
         // looking at a security action "in flight" and each refusal has a
-        // different fix. One branch sends no report: FR-155 P3-3's wait
+        // different fix. Two branches send no report. FR-155 P3-3's wait
         // ([`key_order`]), where an `[[orgs]]` loop of root's daemon on a Mac
         // keeps the order while the entry's overlay is off and the host holds
-        // live work. The order stays on the server's row, delivered and
+        // live work: the order stays on the server's row, delivered and
         // unanswered, and the connection's look carries it out when that work
-        // ends.
+        // ends. And FR-155 P3b's, where another run holds the one-row lock:
+        // the order is kept the same way, and the connection's retry carries
+        // it out once the lock is free.
         ServerMsg::KeyRotate { request_id } => {
             let step = key_order(
                 ctx,
@@ -14993,5 +15174,166 @@ mod key_order_tests {
         );
         assert_eq!(ctx.key_orders.kept(), None, "nothing kept");
         assert_eq!(ctx.key_orders.carried("ko-m48-another"), None);
+    }
+
+    /// M62 — a key order while another run holds the one-row lock: nothing
+    /// is minted, saved or reported, the device's ceiling is not spent, and
+    /// the order is kept on the loop, whatever its key-order handle. Once the
+    /// lock is free, the loop's retry carries it out once: one key change and
+    /// one `rotated`, and nothing kept after it.
+    #[tokio::test]
+    async fn a_key_order_waits_for_the_lock() {
+        use crate::one_row::write::testing::{FakeLock, gate};
+        let mut rig = Rig::new("m62", &[("ko-m62-a", true), ("ko-m62-b", true)]);
+        let lock = FakeLock::new();
+        rig.remote_cfg = rig.remote_cfg.clone().with_write_gate(gate(&lock));
+        for (tenant, handle) in [("ko-m62-a", active()), ("ko-m62-b", KeyOrders::inert())] {
+            let ctx = rig.ctx(tenant, handle);
+            let (tx, mut rx) = connection();
+            let id = format!("{tenant}-order");
+            lock.hold_elsewhere(true);
+            let step = rig.order(&ctx, tenant, &id, Busy::IDLE, &tx).await;
+            assert_eq!(
+                reports(&mut rx),
+                Vec::new(),
+                "{tenant}: nothing is sent while held"
+            );
+            assert_eq!(rotated(&step), None, "{tenant}: the connection stays");
+            assert_eq!(
+                rig.saved(tenant),
+                (Some(old_secret(tenant)), EPOCH),
+                "{tenant}: nothing saved"
+            );
+            assert_eq!(
+                ctx.write_kept.kept().as_deref(),
+                Some(id.as_str()),
+                "{tenant}: kept"
+            );
+            // The retry while still held keeps it, and sends nothing.
+            let step = rig.order(&ctx, tenant, &id, Busy::IDLE, &tx).await;
+            assert_eq!(rotated(&step), None);
+            assert_eq!(reports(&mut rx), Vec::new());
+
+            lock.hold_elsewhere(false);
+            let kept = ctx.write_kept.kept().unwrap();
+            let step = rig.order(&ctx, tenant, &kept, Busy::IDLE, &tx).await;
+            assert_eq!(
+                rotated(&step),
+                Some((secret_for(&id), EPOCH + 1)),
+                "{tenant}: carried out once free, the ceiling unspent"
+            );
+            assert_eq!(rig.saved(tenant), (Some(secret_for(&id)), EPOCH + 1));
+            assert_eq!(reports(&mut rx), vec![rotated_report(tenant, &id)]);
+            assert_eq!(
+                ctx.write_kept.kept(),
+                None,
+                "{tenant}: nothing kept after it"
+            );
+            assert_eq!(
+                lock.alive.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "let go"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod one_row_write_tests {
+    //! FR-155 P3b (D2) — the pushed config on root's daemon on a Mac while
+    //! another run holds the one-row lock. On fakes: a config in a temp
+    //! folder, the lock as a stand-in, the server as a channel.
+    use super::*;
+    use crate::one_row::write::RETRY_EVERY;
+    use crate::one_row::write::testing::{FakeLock, gate};
+    use roomler_ai_remote_control::models::{ConfigOutcome, DesiredConfig};
+
+    /// Every config report sent so far: its revision and outcome.
+    fn statuses(rx: &mut mpsc::Receiver<ClientMsg>) -> Vec<(u64, ConfigOutcome)> {
+        let mut sent = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let ClientMsg::ConfigStatus {
+                revision, outcome, ..
+            } = msg
+            {
+                sent.push((revision, outcome));
+            }
+        }
+        sent
+    }
+
+    fn exec(on: bool) -> DesiredConfig {
+        DesiredConfig {
+            exec_enabled: Some(on),
+            ..DesiredConfig::default()
+        }
+    }
+
+    /// M63 — a push while another run holds the one-row lock: one that
+    /// matches the file is answered `noop` at once; one that differs is not
+    /// answered and writes nothing, and the newest such push is written and
+    /// answered `applied` once the lock is free, the older one never.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_that_matches_is_answered_while_the_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.exec_enabled = false;
+        cfg.ssh_enabled = false;
+        crate::config::save(&path, &cfg).unwrap();
+        let lock = FakeLock::new();
+        let svc = crate::remote_config::RemoteConfigServices::new(
+            path.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            true,
+        )
+        .with_write_gate(gate(&lock));
+        let (tx, mut rx) = mpsc::channel(16);
+        lock.hold_elsewhere(true);
+        let before = std::fs::read(&path).unwrap();
+
+        answer_config_push(&svc, 1, &exec(false), &tx).await;
+        assert_eq!(
+            statuses(&mut rx),
+            [(1, ConfigOutcome::Noop)],
+            "a match is answered at once"
+        );
+
+        answer_config_push(&svc, 2, &exec(true), &tx).await;
+        let newest = DesiredConfig {
+            exec_enabled: Some(true),
+            ssh_enabled: Some(true),
+            ..DesiredConfig::default()
+        };
+        answer_config_push(&svc, 3, &newest, &tx).await;
+        tokio::time::sleep(RETRY_EVERY * 3).await;
+        assert_eq!(
+            statuses(&mut rx),
+            [],
+            "a difference is not answered while held"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing written");
+
+        lock.hold_elsewhere(false);
+        tokio::time::sleep(RETRY_EVERY * 2).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        let back = crate::config::load(&path).unwrap();
+        assert!(
+            back.exec_enabled && back.ssh_enabled,
+            "the newest push is written"
+        );
+        assert_eq!(
+            statuses(&mut rx),
+            [(3, ConfigOutcome::Applied)],
+            "and answered, once"
+        );
+        assert_eq!(
+            lock.alive.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "let go"
+        );
     }
 }

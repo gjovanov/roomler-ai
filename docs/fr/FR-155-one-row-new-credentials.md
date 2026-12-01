@@ -3,9 +3,11 @@
 **Issue:** [#4467](https://github.com/gjovanov/roomler-ai/issues/4467) · **Status:** claimed 2026-11-25; P1a merged
 (#4470), P1b merged (#4517), P1c merged (#4530), P1d merged (#4557), P1e-1 merged (#4565, the work a commit
 starts), P1e-2 merged (#4568, the regional relays), P1f (the switch on, D5) after it, P2 merged (#4618), ahead of
-P1f, P2b merged (#4655), and P3 in four PRs: P3-1 merged (#4660: `rekey.json`'s reader and the one-row lock), P3-2
+P1f, P2b merged (#4655), P3 in four PRs: P3-1 merged (#4660: `rekey.json`'s reader and the one-row lock), P3-2
 merged (#4691: root's daemon carries the re-key), P3-3 merged (#4708: a key order waits for live work on an entry
-whose overlay is off), and P3-4 in review (#4724: the conversion writes `rekey.json` and says what is true).
+whose overlay is off) and P3-4 merged (#4724: the conversion writes `rekey.json` and says what is true); and P3b in
+review (#4735: root's daemon and root's verbs write root's file under the one-row lock, and a verb that takes a
+label `rekey.json` names closes its entry).
 D1–D3, D5 and D6 were decided on 2026-11-25, with two requirements added (Q1, Q2), and P3's split and the rules of
 its PRs on 2026-11-29; D4 is open, for P4.
 **Builds on:** [FR-43](FR-43-macos-single-enrollment.md) P3c (`sudo roomlerd one-row`),
@@ -401,6 +403,91 @@ the detached run takes it, and the process that says the plan and waits for that
 the lock held tries again every 500 ms for 60 s, then is refused with nothing changed; a `--dry-run` takes none and
 never waits. The daemon's re-key takes it with `LOCK_NB`. The kernel releases it when a process dies.
 
+**Root's daemon writes under it too (P3b, D2; as built 2026-12-01, #4735).** On a Mac, root's daemon takes the
+one-row lock for every write it makes to `/etc/roomler/config.toml`, then the daemon's config write lock, and lets go
+of them in the other order. It never waits for the one-row lock while it holds the write lock, so a conversion, a
+`--revert` and the daemon never wait on each other in a circle, however long a hold lasts. One gate a run decides it
+(`agents/roomlerd/src/one_row/write.rs:94-125`, made at `agents/roomlerd/src/app.rs:4228-4236`): the lock is tried
+for root's daemon on a Mac, never for a GUI worker it starts, with `ROOMLERD_ONE_ROW_WRITE_LOCK` not `0`, the switch
+read once as the gate is made. A take gives a permit (`agents/roomlerd/src/one_row.rs:177`) that only a writer's
+entry point takes; the writer hands it to its save and never takes again, since `flock` belongs to an open file
+description and a second take in the same process is refused like another run's (M42). The re-key's look hands its
+save of the rotated token the look's own permit. Any failure to open the lock file, as opposed to finding it held,
+fails open: the run's writes take the config write lock alone, with one warning a run
+(`agents/roomlerd/src/one_row/write.rs:133-154`), since no conversion or revert can take that file either.
+
+From P3b, three kinds of work take the lock: a `roomlerd one-row` run or its `--revert`, a root `roomlerd` verb
+(below), and a write of root's daemon. Each refusal for the lock names all three in these words, and says that nothing
+has changed and to run it again once the lock is free: a conversion's or a `--revert`'s
+(`agents/roomlerd/src/one_row.rs:2415-2420`), a root verb's (`agents/roomlerd/src/one_row/root_verb.rs:112-117`) and a
+local change's (`agents/roomlerd/src/one_row/write.rs:258-265`), which first says what did not happen. The start's
+line for its SSH host key names the first two, since the daemon's own writes begin after it
+(`agents/roomlerd/src/one_row/write/start.rs:99-102`).
+
+A read of the config writes nothing (`crates/agent-core/src/config.rs:5371-5401`): where the file does not parse,
+the read takes its values from the previous good file, `config.toml.prev`, with that file's run marks cleared, and
+leaves both files as they are; the next write restores the file. Every read that is not a writer's own load reads
+this way, on every platform: `roomlerd org ls`, and the token reads of the recovery and of the re-key's look among
+them (M41 lists each site).
+
+| Write | While another run holds the lock |
+|---|---|
+| a key order (`agents/roomlerd/src/signaling.rs:4585-4603`) | tried after P3-3's wait for live work and before the device's 60 s ceiling. Nothing is minted, saved or reported, the ceiling is not used, and the connection stays: the order's id is kept on the loop, the newest in place of an older one, and the loop hands it to the order's arm again every 5 s (`:3214-3251`), which carries it out once the lock is free. A daemon that stops first leaves the order unanswered, and the server delivers it again at the first connect 120 s or more after its delivery (`crates/remote_control/src/models.rs:11491-11503`) |
+| a pushed setting (`agents/roomlerd/src/signaling.rs:4347-4431`) | a push that needs no write to the file is answered at once. One that needs a write writes nothing and is not answered yet: the newest such push is kept, and one task tries the lock every 5 s, then writes it and answers it on the connection it came on; an older one is never written. A kept push whose connection has closed is dropped, and the server pushes again at the next connect |
+| a renewal's save (`agents/roomlerd/src/token_renewal.rs:347-359`, `:474-500`, the retry `:572-578`) | the renewal's save takes the one-row lock (P3b); held, the renewed token waits unsaved and the slot keeps the token in use, which stays valid to its own `exp`. The save is tried every 5 s, asking the server nothing, and once it lands the slot takes the renewed token, or the one a re-enrollment wrote meanwhile. After a refused token (FR-103's recovery, `:451-466`), the renewed token is used at once and saved the same way |
+| a join (`agents/roomlerd/src/org_join.rs:127-171`) | waits for the lock before its exchange, trying every second for 5 min at most, then is refused with its token unused; on a Mac, with the gate on, the exchange is bounded at 30 s, since it runs inside the hold |
+| the start's saves: the migration, the minted keys, the ports, the run marks (`agents/roomlerd/src/app.rs:4262-4426`, `agents/roomlerd/src/one_row/write/start.rs:58-104`) | nothing is written, and the daemon connects. Its settle tries every 5 s and, once the lock is free, writes the start's config where the file is as the start loaded it, and otherwise each change again on the file as it is, a key or a port only where the file has none (`agents/roomlerd/src/one_row/write/start.rs:200-286`). A minted SSH host key is not saved, so it serves nothing that run. A file that does not load is not restored: the start runs on the previous good file's values (`agents/roomlerd/src/app/config_at_start.rs:129-150`) |
+| the crash bookkeeping (`agents/roomlerd/src/app.rs:4544-4594`, `agents/roomlerd/src/one_row/write/start.rs:159-176`) | a run that did not mark itself clean reads as ended by its host (`EndedByItsHost`): no crash is counted and no rollback runs at that start, since each process that holds the lock across a daemon start restarts the daemon (the conversion, `--revert`) or holds it for seconds (a root verb). A real crash during a hold goes uncounted, and a crash loop is counted again from the first start that finds the lock free. A start that finds the lock free and rolls back after repeated crashes keeps the run's permit through the rollback's download, so a conversion, a root verb or a local change made then is refused, each with its own line |
+| the clean-run promotion (`agents/roomlerd/src/app.rs:5935-5980`) | after the start's settle has ended, tried every 5 s until saved |
+| a local change: the device's name, `ConfigSet`, the external-access password's set and clear, each route verb (`agents/roomlerd/src/localapi_state.rs:879-890`, `agents/roomlerd/src/tunnel/route_reconciler.rs:1007-1016`) | waits 10 s, then is refused with a line that says what did not happen, names the lock and the three kinds of work that take it, and says that nothing has changed and that it can be run again once the lock is free (`agents/roomlerd/src/one_row/write.rs:258-265`). A route verb takes the lock before its change in memory, and a removal or an enable whose save fails is undone there, as an add and a replace are |
+| the stop's mark and a deliberate end's (`agents/roomlerd/src/app.rs:6157-6171`, `agents/roomlerd/src/run_end.rs:211-241`) | waited for within the end's 2 s budget, then left out with a line, and the stop reads the file without writing it. The next start reads that run as ended by its host while the lock is still held, and counts it once the lock is free |
+
+No wait holds up the daemon's stop, and none ends a connection or a session: the start's settle and the clean-run
+promotion end with the stop, a loop's retries end with its loop, and a join or a local change waits in a task of its
+own. The CLI's and the companion's calls wait for the daemon's answer, which comes within 10 s for these writes: the
+CLI without a bound (`crates/localapi/src/lib.rs:6342`), and the companion's write to the root half up to 20 s
+(`agents/roomler-desktop/src/commands.rs:923-929`), so the refusal's line reaches the person. Off root's daemon on a
+Mac nothing takes the lock, and every writer writes as before P3b.
+
+**Root's verbs take it too, and close a re-key entry whose label they take (P3b; as built 2026-12-01, #4735).**
+`roomlerd enroll`, `adopt-enrollment`, `re-enroll` and `org`, run as root on a Mac with a `--config` that names root's
+file, `/etc/roomler/config.toml`, the file root's daemon is given, take the one-row lock before they read that file
+and hold it to their end, as a conversion and its `--revert` take it: tried every 500 ms for 60 s, then refused with
+nothing changed (`agents/roomlerd/src/one_row/root_verb.rs:70-123`; `agents/roomlerd/src/app.rs:2904`, `:3241`,
+`:3413`, `:3542`). A `--config` path names root's file as written, as the same file (the same device and inode, so
+`/private/etc/roomler/config.toml`, where the `/etc` link leads, and a path through `..` name it), or, before the file
+is made, as `config.toml` in the folder that root's file's folder resolves to
+(`agents/roomlerd/src/one_row/root_verb.rs:238-259`). `org ls` writes nothing and takes no lock. Elsewhere, and with
+`ROOMLERD_ONE_ROW_WRITE_LOCK=0`, read once a verb, a verb takes no lock and marks nothing. A verb's write that takes
+an `[[orgs]]` enrollment away from the label a `rekey.json` entry names (the label removed, promoted, given to another
+enrollment, or refreshed to another row) marks that entry in the same write path, under the same lock
+(`agents/roomlerd/src/one_row/root_verb.rs:129-186`, `:290-357`). An entry is taken when the file the verb read holds
+its label with its identity (server, tenant, `agent_id`) and the file it writes does not. Where the written file keeps
+that enrollment decides:
+
+| The entry | The written file keeps its enrollment, as the primary or under another label | The written file holds it nowhere |
+|---|---|---|
+| `pending` | `moot`, and a line: its re-key was not asked, and where the enrollment now is it is not asked, so its credentials stay as the conversion moved them | `moot`, with no line: the enrollment left with the verb's own words |
+| `requested` | the write is refused, and nothing changes on the device; the line names the label and `roomler status`, and asks for the verb again once that reads `current` for it. `enroll` and `re-enroll` use their enrollment token at the server before their write, so under them the line also says that the token is used and that the next run needs a new one | `moot`, and a line: the re-key was in flight, and ends with the enrollment's removal from this device |
+| `refused` | `moot`, and a line: the server had refused the re-key, as `roomler status` said, and the record is closed | the same |
+| `done`, `moot` | as it is | as it is |
+
+A changed entry loses its rotation key and is stamped with the release and the time; every other entry stays as it
+was. Root's file is written first, then `rekey.json`, in one replace made durable. A `rekey.json` write that fails
+after root's file is saved leaves that file as written, ends in success, and its line names the file and the label. A
+write that takes no enrollment reads no `rekey.json`; an absent one is not made, and one that cannot be read refuses
+only a write that takes an enrollment. Since a stop between the two writes can leave a `requested` entry whose
+enrollment root's file holds nowhere, which nothing can finish, `--revert` waits only for a `requested` entry whose
+enrollment root's file still holds, under any label or as the primary, and for every one when root's file cannot be
+read (`agents/roomlerd/src/one_row.rs:4820-4845`). So an `org rm` of an org whose re-key is in flight, and whose
+server no longer answers, lets a revert run.
+
+A pushed join that refreshes a label to another row is not a root verb: it is left to the look, whose step 1.1 writes
+`moot` for a `pending` or `requested` entry whose identity root's file no longer holds
+(`agents/roomlerd/src/credential_rotation.rs:503-515`). The look reaches a `pending` entry only while
+`ROOMLERD_CREDENTIAL_ROTATION` is on (`may_ask`, `:361-367`), so with that switch at `0` such an entry reads
+`rekey_pending` until the switch is on.
+
 **Each moved enrollment, in root's daemon:**
 
 1. **Before a connect attempt**, while its entry is `pending` and a look is due, or `requested`, and the lock is
@@ -672,6 +759,8 @@ that root's daemon never starts, so a revert that stopped is followed by no requ
 it is `revert`'s first effect (`agents/roomlerd/src/one_row.rs:4139`), `rekey_moot` (`:4486`), which writes each
 `pending` entry as `moot` in one write made durable, under the one-row lock the run holds. It reads no switch. A
 revert with no `rekey.json`, or with no entry `pending`, writes nothing there.
+From P3b on, a `requested` entry whose enrollment root's file holds nowhere refuses no revert ("Root's verbs take it
+too", under "The one-row lock" above).
 
 **The undo** applies the same splice, from root's config as the undo reads it before root's file goes back. A
 conversion retires nothing before it commits, so the splice changes nothing there; it is there so that the undo's
@@ -793,6 +882,7 @@ A Mac whose root records are all gone does not read as converted (`converted_roo
 | P1 | `rc.agent_token_rotation` (`ROOMLER__RC__AGENT_TOKEN_ROTATION`); the route also answers 404 while `rc.token_generation_check` is off | 404 for a first call: devices keep their credentials, keep working, show `rekey_pending` and look again after 12 h; a replay is answered. Nothing of P1c runs: no read at the registration, no check. Nothing of P1d's DERP half runs: no read at a DERP registration, no DERP check, and last-writer-wins as before; with no commit, the hook never runs. Nothing of P1e runs: no work starts, and a replay is answered at once, as before; no floor is stored or pushed, so no regional relay holds a live set, and a re-registration there is last-writer-wins, as before (a floor a relay already holds lasts to its `until`). Off by default until P1f; from then on the fleet-wide switch (D5) |
 | P2 | `ROOMLERD_ONE_ROW_SPLICE=0` | a revert refuses a person whose credentials differ, and never puts the kept ones back (fails closed) |
 | P3 | `ROOMLERD_CREDENTIAL_ROTATION=0`, read once at root's daemon's start | no first request; the entries stay recorded and visible (`Status` reads `rekey_pending`), and a `requested` one is asked again with its key; a key order runs at once; a conversion writes no `rekey.json`. `--revert`'s `moot` write reads no switch |
+| P3b | `ROOMLERD_ONE_ROW_WRITE_LOCK=0`, read once at root's daemon's start and once a root verb | root's daemon writes its config under its own write lock alone, as before P3b, and a root verb takes no lock and marks nothing in `rekey.json`; a read of the config still writes nothing |
 | P4 | `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` | nothing recorded at start |
 
 ### Tests
@@ -872,6 +962,15 @@ Windows (the whole --lib suite)" (`:2160-2164`). A new module (`credential_rotat
 steps on Linux and Windows, and joins the macOS step's filter (`:1689`) in the same PR. P3-3's `key_order::` does
 the same, with `signaling::key_order_tests::` and M16's `remote_config::tests::a_key_order_changes_an_overlay_off_orgs_entry`.
 
+P3b's cells run in the full `--lib` steps on Linux and Windows. On macOS the step's filter already lists the modules
+of most of them: `one_row::` (the gate, the start's writes, the root verbs and the revert's count),
+`app::config_at_start::` (the start's restore) and `signaling::key_order_tests::` (M62). The others (the push, the
+renewal, the join, the local changes, the reads, the marks) run on Linux and Windows only, each through the lock's
+stand-in (`one_row::write::testing`), and M68's agent-core half runs in `rust-unit`, "Run the remaining crates' unit
+tests" (`:568-577`, `-p roomler-node-core`). One cell takes a Mac's real `flock` and runs on macOS only: M42's
+`on_a_mac_a_take_holds_the_lock_until_its_permit_drops`. M81's four cells make files and a link in a temp folder
+and are `cfg(unix)`: they run on Linux and macOS, and not on Windows.
+
 M1 to M5, and M4's part in the child, fail at P2's cells, before its change, by their assertions in all three lanes
 (run [46181048983](https://github.com/gjovanov/roomler-ai/actions/runs/46181048983): Linux
 [job 141100519778](https://github.com/gjovanov/roomler-ai/actions/runs/46181048983/job/141100519778), macOS
@@ -918,6 +1017,20 @@ look (`credential_rotation::before_connect`) on the record the conversion wrote,
 `credential_rotation::testing`'s stand-in server. M58 and M59 run P3-2's look on that stand-in server with the
 clock paused, as P3-2's cells do; M59 and M13 pass at P3-4's cells and on its change, as M58's controls.
 
+M41, M42 and M60 to M83 fail at P3b's cells, before its change, by their assertions, each in the lanes that run it,
+M81's control aside (run [46532945881](https://github.com/gjovanov/roomler-ai/actions/runs/46532945881): Linux
+[job 142251509200](https://github.com/gjovanov/roomler-ai/actions/runs/46532945881/job/142251509200), macOS
+[job 142251509042](https://github.com/gjovanov/roomler-ai/actions/runs/46532945881/job/142251509042), Windows
+[job 142251509415](https://github.com/gjovanov/roomler-ai/actions/runs/46532945881/job/142251509415), Rust unit tests
+[job 142251508928](https://github.com/gjovanov/roomler-ai/actions/runs/46532945881/job/142251508928)). The cells bring
+P3b's interfaces with each one still doing what the base does, so they compile before the change. M81's control,
+`another_file_in_roots_folder_does_not_name_it`, passes at the cells as on the change: there root's file is named
+only as written, as the base's take names it. M42 pins what the
+design rests on: the look's save took no lock of its own before P3b either, and at the cells M42 fails only because
+their gate takes nothing. The daemon's cells run its writers against a stand-in of the lock that counts its opens and
+can be held by another run or be unusable (`one_row::write::testing`), on tokio's paused clock where a wait is timed;
+the root verbs' cells run a verb's one write with a stand-in `rekey.json`.
+
 | # | Cell | Phase | Asserts |
 |---|---|---|---|
 | M1 | `splice_gives_the_restored_half_roots_current_credentials` | P2 | a primary and two `[[orgs]]` entries, one of them not root's (left alone); every other field byte-identical |
@@ -960,6 +1073,8 @@ clock paused, as P3-2's cells do; M59 and M13 pass at P3-4's cells and on its ch
 | M38 | `a_revert_begun_is_followed_by_no_request` | P3-2 | a revert stopped right after its first effect (each `pending` entry `moot`), then root's daemon's look, with the switch off and on: no request; stopped at each later point: no request; stopped before that first effect: nothing changed, and the look asks. The revert reads no switch: with no `rekey.json`, as a conversion run with the switch off leaves none, it writes none |
 | M39 | `a_conversion_with_the_switch_off_writes_no_rekey_record` | P3-4 | `ROOMLERD_CREDENTIAL_ROTATION=0`: no `rekey.json`, and the conversion's calls, files and lines are those of the same conversion with the switch on, less the record and its write, the wait's reads and the lines of new credentials |
 | M40 | `with_the_switch_off_no_first_request_is_made_and_a_requested_entry_is_asked` | P3-2 | `ROOMLERD_CREDENTIAL_ROTATION=0`: a `pending` entry makes no request and plans no reconnect, stays recorded and `Status` reads `rekey_pending`; a `requested` one is asked again with its key, and finishes |
+| M41 | `every_root_config_write_takes_the_one_row_lock` | P3b | a source scan of `agents/roomlerd/src` outside its tests: every save and every load of the config is a listed site, each with how it takes its permit or why it needs none: the daemon's writers (`remote_config.rs`, `localapi_state.rs`, the routes, the join, the start and its settle, the clean run, the stop, a deliberate end) under a permit from their entry point, the root verbs under theirs, every read through the load that writes nothing. A call added, moved or removed turns it red until it is listed |
+| M42 | `a_save_inside_the_look_takes_no_second_lock`, with `one_row::write::tests::a_take_holds_the_lock_until_its_permit_drops` and, on macOS only, `on_a_mac_a_take_holds_the_lock_until_its_permit_drops` | P3b | the look's save of the rotated token, inside the look's hold: the lock is taken once and let go once, and the save lands under the config write lock alone. A take holds the lock until its permit drops, and a second take in the same process is refused meanwhile, as another run's is; on a Mac, through the real `flock` on a file of the test's |
 | M43 | `a_key_order_runs_at_once_with_the_switch_off` | P3-3 | with the switch off, or on a loop P3-3 does not cover, under live work with the overlay off: the order runs at once. The same entry with the switch on waits. The gate (`key_order::tests::a_key_order_waits_only_on_the_orgs_entries_of_roots_daemon_on_a_mac`): only root's daemon on a Mac with the switch on keeps an order (P3-2's `carries_rekey` and `Settings.enabled`), and each loop's handle is its own |
 | M44 | `a_kept_key_order_is_saved_before_it_is_reported` | P3-3 | a kept order carried out: when its `rotated` report is read, the file holds the new key and epoch. A kept order whose save fails: one `failed` report, the file as it was, nothing kept and nothing answered again |
 | M45 | `a_second_key_order_replaces_the_kept_one` | P3-3 | X kept, then Y under live work: Y is kept and nothing is sent; with no work left, the look carries out Y alone. Y arriving once the work has ended runs at once, and nothing stays kept |
@@ -977,6 +1092,30 @@ clock paused, as P3-2's cells do; M59 and M13 pass at P3-4's cells and on its ch
 | M57 | `a_moved_token_whose_generation_does_not_read_gets_no_entry` | P3-4 | of two moved labels, the one whose token carries no generation this release reads gets no entry and the words before P3; the other is recorded and named |
 | M58 | `a_404_to_a_first_request_looks_again_after_the_renewals_interval` | P3-4 | a 404 to the first request with a new key: the entry goes back to `pending`, its key dropped, and `Status` reads `rekey_pending`; no reconnect planned at the retry period's end, nor up to 1 s before the renewal's interval ends, and a look on a reconnect meanwhile asks nothing; after the interval, the reconnect, and the look asks |
 | M59 | `a_404_to_a_replay_keeps_the_key_and_the_retry_period` | P3-4 | a `requested` entry's replay answered 404: the entry stays `requested` with the same key, `Status` reads `rekey_pending`, and step 2 plans its reconnect after the retry period, as before P3-4. A control, green before P3-4's change too: it fails a change that gives every 404 the renewal's interval |
+| M60 | `the_one_row_lock_comes_before_the_config_lock` | P3b | a pushed setting's write with the daemon's config write lock held elsewhere: the one-row lock is already held while the write waits for the config lock, and let go after the save, which lands. Every other writer takes its permit at its entry point, before the config lock (M41) |
+| M61 | `a_renewed_token_is_saved_once_the_lock_is_free` | P3b | a renewal with the lock held: the renewed token waits unsaved, the token in use stays, and the file is unchanged; once the lock is free the save lands and the slot takes the renewed token, with no second request to the server. A file re-enrolled meanwhile keeps its token, and the slot takes that one. After a refused token (the recovery), the renewed token is used at once and saved later |
+| M62 | `a_key_order_waits_for_the_lock` | P3b | a key order with the lock held: nothing minted, saved or reported, the device's 60 s ceiling not spent, and the order kept on the loop, whatever the loop's key-order handle; once the lock is free, the loop's retry carries it out once: one key change, one `rotated`, and nothing kept after it |
+| M63 | `a_push_that_matches_is_answered_while_the_lock_is_held` | P3b | a push with the lock held: one that matches the file is answered `noop` at once; one that differs writes nothing and is not answered, and once the lock is free the newest such push is written and answered `applied`, an older one never |
+| M64 | `a_start_with_the_lock_held_writes_once_it_is_free`, with `app::config_at_start::tests::a_start_with_the_lock_held_restores_nothing` | P3b | a start that finds the lock held writes nothing while it is held; once it is free the start's config is written where the file is as the start loaded it, and otherwise the run marks again and a key only where the file has none, the newer file's values kept. A start whose file does not load runs on the previous good file's values, its run marks cleared, and restores nothing, both files as they were; with the lock free, it restores, as before |
+| M65 | `a_start_that_finds_the_lock_held_counts_no_crash` | P3b | a run that did not mark itself clean, and the lock held at the next start: `EndedByItsHost`, no crash counted, no rollback at that start; with the lock free, as before P3b |
+| M66 | `a_local_change_with_the_lock_held_is_refused_and_changes_nothing` (`localapi_state.rs` and `tunnel/route_reconciler.rs`), with `a_route_change_whose_save_fails_leaves_the_routes_as_they_were` | P3b | the device's name, `ConfigSet`, the external-access password's set and clear, and each route verb, the lock held past their 10 s: each refused with a line that names the lock and says what did not happen; root's file, the daemon's name and the routes in memory as before. Free, each lands. A route removal or enable whose save fails is undone in memory, as an add and a replace are |
+| M67 | `a_join_waits_for_the_lock_before_it_uses_its_token` | P3b | a pushed join with the lock held: the server is asked nothing and the file is not written, and at 5 min the join is refused with its token unused; a join whose wait sees the lock let go exchanges its token then, and writes the org |
+| M68 | `a_read_of_roots_file_writes_nothing` (`remote_config.rs`, and agent-core's `config::tests::`) | P3b | a config that is missing or does not parse, beside a previous good file that does: the token reads of the recovery and of the re-key's look, and agent-core's load that writes nothing, answer from the previous good file, its run marks cleared, and neither file is written |
+| M69 | `every_wait_for_the_lock_ends_with_the_daemon`, with `the_starts_wait_ends_with_the_daemon` and `a_blocking_wait_is_refused_at_its_bound` | P3b | a wait tries at its interval up to its bound, takes the lock as soon as it is free, is refused at its bound, and ends within one try of the daemon's stop while the lock stays held; the start's settle ends with the stop, writing nothing; the blocking wait (`run_end`'s) is refused at the same bound |
+| M70 | `off_a_macs_root_daemon_no_write_takes_the_lock` | P3b | off root's daemon on a Mac, or with the switch at `0`, a take opens nothing and gives a permit at once; on it, the lock is tried |
+| M71 | `a_deliberate_end_with_the_lock_held_ends_within_its_budget`, with `a_stop_with_the_lock_held_ends_within_its_budget` | P3b | a deliberate end with the lock held ends within `MARK_BUDGET` (2 s), says why, and leaves the file as it was; once the lock is free, the same end marks the run clean and lets go of it. The stop's take gives up at `MARK_BUDGET`, and takes the lock at once when it is free |
+| M72 | `the_switch_off_writes_under_the_config_lock_alone` | P3b | `ROOMLERD_ONE_ROW_WRITE_LOCK`, read once as the run's gate is made, and only on root's daemon on a Mac: at `0`, a take gives its permit at once while another run holds the lock, so the write goes on under the config write lock alone, as before P3b; at `1`, the same take finds the lock held |
+| M73 | `a_write_that_takes_a_label_turns_its_pending_entry_moot`, with `the_marks_stamp_each_changed_entry` | P3b | `org rm`, `org set-primary` (with the default label for the old primary, and with another) and a refresh to another row: the `pending` entry of the label taken turns `moot`, with no key, stamped with the release and the time, every other entry as it was; kept as the primary, a line says why it is not asked. A write that takes no enrollment reads no `rekey.json` |
+| M74 | `a_write_that_would_take_a_requested_entry_is_refused_with_nothing_changed` | P3b | a `requested` entry, by where its enrollment ends up: kept (as the primary), the write is refused with nothing changed, the line naming the label and `roomler status`; gone, the entry turns `moot`, root's file is written, and a line says the re-key ends with the enrollment's removal |
+| M75 | `a_refused_entry_turns_moot_and_a_done_one_stays` | P3b | a taken `refused` entry turns `moot`, with its line; `done` and `moot` entries stay, and with nothing changed `rekey.json` is not written |
+| M76 | `roots_file_is_written_before_its_rekey_entry_turns_moot` | P3b | root's file first, then `rekey.json`; a `rekey.json` write that fails after root's file is saved leaves that file as written, ends in success, and its line names the file and the label |
+| M77 | `an_unreadable_rekey_record_refuses_only_a_write_that_takes_a_label` | P3b | a `rekey.json` that cannot be read refuses a write that takes an enrollment, with nothing changed and the file named; a write that takes none goes on; an absent one is not made |
+| M78 | `the_moot_mark_is_written_under_the_one_row_lock` | P3b | the verb takes the one-row lock before it reads root's file and lets go after both writes; held by another run past its wait, the verb is refused naming the lock, with nothing written |
+| M79 | `a_requested_entry_root_holds_nowhere_does_not_hold_the_revert` | P3b | a `requested` entry whose enrollment root's file holds nowhere (a root verb took it, and stopped before its `rekey.json` write) does not refuse `--revert`: nothing can finish it. M19 keeps the entry that root's file still holds |
+| M80 | `an_unusable_lock_file_fails_open_with_one_warning_a_run` | P3b | a lock file that cannot be used: every take gives a permit without the lock, the run's one warning is said once, and the gate keeps trying the lock |
+| M81 | `a_path_through_a_linked_folder_names_roots_file`, `a_path_through_dot_dot_names_roots_file` and `roots_file_not_made_yet_is_named_through_a_linked_folder`, with `another_file_in_roots_folder_does_not_name_it` | P3b | in a temp folder laid out as a Mac's (`etc` a link to `private/etc`, root's file spelled through the link): root's file spelled through the folder the link leads to, or through `..`, names it, and so does `config.toml` in that folder before the file is made; another file in root's folder does not, however it is spelled. `cfg(unix)`: Linux and macOS |
+| M82 | `a_run_refused_for_the_lock_names_every_kind_of_run_that_takes_it`, `a_verb_refused_for_the_lock_names_every_kind_of_run_that_takes_it` and `a_local_change_refused_for_the_lock_names_every_kind_of_run_that_takes_it` | P3b | a conversion and a `--revert`, a root verb, and a local change (the external-access password's clear), each refused for the lock: the line names the lock and the three kinds of work that take it, says that nothing has changed, and to run it again once the lock is free; the local change's line starts with what did not happen |
+| M83 | `under_enroll_a_refused_write_says_its_token_is_used` | P3b | a write refused because it would keep a `requested` entry's enrollment on the device: under `enroll` and `re-enroll` the line names the label, says that nothing has changed on this device and that the token is used, so the next run needs a new one; under `org` and `adopt-enrollment` it names no token |
 
 ### Lab cells
 
@@ -1000,6 +1139,8 @@ ledger's key digests.
 | F7 | a conversion where one of the person's orgs is already root's (the "retired" fate), beside a moved one | root's own row in that org keeps its generation; the moved row's is +1 |
 | F8 | F5, with a remote-control session and an SSH connection on a moved row opened within the clean-run threshold and held past it | `Status` reads `rekey_pending` while either is live, neither is cut, and the re-key completes after both end |
 | F9 | the lab Mac converted as in F1, against a server whose rotate route answers 404 | root's daemon's log, for each moved label: one request answered 404 and `credential rotation: the server rotates nothing now; the next look is after the renewal's interval, 12 h`, then no `re-key: ending this connection` line for that label for 12 h; `Status` reads `rekey_pending`, and the row stays online. Read from the log: no access is minted on any device for it |
+| F10 | `sudo roomlerd one-row` on the lab Mac; between its confirm and its report, the lab operator saves a remote-config change for root's row | after the report: each moved enrollment in root's file, the pushed key's value against the saved one `equal`, and the device's answer `applied` for that revision, given after the conversion let go of the lock |
+| F11 | `sudo roomlerd one-row --revert` on a converted lab Mac; while it runs, `roomler config set` of a key root's daemon writes | refused within 10 s with a line naming the one-row lock, and the key's value against the one before `equal`; run again once the revert has ended, it is applied, and root's file holds the revert's result and the new value |
 
 P1 changes nothing on a device: no release calls the route before P3. Its cells are T1 to T32, and its effects are
 read in the field with P3's cells.
@@ -1052,8 +1193,8 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
 | P3-1 | Device: `rekey.json` is one of root's records: `--revert` reads it in its plan, is refused before anything changes while an entry is `requested` or the file is one it cannot read, and removes it last; a conversion run again names it among the leftovers. The one-row lock, held by the conversion and `--revert` from before their read to their end, waited for 60 s at most | none of its own: no release writes `rekey.json` yet, and the lock orders only one-row runs; back-out, the PR reverted | MERGED (#4660) |
 | P3-2 | Device: root's daemon carries the re-key in each moved enrollment's loop (Q1): the `gen` claim, the rotate request, the save that compares generations, `Status`'s `credentials`. A first request only while the token is not due for renewal; an entry back to `pending` only when no request with its key can have committed; no first request once a revert has begun. Before any agent rotates, a daemon's first connection at its new generation holds a ticket of that generation (#4569) | `ROOMLERD_CREDENTIAL_ROTATION=0` | MERGED (#4691) |
 | P3-3 | Device: a key order that finds live work on an entry whose overlay is off is carried out when that work ends; with the overlay on, at once. The loop keeps the order's id, the connection's look carries it out, a second order replaces it, and an order carried out and delivered again is answered again. Live work counts the sessions the loop's table holds, in P3-2's two steps too (M16, M18's P3-3 part, M43 to M49) | `ROOMLERD_CREDENTIAL_ROTATION=0`: a key order runs at once | MERGED (#4708) |
-| P3-4 | Device: the conversion writes `rekey.json` before root's file, one `pending` entry per moved label whose token's generation reads; holds the lock to its report, waits 90 s at most (D6) and names what is true after the wait, label by label; the undo removes `rekey.json` first; root's daemon looks again after the renewal's interval (12 h), not the retry period, once a first request is answered 404 (step 1.7); the release notes' line on `--revert` | `ROOMLERD_CREDENTIAL_ROTATION=0`: a conversion writes no `rekey.json` | in review (#4724) |
-| P3b | Device: every root-daemon config write takes the one-row lock (D2); an `org remove`, `org promote` or rename of a label that `rekey.json` names marks that entry `moot`, under the lock, in the same write path | its own PR names it | — |
+| P3-4 | Device: the conversion writes `rekey.json` before root's file, one `pending` entry per moved label whose token's generation reads; holds the lock to its report, waits 90 s at most (D6) and names what is true after the wait, label by label; the undo removes `rekey.json` first; root's daemon looks again after the renewal's interval (12 h), not the retry period, once a first request is answered 404 (step 1.7); the release notes' line on `--revert` | `ROOMLERD_CREDENTIAL_ROTATION=0`: a conversion writes no `rekey.json` | MERGED (#4724) |
+| P3b | Device: every write root's daemon makes to its config takes the one-row lock first, then its config write lock (D2). While another run holds it: a key order or a pushed setting waits and is carried out once it is free; a renewal's save, the start's saves and the clean-run promotion are tried again every 5 s; a join waits 5 min at most before it uses its token; a local change waits 10 s, then is refused with nothing changed, and each refusal for the lock names the three kinds of work that take it; a stop's mark waits within its 2 s budget, then is left out, and a start that finds the lock held counts no crash. A read of the config writes nothing. The root verbs (`enroll`, `adopt-enrollment`, `re-enroll`, `org`) on root's file, by any path that names it, take the lock as a conversion does; a verb's write that takes the label a `rekey.json` entry names marks that entry `moot` in the same write path, under the lock, or is refused with nothing changed on the device while that entry is `requested` and the write keeps its enrollment there, which under `enroll` and `re-enroll` says the token is used; `--revert` waits only for a `requested` entry whose enrollment root's file still holds | `ROOMLERD_ONE_ROW_WRITE_LOCK=0`: every write takes the config write lock alone, as before P3b, and a root verb marks nothing; back-out, the PR reverted | in review (#4735) |
 | P4 | Device: Macs converted by an earlier release, at start; D4's count | `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` | — |
 | P5 | Docs: `docs/device-credentials.md` (a rotation section, the commit's sequence as a mermaid diagram), `docs/installation.md` (the one-row Mac: what a conversion does to credentials, and `--revert`), `docs/README.md`'s rows | none | — |
 
@@ -1084,7 +1225,7 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
   from a removal's.
 - [ ] **AC10**: each phase's switch is proven both ways: P1's by T6 (P1c's parts by T15 to T17 on, and T18 off;
   P1d's DERP half by T19 to T21 on, and T22 off; P1e-1 by T24 and T25 on, and T6's replay off; P1e-2 by T26 to T31
-  on, and T32 off), P2's by M5, P3's by F6 and M40, P4's by M21.
+  on, and T32 off), P2's by M5, P3's by F6 and M40, P3b's by M72, P4's by M21.
 - [ ] **AC11**: the test cells above, M6, M16, M26, T14, T18, T22, T32 and T1's P1b half aside, fail on master before
   their PR, and every cell passes in the lane named. M27 and M28 come with P2b's change, since `RootFile::Next` is new
   in it, M35 with P3-1's, since `InstanceLock::keep_mode` is new in it, and M15 with P3-2's, since
@@ -1143,6 +1284,14 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
 - [ ] **AC23** (P3-4, M13, M58, M59, F9): a 404 to a first request leaves the entry `pending`, with its next look
   12 h away: the renewal's interval, as the renewal reads its own 404. A 429 or a 400, and a 404 to a replay, look
   again after the retry period.
+- [ ] **AC24** (P3b, M41, M42, M60 to M83, F10, F11): on a Mac, each write root's daemon makes to its config takes the
+  one-row lock before its config write lock. While another run holds it, nothing reaches root's file, every write the
+  daemon defers lands once the lock is free, a local change is refused with nothing changed, and a start that finds it
+  held counts no crash. Each refusal for the lock names the three kinds of work that take it. A read of the config
+  writes nothing. A root verb on root's file, by any path that names it, waits for the lock 60 s at most; its write
+  that takes a label `rekey.json` names marks that entry `moot` after root's file is written, or is refused with
+  nothing changed on the device while the entry is `requested` and the write keeps its enrollment there, and under
+  `enroll` and `re-enroll` that refusal says the token is used.
 
 ## Decisions
 
@@ -1194,6 +1343,60 @@ Decided by the coordinator on 2026-11-29, for P3:
   again, not the retry period: the renewal reads the same answer from the same server as "unsupported" and looks
   again after its interval (`agents/roomlerd/src/token_renewal.rs:202`, `:401`).
 
+Decided by the coordinator on 2026-11-29, for P3b:
+
+- **The order:** the one-row lock, then the daemon's config write lock, let go in the other order. No writer waits for
+  the one-row lock while it holds the write lock, so no two waits close a circle, however long a hold lasts.
+- **One permit a take:** a take gives a permit with no public constructor, which only the writers' entry points take;
+  every function that writes is handed it and never takes again, since a second take in the same process is refused
+  like another run's.
+- **The root verbs** (`enroll`, `adopt-enrollment`, `re-enroll`, `org`) take the lock in P3b, on a Mac, as root, on
+  root's file only, with the conversion's tries every 500 ms for 60 s and its "nothing has changed" refusal. No verb
+  runs inside another's hold.
+- **The kill switch** `ROOMLERD_ONE_ROW_WRITE_LOCK=0`, read once at start, as P3's switches are.
+- **A local change waits 10 s, then is refused,** the external-access password's clear included: its line says what
+  did not happen and that it can be run again once the one-row run ends. Every client of these verbs waits longer
+  than that for the answer.
+- **A lock file that cannot be used fails open,** with one warning a run: no conversion or revert can take it either.
+- **The start rule:** a start that finds the lock held counts no crash and runs no rollback. It costs counting a real
+  crash during a hold; a crash loop is counted again from the first start that finds the lock free.
+- **A key order across a daemon's stop** is finished by the server's delivery again, FR-40's own path, with no server
+  change.
+- **The reads write nothing,** through a load in agent-core that restores nothing.
+- **The routes' `remove` and `set_enabled`** take the lock before their change in memory, and undo it on a failed
+  save, as `add` and `replace` do.
+- **A join's exchange** runs under a 30 s bound while the lock is on.
+
+Decided by the coordinator on 2026-11-30, for P3b's `moot` item:
+
+- **The writers are the root verbs,** on root's file. A pushed join is left to the look, which writes `moot` for an
+  entry whose enrollment root's file no longer holds.
+- **An entry is taken** when the config the verb read holds its label with its identity and the config it writes
+  does not.
+- **A `requested` entry refuses the write only when the written config keeps its enrollment,** as the primary or under
+  any label: there no loop of its label sends the key again, and a committed rotation would leave it a token the
+  server refuses. Held nowhere, the entry turns `moot` and the write goes on. So an entry `requested` for an org whose
+  server no longer answers has a way out: `org rm`, after which `--revert` runs.
+- **`--revert` waits only for a `requested` entry whose enrollment root's file still holds,** since root's file is
+  written first and a stop between the two writes can leave one that nothing can finish.
+- **No taken entry is closed without a word:** each one that is not `done` or `moot` gets a line, except a `pending`
+  one whose enrollment left with the verb's own words.
+- **Root's file first, then `rekey.json`:** a `rekey.json` write that fails after root's file is saved ends in
+  success, with a line.
+
+Decided by the coordinator on 2026-11-30, for P3b's refusals and root's file:
+
+- **A root verb knows root's file by what it is,** not by how its path is spelled: as written, as the same file
+  (device and inode), or, before the file is made, as `config.toml` in the folder that root's file's folder resolves
+  to. So `/private/etc/roomler/config.toml` takes the lock too.
+- **Every refusal for the lock names the three kinds of work that take it, in the same words:** a `roomlerd one-row`
+  run or its `--revert`, a root `roomlerd` verb, and a write of root's daemon. Each keeps what did not happen and its
+  advice, to run it again once the lock is free; the start's line for its SSH host key names the first two.
+- **Under `enroll` and `re-enroll`, a refused write says that the token is used:** the server's exchange spends it
+  before the write, and the check stays after the exchange, where the server's answer names the row. The line says
+  that nothing has changed on this device and that the next run needs a new token. The verbs are matched by their
+  full name.
+
 ## Open decisions
 
 - **D4, Macs whose root records cannot show a conversion by an earlier release:** P4's PR counts them, and the
@@ -1221,6 +1424,10 @@ Decided by the coordinator on 2026-11-29, for P3:
   session of another loop.
 - A `Status` word for "the re-key waits for live work": the conversion's pending line names both things root's
   daemon waits for instead, the server and live work (P3-4).
+- A check, after the one-row lock is taken, that its path still names the file locked, by comparing the descriptor's
+  `fstat` with the path's (P3-1's take): `flock` holds an inode, so a lock file removed and made again during a hold
+  would be a second lock. P3b leaves P3-1's take as it is.
+- An upper bound on the CLI's and the companion's wait for the daemon's answer, which neither had before P3b.
 
 ## Field log
 
@@ -1228,3 +1435,4 @@ Decided by the coordinator on 2026-11-29, for P3:
 |---|---|---|
 | 2026-11-29 | P3-2 (#4691): root's daemon carries the re-key | inert in the field until P3-4 and P1f: it acts only on entries a `rekey.json` holds, no release writes one before P3-4, and the route answers 404 until P1f |
 | 2026-11-30 | P3-4 (#4724): the conversion writes `rekey.json` and says what is true | acts from the release that carries it, at each conversion: until P1f the rotate route answers 404, so each moved enrollment asks once and looks again after the renewal's interval (12 h). F9 is read on the lab Mac after that release, and F1, F3 and F6 once P1f is on |
+| 2026-12-01 | P3b (#4735): root's daemon and root's verbs write root's file under the one-row lock, and a verb that takes a label `rekey.json` names closes its entry | acts from the release that carries it, on a Mac's root daemon: each write it makes to its config takes the one-row lock first. While a conversion or a `--revert` holds the lock, a key order and a pushed setting wait and are made once it is free, and a local change waits 10 s, then is refused with nothing changed; a root verb that takes a label `rekey.json` names closes its entry. F10 and F11 are read on the lab Mac after that release |

@@ -5368,6 +5368,38 @@ pub fn load_without_restore(path: &PathBuf) -> Result<AgentConfig> {
     Ok(cfg)
 }
 
+/// FR-155 P3b — [`load`] that writes nothing: the config at `path`, else its
+/// last good copy ([`prev_path`]), read and checked as [`load`] reads it,
+/// with that copy's run marks cleared, and nothing put back. For a read of a
+/// file this process may not write now (root's daemon on a Mac while another
+/// run holds the one-row lock) or need not write (a read): the next writer,
+/// which holds the right to write, restores the file.
+pub fn load_without_writing(path: &PathBuf) -> Result<AgentConfig> {
+    let err = match try_load(path) {
+        Ok(cfg) => {
+            note_unknown_keys(path);
+            return Ok(cfg);
+        }
+        Err(e) => e,
+    };
+    let prev = prev_path(path);
+    match load_copy(path, &prev, &err) {
+        Ok((mut cfg, _)) => {
+            tracing::warn!(
+                path = %path.display(),
+                read_from = %prev.display(),
+                error = %format!("{err:#}"),
+                "config unreadable or missing: read from the previous good copy, and nothing \
+                 written; the next save puts the file back"
+            );
+            // #4157 — the copy's run marks say nothing of how its run ended.
+            clear_run_marks(&mut cfg);
+            Ok(cfg)
+        }
+        Err(_) => Err(err),
+    }
+}
+
 /// #4176 — what the machine config under `tree`, which is not there, can be
 /// restored from: its copy, read through the checks the config itself would
 /// pass (`machine_tree::read_machine_copy`). A copy that fails one is
@@ -9100,6 +9132,37 @@ tenant_id = "tid2"
         cfg.machine_name = "renamed".into();
         save(&path, &cfg).expect("a later save: rotates the marked config to .prev");
         (dir, path, 1_000_060)
+    }
+
+    /// FR-155 P3b (M68, this crate's part) — a read that writes nothing: a
+    /// missing or unreadable live file is read from its copy, with the copy's
+    /// run marks cleared, and neither file is written.
+    #[test]
+    fn a_read_of_roots_file_writes_nothing() {
+        for unreadable in [false, true] {
+            let (_dir, path, _now) = with_a_copy_a_run_marked();
+            if unreadable {
+                std::fs::write(&path, vec![0u8; 64]).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let live = std::fs::read(&path).ok();
+            let copy = std::fs::read(prev_path(&path)).unwrap();
+            let read = load_without_writing(&path).expect("read from the copy");
+            assert_eq!(
+                std::fs::read(&path).ok(),
+                live,
+                "unreadable={unreadable}: the live file as it was"
+            );
+            assert_eq!(
+                std::fs::read(prev_path(&path)).unwrap(),
+                copy,
+                "the copy as it was"
+            );
+            assert_eq!(read.machine_name, "host", "the copy's values");
+            assert!(!read.last_run_unhealthy, "the copy's run marks cleared");
+            assert_eq!(read.last_run_boot, None);
+        }
     }
 
     /// #4157 — a restore clears the run marks the copy carries, missing and

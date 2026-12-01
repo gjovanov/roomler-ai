@@ -132,8 +132,8 @@ its own updater's next check installed the release a second time.
 
 Since #2724, on Linux, the command restarts the daemon running beside it once its
 install has completed, the way `roomler restart` does
-(`restart_daemon_beside_self_update`, `agents/roomlerd/src/app.rs:6733`, called
-at `app.rs:6710`):
+(`restart_daemon_beside_self_update`, `agents/roomlerd/src/app.rs:6914`, called
+at `app.rs:6891`):
 
 ```mermaid
 sequenceDiagram
