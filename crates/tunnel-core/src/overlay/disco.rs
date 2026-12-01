@@ -410,8 +410,8 @@ const PENDING_SWEEP_AT: usize = 512;
 /// An unanswered round older than this goes at the next sweep.
 const PENDING_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// C2 — the prober: one round per peer per tick over that peer's CURRENT
-/// direct-carrier path, plus the windowed table of what came back.
+/// C2 — the prober: one round per tick over each DIRECT carrier's path and (A2)
+/// each candidate of a relay-parked peer, plus the windowed table of replies.
 ///
 /// Deliberately measurement-only. Nothing here demotes, penalises, or ranks —
 /// `paths()` is read by the LocalAPI and the summary log, and by nothing that
