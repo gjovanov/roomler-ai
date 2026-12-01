@@ -5234,9 +5234,11 @@ fn netstate_moves() -> NetMoves {
 /// that reads `Busy`'s: with the switch on, a move of the control path; off,
 /// any material Major, as before.
 fn gate_moved(control_path_only: bool, moves: NetMoves) -> bool {
-    // P2b1 seam: today's move, any Major, whatever the switch says.
-    let _ = (control_path_only, moves.control_path);
-    moves.any_major
+    if control_path_only {
+        moves.control_path
+    } else {
+        moves.any_major
+    }
 }
 
 /// FR-156 D6's kill switch, `ROOMLERD_UPDATE_CONTROL_PATH_MOVE` (default on).

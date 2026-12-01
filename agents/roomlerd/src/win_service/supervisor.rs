@@ -3099,7 +3099,10 @@ pub unsafe fn spawn_into_job(
 /// session through 2223 stops counting, and an update cuts it. A value set only
 /// where the worker reads it and the service does not (the machine environment
 /// after boot, the person's own) still reaches the worker alone, which leaves
-/// the keepalives on and the counting off, the safe way round.
+/// the keepalives on and the counting off, the safe way round. For
+/// `ROOMLERD_UPDATE_CONTROL_PATH_MOVE` (FR-156 D6) it is the update gate
+/// itself, which the worker runs: a service set back to waiting out any
+/// network move would leave its worker waiting out the control path's only.
 ///
 /// Empty when the service sets none of them, and the worker's spawn is then
 /// today's ([`spawn_in_session`]).

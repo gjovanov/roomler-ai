@@ -240,7 +240,9 @@ pub struct NetDelta {
     /// but one that must not spend the flap cooldown a real move after it
     /// needs ([`major_demoted`]).
     pub own_capture_only: bool,
-    /// FR-156 D6 — the control path moved: the move the update gate waits out
+    /// FR-156 D6 — the control path moved: the far lookup or the uplink beneath
+    /// an exit moved, or an address was lost on an interface either of them
+    /// leaves by ([`lost_on_control_path`]). The move the update gate waits out
     /// ([`last_control_path_move_within`]). Set before the flap cooldown, which
     /// never clears it.
     pub control_path_moved: bool,
@@ -338,9 +340,29 @@ pub(crate) fn diff(
         saw_addr_signal: saw_addr,
         saw_iface_signal: saw_iface,
         own_capture_only: default_route_moved && !uplink_moved && removed == 0,
-        // P2b1 seam: today's move, any Major (before the cooldown).
-        control_path_moved: severity == Severity::Major,
+        control_path_moved: default_route_moved || lost_on_control_path(prev, next),
         summary,
+    })
+}
+
+/// FR-156 D6 — was an address lost on an interface the control path leaves
+/// by: the far lookup's or the uplink's, for either family, before or after
+/// the change? An interface that ended lost every address it held. A
+/// container's, a pod's or a WSL adapter's interface carries neither, so its
+/// end is a Major (any address lost) and no move of the control path.
+fn lost_on_control_path(prev: &NetSnapshot, next: &NetSnapshot) -> bool {
+    let path: Vec<&str> = [prev, next]
+        .into_iter()
+        .flat_map(|s| [&s.default_v4, &s.default_v6, &s.uplink_v4, &s.uplink_v6])
+        .flatten()
+        .map(|d| d.ifref.as_str())
+        .collect();
+    prev.ifaces.iter().any(|(name, was)| {
+        let lost = match next.ifaces.get(name) {
+            Some(now) => was.v4.iter().any(|a| !now.v4.contains(a)) || now.v6_count < was.v6_count,
+            None => !was.v4.is_empty() || was.v6_count > 0,
+        };
+        lost && path.contains(&iface_ref(name, was.index).as_str())
     })
 }
 
@@ -673,7 +695,11 @@ async fn run_monitor_until(
                         last_network_major_pub = Some(now);
                     }
                     Stamps::stamp(&stamps.major);
-                    // P2b1 seam: the control path's stamp is today's Major's.
+                }
+                // FR-156 D6 — not damped. The cooldown spares the heavy lanes
+                // a storm of Majors; this stamp fires nothing, and damped, a
+                // container's Major would hide a move of the lookup behind it.
+                if delta.material && delta.control_path_moved {
                     Stamps::stamp(&stamps.control_path);
                 }
                 let _ = snap_tx.send(next.clone());
@@ -882,6 +908,21 @@ fn owner_ifref(name: &str, index: Option<u32>) -> String {
 #[cfg(not(windows))]
 fn owner_ifref(name: &str, _index: Option<u32>) -> String {
     name.to_string()
+}
+
+/// FR-156 D6 — the identity [`route_lookup`] names the interface of a
+/// [`NetSnapshot::ifaces`] key by: [`owner_ifref`]'s, except that on Linux an
+/// alias's key (`eth0:1`, `if_addrs`' name for an address labelled on `eth0`)
+/// names its device. A device's name never holds a colon, and `ip route get`
+/// names the device.
+#[cfg(windows)]
+fn iface_ref(name: &str, index: Option<u32>) -> String {
+    owner_ifref(name, index)
+}
+#[cfg(not(windows))]
+fn iface_ref(name: &str, index: Option<u32>) -> String {
+    let device = name.split_once(':').map_or(name, |(device, _label)| device);
+    owner_ifref(device, index)
 }
 
 /// Map a lookup's `ifref` back to an interface name where the identity is an

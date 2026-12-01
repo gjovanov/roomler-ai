@@ -304,9 +304,9 @@ pub fn flag_value(value: Option<&str>, default: bool) -> bool {
 pub const UPDATE_CONTROL_PATH_MOVE: &str = "UPDATE_CONTROL_PATH_MOVE";
 
 /// FR-156's device switches, by suffix: P1's [`crate::liveness::SWITCH`]
-/// (`LIVE_WORK_PROOF`), and P2-P4 add theirs here. Each is a default-ON kill
-/// switch, read with [`flag`]`(suffix, true)` and turned off by
-/// `ROOMLERD_<suffix>=0`.
+/// (`LIVE_WORK_PROOF`), D6's [`UPDATE_CONTROL_PATH_MOVE`], and P2-P4 add theirs
+/// here. Each is a default-ON kill switch, read with [`flag`]`(suffix, true)`
+/// and turned off by `ROOMLERD_<suffix>=0`.
 ///
 /// Each process reads them from its own environment, and on Windows the worker
 /// a service starts as the person runs in the person's environment, which holds
@@ -314,7 +314,7 @@ pub const UPDATE_CONTROL_PATH_MOVE: &str = "UPDATE_CONTROL_PATH_MOVE";
 /// worker ([`worker_switches`]), and the two read the same. A Mac's root daemon
 /// does the same for the worker it supervises, which `sudo`'s `env_reset`
 /// leaves with none of the root's (FR-156 P1d, roomlerd's `worker_env_args`).
-pub const LIVE_WORK_SWITCHES: &[&str] = &[crate::liveness::SWITCH];
+pub const LIVE_WORK_SWITCHES: &[&str] = &[crate::liveness::SWITCH, UPDATE_CONTROL_PATH_MOVE];
 
 /// FR-156 P1c — the [`LIVE_WORK_SWITCHES`] this process reads a value for, as
 /// the variables a child it starts needs to read them the same way: each under
@@ -376,7 +376,9 @@ pub fn start_handing_on<P>(
          started as before, without them, and reads its own environment's instead. Where this \
          service reads LIVE_WORK_PROOF off and the worker reads it on, this service's SSH server \
          on port 2223 sends no keepalives while the worker counts a connection only while its \
-         client is heard, so an update can cut a quiet SYSTEM session. To make the two agree, \
+         client is heard, so an update can cut a quiet SYSTEM session. Where it reads \
+         UPDATE_CONTROL_PATH_MOVE off and the worker reads it on, the worker's update gate waits \
+         out a move of the control path only, not every network move. To make the two agree, \
          set the switch in the machine environment too, or unset it in the service."
     );
     as_before()

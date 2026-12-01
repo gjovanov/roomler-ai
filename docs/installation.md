@@ -3783,8 +3783,8 @@ sequenceDiagram
 | Side of the race | Since #3080 | Where |
 |---|---|---|
 | **The reader** | The reap reads `ps` until `ps` **exits**, never until end-of-file, within 10 s, on the blocking pool. The child is reaped either way. A `ps` that fails or runs out of time only skips the reap, which leaves things as they were before #2987 | `agents/roomlerd/src/macos_supervisor.rs:1764`, `:1713`; `crates/tunnel-core/src/child.rs:86` |
-| **The holders** | The two long-lived children spawned at start, `route -n monitor` and the worker chain, mark every descriptor above stderr close-on-exec between `fork` and `exec`. Neither keeps a pipe but its own stdio | `crates/tunnel-core/src/child.rs:450`, `crates/tunnel-core/src/overlay/netstate.rs:1253`, `macos_supervisor.rs:1504` |
-| **A second reader** | netstate's `route -n get` is read the same bounded way, within 5 s | `crates/tunnel-core/src/overlay/netstate.rs:963` |
+| **The holders** | The two long-lived children spawned at start, `route -n monitor` and the worker chain, mark every descriptor above stderr close-on-exec between `fork` and `exec`. Neither keeps a pipe but its own stdio | `crates/tunnel-core/src/child.rs:450`, `crates/tunnel-core/src/overlay/netstate.rs:1380`, `macos_supervisor.rs:1504` |
+| **A second reader** | netstate's `route -n get` is read the same bounded way, within 5 s | `crates/tunnel-core/src/overlay/netstate.rs:1090` |
 
 ⚠️ **Restoring a Mac on a release without the fix.** Kill the daemon's own
 `route -n monitor` child by its PID, after checking that its parent PID is the
@@ -3932,12 +3932,12 @@ flowchart TD
     C["the periodic check is due"] --> B{"Busy, read now"}
     O["the control socket is back<br/>after 1 h or more down"] --> B
     B -- "nothing live" --> I["check, and install a newer release"]
-    B -- "live work, or the network<br/>moved in the last 10 min" --> D{"7 defers in a row already?"}
+    B -- "live work, or the control path<br/>moved in the last 10 min" --> D{"7 defers in a row already?"}
     D -- yes --> F["install anyway,<br/>with a warning that names the work"]
-    D -- "no: live work" --> R{"the recheck after the outage,<br/>the network moved too,<br/>and no hold just before?"}
+    D -- "no: live work" --> R{"the recheck after the outage,<br/>the control path moved too,<br/>and no hold just before?"}
     R -- no --> H["defer, check again in 1 h"]
     R -- yes --> HO["hold once, uncounted:<br/>read again in 10 min"]
-    D -- "no: only the network moved" --> M["defer, check again in 2 min (R5b)"]
+    D -- "no: only the control path moved" --> M["defer, check again in 2 min (R5b)"]
     H --> B
     HO --> B
     M --> B
@@ -3947,9 +3947,9 @@ flowchart TD
 |---|---|---|
 | nothing | checks, and installs a newer release | `periodic_gate`, `agents/roomlerd/src/updater.rs:3808` |
 | a remote-control session, an SSH connection, a tunnel flow, a Fleet RPC run, a transfer or a recording | defers, and checks again in 1 h | `TRANSFER_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:77` |
-| only a network transition in the last 10 min | defers, and checks again in 2 min (R5b) | `NET_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:98` |
+| only a move of the control path in the last 10 min ([what counts](#what-counts-as-a-network-move-fr-156-d6)) | defers, and checks again in 2 min (R5b) | `NET_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:98` |
 | either, after 7 defers in a row | installs anyway, and warns what it cuts: a device that is never idle still takes a release about 7 h after it was due | `MAX_CONSECUTIVE_DEFERS`, `agents/roomlerd/src/updater.rs:84` |
-| live work beside a network transition, at the recheck after a long outage, under the cap | holds once, counts no defer, and reads again in 10 min (#4407, below) | `OUTAGE_RECHECK_HOLD`, `agents/roomlerd/src/updater.rs:3843` |
+| live work beside a move of the control path, at the recheck after a long outage, under the cap | holds once, counts no defer, and reads again in 10 min (#4407, below) | `OUTAGE_RECHECK_HOLD`, `agents/roomlerd/src/updater.rs:3843` |
 
 - **What counts.** A session in the daemon's registry. An SSH connection the
   daemon serves, or carries to the Windows service on port 2223 (FR-105,
@@ -3990,7 +3990,7 @@ flowchart TD
   set it for the `Roomler` service and for its worker: a SystemContext worker
   inherits the service's environment, and one started as the person is handed
   the switch ([FR-156 P1c](fr/FR-156-update-never-cuts-live-work-by-surprise.md#kill-switches),
-  `worker_switches`, `crates/tunnel-core/src/env.rs:325`), so the 2223 server
+  `worker_switches`, `crates/tunnel-core/src/env.rs:331`), so the 2223 server
   and the worker's count agree. If the worker cannot be started with it, it
   is started without it, and the service's log says so in a WARN that names
   FR-156 P1c. A machine-wide value reaches the service and a SystemContext
@@ -4085,6 +4085,67 @@ each log line are in [the helper's gate](#macos-the-root-update-helpers-gate-fr-
   cycle=outage_recheck`. On a Mac the helper writes its own lines, to
   `/var/log/roomler/update.log`: each one, and what it means, is in
   [the helper's gate](#macos-the-root-update-helpers-gate-fr-151) below.
+
+#### What counts as a network move (FR-156 D6)
+
+R5b defers an update for 10 min after the network moves, because on a
+corporate path a restart beside a VPN's transition can lock the machine out
+until the next transition. Since FR-156 D6 the move it waits out is a move of
+the **control path**, the way the daemon reaches its server. netstate stamps
+such a move apart from its Major, from the same change
+(`last_control_path_move_within`,
+`crates/tunnel-core/src/overlay/netstate.rs:458`), and
+`net_transition_recent` reads that stamp (`agents/roomlerd/src/updater.rs:213`;
+`gate_moved`, `:5236`). `busy::now` fills `Busy`'s move from it
+(`agents/roomlerd/src/busy.rs:130`), so every gate that reads `Busy` waits out
+the same move: the periodic check and its cap, the recheck's hold after a long
+outage, the warning an operator's push logs, the per-user Linux daemon's
+restart onto a replaced binary, and a Mac's update helper, through
+`live_work`. Every other reader of netstate keeps its Major.
+
+| What changed | netstate's Major | A move for the update gate |
+|---|---|---|
+| the far lookup moved: onto another interface or gateway, or a full-tunnel VPN that connects, reroutes or drops, or this device's own exit coming or going | yes | yes |
+| the uplink beneath an active exit moved | yes | yes |
+| an address was lost on the interface the lookup or the uplink leaves by, before or after the change: a lease renumbered, an IPv6 temporary address that expired, a full-tunnel VPN's adapter at its disconnect | yes | yes |
+| a container's, a pod's, or a WSL or Hyper-V adapter's interface ended, or lost an address | yes | no |
+| an address or an interface came, the lookup stayed, and nothing was lost | no | no |
+
+- **Why.** Before D6, R5b waited out any Major, and an address lost on any
+  interface is one, a link-local IPv6 address too, since the sample skips
+  only loopback. A Docker host or a CI runner, where a stopped container takes
+  its host-side interface with it, a cluster node whose pods come and go, and
+  a Windows host whose WSL or Hyper-V adapter comes and goes read a move
+  often, and an update there could wait out the cap. Those interfaces carry
+  neither the lookup nor the uplink, so their end no longer holds an update. A
+  corporate full-tunnel VPN that reroutes still does: it moves the lookup.
+- **The rule** (`lost_on_control_path`, `netstate.rs:353`). The
+  interfaces are the lookup's and the uplink's, for both address families,
+  before and after the change, named the way the lookup names them: by the
+  interface index on Windows, by the device's name on Linux and macOS, where an
+  alias's address (`eth0:1`) counts for its device. An interface that ended
+  lost every address it held. A split-tunnel VPN moves neither the lookup nor
+  the uplink, so its connect and its disconnect hold no update.
+- **Not damped.** netstate's flap cooldown demotes a second Major within 2 min
+  to a Minor, to spare the lanes a Major fires. The control path's stamp
+  fires nothing, and the cooldown would hide a move of the lookup behind a
+  container's Major a moment before it, so every move of the control path
+  stamps (`netstate.rs:702`). The monitor writes the stamp itself,
+  before it tells any subscriber, so the gate cannot miss a move to a lag.
+- **The cap is unchanged.** A move still defers by 2 min, and the cap forces
+  after 7 defers in a row, about 14 min.
+- **The switch.** `ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0` waits out any Major,
+  as before D6. It is set where `ROOMLERD_LIVE_WORK_PROOF` is
+  ([above](#an-update-waits-for-live-work-3429)), and a Windows service and a
+  supervised Mac's root daemon hand it on to their worker the same way
+  (`LIVE_WORK_SWITCHES`, `crates/tunnel-core/src/env.rs:317`). On
+  Windows the worker runs the update gate. A Mac's helper reads the root
+  half's move alone (`agents/roomlerd/src/helper_gate.rs:240`), so there the
+  root daemon's own value decides.
+- **The log.** netstate's line says which a change was:
+  `netstate: network changed severity=Major control_path=false absorbed=0
+  sample_ms=2 delta.summary=default_moved=false …` for a container's
+  interface, and `control_path=true` for a move of the lookup.
 
 #### macOS: the root update helper's gate (FR-151)
 
