@@ -1644,9 +1644,11 @@ it came.
 
 ### 5.1g The capture waits (#3272)
 
-`ScreenCapture::next_frame` has a contract: **the backend owns its pace, and an
-`Ok(None)` comes after a bounded wait for a frame**. A pump loops straight back
-on one and sleeps on nothing. WGC, the portal, scrap and DRM always did this.
+`ScreenCapture::next_frame` has a contract in two halves: **the backend owns its
+pace, and an `Ok(None)` comes after a bounded wait for a frame**; **the wait is
+bounded, and an empty one suspends the task**. A pump loops straight back on an
+`Ok(None)` and sleeps on nothing, and its teardown is an abort, which lands only
+where the task suspends. WGC, the portal, scrap and DRM always kept the first half.
 The SYSTEM-context capture did not: it polled and returned at once, and the two
 DataChannel pumps slept on an empty themselves, while the RTP pump, which had no
 sleep, asked about 90,000 times a second on a still screen.
@@ -1655,6 +1657,18 @@ Measured on 0.4.195 on one host, worker CPU over 30 s, as a share of one CPU:
 2.3 % with no session, 17.1 % on a DataChannel session, **191.8 % on an RTP
 session**. Its idle line ran at 362 lines a second, which crowded its heartbeats
 out of the log uploader (16 on disk, 10 in `agent_logs`).
+
+Before 0.4.241 the portal and mutter captures kept the first half and broke the
+second: their wait blocks in place for up to 250 ms, and one that found no frame
+answered `Ok(None)` without suspending. So with the capture open and no frame
+yet, a viewer's leave might not end the pump. That held for the RTP pump, whose
+empty arm ends in `continue` when it has no frame to re-encode, and for the
+DataChannel pumps only under `capture_wait`, which takes their sleep away
+([R4a's caution](#the-datachannel-pumps-wait-behind-capture_wait-fr-135-r4a)).
+[#4572](https://github.com/gjovanov/roomler-ai/pull/4572) fixed it in 0.4.241
+([#4570](https://github.com/gjovanov/roomler-ai/issues/4570)): the capture yields
+once after such a wait
+([`portal/backend.rs:648`](../agents/roomlerd/src/capture/portal/backend.rs#L648)).
 
 A pump asks for the contract when it opens the capture (`capture::open_async`'s
 `paced`). The RTP pump asks. The two DataChannel pumps ask on a session that runs
