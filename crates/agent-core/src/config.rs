@@ -645,6 +645,12 @@ pub struct AgentConfig {
     /// in the config surface.
     #[serde(default)]
     pub ws_flat_redial: Option<bool>,
+    /// FR-22 P6 — after a control-socket dial that got no HTTP answer, end the
+    /// reconnect wait sooner once another socket of this daemon completes its
+    /// upgrade to the same server (`ROOMLERD_WS_PATH_WAKE`). Built-in default:
+    /// ON. See `ws_path_wake` in the config surface.
+    #[serde(default)]
+    pub ws_path_wake: Option<bool>,
     /// FR-138 — keep a live remote-control session's peer through the loss of
     /// the control socket, for the window the server announces (capped at
     /// 120 s), instead of closing it with the socket
@@ -3117,6 +3123,7 @@ pub fn test_fixture() -> AgentConfig {
         overlay_srflx_seek: None,
         ws_replaced_exit: None,
         ws_flat_redial: None,
+        ws_path_wake: None,
         rc_sessions_survive_reattach: None,
         control_ws_handover: None,
         overlay_warm_relay: None,
@@ -3368,7 +3375,7 @@ mod derived_port_tests {
     }
 }
 
-pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 98] {
+pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 99] {
     [
         ("SHARED_ENCODER", cfg.shared_encoder),
         ("AREA_MIN_BITRATE", cfg.area_min_bitrate),
@@ -3439,6 +3446,7 @@ pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 98]
         ("OVERLAY_SRFLX_SEEK", cfg.overlay_srflx_seek),
         ("WS_REPLACED_EXIT", cfg.ws_replaced_exit),
         ("WS_FLAT_REDIAL", cfg.ws_flat_redial),
+        ("WS_PATH_WAKE", cfg.ws_path_wake),
         (
             "RC_SESSIONS_SURVIVE_REATTACH",
             cfg.rc_sessions_survive_reattach,

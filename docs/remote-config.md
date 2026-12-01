@@ -445,7 +445,7 @@ release that carries FR-135 R4a: the two DataChannel pumps wait in the capture
 
 ⚠️ **`rc_sessions_survive_reattach`, FR-138's switch that keeps a live remote
 session through the loss of the control socket, is not pushable either.** It
-stays the device's decision, as `ws_flat_redial` and
+stays the device's decision, as `ws_flat_redial`, `ws_path_wake` and
 `tunnel_peers_survive_reattach` do: `DesiredConfig` has no such field
 (`crates/remote_control/src/models.rs:3167`), and the daemon reads the key when it
 starts (`crates/agent-core/src/config_surface.rs:734`). A body that names it is

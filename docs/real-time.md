@@ -1371,6 +1371,96 @@ control socket while the server's frames still arrive, the daemon hands over at 
 (`at_shadow_the_same_path_hands_nothing_over`). What real paths do, on the hosts that
 matter, is still proven on the fleet.
 
+#### The path wake (FR-22 Part 6)
+
+A control socket's dial that gets no HTTP answer (no route to the server, a reset, a TLS
+failure, or the dial's 30 s timeout) waits out the next step of the loop's ladder before it
+dials again: 1, 2, 4, 8, 16, 32 and then 60 s. A path that comes back early in a long step
+keeps the device away for the rest of it, while other sockets of the same daemon already
+reach the same server: the central relay's `/derp` socket redials at most 10 s apart
+(`DERP_BACKOFF_MAX`, `agents/roomlerd/src/derp.rs:50`), and another org's control socket on
+the same server keeps a ladder of its own.
+
+Part 6 lets them tell the loop. Every WebSocket of the daemon dials through
+`ws_connect::connect`, which counts each upgrade it completes under its server's
+`host:port`, the key the address cache uses, so a server's `/ws` and `/derp` share one
+count. A loop that waits after a dial with no HTTP answer hears the count move, and its
+next dial comes sooner: 0.5 to 1 s after the upgrade, never sooner than 10 s after the
+failed attempt began, and only where that is before the ladder's own dial.
+
+```mermaid
+sequenceDiagram
+    participant L as control loop
+    participant R as the relay's socket, /derp
+    participant C as ws_connect, the one dial path
+    participant S as the server's front
+    L->>S: dial /ws
+    S--xL: no HTTP answer
+    Note over L: the ladder's wait, 16 s here
+    R->>C: dial /derp, same host and port
+    C->>S: upgrade
+    S-->>C: 101
+    C-->>L: one more upgrade to this host and port
+    Note over L: the wait now ends 0.5 to 1 s later, and no sooner than 10 s after the failed attempt began
+    L->>S: dial /ws
+```
+
+| The wait after | What an upgrade to the same `host:port` does |
+|---|---|
+| a dial with no HTTP answer, on the ladder | brings the next dial forward, once, and writes one INFO line |
+| the same, where the ladder's own dial comes sooner | nothing, and no line |
+| an answer that refused the upgrade, of any status (FR-28's 502 among them; a 401 has a wait of its own) | nothing: the front answered, so the path to it works |
+| a socket that upgraded and then dropped (#2221) | nothing: the dial got through, and the ladder climbs as before |
+| FR-28's flat wait | nothing: it is 0.5 to 1 s already |
+
+**What it never does.**
+
+- It never dials by itself. The wait's own timer still ends the wait, so the ladder
+  doubles as before, the sessions the last connection kept are served until then, and the
+  next attempt starts as any other does.
+- It never brings a dial forward twice in one wait, and never makes one later. The spread
+  is drawn once per wait, so a later upgrade cannot move the dial again
+  (`path_wake_after`).
+- It never counts an upgrade from before the failed attempt began: the loop reads the
+  count as seen when each attempt starts.
+- Beside sockets that keep opening and dropping, the loop dials at most once every 10 s,
+  the relay's own spacing (`PATH_WAKE_SPACING`).
+- A MAJOR network change still ends the wait at once, as before.
+
+| Step | Code |
+|---|---|
+| Each upgrade the dial completes counts once for its `host:port`, on every path of the dial. A refusal, an I/O failure and a timeout count nothing | `connect` (`agents/roomlerd/src/ws_connect.rs:343`), `upgraded` (`:400`) |
+| A loop listens to its server's count where the switch is on | `upgrades_to` (`agents/roomlerd/src/ws_connect.rs:390`), at the top of `run` (`agents/roomlerd/src/signaling.rs:1523`) |
+| The count is read as seen when an attempt starts | `agents/roomlerd/src/signaling.rs:1663` |
+| A dial with no HTTP answer is marked, and its log text stays today's | `got_no_http_answer` (`agents/roomlerd/src/signaling.rs:755`), `dial_failed` (`:766`), `NoHttpAnswer` (`:728`), at the dial (`:2399`) and its timeout (`:2402`) |
+| The wait's arm, and the moment it moves the dial to | the arm (`agents/roomlerd/src/signaling.rs:2072`), `path_wake_after` (`:711`), `PATH_WAKE_SPACING` (`:703`) |
+
+**The line.** One INFO line per wait it shortens, with `saved_ms`, how much sooner the
+dial comes than the ladder's own:
+
+```
+signaling: a socket of this daemon reached the server, so the reconnect wait is cut short (FR-22 P6)
+```
+
+**The switch.** `ws_path_wake` in the device's config, on unless set off
+(`roomler config set ws_path_wake off`, or `ROOMLERD_WS_PATH_WAKE=0`;
+`crates/agent-core/src/config_surface.rs:734`). Each loop reads it once, when it starts
+(`path_wake_from_config`, `agents/roomlerd/src/ws_connect.rs:366`), so a change takes
+effect at the next restart. It is the device's own, as `ws_flat_redial` is: the server's
+remote config has no such field.
+
+**Tests.** In `signaling.rs`, the rule (`a_path_wake_brings_a_dial_forward_and_never_back`),
+the mark (`only_a_dial_with_no_http_answer_is_marked`,
+`a_marked_dial_error_reads_as_it_always_did`) and the arm's ear
+(`the_path_wake_hears_an_upgrade_and_turns_off_without_its_sender`). In `ws_connect.rs`,
+the count (`an_upgrade_tells_the_loops_of_its_host_and_port`,
+`a_refusal_or_a_failed_dial_tells_no_loop`). Through the real control loop, against a
+front that closes each `/ws` dial before it answers
+(`an_upgrade_beside_an_unanswered_dial_brings_the_next_dial_forward`,
+`crates/tests/src/agent_redial_tests.rs`): a `/derp` upgrade 11 s into the 16 s step
+brings the next dial within 3 s, and brings nothing with the switch off, after a 502, or
+after a socket that upgraded and then dropped.
+
 ### How an agent socket ended (#3517)
 
 Every end of a registered agent socket leaves one line on the pod that held it, at the
