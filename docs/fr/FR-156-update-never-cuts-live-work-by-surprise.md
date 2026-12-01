@@ -3,8 +3,8 @@
 **Issue:** [#4491](https://github.com/gjovanov/roomler-ai/issues/4491) · **Status:** P1, P1c and P1d built
 ([#4523](https://github.com/gjovanov/roomler-ai/pull/4523), [#4588](https://github.com/gjovanov/roomler-ai/pull/4588),
 [#4646](https://github.com/gjovanov/roomler-ai/pull/4646)); P1 and P1c field-verified on 0.4.241, P1 on Windows and
-Linux and P1c on Windows; F2, on the Mac, open; P1b and P2–P5 not built. D1 and D5 are ruled (Decisions 9 and
-10); D2–D4 and D6–D10 are open, each with a proposal.
+Linux and P1c on Windows; F2, on the Mac, open; P1b done (#4457's hold kept, Decision 11); P2–P5 not built. D1, D4 and D5 are ruled (Decisions 9, 11
+and 10); D2, D3 and D6–D10 are open, each with a proposal.
 **From:** the issue's design, and the operator's rulings of 2026-11-27 on
 [#3429](https://github.com/gjovanov/roomler-ai/issues/3429#issuecomment-7214879318) (the push, the notice, the rejoin)
 and [#4469](https://github.com/gjovanov/roomler-ai/issues/4469#issuecomment-7214882225) (fix the count, in P1). Where
@@ -206,7 +206,7 @@ relaxed store.
 | Path | Today | After this FR |
 |---|---|---|
 | the periodic check (`run_periodic`, `updater.rs:3500`) | defers 1 h on live work and 2 min on a network move alone, and forces after 7 defers, over a move too (`decide_defer`, `:185-193`) | the same budget, on proven-live work. At the cap it forces over live work only, with the notice first (P3); a wedge is waited out |
-| the outage recheck (`agents/roomlerd/src/signaling.rs:785-789`) | the periodic cycle run early, held once beside a move (#4457) | unchanged; the hold as D4 decides |
+| the outage recheck (`agents/roomlerd/src/signaling.rs:785-789`) | the periodic cycle run early, held once beside a move (#4457) | unchanged; the hold kept (D4, Decision 11) |
 | an admin's push, single or bulk (`rc:agent.update`) | installs at once over everything, and is dropped inside the install cooldown | a deadline. Nothing live: it installs at once. Live work: a look every 60 s until the work ends or the deadline passes, then the notice and the install. A wedge is waited out, by `0` too. Reported for each target |
 | the Mac's root helper (FR-151) | the periodic gate on both halves. A push the root half recorded forces over both, a move included | the same budgets, and a recorded push is a deadline, never over the root half's move |
 | the replaced-binary restart (FR-96 P2b, a per-user Linux daemon) | waits for idle, never over a wedge, and cuts at 24 h (`agents/roomlerd/src/replaced_binary.rs:113-139`) | the same, on proven-live work. The notice comes before a cut at the ceiling, and a push's deadline bounds it (D7) |
@@ -528,7 +528,7 @@ rule.
 |---|---|---|---|
 | P0 | this spec and its row in `docs/fr/README.md` | none | merged 2026-11-27 ([#4499](https://github.com/gjovanov/roomler-ai/pull/4499), `dc0f6d8c0`) |
 | P1 | proven liveness: the keepalives and the read stamp, the connections' registry and its window; the flows' stamps, the process-wide list and the SOCKS front's counting copy; `Busy.tunnel_flows`, `LiveWorkInfo.tunnel_flows` and the helper's mapping; S1–S4, T1–T3, B1, U1, H1, L1 | `ROOMLERD_LIVE_WORK_PROOF=0` | merged 2026-11-28 ([#4523](https://github.com/gjovanov/roomler-ai/pull/4523), `05c2e6fdf`), field-verified on 0.4.241 on Windows and Linux (F1, F1b, F3); the Mac's F2 open |
-| P1b | D4: #4457's hold retired or kept, once F1 is GREEN on Windows and Linux | the hold's own code, kept until then | — |
+| P1b | D4: #4457's hold retired or kept, once F1 is GREEN on Windows and Linux | none: the hold's code is unchanged | done 2026-11-30: the hold kept (Decision 11, [the ruling](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7268438050)); its code unchanged, its two comments brought up to date with P1 |
 | P1c | the Windows service hands the live-work switch it reads to the worker it starts as the person, and starts it as before if that fails; P1c-1–P1c-11 | the old binary (no switch of its own) | merged 2026-11-29 ([#4588](https://github.com/gjovanov/roomler-ai/pull/4588), `edaf8a422`), field-verified on 0.4.241 (P1c's row) |
 | P1d | a one-row Mac's supervised worker, and a supervised two-row Mac's, is handed the FR-156 switches its root reads, from the one list P1c added; P1d-1–P1d-5 | the old binary (the worker reads the default) | merged 2026-11-29 ([#4646](https://github.com/gjovanov/roomler-ai/pull/4646), `62b051635`), not yet field-verified (F2, on the Mac) |
 | P2 | the push's deadline: the wire, the daemon's push arm, the wedge rule on every path and the cap, the Mac helper's deadline rule, the server's routes and the row's report, the dashboard; W1–W14 | `ROOMLERD_UPDATE_DEADLINE=0`; `rc.update_wait` | — |
@@ -556,8 +556,10 @@ rule.
 - [x] **AC4** (P1 field, tunnels): F3. A forward that carries bytes holds the update, and an idle one does not.
   Field-verified on 0.4.241: [the lab's GREEN](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7267788705);
   the install over the candidate is read at the next release (Lab cells).
-- [ ] **AC5** (#4457's hold): after AC2, D4 is decided and recorded here, and the hold is retired or kept by a pull
-  request of its own.
+- [x] **AC5** (#4457's hold): after AC2, D4 is decided and recorded here, and the hold is retired or kept by a pull
+  request of its own. D4 ruled 2026-11-30: the hold is kept
+  ([the ruling](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7268438050)), recorded as Decision
+  11, and its two comments brought up to date with P1.
 - [ ] **AC6** (P2 unit cells, each RED on master first): W1–W10 cover the push's arm on the daemon and on the Mac
   helper. With nothing live it installs at once; with live work it waits, and installs when the work ends; when the
   deadline passes it installs, with the notice first; a wedge is waited out, even by "now".
@@ -602,7 +604,8 @@ The operator's rulings of 2026-11-27, which bind this spec:
    makes the count true on every OS at once, so the Mac helper reads a true SSH count with no change of its own. A
    tunnel flow is a new kind of work, which the helper does map (Design, "The Mac"). FR-151's ruling stands: the
    outage recheck on a Mac is an uncounted wake. #4469's lab cell is P1's Mac cell (F2), and #4469 closes with it.
-   #4457's hold stays until P1 is field-verified on Windows and Linux, and D4 then decides whether it retires.
+   #4457's hold stays until P1 is field-verified on Windows and Linux, and D4 then decides whether it retires. D4
+   kept it on 2026-11-30 (Decision 11).
 
 The operator's rulings on D1 and D5, of 2026-11-27
 ([#4491](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7219804519)):
@@ -616,13 +619,30 @@ P1's design note on D1, not part of the ruling: a liveness age counts the time t
 10. **D5: accepted.** The keepalives keep an idle SSH session whose client answers open past 600 s. The 600 s stays a
     reaper for a dead carrier, and there is no idle-limit setting.
 
+The ruling on D4, of 2026-11-30, on the operator's word of 2026-11-27 that D1 and D5 were ruled on
+([#4491](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7268438050); anchors at `faf64f139`):
+
+11. **D4: #4457's hold is kept**, against the proposal to retire it. P1 counts an SSH connection or a tunnel flow
+    until it has gone 90 s unheard (D1), so one that has ended still counts for up to 90 s after its end. A network
+    move can be what brings the control socket back: the outage recheck then comes seconds after the move, inside
+    those 90 s, and a session that the move ended still counts. Without the hold, that recheck defers by the hour and
+    counts the defer (`periodic_gate`, `agents/roomlerd/src/updater.rs:3816-3820`), #4407's hour in a narrower
+    window. With it (`cycle_arm`, `:3922-3926`), the next look comes once, 600 s later, and counts no defer
+    (`defers_after`, `:3874-3885`). By then the ended connection no longer counts and the move's window has passed,
+    so the update goes about 10 minutes after the recheck, as it would with no live work at all. The cost is
+    bounded: a session that is really live waits 10 minutes more for its hour, and the hold runs no check, so it
+    never installs over live work. P1 proves liveness for SSH connections and tunnel flows only. The other work the
+    gate counts (a remote-control session, a transfer, a Fleet RPC run, a recording) is counted by its own state,
+    and the hold also covers a move that ended one of those. The hold's code is unchanged. Its comment
+    (`OUTAGE_RECHECK_HOLD`, `:3832-3843`) now says why it stays after P1, and that its old reasoning still holds
+    with P1's proof off (`ROOMLERD_LIVE_WORK_PROOF=0`). So does the comment on the hold's condition (`:3916-3921`).
+
 ## Open decisions
 
 | # | Question | Proposal |
 |---|---|---|
 | D2 | the push's deadline | 900 s by default. The longest an admin may choose is the periodic budget, 7 h |
 | D3 | consent on the rejoin | no prompt for the same controller within 2 minutes of the cut, and the host's surface says it reconnected |
-| D4 | #4457's hold, once F1 is GREEN | retire it. After P1 a connection counted at the recheck answered within the last 90 s, so the hold only delays a live session's hour by 10 minutes |
 | D6 | a ceiling on waiting out a wedge | none: a restart beside a move can lock a machine out. The device's report shows the wait, and the dashboard marks a device that has waited a day |
 | D7 | a per-user Linux daemon that a root helper updates, under a push's deadline | the deadline bounds the replaced-binary watch: it cuts at the deadline, with the notice, never over a wedge |
 | D8 | how the Mac helper asks the person's half to send the notice | a second verb of FR-147's child, beside `live_work` |
