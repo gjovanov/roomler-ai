@@ -179,13 +179,15 @@ pub enum DeferDecision {
 }
 
 /// Decide whether to gate the update check this cycle: `Proceed` when
-/// nothing gates (no live work, no fresh network transition), else a
-/// defer, until the consecutive-defer limit forces it through. Pure /
-/// no I/O — tested directly.
-pub fn decide_defer(active: usize, net_transition: bool, consecutive_defers: u32) -> DeferDecision {
-    if active == 0 && !net_transition {
+/// nothing gates (no live work, no wedge), else a defer, until the
+/// consecutive-defer limit forces it through over live work. FR-156 P2b: the
+/// cap never forces over a wedge (`Busy::unforceable`: a move of the control
+/// path in the last 10 min, an install in flight), which is waited out, up to
+/// D6's backstop ([`periodic_gate_with`]). Pure / no I/O — tested directly.
+pub fn decide_defer(active: usize, wedge: bool, consecutive_defers: u32) -> DeferDecision {
+    if active == 0 && !wedge {
         DeferDecision::Proceed
-    } else if consecutive_defers >= MAX_CONSECUTIVE_DEFERS {
+    } else if consecutive_defers >= MAX_CONSECUTIVE_DEFERS && !wedge {
         DeferDecision::ForceAfterDefers
     } else {
         DeferDecision::DeferOnce
@@ -3268,14 +3270,14 @@ static UPDATE_TRIGGER: std::sync::OnceLock<tokio::sync::mpsc::Sender<UpdateAsk>>
     std::sync::OnceLock::new();
 
 /// #4245 — who asked for an update cycle out of turn: what the trigger
-/// channel carries. Only an operator's push skips the live-work gate.
+/// channel carries. Only an operator's push leaves the timer's gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateAsk {
     /// An operator's push (`rc:agent.update`, [`request_update_now`]): its
     /// pin (`None` = the latest release), its deadline and its id
-    /// ([`Push`]). The one ask that skips the live-work gate: the operator
-    /// asked now, and the warning names what the update cuts
-    /// ([`forced_update_warning`]).
+    /// ([`Push`]). It waits for live work until its deadline ([`look_at_push`],
+    /// FR-156 P2b); with the switch off it skips the live-work gate, and the
+    /// warning names what the update cuts ([`forced_update_warning`]).
     Operator(Push),
     /// The daemon's own recheck when its control socket comes back after a
     /// long outage ([`request_update_recheck`]; `UPDATE_RECHECK_AFTER_DOWN` in
@@ -3399,7 +3401,7 @@ pub(crate) fn update_mode_for(is_primary: bool, takes_triggers: bool) -> &'stati
 }
 
 /// Request an immediate update cycle (server-pushed `rc:agent.update`): an
-/// operator's push, the one ask that skips the live-work gate. `push` carries
+/// operator's push, which waits for live work until its deadline. `push` carries
 /// its pin (`None` = latest), deadline and id ([`Push::from_frame`]). Returns
 /// `false` when nothing is listening (auto-update disabled, trigger not
 /// installed) or the small queue is full.
@@ -3521,12 +3523,14 @@ fn act_on_outcome_with(
 /// the rest of the agent tears down cleanly.
 ///
 /// `trigger_rx` (S1a) delivers the asks that wake the loop early
-/// ([`UpdateAsk`], #4245), each through [`cycle_arm`]. An operator's push
-/// over the WS (`rc:agent.update`) bypasses the live-work gate (the operator
-/// asked NOW; a warn names the live work, #3429). The recheck after a long
-/// control-socket outage is the timer's cycle run early: the same gate, on
-/// the same defer budget. Both honour the install-storm cooldown marker.
-/// `rc_sessions` is the daemon's registry.
+/// ([`UpdateAsk`], #4245), each through [`cycle_arm_with`]. An operator's push
+/// over the WS (`rc:agent.update`) waits for live work until its deadline
+/// (FR-156 P2b, [`look_at_push`]), on its own looks and its own budget; with
+/// `ROOMLERD_UPDATE_DEADLINE=0` it bypasses the live-work gate as before (a
+/// warn names the live work, #3429). The recheck after a long control-socket
+/// outage is the timer's cycle run early: the same gate, on the same defer
+/// budget. Both honour the install-storm cooldown marker, which a waiting
+/// push waits out instead. `rc_sessions` is the daemon's registry.
 pub async fn run_periodic(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
@@ -3608,6 +3612,25 @@ pub async fn run_periodic(
     // #4407 — the last cycle held an outage recheck ([`CycleArm::Held`]), so
     // this one never holds: one hold per recheck, never two in a row.
     let mut after_hold = false;
+    // FR-156 P2b — the one operator's push this loop keeps while it waits for
+    // live work ([`take_push`]), looked at on its own clock.
+    let mut pending: Option<Pending> = None;
+    // FR-156 P2b — when the timer's cycle comes. A push's look leaves it where
+    // it was, so a push neither delays the timer's cycle nor spends its budget
+    // (W6); every other cycle sets it again, as before.
+    let mut timer_due: Option<tokio::time::Instant> = None;
+    // FR-156 D6 — how long the looks have read a wedge, for the backstop.
+    let mut wedge = WedgeClock::default();
+    // FR-156 P2b — the push the last process installed for is answered `done`
+    // when this process runs the version that install brought.
+    if let Some(word) = done_word(read_push_record(), env!("CARGO_PKG_VERSION"), now_unix()) {
+        tracing::info!(
+            push_id = %word.push_id,
+            version = word.version.as_deref().unwrap_or("-"),
+            "auto-updater: the operator's push the last process installed for is done"
+        );
+        report(word);
+    }
     loop {
         if *shutdown.borrow() {
             return;
@@ -3641,12 +3664,18 @@ pub async fn run_periodic(
         // for transfers, [`NET_DEFER_RECHECK`] for a network transition —
         // so the install fires soon after the gate clears instead of
         // waiting the full periodic interval again.
-        let next_interval = defer_recheck.take().unwrap_or(interval);
+        let due = *timer_due.get_or_insert_with(|| {
+            tokio::time::Instant::now() + defer_recheck.take().unwrap_or(interval)
+        });
         // What woke this cycle out of turn; `None` = the timer.
         let mut ask: Option<UpdateAsk> = None;
+        // FR-156 P2b — the pending push's look woke it.
+        let mut look = false;
         if !first || skip_first_check {
+            let look_at = pending.as_ref().map(|p| p.look_at);
             tokio::select! {
-                _ = tokio::time::sleep(next_interval) => {},
+                _ = tokio::time::sleep_until(due) => {},
+                _ = sleep_until_some(look_at) => look = true,
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() { return; }
                 },
@@ -3662,24 +3691,90 @@ pub async fn run_periodic(
         }
         first = false;
 
-        // #4245 — one arm per cycle, from what woke it ([`cycle_arm`]). An ask
-        // keeps the install-storm cooldown, whoever asked; only an operator's
-        // push skips the live-work gate. The cooldown marker is read for an
-        // ask only: the timer's carve-out is the skipped first check above.
+        // #4245 — one arm per cycle, from what woke it ([`cycle_arm_with`]). An ask
+        // keeps the install-storm cooldown, whoever asked; with FR-156 P2b's
+        // switch off, only an operator's push skips the live-work gate. The
+        // cooldown marker is read for an ask only: the timer's carve-out is the
+        // skipped first check above.
         let in_cooldown = ask.is_some() && recent_update_attempt(STARTUP_UPDATE_COOLDOWN);
         let busy = crate::busy::gate_now(&rc_sessions).await;
+        // FR-156 D6 — every look notes the wedge, the timer's and a push's, and
+        // the backstop is due after a day of it at a look whose control path
+        // has been still for [`BACKSTOP_QUIET`].
+        let now_ms = PUSH_CLOCK.now_ms();
+        wedge.note(busy.unforceable(), now_ms);
+        let rules = GateRules {
+            waits: push_waits(),
+            backstop: wedge.due(now_ms, !moved_within(BACKSTOP_QUIET)),
+        };
+        if look {
+            let looked = look_at_push(
+                &mut pending,
+                &busy,
+                &mut wedge,
+                &rc_sessions,
+                &shutdown_tx,
+                &mut transport_failures,
+                interval,
+            )
+            .await;
+            if after_push_look(
+                looked,
+                &mut timer_due,
+                &mut defer_recheck,
+                transport_failures,
+            ) {
+                return;
+            }
+            continue;
+        }
         let cycle = cycle_name(ask.as_ref());
-        let arm = cycle_arm(
+        let arm = cycle_arm_with(
             ask.as_ref(),
             &busy,
             consecutive_defers,
             in_cooldown,
             after_hold,
+            rules,
         );
-        after_hold = matches!(arm, CycleArm::Held { .. });
+        // A push's arm is no cycle of the timer's: its sleep, its hold and its
+        // budget stay as they were. Every other arm sets the timer again.
+        if !matches!(arm, CycleArm::Push(_)) {
+            timer_due = None;
+            after_hold = matches!(arm, CycleArm::Held { .. });
+        }
         let defers_before = consecutive_defers;
         consecutive_defers = arm.defers_after(consecutive_defers);
         match arm {
+            // FR-156 P2b — the push waits for live work until its deadline, and
+            // waits out a wedge: it is the pending push now, looked at at once.
+            CycleArm::Push(push) => {
+                if let Some(replaced) = take_push(&mut pending, push) {
+                    tracing::info!(
+                        replaced = replaced.push_id.as_deref().unwrap_or("-"),
+                        "auto-updater: a later operator's push replaces the one waiting"
+                    );
+                }
+                let looked = look_at_push(
+                    &mut pending,
+                    &busy,
+                    &mut wedge,
+                    &rc_sessions,
+                    &shutdown_tx,
+                    &mut transport_failures,
+                    interval,
+                )
+                .await;
+                if after_push_look(
+                    looked,
+                    &mut timer_due,
+                    &mut defer_recheck,
+                    transport_failures,
+                ) {
+                    return;
+                }
+                continue;
+            }
             CycleArm::Cooldown => {
                 if matches!(ask, Some(UpdateAsk::OutageRecheck)) {
                     tracing::info!(
@@ -3768,6 +3863,15 @@ pub async fn run_periodic(
                     "auto-updater: forcing update after {} consecutive defers",
                     MAX_CONSECUTIVE_DEFERS
                 );
+                // FR-156 D6 — the cap forces over a wedge only at the backstop.
+                if rules.waits && busy.unforceable() {
+                    tracing::warn!(
+                        %busy,
+                        backstop_hours = WEDGE_BACKSTOP.as_secs() / 3600,
+                        "auto-updater: a network move or an install in flight has held updates for a \
+                         day — installing over it at FR-156 D6's backstop"
+                    );
+                }
                 // Fall through to check_once.
             }
             CycleArm::Gated {
@@ -3786,11 +3890,279 @@ pub async fn run_periodic(
         if !matches!(outcome, CheckOutcome::UpdateReady { .. }) {
             crate::companion::sync_package().await;
         }
+        // FR-156 P2b — an install ends the push that waits too.
+        if let CheckOutcome::UpdateReady { latest, .. } = &outcome {
+            record_the_waiting_push(pending.as_ref(), latest);
+        }
         let retry = recheck_after(&outcome, &mut transport_failures, interval);
         if act_on_outcome(outcome, &shutdown_tx) {
             return;
         }
         schedule_transport_retry(&mut defer_recheck, retry, transport_failures);
+    }
+}
+
+/// FR-156 P2b — sleeps until `at`, or for ever when there is none: the
+/// pending push's next look in [`run_periodic`]'s `select!`.
+async fn sleep_until_some(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// FR-156 P2b — what a push's look leaves [`run_periodic`] to do
+/// ([`look_at_push`]).
+#[derive(Debug, PartialEq, Eq)]
+enum PushLook {
+    /// It waits, or it ended: nothing more this cycle.
+    Settled,
+    /// It ended on a check that failed on the transport: the timer's cycle
+    /// comes early, after this, as after the forced arm's check (#1755).
+    RetryAfter(Duration),
+    /// The installer runs: the loop ends.
+    Exit,
+}
+
+/// [`run_periodic`]'s bookkeeping after a push's look: `true` when the loop
+/// ends. Only a transport failure's early retry moves the timer's cycle.
+fn after_push_look(
+    looked: PushLook,
+    timer_due: &mut Option<tokio::time::Instant>,
+    defer_recheck: &mut Option<Duration>,
+    transport_failures: u32,
+) -> bool {
+    match looked {
+        PushLook::Exit => true,
+        PushLook::Settled => false,
+        PushLook::RetryAfter(after) => {
+            *timer_due = None;
+            schedule_transport_retry(defer_recheck, Some(after), transport_failures);
+            false
+        }
+    }
+}
+
+/// FR-156 P2b — one look at the pending push, on what the gate read (`busy`).
+/// Its first look finds what it installs: the tag a pin names, or the feed's
+/// newer release, and a device already up to date answers `up_to_date` and
+/// ends the push. Then [`push_step`]: a wait looks again in [`PUSH_LOOK`]; an
+/// install downloads and verifies, reads the gate again (W15), and installs or
+/// goes back to waiting. A check that fails, or an installer that does not
+/// start, answers `dropped` and ends the push.
+async fn look_at_push(
+    pending: &mut Option<Pending>,
+    busy: &crate::busy::Busy,
+    wedge: &mut WedgeClock,
+    rc_sessions: &crate::rc_sessions::RcSessionRegistry,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    transport_failures: &mut u32,
+    interval: Duration,
+) -> PushLook {
+    use roomler_ai_remote_control::models::UpdateWaitWord as W;
+    let Some(mut p) = pending.take() else {
+        return PushLook::Settled;
+    };
+    let release = match p.release.clone() {
+        Some(release) => release,
+        None => {
+            let found = match &p.push.pin {
+                Some(tag) => PushRelease::Pinned(tag.clone()),
+                None => match probe_once().await {
+                    Ok(newer) => PushRelease::Newer(newer),
+                    Err(outcome) => {
+                        let (state, version) = match &outcome {
+                            CheckOutcome::UpToDate { current, .. } => {
+                                (W::UP_TO_DATE, Some(bare_version(current)))
+                            }
+                            _ => (W::DROPPED, None),
+                        };
+                        return push_ends(
+                            &p.push,
+                            state,
+                            version,
+                            outcome,
+                            shutdown_tx,
+                            transport_failures,
+                            interval,
+                        )
+                        .await;
+                    }
+                },
+            };
+            p.release = Some(found.clone());
+            found
+        }
+    };
+    let version = Some(release.version());
+    let backstop = wedge.due(PUSH_CLOCK.now_ms(), !moved_within(BACKSTOP_QUIET));
+    let past_deadline = p.push.past_deadline(PUSH_CLOCK.now_ms());
+    if let PushStep::Wait { bounded } = push_step(busy, past_deadline, backstop) {
+        keep_waiting(&mut p, busy, bounded, version);
+        *pending = Some(p);
+        return PushLook::Settled;
+    }
+    if let Some(word) = word_for(&p.push, W::INSTALLING, version.clone()) {
+        report(word);
+    }
+    let outcome = match release {
+        PushRelease::Pinned(tag) => pin_version(&tag).await,
+        PushRelease::Newer(newer) => download_newer(newer).await,
+    };
+    let CheckOutcome::UpdateReady {
+        current,
+        latest,
+        installer_path,
+    } = outcome
+    else {
+        return push_ends(
+            &p.push,
+            W::DROPPED,
+            version,
+            outcome,
+            shutdown_tx,
+            transport_failures,
+            interval,
+        )
+        .await;
+    };
+    // W15 — the gate again: live work may have started, or the network moved,
+    // while the download ran.
+    let busy = crate::busy::gate_now(rc_sessions).await;
+    let now_ms = PUSH_CLOCK.now_ms();
+    wedge.note(busy.unforceable(), now_ms);
+    let backstop = wedge.due(now_ms, !moved_within(BACKSTOP_QUIET));
+    match push_step(&busy, p.push.past_deadline(now_ms), backstop) {
+        PushStep::Wait { bounded } => {
+            discard_download(&installer_path);
+            keep_waiting(&mut p, &busy, bounded, version);
+            *pending = Some(p);
+            PushLook::Settled
+        }
+        PushStep::Install { warning, backstop } => {
+            if let Some(warning) = warning {
+                tracing::warn!(
+                    push_id = p.push.push_id.as_deref().unwrap_or("-"),
+                    "{warning}"
+                );
+            }
+            if backstop {
+                tracing::warn!(
+                    %busy,
+                    backstop_hours = WEDGE_BACKSTOP.as_secs() / 3600,
+                    "auto-updater: a network move or an install in flight has held the operator's \
+                     push for a day — installing over it at FR-156 D6's backstop"
+                );
+            }
+            let push_id = p.push.push_id.clone();
+            if let Some(push_id) = &push_id {
+                record_push(&PushRecord {
+                    push_id: push_id.clone(),
+                    version: bare_version(&latest),
+                    at_unix: now_unix(),
+                });
+            }
+            let ready = CheckOutcome::UpdateReady {
+                current,
+                latest,
+                installer_path,
+            };
+            if act_on_outcome(ready, shutdown_tx) {
+                return PushLook::Exit;
+            }
+            // The installer did not start (logged, the attention sentinel
+            // raised): the record answers no start, and the push ends.
+            if let Some(push_id) = push_id {
+                record_push(&PushRecord {
+                    push_id,
+                    version: String::new(),
+                    at_unix: now_unix(),
+                });
+            }
+            if let Some(word) = word_for(&p.push, W::DROPPED, version) {
+                report(word);
+            }
+            PushLook::Settled
+        }
+    }
+}
+
+/// FR-156 P2b — a push that ends on `outcome`, which installs nothing:
+/// answered `state`, logged as the forced arm logged its check, with the
+/// companion moved (FR-117 P1) and #1755's bookkeeping kept.
+async fn push_ends(
+    push: &Push,
+    state: &str,
+    version: Option<String>,
+    outcome: CheckOutcome,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    transport_failures: &mut u32,
+    interval: Duration,
+) -> PushLook {
+    if let Some(word) = word_for(push, state, version) {
+        report(word);
+    }
+    #[cfg(target_os = "linux")]
+    crate::companion::sync_package().await;
+    let retry = recheck_after(&outcome, transport_failures, interval);
+    if act_on_outcome(outcome, shutdown_tx) {
+        return PushLook::Exit;
+    }
+    retry.map_or(PushLook::Settled, PushLook::RetryAfter)
+}
+
+/// FR-156 P2b — a push that waits: looked at again in [`PUSH_LOOK`], answered
+/// `waiting` with what it waits for, and its deadline while live work holds
+/// it, and logged when that changes.
+fn keep_waiting(p: &mut Pending, busy: &crate::busy::Busy, bounded: bool, version: Option<String>) {
+    let waits_for = busy.words();
+    let until_unix = bounded.then_some(p.push.until_unix);
+    let waiting = Some((bounded, waits_for.clone()));
+    if p.waiting != waiting {
+        tracing::info!(
+            push_id = p.push.push_id.as_deref().unwrap_or("-"),
+            %busy,
+            until_unix = until_unix.unwrap_or(0),
+            "auto-updater: the operator's push waits — {}",
+            if bounded {
+                "for live work a restart would cut, until its deadline"
+            } else {
+                "out a network move or an install in flight"
+            }
+        );
+        p.waiting = waiting;
+    }
+    if let Some(mut word) = word_for(
+        &p.push,
+        roomler_ai_remote_control::models::UpdateWaitWord::WAITING,
+        version,
+    ) {
+        word.waits_for = waits_for;
+        word.until_unix = until_unix;
+        report(word);
+    }
+    p.look_at = tokio::time::Instant::now() + PUSH_LOOK;
+}
+
+/// FR-156 P2b — an install by the timer's cycle while a push waits ends that
+/// push too: it is recorded for the next start's `done`, unless it pins
+/// another version than the one installing.
+fn record_the_waiting_push(pending: Option<&Pending>, latest: &str) {
+    let Some(p) = pending else {
+        return;
+    };
+    let version = bare_version(latest);
+    let pinned_elsewhere = p
+        .push
+        .pin
+        .as_deref()
+        .is_some_and(|pin| bare_version(pin) != version);
+    if let (Some(push_id), false) = (&p.push.push_id, pinned_elsewhere) {
+        record_push(&PushRecord {
+            push_id: push_id.clone(),
+            version,
+            at_unix: now_unix(),
+        });
     }
 }
 
@@ -3810,14 +4182,9 @@ fn schedule_transport_retry(
     }
 }
 
-/// #3429 — the periodic check's gate, on what [`crate::busy::now`] read. The
-/// work a restart would cut (`Busy::cuttable_count`: sessions, SSH
-/// connections, Fleet RPC runs, transfers and a recording) is
-/// [`decide_defer`]'s `active`, on the budget transfers always had: a recheck
-/// after [`TRANSFER_DEFER_RECHECK`], forced after [`MAX_CONSECUTIVE_DEFERS`]
-/// defers in a row. R5b is unchanged: a network transition alone rechecks
-/// after [`NET_DEFER_RECHECK`], under the same cap. An install in flight is
-/// no input here. Pure: the unit cells' entry, and the loop's.
+/// [`periodic_gate_with`] with the switch on and the backstop not due: the
+/// cells' shorthand.
+#[cfg(test)]
 pub(crate) fn periodic_gate(
     busy: &crate::busy::Busy,
     consecutive_defers: u32,
@@ -3825,19 +4192,46 @@ pub(crate) fn periodic_gate(
     periodic_gate_with(busy, consecutive_defers, GateRules::ON)
 }
 
-/// [`periodic_gate`] under `rules` (FR-156 P2b): the switch, and D6's
-/// backstop. Pure.
+/// #3429 — the periodic check's gate, on what [`crate::busy::now`] read. The
+/// work a restart would cut (`Busy::cuttable_count`: sessions, SSH
+/// connections, Fleet RPC runs, transfers and a recording) is
+/// [`decide_defer`]'s `active`, on the budget transfers always had: a recheck
+/// after [`TRANSFER_DEFER_RECHECK`], forced after [`MAX_CONSECUTIVE_DEFERS`]
+/// defers in a row. FR-156 P2b: a wedge (a move of the control path in the
+/// last 10 min, an install in flight) is never forced: it defers, rechecked
+/// after [`NET_DEFER_RECHECK`] alone or at the cap, and the hour beside live
+/// work under the cap. At D6's backstop (`rules`) the cap forces over the
+/// wedge too, with the warning. With the switch off, the rule before P2b: the
+/// move alone is waited out, an install in flight is no input, and the cap
+/// forces over both (K2b). Pure: the unit cells' entry, and the loop's.
 pub(crate) fn periodic_gate_with(
     busy: &crate::busy::Busy,
     consecutive_defers: u32,
     rules: GateRules,
 ) -> (DeferDecision, Duration) {
-    let _ = rules;
     let active = busy.cuttable_count();
-    let decision = decide_defer(active, busy.net_transition, consecutive_defers);
-    // R5b — a transition defer rechecks fast (the network settles in
-    // minutes); a defer for live work keeps its hour.
-    let recheck = if busy.net_transition && active == 0 {
+    if !rules.waits {
+        let decision = decide_defer_as_before(active, busy.net_transition, consecutive_defers);
+        // R5b — a transition defer rechecks fast (the network settles in
+        // minutes); a defer for live work keeps its hour.
+        let recheck = if busy.net_transition && active == 0 {
+            NET_DEFER_RECHECK
+        } else {
+            TRANSFER_DEFER_RECHECK
+        };
+        return (decision, recheck);
+    }
+    let wedge = busy.unforceable();
+    let at_cap = consecutive_defers >= MAX_CONSECUTIVE_DEFERS;
+    let decision = if wedge && at_cap && rules.backstop {
+        DeferDecision::ForceAfterDefers
+    } else {
+        decide_defer(active, wedge, consecutive_defers)
+    };
+    // A wedge settles in minutes: alone, or at the cap, where the force over
+    // the live work waits only for it, it rechecks fast. Live work under the
+    // cap keeps its hour, a move beside it too.
+    let recheck = if wedge && (active == 0 || at_cap) {
         NET_DEFER_RECHECK
     } else {
         TRANSFER_DEFER_RECHECK
@@ -3866,19 +4260,20 @@ pub(crate) fn forced_update_warning(busy: &crate::busy::Busy) -> Option<String> 
 /// those timers: what the move ended is gone, and work still counted is live.
 pub const OUTAGE_RECHECK_HOLD: Duration = NET_TRANSITION_WINDOW;
 
-/// #4245 — the arm one cycle of [`run_periodic`] takes ([`cycle_arm`]).
+/// #4245 — the arm one cycle of [`run_periodic`] takes ([`cycle_arm_with`]).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CycleArm {
     /// An ask inside the install-storm cooldown ([`STARTUP_UPDATE_COOLDOWN`]):
     /// nothing runs this cycle.
     Cooldown,
-    /// An operator's push (S1a): a check now, live work or not, of `pin` when
-    /// it names a release. `warning` names what the update cuts.
+    /// An operator's push (S1a) with FR-156 P2b's switch off: a check now,
+    /// live work or not, of `pin` when it names a release. `warning` names
+    /// what the update cuts.
     Forced {
         pin: Option<String>,
         warning: Option<String>,
     },
-    /// The live-work gate's verdict ([`periodic_gate`]). `DeferOnce` runs no
+    /// The live-work gate's verdict ([`periodic_gate_with`]). `DeferOnce` runs no
     /// check and looks again after `recheck`; the other two check now.
     Gated {
         decision: DeferDecision,
@@ -3888,6 +4283,10 @@ pub(crate) enum CycleArm {
     /// no check, and one look again after `recheck` ([`OUTAGE_RECHECK_HOLD`]),
     /// with no defer counted.
     Held { recheck: Duration },
+    /// FR-156 P2b — an operator's push, with the switch on: it becomes the
+    /// pending push ([`take_push`]) and is looked at now ([`push_step`]),
+    /// inside the install cooldown too, whose install in flight it waits out.
+    Push(Push),
 }
 
 impl CycleArm {
@@ -3902,23 +4301,17 @@ impl CycleArm {
                 ..
             } => consecutive_defers.saturating_add(1),
             CycleArm::Gated { .. } => 0,
-            CycleArm::Cooldown | CycleArm::Forced { .. } | CycleArm::Held { .. } => {
-                consecutive_defers
-            }
+            CycleArm::Cooldown
+            | CycleArm::Forced { .. }
+            | CycleArm::Held { .. }
+            | CycleArm::Push(_) => consecutive_defers,
         }
     }
 }
 
-/// #4245 — which arm a cycle of [`run_periodic`] takes. `ask` is what woke
-/// it, `None` for the loop's own timer; `in_cooldown`, an install attempt
-/// younger than [`STARTUP_UPDATE_COOLDOWN`], suppresses an ask of either
-/// kind (the timer has its own carve-out, the skipped first check). Only an
-/// operator's push takes the forced arm. The recheck after a long
-/// control-socket outage is the timer's cycle run early: before #4245 it
-/// took the push's arm and installed over live work. Since #4407 it holds
-/// once instead where the gate would defer it for live work beside a
-/// network move ([`CycleArm::Held`]); `after_hold`, the cycle before this
-/// one held, keeps that to one hold. Pure: the cells' entry, and the loop's.
+/// [`cycle_arm_with`] with the switch on and the backstop not due: the cells'
+/// shorthand.
+#[cfg(test)]
 pub(crate) fn cycle_arm(
     ask: Option<&UpdateAsk>,
     busy: &crate::busy::Busy,
@@ -3936,8 +4329,18 @@ pub(crate) fn cycle_arm(
     )
 }
 
-/// [`cycle_arm`] under `rules` (FR-156 P2b): the switch, and D6's backstop.
-/// Pure: the loop's entry.
+/// #4245 — which arm a cycle of [`run_periodic`] takes. `ask` is what woke
+/// it, `None` for the loop's own timer; `in_cooldown`, an install attempt
+/// younger than [`STARTUP_UPDATE_COOLDOWN`], suppresses an ask of either
+/// kind (the timer has its own carve-out, the skipped first check), except an
+/// operator's push under FR-156 P2b (`rules`), which takes the push's arm
+/// ([`CycleArm::Push`]) and waits the install out. With P2b's switch off, an
+/// operator's push takes the forced arm, as before. The recheck after a long
+/// control-socket outage is the timer's cycle run early: before #4245 it
+/// took the push's arm and installed over live work. Since #4407 it holds
+/// once instead where the gate would defer it for live work beside a
+/// network move ([`CycleArm::Held`]); `after_hold`, the cycle before this
+/// one held, keeps that to one hold. Pure: the cells' entry, and the loop's.
 pub(crate) fn cycle_arm_with(
     ask: Option<&UpdateAsk>,
     busy: &crate::busy::Busy,
@@ -3947,8 +4350,12 @@ pub(crate) fn cycle_arm_with(
     rules: GateRules,
 ) -> CycleArm {
     match ask {
+        // FR-156 P2b — the push waits for live work until its deadline, and
+        // waits out the install the cooldown guards (W8).
+        Some(UpdateAsk::Operator(push)) if rules.waits => CycleArm::Push(push.clone()),
         Some(_) if in_cooldown => CycleArm::Cooldown,
-        // S1a — the operator asked NOW: the one ask the gate never holds.
+        // S1a — the operator asked NOW: with the switch off, the one ask the
+        // gate never holds.
         Some(UpdateAsk::Operator(push)) => CycleArm::Forced {
             pin: push.pin.clone(),
             warning: forced_update_warning(busy),
@@ -3962,10 +4369,13 @@ pub(crate) fn cycle_arm_with(
             // ended that work, which counts until its end is heard or, under
             // P1, for up to 90 s unheard (`OUTAGE_RECHECK_HOLD`). The look after
             // the hold is the timer's cycle, which never holds. Not right after
-            // a hold, and not at the cap, where the gate forces as before.
+            // a hold, and not at the cap: before FR-156 P2b the gate forced
+            // there, and since, a move at the cap rechecks in 2 min, which
+            // the hold's 10 min would only delay. Only the hour's defer holds.
             let hold = matches!(ask, Some(UpdateAsk::OutageRecheck))
                 && !after_hold
                 && decision == DeferDecision::DeferOnce
+                && recheck == TRANSFER_DEFER_RECHECK
                 && busy.net_transition
                 && busy.cuttable();
             if hold {
@@ -4125,13 +4535,13 @@ pub(crate) struct GateRules {
 }
 
 impl GateRules {
-    /// The switch on, and the backstop not due.
+    /// The switch on, and the backstop not due: the cells' shorthand.
+    #[cfg(test)]
     pub const ON: GateRules = GateRules {
         waits: true,
         backstop: false,
     };
-    /// The rule before P2b: `ROOMLERD_UPDATE_DEADLINE=0`, and the Mac's helper
-    /// until P2c.
+    /// The rule before P2b: `ROOMLERD_UPDATE_DEADLINE=0`, and the Mac's helper until P2c.
     pub const AS_BEFORE: GateRules = GateRules {
         waits: false,
         backstop: false,
@@ -4161,14 +4571,36 @@ pub(crate) enum PushStep {
     },
 }
 
-/// FR-156 P2b — a push's look, on what the gate read. The seam keeps today's
-/// verdict: the install at once, with the warning naming what it cuts. Pure:
-/// the cells' entry, and the loop's.
+/// FR-156 P2b — a push's look, on what the gate read: at each look, and again
+/// after the download (W15). A wedge is waited out, deadline or not, up to
+/// D6's backstop, where the push installs over it with the warning. With
+/// nothing cuttable it installs. Live work holds it until its deadline has
+/// passed, and then the install cuts that work, with the warning (P3 puts the
+/// notice before it). Pure: the cells' entry, and the loop's.
 pub(crate) fn push_step(busy: &crate::busy::Busy, past_deadline: bool, backstop: bool) -> PushStep {
-    let _ = (past_deadline, backstop);
-    PushStep::Install {
-        warning: forced_update_warning(busy),
-        backstop: false,
+    if busy.unforceable() {
+        return if backstop {
+            PushStep::Install {
+                warning: forced_update_warning(busy),
+                backstop: true,
+            }
+        } else {
+            PushStep::Wait { bounded: false }
+        };
+    }
+    if !busy.cuttable() {
+        return PushStep::Install {
+            warning: None,
+            backstop: false,
+        };
+    }
+    if past_deadline {
+        PushStep::Install {
+            warning: forced_update_warning(busy),
+            backstop: false,
+        }
+    } else {
+        PushStep::Wait { bounded: true }
     }
 }
 
@@ -4199,20 +4631,23 @@ pub(crate) struct Pending {
     pub release: Option<PushRelease>,
     /// When it looks next, on the loop's own clock.
     pub look_at: tokio::time::Instant,
+    /// What its last wait logged: whether live work held it, and what it
+    /// waited for. A look logs only a change.
+    pub waiting: Option<(bool, Vec<String>)>,
 }
 
-/// FR-156 P2b — keep `push` as the pending one, to look at now. The seam
-/// keeps the first: a push installs at once, so none is ever pending. Returns
-/// the push it replaced.
+/// FR-156 P2b — keep `push` as the pending one, to look at now: a later push
+/// replaces the one pending, its deadline and its pin with it, and its first
+/// look reads the feed again (W5). Returns the push it replaced.
 pub(crate) fn take_push(pending: &mut Option<Pending>, push: Push) -> Option<Push> {
-    if pending.is_none() {
-        *pending = Some(Pending {
+    pending
+        .replace(Pending {
             push,
             release: None,
             look_at: tokio::time::Instant::now(),
-        });
-    }
-    None
+            waiting: None,
+        })
+        .map(|replaced| replaced.push)
 }
 
 /// FR-156 D6 — how long the loop has read a wedge, on [`PUSH_CLOCK`]: from
@@ -4232,10 +4667,15 @@ impl WedgeClock {
         }
     }
 
-    /// Whether D6's backstop is due at `now_ms`. The seam has none.
+    /// Whether D6's backstop is due at `now_ms`: a wedge read for
+    /// [`WEDGE_BACKSTOP`], at a look whose control path has not moved for
+    /// [`BACKSTOP_QUIET`] (`quiet`).
     pub(crate) fn due(&self, now_ms: u64, quiet: bool) -> bool {
-        let _ = (now_ms, quiet);
-        false
+        let day = u64::try_from(WEDGE_BACKSTOP.as_millis()).unwrap_or(u64::MAX);
+        quiet
+            && self
+                .since_ms
+                .is_some_and(|since| now_ms.saturating_sub(since) >= day)
     }
 }
 
@@ -4327,14 +4767,23 @@ pub(crate) fn word_for(
 }
 
 /// FR-156 P2b — the report for a push as it arrives, on the enrollment that
-/// got it (W19). The seam says nothing.
+/// got it (W19): `dropped` on the primary when the updater did not take it
+/// (auto-update off, or its queue full). A secondary drops a push as before
+/// and says nothing, and a push the updater took is its loop's to answer.
 pub(crate) fn arrival_report(
     is_primary: bool,
     taken: bool,
     push: &Push,
 ) -> Option<roomler_ai_remote_control::models::UpdateWaitWord> {
-    let _ = (is_primary, taken, push);
-    None
+    if is_primary && !taken {
+        word_for(
+            push,
+            roomler_ai_remote_control::models::UpdateWaitWord::DROPPED,
+            None,
+        )
+    } else {
+        None
+    }
 }
 
 /// FR-156 P2b — a push the daemon installs, kept beside the `update-attempt`
@@ -4410,34 +4859,47 @@ fn read_push_record_at(path: &std::path::Path) -> Option<PushRecord> {
 }
 
 /// FR-156 P2b — the `done` word a start says for the push the last process
-/// installed. The seam says nothing.
+/// installed: when this process runs the version the record names, and the
+/// record is fresh ([`PUSH_RECORD_FRESH`]; one dated more than 5 min ahead of
+/// this clock is not). Pure.
 pub(crate) fn done_word(
     record: Option<PushRecord>,
     running: &str,
     now_unix: u64,
 ) -> Option<roomler_ai_remote_control::models::UpdateWaitWord> {
-    let _ = (record, running, now_unix);
-    None
+    let record = record?;
+    let fresh = now_unix.saturating_sub(record.at_unix) <= PUSH_RECORD_FRESH.as_secs()
+        && record.at_unix <= now_unix.saturating_add(300);
+    (fresh && push_id_ok(&record.push_id) && bare_version(running) == record.version).then(|| {
+        roomler_ai_remote_control::models::UpdateWaitWord {
+            push_id: record.push_id,
+            state: roomler_ai_remote_control::models::UpdateWaitWord::DONE.to_string(),
+            waits_for: Vec::new(),
+            until_unix: None,
+            version: Some(record.version),
+        }
+    })
 }
 
 /// FR-156 P2b — who installs this daemon's updates, as the verb reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) enum InstallPath {
     /// This daemon, in-process: it runs a push's wait itself.
     Itself,
     /// A root update helper: a Mac's, or a per-user Linux daemon's under its
     /// helper. The push is forwarded; the helper's wait is P2b2's and P2c's.
     Helper,
-    /// Nobody until a helper is enabled: a per-user Linux daemon that cannot
-    /// install ([`wait_for_the_helper`]).
+    /// Nobody until a helper is enabled: a per-user Linux daemon that cannot install.
     Nowhere,
 }
 
-/// FR-156 P2b — whether a daemon says `update-wait` (W16). The seam says it
-/// nowhere. Pure.
+/// FR-156 P2b — whether a daemon says `update-wait` (W16): with the switch on
+/// (`waits`), auto-update on (`takes_triggers`), where this daemon installs
+/// itself, so its own loop runs the push's wait. A Mac's or a per-user Linux
+/// daemon's helper installs as before P2b until P2c and P2b2. Pure.
 pub(crate) fn update_wait_verb(waits: bool, takes_triggers: bool, path: InstallPath) -> bool {
-    let _ = (waits, takes_triggers, path);
-    false
+    waits && takes_triggers && path == InstallPath::Itself
 }
 
 /// Who installs this daemon's updates: Windows' daemon itself, a Mac's helper,
@@ -5825,6 +6287,29 @@ fn gate_moved(control_path_only: bool, moves: NetMoves) -> bool {
 /// (`tunnel_core::env::LIVE_WORK_SWITCHES`).
 fn control_path_move_only() -> bool {
     tunnel_core::env::flag(tunnel_core::env::UPDATE_CONTROL_PATH_MOVE, true)
+}
+
+/// FR-156 D6's backstop — whether the gate's move came inside `window`: a move
+/// of the control path, or with D6's switch off any material Major, as
+/// [`net_transition_recent`] reads it for its own window. No overlay, no
+/// netstate: never.
+fn moved_within(window: Duration) -> bool {
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    {
+        use tunnel_core::overlay::netstate;
+        gate_moved(
+            control_path_move_only(),
+            NetMoves {
+                any_major: netstate::last_major_within(window),
+                control_path: netstate::last_control_path_move_within(window),
+            },
+        )
+    }
+    #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
+    {
+        let _ = window;
+        false
+    }
 }
 
 // RETIRED-NAME-ANCHOR-BEGIN
@@ -8725,13 +9210,19 @@ mod tests {
     /// R5b — a fresh network transition gates exactly like an active
     /// transfer: an install restart adjacent to a VPN capture forfeits
     /// every grandfathered flow (field 2026-08-16), so the cycle defers
-    /// (fast recheck) until the window passes or the defer cap forces it.
+    /// (fast recheck) until the window passes. FR-156 P2b: the cap no longer
+    /// forces over it (W7); the rule before P2b did, and still does with the
+    /// switch off.
     #[test]
     fn decide_defer_defers_on_a_fresh_network_transition() {
         assert_eq!(decide_defer(0, true, 0), DeferDecision::DeferOnce);
         assert_eq!(decide_defer(0, true, 6), DeferDecision::DeferOnce);
         assert_eq!(
             decide_defer(0, true, MAX_CONSECUTIVE_DEFERS),
+            DeferDecision::DeferOnce
+        );
+        assert_eq!(
+            decide_defer_as_before(0, true, MAX_CONSECUTIVE_DEFERS),
             DeferDecision::ForceAfterDefers
         );
         // Both gates at once still just defers once per cycle.
@@ -8747,7 +9238,16 @@ mod tests {
         );
         // And anything above it.
         assert_eq!(
+            decide_defer(99, false, MAX_CONSECUTIVE_DEFERS + 50),
+            DeferDecision::ForceAfterDefers
+        );
+        // FR-156 P2b — but never over a wedge (W7); before P2b, over that too.
+        assert_eq!(
             decide_defer(99, true, MAX_CONSECUTIVE_DEFERS + 50),
+            DeferDecision::DeferOnce
+        );
+        assert_eq!(
+            decide_defer_as_before(99, true, MAX_CONSECUTIVE_DEFERS + 50),
             DeferDecision::ForceAfterDefers
         );
     }
@@ -8882,9 +9382,12 @@ mod tests {
         assert_eq!(forced_update_warning(&crate::busy::Busy::IDLE), None);
     }
 
-    /// R5b, unchanged: a network transition alone rechecks in two minutes, the
-    /// hour once live work stands beside it, and an install of the daemon's
-    /// own in flight is no input here (the replaced-binary watch's alone).
+    /// R5b: a network transition alone rechecks in two minutes, the hour once
+    /// live work stands beside it. FR-156 P2b: at the cap it defers again, two
+    /// minutes at a time (W7), and an install of the daemon's own in flight
+    /// is a wedge the gate waits out like a move. With the switch off, the
+    /// rule before P2b: the cap forces over a move, and an install in flight
+    /// is no input here (the replaced-binary watch's alone).
     #[test]
     fn a_network_transition_alone_keeps_its_fast_recheck() {
         use crate::busy::Busy;
@@ -8897,7 +9400,11 @@ mod tests {
             (DeferDecision::DeferOnce, NET_DEFER_RECHECK)
         );
         assert_eq!(
-            periodic_gate(&moved, MAX_CONSECUTIVE_DEFERS).0,
+            periodic_gate(&moved, MAX_CONSECUTIVE_DEFERS),
+            (DeferDecision::DeferOnce, NET_DEFER_RECHECK)
+        );
+        assert_eq!(
+            periodic_gate_with(&moved, MAX_CONSECUTIVE_DEFERS, GateRules::AS_BEFORE).0,
             DeferDecision::ForceAfterDefers
         );
         let moved_in_a_session = Busy {
@@ -8912,14 +9419,22 @@ mod tests {
             install_in_flight: true,
             ..Busy::IDLE
         };
-        assert_eq!(periodic_gate(&installing, 0).0, DeferDecision::Proceed);
+        assert_eq!(
+            periodic_gate(&installing, 0),
+            (DeferDecision::DeferOnce, NET_DEFER_RECHECK)
+        );
+        assert_eq!(
+            periodic_gate_with(&installing, 0, GateRules::AS_BEFORE).0,
+            DeferDecision::Proceed
+        );
     }
 
     // ---- #4245 — the recheck after a long control-socket outage waits too ----
     //
     // The recheck is the timer's cycle run early: `cycle_arm` decides it with
     // `periodic_gate`, on the one defer budget, and only an operator's push
-    // takes the forced arm. Each cell decides from a `Busy` it builds or reads
+    // takes the forced arm (since FR-156 P2b, with its switch off; on, the
+    // push's own arm). Each cell decides from a `Busy` it builds or reads
     // (as the #3429 cells above do), never through the process-wide trigger.
 
     /// Cell 1 — an outage recheck with a remote-control session in the
@@ -9025,44 +9540,57 @@ mod tests {
         );
     }
 
-    /// Cell 5 — an operator's push with a session live still takes the forced
-    /// arm, as before #4245, and its warning names the session. A pinned push
-    /// keeps its pin, at the cap too, and a push neither spends nor resets
-    /// the defer budget.
+    /// Cell 5 — an operator's push with a session live takes the push's arm
+    /// since FR-156 P2b, its pin kept, at the cap too; with P2b's switch off it
+    /// takes the forced arm, as before, and its warning names the session.
+    /// Either way a push neither spends nor resets the defer budget.
     #[test]
-    fn an_operators_push_with_a_live_session_still_takes_the_forced_arm() {
+    fn an_operators_push_with_a_live_session_takes_the_push_arm() {
         let busy = crate::busy::now(&one_live_session());
+        let push = a_push(Some("agent-v0.4.1"));
         let arm = cycle_arm(
-            Some(&UpdateAsk::Operator(a_push(None))),
-            &busy,
-            0,
-            false,
-            false,
-        );
-        let CycleArm::Forced {
-            pin: None,
-            warning: Some(warning),
-        } = &arm
-        else {
-            panic!("{arm:?} for {busy}");
-        };
-        assert!(warning.contains("1 remote-control session"), "{warning}");
-        let pinned = cycle_arm(
-            Some(&UpdateAsk::Operator(a_push(Some("agent-v0.4.1")))),
+            Some(&UpdateAsk::Operator(push.clone())),
             &busy,
             MAX_CONSECUTIVE_DEFERS,
             false,
             false,
         );
+        assert_eq!(arm, CycleArm::Push(push.clone()), "{busy}");
+        let off = cycle_arm_with(
+            Some(&UpdateAsk::Operator(a_push(None))),
+            &busy,
+            0,
+            false,
+            false,
+            GateRules::AS_BEFORE,
+        );
+        let CycleArm::Forced {
+            pin: None,
+            warning: Some(warning),
+        } = &off
+        else {
+            panic!("{off:?} for {busy}");
+        };
+        assert!(warning.contains("1 remote-control session"), "{warning}");
+        let pinned = cycle_arm_with(
+            Some(&UpdateAsk::Operator(push)),
+            &busy,
+            MAX_CONSECUTIVE_DEFERS,
+            false,
+            false,
+            GateRules::AS_BEFORE,
+        );
         assert!(
             matches!(&pinned, CycleArm::Forced { pin: Some(tag), .. } if tag == "agent-v0.4.1"),
             "{pinned:?}"
         );
-        assert_eq!(
-            pinned.defers_after(3),
-            3,
-            "a push neither spends nor resets the budget"
-        );
+        for arm in [arm, pinned] {
+            assert_eq!(
+                arm.defers_after(3),
+                3,
+                "a push neither spends nor resets the budget"
+            );
+        }
     }
 
     /// Cell 6 — the long-outage path in `signaling.rs` asks for the recheck
@@ -9111,18 +9639,33 @@ mod tests {
     }
 
     /// Cell 7 — an outage recheck inside the install-storm cooldown is
-    /// suppressed, as it was when it took the forced arm, and so is a push;
-    /// neither touches the budget. The timer's own cycle never reads the flag:
-    /// its carve-out is the skipped first check.
+    /// suppressed, as it was when it took the forced arm, and so is a push
+    /// with FR-156 P2b's switch off; neither touches the budget. With the
+    /// switch on, a push takes its own arm and waits the install out (W8). The
+    /// timer's own cycle never reads the flag: its carve-out is the skipped
+    /// first check.
     #[test]
     fn an_outage_recheck_inside_the_install_storm_cooldown_is_suppressed() {
         let live = crate::busy::now(&one_live_session());
         for busy in [crate::busy::Busy::IDLE, live] {
-            for ask in [UpdateAsk::OutageRecheck, UpdateAsk::Operator(a_push(None))] {
-                let arm = cycle_arm(Some(&ask), &busy, 2, true, false);
+            for (ask, rules) in [
+                (UpdateAsk::OutageRecheck, GateRules::ON),
+                (UpdateAsk::OutageRecheck, GateRules::AS_BEFORE),
+                (UpdateAsk::Operator(a_push(None)), GateRules::AS_BEFORE),
+            ] {
+                let arm = cycle_arm_with(Some(&ask), &busy, 2, true, false, rules);
                 assert_eq!(arm, CycleArm::Cooldown, "{ask:?} with {busy}");
                 assert_eq!(arm.defers_after(2), 2, "{ask:?}");
             }
+            let push = cycle_arm(
+                Some(&UpdateAsk::Operator(a_push(None))),
+                &busy,
+                2,
+                true,
+                false,
+            );
+            assert_eq!(push, CycleArm::Push(a_push(None)), "{busy}");
+            assert_eq!(push.defers_after(2), 2);
         }
         assert!(
             matches!(
@@ -9389,7 +9932,9 @@ mod tests {
     /// hold counts nothing; the look reads the session and defers by the hour,
     /// counted, as the recheck did before #4407. The force still takes seven
     /// counted defers in a row, so it comes one hold later than before, never
-    /// sooner. At the cap the recheck forces at once, as before: no hold.
+    /// sooner. At the cap the recheck never holds: beside a move it defers
+    /// again, two minutes on, since FR-156 P2b (the cap no longer forces over
+    /// a move, W7), and with P2b's switch off it forces at once, as before.
     #[test]
     fn a_live_session_keeps_the_hour_and_the_count_so_the_force_comes_no_sooner() {
         let cap = MAX_CONSECUTIVE_DEFERS as usize;
@@ -9430,10 +9975,25 @@ mod tests {
                 false,
             ),
             CycleArm::Gated {
+                decision: DeferDecision::DeferOnce,
+                recheck: NET_DEFER_RECHECK,
+            },
+            "at the cap"
+        );
+        assert_eq!(
+            cycle_arm_with(
+                Some(&UpdateAsk::OutageRecheck),
+                &moved_with_a_session(),
+                MAX_CONSECUTIVE_DEFERS,
+                false,
+                false,
+                GateRules::AS_BEFORE,
+            ),
+            CycleArm::Gated {
                 decision: DeferDecision::ForceAfterDefers,
                 recheck: TRANSFER_DEFER_RECHECK,
             },
-            "at the cap"
+            "at the cap, the switch off"
         );
     }
 
@@ -9469,35 +10029,60 @@ mod tests {
     }
 
     /// Criterion 4 (#4407): only the outage recheck holds. The timer's cycle,
-    /// an operator's push and an ask inside the install-storm cooldown take
-    /// the arms they took before #4407, for every `Busy`, every count, and
-    /// either side of a hold.
+    /// an operator's push and an ask inside the install-storm cooldown never
+    /// do, for every `Busy`, every count, either side of a hold, and either
+    /// way FR-156 P2b's switch reads: a push takes its own arm with the switch
+    /// on, in the cooldown too, and the arms it took before #4407 with it off.
     #[test]
     fn the_timer_a_push_and_the_cooldown_never_hold() {
         let push = UpdateAsk::Operator(a_push(None));
         for busy in busy_cases() {
             for defers in [0, 1, MAX_CONSECUTIVE_DEFERS - 1, MAX_CONSECUTIVE_DEFERS] {
                 for after_hold in [false, true] {
-                    let at = format!("{busy} after {defers} defers, after a hold: {after_hold}");
-                    let (decision, recheck) = periodic_gate(&busy, defers);
-                    assert_eq!(
-                        cycle_arm(None, &busy, defers, false, after_hold),
-                        CycleArm::Gated { decision, recheck },
-                        "the timer, {at}"
-                    );
-                    assert_eq!(
-                        cycle_arm(Some(&push), &busy, defers, false, after_hold),
-                        CycleArm::Forced {
-                            pin: None,
-                            warning: forced_update_warning(&busy),
-                        },
-                        "a push, {at}"
-                    );
-                    for ask in [UpdateAsk::OutageRecheck, push.clone()] {
+                    for rules in [GateRules::ON, GateRules::AS_BEFORE] {
+                        let at = format!(
+                            "{busy} after {defers} defers, after a hold: {after_hold}, {rules:?}"
+                        );
+                        let (decision, recheck) = periodic_gate_with(&busy, defers, rules);
                         assert_eq!(
-                            cycle_arm(Some(&ask), &busy, defers, true, after_hold),
+                            cycle_arm_with(None, &busy, defers, false, after_hold, rules),
+                            CycleArm::Gated { decision, recheck },
+                            "the timer, {at}"
+                        );
+                        let pushed = if rules.waits {
+                            CycleArm::Push(a_push(None))
+                        } else {
+                            CycleArm::Forced {
+                                pin: None,
+                                warning: forced_update_warning(&busy),
+                            }
+                        };
+                        assert_eq!(
+                            cycle_arm_with(Some(&push), &busy, defers, false, after_hold, rules),
+                            pushed,
+                            "a push, {at}"
+                        );
+                        assert_eq!(
+                            cycle_arm_with(
+                                Some(&UpdateAsk::OutageRecheck),
+                                &busy,
+                                defers,
+                                true,
+                                after_hold,
+                                rules
+                            ),
                             CycleArm::Cooldown,
-                            "{ask:?} in the cooldown, {at}"
+                            "a recheck in the cooldown, {at}"
+                        );
+                        let in_cooldown = if rules.waits {
+                            CycleArm::Push(a_push(None))
+                        } else {
+                            CycleArm::Cooldown
+                        };
+                        assert_eq!(
+                            cycle_arm_with(Some(&push), &busy, defers, true, after_hold, rules),
+                            in_cooldown,
+                            "a push in the cooldown, {at}"
                         );
                     }
                 }

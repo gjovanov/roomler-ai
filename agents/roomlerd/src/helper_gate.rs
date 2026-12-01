@@ -2,7 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 //! FR-151 — the gate of the Mac's root update helper (`com.roomler.update`):
 //! an automatic update waits for live work on a Mac as it does on Windows and
-//! Linux (#3429, [`crate::updater::periodic_gate`]).
+//! Linux (#3429, [`crate::updater::periodic_gate_with`]).
 //! docs/fr/FR-151-mac-update-waits-for-live-work.md
 //!
 //! The helper installs a package whose postinstall restarts both halves of the

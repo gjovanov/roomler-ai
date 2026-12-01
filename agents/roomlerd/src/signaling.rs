@@ -6893,11 +6893,11 @@ async fn handle_server_msg(
             );
         }
 
-        // S1a — operator-triggered forced self-update from the web UI.
-        // Hand the request to the updater loop's trigger channel; the
-        // actual check/download/install runs there (same gates as the
-        // periodic path: 5-min install-storm cooldown; the live-work gate
-        // is bypassed with a warn naming it: the operator asked NOW).
+        // S1a — an operator's self-update from the web UI. Hand the request
+        // to the updater loop's trigger channel; the check/download/install
+        // runs there. FR-156 P2b: the push waits for live work until its
+        // deadline and waits out the install-storm cooldown; with the switch
+        // off it is dropped in the cooldown and skips the live-work gate (#3429).
         ServerMsg::UpdateNow {
             pin,
             deadline_secs,
@@ -9001,6 +9001,10 @@ fn stub_caps(multi_org_tun: bool, is_primary: bool, words: &Announced) -> AgentC
     // `Announcer::now`, never from disk on this loop.
     caps.last_install = words.last_install.clone();
     caps.crash_health = words.crash_health.clone();
+    // FR-156 P2b — the report's word for the operator's push (Decision 15),
+    // read for the primary enrollment only (`Announcer::now`), so a beat that
+    // carries caps keeps it (W17).
+    caps.update_wait = words.update_wait.clone();
     // `detect()` is memoized and config-blind, so the one capability that
     // depends on the host's config gets appended here: `tun` says "this
     // daemon's TUN is already muxed — a second org can join the mesh

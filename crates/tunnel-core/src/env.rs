@@ -321,7 +321,11 @@ pub const UPDATE_CONTROL_PATH_MOVE: &str = "UPDATE_CONTROL_PATH_MOVE";
 /// worker ([`worker_switches`]), and the two read the same. A Mac's root daemon
 /// does the same for the worker it supervises, which `sudo`'s `env_reset`
 /// leaves with none of the root's (FR-156 P1d, roomlerd's `worker_env_args`).
-pub const LIVE_WORK_SWITCHES: &[&str] = &[crate::liveness::SWITCH, UPDATE_CONTROL_PATH_MOVE];
+pub const LIVE_WORK_SWITCHES: &[&str] = &[
+    crate::liveness::SWITCH,
+    UPDATE_CONTROL_PATH_MOVE,
+    UPDATE_DEADLINE,
+];
 
 /// FR-156 P1c — the [`LIVE_WORK_SWITCHES`] this process reads a value for, as
 /// the variables a child it starts needs to read them the same way: each under
@@ -381,6 +385,9 @@ pub fn start_handing_on<P>(
         switches = %switches.join(" "),
         "FR-156 P1c: the worker could not be started with these switches handed on, so it is \
          started as before, without them, and reads its own environment's instead. Where this \
+         service reads UPDATE_DEADLINE off and the worker reads it on, a pushed update still \
+         waits for live work, and at the cap the worker's update gate still waits out a network \
+         move. Where this \
          service reads LIVE_WORK_PROOF off and the worker reads it on, this service's SSH server \
          on port 2223 sends no keepalives while the worker counts a connection only while its \
          client is heard, so an update can cut a quiet SYSTEM session. Where it reads \
