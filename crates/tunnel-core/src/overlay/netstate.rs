@@ -205,7 +205,8 @@ pub struct NetSnapshot {
     /// connection of this process is connected to ([`note_control_peer`]), as
     /// `default_v4` is the lookup toward a far address: where a packet to the
     /// server itself leaves. `None` for a lookup that gave no answer. Empty
-    /// with the switch off ([`server_route_enabled`]).
+    /// with the switch off ([`server_route_enabled`]). A move of one is a move
+    /// of the control path, and no Major ([`NetDelta::server_route_moved`]).
     pub server_routes: ServerRoutes,
     /// FR-33 — captured LAN prefixes, empty when none (or the probe is off).
     pub lan_captures: Vec<LanCapture>,
@@ -234,6 +235,10 @@ pub enum Severity {
 /// milliseconds of an erase, and an erased peer `/32` is exactly a
 /// snapshot-invisible change. Severity-driven subscribers (PR-2) filter on
 /// `material`/`severity`; churn-driven ones (route guard) act on every delta.
+/// FR-156 P2b1b: a move of the route to the server and nothing else is
+/// immaterial too, the same wake-up that burst always was, with
+/// `control_path_moved` set: it moves no socket a subscriber reconciles, and
+/// only the update gate waits it out.
 #[derive(Debug, Clone)]
 pub struct NetDelta {
     #[allow(dead_code)] // consumed by the PR-2 severity-driven subscribers
@@ -255,19 +260,24 @@ pub struct NetDelta {
     /// needs ([`major_demoted`]).
     pub own_capture_only: bool,
     /// FR-156 D6 — the control path moved: the far lookup or the uplink beneath
-    /// an exit moved, or an address was lost on an interface either of them
-    /// leaves by ([`lost_on_control_path`]). The move the update gate waits out
-    /// ([`last_control_path_move_within`]). Set before the flap cooldown, which
-    /// never clears it.
+    /// an exit moved, the route to the server moved (FR-156 P2b1b,
+    /// [`Self::server_route_moved`]), or an address was lost on an interface
+    /// any of them leaves by ([`lost_on_control_path`]). The move the update
+    /// gate waits out ([`last_control_path_move_within`]). Set before the flap
+    /// cooldown, which never clears it. D6's causes are each a Major too; the
+    /// route to the server's move alone is not.
     pub control_path_moved: bool,
     /// FR-156 P2b1b — the route lookup toward an address a control connection
-    /// is connected to moved ([`NetSnapshot::server_routes`]).
+    /// is connected to moved, for an address both snapshots hold
+    /// ([`NetSnapshot::server_routes`]): another interface, another gateway,
+    /// or a lookup that newly fails or newly answers.
     pub server_route_moved: bool,
     pub summary: String,
 }
 
-/// Pure diff: `None` when nothing material changed (a burst of self-inflicted
-/// route churn — our own re-assert waves — lands here).
+/// Pure diff: `None` when nothing material changed and the route to the
+/// server did not move (a burst of self-inflicted route churn — our own
+/// re-assert waves — lands here).
 pub(crate) fn diff(
     prev: &NetSnapshot,
     next: &NetSnapshot,
@@ -303,7 +313,17 @@ pub(crate) fn diff(
             removed += pi.v4.len() + pi.v6_count;
         }
     }
-    if !default_route_moved && added == 0 && removed == 0 && !captures_changed {
+    // FR-156 P2b1b — the route toward a server address both snapshots hold
+    // moved: another interface, another gateway, or a lookup that newly fails
+    // or newly answers. An address in one snapshot only moved nothing: it is a
+    // new address's baseline, or one no longer kept.
+    let server_route_move = next
+        .server_routes
+        .iter()
+        .find(|(addr, now)| prev.server_routes.get(*addr).is_some_and(|was| was != *now));
+    let server_route_moved = server_route_move.is_some();
+    let material = default_route_moved || added > 0 || removed > 0 || captures_changed;
+    if !material && !server_route_moved {
         return None;
     }
     let severity = if default_route_moved || removed > 0 {
@@ -311,7 +331,13 @@ pub(crate) fn diff(
     } else {
         Severity::Minor
     };
-    let material = true;
+    let server_note = match server_route_move {
+        Some((addr, now)) => format!(
+            " server={addr} via {}",
+            now.as_ref().map(|d| d.ifref.as_str()).unwrap_or("-")
+        ),
+        None => String::new(),
+    };
     let capture_note = if captures_changed {
         match next.lan_captures.first() {
             Some(c) => format!(
@@ -338,7 +364,7 @@ pub(crate) fn diff(
         )
     };
     let summary = format!(
-        "default_moved={default_route_moved} v4_default={}{uplink_note} addrs +{added}/-{removed} ifaces={} (was {}, addrs {}→{}){capture_note}",
+        "default_moved={default_route_moved} v4_default={}{uplink_note} addrs +{added}/-{removed} ifaces={} (was {}, addrs {}→{}){capture_note}{server_note}",
         next.default_v4
             .as_ref()
             .map(|d| d.ifref.as_str())
@@ -357,21 +383,28 @@ pub(crate) fn diff(
         saw_addr_signal: saw_addr,
         saw_iface_signal: saw_iface,
         own_capture_only: default_route_moved && !uplink_moved && removed == 0,
-        control_path_moved: default_route_moved || lost_on_control_path(prev, next),
-        server_route_moved: false,
+        control_path_moved: default_route_moved
+            || server_route_moved
+            || lost_on_control_path(prev, next),
+        server_route_moved,
         summary,
     })
 }
 
 /// FR-156 D6 — was an address lost on an interface the control path leaves
-/// by: the far lookup's or the uplink's, for either family, before or after
-/// the change? An interface that ended lost every address it held. A
-/// container's, a pod's or a WSL adapter's interface carries neither, so its
-/// end is a Major (any address lost) and no move of the control path.
+/// by: the far lookup's, the uplink's, for either family, or (FR-156 P2b1b)
+/// a route to the server's, before or after the change? An interface that
+/// ended lost every address it held. A container's, a pod's or a WSL
+/// adapter's interface carries none of them, so its end is a Major (any
+/// address lost) and no move of the control path.
 fn lost_on_control_path(prev: &NetSnapshot, next: &NetSnapshot) -> bool {
     let path: Vec<&str> = [prev, next]
         .into_iter()
-        .flat_map(|s| [&s.default_v4, &s.default_v6, &s.uplink_v4, &s.uplink_v6])
+        .flat_map(|s| {
+            [&s.default_v4, &s.default_v6, &s.uplink_v4, &s.uplink_v6]
+                .into_iter()
+                .chain(s.server_routes.values())
+        })
         .flatten()
         .map(|d| d.ifref.as_str())
         .collect();
@@ -656,17 +689,16 @@ pub enum MoveKind {
 impl MoveKind {
     /// Did this read of the delta stream see a move of this kind? A lag counts
     /// as one of either kind, the conservative read: a delta lost to it may
-    /// have been one. A closed stream is none.
+    /// have been one. A closed stream is none. A move of the route to the
+    /// server alone is immaterial and a move of the control path (FR-156
+    /// P2b1b).
     pub fn seen_in(self, read: &Result<NetDelta, broadcast::error::RecvError>) -> bool {
         use tokio::sync::broadcast::error::RecvError;
         match read {
-            Ok(d) => {
-                d.material
-                    && match self {
-                        MoveKind::Major => d.severity == Severity::Major,
-                        MoveKind::ControlPath => d.control_path_moved,
-                    }
-            }
+            Ok(d) => match self {
+                MoveKind::Major => d.material && d.severity == Severity::Major,
+                MoveKind::ControlPath => d.control_path_moved,
+            },
             Err(RecvError::Lagged(_)) => true,
             Err(RecvError::Closed) => false,
         }
@@ -863,15 +895,31 @@ async fn run_monitor_until(
                     delta.severity = Severity::Minor;
                     delta.summary = format!("{} [major demoted: flap cooldown]", delta.summary);
                 }
-                info!(
-                    severity = ?delta.severity,
-                    control_path = delta.control_path_moved,
-                    server_route = delta.server_route_moved,
-                    absorbed,
-                    sample_ms,
-                    %delta.summary,
-                    "netstate: network changed"
-                );
+                // FR-156 P2b1b — a move of the route to the server alone is
+                // immaterial, and says so on a line of its own: every
+                // "network changed" line stays a material change, as
+                // `scripts/fr65-stall-census.cjs` reads them.
+                if delta.material {
+                    info!(
+                        severity = ?delta.severity,
+                        control_path = delta.control_path_moved,
+                        server_route = delta.server_route_moved,
+                        absorbed,
+                        sample_ms,
+                        %delta.summary,
+                        "netstate: network changed"
+                    );
+                } else {
+                    info!(
+                        severity = ?delta.severity,
+                        control_path = delta.control_path_moved,
+                        server_route = delta.server_route_moved,
+                        absorbed,
+                        sample_ms,
+                        %delta.summary,
+                        "netstate: the route to the server moved"
+                    );
+                }
                 if delta.material && delta.severity == Severity::Major {
                     let now = tokio::time::Instant::now();
                     last_major_pub = Some(now);
@@ -883,7 +931,9 @@ async fn run_monitor_until(
                 // FR-156 D6 — not damped. The cooldown spares the heavy lanes
                 // a storm of Majors; this stamp fires nothing, and damped, a
                 // container's Major would hide a move of the lookup behind it.
-                if delta.material && delta.control_path_moved {
+                // FR-156 P2b1b: nor does it ask for a material change, since a
+                // move of the route to the server alone is immaterial.
+                if delta.control_path_moved {
                     Stamps::stamp(&stamps.control_path);
                 }
                 let _ = snap_tx.send(next.clone());
