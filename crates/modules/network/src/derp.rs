@@ -1710,9 +1710,9 @@ mod tests {
 
     /// The loop's other ends. The node's Close, a read that failed and the
     /// stream's end are the node's close. A write that failed ends the write
-    /// task, and the loop with it, and the socket's cancel (a rehome, a
-    /// rotation) is heard though it fired before the loop began; each is
-    /// heard ahead of a frame waiting.
+    /// task, and the loop with it. The socket's cancel (a rehome, a rotation)
+    /// is heard though it fired before the loop began, and ahead of a frame
+    /// waiting.
     #[tokio::test]
     async fn a_close_a_failed_read_a_failed_write_and_the_cancel_end_the_loop() {
         let closes: [(&str, Option<Result<Message, axum::Error>>); 3] = [
