@@ -9033,7 +9033,7 @@ Each one now marks its run clean before it ends, through
   the budget
   ([`run_end.rs:211-241`](../agents/roomlerd/src/run_end.rs#L211-L241)). The
   stop's own mark takes it the same way
-  ([`app.rs:6157-6171`](../agents/roomlerd/src/app.rs#L6157-L6171)). A mark
+  ([`app.rs:6163-6177`](../agents/roomlerd/src/app.rs#L6163-L6177)). A mark
   that cannot have it in time is not written: the next start reads the run as
   ended by its host while the lock is still held, and counts it once the lock
   is free.
