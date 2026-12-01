@@ -1884,14 +1884,31 @@ impl Settings {
     }
 
     pub fn load() -> Result<Self, ConfigError> {
-        let config = Config::builder()
-            .add_source(File::with_name("config/default").required(false))
-            .add_source(File::with_name("config/local").required(false))
-            // FR-20 P5 — unit costs, kept in their own file so a price edit
-            // is one line in one place. Optional: absent leaves every cost
-            // `None`, which renders as "not priced" rather than as zero.
-            .add_source(File::with_name("config/relay-costs").required(false))
-            .add_source(Environment::default().separator("__").prefix("ROOMLER"))
+        Self::load_from(
+            Config::builder()
+                .add_source(File::with_name("config/default").required(false))
+                .add_source(File::with_name("config/local").required(false))
+                // FR-20 P5 — unit costs, kept in their own file so a price edit
+                // is one line in one place. Optional: absent leaves every cost
+                // `None`, which renders as "not priced" rather than as zero.
+                .add_source(File::with_name("config/relay-costs").required(false))
+                .add_source(Self::environment()),
+        )
+    }
+
+    /// The deployment's variables: `ROOMLER__RC__AGENT_TOKEN_ROTATION` is
+    /// `rc.agent_token_rotation`.
+    fn environment() -> Environment {
+        Environment::default().separator("__").prefix("ROOMLER")
+    }
+
+    /// Every default the loader sets, under `sources`. `load` passes the
+    /// files and the environment; a test passes no source, or the
+    /// environment read from a map of its own.
+    fn load_from(
+        sources: config::ConfigBuilder<config::builder::DefaultState>,
+    ) -> Result<Self, ConfigError> {
+        let config = sources
             .set_default("app.host", "0.0.0.0")?
             .set_default("app.port", 3000)?
             .set_default("app.cors_origins", Vec::<String>::new())?
@@ -2591,5 +2608,77 @@ mod ws_socket_budget_tests {
             assert_eq!(s.device_waiting_at_most(), read_as, "given {given}");
             assert_eq!(s.socket_budget, "shadow");
         }
+    }
+}
+
+#[cfg(test)]
+mod agent_token_rotation_tests {
+    use super::{RcSettings, Settings};
+    use config::{Config, Map};
+
+    /// FR-155 P1f: the token rotation is on wherever a default is written,
+    /// with the generation check it needs (the fleet turns the rotation on
+    /// only while both are). The struct's own default first.
+    #[test]
+    fn the_rotation_is_on_in_the_struct_default() {
+        let rc = RcSettings::default();
+        assert_eq!(
+            (rc.agent_token_rotation, rc.token_generation_check),
+            (true, true)
+        );
+    }
+
+    /// The loader with no file and no variable: its own default.
+    #[test]
+    fn the_loader_with_no_source_turns_the_rotation_on() {
+        let s = Settings::load_from(Config::builder()).expect("the defaults alone load");
+        assert_eq!(
+            (s.rc.agent_token_rotation, s.rc.token_generation_check),
+            (true, true)
+        );
+    }
+
+    /// An `[rc]` section that names only the keys with no serde default, and
+    /// so omits the switch: the field's own default.
+    #[test]
+    fn a_section_that_omits_the_rotation_turns_it_on() {
+        let rc: RcSettings = serde_json::from_value(serde_json::json!({
+            "ws_rx_deadline_secs": 90,
+            "ws_liveness_tick_secs": 30,
+            "presence_batch_ms": 2000,
+            "presence_sweep_secs": 30,
+            "rehome_direction_guard_ms": 5000,
+            "nudge_cooldown_secs": 60,
+            "nudge_max_attempts": 3,
+            "nudge_attempts_reset_secs": 600,
+            "nudge_requester_throttle_ms": 5000,
+            "tunnel_grace_secs": 0,
+            "ephemeral_reaper_enabled": false,
+            "ephemeral_reap_interval_secs": 60,
+            "ephemeral_default_ttl_secs": 900
+        }))
+        .expect("the section loads");
+        assert_eq!(
+            (rc.agent_token_rotation, rc.token_generation_check),
+            (true, true)
+        );
+    }
+
+    /// The control, and the kill switch: the deployment's variable set to
+    /// `false` turns the rotation off, and leaves the generation check on.
+    #[test]
+    fn the_variable_set_to_false_turns_the_rotation_off() {
+        let vars = Map::from([(
+            "ROOMLER__RC__AGENT_TOKEN_ROTATION".to_string(),
+            "false".to_string(),
+        )]);
+        let s = Settings::load_from(
+            Config::builder().add_source(Settings::environment().source(Some(vars))),
+        )
+        .expect("the defaults and the variable load");
+        assert_eq!(
+            (s.rc.agent_token_rotation, s.rc.token_generation_check),
+            (false, true)
+        );
     }
 }
