@@ -4,8 +4,8 @@
 //!
 //! A tunnel client's socket has one writer, its write side
 //! ([`write_side`](super::write_side)), and a bounded queue in front of it. The
-//! connection's own replies wait for room in the queue within the send deadline
-//! ([`ReplyDeadline`](super::ReplyDeadline)). Every other producer (what a
+//! connection's own replies wait for room in the queue within the send deadline's
+//! base ([`ReplyDeadline`](super::ReplyDeadline)). Every other producer (what a
 //! session's exit relays, an overlay push, the terminate a session's client
 //! gets when its exit's socket drops) puts its frame on the queue through an
 //! [`OriginQueue`] and returns at once.

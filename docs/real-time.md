@@ -1076,9 +1076,9 @@ A registration that a rotation ended closes with
   every 30 s and a 90 s receive deadline of their own. The server pings that socket
   every 30 s as well and ends one that has delivered no frame for 90 s, as a lost
   link (#4571, [tunnels.md](tunnels.md#a-socket-that-goes-silent-is-ended-4571)).
-  Each write the server makes to it has a 30 s send deadline, and one that misses it
-  ends the socket the same way; the server's own end of the socket completes within
-  10 s (#4649,
+  Each write the server makes to it has a send deadline of 30 s plus its size at
+  32 KiB/s (#4680), and one that misses it ends the socket the same way; the server's
+  own end of the socket completes within 10 s (#4649,
   [tunnels.md](tunnels.md#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)).
   A frame from outside the connection (what the session's exit relays, an overlay
   push) is put on its queue at once, and a full queue (4,096 frames, or 16 MiB) ends
@@ -1740,7 +1740,7 @@ person `act` ends the idle seat open longest for one page more
 |---|---|---|---|---|
 | `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1965`, `:2065`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:637`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2257`) |
 | `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:146`, `:226`) | the signed-in user | at work, as its page's seat (`admit_person`, `crates/core/src/ws/budget.rs:772`) | from its first frame |
-| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:3192`, `:3253`) | the tunnel client | waiting (`admit`) | once its session is in the pod's table (`enter_session`, `crates/modules/network/src/tunnel/budget.rs:142`), or once the overlay admits its client's join over it (`after_join`, `crates/modules/network/src/tunnel/budget.rs:179`) |
+| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:3231`, `:3292`) | the tunnel client | waiting (`admit`) | once its session is in the pod's table (`enter_session`, `crates/modules/network/src/tunnel/budget.rs:142`), or once the overlay admits its client's join over it (`after_join`, `crates/modules/network/src/tunnel/budget.rs:179`) |
 | `relay` | `admit` (`crates/modules/network/src/derp.rs:327`, `:450`) | the device, as a role of its own | waiting (`admit`) | once its registration frame is read and admitted, ahead of the write of its registration (`registers`, `crates/modules/network/src/derp.rs:726`) |
 
 ```mermaid
@@ -1814,9 +1814,9 @@ stateDiagram-v2
 - **A tunnel client's socket waits until it carries work** (FR-162 P3). It turns to working
   at one of two steps, each `Permit::working` with nothing awaited between it and what it
   guards: the write of its session into the pod's table (`enter_session`, called in
-  `handle_tunnel_open`, `crates/modules/network/src/tunnel.rs:1195`), and the overlay's
+  `handle_tunnel_open`, `crates/modules/network/src/tunnel.rs:1219`), and the overlay's
   admission of its client's join over it (`after_join`,
-  `crates/modules/network/src/tunnel.rs:422`). A join is admitted once its node's row is
+  `crates/modules/network/src/tunnel.rs:446`). A join is admitted once its node's row is
   written and kept, past the owner's settlement (`handle_overlay_join` answers `true`,
   `crates/modules/network/src/overlay.rs:266`, through
   `relay_overlay_msg_from_node_judged`, `:99`). A join the overlay refuses is no work: the
@@ -1824,11 +1824,11 @@ stateDiagram-v2
   first enters no session, and its loop drops it. A join the overlay admits on a socket
   the budget ended while the join ran is not work either: the loop drops the socket, and
   its end leaves the node, as a link lost right after a join does. Its task hears the end
-  while it waits as well: in its loop (`crates/modules/network/src/tunnel.rs:360`), in the
-  read of each frame (`:385`), and ahead of each wait of its start, where it asks and
+  while it waits as well: in its loop (`crates/modules/network/src/tunnel.rs:384`), in the
+  read of each frame (`:409`), and ahead of each wait of its start, where it asks and
   never cuts a wait already begun: the upgrade asks once the read of the client's row has
-  answered, ahead of the socket's task (`:3333`), and the task asks ahead of its presence
-  (`:177`) and ahead of the read of the client's row for its audit (`:182`). Each of
+  answered, ahead of the socket's task (`:3372`), and the task asks ahead of its presence
+  (`:200`) and ahead of the read of the client's row for its audit (`:205`). Each of
   those gives back what the socket took by then, its permit and, past the presence, its
   presence seat, and writes nothing.
 - **The budget never sends an answer of its own.** An answer the open's own checks give
@@ -1886,14 +1886,14 @@ stateDiagram-v2
   back when that is another socket's queue that is still open. A socket says its own end to
   its queue as its loop leaves, ahead of the entry's release (`OriginQueue::close`,
   `crates/modules/network/src/tunnel/queue.rs:306`, called at
-  `crates/modules/network/src/tunnel.rs:673`), so its queue reads ended from that step on,
+  `crates/modules/network/src/tunnel.rs:697`), so its queue reads ended from that step on,
   whenever its write side lets the receiver go. When that socket ended while
   the join ran, its end found the entry this socket's and left the node as it was, so the
   socket of the refused join leaves the node in its place (`Joined::LeaveNode`,
-  `crates/modules/network/src/tunnel.rs:435`). A socket's end gives the entry back and
+  `crates/modules/network/src/tunnel.rs:459`). A socket's end gives the entry back and
   leaves the overlay only while it is its own (`release_entry`,
   `crates/modules/network/src/tunnel/budget.rs:126`, at
-  `crates/modules/network/src/tunnel.rs:688`). A leave from a socket that does not hold the
+  `crates/modules/network/src/tunnel.rs:712`). A leave from a socket that does not hold the
   entry is ignored. So the end of another socket of the client, the budget's or its
   client's, leaves the node in its peers' maps. A socket the budget ended takes the loop's
   own way out: it closes its own presence seat and gives its permit back, and its write
@@ -1918,7 +1918,7 @@ stateDiagram-v2
   that predates its client's removal, get `rc:tunnel.revoked` and the close frame 4003
   from the upgrade. The read of the client's row that decides it does not hear the
   budget's end, and the budget's end is asked once that read has answered and neither
-  goodbye was due (`crates/modules/network/src/tunnel.rs:3333`).
+  goodbye was due (`crates/modules/network/src/tunnel.rs:3372`).
 - **The level a pod runs at is the setting's** (`from_setting`,
   `crates/core/src/ws/budget.rs:591`, read at `crates/api/src/state.rs:524`). The build's
   ceiling is `act` since P1, because a device's waiting socket hears its end and closes.
