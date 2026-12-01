@@ -23,8 +23,8 @@ export interface TunnelClient {
   machine_id: string
   os: TunnelClientOs
   client_version: string
-  /** The admin's state (quarantined, …). Not presence: nothing the socket
-   *  does writes it. */
+  /** Written `offline` with the row; only a write to the database sets
+   *  `quarantined` or `unenrolled` (#4671). Not presence: no socket writes it. */
   status: TunnelClientStatus
   last_seen_at: string
   /** #4553 — derived by the server from the client's live socket, on any of

@@ -3423,3 +3423,113 @@ mod tests {
         assert_eq!(ran.load(Ordering::SeqCst), 2);
     }
 }
+
+#[cfg(test)]
+mod update_wait_word_tests {
+    //! FR-156 P2a — a device reports a push as a word on its caps,
+    //! `update_wait` (Decision 15). The socket keeps it as it keeps the rest
+    //! of the caps: the hello's caps and every beat's replace the row's, with
+    //! no field, writer or filter of the word's own. Only the primary
+    //! enrollment's caps carry it, which is the device's rule (P2b's W17), so
+    //! the row a secondary's socket writes carries none.
+    use roomler_ai_remote_control::models::AgentCaps;
+    use roomler_ai_remote_control::signaling::ClientMsg;
+    use serde_json::{Value, json};
+
+    /// The caps a device sends, with `update_wait` written in when given:
+    /// every other key as `AgentCaps::default()` serialises it.
+    fn caps_with(word: Option<Value>) -> Value {
+        let mut caps = serde_json::to_value(AgentCaps::default()).unwrap();
+        if let Some(word) = word {
+            caps["update_wait"] = word;
+        }
+        caps
+    }
+
+    /// The row's caps after a write, as the devices page is served them:
+    /// the BSON that `AgentDao::update_hello` and `update_capabilities` store
+    /// (the whole blob, `bson::to_bson`), read back into the row's model.
+    fn row_after(caps: &AgentCaps) -> Value {
+        let stored = bson::to_bson(caps).unwrap();
+        let read: AgentCaps = bson::from_bson(stored).unwrap();
+        serde_json::to_value(read).unwrap()
+    }
+
+    /// The caps of a device's hello, as the socket takes them.
+    fn hello(caps: Value) -> AgentCaps {
+        let msg: ClientMsg = serde_json::from_value(json!({
+            "t": "rc:agent.hello",
+            "machine_name": "host",
+            "os": "windows",
+            "agent_version": "0.4.243",
+            "displays": [],
+            "caps": caps,
+        }))
+        .unwrap();
+        match msg {
+            ClientMsg::AgentHello { caps, .. } => *caps,
+            other => panic!("expected a hello, got {other:?}"),
+        }
+    }
+
+    /// The caps of a beat, as the socket takes them: `None` is no news, and
+    /// the socket then writes nothing.
+    fn beat(caps: Option<Value>) -> Option<AgentCaps> {
+        let mut beat = json!({
+            "t": "rc:agent.heartbeat",
+            "rss_mb": 0,
+            "cpu_pct": 0.0,
+            "active_sessions": 1,
+        });
+        if let Some(caps) = caps {
+            beat["caps"] = caps;
+        }
+        match serde_json::from_value::<ClientMsg>(beat).unwrap() {
+            ClientMsg::AgentHeartbeat { caps, .. } => caps.map(|caps| *caps),
+            other => panic!("expected a beat, got {other:?}"),
+        }
+    }
+
+    /// W12 — a hello's and a beat's caps carry the word to the row, and the
+    /// next caps replace it, as `last_install`'s do.
+    #[test]
+    fn the_update_wait_word_reaches_the_row_from_the_caps() {
+        let waiting = json!({
+            "push_id": "6750a1b2c3d4e5f6a7b8c9d0",
+            "state": "waiting",
+            "waits_for": ["1 remote-control session(s)", "1 SSH connection(s)"],
+            "until_unix": 1_796_000_900u64,
+            "version": "0.4.243",
+        });
+        let row = row_after(&hello(caps_with(Some(waiting.clone()))));
+        assert_eq!(row["update_wait"], waiting, "the hello's word: {row}");
+
+        // A beat's caps replace the row's, the word with them.
+        let installing = json!({
+            "push_id": "6750a1b2c3d4e5f6a7b8c9d0",
+            "state": "installing",
+            "version": "0.4.243",
+        });
+        let caps = beat(Some(caps_with(Some(installing.clone())))).expect("the beat's caps");
+        assert_eq!(
+            row_after(&caps)["update_wait"],
+            installing,
+            "the beat's word"
+        );
+
+        // A beat without caps is no news: nothing is written, so the row
+        // keeps the word it has.
+        assert!(beat(None).is_none());
+
+        // Caps without the word replace a word the row had.
+        let caps = beat(Some(caps_with(None))).expect("the beat's caps");
+        let row = row_after(&caps);
+        assert!(row.get("update_wait").is_none(), "no word now: {row}");
+
+        // A state this build has never heard of reaches the row as a word,
+        // not as a parse failure: a newer device's.
+        let newer = json!({ "push_id": "6750a1b2c3d4e5f6a7b8c9d1", "state": "noticed" });
+        let row = row_after(&hello(caps_with(Some(newer.clone()))));
+        assert_eq!(row["update_wait"], newer, "a newer word: {row}");
+    }
+}

@@ -300,8 +300,8 @@ pub(crate) fn exit_refused(e: &anyhow::Error, refused: tunnel_core::refusal::Ref
 fn refused_line(e: &anyhow::Error, refused: tunnel_core::refusal::Refused) -> String {
     let way_back = match refused {
         tunnel_core::refusal::Refused::Origin => {
-            "The server no longer admits this tunnel client: re-enrol it (`roomler enroll`), \
-             or have an admin lift its quarantine, then run this command again."
+            "The server no longer admits this tunnel client: re-enrol it (`roomler enroll`), then \
+             run this command again. Re-enrolling does not lift a quarantined or unenrolled status."
         }
         tunnel_core::refusal::Refused::Target => {
             "The device belongs to another org than this tunnel client: name a device of its \
@@ -967,8 +967,8 @@ mod tests {
             refused_line(&revoked, Refused::Origin),
             "roomler: refused for good, not dialling again: tunnel revoked by server during \
              open: tunnel-client row was deleted or quarantined; re-enrol to revive. The server \
-             no longer admits this tunnel client: re-enrol it (`roomler enroll`), or have an \
-             admin lift its quarantine, then run this command again."
+             no longer admits this tunnel client: re-enrol it (`roomler enroll`), then run this \
+             command again. Re-enrolling does not lift a quarantined or unenrolled status."
         );
         let cross: anyhow::Error = OpenRefusal::Error {
             code: "cross_tenant".into(),

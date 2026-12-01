@@ -12,7 +12,7 @@
         size="small"
         class="mr-2 d-none d-sm-inline-flex"
         :disabled="agentStore.agents.length === 0"
-        @click="updateAllDialogOpen = true"
+        @click="openUpdateAll"
       >
         Update all
       </v-btn>
@@ -27,7 +27,7 @@
         :disabled="agentStore.agents.length === 0"
         aria-label="Update all"
         title="Update all"
-        @click="updateAllDialogOpen = true"
+        @click="openUpdateAll"
       />
       <!-- ONE enroll entry point for both kinds, at every width. -->
       <v-menu>
@@ -73,6 +73,25 @@
         class="mb-4"
       >
         {{ updateNotice }}
+      </v-alert>
+
+      <!-- FR-156 P2a — the last update push's result, a line per target: how
+           long it may wait for its live work, that it installs at once, that
+           it is offline, or why it was not pushed. -->
+      <v-alert
+        v-if="updateResults.length > 0"
+        type="info"
+        variant="tonal"
+        closable
+        @click:close="updateResults = []"
+        class="mb-4"
+      >
+        {{ pushSummary }}
+        <ul class="ml-4 mt-1 push-results" data-testid="update-push-results">
+          <li v-for="r in updateResults" :key="r.agent_id">
+            <strong>{{ pushTargetName(r.agent_id) }}</strong>: {{ pushLine(r) }}
+          </li>
+        </ul>
       </v-alert>
 
       <!-- ONE toolbar for the grid and the cards: the same search, the same
@@ -306,6 +325,20 @@
               data-testid="agent-install-chip"
             >
               {{ installChipFor(agentFor(item)!)!.text }}
+            </FactChip>
+            <!-- FR-156 P2a — an update push: sent and not answered yet, or
+                 the device's own word for it (waits, installing, dropped). -->
+            <FactChip
+              v-if="item.kind === 'agent' && agentFor(item) && pushChipFor(agentFor(item)!)"
+              size="x-small"
+              variant="tonal"
+              class="mt-1"
+              prepend-icon="mdi-timer-sand"
+              :color="pushChipFor(agentFor(item)!)!.color"
+              :explain="pushChipFor(agentFor(item)!)!.tooltip"
+              data-testid="agent-push-chip"
+            >
+              {{ pushChipFor(agentFor(item)!)!.text }}
             </FactChip>
             <!-- #3332 — only while the host crashes or its crash ladder has
                  tripped. Its tap opens the crash reports, which say what it
@@ -728,6 +761,18 @@
                     data-testid="agent-install-chip"
                   >
                     {{ installChipFor(agentFor(item)!)!.text }}
+                  </FactChip>
+                  <!-- FR-156 P2a — the same push marker as the table view's. -->
+                  <FactChip
+                    v-if="pushChipFor(agentFor(item)!)"
+                    size="x-small"
+                    variant="tonal"
+                    prepend-icon="mdi-timer-sand"
+                    :color="pushChipFor(agentFor(item)!)!.color"
+                    :explain="pushChipFor(agentFor(item)!)!.tooltip"
+                    data-testid="agent-push-chip"
+                  >
+                    {{ pushChipFor(agentFor(item)!)!.text }}
                   </FactChip>
                   <v-chip
                     v-if="crashChipFor(agentFor(item)!)"
@@ -1227,12 +1272,32 @@
         <v-btn icon="mdi-close" size="small" variant="text" aria-label="Close" @click="updateAllDialogOpen = false" />
       </v-card-title>
       <v-card-text>
-        Pushes an immediate self-update to every device in this tenant
+        Sends an update to every device in this organization
         ({{ agentStore.agents.length }} total,
         {{ agentStore.agents.filter((a) => a.is_online).length }} online).
-        Each roomlerd downloads the latest release, installs it, and restarts —
-        active remote-control sessions on updating devices will drop for a few
-        seconds. Offline devices update on their next periodic check.
+        Each roomlerd downloads the latest release, installs it and restarts.
+        <template v-if="deadlineOffered">
+          A roomlerd that waits for live work (a remote-control session, an SSH
+          connection, a tunnel flow, a command or a file transfer) lets it end
+          first, for up to the time below, then installs. One that does not wait
+          installs at once, and a remote session on it drops for a few seconds.
+        </template>
+        <template v-else>
+          Each installs at once: a remote session on an updating device drops for
+          a few seconds.
+        </template>
+        Offline devices update on their next periodic check.
+        <v-select
+          v-if="deadlineOffered"
+          v-model="updateDeadline"
+          :items="pushDeadlineChoices"
+          label="Wait for live work, at most"
+          density="compact"
+          variant="outlined"
+          hide-details
+          class="mt-4"
+          data-testid="update-deadline-all"
+        />
         <div v-if="wontUpdateHere.length > 0" class="mt-3">
           {{ wontUpdateHere.length }} will not take it from here:
           <ul class="ml-4">
@@ -1247,6 +1312,52 @@
         <v-btn variant="text" @click="updateAllDialogOpen = false">Cancel</v-btn>
         <v-btn color="primary" variant="flat" @click="doUpdateAll" :loading="updatingAll">
           Update all
+        </v-btn>
+      </v-card-actions>
+    </v-card>
+  </v-dialog>
+
+  <!-- FR-156 P2a — one device's update, with how long it may wait -->
+  <v-dialog v-model="updateDialogOpen" max-width="480" scrollable :fullscreen="fullscreen">
+    <v-card>
+      <v-card-title class="d-flex align-center ga-2">
+        <!-- The question names the device: it wraps, never clips. -->
+        <span class="text-wrap" style="min-width: 0">Update {{ deviceLabel(updateTarget) }}?</span>
+        <v-spacer />
+        <v-btn icon="mdi-close" size="small" variant="text" aria-label="Close" @click="updateDialogOpen = false" />
+      </v-card-title>
+      <v-card-text>
+        Its roomlerd downloads the latest release, installs it and restarts.
+        <template v-if="deadlineOffered">
+          If it waits for live work (a remote-control session, an SSH connection,
+          a tunnel flow, a command or a file transfer), it lets that end first,
+          for up to the time below, then installs. A roomlerd that does not wait
+          installs at once, and a remote session on it drops for a few seconds.
+        </template>
+        <template v-else>
+          It installs at once: a remote session on it drops for a few seconds.
+        </template>
+        <template v-if="updateTarget && !updateTarget.is_online">
+          <br /><br />
+          The device is offline: it updates on its next periodic check.
+        </template>
+        <v-select
+          v-if="deadlineOffered"
+          v-model="updateDeadline"
+          :items="pushDeadlineChoices"
+          label="Wait for live work, at most"
+          density="compact"
+          variant="outlined"
+          hide-details
+          class="mt-4"
+          data-testid="update-deadline-one"
+        />
+      </v-card-text>
+      <v-card-actions>
+        <v-spacer />
+        <v-btn variant="text" @click="updateDialogOpen = false">Cancel</v-btn>
+        <v-btn color="primary" variant="flat" :loading="updateBusy !== null" @click="doUpdate">
+          Update
         </v-btn>
       </v-card-actions>
     </v-card>
@@ -1511,7 +1622,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useDisplay } from 'vuetify'
 import {
@@ -1529,6 +1640,14 @@ import { updateStallChip } from '@/utils/updateStall'
 import { crashChip, crashSentence, installChip, installSentence } from '@/utils/deviceHealth'
 import { reportedVersion, versionLabel } from '@/utils/deviceVersion'
 import { refusalShort, updateRefusal } from '@/utils/updateRefusal'
+import {
+  deadlineChoices,
+  defaultDeadline,
+  pushChip,
+  pushFollowed,
+  pushLine,
+  type PushResult,
+} from '@/utils/updateWait'
 import AgentCrashesDialog from './AgentCrashesDialog.vue'
 import AgentLogsDialog from './AgentLogsDialog.vue'
 import DeviceConsoleDialog from './DeviceConsoleDialog.vue'
@@ -1732,6 +1851,14 @@ function crashChipFor(a: Agent) {
   return crashChip(a.capabilities?.crash_health)
 }
 
+/** FR-156 P2a — the row's marker for an update push, or `null`: the push this
+ *  page sent the device (`sentPushes`) and the device's own word for it
+ *  (`capabilities.update_wait`), shown beside presence and never instead of
+ *  it. "Sent, no answer yet" until a word names the push. */
+function pushChipFor(a: Agent) {
+  return pushChip(a.capabilities?.update_wait, agentStore.sentPushes[a.id], Date.now())
+}
+
 /** FR-27 — the companion version to display, or `''` when there is nothing
  *  worth saying.
  *
@@ -1790,7 +1917,7 @@ function onDeviceAction(row: DeviceRow, action: DeviceAction) {
   }
   if (!a) return
   switch (action) {
-    case 'update': return void triggerUpdate(a)
+    case 'update': return openUpdate(a)
     case 'rotate-key': return openRotateKey(a)
     case 'crashes': return openCrashes(a)
     case 'logs': return openLogs(a)
@@ -1816,6 +1943,7 @@ function cardHasChips(row: DeviceRow): boolean {
     credentialChip(a.token_expires_at) ||
     stallChip(a) ||
     installChipFor(a) ||
+    pushChipFor(a) ||
     crashChipFor(a) ||
     remoteConfigChip(a) ||
     keyRotationChip(a) ||
@@ -2159,6 +2287,20 @@ const updateNotice = ref<string | null>(null)
 const updateAllDialogOpen = ref(false)
 const updatingAll = ref(false)
 
+// FR-156 P2a — an update push's deadline: how long a device that waits for
+// its live work may wait before it installs. `features.update_wait` fails
+// closed: until the server says its switch is on, no deadline is offered, the
+// dialogs say the push installs at once, and the push says 0, which an older
+// server ignores and makes true.
+const deadlineOffered = computed(() => caps.feature('update_wait'))
+const pushDeadlineChoices = computed(() => deadlineChoices(deadlineOffered.value))
+const updateDeadline = ref(defaultDeadline(false))
+const updateDialogOpen = ref(false)
+const updateTarget = ref<Agent | null>(null)
+// The last push's result: a summary, then a line per target.
+const pushSummary = ref('')
+const updateResults = ref<PushResult[]>([])
+
 // FR-40 — overlay-key rotation (docs/fr/FR-40-overlay-key-rotation.md)
 const rotateKeyDialogOpen = ref(false)
 const rotateKeyTarget = ref<Agent | null>(null)
@@ -2261,13 +2403,50 @@ function keyRotationChip(
   }
 }
 
-async function triggerUpdate(a: Agent) {
+/** FR-156 P2a — the deadline a push from here names: the one picked, or 0
+ *  (at once) while no deadline is offered, as the dialogs then say. */
+function pushDeadline(): number {
+  return deadlineOffered.value ? updateDeadline.value : 0
+}
+
+/** FR-156 P2a — one device's update opens its dialog, with the deadline,
+ *  rather than pushing on the click. */
+function openUpdate(a: Agent) {
+  updateTarget.value = a
+  updateDeadline.value = defaultDeadline(deadlineOffered.value)
+  updateDialogOpen.value = true
+}
+
+function openUpdateAll() {
+  updateDeadline.value = defaultDeadline(deadlineOffered.value)
+  updateAllDialogOpen.value = true
+}
+
+/** The name a push's result line gives a target: its device's, or its id
+ *  for a device this page has not loaded. */
+function pushTargetName(agentId: string): string {
+  const a = agentById.value.get(agentId)
+  return a ? deviceLabel(a) : agentId
+}
+
+/** FR-156 P2a — a push's result: the summary and each target's line, by
+ *  name. The page then reads the rows again while a push it sent is open. */
+function showPush(summary: string, results: PushResult[]) {
+  pushSummary.value = summary
+  updateResults.value = [...results].sort((x, y) =>
+    pushTargetName(x.agent_id).localeCompare(pushTargetName(y.agent_id)),
+  )
+  followPushes()
+}
+
+async function doUpdate() {
+  const a = updateTarget.value
+  if (!a) return
   updateBusy.value = a.id
   try {
-    const delivered = await agentStore.triggerUpdate(props.tenantId, a.id)
-    updateNotice.value = delivered
-      ? `Update pushed to ${deviceLabel(a)} — it will download, install, and restart shortly.`
-      : `${deviceLabel(a)} is offline — it will update on its next periodic check instead.`
+    const r = await agentStore.triggerUpdate(props.tenantId, a.id, pushDeadline())
+    showPush(r.delivered ? 'Update sent.' : 'Update not sent: the device is offline.', [r])
+    updateDialogOpen.value = false
   } catch (e) {
     agentStore.error = (e as Error).message
   } finally {
@@ -2275,9 +2454,40 @@ async function triggerUpdate(a: Agent) {
   }
 }
 
+/** FR-156 P2a — how often the rows are read again while a push from here is
+ *  open: a device answers in its heartbeats, so a closer look buys nothing. */
+const PUSH_FOLLOW_MS = 30_000
+let pushFollow: ReturnType<typeof setInterval> | null = null
+
+/** Whether a push this page sent to a device on it still asks for a look. */
+function anyPushFollowed(nowMs: number): boolean {
+  return Object.entries(agentStore.sentPushes).some(([id, sent]) => {
+    const a = agentById.value.get(id)
+    return !!a && pushFollowed(a.capabilities?.update_wait, sent, nowMs)
+  })
+}
+
+function followPushes() {
+  if (pushFollow !== null) return
+  pushFollow = setInterval(() => {
+    if (!anyPushFollowed(Date.now())) return stopFollowingPushes()
+    // A hidden tab skips its turn: nobody reads its rows.
+    if (document.visibilityState === 'hidden') return
+    agentStore.fetchAgents(props.tenantId)
+    fetchGrid()
+  }, PUSH_FOLLOW_MS)
+}
+
+function stopFollowingPushes() {
+  if (pushFollow !== null) clearInterval(pushFollow)
+  pushFollow = null
+}
+
+onBeforeUnmount(stopFollowingPushes)
+
 // FR-67 P7 — devices that will not act on an update ordered from here, from
 // their hellos: named in the dialog BEFORE the click, and greyed out on their
-// own "Update now". The server refuses those pushes anyway (the source of
+// own "Update…". The server refuses those pushes anyway (the source of
 // truth); this only stops the dashboard promising what will not happen.
 const wontUpdateHere = computed(() =>
   agentStore.agents
@@ -2293,21 +2503,13 @@ function updateBlockedText(a: Agent | undefined | null): string | undefined {
 async function doUpdateAll() {
   updatingAll.value = true
   try {
-    const res = await agentStore.triggerUpdateAll(props.tenantId)
-    const names = new Map(agentStore.agents.map((a) => [a.id, deviceLabel(a)]))
-    const skipped = res.results.filter((r) => r.refused_code)
-    let notice =
-      `Update pushed to ${res.delivered} of ${res.requested} devices — ` +
-      `offline devices update on their next periodic check.`
-    if (skipped.length > 0) {
-      notice +=
-        ` ${skipped.length} not updated from here: ` +
-        skipped
-          .map((r) => `${names.get(r.agent_id) ?? r.agent_id} (${refusalShort(r.refused_code)})`)
-          .join(', ') +
-        '.'
-    }
-    updateNotice.value = notice
+    const res = await agentStore.triggerUpdateAll(props.tenantId, pushDeadline())
+    // FR-156 P2a — each target's line says what it does with the push: how
+    // long it may wait, that it installs at once, that it is offline (it
+    // updates on its next periodic check), or why it was not pushed.
+    let summary = `Update sent to ${res.delivered} of ${res.requested} devices.`
+    if (res.refused > 0) summary += ` ${res.refused} not updated from here.`
+    showPush(summary, res.results)
     updateAllDialogOpen.value = false
   } catch (e) {
     agentStore.error = (e as Error).message
@@ -2951,5 +3153,12 @@ watch(() => props.tenantId, (tid) => {
 
 .companion-skew {
   color: rgb(var(--v-theme-warning));
+}
+
+/* FR-156 P2a — a fleet's push lists every target: it scrolls, never
+   pushes the devices below the fold. */
+.push-results {
+  max-height: 240px;
+  overflow-y: auto;
 }
 </style>
