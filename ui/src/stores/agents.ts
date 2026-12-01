@@ -10,6 +10,7 @@ import type { AgentReleaseBrief } from '@/utils/updateStall'
 import type { PowerBrief, SleepView } from '@/utils/devicePresence'
 import type { CrashHealth, LastInstallWord } from '@/utils/deviceHealth'
 import type { ExternalAuditEntry, ExternalPrincipal } from '@/utils/externalAudit'
+import { sentPush, type PushResult, type SentPush, type UpdateWaitWord } from '@/utils/updateWait'
 
 /**
  * The three org-level switches (`exec-settings`, `ssh-settings`,
@@ -200,17 +201,13 @@ export interface AccessPolicy {
   lock_on_end?: LockOnEnd | null
 }
 
-/** S1a / FR-2 / FR-67 P7 — the bulk update's answer: one row per target. */
+/** S1a / FR-2 / FR-67 P7 / FR-156 P2a — the bulk update's answer: one row
+ *  per target, each with its wait (`waits`, `push_id`, `deadline_secs`). */
 export interface BulkUpdateResponse {
   requested: number
   delivered: number
   refused: number
-  results: Array<{
-    agent_id: string
-    delivered: boolean
-    refused?: string
-    refused_code?: string
-  }>
+  results: PushResult[]
 }
 
 /** Codec + HW backend availability advertised by the agent in its
@@ -231,6 +228,10 @@ export interface AgentCapabilities {
   last_install?: LastInstallWord
   /** #3332 — the crash ladder's state on the host. Absent on older agents. */
   crash_health?: CrashHealth
+  /** FR-156 — the device's report of the last update push it took: the push
+   *  it answers and its state for it. Only the machine's primary enrollment
+   *  carries it; absent on older agents. See utils/updateWait.ts. */
+  update_wait?: UpdateWaitWord
   /** mime-style codec names: 'h264', 'h265', 'av1'. */
   codecs: string[]
   /** Descriptive backend labels: 'openh264-sw', 'mf-h264-hw', 'mf-h265-hw',
@@ -1336,15 +1337,45 @@ export const useAgentStore = defineStore('agents', () => {
     return fetchTenantMembers(tenantId)
   }
 
-  /** S1a — push an immediate self-update to one agent (`rc:agent.update`).
-   *  Returns whether the message reached a live agent WS; offline agents
-   *  pick the release up on their own periodic check. MANAGE_AGENTS. */
-  async function triggerUpdate(tenantId: string, agentId: string): Promise<boolean> {
-    const resp = await api.post<{ agent_id: string; delivered: boolean }>(
+  /** FR-156 P2a — the pushes this page sent, by device id, each kept until a
+   *  word on the device's caps names it (`pushChip`). A newer push to a
+   *  device replaces the one before. Not kept across a reload: a push sent
+   *  from elsewhere shows once the device's word names it. */
+  const sentPushes = ref<Record<string, SentPush>>({})
+
+  function notePushes(results: PushResult[]): void {
+    const now = Date.now()
+    const next = { ...sentPushes.value }
+    for (const r of results) {
+      const kept = sentPush(r, now)
+      if (kept) next[r.agent_id] = kept
+    }
+    sentPushes.value = next
+  }
+
+  /** The deadline a push's body names: none (the server's 900 s) when the
+   *  caller names none. */
+  function pushBody(deadlineSecs?: number): { deadline_secs?: number } {
+    return deadlineSecs === undefined ? {} : { deadline_secs: deadlineSecs }
+  }
+
+  /** S1a / FR-156 P2a — push a self-update to one agent (`rc:agent.update`),
+   *  with the deadline the device may wait for its live work (`deadline_secs`;
+   *  `0` is at once, none is the server's 15 min). Returns the target's whole
+   *  result: `delivered` (a live agent WS took it; an offline agent picks the
+   *  release up on its own periodic check), `waits`, `push_id`,
+   *  `deadline_secs`, or a refusal. MANAGE_AGENTS. */
+  async function triggerUpdate(
+    tenantId: string,
+    agentId: string,
+    deadlineSecs?: number,
+  ): Promise<PushResult> {
+    const resp = await api.post<PushResult>(
       `/tenant/${tenantId}/agent/${agentId}/update`,
-      {},
+      pushBody(deadlineSecs),
     )
-    return resp.delivered
+    notePushes([resp])
+    return resp
   }
 
   /** FR-40 — order a device to retire its overlay (WireGuard) key
@@ -1363,14 +1394,19 @@ export const useAgentStore = defineStore('agents', () => {
     )
   }
 
-  /** S1a — push an immediate self-update to every agent in the tenant
-   *  (or a selected subset via `agent_ids`). MANAGE_AGENTS. A row the server
-   *  did not push carries `refused` (a sentence) and `refused_code`:
-   *  `pin_downgrade` (FR-2), `version_unreported` (#3565: a pin to a row
-   *  with no reported version, unless forced), `primary_org` or
-   *  `auto_update_off` (FR-67 P7). */
-  async function triggerUpdateAll(tenantId: string): Promise<BulkUpdateResponse> {
-    return api.post<BulkUpdateResponse>(`/tenant/${tenantId}/agent/update`, {})
+  /** S1a / FR-156 P2a — push a self-update to every agent in the tenant
+   *  (or a selected subset via `agent_ids`), with one deadline for all, as
+   *  `triggerUpdate`. MANAGE_AGENTS. A row the server did not push carries
+   *  `refused` (a sentence) and `refused_code`: `pin_downgrade` (FR-2),
+   *  `version_unreported` (#3565: a pin to a row with no reported version,
+   *  unless forced), `primary_org` or `auto_update_off` (FR-67 P7). */
+  async function triggerUpdateAll(tenantId: string, deadlineSecs?: number): Promise<BulkUpdateResponse> {
+    const resp = await api.post<BulkUpdateResponse>(
+      `/tenant/${tenantId}/agent/update`,
+      pushBody(deadlineSecs),
+    )
+    notePushes(resp.results ?? [])
+    return resp
   }
 
   /** Multi-org — the organizations this device could be added to: every org
@@ -2235,6 +2271,7 @@ export const useAgentStore = defineStore('agents', () => {
     ensureTenantMembers,
     triggerUpdate,
     triggerUpdateAll,
+    sentPushes,
     rotateOverlayKey,
     fetchJoinTargets,
     joinOrg,

@@ -4888,6 +4888,7 @@ mod routing_tests {
         assert!(!delegable_inbound(&ServerMsg::UpdateNow {
             pin: None,
             deadline_secs: None,
+            push_id: None,
         }));
     }
 

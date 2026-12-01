@@ -5,6 +5,7 @@ import {
   deadlineChoices,
   defaultDeadline,
   pushChip,
+  pushFollowed,
   pushLine,
   sentPush,
   type SentPush,
@@ -106,5 +107,30 @@ describe('FR-156 P2a (W14) — a row reads "sent, no answer yet" until a word na
   it('shows a state it does not know as the device\'s word, and only for its own push', () => {
     expect(pushChip({ push_id: 'p2', state: 'noticed' }, sent, 1_000)?.text).toContain('noticed')
     expect(pushChip({ push_id: 'p9', state: 'noticed' }, null, 1_000)).toBeNull()
+  })
+})
+
+describe('FR-156 P2a — how long the page reads the rows again for a push it sent', () => {
+  const sent: SentPush = { push_id: 'p2', waits: true, deadline_secs: 900, sent_at_ms: 0 }
+  const past = (900 + 15 * 60) * 1000
+
+  it('follows a device that waits until its word ends the push, or its deadline is well past', () => {
+    expect(pushFollowed(undefined, sent, 1_000)).toBe(true)
+    expect(pushFollowed({ push_id: 'p1', state: 'done' }, sent, 1_000)).toBe(true)
+    expect(pushFollowed({ push_id: 'p2', state: 'waiting' }, sent, 1_000)).toBe(true)
+    expect(pushFollowed({ push_id: 'p2', state: 'installing' }, sent, 1_000)).toBe(true)
+    expect(pushFollowed({ push_id: 'p2', state: 'noticed' }, sent, 1_000)).toBe(true)
+    for (const state of ['done', 'up_to_date', 'dropped']) {
+      expect(pushFollowed({ push_id: 'p2', state }, sent, 1_000), state).toBe(false)
+    }
+    expect(pushFollowed(undefined, sent, past - 1)).toBe(true)
+    expect(pushFollowed(undefined, sent, past + 1)).toBe(false)
+  })
+
+  it('follows a device that installs at once while its row says so, and nothing it did not send', () => {
+    const atOnce = { ...sent, waits: false }
+    expect(pushFollowed(undefined, atOnce, 1_000)).toBe(true)
+    expect(pushFollowed(undefined, atOnce, 10 * 60_000)).toBe(false)
+    expect(pushFollowed({ push_id: 'p2', state: 'waiting' }, null, 1_000)).toBe(false)
   })
 })

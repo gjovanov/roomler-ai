@@ -2844,11 +2844,20 @@ pub enum ServerMsg {
         /// resolves it and always sends a number: 900 when the operator
         /// named none, at most 7 × 3600, and 0 while `rc.update_wait` is
         /// off. `None` comes only from a server older than P2a, or one rolled
-        /// back to it, and a device that waits reads it as 900 (Decision 12).
-        /// A device older than P2b ignores the field, since this enum has no
-        /// `deny_unknown_fields`, and installs at once.
+        /// back to it, and a device that waits reads it as 900 (FR-156's
+        /// Decision 12). A device older than P2b ignores the field, since
+        /// this enum has no `deny_unknown_fields`, and installs at once.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline_secs: Option<u32>,
+        /// FR-156 P2a — this push's id, which the device's report names
+        /// (`AgentCaps::update_wait`, [`crate::models::UpdateWaitWord`]), so
+        /// a dashboard can tell the word that answers its push from one that
+        /// answers an older push. Opaque to the device: a word that repeats
+        /// it is all it is for. The server mints one per request, the same
+        /// on every frame of a bulk push. `None` from a server older than
+        /// P2a; a device older than P2b ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        push_id: Option<String>,
     },
 
     /// The device config an operator has asked for, for the agent to
@@ -7784,6 +7793,7 @@ mod tests {
         let m = ServerMsg::UpdateNow {
             pin: None,
             deadline_secs: None,
+            push_id: None,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""t":"rc:agent.update""#));
@@ -7791,6 +7801,10 @@ mod tests {
         assert!(
             !s.contains("deadline_secs"),
             "deadline_secs must be omitted when None: {s}"
+        );
+        assert!(
+            !s.contains("push_id"),
+            "push_id must be omitted when None: {s}"
         );
         match serde_json::from_str::<ServerMsg>(&s).unwrap() {
             ServerMsg::UpdateNow { pin, .. } => assert_eq!(pin, None),
@@ -7800,6 +7814,7 @@ mod tests {
         let m = ServerMsg::UpdateNow {
             pin: Some("agent-v0.3.0-rc.260".to_string()),
             deadline_secs: None,
+            push_id: None,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""pin":"agent-v0.3.0-rc.260""#));
@@ -7813,8 +7828,8 @@ mod tests {
 
     /// FR-156 P2a (W13) — the push's deadline and its id round-trip whole,
     /// and today's frame, which names neither, still parses: no deadline and
-    /// no id, which a device that waits reads as 900 s (Decision 12). The
-    /// frames are JSON, the shape every older reader sees.
+    /// no id, which a device that waits reads as 900 s (FR-156's Decision
+    /// 12). The frames are JSON, the shape every older reader sees.
     #[test]
     fn update_now_round_trips_its_deadline() {
         // A server older than P2a: the tag alone, and with a pin.

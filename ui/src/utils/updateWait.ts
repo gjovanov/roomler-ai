@@ -21,6 +21,7 @@
  * Mirrors `UpdateWaitWord` (crates/remote_control). A state this page does
  * not know is shown as the device's own word, never as an error.
  */
+import { refusalShort } from '@/utils/updateRefusal'
 
 /** `AgentCaps.update_wait` (crates/remote_control/src/models.rs). */
 export interface UpdateWaitWord {
@@ -76,45 +77,186 @@ export interface PushChip {
 export const DEFAULT_DEADLINE_SECS = 900
 /** The longest deadline a push may carry: the server clamps to it. */
 export const MAX_DEADLINE_SECS = 7 * 3600
+/** How long a row says that a device which does not wait installs at once:
+ *  after that, its version says what happened. */
+export const AT_ONCE_SHOWN_MS = 10 * 60_000
+/** How long past a push's deadline a page keeps reading the rows for its
+ *  word: a device that waited until then installs, and says so in a later
+ *  heartbeat. */
+export const FOLLOW_PAST_DEADLINE_MS = 15 * 60_000
+
+/** The states after which a push asks nothing more of the page. */
+const ENDED = ['up_to_date', 'done', 'dropped']
+
+/** What the dialogs offer: at once, then 15 min (the default) up to 7 h. */
+const CHOICES = [0, 15 * 60, 30 * 60, 3600, 2 * 3600, 4 * 3600, MAX_DEADLINE_SECS]
+
+/** "now", "15 min", "1 h", "1 h 30 min". */
+export function deadlineText(secs: number): string {
+  if (secs <= 0) return 'now'
+  if (secs < 3600) return `${Math.max(1, Math.round(secs / 60))} min`
+  const h = Math.floor(secs / 3600)
+  const min = Math.round((secs % 3600) / 60)
+  return min > 0 ? `${h} h ${min} min` : `${h} h`
+}
 
 /** The deadlines the push dialogs offer, or none while the server's switch
- *  is off (`features.update_wait`).
- *
- *  The seam: no deadline is offered, as before P2a. */
-export function deadlineChoices(_offered: boolean): DeadlineChoice[] {
-  return []
+ *  is off (`features.update_wait`, which fails closed). */
+export function deadlineChoices(offered: boolean): DeadlineChoice[] {
+  if (!offered) return []
+  return CHOICES.map((value) => ({
+    value,
+    title:
+      value === 0
+        ? 'Now: install at once'
+        : value === DEFAULT_DEADLINE_SECS
+          ? `${deadlineText(value)} (default)`
+          : deadlineText(value),
+  }))
 }
 
-/** The deadline a push dialog opens on.
- *
- *  The seam: at once, as before P2a. */
-export function defaultDeadline(_offered: boolean): number {
-  return 0
+/** The deadline a push dialog opens on: 15 min, or at once while the
+ *  server offers no deadline. */
+export function defaultDeadline(offered: boolean): number {
+  return offered ? DEFAULT_DEADLINE_SECS : 0
 }
 
-/** One target's line in a push's result, after the device's name.
- *
- *  The seam: nothing per target, as before P2a. */
-export function pushLine(_r: PushResult): string {
-  return ''
+/** One target's line in a push's result, after the device's name. */
+export function pushLine(r: PushResult): string {
+  if (r.refused_code || r.refused) return `not updated from here: ${refusalShort(r.refused_code)}`
+  if (!r.delivered) return 'offline: it updates on its next periodic check'
+  if (!r.waits) return 'installs at once: its roomlerd does not wait for live work'
+  const secs = r.deadline_secs ?? DEFAULT_DEADLINE_SECS
+  if (secs <= 0) return 'installs now'
+  return `waits up to ${deadlineText(secs)} for its live work to end, then installs`
 }
 
 /** What a dashboard keeps of one target's result until a word names its
- *  push, or `null` for a result that reached no device.
- *
- *  The seam: nothing is kept, as before P2a. */
-export function sentPush(_r: PushResult, _nowMs: number): SentPush | null {
-  return null
+ *  push, or `null` for a result that reached no device. */
+export function sentPush(r: PushResult, nowMs: number): SentPush | null {
+  if (!r.delivered || !r.push_id) return null
+  return {
+    push_id: r.push_id,
+    waits: !!r.waits,
+    deadline_secs: r.deadline_secs ?? 0,
+    sent_at_ms: nowMs,
+  }
+}
+
+/** Whether a page that sent this push should read the rows again for it: for
+ *  a device that waits, until its word reaches an end (up to date, done,
+ *  dropped) or the push's deadline is `FOLLOW_PAST_DEADLINE_MS` past; for one
+ *  that installs at once, while its row says so. */
+export function pushFollowed(
+  word: UpdateWaitWord | null | undefined,
+  sent: SentPush | null | undefined,
+  nowMs: number,
+): boolean {
+  if (!sent) return false
+  const age = nowMs - sent.sent_at_ms
+  if (!sent.waits) return age < AT_ONCE_SHOWN_MS
+  if (age > sent.deadline_secs * 1000 + FOLLOW_PAST_DEADLINE_MS) return false
+  if (!word?.push_id || word.push_id !== sent.push_id) return true
+  return !ENDED.includes(word.state ?? '')
+}
+
+/** A version as a person reads it: a tag's `agent-v` or `v` taken off. */
+function shown(version: string | undefined): string {
+  return (version ?? '').trim().replace(/^agent-v/, '').replace(/^v(?=\d)/, '')
+}
+
+/** "14:05", a deadline's time on this browser's clock. */
+function clock(unix: number): string {
+  return new Date(unix * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 }
 
 /** The row's marker for a push, from the device's word and the push this
  *  dashboard sent it, or `null` when there is nothing to show.
  *
- *  The seam: no marker, as before P2a. */
+ *  - A push sent from here that no word names yet: "sent, no answer yet",
+ *    or, for a device that does not wait, that it installs at once (for
+ *    `AT_ONCE_SHOWN_MS`).
+ *  - A word: a wait, an install or a dropped push, whichever push it
+ *    answers. "Up to date", "updated" and a state this page does not know
+ *    only for the push this dashboard sent: past that, the version says it. */
 export function pushChip(
-  _word: UpdateWaitWord | null | undefined,
-  _sent: SentPush | null | undefined,
-  _nowMs: number,
+  word: UpdateWaitWord | null | undefined,
+  sent: SentPush | null | undefined,
+  nowMs: number,
 ): PushChip | null {
-  return null
+  const answers = !!sent && !!word?.push_id && word.push_id === sent.push_id
+  if (sent && !answers) {
+    if (sent.waits) {
+      return {
+        text: 'update sent, no answer yet',
+        color: 'info',
+        tooltip:
+          'The update was sent to this device. It says in a later heartbeat whether it waits ' +
+          'or installs; until its word names this update, nothing more is known. A device ' +
+          'whose control connection is down never answers.',
+      }
+    }
+    if (nowMs - sent.sent_at_ms < AT_ONCE_SHOWN_MS) {
+      return {
+        text: 'update sent: installs at once',
+        color: 'info',
+        tooltip:
+          "This device's roomlerd does not wait for live work: it installs a pushed update " +
+          'at once, and a remote session on it drops while it restarts.',
+      }
+    }
+  }
+  const state = word?.state
+  if (!word || !state) return null
+  const version = shown(word.version)
+  const to = version ? ` to ${version}` : ''
+  switch (state) {
+    case 'waiting': {
+      const what = (word.waits_for ?? []).filter((w) => w)
+      const until = word.until_unix ? clock(word.until_unix) : ''
+      return {
+        text: until ? `update waits until ${until}` : 'update waits',
+        color: 'warning',
+        tooltip:
+          `The update${to} waits for ${what.length > 0 ? what.join(', ') : 'live work'} to end` +
+          (until ? `, and installs at ${until} at the latest.` : '.'),
+      }
+    }
+    case 'installing':
+      return {
+        text: version ? `installing ${version}` : 'installing',
+        color: 'info',
+        tooltip: `The device is installing the update${to}; it restarts when it is done.`,
+      }
+    case 'dropped':
+      return {
+        text: 'update dropped',
+        color: 'warning',
+        tooltip: 'The device will not act on this update, as when auto-update is off on it.',
+      }
+    case 'up_to_date':
+      return answers
+        ? {
+            text: version ? `up to date (${version})` : 'up to date',
+            color: 'success',
+            tooltip: 'The device already runs the release the update named.',
+          }
+        : null
+    case 'done':
+      return answers
+        ? {
+            text: version ? `updated to ${version}` : 'updated',
+            color: 'success',
+            tooltip: `The device installed the update${to}.`,
+          }
+        : null
+    default:
+      return answers
+        ? {
+            text: `update: ${state}`,
+            color: 'info',
+            tooltip: `The device says "${state}" about this update.`,
+          }
+        : null
+  }
 }

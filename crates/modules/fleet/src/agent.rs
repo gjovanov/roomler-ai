@@ -2340,6 +2340,16 @@ pub struct TriggerUpdateResult {
     /// own word says that (`AgentCaps::update_wait`), and the dashboard reads
     /// "sent, no answer yet" until a word names this push.
     pub waits: bool,
+    /// FR-156 P2a — the push's id, which the device's word will name
+    /// (`UpdateWaitWord::push_id`). Set only when `delivered`: a push that
+    /// reached no socket has nothing to answer. One per request, so every
+    /// target of one bulk push carries the same.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push_id: Option<String>,
+    /// FR-156 P2a — the deadline the frame carried, in seconds, as
+    /// [`push_deadline`] resolved it. Set only when `delivered`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline_secs: Option<u32>,
     /// FR-2: set (with the reason) when the push was NOT sent because the
     /// pin would downgrade this agent and `force` wasn't given. FR-67 P7:
     /// also when the device said it would not act on it (a secondary
@@ -2354,6 +2364,22 @@ pub struct TriggerUpdateResult {
     pub refused_code: Option<&'static str>,
 }
 
+impl TriggerUpdateResult {
+    /// A target the push was not sent to, with the refusal's code and reason:
+    /// nothing delivered, so nothing waits and there is no push to answer.
+    fn refused(aid: ObjectId, code: &'static str, reason: String) -> Self {
+        Self {
+            agent_id: aid.to_hex(),
+            delivered: false,
+            waits: false,
+            push_id: None,
+            deadline_secs: None,
+            refused: Some(reason),
+            refused_code: Some(code),
+        }
+    }
+}
+
 /// FR-67 P7 — the push this route must not send: the device's hello said it
 /// would ignore (a secondary enrollment) or drop (auto-update off) it. A
 /// frame sent anyway reached the socket, so it counted as `delivered`, while
@@ -2365,21 +2391,37 @@ fn device_refusal(
         .map(|r| (r.code(), r.reason().to_string()))
 }
 
+/// FR-156 P2a — the deadline a push names when its body names none, 15 min
+/// (FR-156's Decision 12). A release's push names none, so it too waits up to
+/// this on a busy device.
+pub const PUSH_DEADLINE_DEFAULT_SECS: u32 = 900;
+/// FR-156 P2a — the longest deadline a push may carry, 7 h: the periodic
+/// updater's own budget, seven defers (`MAX_CONSECUTIVE_DEFERS`) of an hour
+/// each (`TRANSFER_DEFER_RECHECK`). Whichever budget ends first installs, so
+/// a longer deadline would buy nothing (Decision 12).
+pub const PUSH_DEADLINE_MAX_SECS: u32 = 7 * 3600;
+
 /// FR-156 P2a — the deadline a push goes out with, from what its body asked
 /// (`asked`) and the server's switch (`rc.update_wait`). Always a number:
 /// 900 when the body names none, the number asked up to 7 × 3600, and 0
-/// while the switch is off.
-///
-/// The seam: every push goes out at once, as before P2a.
-pub(crate) fn push_deadline(_asked: Option<u32>, _update_wait: bool) -> u32 {
-    0
+/// while the switch is off, which is every push at once, as before P2a.
+pub(crate) fn push_deadline(asked: Option<u32>, update_wait: bool) -> u32 {
+    if !update_wait {
+        return 0;
+    }
+    asked
+        .unwrap_or(PUSH_DEADLINE_DEFAULT_SECS)
+        .min(PUSH_DEADLINE_MAX_SECS)
 }
 
 /// FR-156 P2a — one push request, as it goes to every target it reaches: the
-/// pin and the deadline, the same for each.
+/// pin, the deadline and the push's id, the same for each.
 struct Push {
     pin: Option<String>,
     deadline_secs: u32,
+    /// Minted once per request (an ObjectId's hex: unique without a lookup),
+    /// so the word a device sends back names this push and no other.
+    push_id: String,
 }
 
 impl Push {
@@ -2387,6 +2429,7 @@ impl Push {
         Self {
             pin,
             deadline_secs: push_deadline(asked, update_wait),
+            push_id: ObjectId::new().to_hex(),
         }
     }
 
@@ -2394,22 +2437,27 @@ impl Push {
         roomler_ai_remote_control::signaling::ServerMsg::UpdateNow {
             pin: self.pin.clone(),
             deadline_secs: Some(self.deadline_secs),
+            push_id: Some(self.push_id.clone()),
         }
     }
 
     /// The push to one target: `send` takes the frame and says whether it
     /// reached a live socket of the device's; the target's result comes back.
+    /// It waits only if it was delivered and the device advertises
+    /// `update-wait`, matched by equality (`AgentCaps::has_rpc`).
     fn to(
         &self,
         aid: ObjectId,
-        _caps: &roomler_ai_remote_control::models::AgentCaps,
+        caps: &roomler_ai_remote_control::models::AgentCaps,
         send: impl FnOnce(roomler_ai_remote_control::signaling::ServerMsg) -> bool,
     ) -> TriggerUpdateResult {
         let delivered = send(self.frame());
         TriggerUpdateResult {
             agent_id: aid.to_hex(),
             delivered,
-            waits: false,
+            waits: delivered && caps.has_rpc(roomler_ai_remote_control::models::RpcCap::UpdateWait),
+            push_id: delivered.then(|| self.push_id.clone()),
+            deadline_secs: delivered.then_some(self.deadline_secs),
             refused: None,
             refused_code: None,
         }
@@ -2473,6 +2521,7 @@ pub async fn trigger_agent_update(
     });
     tracing::info!(
         admin = %auth.user_id, agent = %aid, pin = ?push.pin, delivered = result.delivered,
+        deadline_secs = push.deadline_secs, push_id = %push.push_id, waits = result.waits,
         "operator-triggered agent self-update"
     );
     Ok(Json(result))
@@ -2584,6 +2633,8 @@ pub async fn trigger_agents_update(
     let mut results = Vec::with_capacity(targets.len());
     let mut delivered = 0usize;
     let mut refused = 0usize;
+    // FR-156 P2a — how many of the delivered targets wait for their live work.
+    let mut waits = 0usize;
     for (aid, version, caps) in &targets {
         // FR-2: skip (never fail the batch) targets a stale pin would
         // downgrade. #3565: skip, unless forced, targets with no reported
@@ -2593,26 +2644,14 @@ pub async fn trigger_agents_update(
             && let Some((code, reason)) = pin_refusal(pin, version.as_deref())
         {
             refused += 1;
-            results.push(TriggerUpdateResult {
-                agent_id: aid.to_hex(),
-                delivered: false,
-                waits: false,
-                refused: Some(reason),
-                refused_code: Some(code),
-            });
+            results.push(TriggerUpdateResult::refused(*aid, code, reason));
             continue;
         }
         // FR-67 P7: skip (never fail the batch) a device that said it would
         // ignore or drop the push, and say why, rather than count it delivered.
         if let Some((code, reason)) = device_refusal(caps) {
             refused += 1;
-            results.push(TriggerUpdateResult {
-                agent_id: aid.to_hex(),
-                delivered: false,
-                waits: false,
-                refused: Some(reason),
-                refused_code: Some(code),
-            });
+            results.push(TriggerUpdateResult::refused(*aid, code, reason));
             continue;
         }
         let result = push.to(*aid, caps, |frame| {
@@ -2621,11 +2660,15 @@ pub async fn trigger_agents_update(
         if result.delivered {
             delivered += 1;
         }
+        if result.waits {
+            waits += 1;
+        }
         results.push(result);
     }
     tracing::info!(
         admin = %auth.user_id, tenant = %tid,
         requested = targets.len(), delivered, refused, pin = ?push.pin,
+        waits, deadline_secs = push.deadline_secs, push_id = %push.push_id,
         "operator-triggered bulk agent self-update"
     );
     Ok(Json(BulkTriggerUpdateResponse {

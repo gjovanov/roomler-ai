@@ -421,6 +421,7 @@ stays silent when the data is missing:
 | `credential expires in N d` · `credential expired` | the agent token is within 60 days of expiry, so it is not renewing (FR-103) | `ui/src/utils/credentialExpiry.ts` |
 | `not updating` | the device is online, and the **oldest** release it has not installed has been out for 24 h (FR-106). The tooltip names that release and the remedy for the OS. On Linux, a per-user install made before 0.4.138 needs one install by a person. A failed release fetch, or a version that does not parse, shows nothing | `ui/src/utils/updateStall.ts`; the list comes from `useAgentStore().fetchReleases()` (`/api/agent/latest-release`, cached 30 min) |
 | `updating` · `update never reported` · `update unverified` · `update failed` · `update timed out` · `update not confirmed` · `update record unreadable` | the device's own word for its last install, `capabilities.last_install` (FR-67 P5, `docs/update-outcome.md` §8): an install at work, one whose watcher never reported, or a verdict short of verified. A verified install shows no chip: its sentence is in the version's title and in a card's Details (`Update`). An agent older than the word, `Absent`, and a word the page does not know show nothing | `ui/src/utils/deviceHealth.ts` (`installChip`, `installSentence`) |
+| `update sent, no answer yet` · `update sent: installs at once` · `update waits until 14:05` · `installing <version>` · `update dropped` · `up to date (<version>)` · `updated to <version>` | an update push (FR-156 P2a, [installation.md](installation.md#an-operators-push-and-its-deadline-fr-156-p2a)): one this page sent, from its result (`waits`, `push_id`), until the device's own word, `capabilities.update_wait`, names that push; then the word. `up to date`, `updated` and a state the page does not know show only for a push this page sent, since past that the version says it. While a push it sent is open the page reads the list again every 30 s, and a hidden tab skips its turn. An agent older than FR-156 P2b sends no word, and its push reads `installs at once` for 10 min | `ui/src/utils/updateWait.ts` (`pushChip`, `pushFollowed`); the pushes this page sent are the agents store's `sentPushes` |
 | `N crashes in 10 min` · `rolled back to <version>` · `crash loop: <version>` | the host's crash ladder, `capabilities.crash_health` (#3332): crashes inside its window, a rollback that ran (until the rolled-back build has run clean for 5 min), or a ladder that tripped and could not roll back, naming the build it accuses. Its tap opens the device's crash reports, which say what it means at their top. `ok`, an older agent and a state the page does not know show nothing | `ui/src/utils/deviceHealth.ts` (`crashChip`, `crashSentence`); `components/admin/AgentCrashesDialog.vue` |
 
 ⚠️ The age is the oldest missed release's, not the newest's. Releases can come 12 h apart: measured from the
@@ -430,6 +431,11 @@ newest, a device stalled for weeks would lose its chip at every release.
 online reads online, with the crash chip next to it. Both words are host-wide, so every org's row of a multi-org
 device shows the same two. The crash chip is a plain `v-chip`, not a `FactChip`: its tap already opens a dialog
 that explains it (FR-120's rule).
+
+⚠️ The push chip is the one that asks nobody to act: it follows a push and ends with it. It sits beside
+presence too, and it never reads "waiting" from a result's `waits` alone, which says only that the device
+would wait: a control socket that reads green while the device is offline would take the push and never
+answer. Only the primary enrollment's row carries the word, since a secondary one never acts on a push.
 
 ### The Devices page at every width (FR-116 P1)
 
