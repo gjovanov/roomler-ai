@@ -172,7 +172,7 @@ and the UI must show "device too old" rather than a spinner.
 is satisfied because the daemon is SYSTEM/root.
 
 On a one-row Mac, root's daemon takes the one-row lock before this save (FR-155
-P3b, `agents/roomlerd/src/signaling.rs:4360-4444`). While a conversion or a
+P3b, `agents/roomlerd/src/signaling.rs:4505-4589`). While a conversion or a
 `--revert` holds it, a push that needs no write to the file is answered at once;
 one that needs a write writes nothing and is not answered yet: the newest such
 push is kept, then written and answered on its connection once the lock is free,
@@ -448,7 +448,7 @@ session through the loss of the control socket, is not pushable either.** It
 stays the device's decision, as `ws_flat_redial`, `ws_path_wake` and
 `tunnel_peers_survive_reattach` do: `DesiredConfig` has no such field
 (`crates/remote_control/src/models.rs:3167`), and the daemon reads the key when it
-starts (`crates/agent-core/src/config_surface.rs:734`). A body that names it is
+starts (`crates/agent-core/src/config_surface.rs:742`). A body that names it is
 refused as one naming `rc_media_canary` is: a 403 whose message names this key,
 audited as `device_owned_switch`, by whole name, so a key that only starts like it
 is not it (`DeviceSwitch`, `crates/modules/fleet/src/remote_config.rs:100`;
