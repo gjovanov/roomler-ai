@@ -109,6 +109,10 @@ pub(crate) enum RawSignal {
     Route,
     Addr,
     Iface,
+    /// FR-156 P2b1b — not the OS: a control connection reached an address the
+    /// monitor has no route for yet ([`note_control_peer`]). A burst of these
+    /// alone looks up the new routes as baselines and publishes nothing.
+    ControlPeer,
 }
 
 /// One interface's addresses, keyed by name in [`NetSnapshot::ifaces`].
@@ -197,9 +201,19 @@ pub struct NetSnapshot {
     /// no exit sees exactly what it saw before.
     pub uplink_v4: Option<DefaultRoute>,
     pub uplink_v6: Option<DefaultRoute>,
+    /// FR-156 P2b1b — the route lookup toward each address a control
+    /// connection of this process is connected to ([`note_control_peer`]), as
+    /// `default_v4` is the lookup toward a far address: where a packet to the
+    /// server itself leaves. `None` for a lookup that gave no answer. Empty
+    /// with the switch off ([`server_route_enabled`]).
+    pub server_routes: ServerRoutes,
     /// FR-33 — captured LAN prefixes, empty when none (or the probe is off).
     pub lan_captures: Vec<LanCapture>,
 }
+
+/// FR-156 P2b1b — a route lookup toward each server address, by address
+/// ([`NetSnapshot::server_routes`]).
+pub type ServerRoutes = BTreeMap<IpAddr, Option<DefaultRoute>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -246,6 +260,9 @@ pub struct NetDelta {
     /// ([`last_control_path_move_within`]). Set before the flap cooldown, which
     /// never clears it.
     pub control_path_moved: bool,
+    /// FR-156 P2b1b — the route lookup toward an address a control connection
+    /// is connected to moved ([`NetSnapshot::server_routes`]).
+    pub server_route_moved: bool,
     pub summary: String,
 }
 
@@ -341,6 +358,7 @@ pub(crate) fn diff(
         saw_iface_signal: saw_iface,
         own_capture_only: default_route_moved && !uplink_moved && removed == 0,
         control_path_moved: default_route_moved || lost_on_control_path(prev, next),
+        server_route_moved: false,
         summary,
     })
 }
@@ -459,6 +477,126 @@ pub fn last_control_path_move_within(window: Duration) -> bool {
     STAMPS.control_path_within(window)
 }
 
+// ── FR-156 P2b1b: the route to the server ────────────────────────────────
+
+/// FR-156 P2b1b's switch, `ROOMLERD_UPDATE_SERVER_ROUTE` (default on). Off,
+/// netstate keeps no control connection's address and looks up no route
+/// toward one, and the control path is P2b1's: the far lookup and the uplink
+/// beneath an exit.
+fn server_route_enabled() -> bool {
+    crate::env::flag(crate::env::UPDATE_SERVER_ROUTE, true)
+}
+
+/// FR-156 P2b1b — the most servers whose addresses are kept, and so the most
+/// route lookups toward a server one sample adds. A process dials one server
+/// per organization it is enrolled in, most often the same one for all.
+const CONTROL_PEERS_CAP: usize = 8;
+
+/// FR-156 P2b1b — the address each server's control connection last reached,
+/// by the server's `host:port`, the server connected longest ago first.
+#[derive(Debug, Default)]
+struct ControlPeers(Vec<(String, IpAddr)>);
+
+impl ControlPeers {
+    /// A control connection to `server` reached `peer`. It replaces the
+    /// address that server had: a closed socket's address stays until then,
+    /// since the redial goes where the last connect went. A new server past
+    /// [`CONTROL_PEERS_CAP`] pushes out the one connected longest ago. A
+    /// loopback address is no route off the host (a one-row Mac's GUI worker
+    /// dials its stand-in there, FR-43 P3a), so it is not kept. An IPv4
+    /// address a dual-stack socket reports as IPv6 is kept as the IPv4 one it
+    /// is, the address a route lookup takes. `true` when `peer` is new to the
+    /// addresses kept: its route needs a baseline.
+    fn note(&mut self, server: &str, peer: IpAddr) -> bool {
+        let peer = peer.to_canonical();
+        if peer.is_loopback() || peer.is_unspecified() {
+            return false;
+        }
+        let new = !self.0.iter().any(|(_, kept)| *kept == peer);
+        self.0.retain(|(kept, _)| kept != server);
+        self.0.push((server.to_string(), peer));
+        if self.0.len() > CONTROL_PEERS_CAP {
+            self.0.remove(0);
+        }
+        new
+    }
+
+    /// The addresses kept, each once.
+    fn addrs(&self) -> Vec<IpAddr> {
+        let mut out: Vec<IpAddr> = Vec::with_capacity(self.0.len());
+        for (_, peer) in &self.0 {
+            if !out.contains(peer) {
+                out.push(*peer);
+            }
+        }
+        out
+    }
+}
+
+fn control_peers() -> &'static std::sync::Mutex<ControlPeers> {
+    static PEERS: OnceLock<std::sync::Mutex<ControlPeers>> = OnceLock::new();
+    PEERS.get_or_init(Default::default)
+}
+
+/// The monitor's raw feed, held weakly: it must never keep the feed open,
+/// since the monitor stops when its OS backend's sender goes (#4435), and a
+/// connect after that has no monitor to ask.
+static FEED: OnceLock<mpsc::WeakUnboundedSender<(RawSignal, String)>> = OnceLock::new();
+
+/// FR-156 P2b1b — a control connection of this process, to `server`
+/// (`host:port`), is connected to `peer`: its TCP peer, the server's own
+/// address. netstate looks up the route toward it at each sample, beside the
+/// far lookup ([`NetSnapshot::server_routes`]). An address new to netstate is
+/// looked up at once, as its baseline: netstate starts before the first
+/// connect, and the next OS change may be the very move the update gate
+/// waits out. Nothing with the switch off ([`server_route_enabled`]).
+pub fn note_control_peer(server: &str, peer: std::net::SocketAddr) {
+    if !server_route_enabled() {
+        return;
+    }
+    let new = control_peers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note(server, peer.ip());
+    if new && let Some(feed) = FEED.get().and_then(|weak| weak.upgrade()) {
+        let _ = feed.send((RawSignal::ControlPeer, String::new()));
+    }
+}
+
+/// The route lookup toward each address [`note_control_peer`] keeps, as a
+/// sample takes it: none with the switch off.
+fn sample_server_routes() -> ServerRoutes {
+    let addrs = control_peers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .addrs();
+    server_lookups(server_route_enabled(), &addrs, route_lookup)
+}
+
+/// `lookup` toward each of `addrs`, once each; none at all when `on` is false
+/// (the switch off).
+fn server_lookups(
+    on: bool,
+    addrs: &[IpAddr],
+    lookup: impl Fn(IpAddr) -> Option<DefaultRoute>,
+) -> ServerRoutes {
+    if !on {
+        return ServerRoutes::new();
+    }
+    addrs.iter().map(|&addr| (addr, lookup(addr))).collect()
+}
+
+/// `prev` with the routes of `looked_up` it holds none for: the baselines of
+/// new addresses. A route it holds stays as it was, so a move since it was
+/// sampled is still the next sample's to see.
+fn with_baselines(prev: &NetSnapshot, looked_up: ServerRoutes) -> NetSnapshot {
+    let mut base = prev.clone();
+    for (addr, route) in looked_up {
+        base.server_routes.entry(addr).or_insert(route);
+    }
+    base
+}
+
 /// A subscriber's view: the latest snapshot (always readable) + the delta
 /// wake-up stream. On `broadcast::error::RecvError::Lagged`, reconcile from
 /// [`Self::snapshot`] — state is never lost, only wake-ups.
@@ -549,6 +687,8 @@ fn spawn() -> Option<NetstateHandle> {
         return None;
     }
     let (raw_tx, raw_rx) = mpsc::unbounded_channel();
+    // FR-156 P2b1b — a connect asks for its new address's baseline here.
+    let _ = FEED.set(raw_tx.downgrade());
     let _guard = backend::spawn(raw_tx)?;
     let initial = Arc::new(sample_snapshot());
     let (snap_tx, snap_rx) = watch::channel(initial.clone());
@@ -590,18 +730,31 @@ async fn run_monitor(
     sampler: fn() -> NetSnapshot,
 ) {
     let stop = stop_mark().subscribe();
-    run_monitor_until(raw_rx, snap_tx, delta_tx, prev, sampler, stop, &STAMPS).await
+    run_monitor_until(
+        raw_rx,
+        snap_tx,
+        delta_tx,
+        prev,
+        sampler,
+        sample_server_routes,
+        stop,
+        &STAMPS,
+    )
+    .await
 }
 
-/// [`run_monitor`], with the stop mark it reads and the stamps it writes
-/// passed in. A test stands in its own, because the process's mark is never
-/// cleared and its stamps are the update gate's.
+/// [`run_monitor`], with the server lookups a new control address's baseline
+/// takes, the stop mark it reads and the stamps it writes passed in. A test
+/// stands in its own, because the process's mark is never cleared and its
+/// stamps are the update gate's.
+#[allow(clippy::too_many_arguments)]
 async fn run_monitor_until(
     mut raw_rx: mpsc::UnboundedReceiver<(RawSignal, String)>,
     snap_tx: watch::Sender<Arc<NetSnapshot>>,
     delta_tx: broadcast::Sender<NetDelta>,
     mut prev: Arc<NetSnapshot>,
     sampler: fn() -> NetSnapshot,
+    server_sampler: fn() -> ServerRoutes,
     stop: watch::Receiver<bool>,
     stamps: &'static Stamps,
 ) {
@@ -616,6 +769,9 @@ async fn run_monitor_until(
         };
         let mut saw_addr = first == RawSignal::Addr;
         let mut saw_iface = first == RawSignal::Iface;
+        // FR-156 P2b1b — a signal from the OS, and not only a control
+        // connection's new address.
+        let mut saw_os = first != RawSignal::ControlPeer;
         let mut absorbed = 0usize;
         let cap = tokio::time::Instant::now() + DEBOUNCE_CAP;
         loop {
@@ -623,6 +779,7 @@ async fn run_monitor_until(
                 Ok(Some((sig, _))) => {
                     saw_addr |= sig == RawSignal::Addr;
                     saw_iface |= sig == RawSignal::Iface;
+                    saw_os |= sig != RawSignal::ControlPeer;
                     absorbed += 1;
                     if tokio::time::Instant::now() >= cap {
                         break;
@@ -634,6 +791,32 @@ async fn run_monitor_until(
                 }
                 Err(_) => break, // quiet period elapsed
             }
+        }
+        if !saw_os {
+            // FR-156 P2b1b — only control connections' new addresses: their
+            // routes are looked up now, on the blocking pool as a sample is,
+            // as their baselines. The OS said nothing, so nothing else is
+            // sampled, and nothing is published.
+            let looked_up = match tokio::task::spawn_blocking(server_sampler).await {
+                Ok(routes) => routes,
+                Err(e) if e.is_panic() => {
+                    warn!(
+                        "netstate: the network sample panicked — monitor stopping (subscribers degrade to timers)"
+                    );
+                    return;
+                }
+                Err(_) => {
+                    debug!("netstate: the runtime is shutting down — monitor stopping");
+                    return;
+                }
+            };
+            debug!(
+                servers = looked_up.len(),
+                absorbed,
+                "netstate: a control connection reached a new address — its route is looked up as a baseline"
+            );
+            prev = Arc::new(with_baselines(&prev, looked_up));
+            continue;
         }
         // #3018 — sampled on the blocking pool, never on a runtime worker. The
         // sample runs `route -n get` (macOS) or `ip route get` (Linux) two to
@@ -683,6 +866,7 @@ async fn run_monitor_until(
                 info!(
                     severity = ?delta.severity,
                     control_path = delta.control_path_moved,
+                    server_route = delta.server_route_moved,
                     absorbed,
                     sample_ms,
                     %delta.summary,
@@ -722,6 +906,7 @@ async fn run_monitor_until(
                     saw_iface_signal: saw_iface,
                     own_capture_only: false,
                     control_path_moved: false,
+                    server_route_moved: false,
                     summary: format!("route churn, no snapshot delta ({} signals)", absorbed + 1),
                 });
             }
@@ -810,6 +995,7 @@ pub fn sample_snapshot() -> NetSnapshot {
         uplink_v6: uplink_beneath_own(default_v6.as_ref(), true),
         default_v4,
         default_v6,
+        server_routes: sample_server_routes(),
         lan_captures,
     }
 }
@@ -1595,6 +1781,7 @@ mod tests {
             default_v4,
             default_v6: None,
             uplink_v6: None,
+            server_routes: ServerRoutes::new(),
             lan_captures: vec![],
         }
     }
@@ -2260,6 +2447,7 @@ sockaddrs: <DST,GATEWAY>
                 delta_tx,
                 Arc::new(NetSnapshot::default()),
                 NetSnapshot::default,
+                ServerRoutes::new,
                 stop_rx,
                 own_stamps(),
             ),
@@ -2340,6 +2528,7 @@ sockaddrs: <DST,GATEWAY>
             delta_tx,
             Arc::new(NetSnapshot::default()),
             NetSnapshot::default,
+            ServerRoutes::new,
             stop_rx,
             own_stamps(),
         ));
@@ -2504,6 +2693,7 @@ sockaddrs: <DST,GATEWAY>
             uplink_v4: route,
             default_v6: None,
             uplink_v6: None,
+            server_routes: ServerRoutes::new(),
             lan_captures: vec![],
         }
     }
@@ -2731,6 +2921,7 @@ sockaddrs: <DST,GATEWAY>
             delta_tx,
             Arc::new(before()),
             sampled,
+            ServerRoutes::new,
             stop_rx,
             stamps,
         ));
@@ -2782,6 +2973,519 @@ sockaddrs: <DST,GATEWAY>
             .collect();
         if said != [false, true] {
             wrong.push(format!("the monitor's lines: {lines:#?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    // ── FR-156 P2b1b: the route to the server ────────────────────────────────
+
+    /// The server's address in these cells.
+    fn server() -> IpAddr {
+        "203.0.113.80".parse().unwrap()
+    }
+
+    /// A route lookup's answer: interface `name` (index `index`), through
+    /// `gateway` if one.
+    fn via(name: &str, index: u32, gateway: Option<&str>) -> Option<DefaultRoute> {
+        Some(DefaultRoute {
+            ifref: looked_up_as(name, index),
+            gateway: gateway.map(|g| g.parse().unwrap()),
+        })
+    }
+
+    /// The interfaces of a host on Ethernet with a split tunnel's adapter up.
+    const SPLIT_NICS: &[Nic<'static>] = &[
+        ("eth0", 2, &["192.0.2.10"], 1),
+        ("tun0", 7, &["10.8.0.2", "10.8.0.3"], 0),
+    ];
+
+    /// That host, whose far lookup leaves by Ethernet, with no server address.
+    fn split_host_alone() -> NetSnapshot {
+        host(SPLIT_NICS, ("eth0", 2))
+    }
+
+    /// That host, with the route toward the server's address `route`.
+    fn split_host(route: Option<DefaultRoute>) -> NetSnapshot {
+        let mut s = split_host_alone();
+        s.server_routes.insert(server(), route);
+        s
+    }
+
+    /// FR-156 P2b1b — the route toward the server's address moving, while the
+    /// far lookup and every address stay put, is a move of the control path:
+    /// a split tunnel that takes the server's address and nothing else,
+    /// another gateway, a lookup that newly fails, one that newly answers. It
+    /// is no Major and immaterial, as the same burst was before, so every
+    /// subscriber reads it as it read that one.
+    #[test]
+    fn a_move_of_the_route_to_the_server_is_a_control_path_move_and_no_major() {
+        let direct = split_host(via("eth0", 2, Some("192.0.2.1")));
+        let cases = vec![
+            (
+                "a split tunnel took the server's address",
+                direct.clone(),
+                split_host(via("tun0", 7, None)),
+            ),
+            (
+                "another gateway on the same interface",
+                direct.clone(),
+                split_host(via("eth0", 2, Some("192.0.2.254"))),
+            ),
+            ("the lookup newly fails", direct.clone(), split_host(None)),
+            ("the lookup newly answers", split_host(None), direct),
+        ];
+        let mut wrong = Vec::new();
+        for (case, from, to) in cases {
+            let Some(d) = diff(&from, &to, false, false) else {
+                wrong.push(format!("{case}: no delta at all"));
+                continue;
+            };
+            let read = Ok(d.clone());
+            let got = [
+                d.severity == Severity::Major,
+                d.material,
+                d.control_path_moved,
+                d.server_route_moved,
+                MoveKind::ControlPath.seen_in(&read),
+                MoveKind::Major.seen_in(&read),
+            ];
+            if got != [false, false, true, true, true, false] {
+                wrong.push(format!(
+                    "{case}: [major, material, control_path, server_route, read as a \
+                     control-path move, read as a Major] = {got:?} ({})",
+                    d.summary
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// FR-156 P2b1b — an address in one snapshot only moved nothing: one new
+    /// to netstate is a baseline, and one no longer kept was replaced by its
+    /// server's next connect or pushed out by the cap.
+    #[test]
+    fn a_server_address_in_one_snapshot_only_is_a_baseline_and_no_move() {
+        let routed = split_host(via("tun0", 7, None));
+        let cases = [
+            (
+                "an address new to netstate",
+                split_host_alone(),
+                routed.clone(),
+            ),
+            ("an address no longer kept", routed, split_host_alone()),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|(case, from, to)| {
+                diff(from, to, false, false).map(|d| format!("{case}: {}", d.summary))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// FR-156 P2b1b — an address lost on the interface the route to the server
+    /// leaves by is a Major, as any lost address always was, and now a move of
+    /// the control path too, as one lost on the far lookup's interface is.
+    #[test]
+    fn an_address_lost_on_the_server_routes_interface_is_a_control_path_move() {
+        let up = split_host(via("tun0", 7, None));
+        let mut lost = up.clone();
+        lost.ifaces.get_mut("tun0").unwrap().v4.pop();
+        let cases = vec![(
+            "an address lost on the interface the route to the server leaves by",
+            lost,
+        )];
+        let wrong = not_as_wanted(&up, cases, (true, true));
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// FR-156 P2b1b — the route to the server changes no other verdict: the
+    /// severity, `material`, the far lookup's move, the address counts and the
+    /// exit's own capture are what the same two snapshots without any server
+    /// address give, for a container's end, a far lookup's move, a new address
+    /// and a LAN capture's onset, each with the route to the server moving and
+    /// not.
+    #[test]
+    fn the_route_to_the_server_changes_no_other_verdict() {
+        fn verdict(d: Option<NetDelta>) -> Option<(bool, bool, bool, usize, usize, bool)> {
+            d.map(|d| {
+                (
+                    d.severity == Severity::Major,
+                    d.material,
+                    d.default_route_moved,
+                    d.addrs_added,
+                    d.addrs_removed,
+                    d.own_capture_only,
+                )
+            })
+        }
+        let nics: &[Nic] = &[
+            ("eth0", 2, &["192.0.2.10"], 1),
+            ("wlan0", 3, &["198.51.100.20"], 1),
+            ("veth1a2b", 9, &[], 1),
+        ];
+        let up = host(nics, ("eth0", 2));
+        let mut veth_gone = up.clone();
+        veth_gone.ifaces.remove("veth1a2b");
+        let mut new_address = up.clone();
+        new_address
+            .ifaces
+            .get_mut("wlan0")
+            .unwrap()
+            .v4
+            .push("198.51.100.21".parse().unwrap());
+        let mut captured = up.clone();
+        captured.lan_captures.push(LanCapture {
+            prefix: "198.51.100.0/24".into(),
+            owner: "wlan0".into(),
+            via_ifref: looked_up_as("eth0", 2),
+            via_name: Some("eth0".into()),
+        });
+        let changes = [
+            ("a container's veth ended", veth_gone),
+            ("the far lookup moved", host(nics, ("wlan0", 3))),
+            ("an address came", new_address),
+            ("a LAN capture began", captured),
+        ];
+        let with_route = |s: &NetSnapshot, route: Option<DefaultRoute>| {
+            let mut s = s.clone();
+            s.server_routes.insert(server(), route);
+            s
+        };
+        let mut wrong = Vec::new();
+        for (case, to) in &changes {
+            for (moved, route) in [(false, via("eth0", 2, None)), (true, via("wlan0", 3, None))] {
+                let alone = verdict(diff(&up, to, true, true));
+                let from = with_route(&up, via("eth0", 2, None));
+                let got = verdict(diff(&from, &with_route(to, route), true, true));
+                if got != alone {
+                    wrong.push(format!(
+                        "{case} (the route to the server moved: {moved}): {got:?}, without \
+                         a server address {alone:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// FR-156 P2b1b — with the switch off no route toward a server is looked
+    /// up at all, so the snapshot holds none and a split tunnel that takes the
+    /// server's address moves nothing; with it on, one lookup per address.
+    #[test]
+    fn the_server_route_switch_off_looks_up_no_route() {
+        let calls = std::cell::Cell::new(0usize);
+        let lookup = |_: IpAddr| {
+            calls.set(calls.get() + 1);
+            via("eth0", 2, None)
+        };
+        let addrs = [server(), "198.51.100.81".parse().unwrap()];
+        let off = server_lookups(false, &addrs, lookup);
+        assert!(
+            off.is_empty() && calls.get() == 0,
+            "the switch off: {off:?} after {} lookups",
+            calls.get()
+        );
+        let sampled_off = |route: Option<DefaultRoute>| {
+            let mut s = split_host_alone();
+            s.server_routes = server_lookups(false, &addrs, |_| route.clone());
+            s
+        };
+        let moved = diff(
+            &sampled_off(via("eth0", 2, Some("192.0.2.1"))),
+            &sampled_off(via("tun0", 7, None)),
+            false,
+            false,
+        );
+        assert!(
+            moved.is_none(),
+            "the switch off, a split tunnel moved: {:?}",
+            moved.map(|d| d.summary)
+        );
+        let on = server_lookups(true, &addrs, lookup);
+        assert_eq!((on.len(), calls.get()), (2, 2), "one lookup per address");
+    }
+
+    /// FR-156 P2b1b — each server's last address is kept, each address once,
+    /// up to the cap, and none that is no route off the host.
+    #[test]
+    fn the_control_peers_keep_each_servers_last_address_once_up_to_the_cap() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut wrong: Vec<String> = Vec::new();
+        let mut peers = ControlPeers::default();
+        if !peers.note("roomler.example:443", ip("203.0.113.80")) {
+            wrong.push("a first address is not new".into());
+        }
+        if peers.note("other.example:443", ip("203.0.113.80")) {
+            wrong.push("an address kept already, by another server, is new".into());
+        }
+        if !peers.note("roomler.example:443", ip("203.0.113.81")) {
+            wrong.push("a server's next address is not new".into());
+        }
+        if peers.addrs() != [ip("203.0.113.80"), ip("203.0.113.81")] {
+            wrong.push(format!(
+                "a server's next address replaces its own and no other: {:?}",
+                peers.addrs()
+            ));
+        }
+        for (front, loopback) in [("127.0.0.1:5001", "127.0.0.1"), ("[::1]:5001", "::1")] {
+            if peers.note(front, ip(loopback)) || peers.addrs().contains(&ip(loopback)) {
+                wrong.push(format!("{loopback} is kept"));
+            }
+        }
+        peers.note("dual.example:443", ip("::ffff:203.0.113.82"));
+        if !peers.addrs().contains(&ip("203.0.113.82")) {
+            wrong.push(format!(
+                "an IPv4-mapped address is not kept as IPv4: {:?}",
+                peers.addrs()
+            ));
+        }
+        let mut capped = ControlPeers::default();
+        for n in 0..=CONTROL_PEERS_CAP {
+            capped.note(
+                &format!("s{n}.example:443"),
+                ip(&format!("198.51.100.{}", 100 + n)),
+            );
+        }
+        let kept = capped.addrs();
+        if kept.len() != CONTROL_PEERS_CAP || kept.contains(&ip("198.51.100.100")) {
+            wrong.push(format!("past the cap, the oldest goes: {kept:?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// FR-156 P2b1b — a baseline is taken for a new address only: a route the
+    /// snapshot holds stays as it was sampled, so a move since then is still
+    /// the next sample's to see.
+    #[test]
+    fn a_baseline_never_replaces_a_route_already_held() {
+        let held = split_host(via("eth0", 2, Some("192.0.2.1")));
+        let other: IpAddr = "198.51.100.81".parse().unwrap();
+        let looked_up = ServerRoutes::from([
+            (server(), via("tun0", 7, None)),
+            (other, via("eth0", 2, None)),
+        ]);
+        let base = with_baselines(&held, looked_up);
+        assert_eq!(
+            base.server_routes.get(&server()),
+            Some(&via("eth0", 2, Some("192.0.2.1"))),
+            "a route held stays as it was"
+        );
+        assert_eq!(
+            base.server_routes.get(&other),
+            Some(&via("eth0", 2, None)),
+            "a new address takes its baseline"
+        );
+    }
+
+    /// FR-156 P2b1b — the field's case through the monitor. A control
+    /// connection reaches the server: its route is looked up as a baseline,
+    /// and nothing is published. A split tunnel then takes the server's
+    /// address and nothing else: the next burst is a move of the control
+    /// path, stamped, and no Major; the snapshot published holds the route's
+    /// new lookup; one line at INFO says so, and it is not a "network
+    /// changed" line, every one of which a material change still writes.
+    #[tokio::test]
+    async fn a_new_control_address_takes_a_baseline_and_its_routes_move_is_stamped() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+        static BASELINES: AtomicUsize = AtomicUsize::new(0);
+        /// The route toward the server at the test's step: direct, and from
+        /// step 1 through the split tunnel.
+        fn routes_now() -> ServerRoutes {
+            let route = if STEP.load(Ordering::SeqCst) >= 1 {
+                via("tun0", 7, None)
+            } else {
+                via("eth0", 2, Some("192.0.2.1"))
+            };
+            ServerRoutes::from([(server(), route)])
+        }
+        /// The baseline lookup: read before it is counted, so the test cannot
+        /// move the step between the two.
+        fn baseline() -> ServerRoutes {
+            let routes = routes_now();
+            BASELINES.fetch_add(1, Ordering::SeqCst);
+            routes
+        }
+        fn sampled() -> NetSnapshot {
+            let mut s = split_host_alone();
+            s.server_routes = routes_now();
+            s
+        }
+        let (logs, _logs) = Logs::start();
+        let stamps = own_stamps();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel();
+        let (snap_tx, snap_rx) = watch::channel(Arc::new(split_host_alone()));
+        let (delta_tx, mut deltas) = broadcast::channel(16);
+        let monitor = tokio::spawn(run_monitor_until(
+            raw_rx,
+            snap_tx,
+            delta_tx,
+            Arc::new(split_host_alone()),
+            sampled,
+            baseline,
+            stop_rx,
+            stamps,
+        ));
+        let window = Duration::from_secs(600);
+        let mut wrong: Vec<String> = Vec::new();
+
+        raw_tx
+            .send((RawSignal::ControlPeer, String::new()))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while BASELINES.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the baseline is looked up within 10 s");
+
+        STEP.store(1, Ordering::SeqCst);
+        raw_tx.send((RawSignal::Route, String::new())).unwrap();
+        // The first delta published: the baseline's burst published none.
+        let d = tokio::time::timeout(Duration::from_secs(10), deltas.recv())
+            .await
+            .expect("a delta within 10 s")
+            .expect("a delta");
+        if !(d.control_path_moved && d.server_route_moved) {
+            wrong.push(format!(
+                "the route's move is no control-path move: {}",
+                d.summary
+            ));
+        }
+        if d.material || d.severity == Severity::Major {
+            wrong.push(format!(
+                "the route's move is material or a Major: {}",
+                d.summary
+            ));
+        }
+        if !stamps.control_path_within(window) {
+            wrong.push("the route's move is not stamped".into());
+        }
+        if stamps.major_within(window) {
+            wrong.push("the route's move stamped a Major".into());
+        }
+        let published = snap_rx.borrow().server_routes.get(&server()).cloned();
+        if published != Some(via("tun0", 7, None)) {
+            wrong.push(format!(
+                "the snapshot published holds {published:?} for the server"
+            ));
+        }
+
+        stop_tx.send_replace(true);
+        drop(raw_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), monitor).await;
+        let moved = logs.lines("INFO", "netstate: the route to the server moved");
+        if !(moved.len() == 1
+            && moved[0].contains("control_path=true")
+            && moved[0].contains("server_route=true"))
+        {
+            wrong.push(format!("the monitor's line: {moved:#?}"));
+        }
+        let changed = logs.lines("INFO", "netstate: network changed");
+        if !changed.is_empty() {
+            wrong.push(format!("an immaterial move wrote {changed:#?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// FR-156 P2b1b — P2b1's cooldown cell, with the route to the server. A
+    /// container's veth ends: a Major, published and stamped as ever, that
+    /// does not stamp the control path. A second later a split tunnel takes
+    /// the server's address: no Major, so the cooldown has nothing to demote,
+    /// and a move of the control path, which it stamps undamped.
+    #[tokio::test]
+    async fn the_flap_cooldown_does_not_hide_a_server_route_move_behind_a_containers_major() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+        fn before() -> NetSnapshot {
+            let nics: &[Nic] = &[
+                ("eth0", 2, &["192.0.2.10"], 1),
+                ("tun0", 7, &["10.8.0.2"], 0),
+                ("veth1a2b", 9, &[], 1),
+            ];
+            let mut s = host(nics, ("eth0", 2));
+            s.server_routes
+                .insert(server(), via("eth0", 2, Some("192.0.2.1")));
+            s
+        }
+        /// The host at the test's step: from 1 the veth is gone, from 2 the
+        /// route to the server leaves by the split tunnel.
+        fn sampled() -> NetSnapshot {
+            let mut s = before();
+            let step = STEP.load(Ordering::SeqCst);
+            if step >= 1 {
+                s.ifaces.remove("veth1a2b");
+            }
+            if step >= 2 {
+                s.server_routes.insert(server(), via("tun0", 7, None));
+            }
+            s
+        }
+        let (logs, _logs) = Logs::start();
+        let stamps = own_stamps();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel();
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(before()));
+        let (delta_tx, mut deltas) = broadcast::channel(16);
+        let monitor = tokio::spawn(run_monitor_until(
+            raw_rx,
+            snap_tx,
+            delta_tx,
+            Arc::new(before()),
+            sampled,
+            ServerRoutes::new,
+            stop_rx,
+            stamps,
+        ));
+        let window = Duration::from_secs(600);
+        let mut wrong: Vec<String> = Vec::new();
+
+        STEP.store(1, Ordering::SeqCst);
+        raw_tx.send((RawSignal::Iface, String::new())).unwrap();
+        let d = tokio::time::timeout(Duration::from_secs(10), deltas.recv())
+            .await
+            .expect("the veth's end is published within 10 s")
+            .expect("a delta");
+        if d.severity != Severity::Major || d.control_path_moved {
+            wrong.push(format!(
+                "the veth's end: {:?} control_path={} ({})",
+                d.severity, d.control_path_moved, d.summary
+            ));
+        }
+        if !stamps.major_within(window) || stamps.control_path_within(window) {
+            wrong.push("the veth's end: a Major stamped, and the control path not".into());
+        }
+
+        STEP.store(2, Ordering::SeqCst);
+        raw_tx.send((RawSignal::Route, String::new())).unwrap();
+        let d = tokio::time::timeout(Duration::from_secs(10), deltas.recv())
+            .await
+            .expect("the route's move is published within 10 s")
+            .expect("a delta");
+        if !d.control_path_moved || d.severity != Severity::Minor {
+            wrong.push(format!(
+                "the route's move: {:?} control_path={} ({})",
+                d.severity, d.control_path_moved, d.summary
+            ));
+        }
+        if !stamps.control_path_within(window) {
+            wrong.push("the cooldown hid the route's move".into());
+        }
+
+        stop_tx.send_replace(true);
+        drop(raw_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), monitor).await;
+        let changed = logs.lines("INFO", "netstate: network changed");
+        let moved = logs.lines("INFO", "netstate: the route to the server moved");
+        if !(changed.len() == 1
+            && changed[0].contains("control_path=false")
+            && moved.len() == 1
+            && moved[0].contains("control_path=true"))
+        {
+            wrong.push(format!("the monitor's lines: {changed:#?} {moved:#?}"));
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
