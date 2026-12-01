@@ -98,6 +98,16 @@
 //! per person in [`LOG`]; a child that fails is its line, and the next person
 //! goes on. No record of it is kept: the next start of the daemon asks again.
 //!
+//! FR-155 P4 — at the same start, past the same gate and before that sweep
+//! ([`existing`]): on a converted Mac with no `rekey.json`, root's daemon
+//! writes one, once and under the one-row lock, with a `pending` entry for each
+//! moved enrollment root's records name: by a person's kept config, else by
+//! what root's kept file does not hold. Never root's primary enrollment, nor
+//! one root's kept file held. With neither kept file, a `--revert` begun, a
+//! file it cannot read or `ROOMLERD_CREDENTIAL_ROTATION=0`, it records
+//! nothing, and the next start looks again; with
+//! `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` it reads nothing.
+//!
 //! The planner, the refusals' lines and the spawn and bootstrap plans are pure,
 //! and every effect goes through [`Host`], whose effects name no path in a home:
 //! a person's take `(account, verb, stdin)`, root's a [`RootFile`]. So the
@@ -213,6 +223,10 @@ pub mod write;
 /// FR-155 P3b — the root verbs that write root's file take it too, and mark
 /// the `rekey.json` entries their write takes.
 pub mod root_verb;
+
+/// FR-155 P4 — a Mac converted by an earlier release gets its `rekey.json` at
+/// root's daemon's start.
+pub mod existing;
 
 /// FR-147 — a file of root's own that the command reads or writes. No
 /// variant leads into a home: [`root_path`] maps each one under
@@ -3004,7 +3018,10 @@ pub fn before_any_change(exit: crate::one_row_home::Exit) -> bool {
 ///
 /// FR-155 P3-4 — `rekey.json`, where the run wrote it, is removed before all
 /// of that, so every road out of the undo leaves none. Where the Mac then
-/// stays converted, its moved enrollments keep the credentials they had.
+/// stays converted, root's daemon records its moved enrollments again
+/// `CLEAN_RUN_THRESHOLD_SECS` after it starts on the one-row file (P4,
+/// [`existing`]), and `--revert` splices root's current credentials into each
+/// person's half (P2).
 async fn undo<H: Host>(host: &mut H, read: &Read, done: &Done) -> Vec<String> {
     let mut problems = Vec::new();
     // FR-155 P3-4 — `rekey.json` goes first, so no road out of the undo leaves
@@ -3013,8 +3030,10 @@ async fn undo<H: Host>(host: &mut H, read: &Read, done: &Done) -> Vec<String> {
     if done.wrote_rekey {
         match host.remove_root(RootFile::Rekey) {
             Ok(()) => host.say(&format!(
-                "{RECORDS}/{REKEY_NAME} is gone: root's daemon asks no new credentials for what \
-                 this run moved"
+                "{RECORDS}/{REKEY_NAME} is gone: where {ROOT_CONFIG} goes back, root's daemon \
+                 asks no new credentials for what this run moved; where the Mac stays one row, it \
+                 records them again {} s after it starts on the one-row file",
+                crate::config::CLEAN_RUN_THRESHOLD_SECS
             )),
             Err(e) => problems.push(format!("{RECORDS}/{REKEY_NAME}: {e:#}")),
         }
@@ -5273,12 +5292,33 @@ mod mac {
     /// supervisor by a root daemon that is not a worker: once it has run
     /// [`crate::config::CLEAN_RUN_THRESHOLD_SECS`], its reads on the blocking
     /// pool (an account lookup can be held up, #3853), then one child per
-    /// person. A stop of the daemon ends it at once, at any point; a child it
-    /// was waiting for ends by its own deadline ([`CHILD_DEADLINE`]).
-    pub(crate) async fn sweep_at_start(mut shutdown: tokio::sync::watch::Receiver<bool>) {
-        let after = Duration::from_secs(crate::config::CLEAN_RUN_THRESHOLD_SECS);
+    /// person. FR-155 P4 — past the same gate and before the sweep, one after
+    /// the other so their lines do not mix, the start's look for a Mac
+    /// converted by an earlier release ([`existing::at_start`]). It reads only
+    /// root's own tree and asks the account database nothing, so a sweep that
+    /// waits for that database never holds it up. `rotation` is
+    /// `ROOMLERD_CREDENTIAL_ROTATION` as root's daemon's loops read it, and
+    /// `ROOMLERD_ONE_ROW_REKEY_EXISTING` is read once, here. A stop of the
+    /// daemon ends both at once, at any point; a child it was waiting for ends
+    /// by its own deadline ([`CHILD_DEADLINE`]).
+    pub(crate) async fn sweep_at_start(
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        rotation: bool,
+    ) {
+        let gate = existing::gate();
+        let on = existing::Switches {
+            existing: tunnel_core::env::flag(existing::SWITCH, true),
+            rotation,
+        };
+        if !on.existing {
+            tracing::info!(
+                "ROOMLERD_ONE_ROW_REKEY_EXISTING is 0: root's daemon's start records no new \
+                 credentials for a Mac converted by an earlier release"
+            );
+        }
         let work = async {
-            tokio::time::sleep(after).await;
+            tokio::time::sleep_until(gate).await;
+            existing::at_start(&mut MacHost::for_daemon(), &OneRowFlock, on, gate).await;
             let read = tokio::task::spawn_blocking(|| {
                 let mut host = MacHost::for_daemon();
                 let planned = sweep_plan(&mut host);
@@ -6318,6 +6358,20 @@ mod tests {
         /// FR-155 P3-4 — how many lines the run had said at each let-go of
         /// the lock.
         said_at_let_go: Vec<usize>,
+        /// FR-155 P4 — the reads of root's tree: each `read_root` and each
+        /// `record_uids`.
+        reads: std::cell::Cell<usize>,
+        /// FR-155 P4 — every read of these files of root's fails.
+        fail_reads: Vec<RootFile>,
+        /// FR-155 P4 — the listing of root's uid folders fails.
+        uids_fail: bool,
+        /// FR-155 P4 — what another run wrote (`Some`) or removed (`None`)
+        /// while it held the one-row lock: read in place of root's own.
+        elsewhere: std::sync::Arc<std::sync::Mutex<BTreeMap<RootFile, Option<Vec<u8>>>>>,
+        /// FR-155 P4 — each `write_root` that wrote, logged here too: a
+        /// `FakeLock`'s own log, so the lock's takes and lets-go are in order
+        /// with the writes.
+        events: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
     }
 
     /// FR-155 P2b — what the fault does to the effect it falls on.
@@ -6424,7 +6478,25 @@ mod tests {
                 status_down_unlocked: false,
                 wait_read_takes: Duration::ZERO,
                 said_at_let_go: Vec::new(),
+                reads: std::cell::Cell::new(0),
+                fail_reads: Vec::new(),
+                uids_fail: false,
+                elsewhere: Default::default(),
+                events: None,
             }
+        }
+
+        /// FR-155 P4 — root's tree as a read finds it: root's own files, with
+        /// what another run wrote or removed in their place.
+        fn root_now(&self) -> BTreeMap<RootFile, Vec<u8>> {
+            let mut now = self.root.clone();
+            for (file, there) in self.elsewhere.lock().unwrap().iter() {
+                match there {
+                    Some(bytes) => now.insert(*file, bytes.clone()),
+                    None => now.remove(file),
+                };
+            }
+            now
         }
 
         /// FR-155 P3-4 — `uid`'s config is `cfg`'s bytes now.
@@ -6742,6 +6814,13 @@ mod tests {
             self.said.push(line.to_string());
         }
         fn read_root(&self, file: RootFile) -> Result<Option<Vec<u8>>> {
+            self.reads.set(self.reads.get() + 1);
+            if self.fail_reads.contains(&file) {
+                bail!("reading {file:?} failed (the test said so)");
+            }
+            if let Some(there) = self.elsewhere.lock().unwrap().get(&file) {
+                return Ok(there.clone());
+            }
             Ok(self.root.get(&file).cloned())
         }
         fn write_root(&mut self, file: RootFile, bytes: &[u8]) -> Result<()> {
@@ -6751,11 +6830,14 @@ mod tests {
                 bail!("writing {file:?} failed (the test said so)");
             }
             assert!(
-                file == RootFile::Config || !self.root.contains_key(&file),
+                file == RootFile::Config || !self.root_now().contains_key(&file),
                 "a record is never written over: {file:?}"
             );
             self.root.insert(file, bytes.to_vec());
             self.calls.push(format!("write {file:?}"));
+            if let Some(events) = &self.events {
+                events.lock().unwrap().push(format!("write {file:?}"));
+            }
             Ok(())
         }
         fn replace_root(&mut self, file: RootFile, bytes: &[u8]) -> Result<()> {
@@ -6768,8 +6850,12 @@ mod tests {
             Ok(())
         }
         fn record_uids(&self) -> Result<Vec<u32>> {
+            self.reads.set(self.reads.get() + 1);
+            if self.uids_fail {
+                bail!("listing /etc/roomler/one-row failed (the test said so)");
+            }
             let mut uids: Vec<u32> = self
-                .root
+                .root_now()
                 .keys()
                 .filter_map(|f| match f {
                     RootFile::Person { uid, .. } | RootFile::Next { uid } => Some(*uid),
@@ -12649,6 +12735,872 @@ mod tests {
                 .any(|l| l.contains("`fabrikam`") && l.contains("new credentials")),
             "{:#?}",
             mac.said
+        );
+    }
+
+    /// FR-155 P4 — both of a start's switches on.
+    const ON: existing::Switches = existing::Switches {
+        existing: true,
+        rotation: true,
+    };
+
+    /// FR-155 P4 — casey's and dana's Mac as a conversion before P3 left it:
+    /// [`rekey_mac`]'s, converted with the re-key's switch at 0, so with no
+    /// `rekey.json`. Root's own tokens are as the server mints them, so only
+    /// a rule or a check keeps `third` out. Each person's kept config is
+    /// there (rule 1).
+    async fn converted_earlier() -> Fake {
+        let mut roots = root();
+        roots.agent_token = minted(0, "root-g0");
+        roots.orgs[0].agent_token = minted(0, "third-g0");
+        let mut mac = rekey_mac();
+        mac.root.insert(RootFile::Config, toml_of(&roots));
+        mac.rekey = false;
+        convert_locked(&mut mac).await.unwrap();
+        mac.rekey = true;
+        assert!(
+            !mac.root.contains_key(&RootFile::Rekey),
+            "converted as before P3"
+        );
+        let labels: Vec<String> = mac.root_cfg().orgs.into_iter().map(|o| o.label).collect();
+        assert_eq!(labels, ["third", "contoso", "fabrikam"]);
+        mac.calls.clear();
+        mac.said.clear();
+        mac
+    }
+
+    /// FR-155 P4 — the same Mac with rule 2's record alone: root's kept file,
+    /// and no person's kept config.
+    async fn converted_earlier_by_roots_kept_file() -> Fake {
+        let mut mac = converted_earlier().await;
+        mac.root.retain(|f, _| {
+            !matches!(
+                f,
+                RootFile::Person {
+                    part: Part::Config,
+                    ..
+                }
+            )
+        });
+        mac
+    }
+
+    /// FR-155 P4 — root's daemon's start over `lock`, its gate from now.
+    async fn start(mac: &mut Fake, lock: &write::testing::FakeLock, on: existing::Switches) {
+        existing::at_start(mac, lock, on, existing::gate()).await;
+    }
+
+    /// FR-155 P4 — a lock whose log is the fake Mac's too, so a write is in
+    /// order with the lock's takes and lets-go.
+    fn lock_of(mac: &mut Fake) -> std::sync::Arc<write::testing::FakeLock> {
+        let lock = write::testing::FakeLock::new();
+        mac.events = Some(lock.log.clone());
+        lock
+    }
+
+    /// FR-155 P4 — the line a start says when it records nothing.
+    fn nothing_said(why: &str) -> String {
+        format!("root's daemon's start recorded no new credentials: {why}")
+    }
+
+    /// FR-155 P4 — the line a start says when `rekey.json` is there.
+    fn decided_said() -> String {
+        nothing_said(
+            "/etc/roomler/one-row/rekey.json is there, so what each moved enrollment gets was \
+             decided before",
+        )
+    }
+
+    /// FR-155 P4 — the line a start says of each label it recorded.
+    fn recorded_said(label: &str, why: &str) -> String {
+        format!(
+            "`{label}`: new credentials pending, recorded in /etc/roomler/one-row/rekey.json at \
+             root's daemon's start, as root's records name it moved: {why}"
+        )
+    }
+
+    /// FR-155 P4 — the line a start says of a named label it left out.
+    fn left_out_said(label: &str, why: &str) -> String {
+        format!("`{label}`: not recorded for new credentials at root's daemon's start: {why}")
+    }
+
+    /// FR-155 P4 (M20) — a Mac converted before P3, with no `rekey.json`:
+    /// after the clean-run gate, one `pending` entry for each moved label, by
+    /// rule 1 (each person's kept config) and by rule 2 (root's kept file
+    /// alone), named as root's `[[orgs]]` names it, with no rotation key and
+    /// its token's generation; never `third`, which root held before the
+    /// conversion, nor root's primary. The record is written once, under the
+    /// one-row lock, and nothing else changes; a line names each label and
+    /// what names it moved. A second start changes nothing, and neither does
+    /// one once root's daemon has finished the entries.
+    #[tokio::test(start_paused = true)]
+    async fn a_mac_converted_earlier_records_its_moved_enrollments_once() {
+        for rule in [1, 2] {
+            let mut mac = match rule {
+                1 => converted_earlier().await,
+                _ => converted_earlier_by_roots_kept_file().await,
+            };
+            let before = mac.files();
+            let lock = lock_of(&mut mac);
+            start(&mut mac, &lock, ON).await;
+            let record = rekey_record_of(&mac);
+            assert_eq!(record.v, RECORD_FORMAT);
+            let entries: Vec<_> = record
+                .entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.label.as_str(),
+                        e.server_url.as_str(),
+                        e.tenant_id.as_str(),
+                        e.agent_id.as_str(),
+                        e.from_gen,
+                        e.state,
+                        e.rotation_key.is_none(),
+                        e.release.as_str(),
+                    )
+                })
+                .collect();
+            let release = crate::one_row_home::VERSION;
+            assert_eq!(
+                entries,
+                [
+                    (
+                        "contoso",
+                        SERVER,
+                        "t2",
+                        "user-2",
+                        0,
+                        RekeyState::Pending,
+                        true,
+                        release
+                    ),
+                    (
+                        "fabrikam",
+                        SERVER,
+                        "t5",
+                        "user-5",
+                        2,
+                        RekeyState::Pending,
+                        true,
+                        release
+                    ),
+                ],
+                "rule {rule}"
+            );
+            assert!(
+                record
+                    .entries
+                    .iter()
+                    .all(|e| e.at.len() == 20 && e.at.ends_with('Z')),
+                "{record:?}"
+            );
+            let (mut root_after, homes_after) = mac.files();
+            root_after.remove(&RootFile::Rekey);
+            assert_eq!((root_after, homes_after), before, "nothing else changes");
+            assert_eq!(mac.calls, ["write Rekey"]);
+            assert_eq!(lock.events(), ["take", "write Rekey", "let go"]);
+            let why = |uid: u32| match rule {
+                1 => format!("/etc/roomler/one-row/{uid}/config.toml holds it"),
+                _ => "root's kept file /etc/roomler/config.toml.pre-one-row does not hold it"
+                    .to_string(),
+            };
+            assert_eq!(
+                mac.said,
+                [
+                    recorded_said("contoso", &why(501)),
+                    recorded_said("fabrikam", &why(503)),
+                ],
+                "rule {rule}"
+            );
+            // A second start, then one after root's daemon finished the entries.
+            for finished in [false, true] {
+                if finished {
+                    mac.daemon_writes(&[
+                        ("contoso", RekeyState::Done),
+                        ("fabrikam", RekeyState::Moot),
+                    ]);
+                }
+                let kept = mac.root[&RootFile::Rekey].clone();
+                mac.calls.clear();
+                mac.said.clear();
+                start(&mut mac, &lock, ON).await;
+                assert_eq!(mac.root[&RootFile::Rekey], kept, "rule {rule}");
+                assert!(mac.calls.is_empty(), "{:?}", mac.calls);
+                assert_eq!(mac.said, [decided_said()]);
+                assert_eq!(
+                    lock.opens(),
+                    1,
+                    "a start that records nothing opens no lock"
+                );
+            }
+        }
+    }
+
+    /// FR-155 P4 (M21) — `ROOMLERD_ONE_ROW_REKEY_EXISTING=0`: the start reads
+    /// nothing, opens no lock, says nothing, waits for nothing and records
+    /// nothing. The control: with it on, the same Mac records.
+    #[tokio::test(start_paused = true)]
+    async fn the_existing_mac_switch_off_records_nothing() {
+        let mut mac = converted_earlier().await;
+        let before = mac.files();
+        let lock = lock_of(&mut mac);
+        mac.reads.set(0);
+        let at = tokio::time::Instant::now();
+        let off = existing::Switches {
+            existing: false,
+            rotation: true,
+        };
+        start(&mut mac, &lock, off).await;
+        assert_eq!(at.elapsed(), Duration::ZERO, "no wait");
+        assert_eq!(mac.files(), before);
+        assert_eq!(mac.reads.get(), 0, "nothing read");
+        assert_eq!(lock.opens(), 0);
+        assert!(mac.said.is_empty() && mac.calls.is_empty());
+        start(&mut mac, &lock, ON).await;
+        assert_eq!(
+            rekey_labels(&mac),
+            ["contoso", "fabrikam"],
+            "the control: with the switch on, the start records"
+        );
+    }
+
+    /// FR-155 P4 (M84) — nothing is read before the clean-run gate
+    /// (`CLEAN_RUN_THRESHOLD_SECS`, 300 s): a daemon stopped a second before
+    /// it leaves root's tree as it was, with nothing read, opened or said. One
+    /// that runs to the gate records there, and not before.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_before_the_clean_run_gate_records_nothing() {
+        let gate = Duration::from_secs(crate::config::CLEAN_RUN_THRESHOLD_SECS);
+        assert_eq!(gate, Duration::from_secs(300));
+        let mut mac = converted_earlier().await;
+        let before = mac.files();
+        let lock = lock_of(&mut mac);
+        mac.reads.set(0);
+        let stopped =
+            tokio::time::timeout(gate - Duration::from_secs(1), start(&mut mac, &lock, ON)).await;
+        assert!(stopped.is_err(), "the stop comes first");
+        assert_eq!(mac.files(), before);
+        assert_eq!(mac.reads.get(), 0, "nothing read");
+        assert_eq!(lock.opens(), 0);
+        assert!(mac.said.is_empty());
+        let at = tokio::time::Instant::now();
+        start(&mut mac, &lock, ON).await;
+        assert_eq!(at.elapsed(), gate, "recorded at the gate");
+        assert_eq!(rekey_labels(&mac), ["contoso", "fabrikam"]);
+    }
+
+    /// FR-155 P4 (M85) — a `rekey.json` that is there, in any state or form,
+    /// means the decision was made: the start leaves it byte for byte, writes
+    /// nothing, opens no lock and says why. One that cannot be read is a
+    /// doubt: nothing is recorded, and the line names the error. The control:
+    /// with none there, the start records.
+    #[tokio::test(start_paused = true)]
+    async fn a_rekey_record_in_any_form_is_left_as_it_is() {
+        let forms: Vec<Vec<u8>> = vec![
+            rekey_json(&[("contoso", "pending")]),
+            rekey_json(&[("contoso", "requested")]),
+            rekey_json(&[("contoso", "done"), ("fabrikam", "moot")]),
+            rekey_json(&[("contoso", "refused")]),
+            rekey_json(&[]),
+            br#"{ "v": 2, "entries": [] }"#.to_vec(),
+            b"not json".to_vec(),
+            Vec::new(),
+        ];
+        for bytes in forms {
+            let mut mac = converted_earlier().await;
+            mac.root.insert(RootFile::Rekey, bytes.clone());
+            let lock = lock_of(&mut mac);
+            start(&mut mac, &lock, ON).await;
+            assert_eq!(mac.root[&RootFile::Rekey], bytes);
+            assert!(mac.calls.is_empty(), "{:?}", mac.calls);
+            assert_eq!(lock.opens(), 0);
+            assert_eq!(mac.said, [decided_said()]);
+        }
+        let mut mac = converted_earlier().await;
+        mac.fail_reads.push(RootFile::Rekey);
+        let lock = lock_of(&mut mac);
+        start(&mut mac, &lock, ON).await;
+        assert!(!mac.root.contains_key(&RootFile::Rekey));
+        assert!(mac.calls.is_empty());
+        assert_eq!(lock.opens(), 0);
+        assert_eq!(
+            mac.said,
+            [nothing_said(
+                "reading Rekey failed (the test said so); the next start looks again"
+            )]
+        );
+        let mut mac = converted_earlier().await;
+        let lock = lock_of(&mut mac);
+        start(&mut mac, &lock, ON).await;
+        assert_eq!(rekey_labels(&mac), ["contoso", "fabrikam"], "the control");
+    }
+
+    /// FR-155 P4 (M86) — the first rule whose record is there decides, and a
+    /// later rule is not read: `northwind`, which root's owner enrolled after
+    /// the conversion, is not named while a person's kept config is there
+    /// (rule 1), and is named by root's kept file alone (rule 2, as the spec
+    /// words it). With the moved orgs gone from root's file (`org rm`), rule
+    /// 1 still decides: nothing is recorded, and `northwind` is not named.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_rule_whose_record_is_there_decides() {
+        fn enrolled_later(mac: &mut Fake, keep: &[&str]) {
+            let mut roots = mac.root_cfg();
+            roots.orgs.retain(|o| keep.contains(&o.label.as_str()));
+            roots
+                .orgs
+                .push(org("northwind", "t7", "root-7", &minted(0, "northwind-g0")));
+            mac.root.insert(RootFile::Config, toml_of(&roots));
+        }
+        let all = ["third", "contoso", "fabrikam"];
+        let mut mac = converted_earlier().await;
+        enrolled_later(&mut mac, &all);
+        let lock = lock_of(&mut mac);
+        start(&mut mac, &lock, ON).await;
+        assert_eq!(rekey_labels(&mac), ["contoso", "fabrikam"], "rule 1");
+        let mut mac = converted_earlier_by_roots_kept_file().await;
+        enrolled_later(&mut mac, &all);
+        let lock = lock_of(&mut mac);
+        start(&mut mac, &lock, ON).await;
+        assert_eq!(
+            rekey_labels(&mac),
+            ["contoso", "fabrikam", "northwind"],
+            "rule 2"
+        );
+        let mut mac = converted_earlier().await;
+        enrolled_later(&mut mac, &["third"]);
+        let lock = lock_of(&mut mac);
+        start(&mut mac, &lock, ON).await;
+        assert!(!mac.root.contains_key(&RootFile::Rekey));
+        assert_eq!(lock.opens(), 0);
+        assert_eq!(
+            mac.said,
+            [nothing_said(
+                "root's records name none of root's `[[orgs]]` entries as moved"
+            )]
+        );
+    }
+
+    /// FR-155 P4 (M87) — a converted Mac whose records hold neither root's
+    /// kept file nor a person's kept config (`root.json` and the uid folders
+    /// alone): root's records do not tell which `[[orgs]]` entries a
+    /// conversion moved, so nothing is recorded, no lock is opened, and one
+    /// line says why.
+    #[tokio::test(start_paused = true)]
+    async fn with_neither_kept_file_a_start_records_nothing_and_says_why() {
+        let mut mac = converted_earlier_by_roots_kept_file().await;
+        mac.root.remove(&RootFile::Kept);
+        assert!(mac.root.contains_key(&RootFile::RootRecord));
+        let lock = lock_of(&mut mac);
+        start(&mut mac, &lock, ON).await;
+        assert!(!mac.root.contains_key(&RootFile::Rekey));
+        assert!(mac.calls.is_empty());
+        assert_eq!(lock.opens(), 0);
+        assert_eq!(
+            mac.said,
+            [nothing_said(
+                "neither root's kept file (/etc/roomler/config.toml.pre-one-row) nor a person's \
+                 kept config (/etc/roomler/one-row/<uid>/config.toml) is there, so root's \
+                 records do not tell which enrollments a conversion moved"
+            )]
+        );
+    }
+
+    /// FR-155 P4 (M88) — what a start cannot read is a doubt, and on a doubt
+    /// it records nothing, opens no lock, and says one line that names the
+    /// file and ends with the next start looking again: root's kept file,
+    /// root's file and a person's kept config, each unreadable or not
+    /// parsing, and the listing of root's uid folders.
+    #[tokio::test(start_paused = true)]
+    async fn a_record_a_start_cannot_read_records_nothing_and_says_which() {
+        let unparsable = b"orgs = [".to_vec();
+        let casey = RootFile::Person {
+            uid: 501,
+            part: Part::Config,
+        };
+        let dana = RootFile::Person {
+            uid: 503,
+            part: Part::Config,
+        };
+        type Make = Box<dyn Fn(&mut Fake)>;
+        let cases: Vec<(Make, &str)> = vec![
+            (
+                Box::new(|m: &mut Fake| m.fail_reads.push(RootFile::Kept)),
+                "reading Kept failed (the test said so)",
+            ),
+            (
+                Box::new(move |m: &mut Fake| m.fail_reads.push(dana)),
+                "reading Person { uid: 503, part: Config } failed (the test said so)",
+            ),
+            (
+                Box::new(|m: &mut Fake| m.uids_fail = true),
+                "listing /etc/roomler/one-row failed (the test said so)",
+            ),
+            (
+                Box::new({
+                    let bytes = unparsable.clone();
+                    move |m: &mut Fake| {
+                        m.root.insert(RootFile::Kept, bytes.clone());
+                    }
+                }),
+                "parsing config at /etc/roomler/config.toml.pre-one-row: TOML parse error",
+            ),
+            (
+                Box::new({
+                    let bytes = unparsable.clone();
+                    move |m: &mut Fake| {
+                        m.root.insert(RootFile::Config, bytes.clone());
+                    }
+                }),
+                "parsing config at /etc/roomler/config.toml: TOML parse error",
+            ),
+            (
+                Box::new({
+                    let bytes = unparsable.clone();
+                    move |m: &mut Fake| {
+                        m.root.insert(casey, bytes.clone());
+                    }
+                }),
+                "parsing config at /etc/roomler/one-row/501/config.toml: TOML parse error",
+            ),
+        ];
+        for (make, says) in cases {
+            let mut mac = converted_earlier().await;
+            make(&mut mac);
+            let lock = lock_of(&mut mac);
+            start(&mut mac, &lock, ON).await;
+            assert!(!mac.root.contains_key(&RootFile::Rekey), "{says}");
+            assert!(mac.calls.is_empty(), "{says}: {:?}", mac.calls);
+            assert_eq!(lock.opens(), 0, "{says}");
+            assert_eq!(mac.said.len(), 1, "{says}: {:#?}", mac.said);
+            assert!(
+                mac.said[0].starts_with(&nothing_said(says))
+                    && mac.said[0].ends_with("; the next start looks again"),
+                "{says}: {}",
+                mac.said[0]
+            );
+        }
+    }
+
+    /// FR-155 P4 (M89) — the record is written under the one-row lock, and
+    /// root's tree is read again once the lock is taken. Held by another run,
+    /// the start says so once, tries again every 5 s (300, 305 and 310 s),
+    /// takes it at 315 s once it is free, writes, and lets go; a stop while it
+    /// is held leaves root's tree as it was. A lock file that cannot be used
+    /// records nothing, with a line. Another run that wrote `rekey.json` while
+    /// it held the lock, or a `--revert` that finished meanwhile, leaves
+    /// nothing to record. A write that fails records nothing, with a line, and
+    /// a later start records.
+    #[tokio::test(start_paused = true)]
+    async fn the_record_is_written_under_the_one_row_lock_and_decided_again_once_taken() {
+        let waits = "root's daemon's start waits to record new credentials: \
+                     /etc/roomler/one-row.lock is held by a `roomlerd one-row` run or its \
+                     `--revert`, by a root `roomlerd` verb, or by another write of root's \
+                     daemon; it tries again every 5 s";
+        // Held, then free.
+        let mut mac = converted_earlier().await;
+        let lock = lock_of(&mut mac);
+        lock.hold_elsewhere(true);
+        let at = tokio::time::Instant::now();
+        let freed = async {
+            tokio::time::sleep(Duration::from_secs(312)).await;
+            lock.hold_elsewhere(false);
+        };
+        tokio::join!(start(&mut mac, &lock, ON), freed);
+        assert_eq!(at.elapsed(), Duration::from_secs(315));
+        assert_eq!(
+            lock.events(),
+            ["held", "held", "held", "take", "write Rekey", "let go"]
+        );
+        assert_eq!(rekey_labels(&mac), ["contoso", "fabrikam"]);
+        assert_eq!(mac.said[0], waits);
+        assert_eq!(
+            mac.said.iter().filter(|l| *l == waits).count(),
+            1,
+            "said once"
+        );
+        // A stop while it is held.
+        let mut mac = converted_earlier().await;
+        let before = mac.files();
+        let lock = lock_of(&mut mac);
+        lock.hold_elsewhere(true);
+        let stopped =
+            tokio::time::timeout(Duration::from_secs(400), start(&mut mac, &lock, ON)).await;
+        assert!(stopped.is_err());
+        assert_eq!(mac.files(), before);
+        let events = lock.events();
+        assert!(
+            events.len() >= 2 && events.iter().all(|e| e == "held"),
+            "{events:?}"
+        );
+        assert_eq!(mac.said, [waits]);
+        // A lock file that cannot be used.
+        let mut mac = converted_earlier().await;
+        let lock = lock_of(&mut mac);
+        *lock.unusable.lock().unwrap() =
+            Some("making /etc/roomler/one-row.lock: refused (the test said so)".to_string());
+        start(&mut mac, &lock, ON).await;
+        assert!(!mac.root.contains_key(&RootFile::Rekey));
+        assert_eq!(lock.events(), ["unusable"]);
+        assert_eq!(
+            mac.said,
+            [nothing_said(
+                "/etc/roomler/one-row.lock cannot be used (making /etc/roomler/one-row.lock: \
+                 refused (the test said so)); the next start looks again"
+            )]
+        );
+        // Another run wrote `rekey.json` while it held the lock.
+        let mut mac = converted_earlier().await;
+        let lock = lock_of(&mut mac);
+        lock.hold_elsewhere(true);
+        let theirs = rekey_json(&[("contoso", "pending")]);
+        let elsewhere = mac.elsewhere.clone();
+        let other_run = async {
+            tokio::time::sleep(Duration::from_secs(302)).await;
+            elsewhere
+                .lock()
+                .unwrap()
+                .insert(RootFile::Rekey, Some(theirs.clone()));
+            lock.hold_elsewhere(false);
+        };
+        tokio::join!(start(&mut mac, &lock, ON), other_run);
+        assert_eq!(
+            mac.read_root(RootFile::Rekey).unwrap(),
+            Some(theirs.clone())
+        );
+        assert!(mac.calls.is_empty(), "{:?}", mac.calls);
+        assert_eq!(lock.events(), ["held", "take", "let go"]);
+        assert_eq!(mac.said, [waits.to_string(), decided_said()]);
+        // A `--revert` that finished while it held the lock.
+        let mut mac = converted_earlier().await;
+        let lock = lock_of(&mut mac);
+        lock.hold_elsewhere(true);
+        let mut reverted: Vec<(RootFile, Option<Vec<u8>>)> = mac
+            .root
+            .keys()
+            .filter(|f| **f != RootFile::Config)
+            .map(|f| (*f, None))
+            .collect();
+        reverted.push((RootFile::Config, Some(mac.root[&RootFile::Kept].clone())));
+        let elsewhere = mac.elsewhere.clone();
+        let revert = async {
+            tokio::time::sleep(Duration::from_secs(302)).await;
+            elsewhere.lock().unwrap().extend(reverted);
+            lock.hold_elsewhere(false);
+        };
+        tokio::join!(start(&mut mac, &lock, ON), revert);
+        assert!(mac.read_root(RootFile::Rekey).unwrap().is_none());
+        assert!(mac.calls.is_empty(), "{:?}", mac.calls);
+        assert_eq!(lock.events(), ["held", "take", "let go"]);
+        assert_eq!(mac.said, [waits]);
+        // A write that fails, then a later start.
+        let mut mac = converted_earlier().await;
+        let lock = lock_of(&mut mac);
+        mac.fail_writes_of = Some(RootFile::Rekey);
+        start(&mut mac, &lock, ON).await;
+        assert!(!mac.root.contains_key(&RootFile::Rekey));
+        assert_eq!(lock.events(), ["take", "let go"]);
+        assert_eq!(
+            mac.said,
+            [nothing_said(
+                "writing Rekey failed (the test said so); the next start looks again"
+            )]
+        );
+        mac.fail_writes_of = None;
+        mac.said.clear();
+        start(&mut mac, &lock, ON).await;
+        assert_eq!(rekey_labels(&mac), ["contoso", "fabrikam"]);
+    }
+
+    /// FR-155 P4 (M90) — what the start recorded is what root's daemon
+    /// carries: P3-2's own look before `contoso`'s next connect, with no live
+    /// work and a server that answers, asks once with the token root's file
+    /// holds, saves the next generation's and writes `done`; `fabrikam`'s
+    /// entry stays `pending`.
+    #[tokio::test(start_paused = true)]
+    async fn root_daemons_look_finishes_what_the_start_recorded() {
+        use crate::credential_rotation::{self as cr, testing};
+        let mut mac = converted_earlier().await;
+        let lock = lock_of(&mut mac);
+        start(&mut mac, &lock, ON).await;
+        let held = mac
+            .root_cfg()
+            .find_org("contoso")
+            .cloned()
+            .expect("root's file holds contoso");
+        let named = cr::Named {
+            label: held.label.clone(),
+            server_url: held.server_url.clone(),
+            tenant_id: held.tenant_id.clone(),
+            agent_id: held.agent_id.clone(),
+        };
+        let log = testing::Log::default();
+        let tokens = testing::Tokens::holding(vec![(named, held.agent_token.clone())], log.clone());
+        let server = testing::Server::new(testing::fresh(Some(1), "contoso-g1"), Vec::new(), log);
+        let slot = crate::token_slot::TokenSlot::new(held.agent_token.clone());
+        let mut carry = cr::Carry::new(cr::StatusCell::default());
+        let env = cr::Env {
+            records: &mut mac,
+            tokens: &tokens,
+            server: &server,
+            busy: crate::busy::Busy::IDLE,
+            now_unix: testing::NOW,
+            horizon: None,
+            settings: cr::Settings::default(),
+        };
+        cr::before_connect(&mut carry, "contoso", &slot, env).await;
+        let asked: Vec<String> = server.asked().into_iter().map(|(t, _)| t).collect();
+        assert_eq!(
+            asked,
+            std::slice::from_ref(&held.agent_token),
+            "one request, with root's file's token"
+        );
+        assert_eq!(rekey_states(&mac), ["done", "pending"]);
+        assert_eq!(
+            tokens
+                .token_of("contoso")
+                .map(|t| testing::name_of(&t))
+                .as_deref(),
+            Some("contoso-g1")
+        );
+        assert_eq!(carry.status.get(), Some(Credentials::Current));
+    }
+
+    /// FR-155 P4 (M91) — as a conversion records (M57), a moved label whose
+    /// token in root's file carries no generation this release reads gets no
+    /// entry, and a line says why; the other is recorded.
+    #[tokio::test(start_paused = true)]
+    async fn a_token_whose_generation_does_not_read_gets_no_entry_at_start() {
+        let mut mac = converted_earlier().await;
+        let mut roots = mac.root_cfg();
+        roots
+            .orgs
+            .iter_mut()
+            .find(|o| o.label == "fabrikam")
+            .expect("root's file holds fabrikam")
+            .agent_token = "dana-token-5".to_string();
+        mac.root.insert(RootFile::Config, toml_of(&roots));
+        let lock = lock_of(&mut mac);
+        start(&mut mac, &lock, ON).await;
+        assert_eq!(rekey_labels(&mac), ["contoso"]);
+        assert_eq!(
+            mac.said,
+            [
+                left_out_said(
+                    "fabrikam",
+                    "its token carries no generation this release reads"
+                ),
+                recorded_said("contoso", "/etc/roomler/one-row/501/config.toml holds it"),
+            ]
+        );
+    }
+
+    /// FR-155 P4 (M92) — with `ROOMLERD_CREDENTIAL_ROTATION=0` root's daemon
+    /// asks for no new credentials, so a start records none, as a conversion
+    /// writes no `rekey.json` then (M39): it opens no lock and says why. The
+    /// first start with it on records them.
+    #[tokio::test(start_paused = true)]
+    async fn with_the_rotation_switch_off_a_start_records_nothing() {
+        let mut mac = converted_earlier().await;
+        let lock = lock_of(&mut mac);
+        let rotation_off = existing::Switches {
+            existing: true,
+            rotation: false,
+        };
+        start(&mut mac, &lock, rotation_off).await;
+        assert!(!mac.root.contains_key(&RootFile::Rekey));
+        assert!(mac.calls.is_empty());
+        assert_eq!(lock.opens(), 0);
+        assert_eq!(
+            mac.said,
+            [nothing_said(
+                "ROOMLERD_CREDENTIAL_ROTATION is 0, so root's daemon asks for none; the first \
+                 start with it on records them"
+            )]
+        );
+        start(&mut mac, &lock, ON).await;
+        assert_eq!(rekey_labels(&mac), ["contoso", "fabrikam"]);
+    }
+
+    /// FR-155 P4 (M93) — never an entry for root's primary enrollment, nor
+    /// for one root's kept file held before the conversion, whichever rule
+    /// names it: casey's `third` that is root's own row (the same agent id),
+    /// and a `contoso` that root's primary is too. Each is left out with a
+    /// line; the other moved label is recorded.
+    #[tokio::test(start_paused = true)]
+    async fn never_an_entry_of_roots_primary_or_one_its_kept_file_held() {
+        let mut mac = converted_earlier().await;
+        let file = RootFile::Person {
+            uid: 501,
+            part: Part::Config,
+        };
+        let mut theirs =
+            crate::config::parse_text(std::str::from_utf8(&mac.root[&file]).unwrap(), "casey")
+                .unwrap();
+        theirs
+            .orgs
+            .iter_mut()
+            .find(|o| o.label == "third")
+            .expect("casey's kept config holds third")
+            .agent_id = "root-3".to_string();
+        mac.root.insert(file, toml_of(&theirs));
+        let lock = lock_of(&mut mac);
+        start(&mut mac, &lock, ON).await;
+        assert_eq!(rekey_labels(&mac), ["contoso", "fabrikam"]);
+        assert_eq!(
+            mac.said[0],
+            left_out_said("third", "root's kept file held it before the conversion")
+        );
+        let mut mac = converted_earlier().await;
+        let mut roots = mac.root_cfg();
+        let contoso = roots.find_org("contoso").cloned().unwrap();
+        roots.server_url = contoso.server_url.clone();
+        roots.tenant_id = contoso.tenant_id.clone();
+        roots.agent_id = contoso.agent_id.clone();
+        roots.agent_token = contoso.agent_token.clone();
+        mac.root.insert(RootFile::Config, toml_of(&roots));
+        let lock = lock_of(&mut mac);
+        start(&mut mac, &lock, ON).await;
+        assert_eq!(rekey_labels(&mac), ["fabrikam"]);
+        assert_eq!(
+            mac.said[0],
+            left_out_said("contoso", "its enrollment is root's primary enrollment")
+        );
+    }
+
+    /// FR-155 P4 (M94) — a `next.json` in a person's folder shows that a
+    /// `--revert` has begun (its step 2 writes it first and removes it last):
+    /// a start records nothing for a conversion being undone, opens no lock,
+    /// and says how the revert is finished.
+    #[tokio::test(start_paused = true)]
+    async fn a_revert_begun_records_nothing() {
+        let mut mac = converted_earlier().await;
+        mac.root.insert(RootFile::Next { uid: 503 }, b"{}".to_vec());
+        let lock = lock_of(&mut mac);
+        start(&mut mac, &lock, ON).await;
+        assert!(!mac.root.contains_key(&RootFile::Rekey));
+        assert!(mac.calls.is_empty());
+        assert_eq!(lock.opens(), 0);
+        assert_eq!(
+            mac.said,
+            [nothing_said(
+                "/etc/roomler/one-row/503/next.json is there: a `roomlerd one-row --revert` has \
+                 begun, and `sudo roomlerd one-row --revert` finishes it"
+            )]
+        );
+    }
+
+    /// FR-155 P4 — the undo's line where the run wrote `rekey.json`, as the
+    /// undo says it: where root's file goes back nothing asks for new
+    /// credentials, and where the Mac stays one row root's daemon records them
+    /// again once it has run the clean-run gate's seconds, read from the
+    /// constant P4's gate waits ([`existing::gate`]).
+    fn rekey_gone() -> String {
+        format!(
+            "/etc/roomler/one-row/rekey.json is gone: where /etc/roomler/config.toml goes back, \
+             root's daemon asks no new credentials for what this run moved; where the Mac stays \
+             one row, it records them again {} s after it starts on the one-row file",
+            crate::config::CLEAN_RUN_THRESHOLD_SECS
+        )
+    }
+
+    /// The line `mac`'s undo said about `rekey.json`, exactly as it said it.
+    fn undo_said_rekey_gone(mac: &Fake) -> String {
+        mac.said
+            .iter()
+            .find(|l| l.starts_with("/etc/roomler/one-row/rekey.json is gone"))
+            .cloned()
+            .unwrap_or_else(|| panic!("the undo says rekey.json is gone: {}", mac.said()))
+    }
+
+    /// FR-155 P4 (M95) — an undo whose root's file did not go back after the
+    /// restart (#4097) leaves the Mac one row, with every record but
+    /// `rekey.json`, and its line says root's daemon records them again: at
+    /// the gate, a start records each moved enrollment by a person's kept
+    /// config (rule 1), `pending`, from the generation root's file holds.
+    #[tokio::test(start_paused = true)]
+    async fn an_undo_that_leaves_the_mac_one_row_is_recorded_again_at_the_gate() {
+        let mut mac = rekey_mac();
+        mac.daemon = no_grant_daemon;
+        mac.fail_writes_of = Some(RootFile::Config);
+        let undone = convert_locked(&mut mac).await;
+        assert!(undone.is_err(), "the verify fails: {undone:?}");
+        assert_eq!(undo_said_rekey_gone(&mac), rekey_gone(), "the undo's line");
+        assert!(
+            mac.said()
+                .contains("did not go back after the restart, so the Mac stays converted"),
+            "{}",
+            mac.said()
+        );
+        assert!(
+            mac.root_cfg().macos_one_row,
+            "root's file is the converted one"
+        );
+        assert!(!mac.root.contains_key(&RootFile::Rekey));
+        mac.calls.clear();
+        mac.said.clear();
+        let lock = lock_of(&mut mac);
+        start(&mut mac, &lock, ON).await;
+        let entries: Vec<(String, u32, RekeyState, bool)> = rekey_record_of(&mac)
+            .entries
+            .into_iter()
+            .map(|e| (e.label, e.from_gen, e.state, e.rotation_key.is_none()))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("contoso".to_string(), 0, RekeyState::Pending, true),
+                ("fabrikam".to_string(), 2, RekeyState::Pending, true),
+            ]
+        );
+        assert_eq!(
+            mac.said,
+            [
+                recorded_said("contoso", "/etc/roomler/one-row/501/config.toml holds it"),
+                recorded_said("fabrikam", "/etc/roomler/one-row/503/config.toml holds it"),
+            ]
+        );
+    }
+
+    /// FR-155 P4 (M96) — an undo that puts root's file back while a person's
+    /// files do not go back (#4097: dana's records stay, and root's kept file
+    /// with them) says the same line, and nothing asks for new credentials for
+    /// what the run moved: root's file holds root's own enrollments again, so
+    /// at the gate root's records name none of its `[[orgs]]` entries as
+    /// moved, nothing is recorded, and no lock is opened.
+    #[tokio::test(start_paused = true)]
+    async fn an_undo_that_puts_roots_file_back_leaves_nothing_to_record_at_the_gate() {
+        let mut mac = rekey_mac();
+        mac.daemon = no_grant_daemon;
+        mac.scripts.insert((503, "put-back"), Script::Exit(4));
+        let undone = convert_locked(&mut mac).await;
+        assert!(undone.is_err(), "the verify fails: {undone:?}");
+        assert_eq!(undo_said_rekey_gone(&mac), rekey_gone(), "the undo's line");
+        assert_eq!(
+            mac.root[&RootFile::Config],
+            mac.root[&RootFile::Kept],
+            "root's file is back"
+        );
+        assert!(
+            mac.root.contains_key(&RootFile::Person {
+                uid: 503,
+                part: Part::Config,
+            }),
+            "dana's records stay"
+        );
+        assert!(!mac.root.contains_key(&RootFile::Rekey));
+        mac.calls.clear();
+        mac.said.clear();
+        let lock = lock_of(&mut mac);
+        start(&mut mac, &lock, ON).await;
+        assert!(!mac.root.contains_key(&RootFile::Rekey));
+        assert!(mac.calls.is_empty(), "{:?}", mac.calls);
+        assert_eq!(lock.opens(), 0);
+        assert_eq!(
+            mac.said,
+            [nothing_said(
+                "root's records name none of root's `[[orgs]]` entries as moved"
+            )]
         );
     }
 }

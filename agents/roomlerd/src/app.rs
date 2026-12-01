@@ -5515,10 +5515,16 @@ async fn run_cmd(
         shutdown_rx.clone(),
     ));
     // #4379 — beside it, the root daemon's sweep of people's `.prev` after a
-    // conversion to one row; never in a worker. Aborted below as well.
+    // conversion to one row; never in a worker. Aborted below as well. FR-155
+    // P4 — before that sweep, past its gate, the start's `rekey.json` for a Mac
+    // converted by an earlier release, under the re-key's switch read above.
     #[cfg(target_os = "macos")]
-    let one_row_sweep_task = (euid_is_root() && !supervised)
-        .then(|| tokio::spawn(roomlerd::one_row::sweep_at_start(shutdown_rx.clone())));
+    let one_row_sweep_task = (euid_is_root() && !supervised).then(|| {
+        tokio::spawn(roomlerd::one_row::sweep_at_start(
+            shutdown_rx.clone(),
+            rekey_settings.enabled,
+        ))
+    });
 
     // FR-43 P2a — the WORKER half. Inert unless `--supervised` says the root
     // daemon started us and put an attach secret on our stdin, so a

@@ -5,11 +5,13 @@
 starts), P1e-2 merged (#4568, the regional relays), P1f (the switch on, D5) after it, P2 merged (#4618), ahead of
 P1f, P2b merged (#4655), P3 in four PRs: P3-1 merged (#4660: `rekey.json`'s reader and the one-row lock), P3-2
 merged (#4691: root's daemon carries the re-key), P3-3 merged (#4708: a key order waits for live work on an entry
-whose overlay is off) and P3-4 merged (#4724: the conversion writes `rekey.json` and says what is true); and P3b in
-review (#4735: root's daemon and root's verbs write root's file under the one-row lock, and a verb that takes a
-label `rekey.json` names closes its entry).
+whose overlay is off) and P3-4 merged (#4724: the conversion writes `rekey.json` and says what is true); P3b merged
+(#4735: root's daemon and root's verbs write root's file under the one-row lock, and a verb that takes a label
+`rekey.json` names closes its entry); and P4 in review (#4744: a Mac converted by an earlier release gets its
+`rekey.json` at root's daemon's start).
 D1–D3, D5 and D6 were decided on 2026-11-25, with two requirements added (Q1, Q2), and P3's split and the rules of
-its PRs on 2026-11-29; D4 is open, for P4.
+its PRs on 2026-11-29, and P4's rules on 2026-11-30; D4 is open: the operator's count of the Macs P4 cannot name
+decides it.
 **Builds on:** [FR-43](FR-43-macos-single-enrollment.md) P3c (`sudo roomlerd one-row`),
 [FR-147](FR-147-root-out-of-homes-macos.md) (root's records, the person's child),
 [FR-103](FR-103-device-credentials-renew-themselves.md) (the token generation),
@@ -409,7 +411,7 @@ of them in the other order. It never waits for the one-row lock while it holds t
 `--revert` and the daemon never wait on each other in a circle, however long a hold lasts. One gate a run decides it
 (`agents/roomlerd/src/one_row/write.rs:94-125`, made at `agents/roomlerd/src/app.rs:4228-4236`): the lock is tried
 for root's daemon on a Mac, never for a GUI worker it starts, with `ROOMLERD_ONE_ROW_WRITE_LOCK` not `0`, the switch
-read once as the gate is made. A take gives a permit (`agents/roomlerd/src/one_row.rs:177`) that only a writer's
+read once as the gate is made. A take gives a permit (`agents/roomlerd/src/one_row.rs:187`) that only a writer's
 entry point takes; the writer hands it to its save and never takes again, since `flock` belongs to an open file
 description and a second take in the same process is refused like another run's (M42). The re-key's look hands its
 save of the rotated token the look's own permit. Any failure to open the lock file, as opposed to finding it held,
@@ -419,7 +421,7 @@ fails open: the run's writes take the config write lock alone, with one warning 
 From P3b, three kinds of work take the lock: a `roomlerd one-row` run or its `--revert`, a root `roomlerd` verb
 (below), and a write of root's daemon. Each refusal for the lock names all three in these words, and says that nothing
 has changed and to run it again once the lock is free: a conversion's or a `--revert`'s
-(`agents/roomlerd/src/one_row.rs:2415-2420`), a root verb's (`agents/roomlerd/src/one_row/root_verb.rs:112-117`) and a
+(`agents/roomlerd/src/one_row.rs:2429-2434`), a root verb's (`agents/roomlerd/src/one_row/root_verb.rs:112-117`) and a
 local change's (`agents/roomlerd/src/one_row/write.rs:258-265`), which first says what did not happen. The start's
 line for its SSH host key names the first two, since the daemon's own writes begin after it
 (`agents/roomlerd/src/one_row/write/start.rs:99-102`).
@@ -438,9 +440,9 @@ them (M41 lists each site).
 | a join (`agents/roomlerd/src/org_join.rs:127-171`) | waits for the lock before its exchange, trying every second for 5 min at most, then is refused with its token unused; on a Mac, with the gate on, the exchange is bounded at 30 s, since it runs inside the hold |
 | the start's saves: the migration, the minted keys, the ports, the run marks (`agents/roomlerd/src/app.rs:4262-4426`, `agents/roomlerd/src/one_row/write/start.rs:58-104`) | nothing is written, and the daemon connects. Its settle tries every 5 s and, once the lock is free, writes the start's config where the file is as the start loaded it, and otherwise each change again on the file as it is, a key or a port only where the file has none (`agents/roomlerd/src/one_row/write/start.rs:200-286`). A minted SSH host key is not saved, so it serves nothing that run. A file that does not load is not restored: the start runs on the previous good file's values (`agents/roomlerd/src/app/config_at_start.rs:129-150`) |
 | the crash bookkeeping (`agents/roomlerd/src/app.rs:4544-4594`, `agents/roomlerd/src/one_row/write/start.rs:159-176`) | a run that did not mark itself clean reads as ended by its host (`EndedByItsHost`): no crash is counted and no rollback runs at that start, since each process that holds the lock across a daemon start restarts the daemon (the conversion, `--revert`) or holds it for seconds (a root verb). A real crash during a hold goes uncounted, and a crash loop is counted again from the first start that finds the lock free. A start that finds the lock free and rolls back after repeated crashes keeps the run's permit through the rollback's download, so a conversion, a root verb or a local change made then is refused, each with its own line |
-| the clean-run promotion (`agents/roomlerd/src/app.rs:5935-5980`) | after the start's settle has ended, tried every 5 s until saved |
+| the clean-run promotion (`agents/roomlerd/src/app.rs:5941-5986`) | after the start's settle has ended, tried every 5 s until saved |
 | a local change: the device's name, `ConfigSet`, the external-access password's set and clear, each route verb (`agents/roomlerd/src/localapi_state.rs:879-890`, `agents/roomlerd/src/tunnel/route_reconciler.rs:1007-1016`) | waits 10 s, then is refused with a line that says what did not happen, names the lock and the three kinds of work that take it, and says that nothing has changed and that it can be run again once the lock is free (`agents/roomlerd/src/one_row/write.rs:258-265`). A route verb takes the lock before its change in memory, and a removal or an enable whose save fails is undone there, as an add and a replace are |
-| the stop's mark and a deliberate end's (`agents/roomlerd/src/app.rs:6157-6171`, `agents/roomlerd/src/run_end.rs:211-241`) | waited for within the end's 2 s budget, then left out with a line, and the stop reads the file without writing it. The next start reads that run as ended by its host while the lock is still held, and counts it once the lock is free |
+| the stop's mark and a deliberate end's (`agents/roomlerd/src/app.rs:6163-6177`, `agents/roomlerd/src/run_end.rs:211-241`) | waited for within the end's 2 s budget, then left out with a line, and the stop reads the file without writing it. The next start reads that run as ended by its host while the lock is still held, and counts it once the lock is free |
 
 No wait holds up the daemon's stop, and none ends a connection or a session: the start's settle and the clean-run
 promotion end with the stop, a loop's retries end with its loop, and a join or a local change waits in a task of its
@@ -479,7 +481,7 @@ write that takes no enrollment reads no `rekey.json`; an absent one is not made,
 only a write that takes an enrollment. Since a stop between the two writes can leave a `requested` entry whose
 enrollment root's file holds nowhere, which nothing can finish, `--revert` waits only for a `requested` entry whose
 enrollment root's file still holds, under any label or as the primary, and for every one when root's file cannot be
-read (`agents/roomlerd/src/one_row.rs:4820-4845`). So an `org rm` of an org whose re-key is in flight, and whose
+read (`agents/roomlerd/src/one_row.rs:4839-4864`). So an `org rm` of an org whose re-key is in flight, and whose
 server no longer answers, lets a revert run.
 
 A pushed join that refreshes a label to another row is not a root verb: it is left to the look, whose step 1.1 writes
@@ -670,7 +672,9 @@ recorded label's moved line, ``    then new credentials: root's daemon asks its 
 The undo removes `rekey.json` first, before root's file goes back, where the run wrote it (`undo` `:2988-3004`),
 so every road out of the undo leaves none, its early ends included. The run holds the lock through its undo, so
 each entry is still `pending` as written, with no key. A removal that fails is one of the undo's problems, with the
-path. Where the Mac then stays one row, its moved enrollments keep the credentials they had.
+path. Where the Mac then stays one row, P4 records its moved enrollments again once root's daemon has run
+`CLEAN_RUN_THRESHOLD_SECS` on the one-row file, and `--revert` splices root's current credentials into each
+person's half (P2).
 
 **The row keeps a working credential at every step:**
 
@@ -857,23 +861,75 @@ order in which root writes the records of a splice it makes. Back-out: the PR re
 
 ### Macs converted by an earlier release (P4)
 
-At the root daemon's start, after `CLEAN_RUN_THRESHOLD_SECS` as `sweep_at_start` waits (`one_row.rs:3711-3731`), on
-a converted Mac (`converted_root`, `:1473`) that has **no** `rekey.json`, the daemon records a `pending` entry for
-each moved enrollment that root's own records identify, by the first rule that applies:
+**Root's daemon gives such a Mac its `rekey.json` at its start (P4; as built 2026-12-01, #4744).** In the task
+of #4379's sweep and before it, once the daemon has run `CLEAN_RUN_THRESHOLD_SECS` (300 s, `sweep_at_start`,
+`agents/roomlerd/src/one_row.rs:5304-5338`), a Mac whose root records show a conversion (`converted_root`,
+`:1986-1999`: root's kept file, `root.json` or a uid folder) and that has **no** `rekey.json` gets one
+(`existing::at_start`, `agents/roomlerd/src/one_row/existing.rs:67-96`): a `pending` entry with no rotation key for
+each moved enrollment that root's records name, by the first rule whose record is there (`named_moved`, `:231-259`):
 
-1. the identities in each person's kept config (`/etc/roomler/one-row/<uid>/config.toml`) that root's current
-   `[[orgs]]` holds;
-2. root's `[[orgs]]` entries that root's kept file does not hold;
-3. every `[[orgs]]` entry.
+1. a person's kept config (`/etc/roomler/one-row/<uid>/config.toml`) is there: each of root's `[[orgs]]` entries
+   whose enrollment one of them holds, as its primary or in its `[[orgs]]` (the server's host, the tenant and the
+   agent id, `same_enrollment`);
+2. no person's kept config, and root's kept file is there: each of root's `[[orgs]]` entries that root's kept file
+   does not hold, by the server and tenant as the conversion tells it (`held_by`) or by the same enrollment. Root's
+   records cannot tell an entry enrolled later from a moved one, and its re-key is one rotation more, with a
+   working credential at every step;
+3. neither is there: nothing is recorded, and one line says why. Such a Mac is D4's.
 
-Never root's primary: a conversion always moves into `[[orgs]]` (`moved_primary`, `:530-547`). From there, P3's
-path takes over. A `rekey.json` that exists, in any state, means the decision was made, so this runs once. It is a
-start hook rather than a verb because a verb holds only where someone runs it, and the clean-run gate keeps it off a
-daemon that is crash-looping.
+Each check below only removes entries (`look`, `existing.rs:115-188`), and each named entry it leaves out gets a line:
 
-**The kill switch** `ROOMLERD_ONE_ROW_REKEY_EXISTING=0`: nothing is recorded at start.
+- never an entry that is root's primary enrollment, by its server and tenant or by the same enrollment: its re-key
+  would retire the token root's primary holds for the same row;
+- never one that root's kept file held before the conversion, which a conversion never moves;
+- as a conversion records (P3-4), an enrollment whose token's generation does not read gets no entry, and the
+  entry's `from_gen` is the generation of the token root's file holds at that start;
+- nothing while a `--revert` has begun (a `next.json` in a uid folder, `read_kept`, `existing.rs:200-224`);
+- the first rule whose record is there decides, and a later rule is not read.
 
-A Mac whose root records are all gone does not read as converted (`converted_root` is false): D4.
+A `rekey.json` that is there, in any state or form, means the decision was made, so this runs once: every later start
+finds it and records nothing, whatever its entries' states. A file it cannot read, a read that fails or a file that
+does not parse records nothing, and the line names it; the next start looks again. With
+`ROOMLERD_CREDENTIAL_ROTATION=0`, as root's daemon's loops read it once at its start (`app.rs:4836`, passed at
+`:5525`), nothing is recorded, and the first start with it on records. That covers a conversion run while it was 0,
+which wrote no `rekey.json`.
+
+The record is written under the one-row lock, taken through P3b's seam (`write::Lock`, `OneRowFlock`; `take`,
+`existing.rs:312-337`), never through its `Gate` or its switch. While another run holds the lock, the start says so
+once and tries again every 5 s; a lock file it cannot use records nothing, with a line, as root's daemon's looks stop
+on it too. With the lock held, root's tree is read again, and the write is create-only (`Host::write_root`, which
+never goes over a name that is there): a conversion that wrote `rekey.json`, or a `--revert` that ended, while the
+start waited leaves nothing to record. A stop of the daemon ends the start at any await, and its one write has none.
+From there P3's path takes over: each loop finds its `pending` entry at its next look, within its idle poll (60 s),
+and asks once no live work holds it (Q1).
+
+| Root's tree at the gate | What the start records |
+|---|---|
+| no record of a conversion | nothing, and it says nothing |
+| `rekey.json`, in any state or form | nothing: the decision was made |
+| a person's kept config | rule 1 |
+| root's kept file, and no person's kept config | rule 2 |
+| neither | nothing (rule 3): D4 |
+| a `next.json`, a file it cannot read, a lock file it cannot use, or `ROOMLERD_CREDENTIAL_ROTATION=0` | nothing; one line says why, and the next start looks again |
+
+The lines go to `/var/log/roomler/one-row.log`, which is opened at the first: one per entry recorded,
+`` `<label>`: new credentials pending, recorded in /etc/roomler/one-row/rekey.json at root's daemon's start, as
+root's records name it moved: <why> ``, one per named entry left out, and one when nothing is recorded, with why.
+
+An undo removes the `rekey.json` its run wrote (P3-4). Where the undo leaves the Mac one row, the start records its
+moved enrollments at the gate of root's daemon's start on the one-row file (M95); where root's file goes back,
+root's records name none of root's `[[orgs]]` entries, and nothing is recorded (M96).
+
+It is a start hook rather than a verb because a verb holds only where someone runs it, and the clean-run gate keeps
+it off a daemon that is crash-looping. It runs before the sweep, one after the other so their lines do not mix: it
+reads only root's own tree and asks the account database nothing, so a sweep that waits for that database never
+holds it up.
+
+**The kill switch** `ROOMLERD_ONE_ROW_REKEY_EXISTING=0`, read once at root's daemon's start: nothing is read,
+recorded or said, and the daemon's log says once that it is 0.
+
+A Mac whose root records are all gone does not read as converted (`converted_root` is false). One whose records hold
+neither root's kept file nor a person's kept config records nothing (rule 3). Both are D4.
 
 ### Kill switches
 
@@ -881,9 +937,9 @@ A Mac whose root records are all gone does not read as converted (`converted_roo
 |---|---|---|
 | P1 | `rc.agent_token_rotation` (`ROOMLER__RC__AGENT_TOKEN_ROTATION`); the route also answers 404 while `rc.token_generation_check` is off | 404 for a first call: devices keep their credentials, keep working, show `rekey_pending` and look again after 12 h; a replay is answered. Nothing of P1c runs: no read at the registration, no check. Nothing of P1d's DERP half runs: no read at a DERP registration, no DERP check, and last-writer-wins as before; with no commit, the hook never runs. Nothing of P1e runs: no work starts, and a replay is answered at once, as before; no floor is stored or pushed, so no regional relay holds a live set, and a re-registration there is last-writer-wins, as before (a floor a relay already holds lasts to its `until`). Off by default until P1f; from then on the fleet-wide switch (D5) |
 | P2 | `ROOMLERD_ONE_ROW_SPLICE=0` | a revert refuses a person whose credentials differ, and never puts the kept ones back (fails closed) |
-| P3 | `ROOMLERD_CREDENTIAL_ROTATION=0`, read once at root's daemon's start | no first request; the entries stay recorded and visible (`Status` reads `rekey_pending`), and a `requested` one is asked again with its key; a key order runs at once; a conversion writes no `rekey.json`. `--revert`'s `moot` write reads no switch |
+| P3 | `ROOMLERD_CREDENTIAL_ROTATION=0`, read once at root's daemon's start | no first request; the entries stay recorded and visible (`Status` reads `rekey_pending`), and a `requested` one is asked again with its key; a key order runs at once; a conversion writes no `rekey.json`; a start records none (P4); the first start with it on records what a conversion made while it was 0 moved. `--revert`'s `moot` write reads no switch |
 | P3b | `ROOMLERD_ONE_ROW_WRITE_LOCK=0`, read once at root's daemon's start and once a root verb | root's daemon writes its config under its own write lock alone, as before P3b, and a root verb takes no lock and marks nothing in `rekey.json`; a read of the config still writes nothing |
-| P4 | `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` | nothing recorded at start |
+| P4 | `ROOMLERD_ONE_ROW_REKEY_EXISTING=0`, read once at root's daemon's start | nothing is read, recorded or said at start; the daemon's log says once that it is 0 |
 
 ### Tests
 
@@ -971,6 +1027,9 @@ tests" (`:568-577`, `-p roomler-node-core`). One cell takes a Mac's real `flock`
 `on_a_mac_a_take_holds_the_lock_until_its_permit_drops`. M81's four cells make files and a link in a temp folder
 and are `cfg(unix)`: they run on Linux and macOS, and not on Windows.
 
+P4's cells are in `one_row::`'s tests and run in all three lanes: on macOS in the step whose filter already lists
+`one_row::`, and in the full `--lib` steps on Linux and Windows.
+
 M1 to M5, and M4's part in the child, fail at P2's cells, before its change, by their assertions in all three lanes
 (run [46181048983](https://github.com/gjovanov/roomler-ai/actions/runs/46181048983): Linux
 [job 141100519778](https://github.com/gjovanov/roomler-ai/actions/runs/46181048983/job/141100519778), macOS
@@ -1031,6 +1090,19 @@ their gate takes nothing. The daemon's cells run its writers against a stand-in 
 can be held by another run or be unusable (`one_row::write::testing`), on tokio's paused clock where a wait is timed;
 the root verbs' cells run a verb's one write with a stand-in `rekey.json`.
 
+M20, M21 and M84 to M96 fail at P4's cells, before its change, by their assertions in all three lanes (run
+[46580093202](https://github.com/gjovanov/roomler-ai/actions/runs/46580093202): Linux
+[job 142412182400](https://github.com/gjovanov/roomler-ai/actions/runs/46580093202/job/142412182400), macOS
+[job 142412182320](https://github.com/gjovanov/roomler-ai/actions/runs/46580093202/job/142412182320), Windows
+[job 142412182325](https://github.com/gjovanov/roomler-ai/actions/runs/46580093202/job/142412182325)). The cells bring
+`one_row::existing` with a start that records nothing, so they compile before the change. They run the start on the
+stand-in Mac of `one_row.rs`'s tests, with the lock's stand-in (`one_row::write::testing`) and on tokio's paused
+clock; the stand-in Mac counts its reads, can fail a read or the listing of the uid folders, and can change root's
+tree as another run would while that run holds the lock. M90 runs P3-2's own look
+(`credential_rotation::before_connect`) on the record the start wrote, with `credential_rotation::testing`'s stand-in
+server. M95 and M96 run the conversion as the command does, the one-row lock included (`convert_main`), up to its
+undo, then the start.
+
 | # | Cell | Phase | Asserts |
 |---|---|---|---|
 | M1 | `splice_gives_the_restored_half_roots_current_credentials` | P2 | a primary and two `[[orgs]]` entries, one of them not root's (left alone); every other field byte-identical |
@@ -1052,8 +1124,8 @@ the root verbs' cells run a verb's one write with a stand-in `rekey.json`.
 | M17 | `a_renewed_token_of_the_same_generation_leaves_the_rekey_pending` | P3-2 | root's file holds a renewed token at `from_gen`: the entry stays `pending`. A token above `from_gen`: `done`. A renewal saved between the request and the save does not keep the new generation's token out of the file |
 | M18 | `a_rekey_waits_while_the_entry_holds_a_session` | P3-2, P3-3 | live work on the entry as FR-156 counts it (a remote-control session, an SSH connection, a tunnel flow, an exec run or a transfer): no planned reconnect and no request. A natural reconnect with a session kept connects with the current token. With none, the re-key runs. A `requested` entry with live work asks again only after its token is refused. A key order that finds live work is carried out, while the entry's overlay is off, when that work ends; with the overlay on, at once (P3-3, `signaling::key_order_tests::`: with the overlay off, each of the five kinds keeps the order, nothing sent and nothing saved, and with none left it is carried out). The two cells read the same five kinds (`credential_rotation::testing::each_kind_of_live_work`) |
 | M19 | `a_revert_waits_for_a_rekey_in_flight` | P3-1 | an entry `requested`, alone or beside a `done` one: the revert writes nothing, names that label and no other with `roomler status`, and exits with an error. `pending`, `done`, `refused` or `moot`: the revert runs, and `rekey.json` goes with root's records |
-| M20 | `a_mac_converted_earlier_records_its_moved_enrollments_once` | P4 | records exist and `rekey.json` does not: after the clean-run gate, `pending` entries for the moved labels by each identification rule, never the primary. A second start changes nothing |
-| M21 | `the_existing_mac_switch_off_records_nothing` | P4 | the switch off: no `rekey.json` |
+| M20 | `a_mac_converted_earlier_records_its_moved_enrollments_once` | P4 | records exist and `rekey.json` does not: at the clean-run gate, one `pending` entry for each moved label, with no rotation key, from the generation root's file holds, by rule 1 (a person's kept config) and by rule 2 (root's kept file alone; rule 3 records nothing, M87), never root's primary nor an `[[orgs]]` entry of root's own; one write, under the one-row lock; one line per label. A second start changes nothing, and neither does one after the entries are `done` or `moot` |
+| M21 | `the_existing_mac_switch_off_records_nothing` | P4 | `ROOMLERD_ONE_ROW_REKEY_EXISTING=0`: nothing is read, no lock is opened, nothing is said or waited for, and no `rekey.json`; with the switch on, the same Mac records |
 | M22 | `a_revert_stopped_at_any_point_of_its_step_2_is_finished_by_a_run_again` | P2b | two people whose moved enrollments root renewed; a stop, then an error, at each effect of the run in turn, up to the first give-back: the plan read after it removes no folder of theirs and its `--dry-run` writes nothing, and the run again gives each person root's current credentials and the rest of their config as kept, and leaves every file as a run that never stopped leaves it |
 | M23 | `a_run_again_before_roots_kept_file_goes_back_gives_the_credentials_root_holds_then` | P2b | a stop at each effect up to root's kept file, then a newer credential in root's file: the run again gives the newer one |
 | M24 | `the_line_of_a_step_2_that_does_not_finish_says_what_is_left` | P2b | an error at each effect of step 2, in a first run and in a run again after a stop at each effect of the first, and a `refresh-legacy` that refuses, fails after it wrote, or does not start: the line says where root holds the person's config, that root's file and the `config.toml` in each person's home are as they were, and what a run again does; never "nothing more has changed" |
@@ -1116,6 +1188,19 @@ the root verbs' cells run a verb's one write with a stand-in `rekey.json`.
 | M81 | `a_path_through_a_linked_folder_names_roots_file`, `a_path_through_dot_dot_names_roots_file` and `roots_file_not_made_yet_is_named_through_a_linked_folder`, with `another_file_in_roots_folder_does_not_name_it` | P3b | in a temp folder laid out as a Mac's (`etc` a link to `private/etc`, root's file spelled through the link): root's file spelled through the folder the link leads to, or through `..`, names it, and so does `config.toml` in that folder before the file is made; another file in root's folder does not, however it is spelled. `cfg(unix)`: Linux and macOS |
 | M82 | `a_run_refused_for_the_lock_names_every_kind_of_run_that_takes_it`, `a_verb_refused_for_the_lock_names_every_kind_of_run_that_takes_it` and `a_local_change_refused_for_the_lock_names_every_kind_of_run_that_takes_it` | P3b | a conversion and a `--revert`, a root verb, and a local change (the external-access password's clear), each refused for the lock: the line names the lock and the three kinds of work that take it, says that nothing has changed, and to run it again once the lock is free; the local change's line starts with what did not happen |
 | M83 | `under_enroll_a_refused_write_says_its_token_is_used` | P3b | a write refused because it would keep a `requested` entry's enrollment on the device: under `enroll` and `re-enroll` the line names the label, says that nothing has changed on this device and that the token is used, so the next run needs a new one; under `org` and `adopt-enrollment` it names no token |
+| M84 | `a_stop_before_the_clean_run_gate_records_nothing` | P4 | a stop at 299 s: nothing read, taken, said or recorded; a start that runs records at 300 s |
+| M85 | `a_rekey_record_in_any_form_is_left_as_it_is` | P4 | a `rekey.json` in each state, with no entry, of a later format, not JSON, or empty: left byte for byte, no lock taken, one line; one that cannot be read gives nothing and a line naming it |
+| M86 | `the_first_rule_whose_record_is_there_decides` | P4 | an entry enrolled after the conversion is not named under rule 1 and is named under rule 2; under rule 1 with the moved entries gone, nothing is recorded |
+| M87 | `with_neither_kept_file_a_start_records_nothing_and_says_why` | P4 | rule 3: root's records with neither root's kept file nor a person's kept config record nothing, and the line says why |
+| M88 | `a_record_a_start_cannot_read_records_nothing_and_says_which` | P4 | root's file, root's kept file, a person's kept config, a `next.json` or the uid listing that cannot be read, and a file that does not parse: nothing recorded, no lock opened, one line naming the file, and the next start looks again |
+| M89 | `the_record_is_written_under_the_one_row_lock_and_decided_again_once_taken` | P4 | held by another run, the start says so once and tries every 5 s, takes the lock once it is free, writes and lets go; a stop while it is held leaves root's tree as it was; a lock file it cannot use records nothing, with a line; a `rekey.json` another run wrote, or a `--revert` that ended, while it waited leaves nothing to record; a write that fails records nothing, with a line, and a later start records |
+| M90 | `root_daemons_look_finishes_what_the_start_recorded` | P4 | P3-2's own look on the start's record, with no live work and a server that answers: one request with the token root's file holds, the next generation saved, the entry `done`; the other entry stays `pending` |
+| M91 | `a_token_whose_generation_does_not_read_gets_no_entry_at_start` | P4 | a moved entry whose token carries no generation this release reads gets no entry, with a line; the other is recorded |
+| M92 | `with_the_rotation_switch_off_a_start_records_nothing` | P4 | `ROOMLERD_CREDENTIAL_ROTATION=0`: nothing recorded, with a line; the next start with it on records |
+| M93 | `never_an_entry_of_roots_primary_or_one_its_kept_file_held` | P4 | a named entry that is root's primary enrollment, or that root's kept file held, gets no entry, each with its line |
+| M94 | `a_revert_begun_records_nothing` | P4 | a `next.json` in a uid folder: nothing recorded, and the line says to finish the `--revert` |
+| M95 | `an_undo_that_leaves_the_mac_one_row_is_recorded_again_at_the_gate` | P4 | an undo whose root's file did not go back after the conversion's restart leaves the Mac one row with no `rekey.json`, and its line, exactly as the undo says it with the gate's seconds from `CLEAN_RUN_THRESHOLD_SECS`, says the start records again; at the gate each moved enrollment is recorded by rule 1 |
+| M96 | `an_undo_that_puts_roots_file_back_leaves_nothing_to_record_at_the_gate` | P4 | an undo that puts root's file back while a person's records stay says the same line, exactly; at the gate nothing is recorded, no lock is opened, and the line says root's records name none of root's `[[orgs]]` entries |
 
 ### Lab cells
 
@@ -1134,7 +1219,7 @@ ledger's key digests.
 | F2 | after F1, the lab operator turns the moved org's overlay on | the same node id and address; the ledger holds the digest of the key the kept record names, with the reason `rotate`; a peer pings the address |
 | F3 | the server unreachable from the guest right after the verify (a firewall rule on the guest), then reachable again | the row online throughout; `Status` reads `rekey_pending`, then `current`; the generation moves only after the server is back; the conversion's line after the wait, for each moved label: the pending one |
 | F4 | `sudo roomlerd one-row --revert` after F1 | the person's half online on the same row; the restored token against root's token before the revert: `equal`, against the kept record: `different`; the revert changes no generation |
-| F5 | a guest converted by the release before P4, then updated to the candidate | after the clean-run threshold, the generation +1 for each moved row, and root's token against the kept record `different`; a second restart leaves the generation as it is |
+| F5 | a guest converted by 0.4.241, a release before P3-4, or by a later release with `ROOMLERD_CREDENTIAL_ROTATION=0`, removed at the update; then updated to the candidate; then root's daemon started again | after the clean-run threshold, `/var/log/roomler/one-row.log` holds one recorded line per moved label, and `Status` reads `rekey_pending` for each (read before P1f); once P1f is on, the generation +1 for each moved row, and root's token against the kept record `different`. The second start, past the gate, says that `rekey.json` is there, records nothing, and moves no generation |
 | F6 | F1 with `ROOMLERD_CREDENTIAL_ROTATION=0` in root's daemon's environment; then the variable removed and the daemon restarted | with it: the conversion reports pending, the row is online, the generation unchanged. Without it: +1 at the restart |
 | F7 | a conversion where one of the person's orgs is already root's (the "retired" fate), beside a moved one | root's own row in that org keeps its generation; the moved row's is +1 |
 | F8 | F5, with a remote-control session and an SSH connection on a moved row opened within the clean-run threshold and held past it | `Status` reads `rekey_pending` while either is live, neither is cut, and the re-key completes after both end |
@@ -1194,8 +1279,8 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
 | P3-2 | Device: root's daemon carries the re-key in each moved enrollment's loop (Q1): the `gen` claim, the rotate request, the save that compares generations, `Status`'s `credentials`. A first request only while the token is not due for renewal; an entry back to `pending` only when no request with its key can have committed; no first request once a revert has begun. Before any agent rotates, a daemon's first connection at its new generation holds a ticket of that generation (#4569) | `ROOMLERD_CREDENTIAL_ROTATION=0` | MERGED (#4691) |
 | P3-3 | Device: a key order that finds live work on an entry whose overlay is off is carried out when that work ends; with the overlay on, at once. The loop keeps the order's id, the connection's look carries it out, a second order replaces it, and an order carried out and delivered again is answered again. Live work counts the sessions the loop's table holds, in P3-2's two steps too (M16, M18's P3-3 part, M43 to M49) | `ROOMLERD_CREDENTIAL_ROTATION=0`: a key order runs at once | MERGED (#4708) |
 | P3-4 | Device: the conversion writes `rekey.json` before root's file, one `pending` entry per moved label whose token's generation reads; holds the lock to its report, waits 90 s at most (D6) and names what is true after the wait, label by label; the undo removes `rekey.json` first; root's daemon looks again after the renewal's interval (12 h), not the retry period, once a first request is answered 404 (step 1.7); the release notes' line on `--revert` | `ROOMLERD_CREDENTIAL_ROTATION=0`: a conversion writes no `rekey.json` | MERGED (#4724) |
-| P3b | Device: every write root's daemon makes to its config takes the one-row lock first, then its config write lock (D2). While another run holds it: a key order or a pushed setting waits and is carried out once it is free; a renewal's save, the start's saves and the clean-run promotion are tried again every 5 s; a join waits 5 min at most before it uses its token; a local change waits 10 s, then is refused with nothing changed, and each refusal for the lock names the three kinds of work that take it; a stop's mark waits within its 2 s budget, then is left out, and a start that finds the lock held counts no crash. A read of the config writes nothing. The root verbs (`enroll`, `adopt-enrollment`, `re-enroll`, `org`) on root's file, by any path that names it, take the lock as a conversion does; a verb's write that takes the label a `rekey.json` entry names marks that entry `moot` in the same write path, under the lock, or is refused with nothing changed on the device while that entry is `requested` and the write keeps its enrollment there, which under `enroll` and `re-enroll` says the token is used; `--revert` waits only for a `requested` entry whose enrollment root's file still holds | `ROOMLERD_ONE_ROW_WRITE_LOCK=0`: every write takes the config write lock alone, as before P3b, and a root verb marks nothing; back-out, the PR reverted | in review (#4735) |
-| P4 | Device: Macs converted by an earlier release, at start; D4's count | `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` | — |
+| P3b | Device: every write root's daemon makes to its config takes the one-row lock first, then its config write lock (D2). While another run holds it: a key order or a pushed setting waits and is carried out once it is free; a renewal's save, the start's saves and the clean-run promotion are tried again every 5 s; a join waits 5 min at most before it uses its token; a local change waits 10 s, then is refused with nothing changed, and each refusal for the lock names the three kinds of work that take it; a stop's mark waits within its 2 s budget, then is left out, and a start that finds the lock held counts no crash. A read of the config writes nothing. The root verbs (`enroll`, `adopt-enrollment`, `re-enroll`, `org`) on root's file, by any path that names it, take the lock as a conversion does; a verb's write that takes the label a `rekey.json` entry names marks that entry `moot` in the same write path, under the lock, or is refused with nothing changed on the device while that entry is `requested` and the write keeps its enrollment there, which under `enroll` and `re-enroll` says the token is used; `--revert` waits only for a `requested` entry whose enrollment root's file still holds | `ROOMLERD_ONE_ROW_WRITE_LOCK=0`: every write takes the config write lock alone, as before P3b, and a root verb marks nothing; back-out, the PR reverted | MERGED (#4735) |
+| P4 | Device: a Mac converted by an earlier release gets its `rekey.json` at root's daemon's start, past #4379's clean-run gate and before its sweep: one `pending` entry for each moved enrollment root's records name (a person's kept config, else what root's kept file does not hold; neither: nothing, D4), never root's primary, one root's kept file held or one whose token's generation does not read; once, under the one-row lock, read again under it and written create-only; nothing while a `--revert` has begun, on a file it cannot read, with the lock file unusable or with `ROOMLERD_CREDENTIAL_ROTATION=0`, and the next start looks again. The undo's line says that a Mac it leaves one row is recorded again. D4's count is the operator's | `ROOMLERD_ONE_ROW_REKEY_EXISTING=0`: a start reads and records nothing | in review (#4744) |
 | P5 | Docs: `docs/device-credentials.md` (a rotation section, the commit's sequence as a mermaid diagram), `docs/installation.md` (the one-row Mac: what a conversion does to credentials, and `--revert`), `docs/README.md`'s rows | none | — |
 
 ## Acceptance criteria
@@ -1210,8 +1295,9 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
   generation within one retry period of the server's return.
 - [ ] **AC4** (P2, F4): `--revert` after a re-key brings the person's half online on the same row with root's current
   credentials, and changes no generation.
-- [ ] **AC5** (P4, F5): a Mac converted by an earlier release reaches the next generation once for each moved row,
-  after its first clean run. A second start changes no generation.
+- [ ] **AC5** (P4, F5): a Mac converted by an earlier release reaches the next generation once for each moved row
+  that its root records name (rules 1 and 2; D4 decides the rest), after its first clean run. A second start changes
+  no generation.
 - [ ] **AC6** (P3, F1, F7): every moved row of every person gets its own next generation, and root's own rows keep
   theirs.
 - [ ] **AC7** (Q1, P3, F8): a re-key never ends a live remote-control session or SSH connection. It waits while the
@@ -1292,6 +1378,13 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
   that takes a label `rekey.json` names marks that entry `moot` after root's file is written, or is refused with
   nothing changed on the device while the entry is `requested` and the write keeps its enrollment there, and under
   `enroll` and `re-enroll` that refusal says the token is used.
+- [ ] **AC25** (P4, M20, M21, M84 to M96, F5): at root's daemon's start on a converted Mac with no `rekey.json`, once
+  the daemon has run `CLEAN_RUN_THRESHOLD_SECS`, one `pending` entry is written for each moved enrollment its root
+  records name, by the first rule whose record is there, under the one-row lock and never over a `rekey.json` that
+  is there; never one for root's primary, one root's kept file held, or one whose token's generation does not read.
+  A file it cannot read, a `--revert` begun, a lock file it cannot use or `ROOMLERD_CREDENTIAL_ROTATION=0` records
+  nothing, with a line, and the next start looks again; `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` reads nothing. An undo
+  that leaves the Mac one row is recorded at the gate, and one that puts root's file back is not.
 
 ## Decisions
 
@@ -1397,10 +1490,30 @@ Decided by the coordinator on 2026-11-30, for P3b's refusals and root's file:
   that nothing has changed on this device and that the next run needs a new token. The verbs are matched by their
   full name.
 
+Decided by the coordinator on 2026-11-30, for P4:
+
+- **Rule 3 records nothing,** with a line, and such a Mac is D4's. A record is final and a rotation cannot be taken
+  back, while recording nothing can be undone; and every `[[orgs]]` entry would include root's own rows from before
+  the conversion. Rule 2 stays as written: root's records cannot tell an entry enrolled later from a moved one, and
+  its re-key is one rotation more, with a working credential at every step.
+- **Where an undo leaves the Mac one row, P4 records its moved enrollments,** and the undo's line says so. Where
+  root's file goes back, root's records name none of root's `[[orgs]]` entries, so nothing is recorded there.
+- **With `ROOMLERD_CREDENTIAL_ROTATION=0` a start records nothing,** with a line, and the first start with it on
+  records, which covers a conversion made while it was 0. The value is the loops' own, read once at the start.
+- **The lock:** P4 takes the one-row lock through P3b's seam, tried every 5 s while another run holds it, and a lock
+  file it cannot use records nothing. Nothing depends on `ROOMLERD_ONE_ROW_WRITE_LOCK`: P3b's fail-open is for
+  writes that cannot wait, P4's can wait for the next start, and the looks that take up its entries stop on the same
+  file. Root's tree is read again under the lock, and the write is create-only.
+- **Only checks that remove entries are added:** never root's primary, by its server and tenant or by the same
+  enrollment; never an entry root's kept file held; nothing while a `next.json` is there; the first rule whose
+  record is there decides; and P3-4's generation rule.
+
 ## Open decisions
 
-- **D4, Macs whose root records cannot show a conversion by an earlier release:** P4's PR counts them, and the
-  decision follows the count. Until then, P4 covers only the Macs that root's records identify.
+- **D4, Macs whose root records cannot show a conversion by an earlier release:** a Mac whose root records are all
+  gone does not read as converted (`converted_root` is false), and one whose records hold neither root's kept file
+  nor a person's kept config records nothing (rule 3). The operator counts both, read-only, and the decision follows
+  the count. Until then, P4 covers only the Macs that root's records identify.
 - **For P3, a replay near the token's expiry:** decided on 2026-11-29 ("A first request, and a replay", in
   Decisions above).
 - **For P3, every relay takes the live floor set at fleet scale:** a push sends the set as one signed body, which a
@@ -1436,3 +1549,4 @@ Decided by the coordinator on 2026-11-30, for P3b's refusals and root's file:
 | 2026-11-29 | P3-2 (#4691): root's daemon carries the re-key | inert in the field until P3-4 and P1f: it acts only on entries a `rekey.json` holds, no release writes one before P3-4, and the route answers 404 until P1f |
 | 2026-11-30 | P3-4 (#4724): the conversion writes `rekey.json` and says what is true | acts from the release that carries it, at each conversion: until P1f the rotate route answers 404, so each moved enrollment asks once and looks again after the renewal's interval (12 h). F9 is read on the lab Mac after that release, and F1, F3 and F6 once P1f is on |
 | 2026-12-01 | P3b (#4735): root's daemon and root's verbs write root's file under the one-row lock, and a verb that takes a label `rekey.json` names closes its entry | acts from the release that carries it, on a Mac's root daemon: each write it makes to its config takes the one-row lock first. While a conversion or a `--revert` holds the lock, a key order and a pushed setting wait and are made once it is free, and a local change waits 10 s, then is refused with nothing changed; a root verb that takes a label `rekey.json` names closes its entry. F10 and F11 are read on the lab Mac after that release |
+| 2026-12-01 | P4 (#4744): a Mac converted by an earlier release gets its `rekey.json` at root's daemon's start | acts from the release that carries it, on the root daemon of a converted Mac with no `rekey.json`: once the daemon has run 300 s, its start records one `pending` entry for each moved enrollment root's records name, once, under the one-row lock; a Mac whose records hold neither a person's kept config nor root's kept file records nothing, with a line (D4). Each moved enrollment asks once no live work holds it, and until P1f the rotate route answers 404, so it looks again after the renewal's interval (12 h). F5's lines and `rekey_pending` are read on a guest converted by 0.4.241 after that release, and F5's generations and F8 once P1f is on |

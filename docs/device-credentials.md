@@ -274,7 +274,8 @@ The cells. Unit (`crates/modules/fleet/src/generation_check.rs`, on paused time 
 | server | `rc.row_liveness_check` (`ROOMLER__RC__ROW_LIVENESS_CHECK`) | on | the pods' round reads no row's removal or quarantine: it is FR-155 P1c's check alone, started only while the token rotation is on, and it reads only the live rows' generation (#4704) |
 | device | `ROOMLERD_TOKEN_RENEWAL=0` | on | no renewal and no adopting a token from the file: the token it started with, as before FR-103 |
 | device | `ROOMLERD_TOKEN_RENEW_BEFORE_DAYS=N` | unset | renew exactly *N* days before expiry (testing) |
-| device | `ROOMLERD_CREDENTIAL_ROTATION=0` | on | root's daemon on a one-row Mac makes no first request for a moved enrollment's new credentials: its `rekey.json` entry stays `pending` and visible, and one already `requested` is asked again with its key (FR-155 P3) |
+| device | `ROOMLERD_CREDENTIAL_ROTATION=0` | on | root's daemon on a one-row Mac makes no first request for a moved enrollment's new credentials: its `rekey.json` entry stays `pending` and visible, and one already `requested` is asked again with its key (FR-155 P3); and its start records none for a Mac an earlier release converted, until a start with it on (FR-155 P4) |
+| device | `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` | on | root's daemon on a one-row Mac an earlier release converted reads and records nothing at its start, so no `rekey.json` is written and its moved enrollments keep the credentials they have (FR-155 P4) |
 
 > ⚠️ On an attended Windows install the signalling loop runs in the per-user **worker**, which does not inherit a service's environment. To set a device knob there, set a machine-wide environment variable and restart the machine.
 
@@ -292,4 +293,4 @@ The cells. Unit (`crates/modules/fleet/src/generation_check.rs`, on paused time 
 - [`security-baseline.md`](security-baseline.md) — the device plane.
 - [`multi-org.md`](multi-org.md) — one token per enrollment.
 - `docs/fr/FR-103-device-credentials-renew-themselves.md` — the spec, decisions and field log.
-- `docs/fr/FR-155-one-row-new-credentials.md` — a one-row conversion's new credentials: root's daemon carries the re-key (P3).
+- `docs/fr/FR-155-one-row-new-credentials.md` — a one-row conversion's new credentials: root's daemon carries the re-key (P3), and a Mac an earlier release converted gets its record at root's daemon's start (P4).
