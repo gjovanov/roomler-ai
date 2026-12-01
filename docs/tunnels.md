@@ -1679,7 +1679,7 @@ With P3a's exit, a session is kept through either device's redial and through a 
 
 The switch is the device's own, the one P3a reads (`tunnel_sessions_survive_reattach`): read once a connection,
 before its hello, it is handed to the hub too (`begin_connection`, `client_mgr.rs:479`, from `connect_once`,
-`agents/roomlerd/src/signaling.rs:2312`). The window is the connection's last `rc:agent.tunnel_resume_window`, which
+`agents/roomlerd/src/signaling.rs:2319`). The window is the connection's last `rc:agent.tunnel_resume_window`, which
 the hub reads on its way to the exit's arm (`set_window`, `client_mgr.rs:554`, from the hub's intercept, `:1278`): at
 most 120 s (`WINDOW_CAP`), withdrawn by 0, and ignored with the switch off. The hub holds what it keeps in one table
 (`Keep`, `client_mgr.rs:170`), each session away, claimed or resumed (`Held`, `:186`).
@@ -1696,7 +1696,7 @@ runs:
 
 A session resumed after an earlier loss is kept again with a new deadline, and one no flow names any more ends.
 
-**The connection's end** (`connection_ended`, `client_mgr.rs:614`, from `run`, `signaling.rs:1586`, with the exit
+**The connection's end** (`connection_ended`, `client_mgr.rs:614`, from `run`, `signaling.rs:1593`, with the exit
 `run` took):
 
 | The connection ended | The hub |
@@ -1708,7 +1708,7 @@ A session resumed after an earlier loss is kept again with a new deadline, and o
 **The claim.** Before the hello the hub ends what can no longer be claimed: everything when it reads the switch off,
 and otherwise each session past its deadline or whose source ended, and each past the room the exit's claims leave in
 the hello's 256 (`MAX_CLAIMS`, `agents/roomlerd/src/tunnel/kept.rs:56`). The hello names the rest once each, oldest
-session id first, after the exit's (`kept_tunnels`, `signaling.rs:2396`), and each waits for its answer:
+session id first, after the exit's (`kept_tunnels`, `signaling.rs:2403`), and each waits for its answer:
 
 | The hub hears | What happens |
 |---|---|
