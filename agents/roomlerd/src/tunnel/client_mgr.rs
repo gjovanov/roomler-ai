@@ -215,8 +215,8 @@ struct KeptClient {
 /// FR-158 P3b — a kept session's send, as the hub routed it.
 enum KeptSend {
     /// The hub does not keep the session: it goes out on the socket the
-    /// session opened over, as it always did.
-    NotKept(ClientMsg),
+    /// session opened over, as it always did. Boxed (`large_enum_variant`).
+    NotKept(Box<ClientMsg>),
     /// The hub took it: sent on the socket whose server answered the claim,
     /// failed, or (a terminate while the session is away) ended the session.
     Done(anyhow::Result<()>),
@@ -497,7 +497,7 @@ impl TunnelClientHub {
                     Held::Resumed => None,
                     _ if !survive => Some("switch_off"),
                     _ if kept.deadline.is_none_or(|at| at <= now) => Some("deadline"),
-                    _ if !routed.get(&sid).is_some_and(|tx| !tx.is_closed()) => {
+                    _ if routed.get(&sid).is_none_or(|source| source.is_closed()) => {
                         Some("session_ended")
                     }
                     _ => None,
@@ -832,7 +832,7 @@ impl TunnelClientHub {
                 }
             };
             match step {
-                Step::NotKept => return KeptSend::NotKept(msg),
+                Step::NotKept => return KeptSend::NotKept(Box::new(msg)),
                 Step::Send(tx) => {
                     drop(slot);
                     return KeptSend::Done(
@@ -1451,7 +1451,7 @@ impl TunnelSignalingSink for DaemonSink {
         // FR-158 P3b — a session the hub keeps sends through the hub.
         let msg = match self.session.get() {
             Some(session_id) => match self.hub.send_kept(*session_id, msg).await {
-                KeptSend::NotKept(msg) => msg,
+                KeptSend::NotKept(msg) => *msg,
                 KeptSend::Done(sent) => return sent,
             },
             None => msg,
