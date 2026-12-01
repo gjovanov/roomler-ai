@@ -36,12 +36,13 @@ use axum::extract::ws::{Message, WebSocket};
 use bson::{DateTime, oid::ObjectId};
 use futures::{Sink, SinkExt, StreamExt};
 use roomler_ai_remote_control::{
-    models::{AgentStatus, OsKind, RelayMode, TunnelAuditEvent, TunnelAuditKind},
+    models::{Agent, AgentStatus, OsKind, RelayMode, TunnelAuditEvent, TunnelAuditKind},
     signaling::{
         ClientMsg, CloseReason, NET_GRANT_REFUSED, REJECT_REASON_NO_SESSION,
         REJECT_REASON_SESSION_MISMATCH, RejectKind, ServerMsg,
     },
 };
+use roomler_ai_services::dao::base::{DaoError, DaoResult};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
@@ -314,6 +315,7 @@ pub(crate) async fn handle_tunnel_client_socket(
         // FR-158 P2 keeps no tunnel client's session.
         tunnel_window: roomler_core::TunnelWindow::default(),
         conn_id: String::new(),
+        admitted_gen,
     };
 
     // Periodic revocation re-check task — same as T1 stub, but now
@@ -642,21 +644,22 @@ pub(crate) async fn handle_tunnel_client_socket(
                 // answerer-side TunnelPeer. Server-side route is
                 // session-id-gated; cross-tenant + agent-online
                 // checks already happened on TunnelOpen.
-                relay_sdp_offer_to_agent(&state, session.as_ref(), session_id, sdp).await;
+                relay_sdp_offer_to_agent(&state, &orig, session.as_ref(), session_id, sdp).await;
             }
 
             ClientMsg::TunnelIce {
                 session_id,
                 candidate,
             } => {
-                relay_ice_to_agent(&state, session.as_ref(), session_id, candidate).await;
+                relay_ice_to_agent(&state, &orig, session.as_ref(), session_id, candidate).await;
             }
 
             ClientMsg::TunnelQuicCandidate { session_id, addrs } => {
                 // QUIC-over-TURN (Phase 3c): the client's relay
                 // address(es). Relay to the agent so it can install a
                 // TURN permission for the client BEFORE the handshake.
-                relay_quic_candidate_to_agent(&state, session.as_ref(), session_id, addrs).await;
+                relay_quic_candidate_to_agent(&state, &orig, session.as_ref(), session_id, addrs)
+                    .await;
             }
 
             ClientMsg::TunnelSdpAnswer { .. } => {
@@ -883,6 +886,11 @@ pub struct Originator {
     /// the one that holds a kept session's client half; empty for a tunnel
     /// client.
     pub conn_id: String,
+    /// #4749 — the token generation the originating tunnel-client socket was
+    /// admitted at, which the forward gate's origin check hands the admission
+    /// rule ([`tunnel_admission::refusal`]), as the socket's opens and its 60 s
+    /// check do. 0 for an agent, whose row fleet's rule judges without one.
+    pub admitted_gen: u32,
 }
 
 /// #4649 — the bound on a tunnel-client WS's replies: a reply that cannot be
@@ -1495,8 +1503,9 @@ pub(crate) async fn forward_subject(
 
 /// FR-158 P2b — a forward request a kept session held while its exit was
 /// away, decided again through the whole forward path once the exit's claim
-/// is in ([`crate::tunnel_resume`]): the device's re-read, the policies, the
-/// roles and the gate.
+/// is in ([`crate::tunnel_resume`]): the origin check (#4749, with the held
+/// request's originator, whose end flag is its connection's), the device's
+/// re-read, the policies, the roles and the gate.
 pub(crate) async fn replay_forward(state: &NetworkState, held: &crate::tunnel_resume::HeldForward) {
     handle_forward_request(
         held.proto,
@@ -1565,6 +1574,23 @@ async fn handle_forward_request(
         return;
     }
 
+    // #4749 — the forward reads its origin as it reads its exit, here, before
+    // a kept session holds it, so a held forward's replay reads it again
+    // (`replay_forward`): the server's end of the origin's connection first,
+    // with no read, then the origin's row beside the exit's. A forward refused
+    // for its origin reaches no exit.
+    let exit_row = match check_origin(orig.server_ended.get(), || {
+        forward_rows(state, orig, s.agent_id)
+    })
+    .await
+    {
+        Ok(exit_row) => exit_row,
+        Err(why) => {
+            refuse_for_its_origin(state, proto, orig, s, flow_id, dst_host, dst_port, why).await;
+            return;
+        }
+    };
+
     // FR-158 P2b — a kept session whose exit is away holds the request until
     // the exit's claim, bounded by `resume_by`; the claim replays it through
     // this whole path. Past the cap, it goes on as today.
@@ -1572,9 +1598,9 @@ async fn handle_forward_request(
         return;
     }
 
-    // Re-fetch the agent row each time so a quarantine that lands
-    // mid-session bites the next forward.
-    let agent = match state.fleet.agents.base.find_by_id(s.agent_id).await {
+    // The exit's row, read for each forward (above) so a quarantine that
+    // lands mid-session bites the next forward.
+    let agent = match exit_row {
         Ok(a) => a,
         Err(_) => {
             audit_tcp_reject(
@@ -1713,6 +1739,202 @@ async fn handle_forward_request(
             .await;
         }
     }
+}
+
+/// #4749 — the reason a forward the forward gate refuses for its ORIGIN
+/// carries, with [`RejectKind::AclDenied`]: the server has ended the origin's
+/// connection, the origin's row fails the rule the origin's own socket
+/// applies, or that row could not be read. What follows it says which
+/// (`origin refused: <why>`). The server's text alone: a client reads only an
+/// `AgentError` with a session-death reason as a lost session, so on this it
+/// fails that one flow and keeps its session.
+pub const REJECT_REASON_ORIGIN_REFUSED: &str = "origin refused";
+
+/// #4749 — what follows `origin refused: ` once the server has ended the
+/// origin's connection.
+const ORIGIN_ENDED: &str = "the server ended its connection";
+
+/// #4749 — what follows `origin refused: ` when the origin's row could not be
+/// read, a row that is gone included.
+const ORIGIN_UNREADABLE: &str = "its row could not be read";
+
+/// #4749 — a forward's origin row, read for the forward and judged by the rule
+/// the origin's own socket applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OriginRow {
+    /// The rule admits the row.
+    Admitted,
+    /// The rule refuses the row, with the rule's reason.
+    Refused(&'static str),
+    /// The row could not be read, a row that is gone included.
+    Unreadable,
+}
+
+/// #4749 — the forward gate's origin check. It reads the server's end of the
+/// origin's connection first, which costs no read, and once that is set it
+/// reads nothing more: the forward is refused. Otherwise `read` reads the
+/// exit's row and the origin's ([`forward_rows`]), and an origin row its rule
+/// refuses, or one that could not be read, refuses the forward. `Ok` carries
+/// the exit's row on; `Err` is what follows `origin refused: `.
+async fn check_origin<T, F, Fut>(ended: bool, read: F) -> Result<T, &'static str>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = (T, OriginRow)>,
+{
+    if ended {
+        return Err(ORIGIN_ENDED);
+    }
+    let (exit, origin) = read().await;
+    match origin {
+        OriginRow::Admitted => Ok(exit),
+        OriginRow::Refused(why) => Err(why),
+        OriginRow::Unreadable => Err(ORIGIN_UNREADABLE),
+    }
+}
+
+/// #4749 — the rows a forward reads: its exit's, read as the gate has always
+/// read it (unscoped, a tombstone included), and its origin's, judged by the
+/// rule the origin's own socket applies.
+/// - A device origin's row comes from the exit row's own query ([`device_ids`],
+///   [`device_rows`]), judged by fleet's rule for a device, as the device's
+///   open judges it ([`agent_origin_refusal`]).
+/// - A tunnel client's row is one indexed read beside the exit's, deleted or
+///   not (`find_any_in_tenant`, as its socket's 60 s check reads it: a
+///   tombstone is an answer), judged by the admission rule with the generation
+///   its socket was admitted at, as its open is ([`open_refusal`]).
+async fn forward_rows(
+    state: &NetworkState,
+    orig: &Originator,
+    exit: ObjectId,
+) -> (DaoResult<Agent>, OriginRow) {
+    let agents = &state.fleet.agents.base;
+    match orig.principal {
+        Principal::Agent(origin) => {
+            let read = agents.find_by_ids(&device_ids(exit, origin)).await;
+            if let Err(e) = &read {
+                warn!(%origin, %e, "tunnel forward: the device rows could not be read; the forward is refused");
+            }
+            device_rows(
+                read,
+                exit,
+                origin,
+                |a| a.id,
+                roomler_ai_mod_fleet::auth_agent::refusal_reason,
+            )
+        }
+        Principal::TunnelClient(client) => {
+            let (exit_row, client_row) = tokio::join!(
+                agents.find_by_id(exit),
+                state
+                    .tunnel_clients
+                    .find_any_in_tenant(orig.tenant_id, client)
+            );
+            let origin = match client_row {
+                Ok(row) => match tunnel_admission::refusal(
+                    &row,
+                    orig.admitted_gen,
+                    state.fleet.settings.rc.token_generation_check,
+                ) {
+                    None => OriginRow::Admitted,
+                    Some(refusal) => OriginRow::Refused(refusal.reason()),
+                },
+                Err(e) => {
+                    warn!(tunnel_client_id = %client, %e, "tunnel forward: the tunnel client's row could not be read; the forward is refused");
+                    OriginRow::Unreadable
+                }
+            };
+            (exit_row, origin)
+        }
+    }
+}
+
+/// #4749 — the ids a device origin's forward reads in one query: its exit's
+/// and its own, one id when the device is its own exit.
+fn device_ids(exit: ObjectId, origin: ObjectId) -> Vec<ObjectId> {
+    if origin == exit {
+        vec![exit]
+    } else {
+        vec![exit, origin]
+    }
+}
+
+/// #4749 — the exit's row and a device origin's, out of the one read that
+/// fetched both (`find_by_ids`: unscoped as the exit's `find_by_id` is, a
+/// tombstone included). The exit's row is the row with its id, or `NotFound`,
+/// as `find_by_id` answers. The origin's is judged by `refusal`, fleet's rule
+/// for a device, and a row the read did not return could not be read. A read
+/// that failed fails both.
+fn device_rows<R>(
+    read: DaoResult<Vec<R>>,
+    exit: ObjectId,
+    origin: ObjectId,
+    id_of: impl Fn(&R) -> Option<ObjectId>,
+    refusal: impl Fn(&R) -> Option<&'static str>,
+) -> (DaoResult<R>, OriginRow) {
+    let rows = match read {
+        Ok(rows) => rows,
+        Err(e) => return (Err(e), OriginRow::Unreadable),
+    };
+    let origin_row = match rows.iter().find(|r| id_of(r) == Some(origin)) {
+        Some(row) => refusal(row).map_or(OriginRow::Admitted, OriginRow::Refused),
+        None => OriginRow::Unreadable,
+    };
+    let exit_row = rows
+        .into_iter()
+        .find(|r| id_of(r) == Some(exit))
+        .ok_or(DaoError::NotFound);
+    (exit_row, origin_row)
+}
+
+/// #4749 — the reject a forward refused for its origin carries: `acl_denied`,
+/// which no client reads as a lost session, and `origin refused: <why>`.
+fn origin_reject(why: &str) -> (RejectKind, String) {
+    (
+        RejectKind::AclDenied,
+        format!("{REJECT_REASON_ORIGIN_REFUSED}: {why}"),
+    )
+}
+
+/// #4749 — refuse a forward for its origin: audited as every refused forward
+/// is, then answered with [`origin_reject`]. The exit hears nothing of it.
+#[allow(clippy::too_many_arguments)]
+async fn refuse_for_its_origin(
+    state: &NetworkState,
+    proto: ProtocolKind,
+    orig: &Originator,
+    s: &TunnelSession,
+    flow_id: u32,
+    dst_host: &str,
+    dst_port: u16,
+    why: &str,
+) {
+    let (kind, reason) = origin_reject(why);
+    info!(origin = %orig.log_id(), %flow_id, %dst_host, %dst_port, ?proto, %reason, "forward refused for its origin");
+    audit_tcp_reject(state, s, orig, flow_id, dst_host, dst_port, kind, &reason).await;
+    orig.reply(forward_reject_msg(
+        proto,
+        s.tunnel_session_id,
+        flow_id,
+        kind,
+        reason,
+    ))
+    .await;
+}
+
+/// #4749 — the exit an originator-side relay sends to (an SDP offer, an ICE or
+/// a QUIC candidate): the exit of the session the originator holds, for a
+/// frame that names that session, while the server has not ended the
+/// originator's connection. `None` relays nothing.
+fn relay_exit(
+    orig: &Originator,
+    session: Option<&TunnelSession>,
+    request_session_id: ObjectId,
+) -> Option<ObjectId> {
+    if orig.server_ended.get() {
+        return None;
+    }
+    let s = session?;
+    (s.tunnel_session_id == request_session_id).then_some(s.agent_id)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1981,23 +2203,21 @@ async fn relay_udp_closed_to_agent(
 /// Relay a tunnel-client SDP offer to the agent. Cheap session_id
 /// validation only — the heavy gates (cross-tenant, agent online)
 /// already fired on TunnelOpen, so reaching here means the session
-/// is sound.
+/// is sound. #4749 — nothing is relayed once the server has ended the
+/// originator's connection ([`relay_exit`]).
 async fn relay_sdp_offer_to_agent(
     state: &NetworkState,
+    orig: &Originator,
     session: Option<&TunnelSession>,
     request_session_id: ObjectId,
     sdp: String,
 ) {
-    let Some(s) = session else {
-        debug!(%request_session_id, "SDP offer on dead session — ignoring");
+    let Some(exit) = relay_exit(orig, session, request_session_id) else {
+        debug!(%request_session_id, "SDP offer relays nothing: no such session, or its origin was ended");
         return;
     };
-    if s.tunnel_session_id != request_session_id {
-        debug!(%request_session_id, "SDP offer session_id mismatch — ignoring");
-        return;
-    }
     if let Err(e) = state.fleet.rc_hub.send_to_agent(
-        s.agent_id,
+        exit,
         ServerMsg::TunnelSdpOffer {
             session_id: request_session_id,
             sdp,
@@ -2011,18 +2231,16 @@ async fn relay_sdp_offer_to_agent(
 /// [`relay_sdp_offer_to_agent`].
 async fn relay_ice_to_agent(
     state: &NetworkState,
+    orig: &Originator,
     session: Option<&TunnelSession>,
     request_session_id: ObjectId,
     candidate: serde_json::Value,
 ) {
-    let Some(s) = session else {
+    let Some(exit) = relay_exit(orig, session, request_session_id) else {
         return;
     };
-    if s.tunnel_session_id != request_session_id {
-        return;
-    }
     if let Err(e) = state.fleet.rc_hub.send_to_agent(
-        s.agent_id,
+        exit,
         ServerMsg::TunnelIce {
             session_id: request_session_id,
             candidate,
@@ -2031,7 +2249,7 @@ async fn relay_ice_to_agent(
         debug!(%request_session_id, %e, "tunnel ICE relay to agent failed");
         roomler_ai_mod_fleet::nudge::note_agent_offline_evidence(
             state,
-            s.agent_id.to_hex(),
+            exit.to_hex(),
             "tunnel_ice",
         );
     }
@@ -2042,18 +2260,16 @@ async fn relay_ice_to_agent(
 /// the QUIC handshake (Phase 3c). Mirror of [`relay_ice_to_agent`].
 async fn relay_quic_candidate_to_agent(
     state: &NetworkState,
+    orig: &Originator,
     session: Option<&TunnelSession>,
     request_session_id: ObjectId,
     addrs: Vec<String>,
 ) {
-    let Some(s) = session else {
+    let Some(exit) = relay_exit(orig, session, request_session_id) else {
         return;
     };
-    if s.tunnel_session_id != request_session_id {
-        return;
-    }
     if let Err(e) = state.fleet.rc_hub.send_to_agent(
-        s.agent_id,
+        exit,
         ServerMsg::TunnelQuicCandidate {
             session_id: request_session_id,
             addrs,
@@ -2702,12 +2918,18 @@ pub async fn relay_tunnel_client_msg_from_agent(
             None
         }
         ClientMsg::TunnelSdpOffer { session_id, sdp } => {
-            relay_sdp_offer_to_agent(state, sessions.get(&session_id), session_id, sdp).await;
+            relay_sdp_offer_to_agent(state, orig, sessions.get(&session_id), session_id, sdp).await;
             None
         }
         ClientMsg::TunnelQuicCandidate { session_id, addrs } => {
-            relay_quic_candidate_to_agent(state, sessions.get(&session_id), session_id, addrs)
-                .await;
+            relay_quic_candidate_to_agent(
+                state,
+                orig,
+                sessions.get(&session_id),
+                session_id,
+                addrs,
+            )
+            .await;
             None
         }
         // ── genuinely bidirectional: consume only if WE originated it ──
@@ -2716,7 +2938,14 @@ pub async fn relay_tunnel_client_msg_from_agent(
             candidate,
         } => {
             if sessions.contains_key(&session_id) {
-                relay_ice_to_agent(state, sessions.get(&session_id), session_id, candidate).await;
+                relay_ice_to_agent(
+                    state,
+                    orig,
+                    sessions.get(&session_id),
+                    session_id,
+                    candidate,
+                )
+                .await;
                 None
             } else {
                 Some(ClientMsg::TunnelIce {
@@ -3186,6 +3415,7 @@ mod tests {
             reply_deadline: None,
             tunnel_window: roomler_core::TunnelWindow::default(),
             conn_id: String::new(),
+            admitted_gen: 0,
         }
     }
 
@@ -3267,6 +3497,198 @@ mod tests {
     #[test]
     fn the_end_signal_without_a_session_tells_no_exit() {
         assert!(exit_end(&originator(), &HeldSession::default()).is_none());
+    }
+
+    // ─── #4749: a forward reads its origin as it reads its exit ──
+
+    /// [`check_origin`] with the server's end `ended`, over a read that
+    /// answers `origin` beside the exit's row (here a marker), and how many
+    /// times the read ran.
+    fn checked(ended: bool, origin: OriginRow) -> (Result<&'static str, &'static str>, u32) {
+        let reads = Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            std::future::ready(("the exit's row", origin))
+        };
+        let checked = futures::executor::block_on(check_origin(ended, read));
+        (checked, reads.get())
+    }
+
+    /// Once the server has ended the origin's connection, the forward is
+    /// refused and no row is read, whatever the row would say.
+    #[test]
+    fn an_origin_the_server_ended_is_refused_and_no_row_is_read() {
+        for origin in [
+            OriginRow::Admitted,
+            OriginRow::Refused("device is quarantined"),
+            OriginRow::Unreadable,
+        ] {
+            assert_eq!(
+                checked(true, origin),
+                (Err(ORIGIN_ENDED), 0),
+                "an origin the server ended, whose row would read {origin:?}"
+            );
+        }
+    }
+
+    /// An origin the server has not ended has its row read once: a row the
+    /// rule admits lets the forward go on with the exit's row, and a row the
+    /// rule refuses, or one that could not be read, refuses it.
+    #[test]
+    fn a_live_origins_row_is_read_once_and_refuses_what_its_rule_refuses_or_cannot_read() {
+        assert_eq!(
+            checked(false, OriginRow::Admitted),
+            (Ok("the exit's row"), 1),
+            "the rule admits the row: the forward goes on"
+        );
+        assert_eq!(
+            checked(false, OriginRow::Refused("tunnel client has been deleted")),
+            (Err("tunnel client has been deleted"), 1),
+            "the rule refuses the row, with its reason"
+        );
+        assert_eq!(
+            checked(false, OriginRow::Unreadable),
+            (Err(ORIGIN_UNREADABLE), 1),
+            "a row that could not be read refuses the forward"
+        );
+    }
+
+    /// A device origin's row is read in the exit row's own query: both ids,
+    /// or one when the device is its own exit.
+    #[test]
+    fn a_device_origins_row_is_read_in_the_exit_rows_query() {
+        let (exit, origin) = (ObjectId::new(), ObjectId::new());
+        assert_eq!(device_ids(exit, origin), vec![exit, origin]);
+        assert_eq!(
+            device_ids(exit, exit),
+            vec![exit],
+            "one id when the device is its own exit"
+        );
+    }
+
+    /// A row as [`device_rows`] reads it: its id, and the reason fleet's rule
+    /// gives it (`None` admits).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Row(ObjectId, Option<&'static str>);
+
+    fn split(
+        read: DaoResult<Vec<Row>>,
+        exit: ObjectId,
+        origin: ObjectId,
+    ) -> (Option<Row>, OriginRow) {
+        let (exit_row, origin_row) = device_rows(read, exit, origin, |r| Some(r.0), |r| r.1);
+        let exit_row = match exit_row {
+            Ok(row) => Some(row),
+            Err(DaoError::NotFound) => None,
+            Err(e) => panic!("the exit's row answers as find_by_id does: {e}"),
+        };
+        (exit_row, origin_row)
+    }
+
+    /// Out of the one read: the exit's row as `find_by_id` answers it, and the
+    /// origin's judged by fleet's rule. An origin row the read did not return
+    /// could not be read; a read that failed fails both; one row serves both
+    /// when the device is its own exit.
+    #[test]
+    fn a_device_origins_row_comes_from_the_exits_read_and_is_judged_by_fleets_rule() {
+        let (exit, origin) = (ObjectId::new(), ObjectId::new());
+        let live_exit = Row(exit, None);
+        assert_eq!(
+            split(Ok(vec![live_exit, Row(origin, None)]), exit, origin),
+            (Some(live_exit), OriginRow::Admitted),
+            "both live"
+        );
+        assert_eq!(
+            split(
+                Ok(vec![Row(origin, Some("device is quarantined")), live_exit]),
+                exit,
+                origin
+            ),
+            (Some(live_exit), OriginRow::Refused("device is quarantined")),
+            "the rule refuses the origin's row, in either order"
+        );
+        assert_eq!(
+            split(Ok(vec![live_exit]), exit, origin),
+            (Some(live_exit), OriginRow::Unreadable),
+            "the origin's row is gone"
+        );
+        assert_eq!(
+            split(Ok(vec![Row(origin, None)]), exit, origin),
+            (None, OriginRow::Admitted),
+            "the exit's row is gone: NotFound, as find_by_id answers"
+        );
+        let (exit_row, origin_row) = device_rows(
+            Err(DaoError::Forbidden("a read that failed".into())),
+            exit,
+            origin,
+            |r: &Row| Some(r.0),
+            |r: &Row| r.1,
+        );
+        assert!(exit_row.is_err(), "a read that failed fails the exit's row");
+        assert_eq!(origin_row, OriginRow::Unreadable, "and the origin's");
+        let deleted = Row(exit, Some("device has been deleted"));
+        assert_eq!(
+            split(Ok(vec![deleted]), exit, exit),
+            (Some(deleted), OriginRow::Refused("device has been deleted")),
+            "one row serves both when the device is its own exit"
+        );
+    }
+
+    /// A forward refused for its origin is `acl_denied`, which no client
+    /// reads as a lost session (`tunnel_core`'s driver reads only an
+    /// `agent_error` with a session-death reason as one), with the reason
+    /// `origin refused: <why>`, which holds no session-death text.
+    #[test]
+    fn a_forward_refused_for_its_origin_is_acl_denied_and_never_reads_as_a_lost_session() {
+        use roomler_ai_remote_control::signaling::REJECT_REASON_SESSION_GONE;
+
+        for why in [
+            ORIGIN_ENDED,
+            ORIGIN_UNREADABLE,
+            "device is quarantined",
+            "tunnel client has been deleted",
+        ] {
+            let (kind, reason) = origin_reject(why);
+            assert_eq!(kind, RejectKind::AclDenied, "{why}");
+            assert_eq!(reason, format!("{REJECT_REASON_ORIGIN_REFUSED}: {why}"));
+            for lost in [
+                REJECT_REASON_SESSION_GONE,
+                REJECT_REASON_NO_SESSION,
+                REJECT_REASON_SESSION_MISMATCH,
+            ] {
+                assert!(!reason.contains(lost), "{reason:?} holds {lost:?}");
+            }
+        }
+    }
+
+    /// The three frames the server relays from a session's client to its exit
+    /// (an SDP offer, an ICE and a QUIC candidate) go to the exit of the
+    /// session the originator holds, and nowhere once the server has ended
+    /// the originator's connection.
+    #[test]
+    fn the_relays_relay_nothing_for_an_origin_the_server_ended() {
+        let orig = originator();
+        let exit = ObjectId::new();
+        let s = quic_session(exit);
+        let sid = s.tunnel_session_id;
+        assert_eq!(
+            relay_exit(&orig, Some(&s), sid),
+            Some(exit),
+            "a live origin's frame on its session goes to the session's exit"
+        );
+        assert_eq!(relay_exit(&orig, None, sid), None, "no session");
+        assert_eq!(
+            relay_exit(&orig, Some(&s), ObjectId::new()),
+            None,
+            "a frame that names another session"
+        );
+        // A clone shares the flag, as the agent socket's clones do.
+        orig.clone().server_ended.set();
+        assert_eq!(
+            relay_exit(&orig, Some(&s), sid),
+            None,
+            "once the server ended the origin's connection"
+        );
     }
 
     #[tokio::test]

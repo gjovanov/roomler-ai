@@ -297,10 +297,16 @@ pub fn flag_value(value: Option<&str>, default: bool) -> bool {
     }
 }
 
+/// FR-156 D6's switch, by suffix: on (the default), the update gate waits out a
+/// move of the control path only (`netstate::last_control_path_move_within`);
+/// `ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0` waits out any material Major, as
+/// before. roomlerd's `updater::net_transition_recent` reads it.
+pub const UPDATE_CONTROL_PATH_MOVE: &str = "UPDATE_CONTROL_PATH_MOVE";
+
 /// FR-156's device switches, by suffix: P1's [`crate::liveness::SWITCH`]
-/// (`LIVE_WORK_PROOF`), and P2-P4 add theirs here. Each is a default-ON kill
-/// switch, read with [`flag`]`(suffix, true)` and turned off by
-/// `ROOMLERD_<suffix>=0`.
+/// (`LIVE_WORK_PROOF`), D6's [`UPDATE_CONTROL_PATH_MOVE`], and P2-P4 add theirs
+/// here. Each is a default-ON kill switch, read with [`flag`]`(suffix, true)`
+/// and turned off by `ROOMLERD_<suffix>=0`.
 ///
 /// Each process reads them from its own environment, and on Windows the worker
 /// a service starts as the person runs in the person's environment, which holds
@@ -308,7 +314,7 @@ pub fn flag_value(value: Option<&str>, default: bool) -> bool {
 /// worker ([`worker_switches`]), and the two read the same. A Mac's root daemon
 /// does the same for the worker it supervises, which `sudo`'s `env_reset`
 /// leaves with none of the root's (FR-156 P1d, roomlerd's `worker_env_args`).
-pub const LIVE_WORK_SWITCHES: &[&str] = &[crate::liveness::SWITCH];
+pub const LIVE_WORK_SWITCHES: &[&str] = &[crate::liveness::SWITCH, UPDATE_CONTROL_PATH_MOVE];
 
 /// FR-156 P1c — the [`LIVE_WORK_SWITCHES`] this process reads a value for, as
 /// the variables a child it starts needs to read them the same way: each under
@@ -370,7 +376,9 @@ pub fn start_handing_on<P>(
          started as before, without them, and reads its own environment's instead. Where this \
          service reads LIVE_WORK_PROOF off and the worker reads it on, this service's SSH server \
          on port 2223 sends no keepalives while the worker counts a connection only while its \
-         client is heard, so an update can cut a quiet SYSTEM session. To make the two agree, \
+         client is heard, so an update can cut a quiet SYSTEM session. Where it reads \
+         UPDATE_CONTROL_PATH_MOVE off and the worker reads it on, the worker's update gate waits \
+         out a move of the control path only, not every network move. To make the two agree, \
          set the switch in the machine environment too, or unset it in the service."
     );
     as_before()
@@ -909,6 +917,40 @@ mod tests {
         assert_eq!(crate::liveness::SWITCH, "LIVE_WORK_PROOF");
     }
 
+    /// FR-156 D6 — the switches handed on include the control-path move's, by
+    /// its own constant: on Windows the worker the service starts as the person
+    /// runs the update gate, so it has to read the service's value.
+    #[test]
+    fn the_switches_handed_on_include_the_control_path_moves() {
+        assert!(LIVE_WORK_SWITCHES.contains(&UPDATE_CONTROL_PATH_MOVE));
+        assert_eq!(UPDATE_CONTROL_PATH_MOVE, "UPDATE_CONTROL_PATH_MOVE");
+    }
+
+    /// FR-156 D6 — the control-path switch is handed on as the service reads
+    /// it, as P1c-1 and P1c-4 hand P1's on: off under any off word, on under
+    /// any other value.
+    #[test]
+    fn the_control_path_switch_is_handed_on_as_the_service_reads_it() {
+        let named = |value: &str| {
+            (
+                "ROOMLERD_UPDATE_CONTROL_PATH_MOVE".to_string(),
+                value.to_string(),
+            )
+        };
+        let cases = [
+            ("0", "0"),
+            ("false", "0"),
+            ("Off", "0"),
+            (" no ", "0"),
+            ("1", "1"),
+            ("", "1"),
+        ];
+        for (set, want) in cases {
+            let got = worker_switches(reads(&[(UPDATE_CONTROL_PATH_MOVE, set)]));
+            assert_eq!(got, [named(want)], "{set:?}");
+        }
+    }
+
     // ── FR-156 P1c: the worker starts, even when the hand-on fails ───────────
 
     /// Every line at INFO and above that THIS thread logs while the guard
@@ -997,6 +1039,29 @@ mod tests {
             "ROOMLERD_LIVE_WORK_PROOF=0",
             "port 2223",
             "machine environment too, or unset it in the service",
+        ] {
+            assert!(warns[0].contains(said), "{said:?} in {:?}", warns[0]);
+        }
+    }
+
+    /// FR-156 D6 — a start that cannot hand the control-path switch on says
+    /// what the worker then waits out, in the same one WARN.
+    #[test]
+    fn a_worker_the_control_path_switch_cannot_be_handed_to_is_warned_about() {
+        let (logs, _guard) = Logs::start();
+        let handed = vec![("ROOMLERD_UPDATE_CONTROL_PATH_MOVE".into(), "0".into())];
+        let got = start_handing_on(
+            &handed,
+            || Err(anyhow::anyhow!("CreateEnvironmentBlock failed (err 8)")),
+            || Ok("as before"),
+        );
+        assert_eq!(got.unwrap(), "as before");
+        let warns = logs.warns();
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        for said in [
+            "ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0",
+            "reads UPDATE_CONTROL_PATH_MOVE off and the worker reads it on",
+            "a move of the control path only",
         ] {
             assert!(warns[0].contains(said), "{said:?} in {:?}", warns[0]);
         }

@@ -731,6 +731,14 @@ const KEYS: &[KeyMeta] = &[
         description: "FR-28: while the front load balancer answers 502 (a pod roll: its pin has no process behind it), redial the control WS and the central /derp WS every 0.5-1 s instead of climbing the backoff ladder, so a socket is back within a second of the replacement pod listening. Default OFF. Only a 502 at the upgrade is flat: every other failure, and a server that accepts and drops, keeps the ladder. Bounded at 30 flat redials per outage per socket, refilled by a connection that lived 30 s or a network change; a 502 that outlasts them climbs the ladder from where it stood. Regional relays keep their ladder. Env: ROOMLERD_WS_FLAT_REDIAL. Restart required.",
     },
     KeyMeta {
+        key: "ws_path_wake",
+        group: Group::NetworkCarriers,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "FR-22 P6: after a control-socket dial that ended with no HTTP answer (no route, a reset, a TLS failure, or nothing within the dial's 30 s, a front that took the request and held it included), end the reconnect wait once another socket of this daemon completes its upgrade to the same server host and port, such as the central /derp relay or another org's control socket. The next dial then comes 0.5 to 1 s later, never sooner than 10 s after the failed attempt began, and never later than the ladder's own. Default ON: only off, false, no or 0 turns it off. A refusal of any status (FR-28's 502 included), a socket that upgrades and then drops, and every other wait keep the ladder as it was. Env: ROOMLERD_WS_PATH_WAKE. Restart required.",
+    },
+    KeyMeta {
         key: "rc_sessions_survive_reattach",
         group: Group::NetworkCarriers,
         tier: Tier::Advanced,
@@ -2089,6 +2097,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "overlay_srflx_seek" => cfg.overlay_srflx_seek.map(fmt_bool),
         "ws_replaced_exit" => cfg.ws_replaced_exit.map(fmt_bool),
         "ws_flat_redial" => cfg.ws_flat_redial.map(fmt_bool),
+        "ws_path_wake" => cfg.ws_path_wake.map(fmt_bool),
         "rc_sessions_survive_reattach" => cfg.rc_sessions_survive_reattach.map(fmt_bool),
         "control_ws_handover" => cfg.control_ws_handover.clone(),
         "overlay_warm_relay" => cfg.overlay_warm_relay.map(fmt_bool),
@@ -2526,6 +2535,7 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "overlay_srflx_seek" => cfg.overlay_srflx_seek = parse_tribool(value)?,
         "ws_replaced_exit" => cfg.ws_replaced_exit = parse_tribool(value)?,
         "ws_flat_redial" => cfg.ws_flat_redial = parse_tribool(value)?,
+        "ws_path_wake" => cfg.ws_path_wake = parse_tribool(value)?,
         "rc_sessions_survive_reattach" => cfg.rc_sessions_survive_reattach = parse_tribool(value)?,
         // FR-22 Part 5 — stored as its word, like `path_model`. `act` is not
         // declared: this build does no more than `shadow`.
@@ -4236,6 +4246,35 @@ mod tests {
         );
         apply(&mut cfg, "ws_flat_redial", None).unwrap();
         assert_eq!(cfg.ws_flat_redial, None, "clear → built-in default");
+    }
+
+    /// FR-22 P6 — the path wake is on unless turned off, reaches the daemon
+    /// through the env bridge under the spelling its default-on gate reads
+    /// (`ws_connect::path_wake_from_config`), and clears back to the built-in
+    /// default.
+    #[test]
+    fn ws_path_wake_set_echo_clear() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(cfg.ws_path_wake, None, "unset: the built-in default, ON");
+        assert!(
+            !crate::config::env_fallbacks(&cfg).contains_key("WS_PATH_WAKE"),
+            "an unset key must not reach the daemon's env at all"
+        );
+        apply(&mut cfg, "ws_path_wake", Some("off")).unwrap();
+        assert_eq!(cfg.ws_path_wake, Some(false));
+        assert_eq!(
+            current_value(&cfg, "ws_path_wake").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("WS_PATH_WAKE")
+                .map(String::as_str),
+            Some("0"),
+            "what the bridge writes for false, which the default-on gate reads as off"
+        );
+        apply(&mut cfg, "ws_path_wake", None).unwrap();
+        assert_eq!(cfg.ws_path_wake, None, "clear → built-in default");
     }
 
     /// FR-138 — keeping a session through the control socket's loss is opt-in,
