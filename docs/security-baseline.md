@@ -379,7 +379,7 @@ roles do not.
   The rest of the network module's gated writes followed in #4218, and a guard now
   holds the order in every module ([below](#a-gated-write-decides-its-gate-before-it-reads-its-body)).
 - ⚠️ **The forward itself reads no permission bit, and must not.**
-  `handle_forward_request` (`crates/modules/network/src/tunnel.rs:1312`) asks only
+  `handle_forward_request` (`crates/modules/network/src/tunnel.rs:1510`) asks only
   the policies: default deny, first match. The policy IS the grant. It exists to let
   people who hold no management bit reach what a holder named them for, so a bit on
   the forward would either defeat it or repeat it. When a policy names a role, the
@@ -1451,9 +1451,9 @@ person at the device cannot turn the record off.
 The value in the daemon's line is never a secret, because no secret is on the config surface:
 `agent_token`, `ssh_host_key`, `overlay_wg_secret_key`, each `[[orgs]]` entry's own, and FR-52's
 password record have no row there, and `apply` refuses them like any unknown key
-(`crates/agent-core/src/config_surface.rs:2927`). Two tests lock it:
-`secrets_and_identity_are_not_exposed` (`:5037`) and
-`no_external_credential_key_is_editable_through_the_config_surface` (`:5859`).
+(`crates/agent-core/src/config_surface.rs:2939`). Two tests lock it:
+`secrets_and_identity_are_not_exposed` (`:5084`) and
+`no_external_credential_key_is_editable_through_the_config_surface` (`:5906`).
 
 #3831 widened the allowlist by one read: `EncoderCaps`, the companion's encoder matrix. The
 daemon answers it from the probe's cached summary alone (`caps::summarize_cached`,

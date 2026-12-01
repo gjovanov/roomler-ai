@@ -22,6 +22,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use roomler_core::cluster::session_slots::{Lease, SessionSlots};
+use roomler_core::ws::budget::Mark;
 
 use roomler_ai_remote_control::audit::AuditSink;
 use roomler_ai_remote_control::consent::{
@@ -219,11 +220,11 @@ impl CancelReason {
 /// notification lands.
 ///
 /// The reason is an atomic beside the `Notify` rather than a value sent
-/// through it, so every trigger keeps the notify call it had: `notify_one`
-/// latches a permit for a loop that is mid-dispatch, and `cancel_all_agents`'
-/// `notify_waiters` does not. With two triggers on one connection the later
-/// write wins. A notification with nothing recorded reads `None`
-/// (`by=unknown`), never a panic.
+/// through it. Every trigger notifies with `notify_one`, which latches a
+/// permit for a loop that is mid-dispatch: the loop builds `notified()` in
+/// each `select!` turn, so a wake that stores nothing misses it (#4742).
+/// With two triggers on one connection the later write wins. A notification
+/// with nothing recorded reads `None` (`by=unknown`), never a panic.
 #[derive(Default)]
 pub struct AgentCancel {
     notify: Notify,
@@ -879,6 +880,12 @@ pub struct HubInner {
     /// this pod renews (`slot_leases`) and gives back when the session ends
     /// (`terminate_with_limit`, the one place every session ends).
     slotted: DashMap<ObjectId, Lease>,
+    /// FR-162 P2 — the mark each session's viewer connection carries in the
+    /// pod's socket table, beside the sender of the connection it was set on.
+    /// While it is held that connection's seat is never the idle one the
+    /// budget ends. The remote module sets it and hands it over; the hub only
+    /// holds it ([`Hub::keep_mark`]).
+    marks: DashMap<ObjectId, (ClientTx, Mark)>,
 
     /// FR-155 P1b — per (tenant, agent), the generation a rotation named and
     /// how long this pod refuses a registration below it (`hub::rotation`).
@@ -920,6 +927,7 @@ impl Hub {
                 exec_waiters: ExecWaiters::default(),
                 session_slots: std::sync::OnceLock::new(),
                 slotted: DashMap::new(),
+                marks: DashMap::new(),
                 floors: DashMap::new(),
                 token_rotation: AtomicBool::new(false),
             }),
@@ -1131,7 +1139,7 @@ impl Hub {
             // surfaces as a transient. Instead:
             //   1. Push a structured `ServerMsg::Goodbye {
             //      reason: ReplacedByNewerConnection }` via try_send.
-            //   2. `notify_waiters()` on the cancel so the read-loop
+            //   2. `notify_one()` on the cancel so the read-loop
             //      exits within milliseconds.
             //   3. drop(prev) — closes the channel; pump task exits
             //      cleanly after forwarding the Goodbye to the socket.
@@ -1481,17 +1489,17 @@ impl Hub {
     }
 
     /// Phase A-1 graceful shutdown: fire every registered agent's
-    /// displacement-cancel notify so each read loop exits within
-    /// milliseconds and runs its OWN teardown (unregister, gated
-    /// mark-offline, presence release) — the per-socket teardown is the
-    /// single source of cleanup truth, so shutdown reuses it instead of
-    /// duplicating it. Returns the notified agent ids for the caller's
-    /// belt-and-braces bulk cleanup.
+    /// displacement-cancel notify, which latches (#4742): a parked read loop
+    /// exits within milliseconds, and one that is mid-dispatch sees the
+    /// cancel on its next turn. Each runs its OWN teardown (unregister, gated
+    /// mark-offline, presence release), the single source of cleanup truth,
+    /// so shutdown reuses it instead of duplicating it. Returns the notified
+    /// agent ids for the caller's belt-and-braces bulk cleanup.
     pub fn cancel_all_agents(&self) -> Vec<ObjectId> {
         let ids: Vec<ObjectId> = self.inner.agents.iter().map(|a| *a.key()).collect();
         for entry in self.inner.agents.iter() {
             entry.value().cancel.set_reason(CancelReason::Shutdown);
-            entry.value().cancel.notify_waiters();
+            entry.value().cancel.notify_one();
         }
         ids
     }
@@ -1546,6 +1554,74 @@ impl Hub {
         for session_id in orphaned {
             let _ = self.viewer_gone(session_id, tx);
         }
+        // FR-162 P2 — every mark this connection carried goes with it. A
+        // session held for its viewer carries one again at the rejoin, on the
+        // connection that rejoins.
+        let carried: Vec<ObjectId> = self
+            .inner
+            .marks
+            .iter()
+            .filter(|e| ptr_eq(&e.value().0, tx) || e.value().0.is_closed())
+            .map(|e| *e.key())
+            .collect();
+        for session_id in carried {
+            // Taken out first, so the mark drops with no guard of the map held.
+            let gone = self
+                .inner
+                .marks
+                .remove_if(&session_id, |_, (t, _)| ptr_eq(t, tx) || t.is_closed());
+            drop(gone);
+        }
+    }
+
+    /// FR-162 P2 — keep `mark` with `session_id` for as long as `tx`, the
+    /// sender of the connection the mark was set on, is that session's
+    /// controller. The remote module sets the mark before the session is made
+    /// or rejoined, and the hub only holds it. It goes when the session ends
+    /// (`end_removed`), when that connection goes
+    /// ([`Self::unregister_controller`]), and when a rejoin keeps the mark of
+    /// the connection that rejoined in its place. A session that leaves this
+    /// hub for its device's claim keeps it: its viewer's page still shows it,
+    /// until that connection ends or asks to replace it
+    /// ([`Self::end_replaced`]). `false`, the mark dropped, when the session
+    /// has ended or has another controller.
+    pub fn keep_mark(&self, session_id: ObjectId, tx: &ClientTx, mark: Mark) -> bool {
+        let mut mark = Some(mark);
+        // A mark not kept drops at the end of this function, with no lock held.
+        self.keep_marked(session_id, tx, &mut mark)
+    }
+
+    /// [`Self::keep_mark`], with the mark taken out of `mark` only when the
+    /// session keeps it: a mark it does not keep stays with the caller.
+    fn keep_marked(&self, session_id: ObjectId, tx: &ClientTx, mark: &mut Option<Mark>) -> bool {
+        if mark.is_none() {
+            return false;
+        }
+        let Some(arc) = self
+            .inner
+            .sessions
+            .get(&session_id)
+            .map(|e| e.value().clone())
+        else {
+            return false;
+        };
+        let replaced = {
+            let s = arc.lock();
+            let viewer = s.controller_tx.as_ref().is_some_and(|t| ptr_eq(t, tx));
+            if s.phase == SessionPhase::Closed || !viewer {
+                return false;
+            }
+            let Some(mark) = mark.take() else {
+                return false;
+            };
+            // Under the session's lock: an end reads the session closed under
+            // it before it takes the mark out, so a mark kept here is one that
+            // end finds.
+            self.inner.marks.insert(session_id, (tx.clone(), mark))
+        };
+        // The mark it replaced drops here, with no lock held.
+        drop(replaced);
+        true
     }
 
     /// P3 — a live session's `(tenant_id, controller_user_id)`, for
@@ -2748,6 +2824,10 @@ impl Hub {
                 s.attach_seq,
             )
         };
+        // FR-162 P2 — the viewer's seat carries this session no more. Taken
+        // out once the session reads closed, so a mark kept meanwhile
+        // ([`Self::keep_mark`]) is one this finds.
+        drop(self.inner.marks.remove(&session_id));
 
         // Decrement agent session counter.
         if let Some(mut a) = self.inner.agents.get_mut(&agent_id) {
@@ -3583,6 +3663,21 @@ impl Hub {
     }
 
     pub fn dispatch(&self, ctx: &DispatchCtx, msg: ClientMsg) -> Result<()> {
+        self.dispatch_marked(ctx, msg, &mut None)
+    }
+
+    /// FR-162 P2 — [`Self::dispatch`], with the mark the remote module set
+    /// on the connection a controller's frame came on. The session a request
+    /// makes, or the live one it joins on the same connection, takes it out
+    /// of `mark` and keeps it ([`Self::keep_mark`]). Any other frame, and a
+    /// refused request, leave it with the caller, which holds it while it
+    /// asks another pod for the device.
+    pub fn dispatch_marked(
+        &self,
+        ctx: &DispatchCtx,
+        msg: ClientMsg,
+        mark: &mut Option<Mark>,
+    ) -> Result<()> {
         match (ctx.role, msg) {
             (
                 Role::Controller,
@@ -3676,11 +3771,11 @@ impl Hub {
                     }
                     (None, None) => (Vec::new(), None),
                 };
-                self.create_session_full(
+                let session_id = self.create_session_full(
                     agent_id,
                     user_id,
                     name,
-                    tx,
+                    tx.clone(),
                     permissions,
                     browser_caps,
                     preferred_transport,
@@ -3712,6 +3807,7 @@ impl Hub {
                     ctx.slot.clone(),
                     local_relay_answer,
                 )?;
+                self.keep_marked(session_id, &tx, mark);
                 Ok(())
             }
             (Role::Agent, ClientMsg::AgentLocalRelay { relay }) => {
@@ -9223,5 +9319,69 @@ mod tests {
             &event(serde_json::json!({ "agent_id": a, "tenant_id": t, "generation": 1 })),
         );
         assert!(!hub.is_agent_online(agent), "a whole envelope ends it");
+    }
+
+    /// #4742 — a pod's shutdown reaches an agent socket whatever its read
+    /// loop is doing when the sweep runs. The loop builds `cancel.notified()`
+    /// inside each `select!` turn (`socket.rs:709`), so a loop that is
+    /// handling a message waits on nothing at that instant: it must find the
+    /// cancel latched on its next turn, and read `by=shutdown` the way the
+    /// loop builds it (`SocketEnd::Cancelled(cancel.reason())`). A loop that
+    /// is parked on its cancel wakes at once, as it always has.
+    #[tokio::test]
+    async fn a_pods_shutdown_reaches_a_busy_agent_socket_and_wakes_a_parked_one() {
+        use crate::socket_end::SocketEnd;
+        let hub = test_hub().await;
+        let register = |agent_id| {
+            hub.register_agent(
+                agent_id,
+                ObjectId::new(),
+                ObjectId::new(),
+                OsKind::Linux,
+                3,
+                false,
+                false,
+            )
+        };
+        let (busy_id, parked_id) = (ObjectId::new(), ObjectId::new());
+        let (_tx1, busy, _rx1) = register(busy_id);
+        let (_tx2, parked, _rx2) = register(parked_id);
+
+        // The parked connection's loop: its `select!` polled the cancel and
+        // found nothing, so it waits on it. It says so once it does.
+        let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel();
+        let parked_loop = tokio::spawn(async move {
+            let notified = parked.notified();
+            tokio::pin!(notified);
+            let first = futures::poll!(notified.as_mut());
+            waiting_tx.send(first.is_pending()).unwrap();
+            notified.await;
+            SocketEnd::Cancelled(parked.reason()).by()
+        });
+        assert!(waiting_rx.await.unwrap(), "parked: nothing has fired yet");
+
+        // The busy connection's loop is handling a message: nothing of it
+        // waits on its cancel while the sweep runs.
+        let swept = hub.cancel_all_agents();
+        assert_eq!(swept.len(), 2, "the sweep names both connections");
+        assert!(swept.contains(&busy_id) && swept.contains(&parked_id));
+
+        // Its next turn builds `cancel.notified()` afresh, and the cancel is
+        // there.
+        tokio::time::timeout(Duration::from_millis(50), busy.notified())
+            .await
+            .expect("the sweep latches its cancel for a loop that is mid-dispatch (#4742)");
+        assert_eq!(
+            SocketEnd::Cancelled(busy.reason()).by(),
+            Some("shutdown"),
+            "the busy loop's disconnect line"
+        );
+
+        // The parked loop wakes, as it always has.
+        let woke = tokio::time::timeout(Duration::from_millis(50), parked_loop)
+            .await
+            .expect("the sweep wakes a loop parked on its cancel")
+            .expect("the parked loop's task");
+        assert_eq!(woke, Some("shutdown"), "the parked loop's disconnect line");
     }
 }

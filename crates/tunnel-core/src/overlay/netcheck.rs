@@ -260,6 +260,10 @@ mod tests {
     /// dial's datagram must come back through the "allocation" and match
     /// the tag; a dead responder times out to `false`.
     #[tokio::test]
+    #[cfg_attr(
+        windows,
+        ignore = "its subject, probe_relay_band, dials from a socket bound on 0.0.0.0 as the relay dialer does, which raises a firewall prompt on Windows (#4500)"
+    )]
     async fn relay_band_probe_round_trips_via_the_allocation() {
         use crate::transport::relay::UdpRelayConn;
         // "Allocation": a socket whose recv the probe reads. "Relayed

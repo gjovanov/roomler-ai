@@ -49,6 +49,9 @@ pub struct JoinRuntime {
     /// The daemon-wide config write lock (P6), shared with the CLI
     /// re-enroll / updater / route-reconciler writers.
     pub write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// FR-155 P3b — the run's one-row gate: a join takes the lock before its
+    /// exchange, so its token is spent only with the lock in hand.
+    pub gate: crate::one_row::write::Gate,
     /// Spawns a supervised signaling loop for a freshly appended org.
     pub spawn_org: Box<dyn Fn(OrgEntry) + Send + Sync>,
 }
@@ -77,6 +80,7 @@ pub async fn join_from_push(
         cfg,
         &rt.config_path,
         rt.write_lock.clone(),
+        &rt.gate,
         enrollment_token,
         label,
         overlay_mode,
@@ -115,11 +119,31 @@ pub async fn join_org(
     cfg: &AgentConfig,
     config_path: &std::path::Path,
     write_lock: Arc<tokio::sync::Mutex<()>>,
+    gate: &crate::one_row::write::Gate,
     enrollment_token: &str,
     label: Option<&str>,
     overlay_mode: Option<&str>,
 ) -> Result<JoinOutcome> {
-    let fresh = crate::enrollment::enroll(EnrollInputs {
+    use crate::one_row::write::{JOIN_EVERY, JOIN_EXCHANGE_WITHIN, JOIN_WITHIN};
+    // FR-155 P3b (W16) — the one-row lock before the exchange. The pushed
+    // token is single-use: one spent and then not saved would leave a server
+    // row this device does not keep, so the join waits for the lock first,
+    // up to JOIN_WITHIN (the token lives 600 s), and is refused with its token
+    // unused when another run holds the lock that long.
+    let Ok(permit) = gate.take_within(JOIN_WITHIN, JOIN_EVERY, None).await else {
+        warn!(
+            lock = crate::one_row::ONE_ROW_LOCK,
+            waited_secs = JOIN_WITHIN.as_secs(),
+            "rc:agent.join_org refused — another run held the one-row lock for the whole wait; \
+             the pushed token was not used (FR-155 P3b)"
+        );
+        bail!(
+            "another run held {} for {} s: the join is refused, and the pushed token was not used",
+            crate::one_row::ONE_ROW_LOCK,
+            JOIN_WITHIN.as_secs()
+        );
+    };
+    let exchange = crate::enrollment::enroll(EnrollInputs {
         server_url: &cfg.server_url,
         enrollment_token,
         machine_id: &cfg.machine_id,
@@ -130,8 +154,20 @@ pub async fn join_org(
         install: None,
         // #3565 — the daemon joins the org itself, so it names itself.
         program: EnrollingProgram::new(EnrollingProgramName::Roomlerd, env!("CARGO_PKG_VERSION")),
-    })
-    .await
+    });
+    // The exchange runs inside the hold of the one-row lock, so a slow server
+    // must not stretch that hold: it is bounded while the lock is on.
+    let fresh = if gate.is_on() {
+        match tokio::time::timeout(JOIN_EXCHANGE_WITHIN, exchange).await {
+            Ok(fresh) => fresh,
+            Err(_) => Err(anyhow::anyhow!(
+                "the server did not answer within {} s",
+                JOIN_EXCHANGE_WITHIN.as_secs()
+            )),
+        }
+    } else {
+        exchange.await
+    }
     .context("exchanging the pushed enrollment token")?;
 
     // Serialize with every other config writer (CLI re-enroll, updater,
@@ -148,6 +184,7 @@ pub async fn join_org(
             // answer's own server and token, off the write lock: the removal
             // is a network call.
             drop(_guard);
+            drop(permit);
             return Err(crate::enrollment::remove_refused_row(e).await);
         }
     };
@@ -260,6 +297,7 @@ pub async fn join_org(
         .cloned()
         .context("appended org vanished from the merged config")?;
     drop(_guard);
+    drop(permit);
 
     // A NEW org needs a supervisor. An EXISTING one needs a RE-start, and
     // only when something it was spawned with actually changed: a running
@@ -364,6 +402,7 @@ mod tests {
             &cfg,
             &path,
             Arc::new(tokio::sync::Mutex::new(())),
+            &crate::one_row::write::Gate::off(),
             "a-pushed-token",
             None,
             None,
@@ -378,6 +417,91 @@ mod tests {
             ),
             Err(e) => (before, after, seen, e),
         }
+    }
+
+    /// M67 — a pushed join waits for the one-row lock before its exchange.
+    /// While another run holds the lock the server is asked nothing and the
+    /// file is not written, and at [`JOIN_WITHIN`] the join is refused with
+    /// its token unused. A join whose wait sees the lock let go exchanges
+    /// its token then, and writes the org.
+    ///
+    /// [`JOIN_WITHIN`]: crate::one_row::write::JOIN_WITHIN
+    #[tokio::test(start_paused = true)]
+    async fn a_join_waits_for_the_lock_before_it_uses_its_token() {
+        use crate::one_row::write::JOIN_WITHIN;
+        use crate::one_row::write::testing::{FakeLock, gate};
+        use roomler_node_core::pairing::test_http::scripted_server;
+        let answer = r#"{"agent_id":"aid-acme","tenant_id":"tid-acme","agent_token":"ACME-TOK"}"#;
+        let (server, seen) = scripted_server(vec![("200 OK", answer)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = base();
+        cfg.server_url = server;
+        crate::config::save(&path, &cfg).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let lock = FakeLock::new();
+        let gate = gate(&lock);
+        let l2 = Arc::new(tokio::sync::Mutex::new(()));
+        lock.hold_elsewhere(true);
+
+        let start = tokio::time::Instant::now();
+        let refused = join_org(
+            &cfg,
+            &path,
+            l2.clone(),
+            &gate,
+            "a-pushed-token",
+            Some("acme"),
+            None,
+        )
+        .await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the token is not used while another run holds the lock"
+        );
+        assert_eq!(
+            start.elapsed(),
+            JOIN_WITHIN,
+            "refused at the end of its wait"
+        );
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing written");
+
+        let joining = join_org(&cfg, &path, l2, &gate, "a-pushed-token", Some("acme"), None);
+        let free_later = async {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            assert!(seen.lock().unwrap().is_empty(), "still nothing asked");
+            lock.hold_elsewhere(false);
+            // The exchange is real I/O: the clock runs from here.
+            tokio::time::resume();
+        };
+        let (joined, ()) = tokio::join!(joining, free_later);
+        assert_eq!(
+            joined.unwrap(),
+            JoinOutcome::Joined {
+                label: "acme".into(),
+                supervised: false
+            }
+        );
+        let paths: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.path.clone())
+            .collect();
+        assert_eq!(paths, ["/api/agent/enroll"]);
+        let written = crate::config::load(&path).unwrap();
+        assert!(
+            written
+                .orgs
+                .iter()
+                .any(|o| o.label == "acme" && o.agent_token == "ACME-TOK")
+        );
+        assert_eq!(
+            lock.alive.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "let go after"
+        );
     }
 
     /// #4352 (T6 at a caller) — the config is left byte for byte, and the row

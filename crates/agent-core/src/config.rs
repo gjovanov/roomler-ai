@@ -595,6 +595,14 @@ pub struct AgentConfig {
     /// default: off while field-proven. Agent (target) side.
     #[serde(default)]
     pub tunnel_peers_survive_reattach: Option<bool>,
+    /// FR-158 P3 — keep this device's live quic-v1 tunnel sessions through the
+    /// loss of its control socket, for the window the server announces
+    /// (capped at 120 s), and claim them back in the next hello, instead of
+    /// ending them with the socket (`ROOMLERD_TUNNEL_SESSIONS_SURVIVE_REATTACH`).
+    /// Built-in default: OFF. The device's own switch: no desired config can
+    /// push it. See `tunnel_sessions_survive_reattach` in the config surface.
+    #[serde(default)]
+    pub tunnel_sessions_survive_reattach: Option<bool>,
     /// Make-before-break carrier upgrades (`ROOMLERD_OVERLAY_MBB`).
     /// Built-in default: on.
     #[serde(default)]
@@ -3101,6 +3109,7 @@ pub fn test_fixture() -> AgentConfig {
         tunnel_derp_fallback: None,
         tunnel_reupgrade: None,
         tunnel_peers_survive_reattach: None,
+        tunnel_sessions_survive_reattach: None,
         overlay_mbb: None,
         overlay_lan_iface_filter: None,
         overlay_wsl_mirrored_guard: None,
@@ -3359,7 +3368,7 @@ mod derived_port_tests {
     }
 }
 
-pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 97] {
+pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 98] {
     [
         ("SHARED_ENCODER", cfg.shared_encoder),
         ("AREA_MIN_BITRATE", cfg.area_min_bitrate),
@@ -3418,6 +3427,10 @@ pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 97]
         (
             "TUNNEL_PEERS_SURVIVE_REATTACH",
             cfg.tunnel_peers_survive_reattach,
+        ),
+        (
+            "TUNNEL_SESSIONS_SURVIVE_REATTACH",
+            cfg.tunnel_sessions_survive_reattach,
         ),
         ("OVERLAY_MBB", cfg.overlay_mbb),
         ("OVERLAY_LAN_IFACE_FILTER", cfg.overlay_lan_iface_filter),
@@ -5353,6 +5366,38 @@ pub fn load_without_restore(path: &PathBuf) -> Result<AgentConfig> {
     let cfg = try_load(path)?;
     note_unknown_keys(path);
     Ok(cfg)
+}
+
+/// FR-155 P3b — [`load`] that writes nothing: the config at `path`, else its
+/// last good copy ([`prev_path`]), read and checked as [`load`] reads it,
+/// with that copy's run marks cleared, and nothing put back. For a read of a
+/// file this process may not write now (root's daemon on a Mac while another
+/// run holds the one-row lock) or need not write (a read): the next writer,
+/// which holds the right to write, restores the file.
+pub fn load_without_writing(path: &PathBuf) -> Result<AgentConfig> {
+    let err = match try_load(path) {
+        Ok(cfg) => {
+            note_unknown_keys(path);
+            return Ok(cfg);
+        }
+        Err(e) => e,
+    };
+    let prev = prev_path(path);
+    match load_copy(path, &prev, &err) {
+        Ok((mut cfg, _)) => {
+            tracing::warn!(
+                path = %path.display(),
+                read_from = %prev.display(),
+                error = %format!("{err:#}"),
+                "config unreadable or missing: read from the previous good copy, and nothing \
+                 written; the next save puts the file back"
+            );
+            // #4157 — the copy's run marks say nothing of how its run ended.
+            clear_run_marks(&mut cfg);
+            Ok(cfg)
+        }
+        Err(_) => Err(err),
+    }
 }
 
 /// #4176 — what the machine config under `tree`, which is not there, can be
@@ -9087,6 +9132,37 @@ tenant_id = "tid2"
         cfg.machine_name = "renamed".into();
         save(&path, &cfg).expect("a later save: rotates the marked config to .prev");
         (dir, path, 1_000_060)
+    }
+
+    /// FR-155 P3b (M68, this crate's part) — a read that writes nothing: a
+    /// missing or unreadable live file is read from its copy, with the copy's
+    /// run marks cleared, and neither file is written.
+    #[test]
+    fn a_read_of_roots_file_writes_nothing() {
+        for unreadable in [false, true] {
+            let (_dir, path, _now) = with_a_copy_a_run_marked();
+            if unreadable {
+                std::fs::write(&path, vec![0u8; 64]).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let live = std::fs::read(&path).ok();
+            let copy = std::fs::read(prev_path(&path)).unwrap();
+            let read = load_without_writing(&path).expect("read from the copy");
+            assert_eq!(
+                std::fs::read(&path).ok(),
+                live,
+                "unreadable={unreadable}: the live file as it was"
+            );
+            assert_eq!(
+                std::fs::read(prev_path(&path)).unwrap(),
+                copy,
+                "the copy as it was"
+            );
+            assert_eq!(read.machine_name, "host", "the copy's values");
+            assert!(!read.last_run_unhealthy, "the copy's run marks cleared");
+            assert_eq!(read.last_run_boot, None);
+        }
     }
 
     /// #4157 — a restore clears the run marks the copy carries, missing and

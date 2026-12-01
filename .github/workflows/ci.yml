@@ -61,6 +61,7 @@ jobs:
       pull-requests: read
     outputs:
       heavy: ${{ steps.files.outputs.heavy }}
+      binds: ${{ steps.files.outputs.binds }}
     steps:
       - name: Docs only, or not
         id: files
@@ -72,7 +73,14 @@ jobs:
           set +e
           set -uo pipefail
           heavy=true
+          binds=true
           docs='^(docs/|\.claude/)|^[^/]+\.md$'
+          # #4550 — what tunnel-core's and the CLI's tests are built from, where a bind
+          # can change: the two crates, the TURN-over-TCP crate, the vendored forks
+          # (webrtc-rs gathers), the workspace's dependency versions, the bind audit's
+          # scripts and this file. windows-agent-sessions runs those suites under the
+          # bind audit only when one of these changed, and on every master push.
+          bindsrc='^(crates/(tunnel-core|tcp-turn-conn|vendored)/|agents/roomler-cli/|scripts/test-binds-|Cargo\.(toml|lock)$|\.github/workflows/ci\.yml$)'
           if files=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files?per_page=100" \
                        --jq '.[] | .filename, (.previous_filename // empty)'); then
             n=$(printf '%s\n' "$files" | grep -c .)
@@ -80,10 +88,14 @@ jobs:
             echo "${n} paths changed; outside the docs:"
             printf '%s\n' "$other" | head -20
             if [ "$n" -gt 0 ] && [ "$n" -lt 3000 ] && [ -z "$other" ]; then heavy=false; fi
+            mine=$(printf '%s\n' "$files" | grep -cE "$bindsrc")
+            echo "${mine} of them are what tunnel-core's and the CLI's tests are built from (#4550)"
+            if [ "$n" -gt 0 ] && [ "$n" -lt 3000 ] && [ "$mine" -eq 0 ]; then binds=false; fi
           else
             echo "::warning::the PR's file list did not load, so every job runs"
           fi
           echo "heavy=${heavy}" >> "$GITHUB_OUTPUT"
+          echo "binds=${binds}" >> "$GITHUB_OUTPUT"
           if [ "$heavy" = false ]; then
             echo "::notice title=Docs-only change::the Rust, macOS, Windows, FFmpeg and profiles jobs skip on this PR (FR-6 wave 35)"
           fi
@@ -1682,10 +1694,11 @@ jobs:
       # the root update helper's wait for live work, beside the child's
       # `live-work` verb (H6 runs here alone: the child's socket folder). #4053: and `indicator::panel_gate::` (the panel's gate, on the Mac it serves) with `indicator::console_watch::` (the console-session reader on a real notify(3), a name of its own). #4119: and `indicator::exit_net::` (the panel's exit net, in copies of the test binary: an exit inside a marked call leaves with its own code, 32, never the requested restart's 9, and every other keeps its code, on the libc whose `exit` it hooks). #4071: and `daemon_error::` with `app::no_enrollment_exit_tests::`: a `run --supervised` with no config leaves with 78 on a Mac, the one platform where `detect_here` answers FR-43's supervisor. #4157: and `app::config_at_start::`, with `app::no_enrollment_exit_tests::` above (what a root daemon's `run` does with a missing config: an enrolled copy is restored, and with none it ends with `NoConfig` as before). FR-149 P1: and `indicator::session_panel::` (a one-row Mac's questions on the screen worker's panel: the chain, the worker's gate, a late `shown` taken down, D4's two cases, with stood-in readers and the real delegation channel), which compiles in every build, the panel's own `mac` half only with `viewer-indicator-macos` (the check above), with P1's three cells in other modules: the frames and the word (`delegate::tests::`) and the click on the app's road (`localapi_state::tests::`). Its C2 cell is `indicator::panel_gate::`'s. #3559: and `consent::tests::` (the prompt wait on paused time). And `instance_lock::`: the single-instance lock on a Mac's own file system. A fresh path and a file already there are taken; a FIFO or a folder at the lock's path is refused and left as it is.
       # FR-155 P3-2: and `credential_rotation::`, root's daemon carrying the re-key on the platform that runs it: the look's order, its stops and the server's answers, on paused time with stood-in records, config and server, and one cell on a real config file.
+      # FR-155 P3-3: and `key_order::` with `signaling::key_order_tests::` and M16 (`remote_config::tests::a_key_order_changes_an_overlay_off_orgs_entry`): a key order on an `[[orgs]]` entry of root's daemon on a Mac waits for live work while the entry's overlay is off, and these cells run on the platform whose daemon waits.
       - name: cargo check + test the agent's Mac-only units
         run: |
           cargo check -p roomlerd --lib --bins
-          cargo test -p roomlerd --lib --features clipboard,enigo-input -- macos_supervisor:: input::layout_mac:: apps:: macos_spawn:: thread_dump:: encode::clock:: exec::tests::a_command_keeps_only_its_standard_streams exec::mac_console_lookup_tests companion::tray_start_tests:: power:: consent_relay:: person_socket::machine_reply_tests:: one_row:: one_row_home:: helper_gate:: indicator::panel_gate:: indicator::console_watch:: indicator::exit_net:: daemon_error:: app::no_enrollment_exit_tests:: app::config_at_start:: indicator::session_panel:: delegate::tests::a_panel_question_is_read_on_the_attached_channel_only delegate::tests::the_panel_word_is_kept_by_equality localapi_state::tests::a_session_panel_click_on_the_roots_question_takes_the_apps_road consent::tests:: instance_lock:: credential_rotation::
+          cargo test -p roomlerd --lib --features clipboard,enigo-input -- macos_supervisor:: input::layout_mac:: apps:: macos_spawn:: thread_dump:: encode::clock:: exec::tests::a_command_keeps_only_its_standard_streams exec::mac_console_lookup_tests companion::tray_start_tests:: power:: consent_relay:: person_socket::machine_reply_tests:: one_row:: one_row_home:: helper_gate:: indicator::panel_gate:: indicator::console_watch:: indicator::exit_net:: daemon_error:: app::no_enrollment_exit_tests:: app::config_at_start:: indicator::session_panel:: delegate::tests::a_panel_question_is_read_on_the_attached_channel_only delegate::tests::the_panel_word_is_kept_by_equality localapi_state::tests::a_session_panel_click_on_the_roots_question_takes_the_apps_road consent::tests:: instance_lock:: credential_rotation:: key_order:: signaling::key_order_tests:: remote_config::tests::a_key_order_changes_an_overlay_off_orgs_entry
 
       # #3813 — the real clipboard on a Mac. A test that writes it replaces
       # what the person at the Mac had copied, so each such test runs only
@@ -1736,6 +1749,27 @@ jobs:
           if [ "$RC" != 0 ]; then echo "::error::the files channel tests failed under sudo (exit $RC)"; exit 1; fi
           grep -q 'as_root::a_root_process_on_a_mac_declines_the_files_channel \.\.\. ok' /tmp/files3757-root.log \
             || { echo "::error::the root test did not run and pass under sudo"; exit 1; }
+
+      # FR-158 P3a — the exit's kept tunnel sessions on a Mac: the kept table's
+      # cells, the arms that feed it, the hello's `tunnel-resume` and the reap's
+      # `kept_deadline`. None of it is Mac-only, but this job runs no other
+      # tunnel cell of the agent, so without this step a green Mac lane would
+      # say only that P3a compiles here. In the step above's build.
+      - name: cargo test the exit's kept tunnel sessions on a Mac (FR-158 P3a)
+        run: |
+          cargo test -p roomlerd --lib --features clipboard,enigo-input -- tunnel::kept:: tunnel::reap:: signaling::tests::tunnel_keep:: signaling::announce_tests::the_hello_says_tunnel_resume_exactly_while_the_switch_is_on
+
+      # FR-158 P3b — the client's kept tunnel sessions on a Mac: the hub's
+      # cells (what a socket's loss keeps, the claim, the sends that wait and
+      # their cap, the deadline, every way out of the hub's kept sessions),
+      # with P1b's three beside them, which hold the path with the switch off.
+      # None of it is Mac-only either; as with P3a's step above, without it a
+      # green Mac lane would say only that P3b compiles here. The cells are
+      # named one by one: they share no module of their own. In the step
+      # above's build.
+      - name: cargo test the client's kept tunnel sessions on a Mac (FR-158 P3b)
+        run: |
+          cargo test -p roomlerd --lib --features clipboard,enigo-input -- tunnel::client_mgr::tests::a_kept_ tunnel::client_mgr::tests::a_session_opened_as_its_socket_dropped_is_not_kept tunnel::client_mgr::tests::a_promoted_session_on_a_kept_route_is_kept_or_ended_as_it_was_live tunnel::client_mgr::tests::a_terminal_exit_ends_the_kept_client_sessions tunnel::client_mgr::tests::a_stranded_exit_ends_the_client_sessions_its_loss_kept tunnel::client_mgr::tests::the_hub_claims_its_kept_sessions_with_role_client tunnel::client_mgr::tests::resumed_is_consumed_by_the_hub_only_for_a_session_it_holds tunnel::client_mgr::tests::the_client_keeps_only_with_the_switch_on_and_a_window tunnel::client_mgr::tests::every_way_out_of_the_clients_kept_table_ends_its_session tunnel::client_mgr::tests::a_quic_session_ tunnel::client_mgr::tests::a_session_outside_fr_158
 
       # #3736 — the LocalAPI on a real Mac: the per-user socket lives in the
       # person's own temp folder and nowhere shared, a client keeps a socket
@@ -2083,7 +2117,10 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.heavy == 'true') }}
     runs-on: windows-latest
-    timeout-minutes: 40
+    # #4550 — 50, not 40: the agent's steps took 16 min warm on master
+    # (2026-11-28), and tunnel-core's and the CLI's audited runs below may take
+    # up to 10 and 5 more, past their build.
+    timeout-minutes: 50
     # #3352 — the first failing command fails the step; see windows-overlay-clippy.
     defaults:
       run:
@@ -2192,6 +2229,29 @@ jobs:
           grep -q "ROOMLERD_TEST_REAL_CLIPBOARD unset: skipping write_then_read_round_trip_and_survives_clone_drop" "$RUNNER_TEMP/clip-plain.log"
           ROOMLERD_TEST_REAL_CLIPBOARD=1 cargo test -p roomlerd --lib --features "$F" -- clipboard::tests::write_then_read_round_trip_and_survives_clone_drop --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/clip-real.log"
           grep -q "real-clipboard: the round trip ran and outlived a clone's drop" "$RUNNER_TEMP/clip-real.log"
+
+      # #4550 — tunnel-core's lib tests and the CLI's tests on Windows, under the
+      # bind audit, as the agent's suite above runs (docs/testing.md, "How tests
+      # bind"). No other lane runs them on Windows: windows-overlay-clippy only
+      # lints tunnel-core's tests, and rust-agent runs both suites on Linux, with
+      # these same commands. On a master push, and on a PR that changes what they
+      # are built from (the changes job's `binds`). After the agent's steps, with
+      # `!cancelled()`, so a red in one suite never hides another's report. Built
+      # first, outside the audit; each run is cut off by GNU `timeout`, by path
+      # (Windows has a timeout.exe that only waits), so the report still runs
+      # after a test that hangs on Windows.
+      - name: Build tunnel-core's and the CLI's tests (#4550)
+        id: binds-build
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.binds == 'true') }}
+        run: |
+          cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib --no-run
+          cargo test -p roomler-cli --lib --no-run
+      - name: tunnel-core's tests on Windows, every bind on loopback (#4550)
+        if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
+        run: bash scripts/test-binds-run.sh 'tunnel_core-*.exe' /usr/bin/timeout 600 cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- --test-threads=1
+      - name: The CLI's tests on Windows, every bind on loopback (#4550)
+        if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
+        run: bash scripts/test-binds-run.sh 'roomler_cli-*.exe' /usr/bin/timeout 300 cargo test -p roomler-cli --lib
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.
@@ -3370,3 +3430,30 @@ jobs:
         run: node scripts/test-peers-audit.cjs --selftest
       - name: Every peer a test builds, and every session peer it drives, is confined
         run: node scripts/test-peers-audit.cjs
+
+  scoped-default-audit:
+    # #4696 — a scoped tracing default is set in the capture helper and in the
+    # production callers the audit lists, and nowhere else:
+    # scripts/scoped-default-audit.cjs says what it reads. #3403's six entries
+    # in the root clippy.toml refuse those calls, but clippy reports every
+    # `disallowed-methods` entry under one lint, so an `#[expect]` written for
+    # another entry (#3938's `fmt` ones, which a hand-written capture needs)
+    # hides the six for its whole scope. The audit reads the calls by name, so
+    # no attribute hides one. The job takes seconds, so it runs on every pull
+    # request, docs-only ones too, with no `needs`, as a job of its own: a step
+    # in rust-lint would move every line below it that a doc anchors. The
+    # self-test runs first, so a green job means the audit caught every planted
+    # call.
+    #
+    # Appended after the last job.
+    name: A test sets a scoped default only through the capture helper (#4696)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prove the audit catches what it says (planted calls)
+        run: node scripts/scoped-default-audit.cjs --selftest
+      - name: No scoped default outside the capture helper and the listed callers
+        run: node scripts/scoped-default-audit.cjs

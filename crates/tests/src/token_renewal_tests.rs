@@ -774,6 +774,7 @@ async fn a_device_renews_before_its_token_expires() {
         tenant_id: cfg.tenant_id.clone(),
         agent_id: cfg.agent_id.clone(),
         token: roomlerd::token_slot::TokenSlot::new(cfg.agent_token.clone()),
+        save_waits: token_renewal::SaveWaits::default(),
     };
     let now = chrono::Utc::now().timestamp();
 
@@ -944,6 +945,7 @@ async fn a_secondary_org_renews_against_its_own_server() {
         tenant_id: org_b.tenant_id.clone(),
         agent_id: org_b.agent_id.clone(),
         token: roomlerd::token_slot::TokenSlot::new(org_b.agent_token.clone()),
+        save_waits: token_renewal::SaveWaits::default(),
     };
     // A token minted in the same second as the enrollment's is byte-identical.
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -999,6 +1001,7 @@ async fn an_old_server_answering_404_changes_nothing() {
         tenant_id: cfg.tenant_id.clone(),
         agent_id: cfg.agent_id.clone(),
         token: roomlerd::token_slot::TokenSlot::new(cfg.agent_token.clone()),
+        save_waits: token_renewal::SaveWaits::default(),
     };
     let due_now = Settings {
         horizon: Some(Duration::from_secs(400 * 86_400)),

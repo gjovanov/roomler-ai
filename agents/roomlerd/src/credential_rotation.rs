@@ -14,9 +14,12 @@
 //! | while connected, on a poll ([`reconnect_due`]) | the same entry, once its look is due and the lock is free: the loop ends its connection, and the look runs before the next one |
 //!
 //! Neither runs while the device serves live work as FR-156 counts it
-//! ([`crate::busy`]), except that a `requested` entry whose token the server
-//! refused is asked again. Kill switch: `ROOMLERD_CREDENTIAL_ROTATION=0`
-//! makes no first request; a `requested` entry is still asked with its key.
+//! ([`crate::busy`]), with the remote-control sessions raised to what the
+//! loop's own session table holds, as FR-155 P3-3's key orders read it
+//! ([`crate::key_order::with_table_sessions`]), except that a `requested`
+//! entry whose token the server refused is asked again. Kill switch:
+//! `ROOMLERD_CREDENTIAL_ROTATION=0` makes no first request; a `requested`
+//! entry is still asked with its key.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -57,18 +60,27 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     /// Off = no first request; a `requested` entry is still asked with its
-    /// key.
+    /// key. Off also runs every key order at once (FR-155 P3-3,
+    /// [`crate::key_order::KeyOrders::for_orgs_entry`]).
     pub enabled: bool,
     /// After an answer that does not finish the re-key, the next planned look
-    /// is this far away: the renewal's retry period.
+    /// is this far away: the renewal's retry period. A 404 to a first request
+    /// waits [`Settings::interval`] instead.
     pub retry: Duration,
+    /// FR-155 P3-4 — after a 404 to a first request, the next planned look
+    /// is this far away: the renewal's interval, after which the renewal
+    /// looks again once its own route answered 404
+    /// ([`crate::token_renewal::Reply::Unsupported`]).
+    pub interval: Duration,
 }
 
 impl Default for Settings {
     fn default() -> Self {
+        let renewal = crate::token_renewal::Settings::default();
         Self {
             enabled: true,
-            retry: crate::token_renewal::Settings::default().retry,
+            retry: renewal.retry,
+            interval: renewal.interval,
         }
     }
 }
@@ -369,6 +381,17 @@ fn mint() -> String {
     base64::engine::general_purpose::STANDARD.encode(rand::random::<[u8; 32]>())
 }
 
+/// A period as a log line names it: in hours where it is whole hours, else
+/// in seconds.
+fn span(period: Duration) -> String {
+    let secs = period.as_secs();
+    if secs >= 3600 && secs.is_multiple_of(3600) {
+        format!("{} h", secs / 3600)
+    } else {
+        format!("{secs} s")
+    }
+}
+
 /// The loop's entry moved to `state`, with `key` (only `requested` carries
 /// one), stamped with this release and the time: one replace of
 /// `rekey.json` under the one-row lock (`permit`), which leaves every other
@@ -567,7 +590,8 @@ async fn look(carry: &mut Carry, lock: &mut Locked<'_>, at: &Look<'_>) -> bool {
     );
     let answer = at.server.rotate(&entry.server_url, &file_token, &key).await;
     // Until an answer finishes the re-key, the next planned look is a retry
-    // period away.
+    // period away; after a 404 to a first request, the renewal's interval
+    // (below).
     carry.look_after(at.settings.retry);
     match answer {
         Answer::Http {
@@ -648,10 +672,21 @@ async fn look(carry: &mut Carry, lock: &mut Locked<'_>, at: &Look<'_>) -> bool {
             {
                 carry.say(at.label, format!("writing rekey.json: {e:#}"));
             }
+            // FR-155 P3-4 — a 404 to a first request is read as the renewal
+            // reads its own 404, "unsupported", and the next look waits the
+            // renewal's interval. A 429, a 400 and a 404 to a replay keep the
+            // retry period.
+            let (period, wait) = if minted && status == 404 {
+                ("the renewal's interval", at.settings.interval)
+            } else {
+                ("the retry period", at.settings.retry)
+            };
+            carry.look_after(wait);
             info!(
                 org = %at.label,
                 status,
-                "credential rotation: the server rotates nothing now; the next look is after the retry period"
+                "credential rotation: the server rotates nothing now; the next look is after {period}, {}",
+                span(wait)
             );
         }
         // No answer, a 5xx, a 403, a 2xx that carries no later generation:
@@ -947,7 +982,32 @@ impl Rekey {
     }
 
     /// Step 1 ([`before_connect`]), before a connect attempt that dials.
-    pub async fn before_connect(&self) {
+    /// `table_sessions`: the sessions the loop's own table holds
+    /// (`SessionTable::len`).
+    pub async fn before_connect(&self, table_sessions: usize) {
+        self.before_connect_on(&Http, crate::busy::now, table_sessions)
+            .await;
+    }
+
+    /// Step 2 ([`reconnect_due`]), on a poll while connected, with the same
+    /// count.
+    pub async fn reconnect_due(&self, table_sessions: usize) -> bool {
+        self.reconnect_due_on(&Http, crate::busy::now, table_sessions)
+            .await
+    }
+
+    /// Step 1 asking `server`, with FR-156's counts read by `counts`
+    /// ([`crate::busy::now`] in production) and the remote-control sessions
+    /// raised to `table_sessions` (FR-155 P3-3's reading,
+    /// [`crate::key_order::with_table_sessions`]): on a one-row Mac the GUI
+    /// worker's sessions are in the loop's table, and in no registry of this
+    /// process.
+    async fn before_connect_on(
+        &self,
+        server: &dyn Server,
+        counts: fn(&crate::rc_sessions::RcSessionRegistry) -> Busy,
+        table_sessions: usize,
+    ) {
         let Some(active) = &self.0 else { return };
         let Some(bound) = active.bound() else { return };
         let mut look = active.look.lock().await;
@@ -955,8 +1015,8 @@ impl Rekey {
         let env = Env {
             records: records.as_mut(),
             tokens: &bound.tokens,
-            server: &Http,
-            busy: crate::busy::now(&bound.rc_sessions),
+            server,
+            busy: crate::key_order::with_table_sessions(counts(&bound.rc_sessions), table_sessions),
             now_unix: chrono::Utc::now().timestamp(),
             horizon: bound.horizon,
             settings: active.settings,
@@ -964,8 +1024,14 @@ impl Rekey {
         before_connect(carry, &bound.label, &bound.slot, env).await;
     }
 
-    /// Step 2 ([`reconnect_due`]), on a poll while connected.
-    pub async fn reconnect_due(&self) -> bool {
+    /// Step 2 on the same seams and the same reading as
+    /// [`Self::before_connect_on`].
+    async fn reconnect_due_on(
+        &self,
+        server: &dyn Server,
+        counts: fn(&crate::rc_sessions::RcSessionRegistry) -> Busy,
+        table_sessions: usize,
+    ) -> bool {
         let Some(active) = &self.0 else { return false };
         let Some(bound) = active.bound() else {
             return false;
@@ -975,8 +1041,8 @@ impl Rekey {
         let env = Env {
             records: records.as_mut(),
             tokens: &bound.tokens,
-            server: &Http,
-            busy: crate::busy::now(&bound.rc_sessions),
+            server,
+            busy: crate::key_order::with_table_sessions(counts(&bound.rc_sessions), table_sessions),
             now_unix: chrono::Utc::now().timestamp(),
             horizon: bound.horizon,
             settings: active.settings,
@@ -1036,6 +1102,33 @@ pub(crate) mod testing {
             .ok()
             .and_then(|v| v.jti)
             .unwrap_or_else(|| "?".into())
+    }
+
+    /// The live work FR-156 counts, each kind alone: M18's cells, P3-2's and
+    /// P3-3's, read the same five.
+    pub(crate) fn each_kind_of_live_work() -> [Busy; 5] {
+        [
+            Busy {
+                rc_sessions: 1,
+                ..Busy::IDLE
+            },
+            Busy {
+                ssh_connections: 1,
+                ..Busy::IDLE
+            },
+            Busy {
+                tunnel_flows: 1,
+                ..Busy::IDLE
+            },
+            Busy {
+                exec_runs: 1,
+                ..Busy::IDLE
+            },
+            Busy {
+                work: 1,
+                ..Busy::IDLE
+            },
+        ]
     }
 
     /// What the fault does to the effect it falls on, as `one_row`'s fake
@@ -1381,7 +1474,9 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{DAY, Fault, Log, NOW, Step, fresh, name_of, token};
+    use super::testing::{
+        DAY, Fault, Log, NOW, Step, each_kind_of_live_work, fresh, name_of, token,
+    };
     use super::*;
     use crate::one_row::{RECORD_FORMAT, RekeyEntry, RekeyRecord, RekeyState, RotationKey};
 
@@ -1675,13 +1770,15 @@ mod tests {
         assert_eq!(r.asked().len(), 1, "nothing more is asked");
     }
 
-    /// FR-155 P3-2 (M13, Decision A) — a 404, a 429 or a 400 to the first
-    /// request with a new key: `pending` again, the key dropped, `Status`
-    /// reads `rekey_pending`, and neither a reconnect nor a request is made
-    /// before the retry period; after it, the reconnect is planned.
+    /// FR-155 P3-2 (M13, Decision A) — a 429 or a 400 to the first request
+    /// with a new key: `pending` again, the key dropped, `Status` reads
+    /// `rekey_pending`, and neither a reconnect nor a request is made before
+    /// the retry period; after it, the reconnect is planned. FR-155 P3-4: a
+    /// 404 is M58's, and this is its control, the retry period standing for
+    /// these two.
     #[tokio::test(start_paused = true)]
     async fn a_server_that_does_not_rotate_now_leaves_the_rekey_pending() {
-        for status in [404, 429, 400] {
+        for status in [429, 400] {
             let mut r = Rig::new(
                 RekeyState::Pending,
                 None,
@@ -1711,6 +1808,101 @@ mod tests {
             tokio::time::advance(Duration::from_secs(2)).await;
             assert!(r.due().await, "{status}: after the period, the reconnect");
         }
+    }
+
+    /// FR-155 P3-4 (M58) — a 404 to the first request with a new key: the
+    /// entry is `pending` again, the key dropped, and `Status` reads
+    /// `rekey_pending`. Its next look is the renewal's interval away, as the
+    /// renewal looks again after its own 404: no reconnect is planned at the
+    /// retry period's end, nor up to 1 s before the interval's end, and a
+    /// look on a reconnect meanwhile asks nothing. After the interval, the
+    /// reconnect is planned, and the look before the next connect asks.
+    #[tokio::test(start_paused = true)]
+    async fn a_404_to_a_first_request_looks_again_after_the_renewals_interval() {
+        let interval = crate::token_renewal::Settings::default().interval;
+        let mut r = Rig::new(
+            RekeyState::Pending,
+            None,
+            vec![Step::Answer(Answer::Http {
+                status: 404,
+                token: None,
+            })],
+        );
+        assert!(
+            interval > r.settings.retry,
+            "the renewal's interval is the longer period"
+        );
+        r.look().await;
+        assert_eq!(r.asked().len(), 1, "{:?}", r.log.events());
+        assert_eq!(r.entry().state, RekeyState::Pending);
+        assert_eq!(r.key(), None, "the key is dropped");
+        assert_eq!(r.carry.status.get(), Some(Credentials::RekeyPending));
+        assert!(!r.due().await, "a reconnect at once");
+        r.look().await;
+        assert_eq!(r.asked().len(), 1, "a reconnect at once asks");
+
+        tokio::time::advance(r.settings.retry).await;
+        assert!(
+            !r.due().await,
+            "a reconnect planned at the retry period's end"
+        );
+        r.look().await;
+        assert_eq!(
+            r.asked().len(),
+            1,
+            "a reconnect at the retry period's end asks"
+        );
+
+        tokio::time::advance(interval - r.settings.retry - Duration::from_secs(1)).await;
+        assert!(
+            !r.due().await,
+            "a reconnect planned 1 s before the interval's end"
+        );
+        r.look().await;
+        assert_eq!(
+            r.asked().len(),
+            1,
+            "a reconnect 1 s before the interval's end asks"
+        );
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(r.due().await, "after the interval, the reconnect");
+        r.look().await;
+        assert_eq!(
+            r.asked().len(),
+            2,
+            "after the interval, the look asks: {:?}",
+            r.log.events()
+        );
+    }
+
+    /// FR-155 P3-4 (M59, Decision A) — a 404 to a replay, a `requested`
+    /// entry's key sent again: the entry stays `requested` with the same key,
+    /// and step 2 plans its reconnect after the retry period, as before. The
+    /// control for M58: a 404 to a key an earlier look sent keeps the retry
+    /// period.
+    #[tokio::test(start_paused = true)]
+    async fn a_404_to_a_replay_keeps_the_key_and_the_retry_period() {
+        let mut r = Rig::new(
+            RekeyState::Requested,
+            Some(KEY),
+            vec![Step::Answer(Answer::Http {
+                status: 404,
+                token: None,
+            })],
+        );
+        r.look().await;
+        let asked = r.asked();
+        assert_eq!(asked.len(), 1, "{:?}", r.log.events());
+        assert_eq!(asked[0].1, KEY, "the replay sends the entry's key");
+        assert_eq!(r.entry().state, RekeyState::Requested);
+        assert_eq!(r.key().as_deref(), Some(KEY), "the same key");
+        assert_eq!(r.carry.status.get(), Some(Credentials::RekeyPending));
+        assert!(!r.due().await, "a reconnect at once");
+        tokio::time::advance(r.settings.retry - Duration::from_secs(1)).await;
+        assert!(!r.due().await, "a reconnect before the retry period");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(r.due().await, "after the retry period, the reconnect");
     }
 
     /// FR-155 P3-2 (M17) — generations, never bytes: root's file holding a
@@ -1759,9 +1951,16 @@ mod tests {
         impl super::Server for Renews {
             async fn rotate(&self, _url: &str, token: &str, _key: &str) -> Answer {
                 *self.asked.lock().unwrap() += 1;
+                // FR-155 P3b — a renewal saved while the look's request is out,
+                // as with the one-row write lock's switch at 0: a permit of
+                // no lock.
+                let unlocked = crate::one_row::write::Gate::off()
+                    .try_take()
+                    .expect("a gate that is off is never held");
                 let renewed = self
                     .remote_cfg
                     .persist_agent_token(
+                        &unlocked,
                         SERVER,
                         "t2",
                         "user-2",
@@ -1838,32 +2037,6 @@ mod tests {
         assert_eq!(name_of(&slot.get()), "g1");
     }
 
-    /// The live work FR-156 counts, each kind alone.
-    fn each_kind_of_live_work() -> [Busy; 5] {
-        [
-            Busy {
-                rc_sessions: 1,
-                ..Busy::IDLE
-            },
-            Busy {
-                ssh_connections: 1,
-                ..Busy::IDLE
-            },
-            Busy {
-                tunnel_flows: 1,
-                ..Busy::IDLE
-            },
-            Busy {
-                exec_runs: 1,
-                ..Busy::IDLE
-            },
-            Busy {
-                work: 1,
-                ..Busy::IDLE
-            },
-        ]
-    }
-
     /// FR-155 P3-2 (M18, Q1, Decision B) — live work as FR-156 counts it: no
     /// planned reconnect and no request, and the loop connects with its
     /// current token; with none, the re-key runs. A `requested` entry with
@@ -1894,6 +2067,117 @@ mod tests {
             let asked = r.asked();
             assert_eq!(asked.len(), 1, "{busy}: the token refused, asked again");
             assert_eq!(asked[0].1, KEY, "{busy}: with its key");
+        }
+    }
+
+    /// FR-155 P3-2 (M49, R1) — live work counts the sessions the loop's own
+    /// table holds, which root's registry does not hold on a one-row Mac (the
+    /// GUI worker's): with one there, no planned reconnect and no first
+    /// request; with it gone, the re-key runs. Through the handle a loop
+    /// holds, on a config in a temp folder; and the loop hands both steps
+    /// that count.
+    #[tokio::test(start_paused = true)]
+    async fn live_work_counts_the_sessions_the_loops_table_holds() {
+        // FR-156's counts as root's registry gives them, and nothing else the
+        // process serves.
+        fn registry_only(rc_sessions: &crate::rc_sessions::RcSessionRegistry) -> Busy {
+            Busy {
+                rc_sessions: rc_sessions.list().len(),
+                ..Busy::IDLE
+            }
+        }
+
+        // The handle reads the wall clock, so the token's life is set
+        // around it: 355 days left of 365.
+        let now = chrono::Utc::now().timestamp();
+        let g0 = token(Some(0), now - 10 * DAY, now + 355 * DAY, "g0");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.orgs.push(crate::config::OrgEntry {
+            label: LABEL.into(),
+            server_url: SERVER.into(),
+            ws_url: None,
+            agent_token: g0.clone(),
+            agent_id: "user-2".into(),
+            tenant_id: "t2".into(),
+            enabled: true,
+            overlay_mode: crate::config::OrgOverlayMode::Off,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: None,
+        });
+        crate::config::save(&path, &cfg).unwrap();
+        let tokens = crate::remote_config::RemoteConfigServices::new(
+            path,
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            false,
+        );
+        let log = Log::default();
+        let server = testing::Server::new(fresh(Some(1), "g1"), vec![], log.clone());
+        let slot = TokenSlot::new(g0);
+        let rekey = Rekey::new(
+            Settings::default(),
+            Box::new(testing::Records::new(
+                record(RekeyState::Pending, None),
+                log.clone(),
+            )),
+        );
+        rekey.bind(Bound {
+            label: LABEL.into(),
+            slot: slot.clone(),
+            tokens: tokens.clone(),
+            rc_sessions: crate::rc_sessions::RcSessionRegistry::new(),
+            horizon: None,
+        });
+
+        // One session in the loop's table, none in root's registry.
+        assert!(
+            !rekey.reconnect_due_on(&server, registry_only, 1).await,
+            "a session in the loop's table: a reconnect was planned"
+        );
+        rekey.before_connect_on(&server, registry_only, 1).await;
+        assert!(
+            server.asked().is_empty(),
+            "a session in the loop's table: {:?}",
+            log.events()
+        );
+        assert_eq!(log.events(), Vec::<String>::new(), "nothing is written");
+        assert_eq!(name_of(&slot.get()), "g0", "the current token");
+
+        // The session gone: the re-key runs.
+        assert!(
+            rekey.reconnect_due_on(&server, registry_only, 0).await,
+            "the session gone: the reconnect"
+        );
+        rekey.before_connect_on(&server, registry_only, 0).await;
+        let asked = server.asked();
+        assert_eq!(asked.len(), 1, "the session gone: one request");
+        assert_eq!(name_of(&asked[0].0), "g0", "with the current token");
+        assert_eq!(name_of(&slot.get()), "g1");
+        let stored = tokens
+            .stored_agent_token(SERVER, "t2", "user-2")
+            .await
+            .unwrap_or_default();
+        assert_eq!(name_of(&stored), "g1", "in root's file");
+        assert_eq!(rekey.status().get(), Some(Credentials::Current));
+
+        // The loop hands both steps the count of its own table.
+        let signaling: String = include_str!("signaling.rs")
+            .split("\nmod tests {")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        for read in [
+            "ctx.rekey.before_connect(table.len())",
+            "ctx.rekey.reconnect_due(peers.len())",
+        ] {
+            assert_eq!(signaling.matches(read).count(), 1, "{read}");
         }
     }
 
