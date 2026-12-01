@@ -966,6 +966,7 @@ mod tests {
         const PERSON_TEST: &str = "machine_write::tests::on_ntfs::a_limited_setup_on_a_tree_a_person_made_comes_out_the_same";
         const PLANTED_TEST: &str = "machine_write::tests::on_ntfs::a_limited_setup_never_folds_into_a_folder_moved_into_a_parent_a_person_made";
         const SWITCH_TEST: &str = "machine_write::tests::on_ntfs::the_repair_switch_skips_the_parents_take_and_never_its_seal";
+        const STOPS_TEST: &str = "machine_write::tests::on_ntfs::the_install_stops_before_the_token_when_a_save_could_not_keep_aside_what_it_did_not_judge";
         /// Which parent [`the_switch_case`] finds: `link` or `plain`.
         const CASE: &str = "ROOMLER_TEST_MACHINE_WRITE_CASE";
         const CHECKED: &str = "MACHINE WRITE CHECKED";
@@ -1086,6 +1087,77 @@ mod tests {
             );
             let written = std::fs::read_to_string(folder.join("config.toml")).unwrap();
             assert!(!written.contains("planted"), "{written}");
+        }
+
+        /// An install whose machine folder holds a copy (`.prev`) that was
+        /// not the machine's as found (the folder lets Users add to it), and
+        /// every name it is kept aside under in use, stops before the enroll
+        /// spends the token, and says so. The parent, the folder and the copy
+        /// keep their owners and entries, and the copy what it holds.
+        #[test]
+        fn the_install_stops_before_the_token_when_a_save_could_not_keep_aside_what_it_did_not_judge()
+         {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_install_that_stops(Path::new(&root));
+            }
+            if !elevated_or_skip("Setup's install beside a copy it cannot keep aside") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let program_data = stand_in(root.path());
+            let parent = program_data.join("roomler");
+            let folder = parent.join("roomler");
+            for dir in [&parent, &folder] {
+                assert!(icacls(dir, &["/reset"]), "icacls /reset {}", dir.display());
+                assert!(icacls(dir, &["/setowner", "*S-1-5-32-544"]));
+            }
+            let copy = folder.join("config.toml.prev");
+            std::fs::write(&copy, "agent_token = \"p\"\n").unwrap();
+            set_dacl(&copy, "D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+            assert!(icacls(&copy, &["/setowner", "*S-1-5-32-544"]));
+            for n in 0..10 {
+                let name = match n {
+                    0 => "config.toml.prev.set-aside".to_string(),
+                    n => format!("config.toml.prev.set-aside-{n}"),
+                };
+                std::fs::write(folder.join(name), "in use").unwrap();
+            }
+            let found = [sddl(&parent), sddl(&folder), sddl(&copy)];
+            run_the_child(STOPS_TEST, root.path());
+            assert_eq!(
+                [sddl(&parent), sddl(&folder), sddl(&copy)],
+                found,
+                "the owners and entries as found"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&copy).unwrap(),
+                "agent_token = \"p\"\n"
+            );
+        }
+
+        /// [`STOPS_TEST`]'s child, with the stand-in under `root` for the
+        /// machine's `ProgramData`: Setup's read of the machine config, as its
+        /// step runs it, stops with the words that say no token was spent.
+        fn the_install_that_stops(root: &Path) {
+            use crate::orchestrator_agent::{NOTHING_SPENT, RUN_AS_ADMINISTRATOR};
+            roomler_node_core::appdirs::test_fixture::program_data_is(root.join("ProgramData"));
+            let config_path = roomlerd::config::machine_global_config_path();
+            assert!(
+                config_path.starts_with(root),
+                "the machine config here is the stand-in's, never this computer's: {}",
+                config_path.display()
+            );
+            let copy = config_path.with_extension("toml.prev");
+            match prepare(&config_path) {
+                Ok(_) => panic!("prepared: the install would go on to spend the token"),
+                Err(failure) => {
+                    let said = failure.message;
+                    assert!(said.contains(NOTHING_SPENT), "{said}");
+                    assert!(said.contains(&copy.display().to_string()), "{said}");
+                    assert!(!said.contains(RUN_AS_ADMINISTRATOR), "{said}");
+                }
+            }
+            println!("{CHECKED}");
         }
 
         /// The parent Setup's seal finds ([`the_parents_seal_ends_as_it_always_has`]).

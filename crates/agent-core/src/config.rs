@@ -8263,9 +8263,11 @@ tenant_id = "tid2"
 
         /// #3666 — a writer that folds nothing keeps nothing the folder held:
         /// not the outgoing config as `.prev`, not an old `.prev`, not the
-        /// keys this build does not know.
+        /// keys this build does not know. Neither the config nor its copy
+        /// was the machine's as found, so each is kept aside, holding what it
+        /// held, under a name no reader loads.
         #[test]
-        fn a_fresh_machine_save_keeps_nothing_the_folder_held() {
+        fn a_fresh_machine_save_carries_nothing_the_folder_held_into_the_new_config() {
             if !elevated_or_skip("a fresh machine save") {
                 return;
             }
@@ -8280,6 +8282,13 @@ tenant_id = "tid2"
             let written = std::fs::read_to_string(tree.config()).unwrap();
             assert!(!written.contains("planted"), "{written}");
             assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+            for name in [CONFIG_ASIDE, SET_ASIDE] {
+                assert_eq!(
+                    std::fs::read_to_string(tree.folder().join(name)).ok(),
+                    Some(planted()),
+                    "{name} holds what the folder held"
+                );
+            }
         }
 
         /// #3666 — `roomlerd re-enroll` and `roomlerd org` ask before they
@@ -8882,6 +8891,277 @@ tenant_id = "tid2"
                 other => panic!("folded: {other:?}"),
             }
         }
+
+        /// The key file the trees of `machine_tree::test_support` hold in the
+        /// keys folder, and what it holds.
+        const KEY: &str = "66f0c0ffee00000000000a01.json";
+        const KEY_TEXT: &str = r#"{"version":1}"#;
+        /// The name in the machine folder a config that was not the machine's
+        /// as found is kept aside under. No reader loads it.
+        const CONFIG_ASIDE: &str = "config.toml.set-aside";
+        /// What a line says of a key file or a config that was not the
+        /// machine's as found, with the check switched off.
+        const LEFT_WITH_THE_CHECK_OFF: &str =
+            "ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is";
+
+        /// The name in the machine folder the key file `name` is kept aside
+        /// under. No reader loads it.
+        fn key_aside(tree: &MachineTree, name: &str) -> std::path::PathBuf {
+            tree.folder().join(format!("peer-auth.{name}.set-aside"))
+        }
+
+        /// The names in `tree`'s machine folder that something is kept aside
+        /// under.
+        fn kept_aside(tree: &MachineTree) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(tree.folder())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".set-aside"))
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// Lines of `text` that hold `words` and name `path` in their `path`
+        /// field.
+        fn lines_naming(text: &str, words: &str, path: &std::path::Path) -> usize {
+            let field = format!("path={} ", path.display());
+            text.lines()
+                .filter(|line| line.contains(words) && line.contains(&field))
+                .count()
+        }
+
+        /// An elevated save that keeps nothing of the config it found keeps
+        /// aside a key file that was not the machine's as found: the folder it
+        /// is in let Users add to it. The key file is moved to
+        /// `peer-auth.<name>.set-aside` in the machine folder, holding what it
+        /// held, and the tree the save leaves passes the check.
+        #[test]
+        fn a_fresh_machine_save_keeps_aside_a_key_file_it_did_not_judge() {
+            if !elevated_or_skip("a fresh machine save beside a key file") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = unsealed_tree(root.path());
+            stand_in(&tree);
+            save_fresh(&tree.config(), &test_fixture()).unwrap();
+            assert!(
+                tree.keys().join(KEY).symlink_metadata().is_err(),
+                "the key file is not at its name"
+            );
+            assert_eq!(
+                std::fs::read_to_string(key_aside(&tree, KEY))
+                    .ok()
+                    .as_deref(),
+                Some(KEY_TEXT)
+            );
+            assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+        }
+
+        /// An elevated writer's merge base keeps aside a key file that was not
+        /// the machine's as found, beside a config it folds into: the key
+        /// file's entries let Users write to it.
+        #[test]
+        fn a_fold_keeps_aside_a_key_file_that_was_not_the_machines_as_found() {
+            if !elevated_or_skip("a fold beside a key file Users may write") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = config_present(root.path(), ConfigPresent::KeyFileInheritsWrite);
+            match base(&tree) {
+                MergeBase::Loaded(cfg) => assert_eq!(cfg.machine_name, "host"),
+                other => panic!("{other:?}"),
+            }
+            assert!(
+                tree.keys().join(KEY).symlink_metadata().is_err(),
+                "the key file is not at its name"
+            );
+            assert_eq!(
+                std::fs::read_to_string(key_aside(&tree, KEY))
+                    .ok()
+                    .as_deref(),
+                Some(KEY_TEXT)
+            );
+            assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+        }
+
+        /// A save keeps aside a copy (`.prev`) that was not the machine's as
+        /// found, though its own owner and entries are as an elevated save
+        /// leaves them: the folder it is in let Users add to it.
+        #[test]
+        fn a_save_keeps_aside_a_copy_it_did_not_judge() {
+            if !elevated_or_skip("a save beside a copy in an open folder") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = missing_config(root.path(), MissingConfig::CopyInAnOpenFolder);
+            let copy = std::fs::read(tree.prev()).unwrap();
+            stand_in(&tree);
+            save(&tree.config(), &test_fixture()).unwrap();
+            assert!(
+                tree.prev().symlink_metadata().is_err(),
+                "the copy is not at its name"
+            );
+            assert_eq!(
+                std::fs::read(tree.folder().join(SET_ASIDE)).ok(),
+                Some(copy)
+            );
+            assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+        }
+
+        /// A save that cannot keep aside a copy that was not the machine's as
+        /// found (every name it is kept aside under is in use) stops, names
+        /// the copy, and leaves the parent, the folder and the copy as it
+        /// found them: their owners and entries, and what the copy holds. No
+        /// config is written.
+        #[test]
+        fn a_save_that_cannot_keep_aside_what_it_did_not_judge_stops_and_leaves_the_tree_as_it_was()
+        {
+            if !elevated_or_skip("a save that cannot keep a copy aside") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = missing_config(root.path(), MissingConfig::CopyInAnOpenFolder);
+            for n in 0..10 {
+                let name = match n {
+                    0 => SET_ASIDE.to_string(),
+                    n => format!("{SET_ASIDE}-{n}"),
+                };
+                std::fs::write(tree.folder().join(name), "in use").unwrap();
+            }
+            let copy = std::fs::read(tree.prev()).unwrap();
+            let found = [sddl(tree.parent()), sddl(tree.folder()), sddl(&tree.prev())];
+            stand_in(&tree);
+            let why = save_fresh(&tree.config(), &test_fixture()).expect_err("the save stops");
+            assert!(
+                format!("{why:#}").contains(&tree.prev().display().to_string()),
+                "it names the copy: {why:#}"
+            );
+            assert_eq!(
+                [sddl(tree.parent()), sddl(tree.folder()), sddl(&tree.prev())],
+                found,
+                "the owners and entries as found"
+            );
+            assert_eq!(std::fs::read(tree.prev()).unwrap(), copy);
+            assert!(
+                tree.config().symlink_metadata().is_err(),
+                "no config is written"
+            );
+        }
+
+        /// A config an elevated writer's merge base refuses as found is kept
+        /// aside as `config.toml.set-aside`, holding what it held: its name is
+        /// free for the fresh config the writer writes in its place.
+        #[test]
+        fn a_config_that_was_not_the_machines_as_found_is_kept_aside() {
+            if !elevated_or_skip("a config refused as found, kept aside") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            std::fs::write(tree.config(), minimal_toml()).unwrap();
+            match base(&tree) {
+                MergeBase::NotPrivate { .. } => {}
+                other => panic!("folded: {other:?}"),
+            }
+            assert!(
+                tree.config().symlink_metadata().is_err(),
+                "the config is not at its name"
+            );
+            assert_eq!(
+                std::fs::read_to_string(tree.folder().join(CONFIG_ASIDE)).ok(),
+                Some(minimal_toml())
+            );
+        }
+
+        /// A fold into a tree an elevated save left keeps nothing aside: the
+        /// copy and the key file stay at their names, and the key file holds
+        /// what it held.
+        #[test]
+        fn a_fold_into_a_sealed_tree_keeps_aside_nothing() {
+            if !elevated_or_skip("a fold into a sealed tree") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = config_present(root.path(), ConfigPresent::Sealed);
+            match base(&tree) {
+                MergeBase::Loaded(cfg) => assert_eq!(cfg.machine_name, "host"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(kept_aside(&tree), Vec::<String>::new());
+            assert!(tree.prev().exists(), "the copy stays at its name");
+            assert_eq!(
+                std::fs::read_to_string(tree.keys().join(KEY)).unwrap(),
+                KEY_TEXT
+            );
+        }
+
+        /// A fresh save on a waiting host's tree, which holds no config, no
+        /// copy and no key file, keeps nothing aside, and the tree it leaves
+        /// passes the check.
+        #[test]
+        fn a_fresh_save_on_a_waiting_tree_keeps_aside_nothing() {
+            if !elevated_or_skip("a fresh save on a waiting tree") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            stand_in(&tree);
+            save_fresh(&tree.config(), &test_fixture()).unwrap();
+            assert_eq!(kept_aside(&tree), Vec::<String>::new());
+            assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+        }
+
+        /// With the check switched off (`ROOMLERD_MACHINE_TREE_CHECK=0`), an
+        /// elevated writer's merge base still keeps aside a copy a start would
+        /// not take. A key file and a config that were not the machine's as
+        /// found stay at their names, and one line names each.
+        #[test]
+        fn with_the_check_off_the_copy_is_kept_aside_and_a_key_file_and_the_config_are_said() {
+            if !elevated_or_skip("the check switched off, beside what was not the machine's") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = unsealed_tree(root.path());
+            std::fs::write(tree.config(), minimal_toml()).unwrap();
+            // A copy a start does not take.
+            inherits_from_the_folder(&tree, USERS);
+            let copy = std::fs::read(tree.prev()).unwrap();
+            let key = tree.keys().join(KEY);
+            let (said, guard) = captured();
+            let got = machine_merge_base(
+                &tree.config(),
+                &tree,
+                Switches {
+                    check: false,
+                    ..Switches::ON
+                },
+            );
+            drop(guard);
+            match got {
+                MergeBase::Loaded(_) => {}
+                other => panic!("{other:?}"),
+            }
+            let aside = tree.folder().join(SET_ASIDE);
+            assert!(
+                tree.prev().symlink_metadata().is_err(),
+                "the copy is not at its name"
+            );
+            assert_eq!(std::fs::read(&aside).ok(), Some(copy));
+            assert_eq!(std::fs::read_to_string(&key).unwrap(), KEY_TEXT);
+            assert_eq!(
+                std::fs::read_to_string(tree.config()).unwrap(),
+                minimal_toml()
+            );
+            let text = said.text();
+            let lines = [
+                lines_naming(&text, "that a start would not take is set aside", &aside),
+                lines_naming(&text, LEFT_WITH_THE_CHECK_OFF, &key),
+                lines_naming(&text, LEFT_WITH_THE_CHECK_OFF, &tree.config()),
+            ];
+            assert_eq!(lines, [1, 1, 1], "one line names each:\n{text}");
+        }
     }
 
     /// #4176 — a machine config that is missing is restored at a start only
@@ -9092,6 +9372,34 @@ tenant_id = "tid2"
             let text = std::fs::read_to_string(tree.config()).unwrap();
             assert!(text.contains("future_key = \"checked\""), "{text}");
             assert!(!text.contains("later"), "{text}");
+        }
+
+        /// A start's restore of a missing machine config, from a copy that
+        /// passes, keeps nothing aside: the key file stays at its name, and
+        /// the tree passes the check.
+        #[test]
+        fn a_copy_a_start_restores_is_restored_and_nothing_is_kept_aside() {
+            if !elevated_or_skip("a restore that keeps nothing aside") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = missing_config(root.path(), MissingConfig::Restorable);
+            stand_in(&tree);
+            tick(&tree);
+            let cfg = load(&tree.config()).expect("restored");
+            assert!(cfg.has_primary_enrollment());
+            assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+            let aside: Vec<String> = std::fs::read_dir(tree.folder())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".set-aside"))
+                .collect();
+            assert!(aside.is_empty(), "nothing is kept aside: {aside:?}");
+            assert!(
+                tree.keys().join("66f0c0ffee00000000000a01.json").exists(),
+                "the key file stays at its name"
+            );
         }
     }
 
