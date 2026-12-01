@@ -1233,7 +1233,7 @@ exit's QUIC peers (#4721). A terminate the other half sends does not (FR-158 kee
 sessions).
 
 The server says which it is on the frame. `rc:tunnel.terminate` carries an additive
-flag (`crates/remote_control/src/signaling.rs:3282`):
+flag (`crates/remote_control/src/signaling.rs:3301`):
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -1360,7 +1360,7 @@ scope change sets the cell and tells the device again (`reannounce_tunnel`, `res
 `Hub::announce_tunnel_window`, `crates/modules/fleet/src/hub/resume.rs:400`), and a teardown reads its own
 connection's window. The scope's `GET` and `PUT` answer `tunnel_window_secs` beside `window_secs`.
 
-**The record.** `tunnel_sessions` (`TunnelSessionRecord`, `crates/remote_control/src/models.rs:5511`) holds one row
+**The record.** `tunnel_sessions` (`TunnelSessionRecord`, `crates/remote_control/src/models.rs:5597`) holds one row
 per kept session, `_id` the session id, inserted when the exit says ready (`on_quic_ready`, `tunnel_resume.rs:522`,
 from the exit's frame before it is relayed). The insert is spawned, so the relay never waits on MongoDB:
 
@@ -2300,7 +2300,7 @@ enrolled under one name in one org send one hash, and the second lands on the fi
 row (#4479). The `instance_id` is the install's own. A row keeps the `machine_id` it was
 made with for good, because the client's overlay node is keyed by it, and it holds an
 `instance_id` once an FR-159 client has claimed it (`TunnelClient`,
-`crates/remote_control/src/models.rs:3829`). A row an FR-159 client creates takes its
+`crates/remote_control/src/models.rs:3915`). A row an FR-159 client creates takes its
 `instance_id` as its `machine_id` too (`create_row`, `routes/tunnel.rs:490`), so no legacy hash
 ever finds it.
 
@@ -2677,8 +2677,8 @@ the admin's state: `online` and `offline` both mean active, and `quarantined` en
 the socket at its next 60 s check. Whether the client is connected is derived on
 every read from its live tunnel socket, the way an agent's presence is derived from
 its hub registration (Phase A-1). ONE function does it,
-`derive_tunnel_client_presence` (`crates/modules/fleet/src/agent.rs:2838`), beside
-`derive_agent_presence` (`:2636`), and every list that shows a tunnel client calls
+`derive_tunnel_client_presence` (`crates/modules/fleet/src/agent.rs:2936`), beside
+`derive_agent_presence` (`:2734`), and every list that shows a tunnel client calls
 it: the unified device list and a device's own listing
 (`crates/api/src/routes/device.rs:226`, `crates/api/src/routes/agent_self.rs`), and
 `GET …/tunnel-client` with the PUT's answer
@@ -2699,8 +2699,8 @@ flowchart TD
 
 | What the read finds | `presence` | `is_online` |
 |---|---|---|
-| a socket of the client is live on this pod (`TunnelClientSockets`, `agent.rs:2676`) | `online` | `true` |
-| else, a fresh record of it from any pod (`tunnel_client_presence_batch`, `agent.rs:2804`) | `online` | `true` |
+| a socket of the client is live on this pod (`TunnelClientSockets`, `agent.rs:2774`) | `online` | `true` |
+| else, a fresh record of it from any pod (`tunnel_client_presence_batch`, `agent.rs:2902`) | `online` | `true` |
 | else, the directory answered | `offline` | `false` |
 | else (no Redis, an error, or the 200 ms budget spent), and `last_seen_at` is fresh | `stale` | `false` |
 | else | `offline` | `false` |
@@ -2714,7 +2714,7 @@ after a clean close, so read on its own it would show every client that just clo
 or just enrolled, as `stale`. A directory that answered knows the sockets; the trail
 stands in only for one that did not, and then it is never green: with Redis down, a
 pod reads a client connected to the other pod as `stale` (`tunnel_client_presence`,
-`agent.rs:2868`, and its table test).
+`agent.rs:2966`, and its table test).
 
 ### The record its sockets write
 
@@ -2733,12 +2733,12 @@ live client nor its trail.
 | pod shutdown | every token this pod holds is taken, so no refresh writes it back, then released | `NetworkState::shutdown` (`crates/modules/network/src/lib.rs:1035`) |
 
 - ⚠️ **The client's sockets on one pod share one token**, as an agent's hub slot holds
-  one (`TunnelClientSockets::sit`, `agent.rs:2694`). Two `roomler` processes on one
+  one (`TunnelClientSockets::sit`, `agent.rs:2792`). Two `roomler` processes on one
   machine hold two sockets, and the newer one often closes first (a short `roomler
   ssh` beside a long-lived forward). With a token per socket, that close would delete
   the record the other socket stands behind, and every other pod would read the client
   offline until the next refresh, up to 60 s. Shared, the first close releases nothing;
-  the last one releases the record (`leave`, `:2754`).
+  the last one releases the record (`leave`, `:2852`).
 - ⚠️ **The release waits for the check.** `refresh_if_mine` writes a missing key back:
   that is how a record lost to a Redis blip heals within one check. A refresh still in
   flight after the release would bring the record back for its whole TTL, so the

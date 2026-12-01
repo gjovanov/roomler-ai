@@ -910,7 +910,7 @@ tag is a deliberate wire break.
 
 | Family | Tags | Purpose |
 |---|---|---|
-| Agent lifecycle | `rc:agent.hello` · `rc:agent.heartbeat` · `rc:agent.sleeping` · `rc:agent.update` · `rc:agent.join_org` · `rc:goodbye` | Hello carries caps (codecs, transports, rpc), displays, advertised routes; heartbeat every 30 s, with the device's power posture (`power`, FR-55 P4); `rc:agent.sleeping {power}` is the device's goodbye just before the OS sleeps it, which the server records and answers with the ordinary teardown, so the device reads **asleep** instead of **offline** ([power.md](power.md) §3); `goodbye` carries a close reason (deleted / replaced / policy) |
+| Agent lifecycle | `rc:agent.hello` · `rc:agent.heartbeat` · `rc:agent.sleeping` · `rc:agent.update` · `rc:agent.join_org` · `rc:goodbye` | Hello carries caps (codecs, transports, rpc), displays, advertised routes; heartbeat every 30 s, with the device's power posture (`power`, FR-55 P4); `rc:agent.sleeping {power}` is the device's goodbye just before the OS sleeps it, which the server records and answers with the ordinary teardown, so the device reads **asleep** instead of **offline** ([power.md](power.md) §3); `rc:agent.update {pin?, deadline_secs?, push_id?}` is an operator's push: since FR-156 P2a the server always names how long the device may wait for its live work (900 s unless the operator picks another, at most 7 h, 0 with `rc.update_wait` off) and an id per push, which the device's caps word `update_wait` names when it reports on the push ([installation.md](installation.md#an-operators-push-and-its-deadline-fr-156-p2a)); `goodbye` carries a close reason (deleted / replaced / policy) |
 | Remote-desktop session | `rc:session.request` · `rc:session.created` · `rc:request` · `rc:ready` · `rc:terminate` · `rc:session.stats` · `rc:error` | Session state machine between controller, server, agent |
 | Session resume ([FR-138](fr/FR-138-the-session-outlives-its-control-socket.md), wire only) | `rc:agent.resume_window {secs}` · `rc:session.resumed {session_id}` · `rc:session.detached {session_id, resume_by}` · `rc:session.rejoin {session_id}`, and the fields `kept_sessions` on `rc:agent.hello`, `replaces` on `rc:session.request`, `resume_secs` on `rc:session.created`, with the `rc-resume` verb in `AgentCaps.rpc` | A live session outlives its device's control socket: the device keeps its peer and claims it back in its next hello, the viewer holds and rejoins, and the server decides each claim. **Inert at window 0**, as P1a shipped it: every field is absent unless set, nothing sends the four messages, nothing reads `kept_sessions` or `replaces`, and a rejoin is dropped unanswered, as a server before it drops it. The window (`ROOMLER__RC__SESSION_RESUME_SECS`, default 0) and the platform admin's resume scope (`/api/admin/rc-resume-scope`) gate it. `resume_by` is unix ms on the server's clock. `rc:agent.resume_window` is never sent to an agent without the verb |
 | Tunnel session resume ([FR-158](fr/FR-158-tunnel-session-outlives-control-sockets.md) P2) | `rc:agent.tunnel_resume_window {secs}` · `rc:tunnel.resumed {session_id}`, and the field `kept_tunnels: [{session_id, role: client \| exit}]` on `rc:agent.hello`, with the `tunnel-resume` verb in `AgentCaps.rpc` | A live quic-v1 tunnel session outlives either device's control socket for the window: the server detaches the half whose socket dropped, sends nothing, and ends what nobody claims by `resume_by`. The window (`ROOMLER__RC__TUNNEL_RESUME_SECS`, default 0) and FR-138's resume scope gate it; it is told after the hello, right after `rc:agent.resume_window`, and never to an agent without the verb. `kept_tunnels` is absent unless set, and a role this server does not know decodes as `unknown`, which no record names. Each claim is answered once, before the hello's read loop starts: `rc:tunnel.resumed {session_id}` when every check passes (P2b), and otherwise `rc:tunnel.terminate {server_terminated}`, `close_connection` true for a claim as `exit` and false for one as `client`. At window 0 every claim is refused with nothing read. See [tunnels.md](tunnels.md#the-claim-p2b) |
@@ -926,7 +926,7 @@ tag is a deliberate wire break.
 | Relay / DERP | `rc:relay.regions` · `.probe_report` · `.derp_ticket_request`/`.derp_ticket` | Multi-region PoP selection + ticket auth for standalone DERP relays |
 | Fleet RPC | `rc:rpc.exec` · `.cancel` · `.result` · `.request` · `.response` | Remote command execution over the control WS (see [fleet-rpc.md](fleet-rpc.md)) — capability-gated via `AgentCaps.rpc` |
 | Overlay key rotation | `rc:agent.key_rotate` → `rc:agent.key_rotated` | An **order** to re-mint the device's overlay key, never a delivery: the order carries no key material (test-locked), the report carries public keys only and is sent on every outcome, refusals included, then re-sent on the next session. One order waits with no report: on an `[[orgs]]` entry of root's daemon on a Mac whose overlay is off, while the host holds live work (FR-155 P3-3; see [overlay-key-rotation.md](overlay-key-rotation.md)) — capability-gated via `AgentCaps.rpc` (`key-rotate`), never sent blind |
-| Retired with FR-90 (FR-137) | `rc:hive.*` · `rc:vault.*` · `rc:knowhow.*`, and the user socket's `hive:*` | **Reserved, never reused.** A 0.4.199 agent, or a tab opened before FR-90 was parked, still sends and expects frames under them, so a new tag named into one would feed a build that means something else by it. The same holds for FR-90's 21 `RpcCap` spellings, which such an agent keeps advertising and which match by equality, and for the module ids `hive`, `vault`, `knowhow`. The lists are `RETIRED_RPC_VERBS` (`crates/remote_control/src/models.rs:1350`), `RETIRED_RC_TAG_FAMILIES` (`:1379`), `RETIRED_USER_WS_NAMESPACES` (`:1384`) and `RETIRED_MODULE_IDS` (`:1388`), locked by `retired_rpc_verbs_are_never_reused` (`:9131`), `retired_wire_families_and_module_ids_are_never_reused` (`:9200`) and a frozen 0.4.199 hello (`a_0_4_199_hello_with_the_retired_words_still_parses`, `crates/remote_control/src/signaling.rs:5409`). The checklist: [retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137) |
+| Retired with FR-90 (FR-137) | `rc:hive.*` · `rc:vault.*` · `rc:knowhow.*`, and the user socket's `hive:*` | **Reserved, never reused.** A 0.4.199 agent, or a tab opened before FR-90 was parked, still sends and expects frames under them, so a new tag named into one would feed a build that means something else by it. The same holds for FR-90's 21 `RpcCap` spellings, which such an agent keeps advertising and which match by equality, and for the module ids `hive`, `vault`, `knowhow`. The lists are `RETIRED_RPC_VERBS` (`crates/remote_control/src/models.rs:1380`), `RETIRED_RC_TAG_FAMILIES` (`:1409`), `RETIRED_USER_WS_NAMESPACES` (`:1414`) and `RETIRED_MODULE_IDS` (`:1418`), locked by `retired_rpc_verbs_are_never_reused` (`:9293`), `retired_wire_families_and_module_ids_are_never_reused` (`:9362`) and a frozen 0.4.199 hello (`a_0_4_199_hello_with_the_retired_words_still_parses`, `crates/remote_control/src/signaling.rs:5428`). The checklist: [retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137) |
 
 ### Remote-desktop session setup
 
@@ -1629,7 +1629,7 @@ log, and a line for each socket would undo that.
 **What a device is told about the hand-over (FR-22 P5a).** A device opens that replacement
 socket only on a connection whose server said it accepts one. A device that can open it
 says the `ws-handover` verb in its hello (`RpcCap::WsHandover`,
-`crates/remote_control/src/models.rs:1254`), and the server answers after the
+`crates/remote_control/src/models.rs:1269`), and the server answers after the
 registration with `rc:agent.handover {level}` (`ServerMsg::AgentHandover`,
 `crates/remote_control/src/signaling.rs:2728`; the send, `socket.rs:411`). The level is
 the server's `rc.control_ws_handover` setting (`crates/config/src/settings.rs:1174`), one
@@ -1803,10 +1803,10 @@ stateDiagram-v2
   device's is `ROOMLER__WS__SOCKET_BUDGET_DEVICE`, 4 by default and never under 4. A tunnel
   client's is `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT`: unset by default, which counts its
   sockets against no number, and never under 8 (`WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR`,
-  `crates/config/src/settings.rs:1799`), since each forward and SOCKS5 process holds a
+  `crates/config/src/settings.rs:1810`), since each forward and SOCKS5 process holds a
   socket and they all dial again at once after a roll. A device's on the relay is
   `ROOMLER__WS__SOCKET_BUDGET_RELAY`: unset by default, and never under 4
-  (`WS_SOCKET_BUDGET_RELAY_FLOOR`, `crates/config/src/settings.rs:1811`). At `shadow` the
+  (`WS_SOCKET_BUDGET_RELAY_FLOOR`, `crates/config/src/settings.rs:1822`). At `shadow` the
   number decides which sockets the record marks. At `act` it decides which are ended:
   for each socket over the number, the oldest that still waits, and never the one just
   let in.
@@ -2016,7 +2016,7 @@ stateDiagram-v2
   a bound for any page.
 - **The ceiling is a number of seats** (`ROOMLER__WS__SOCKET_BUDGET_PERSON`, unset by
   default and never under 8: `person_seats_at_most`,
-  `crates/config/src/settings.rs:1849`). With no number, nothing is held against one.
+  `crates/config/src/settings.rs:1860`). With no number, nothing is held against one.
 - **At `act`, one page more than the ceiling is let in**, and the seat open longest that
   carries no call and no session ends for it (`idle_seat`,
   `crates/core/src/ws/budget.rs:406`). Its page reads the line

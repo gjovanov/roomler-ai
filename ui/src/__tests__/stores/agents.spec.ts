@@ -128,14 +128,54 @@ describe('useAgentStore', () => {
     expect(s.agents[0]!.name).toBe('New')
   })
 
-  it('triggerUpdate POSTs the per-agent update path and returns delivered', async () => {
+  it('triggerUpdate POSTs the per-agent update path and returns the whole result', async () => {
     const store = useAgentStore()
-    mockApi.post.mockResolvedValueOnce({ agent_id: 'a1', delivered: true })
+    const result = { agent_id: 'a1', delivered: true, waits: true, push_id: 'p1', deadline_secs: 900 }
+    mockApi.post.mockResolvedValueOnce(result)
 
-    const delivered = await store.triggerUpdate(TENANT_ID, 'a1')
+    const res = await store.triggerUpdate(TENANT_ID, 'a1')
 
+    // No deadline named: the body names none, and the server's 15 min apply.
     expect(mockApi.post).toHaveBeenCalledWith(`/tenant/${TENANT_ID}/agent/a1/update`, {})
-    expect(delivered).toBe(true)
+    expect(res).toEqual(result)
+  })
+
+  // FR-156 P2a — the deadline rides the body, 0 ("now") included.
+  it('triggerUpdate and triggerUpdateAll send the deadline asked, 0 included', async () => {
+    const store = useAgentStore()
+    mockApi.post.mockResolvedValueOnce({ agent_id: 'a1', delivered: true, waits: false })
+    await store.triggerUpdate(TENANT_ID, 'a1', 0)
+    expect(mockApi.post).toHaveBeenLastCalledWith(`/tenant/${TENANT_ID}/agent/a1/update`, { deadline_secs: 0 })
+
+    mockApi.post.mockResolvedValueOnce({ requested: 0, delivered: 0, refused: 0, results: [] })
+    await store.triggerUpdateAll(TENANT_ID, 3600)
+    expect(mockApi.post).toHaveBeenLastCalledWith(`/tenant/${TENANT_ID}/agent/update`, { deadline_secs: 3600 })
+  })
+
+  // FR-156 P2a (W14) — what the rows read "sent, no answer yet" from: each
+  // delivered target's push, until a word names it; nothing for one that got
+  // none, and a newer push replaces the one before.
+  it('keeps each delivered target\'s push, and nothing of a target that got none', async () => {
+    const store = useAgentStore()
+    mockApi.post.mockResolvedValueOnce({
+      requested: 3,
+      delivered: 2,
+      refused: 1,
+      results: [
+        { agent_id: 'a1', delivered: true, waits: true, push_id: 'p1', deadline_secs: 900 },
+        { agent_id: 'a2', delivered: true, waits: false, push_id: 'p1', deadline_secs: 900 },
+        { agent_id: 'a3', delivered: false, waits: false, refused: 'x', refused_code: 'primary_org' },
+      ],
+    })
+    await store.triggerUpdateAll(TENANT_ID)
+    expect(Object.keys(store.sentPushes).sort()).toEqual(['a1', 'a2'])
+    expect(store.sentPushes.a1).toMatchObject({ push_id: 'p1', waits: true, deadline_secs: 900 })
+    expect(store.sentPushes.a2).toMatchObject({ push_id: 'p1', waits: false })
+
+    mockApi.post.mockResolvedValueOnce({ agent_id: 'a1', delivered: true, waits: true, push_id: 'p2', deadline_secs: 0 })
+    await store.triggerUpdate(TENANT_ID, 'a1', 0)
+    expect(store.sentPushes.a1).toMatchObject({ push_id: 'p2', deadline_secs: 0 })
+    expect(store.sentPushes.a2?.push_id).toBe('p1')
   })
 
   it('rotateOverlayKey POSTs the overlay-key rotate path and returns the dispatch', async () => {
@@ -160,7 +200,7 @@ describe('useAgentStore', () => {
 
   it('triggerUpdateAll POSTs the bulk update path and returns counts', async () => {
     const store = useAgentStore()
-    mockApi.post.mockResolvedValueOnce({ requested: 3, delivered: 2, results: [] })
+    mockApi.post.mockResolvedValueOnce({ requested: 3, delivered: 2, refused: 0, results: [] })
 
     const res = await store.triggerUpdateAll(TENANT_ID)
 

@@ -4885,7 +4885,11 @@ mod routing_tests {
         // The device's authority must never cross the boundary. A sample, not
         // the whole complement — the catch-all covers the rest, and each of
         // these would be a distinct escalation.
-        assert!(!delegable_inbound(&ServerMsg::UpdateNow { pin: None }));
+        assert!(!delegable_inbound(&ServerMsg::UpdateNow {
+            pin: None,
+            deadline_secs: None,
+            push_id: None,
+        }));
     }
 
     /// The daemon's WS is the DEVICE's identity: anything the worker can put on

@@ -811,7 +811,7 @@ to the server's Ping: one every 30 s, three in each deadline, so a late or a los
 never ends it. A node since rc.293 sends one every 25 s on its own as well, and gives a
 dead link up on its side after 80 s, before the server's 90 s. The integration tests
 run the keepalive at 1 s through `rc.derp_ping_every`, a `serde(skip)` field
-(`crates/config/src/settings.rs:1241`): no environment variable or file can set it, so
+(`crates/config/src/settings.rs:1251`): no environment variable or file can set it, so
 a deployment always runs 30 s and 90 s.
 
 The regional relays (`crates/derp-relay`) neither ping a socket nor end a silent one:

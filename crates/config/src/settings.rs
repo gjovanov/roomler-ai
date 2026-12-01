@@ -1230,6 +1230,16 @@ pub struct RcSettings {
     /// live rows. Env: `ROOMLER__RC__ROW_LIVENESS_CHECK`.
     #[serde(default = "default_true")]
     pub row_liveness_check: bool,
+    /// FR-156 P2a — an operator's update push carries a deadline: the device
+    /// may wait that long for its live work to end before it installs (900 s
+    /// unless the push names one, at most 7 h), and the dashboard offers the
+    /// choice. Default **true**. `false` is the kill switch: every push goes
+    /// out with `deadline_secs: 0`, so a device that waits installs at once
+    /// over work a restart would cut (it still waits out a network move), and
+    /// the dashboard offers no deadline (`/api/capabilities`
+    /// `features.update_wait`). Env: `ROOMLER__RC__UPDATE_WAIT`.
+    #[serde(default = "default_true")]
+    pub update_wait: bool,
     /// #4600 — a test's period for the server's keepalive Ping on a DERP
     /// socket (`/derp`), which then ends after three periods with no frame
     /// from the node. `None` everywhere else: a deployment runs the network
@@ -1287,6 +1297,7 @@ impl Default for RcSettings {
             registration_row_check_pause: None,
             token_exp_stamp_pause: None,
             row_liveness_check: true,
+            update_wait: true,
             derp_ping_every: None,
         }
     }
@@ -1963,6 +1974,7 @@ impl Settings {
             .set_default("rc.tunnel_instance_id", true)?
             .set_default("rc.control_ws_handover", "shadow")?
             .set_default("rc.row_liveness_check", true)?
+            .set_default("rc.update_wait", true)?
             .set_default("s3.enabled", false)?
             .set_default("s3.endpoint", "http://localhost:9000")?
             .set_default("s3.access_key", "minioadmin")?
@@ -2485,6 +2497,22 @@ mod tunnel_resume_tests {
         assert_eq!(RcSettings::default().tunnel_resume_secs, 0);
         assert!(
             include_str!("settings.rs").contains(".set_default(\"rc.tunnel_resume_secs\", 0)"),
+            "the loader names the default too"
+        );
+    }
+}
+
+#[cfg(test)]
+mod update_wait_tests {
+    use super::RcSettings;
+
+    /// FR-156 P2a: a push carries its deadline unless a deployment turns the
+    /// switch off, and the loader names the default too.
+    #[test]
+    fn the_push_deadline_is_on_by_default() {
+        assert!(RcSettings::default().update_wait);
+        assert!(
+            include_str!("settings.rs").contains(".set_default(\"rc.update_wait\", true)"),
             "the loader names the default too"
         );
     }
