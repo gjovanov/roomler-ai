@@ -2147,6 +2147,59 @@ async fn quic_dispatch_loop(
     debug!("WS source ended; quic dispatch loop exiting");
 }
 
+/// Send a quic-v1 session's forward request for `flow_id` and wait for its
+/// answer, at most [`FLOW_OPEN_TIMEOUT`]. The P7 backstop reads the outcome:
+/// a reply of any kind resets the session's streak of timed-out requests, a
+/// timeout adds one, and the [`MAX_CONSECUTIVE_FLOW_TIMEOUTS`]th in a row
+/// fires `session_dead`.
+///
+/// FR-158 P3b — a timeout counts only when the request timed out on the
+/// control socket it went out on: the sink's [`TunnelSignalingSink::epoch`]
+/// did not move between the send and the timeout. A request whose socket was
+/// lost meanwhile lost its answer with it, which says nothing of the far side.
+async fn request_forward(
+    sink: &dyn TunnelSignalingSink,
+    request: ClientMsg,
+    flow_id: u32,
+    reply_rx: oneshot::Receiver<ForwardReply>,
+    reply_registry: &ReplyRegistry,
+    flow_timeout_streak: &std::sync::atomic::AtomicU32,
+    session_dead: &Notify,
+) -> Result<ForwardReply> {
+    let epoch = sink.epoch();
+    sink.send(request).await.context("send TcpForwardRequest")?;
+    match tokio::time::timeout(FLOW_OPEN_TIMEOUT, reply_rx).await {
+        Ok(Ok(r)) => {
+            record_flow_progress(flow_timeout_streak);
+            Ok(r)
+        }
+        Ok(Err(_canceled)) => {
+            reply_registry.lock().await.remove(&flow_id);
+            bail!("reply oneshot dropped — dispatcher exited?");
+        }
+        Err(_) => {
+            reply_registry.lock().await.remove(&flow_id);
+            if sink.epoch() != epoch {
+                warn!(
+                    flow_id,
+                    "TcpForwardRequest timed out after the control socket it went out on was lost; \
+                     not counted toward the session's backstop (FR-158)"
+                );
+            } else if record_flow_timeout(flow_timeout_streak) {
+                warn!(
+                    flow_id,
+                    streak = MAX_CONSECUTIVE_FLOW_TIMEOUTS,
+                    "forward opens timed out repeatedly — signalling session death"
+                );
+                session_dead.notify_one();
+            } else {
+                warn!(flow_id, "TcpForwardRequest timed out");
+            }
+            bail!("forward request timed out after {FLOW_OPEN_TIMEOUT:?}");
+        }
+    }
+}
+
 /// QUIC analogue of [`handle_local_connection`]: request the forward,
 /// await accept/reject, then open a QUIC bidirectional stream for the
 /// flow and pump it with [`run_flow_quic`]. No DC pool / round-robin —
@@ -2171,41 +2224,22 @@ async fn handle_local_connection_quic(
     flow_timeout_streak: Arc<std::sync::atomic::AtomicU32>,
     session_dead: Arc<Notify>,
 ) -> Result<()> {
-    // Request the forward.
-    sink.send(ClientMsg::TcpForwardRequest {
-        session_id,
+    // Request the forward, and await its accept/reject.
+    let reply = request_forward(
+        &*sink,
+        ClientMsg::TcpForwardRequest {
+            session_id,
+            flow_id,
+            dst_host: dst_host.to_string(),
+            dst_port,
+        },
         flow_id,
-        dst_host: dst_host.to_string(),
-        dst_port,
-    })
-    .await
-    .context("send TcpForwardRequest")?;
-
-    // Await accept/reject.
-    let reply = match tokio::time::timeout(FLOW_OPEN_TIMEOUT, reply_rx).await {
-        Ok(Ok(r)) => {
-            record_flow_progress(&flow_timeout_streak);
-            r
-        }
-        Ok(Err(_canceled)) => {
-            reply_registry.lock().await.remove(&flow_id);
-            bail!("reply oneshot dropped — dispatcher exited?");
-        }
-        Err(_) => {
-            reply_registry.lock().await.remove(&flow_id);
-            if record_flow_timeout(&flow_timeout_streak) {
-                warn!(
-                    flow_id,
-                    streak = MAX_CONSECUTIVE_FLOW_TIMEOUTS,
-                    "forward opens timed out repeatedly — signalling session death"
-                );
-                session_dead.notify_one();
-            } else {
-                warn!(flow_id, "TcpForwardRequest timed out");
-            }
-            bail!("forward request timed out after {FLOW_OPEN_TIMEOUT:?}");
-        }
-    };
+        reply_rx,
+        &reply_registry,
+        &flow_timeout_streak,
+        &session_dead,
+    )
+    .await?;
     match reply {
         ForwardReply::Accept { dc_index } => {
             // dc_index is meaningless for QUIC (the agent sends 0);
@@ -2847,6 +2881,103 @@ mod tests {
             record_flow_timeout(&streak),
             "the {MAX_CONSECUTIVE_FLOW_TIMEOUTS}th consecutive timeout must be fatal"
         );
+    }
+
+    /// FR-158 P3b — a sink whose epoch the cell moves, as a session's sink
+    /// moves it when the control socket its sends go out on is lost.
+    struct EpochSink {
+        tx: mpsc::UnboundedSender<ClientMsg>,
+        epoch: AtomicU64,
+    }
+
+    #[async_trait]
+    impl TunnelSignalingSink for EpochSink {
+        async fn send(&self, msg: ClientMsg) -> anyhow::Result<()> {
+            self.tx
+                .send(msg)
+                .map_err(|e| anyhow::anyhow!("epoch sink closed: {e}"))
+        }
+
+        fn epoch(&self) -> u64 {
+            self.epoch.load(Ordering::SeqCst)
+        }
+    }
+
+    /// The session's backstop after `MAX_CONSECUTIVE_FLOW_TIMEOUTS` forward
+    /// requests in a row, none answered, each through [`request_forward`] on
+    /// `sink`: its streak, and whether it fired `session_dead`. With `lost`,
+    /// each request's control socket is lost after it goes out and before its
+    /// timeout (the sink's epoch moves).
+    async fn backstop_after_unanswered_requests(lost: bool) -> (u32, bool) {
+        let (tx, mut sent) = mpsc::unbounded_channel::<ClientMsg>();
+        let sink = EpochSink {
+            tx,
+            epoch: AtomicU64::new(1),
+        };
+        let streak = AtomicU32::new(0);
+        let session_dead = Notify::new();
+        let registry: ReplyRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let session_id = ObjectId::new();
+        for flow_id in 1..=MAX_CONSECUTIVE_FLOW_TIMEOUTS {
+            // Kept, so the request is never answered: it times out.
+            let (_unanswered, reply_rx) = oneshot::channel::<ForwardReply>();
+            let request = request_forward(
+                &sink,
+                ClientMsg::TcpForwardRequest {
+                    session_id,
+                    flow_id,
+                    dst_host: "echo.intranet".into(),
+                    dst_port: 7,
+                },
+                flow_id,
+                reply_rx,
+                &registry,
+                &streak,
+                &session_dead,
+            );
+            tokio::pin!(request);
+            tokio::select! {
+                biased;
+                _ = &mut request => panic!("request {flow_id} ended before it went out"),
+                msg = sent.recv() => assert!(
+                    matches!(msg, Some(ClientMsg::TcpForwardRequest { flow_id: f, .. }) if f == flow_id),
+                    "request {flow_id} goes out first"
+                ),
+            }
+            if lost {
+                sink.epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            let timed_out = request.await;
+            assert!(timed_out.is_err(), "request {flow_id} times out");
+        }
+        let fired = tokio::time::timeout(Duration::ZERO, session_dead.notified())
+            .await
+            .is_ok();
+        (streak.load(Ordering::SeqCst), fired)
+    }
+
+    /// FR-158 P3b (AC4) — a forward request whose control socket is lost
+    /// while it waits for its answer does not count toward the session's
+    /// backstop: three such timeouts in a row leave the streak at 0, and the
+    /// session is not ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_lost_with_its_socket_does_not_count_toward_the_backstop() {
+        let (streak, fired) = backstop_after_unanswered_requests(true).await;
+        assert_eq!(
+            streak, 0,
+            "a timeout after the request's socket was lost does not count"
+        );
+        assert!(!fired, "the backstop does not end the session");
+    }
+
+    /// FR-158 P3b (AC4) — a forward request that times out on the control
+    /// socket it went out on still counts: the
+    /// `MAX_CONSECUTIVE_FLOW_TIMEOUTS`th in a row ends the session, as before.
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_on_the_socket_it_went_out_on_still_counts() {
+        let (streak, fired) = backstop_after_unanswered_requests(false).await;
+        assert_eq!(streak, MAX_CONSECUTIVE_FLOW_TIMEOUTS);
+        assert!(fired, "the backstop ends the session");
     }
 
     /// A loopback "exit": a QUIC server endpoint that authenticates one

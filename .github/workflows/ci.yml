@@ -1759,6 +1759,18 @@ jobs:
         run: |
           cargo test -p roomlerd --lib --features clipboard,enigo-input -- tunnel::kept:: tunnel::reap:: signaling::tests::tunnel_keep:: signaling::announce_tests::the_hello_says_tunnel_resume_exactly_while_the_switch_is_on
 
+      # FR-158 P3b — the client's kept tunnel sessions on a Mac: the hub's
+      # cells (what a socket's loss keeps, the claim, the sends that wait and
+      # their cap, the deadline, every way out of the hub's kept sessions),
+      # with P1b's three beside them, which hold the path with the switch off.
+      # None of it is Mac-only either; as with P3a's step above, without it a
+      # green Mac lane would say only that P3b compiles here. The cells are
+      # named one by one: they share no module of their own. In the step
+      # above's build.
+      - name: cargo test the client's kept tunnel sessions on a Mac (FR-158 P3b)
+        run: |
+          cargo test -p roomlerd --lib --features clipboard,enigo-input -- tunnel::client_mgr::tests::a_kept_ tunnel::client_mgr::tests::a_session_opened_as_its_socket_dropped_is_not_kept tunnel::client_mgr::tests::a_promoted_session_on_a_kept_route_is_kept_or_ended_as_it_was_live tunnel::client_mgr::tests::a_terminal_exit_ends_the_kept_client_sessions tunnel::client_mgr::tests::a_stranded_exit_ends_the_client_sessions_its_loss_kept tunnel::client_mgr::tests::the_hub_claims_its_kept_sessions_with_role_client tunnel::client_mgr::tests::resumed_is_consumed_by_the_hub_only_for_a_session_it_holds tunnel::client_mgr::tests::the_client_keeps_only_with_the_switch_on_and_a_window tunnel::client_mgr::tests::every_way_out_of_the_clients_kept_table_ends_its_session tunnel::client_mgr::tests::a_quic_session_ tunnel::client_mgr::tests::a_session_outside_fr_158
+
       # #3736 — the LocalAPI on a real Mac: the per-user socket lives in the
       # person's own temp folder and nowhere shared, a client keeps a socket
       # only when its own account or root serves it (getpeereid), and the
