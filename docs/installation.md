@@ -4108,7 +4108,7 @@ restart onto a replaced binary, and a Mac's update helper, through
 | the far lookup moved: onto another interface or gateway, or a full-tunnel VPN that connects, reroutes or drops, or this device's own exit coming or going | yes | yes |
 | the uplink beneath an active exit moved | yes | yes |
 | an address was lost on the interface the lookup or the uplink leaves by, before or after the change: a lease renumbered, an IPv6 temporary address that expired, a full-tunnel VPN's adapter at its disconnect | yes | yes |
-| a container's, a pod's, or a WSL or Hyper-V adapter's interface ended, or lost an address | yes | no |
+| an interface that neither the lookup nor the uplink leaves by ended, or lost an address: a container's, a pod's or a WSL adapter's | yes | no |
 | an address or an interface came, the lookup stayed, and nothing was lost | no | no |
 
 - **Why.** Before D6, R5b waited out any Major, and an address lost on any
@@ -4125,7 +4125,10 @@ restart onto a replaced binary, and a Mac's update helper, through
   interface index on Windows, by the device's name on Linux and macOS, where an
   alias's address (`eth0:1`) counts for its device. An interface that ended
   lost every address it held. A split-tunnel VPN moves neither the lookup nor
-  the uplink, so its connect and its disconnect hold no update.
+  the uplink, even when it routes the server's own address, so its connect and
+  its disconnect hold no update. A route lookup toward that address is
+  [FR-156's Decision 16](fr/FR-156-update-never-cuts-live-work-by-surprise.md#decisions),
+  for P2b's later part.
 - **Not damped.** netstate's flap cooldown demotes a second Major within 2 min
   to a Minor, to spare the lanes a Major fires. The control path's stamp
   fires nothing, and the cooldown would hide a move of the lookup behind a
