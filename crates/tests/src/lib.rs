@@ -147,6 +147,12 @@ mod billing_tests;
 mod cluster_tests;
 #[cfg(test)]
 mod cors_tests;
+/// #4600 — the DERP socket's receive deadline on real servers: a node gone
+/// silent is ended and its registration let go, a healthy idle node stays, a
+/// socket that never registers is ended, and the end of an old socket leaves a
+/// newer registration of its key in place, on its own pod or another.
+#[cfg(test)]
+mod derp_deadline_tests;
 /// A device's crash reports and uploaded logs are read under `MANAGE_AGENTS`
 /// (audit views: a removed device still reads), and what a device uploads is
 /// scrubbed again at ingest, every string field included.

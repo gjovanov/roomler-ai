@@ -773,8 +773,9 @@ async fn handle_derp_socket(
     // as a split-brain. Pinging from the SERVER fixes every fleet version
     // at once (tungstenite clients auto-pong, which also refreshes the
     // client→server direction through the proxy).
+    let ping_every = state.settings.rc.derp_ping_every.unwrap_or(DERP_KEEPALIVE);
     let mut write = tokio::spawn(async move {
-        let mut ping = tokio::time::interval(DERP_KEEPALIVE);
+        let mut ping = tokio::time::interval(ping_every);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
