@@ -770,7 +770,7 @@ crate's in-memory bridge, with a queue of a few KiB, and close the pair at the e
 | `test_pending_queue_a_pop_split_around_a_drop_frees_at_most_its_chunk` (`:820`) | the race that is left: a `pop` on another thread, held between what it pays and the room it gives back while a drop records its debt and reads the room, leaves at most its own chunk free while the rest is owed; a large message that begins on it and is cut adds one rest, within (1 + races) times the largest message; every later `pop` pays first; the queue drains whole, in order, to rest | uses the fix's accessors |
 
 **CI** runs these in the check "Vendored webrtc-sctp tests", the `webrtc-sctp` entry
-(`.github/workflows/ci.yml:3318`) of the `vendored-tests` job (`:3249`), which is not yet one
+(`.github/workflows/ci.yml:3327`) of the `vendored-tests` job (`:3258`), which is not yet one
 of the checks the `rust` aggregator needs. The fork is not a workspace member, so no other
 `cargo test` builds it. The entry seeds the fork's standalone build with the workspace's
 `Cargo.lock`, so the tests run against the tokio the agent ships, and skips the two
@@ -1039,7 +1039,7 @@ twice on one socket, then once more past a refusal, then closes it.
 A WebRTC tunnel peer is welded to the control connection it was offered on: its flows
 signal over that socket. So when the connection ends, by any of its nineteen exits, the
 sweep closes every one of them (`close_all_tunnel_peers`,
-`agents/roomlerd/src/signaling.rs:7285`). A QUIC peer is not part of this: at every end
+`agents/roomlerd/src/signaling.rs:7483`). A QUIC peer is not part of this: at every end
 it leaves the map ended (`AgentQuicPeer::end`, which is synchronous), or parked where R3's
 switch is on and the exit is not a shutdown, a goodbye or a key rotation (#4721).
 
@@ -1050,8 +1050,8 @@ the device stayed unreachable for up to N × 5 s more than its network required:
 remote-desktop viewer as for everything else that reaches it through its control socket.
 
 Since P5-0 the closes run on tasks of their own, and each exit gets one of three sweeps
-(`TunnelSweep`, `agents/roomlerd/src/signaling.rs:7209`; the rule is `tunnel_sweep_at`,
-`:7242`, a match with no wildcard arm, so an exit added later does not compile until it
+(`TunnelSweep`, `agents/roomlerd/src/signaling.rs:7407`; the rule is `tunnel_sweep_at`,
+`:7440`, a match with no wildcard arm, so an exit added later does not compile until it
 is placed):
 
 | Sweep | Exits | The closes | The loop |
@@ -1082,11 +1082,15 @@ flowchart LR
 **A hand-over** (FR-22 P5b,
 [remote-control.md §12.1.8](remote-control.md#1218-the-control-sockets-hand-over-after-a-network-change-fr-22-part-5))
 ends the connection too, by the exit `handover`, whose sweep is `Together`
-(`agents/roomlerd/src/signaling.rs:7260-7261`). Its WebRTC tunnel peers close at the take
-(`:3008`), although the next connection needs no dial: it starts on the replacement socket
+(`agents/roomlerd/src/signaling.rs:7458-7459`). Its WebRTC tunnel peers close at the take
+(`:3112`), although the next connection needs no dial: it starts on the replacement socket
 that is already open. Its QUIC peers are parked for that connection where R3's switch,
-`ROOMLERD_TUNNEL_PEERS_SURVIVE_REATTACH`, is on (`tunnel_peers_survive_enabled`, `:7574`),
-and ended where it is off, its default (`park_survived_quic_peers`, called at `:3009`).
+`ROOMLERD_TUNNEL_PEERS_SURVIVE_REATTACH`, is on (`tunnel_peers_survive_enabled`, `:7817`),
+and ended where it is off, its default (`park_survived_quic_peers`, called at `:3113`).
+Where FR-158's switch, `ROOMLERD_TUNNEL_SESSIONS_SURVIVE_REATTACH`, is on and the connection
+holds a window, the kept table takes the quic-v1 sessions the device serves as their exit
+first, and the next connection's hello claims them
+([the exit keeps its sessions](#the-exit-keeps-its-sessions-for-the-window-p3a)).
 
 **Why two exits still wait, and where that wait holds.** A shutdown ends the process,
 and so does a goodbye that removes the primary org's install (exit 7). A close left to a
@@ -1100,7 +1104,7 @@ P5-0 changes there: once the sweep is reached every close starts at once, where 
 each stood behind the one before it.
 
 **Why a sleep closes in turn.** Before a sleep the loop reports its goodbye as sent
-before it closes anything (`agents/roomlerd/src/signaling.rs:2654`), and that report is
+before it closes anything (`agents/roomlerd/src/signaling.rs:2710`), and that report is
 what the sleep was being held for (`say_goodbye`,
 `agents/roomlerd/src/sleep_notice.rs:262`). The closes come after it, so the suspend
 can land inside one. Where the
@@ -1112,7 +1116,7 @@ step and it goes on at the wake. The closes before a sleep still run one at a ti
 P5-0 left them. That order is no longer what keeps a caught peer from leaking, and it
 did not change with #4593 (which is about the ceiling
 itself). The loop still does not wait:
-the next dial is held until the wake either way (`agents/roomlerd/src/signaling.rs:1460`),
+the next dial is held until the wake either way (`agents/roomlerd/src/signaling.rs:1480`),
 and after it the dial does not stand behind the closes that are left.
 
 ⚠️ **A task is what starts a close.** `AgentTunnelPeer::close`
@@ -1124,13 +1128,13 @@ whose close never started keeps its flows and their sockets, and the `Drop` net 
 is the best case.
 
 ⚠️ **No way out skips the sweep (#4592).** The two maps of tunnel peers belong to the
-org's loop (`run`, `agents/roomlerd/src/signaling.rs:1162`) and are lent to each
+org's loop (`run`, `agents/roomlerd/src/signaling.rs:1177`) and are lent to each
 connection, as the session table is (FR-138). After every connection the loop closes
 what the connection left in them (`close_stranded_tunnel_peers`,
-`agents/roomlerd/src/signaling.rs:7306`, called at `:1559`). An exit arm that ran
+`agents/roomlerd/src/signaling.rs:7504`, called at `:1584`). An exit arm that ran
 left nothing, and then this does nothing. A way out that ran no arm leaves its peers in
 the maps: that is every error that leaves `connect_once` through `?`, such as a failed
-send of a remote-control answer (`agents/roomlerd/src/signaling.rs:5672`). They close
+send of a remote-control answer (`agents/roomlerd/src/signaling.rs:5842`). They close
 there, together and off the loop as after a transient exit, behind one warning that
 names the count: `a connection ended without its exit arm; closing the tunnel peers it
 left`. The QUIC peers are parked or ended as a transient exit does.
@@ -1141,10 +1145,10 @@ life. An exit arm added later that forgets its sweep is caught by the same net.
 
 ⚠️ **A peer's own "closed" report can reach the next connection's loop, and is dropped
 there.** The reap channel of #1754 is one per org loop
-(`agents/roomlerd/src/signaling.rs:1259`), so that a report that lands in a reconnect
+(`agents/roomlerd/src/signaling.rs:1274`), so that a report that lands in a reconnect
 gap is not lost. With the closes off the loop, the report of a peer the sweep closed can
 arrive after the next connection started. No map there holds its session, so the reap
-arm reads "already gone" (`agents/roomlerd/src/signaling.rs:3541`). That rests on one
+arm reads "already gone" (`agents/roomlerd/src/signaling.rs:3682`). That rests on one
 fact: a tunnel client offers a session id once (`crates/tunnel-core/src/driver.rs:1191`).
 
 **What this does not change.** A remote-control session that cannot be kept at a
@@ -1268,8 +1272,11 @@ sequenceDiagram
 ```
 
 **What the exit does.** The `ServerMsg::TunnelTerminate` arm
-(`agents/roomlerd/src/signaling.rs:6306`) hands the QUIC half to
-`terminate_quic_session` (`:7506`):
+(`agents/roomlerd/src/signaling.rs:6496`) hands the QUIC half to
+`terminate_quic_session` (`:7705`), through `terminate_tunnel_quic_session` (`:7755`): a
+session claimed from the exit's kept table and not yet answered leaves the table first, and
+its terminate is handled as one with the flag (FR-158 P3a,
+[below](#the-exit-keeps-its-sessions-for-the-window-p3a)):
 
 - **with the flag**, `AgentQuicPeer::end` (`agents/roomlerd/src/tunnel/quic_peer.rs:666`):
   the connection closes with application code `2` (`SESSION_END_CODE`, `:60`, reason
@@ -1280,7 +1287,7 @@ sequenceDiagram
   The endpoint's UDP socket, and on the relayed flavours the TURN allocation, go once
   the closed connection drains. A peer R3 parked and reclaimed is ended the same way;
 - **without it**, `AgentQuicPeer::close`, and the session's `SessionLink` is kept in
-  `ENDED_QUIC_SESSIONS` (`agents/roomlerd/src/signaling.rs:7480`) for 60 s
+  `ENDED_QUIC_SESSIONS` (`agents/roomlerd/src/signaling.rs:7679`) for 60 s
   (`ENDED_SESSION_TTL`, at most 64 sessions a tenant, the oldest first out). A
   terminate with the flag that arrives after one without still reaches the session
   through it and ends it.
@@ -1294,7 +1301,7 @@ forward still waiting for its stream (`take_flow`,
 ends.
 
 **The reap.** A #1754 reap (`ReapSignal::QuicConnEnded`) goes through `reap_quic_peer`
-(`agents/roomlerd/src/signaling.rs:7538`, from the reap arm at `:3558`) to
+(`agents/roomlerd/src/signaling.rs:7737`, from the reap arm at `:3699`) to
 `AgentQuicPeer::reap` (`agents/roomlerd/src/tunnel/quic_peer.rs:678`): when the
 connection itself has ended (`close_reason()` is set), it ends the session as above.
 When the connection is still up, it only closes the peer and keeps the session's link.
@@ -1327,15 +1334,16 @@ socket instead of ending it. The half whose socket dropped is **detached** until
 nothing, and the session goes on. A claim in the device's next hello takes the half back, on this pod or another,
 and the session carries forwards again; what nobody claims by `resume_by` ends. P2a built the window, the record, the
 detach and every end. P2b builds the claim that resumes a session, its fencing, the forward requests held while the
-exit is away, and the hello's registration read. The devices' half is P3. No device advertises `tunnel-resume` before
-P3, so until then nothing is kept, whatever the setting says
-([FR-158](fr/FR-158-tunnel-session-outlives-control-sockets.md) §3.3).
+exit is away, and the hello's registration read. The devices' half is P3: P3a builds the exit's
+([below](#the-exit-keeps-its-sessions-for-the-window-p3a)), and P3b the client's. A device advertises `tunnel-resume`
+only while its own switch is on, which it is not by default, so nothing is kept until both devices of a session turn
+it on, whatever the setting says ([FR-158](fr/FR-158-tunnel-session-outlives-control-sockets.md) §3.3).
 
 | Switch | Where it lives | Default | Off |
 |---|---|---|---|
 | **The window**, `rc.tunnel_resume_secs` (`ROOMLER__RC__TUNNEL_RESUME_SECS`), in seconds | the server's config, read at boot (`crates/config/src/settings.rs:1142`); at most 120 s is announced (`capped_window`, `crates/modules/fleet/src/resume_scope.rs:496`) | 0: nothing is announced or recorded, the sweep does not run, a socket loss ends every session as before, a claim is refused with nothing read, and a device's removal reads nothing | 0, with the roll that restarts the pods |
 | **The resume scope**, FR-138's list (`GET` / `PUT /api/admin/rc-resume-scope`) | `rc_resume_scope` | empty | a `PUT` without the device or org: each connection it covered is told a window of 0, which withdraws it |
-| **The verb** `tunnel-resume` in `AgentCaps.rpc` | the device's hello | not advertised before P3 | a connection without it is never told a window |
+| **The device's switch**, `tunnel_sessions_survive_reattach` (`ROOMLERD_TUNNEL_SESSIONS_SURVIVE_REATTACH`), which the hello says as the verb `tunnel-resume` in `AgentCaps.rpc` | the device's config, read at each connection's hello (`tunnel_sessions_survive_enabled`, `agents/roomlerd/src/signaling.rs:7825`); the device's own, never pushed ([remote-config.md](remote-config.md#6-shape)) | off | off on the device, then a restart: a connection without the verb is never told a window |
 
 **Which sessions are kept** (`keepable`, `crates/modules/network/src/tunnel_resume.rs:212`): a quic-v1 session that
 is live (its exit said `rc:tunnel.quic.ready`), opened by a device (a tunnel client's sessions are not kept), whose two
@@ -1565,6 +1573,103 @@ admits (B4) or whose other device was removed (B5), a late detach from the older
 `an_exits_teardown_audits_no_close_that_a_client_answers_or_that_does_not_end` (`tunnel_resume.rs`), each a teardown
 run on the pod's two maps with what it starts recorded (`Spawns`, `tunnel_resume.rs:1346`).
 
+#### The exit keeps its sessions for the window (P3a)
+
+The exit device keeps the quic-v1 sessions it serves through the loss of its control socket, in its org loop's kept
+table (`KeptTunnels`, `agents/roomlerd/src/tunnel/kept.rs:207`, owned by `run`,
+`agents/roomlerd/src/signaling.rs:1362`, and lent to each connection), claims them in its next hello, and takes back
+what the server answers. The client's half is P3b. Until it ships, a client's own socket loss ends its sessions as
+P1b ends them, so P3a keeps a session through its exit's redial while the client's socket stays up (cell B), and not
+through a roll. The server keeps a session only while both devices' connections hold a window, so the client device
+turns its switch on too.
+
+The switch is read once a connection, at its hello (`signaling.rs:2301`), and the window is the last
+`rc:agent.tunnel_resume_window` that connection heard (`set_window`, `kept.rs:279`): at most 120 s (`WINDOW_CAP`,
+`agents/roomlerd/src/session_table.rs:71`), withdrawn by 0, and ignored with the switch off. What a connection's end
+does to the sessions it serves as their exit is decided by the exit's kind, FR-138's (`ConnExit::kind`,
+`session_table.rs:227`), in `detach` (`kept.rs:404`), called from `park_survived_quic_peers`
+(`signaling.rs:7887`) at each arm's park, and from `run` (`signaling.rs:1581`) for an exit that skipped its arm:
+
+| The connection ends | The switch on and a window | Otherwise |
+|---|---|---|
+| on a transient exit (an RX deadline, an unanswered keepalive, a read or write error, the server's close, a pong's RTT, a rekey) or a net-change one (a net-change probe or its reprobe, a failed ping, a hand-over) | each live quic-v1 session, direct or over TURN, is kept until now plus the window; a quic-derp-v1 session, and one whose QUIC connection already ended (#1754), ends | the table takes nothing: R3's park runs as before (`park_quic_peers`, `signaling.rs:7903`) |
+| on a terminal exit (a shutdown, a goodbye, a key rotation, a sleep, a resume from suspend) | every session the table holds ends, and every session of the connection (`end_all`, `kept.rs:461`, at the shutdown, goodbye and key-rotation arms, `signaling.rs:2686`, `:5997`, `:7251`) | what the table holds ends; the connection's sessions end or park as before |
+| by an exit that skipped its arm (a `?`) | every session of the connection ends | the connection's sessions close as before (`close_stranded_tunnel_peers`, `signaling.rs:7504`) |
+
+In each row, a session claimed by the ending connection and not yet answered waits again with the deadline it was
+kept with, window or not, unless the exit is terminal or its QUIC connection ended: a deadline is set once, at the
+first detach (FR-138's M3).
+
+**The claim** (`begin_connection`, `kept.rs:239`, at the hello, `signaling.rs:2304`). The hello says
+`tunnel-resume` while the switch is on (`apply_tunnel_resume_word`, `kept.rs:88`, by equality, from
+`Announcer::caps`, `signaling.rs:8503`) and names every kept session once, oldest session id first, as
+`{session_id, role: exit}` (`kept_tunnels`, `signaling.rs:2376`). Before the hello the device ends what can no longer
+be claimed: everything when it reads its switch off, and otherwise each session past its deadline or whose QUIC
+connection ended, and each past the first 256 (`MAX_CLAIMS`, `kept.rs:56`, the server's `MAX_TUNNEL_CLAIMS`). What
+the hello claimed is back in the connection's map before the connection reads its first frame (`adopt`, `kept.rs:299`,
+at `signaling.rs:2568`), each with the deadline it was kept with, and waits there for its answer:
+
+| The device hears | The exit |
+|---|---|
+| `rc:tunnel.resumed`, before the deadline | settles the claim: its timer stops, and the session goes on with no deadline until its next detach (`resumed`, `kept.rs:324`, from `answer_tunnel_resumed`, `signaling.rs:7776`) |
+| `rc:tunnel.resumed` after the deadline, or for a session the device no longer holds | ends the session, and answers `rc:tunnel.terminate` |
+| `rc:tunnel.resumed` again, for a session it settled | nothing |
+| `rc:tunnel.terminate`, a refused claim among them | the claim leaves the table, and the session ends with its QUIC connection closed, whatever `close_connection` says (`settle`, `kept.rs:359`, from `terminate_tunnel_quic_session`, `signaling.rs:7755`) |
+| nothing by the deadline | the session's timer ends it, whether or not a control socket is up, and only then reports `kept_deadline` on the org loop's reap channel (`Kept::new`, `kept.rs:124`; `ReapSignal::KeptDeadline`, `agents/roomlerd/src/tunnel/reap.rs:53`): a claim still in the connection's map leaves it, and the server is told, as at a #1754 reap. The reap arm skips the report for a claim settled or ended meanwhile (`reaped`, `kept.rs:377`, from `signaling.rs:3674`) |
+
+**Either order.** The exit can hear the answer, its connection's window and a forward request the server held while
+it was away in any order ([the claim](#the-claim-p2b)). A forward for a claimed session finds the session in the map
+whichever comes first, and the answer is taken while the switch is on, whether or not the window has arrived: the
+window decides only what the next detach keeps.
+
+**Every way out of the table ends the peer** (`AgentQuicPeer::end`): its deadline, a terminal exit, a refused
+claim, a QUIC connection that ended, the claim past 256, the switch read off, and the end of the org loop (`Drop`,
+`kept.rs:504`). R3's stash (`tunnel_peers_survive_reattach`) is left as it is: while the table keeps, it takes the
+connection's sessions first and R3 parks nothing, and otherwise R3 runs exactly as before.
+
+An exit's redial, the client's socket up:
+
+```mermaid
+sequenceDiagram
+    participant C as client device
+    participant S as server
+    participant X as exit device
+    Note over C,X: a live quic-v1 session, both devices' switches on, both connections told a window
+    X--xS: the exit's control socket drops: a transient or net-change exit
+    Note over X: kept: the table holds the session until now + window
+    Note over S: the exit's half detached until resume_by, and nothing is sent to the client
+    C->>S: rc:tunnel.tcp.request (held while the exit is away)
+    X->>S: rc:agent.hello { tunnel-resume, kept_tunnels: [sid as exit] }
+    Note over X: the claim is in the connection's map before its first frame
+    par in any order
+        S->>X: rc:tunnel.resumed { sid }
+    and
+        S->>X: rc:agent.tunnel_resume_window { secs }
+    and
+        S->>X: rc:tunnel.tcp.forward (the held request)
+    end
+    Note over X: settled: its timer stops, and the session goes on
+```
+
+Locked by lib tests in `agents/roomlerd/src/tunnel/kept.rs`: `every_exit_keeps_or_ends_the_exits_peers_as_its_kind_says`,
+`a_stranded_exit_ends_the_peers_it_left`, `a_derp_peer_and_a_corpse_are_never_kept`,
+`a_kept_peer_ends_at_its_deadline_with_no_control_socket`,
+`a_kept_deadline_is_set_once_and_survives_a_reconnect_without_a_window`,
+`the_hello_claims_every_kept_exit_session_once_at_most_256_and_ends_the_rest`,
+`a_hand_over_claims_what_the_old_socket_held`, `each_org_loops_table_keeps_and_claims_only_its_own_sessions`,
+`an_adopted_peer_serves_a_forward_before_its_resumed_answer`,
+`resumed_before_the_window_and_after_it_both_settle_the_claim`, `every_way_out_of_the_kept_table_ends_the_peer`,
+`a_window_is_ignored_with_the_switch_off` and `the_tunnel_resume_word_follows_the_switch_by_equality`; in
+`agents/roomlerd/src/signaling.rs`: `production_never_sets_tunnel_keep`, `every_park_names_its_exit`,
+`a_resumed_answer_for_a_session_no_longer_held_is_answered_with_terminate`,
+`a_refused_exit_claim_ends_the_peer_and_its_deadline` and
+`the_hello_says_tunnel_resume_exactly_while_the_switch_is_on`; `tunnel_sessions_survive_reattach_set_echo_clear`
+(`crates/agent-core/src/config_surface.rs`); and the integration cell B,
+`an_in_flight_tunnel_connection_survives_its_exits_control_socket_cycling`
+(`crates/tests/src/tunnel_survival_tests.rs:420`), run with both switches on: the pods announce a 60 s window to both
+devices, which run with the switch on, and the forward runs the same session before and after the exit's redial.
+Cell A, the roll, stays ignored until P3b.
+
 ### An update waits for a flow that moves bytes (FR-156 P1)
 
 An update restarts the daemon, and the restart ends every flow it runs. So a
@@ -1640,19 +1745,19 @@ sequenceDiagram
     S->>C: relayed
 ```
 
-The channel (`signaling.rs:1268`) has the #1754 reap channel's shape: created in
+The channel (`signaling.rs:1283`) has the #1754 reap channel's shape: created in
 `signaling::run` **per org loop** — a process-global sender would land a secondary
 org's peer in the primary's maps — borrowed into every `connect_once`, a sender
 retained for the loop's life so the receiver never closes. The in-flight
 bookkeeping is `PendingQuicSetups` (`agents/roomlerd/src/tunnel/quic_setup.rs`),
-fresh per connection (`agents/roomlerd/src/signaling.rs:2524`) like the session maps, and free of I/O
+fresh per connection (`agents/roomlerd/src/signaling.rs:2577`) like the session maps, and free of I/O
 so tests drive it directly:
 
 | While a setup is in flight… | Rule | Where |
 |---|---|---|
-| `rc:tunnel.quic.candidate` for the session | **buffered** on the entry (≤ 16), permitted on the peer the moment it lands, **before** the ready goes out — without its TURN permission coturn drops the client's opening Initials, so a dropped candidate is a session that silently never connects | `agents/roomlerd/src/signaling.rs:6256-6264`, `quic_setup.rs:243` |
-| `rc:tunnel.terminate` for the session | **cancel**: the result is `close()`d, never inserted (a peer in no map is closed by nobody — the #1754 class) | `agents/roomlerd/src/signaling.rs:6299`, `quic_setup.rs:258` |
-| the result belongs to an attempt this connection does not hold — it finished after the control WS reconnected, or after a cancel-and-retry | **late**: `close()`d. Every attempt carries a process-unique id, checked on completion, so a stale result never evicts a newer attempt for the same session | `quic_setup.rs:272`, `agents/roomlerd/src/signaling.rs:3587` |
+| `rc:tunnel.quic.candidate` for the session | **buffered** on the entry (≤ 16), permitted on the peer the moment it lands, **before** the ready goes out — without its TURN permission coturn drops the client's opening Initials, so a dropped candidate is a session that silently never connects | `agents/roomlerd/src/signaling.rs:6445-6453`, `quic_setup.rs:243` |
+| `rc:tunnel.terminate` for the session | **cancel**: the result is `close()`d, never inserted (a peer in no map is closed by nobody — the #1754 class) | `agents/roomlerd/src/signaling.rs:6488`, `quic_setup.rs:258` |
+| the result belongs to an attempt this connection does not hold — it finished after the control WS reconnected, or after a cancel-and-retry | **late**: `close()`d. Every attempt carries a process-unique id, checked on completion, so a stale result never evicts a newer attempt for the same session | `quic_setup.rs:272`, `agents/roomlerd/src/signaling.rs:3728` |
 | a second `rc:tunnel.quic.setup` for a session whose first is live | **refused** (`AlreadyPending`, a warn, no ready): the server sends one setup per open, the first attempt already answers the session, and a second ~20 s allocation per duplicate would be an amplifier. After a cancel a new attempt may start; the old one's result is late | `quic_setup.rs:210` |
 | more than 64 setups in flight on one connection | **refused** (`AtCapacity`, a warn, no ready — the client soft-falls back exactly as after a failed allocation). Each in-flight setup is one task and one allocation, so the cap is a socket bound: above the largest legitimate burst (every client daemon re-opening every declared route to this exit after a server roll), two orders of magnitude under the port-range exhaustion above | `quic_setup.rs:61` |
 | the control WS ends | the entry map dies with the connection (one log line names how many were in flight); the results reach the next connection and are closed there. The #1754 teardown and R3 parking of the **maps** are unchanged | `quic_setup.rs:335` |
@@ -2357,7 +2462,7 @@ stateDiagram-v2
 | | What it does | Where |
 |---|---|---|
 | the stop | the flow reads refused, with the reason: `failed` in `roomler flows`, `FAILED: <reason>` in `route ls`, and no countdown. Its port closes, and a re-upgrade probe in flight and the carriers draining end, as a stopped flow's do | `client_mgr.rs:1534` |
-| the trigger | the next control socket the daemon is given: `publish_sink`, which the signaling loop calls on every accepted connection. `wait_for_next_socket` waits for a socket published after the one the refused open went out on, so one published while the refusal was being read counts, and a flow opens once on each socket, never twice on one | `client_mgr.rs:334`, `agents/roomlerd/src/signaling.rs:2400`, `client_mgr.rs:1942` |
+| the trigger | the next control socket the daemon is given: `publish_sink`, which the signaling loop calls on every accepted connection. `wait_for_next_socket` waits for a socket published after the one the refused open went out on, so one published while the refusal was being read counts, and a flow opens once on each socket, never twice on one | `client_mgr.rs:334`, `agents/roomlerd/src/signaling.rs:2446`, `client_mgr.rs:1942` |
 | refused again | the flow stops again and waits for the next socket: one open for each socket, never a loop | the same arm |
 | more than one org | each org's control socket publishes to that org's own hub ([multi-org.md](multi-org.md)), so a socket starts its own org's flows only | |
 | a daemon restart | starts every flow, as it always did | |

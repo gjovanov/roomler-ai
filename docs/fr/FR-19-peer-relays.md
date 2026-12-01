@@ -214,7 +214,7 @@ Both halves are fixed on master. #811 made the comment true: the field decodes t
 `relay_strategy_lenient` (`:4005`, wired at `:4220`), so an unknown tag reads as `None`. The
 enum's doc now says the derive alone does not deliver this, so any new field or message that
 carries the type must use the same shim (`:3955-3958`). #1129 made the agent's parse arm
-(`agents/roomlerd/src/signaling.rs:3865`) log a dropped `rc:` frame at `warn!` (`:3867-3872`).
+(`agents/roomlerd/src/signaling.rs:4008`) log a dropped `rc:` frame at `warn!` (`:4010-4015`).
 Only a frame that is not `rc:` stays at `debug!`.
 
 Add a variant carelessly and every pre-FR-19 agent **drops whole netmap frames** and stops
@@ -771,8 +771,8 @@ Verified against `origin/master`, 2026-08-28.
 
 **Config keys** — four wiring points each, per the contract at
 `crates/agent-core/src/config_surface.rs:294-299`: field on `AgentConfig`; `const KEYS` entry
-(`config_surface.rs:300`); getter + setter arms; and `env_bridge_bools` (`config.rs:3362`),
-whose return type is `[(&'static str, Option<bool>); 97]` (`54` when this was written) —
+(`config_surface.rs:300`); getter + setter arms; and `env_bridge_bools` (`config.rs:3371`),
+whose return type is `[(&'static str, Option<bool>); 98]` (`54` when this was written) —
 **a fixed-size array whose length must be bumped** — with
 `env_bridge_pairs_have_surface_parity` enforcing the pairing.
 
@@ -1046,7 +1046,7 @@ Then take mars's relay down and assert re-selection to zeus without a DERP round
 a service restart"* — false: the relay keys are read at daemon startup.
 `relay_server_enabled` and `relay_server_port` are `live: false`
 (`crates/agent-core/src/config_surface.rs:618`, `:629`), so both report `restart_required`
-(`:1976`); only the keys the registry marks `live` apply without a restart (`:22-23`). When
+(`:1984`); only the keys the registry marks `live` apply without a restart (`:22-23`). When
 this was written the whole surface was hardcoded `restart_required = true` and the CLI kept
 its own live-apply allowlist; FR-84 D2 moved that per-key truth into the registry (`:34`). A bound UDP socket
 does not close on a TOML write, and restarting `roomlerd` on **mars** would kill the host

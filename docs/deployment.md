@@ -177,7 +177,7 @@ is kept unless all three are on:
 |---|---|---|---|---|
 | **The window**, `rc.session_resume_secs` (`ROOMLER__RC__SESSION_RESUME_SECS`), in seconds | the server's config, read once at boot (`crates/config/src/settings.rs:1132`) | 0: off, and the scope is not read | whoever deploys the server | 0, for the whole fleet. It lands only with the roll that restarts the pods, so the scope is faster |
 | **The resume scope**, `GET` / `PUT /api/admin/rc-resume-scope`, entries of kind `all`, `org` or `device` ([api.md](api.md)) | the `rc_resume_scope` collection | empty | a platform admin. Anyone else gets the 404 every `/api/admin/*` route gives | a `PUT` without the entry, or with no entries at all. Every pod tells each device it no longer covers a window of 0 on its live connection, with no roll (`reannounce`, `crates/modules/fleet/src/resume_scope.rs:283`) |
-| **The device's switch**, `rc_sessions_survive_reattach` (`ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH`) | the device's config, read when the daemon starts (`crates/agent-core/src/config_surface.rs:726`) | on, since FR-138 P4-1. Only `0`, `false`, `no` or `off` turns it off: an empty or unknown value is on. On with no window, a device behaves exactly as off (P4-0), so the resume scope decides which devices keep sessions | nobody, to have it on. Whoever administers the device turns it off, on the device. Remote config cannot set it: a push naming it is refused 403 `device_owned_switch`, by name ([remote-config.md](remote-config.md#6-shape)) | for one device: `roomler config set rc_sessions_survive_reattach off`, then `roomler restart`. Not `roomler config clear`: a cleared key is the default, on. `ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH=0` in the service's environment wins over the key. For a class of devices, the scope is faster (the row above) |
+| **The device's switch**, `rc_sessions_survive_reattach` (`ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH`) | the device's config, read when the daemon starts (`crates/agent-core/src/config_surface.rs:734`) | on, since FR-138 P4-1. Only `0`, `false`, `no` or `off` turns it off: an empty or unknown value is on. On with no window, a device behaves exactly as off (P4-0), so the resume scope decides which devices keep sessions | nobody, to have it on. Whoever administers the device turns it off, on the device. Remote config cannot set it: a push naming it is refused 403 `device_owned_switch`, by name ([remote-config.md](remote-config.md#6-shape)) | for one device: `roomler config set rc_sessions_survive_reattach off`, then `roomler restart`. Not `roomler config clear`: a cleared key is the default, on. `ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH=0` in the service's environment wins over the key. For a class of devices, the scope is faster (the row above) |
 
 Production runs the window at 60 s, and its scope has read `all` since 2026-11-13, after FR-138's P4
 widened it class by class (D4). The staged entries stay beside `all`, so a `PUT` that drops `all`
@@ -255,12 +255,14 @@ remote session, and nothing is kept unless all three are on:
 |---|---|---|---|
 | **The tunnel window**, `rc.tunnel_resume_secs` (`ROOMLER__RC__TUNNEL_RESUME_SECS`), in seconds | the server's config, read once at boot (`crates/config/src/settings.rs:1142`); at most 120 s is announced, as for FR-138's | 0: off. Nothing is announced or recorded, the sweep does not run, a socket loss ends a session as before, and a device's removal reads nothing | 0, with the roll that restarts the pods |
 | **The resume scope**, FR-138's list (`/api/admin/rc-resume-scope`) | the `rc_resume_scope` collection | empty | a `PUT` without the entry: each device it covered is told a tunnel window of 0 on its live connection, with no roll |
-| **The verb** `tunnel-resume`, said by the device in its hello | the agent release | not said by any release before FR-158 P3 | — |
+| **The device's switch**, `tunnel_sessions_survive_reattach` (`ROOMLERD_TUNNEL_SESSIONS_SURVIVE_REATTACH`), which the hello says as the verb `tunnel-resume` | the device's config, read when the daemon starts (`crates/agent-core/src/config_surface.rs:670`); no release before FR-158 P3a has it | off. Not pushable ([remote-config.md](remote-config.md#6-shape)) | off on the device, then a restart |
 
-So until an agent release says the verb, no tunnel session is kept, whatever the window. The window
-stays 0 in production until FR-158's field flip (P4). P2a, the server's half, never resumes a kept
-session: each claim is refused, so a session kept with P2a alone ends at `resume_by`, or at its
-device's next hello, with its exit asked to close the session's connection.
+So until both devices of a session say the verb, no tunnel session is kept, whatever the window. The
+window stays 0 in production until FR-158's field flip (P4). From P2b the server resumes a session its
+device claims ([tunnels.md](tunnels.md#the-claim-p2b)). From P3a an exit keeps the sessions it serves
+through its own control socket's loss and claims them in its next hello
+([tunnels.md](tunnels.md#the-exit-keeps-its-sessions-for-the-window-p3a)); the client's half is P3b,
+so until it ships a roll still ends a session at its client.
 
 ## The country database the image carries (#1896)
 
