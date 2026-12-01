@@ -25,6 +25,10 @@
 //! `resume_by`; a claim the org's policy or a removed device no longer allows
 //! is refused; a late write from an older pod loses to the claim; and a
 //! hello ends the rows it does not claim.
+//!
+//! #4749 — a held forward request, replayed at the exit's claim, meets the
+//! forward gate's origin check as a new one does: once the server has ended
+//! its origin's connection, it is refused, and the exit hears no forward.
 
 use std::time::{Duration, Instant};
 
@@ -39,6 +43,7 @@ use crate::rc_resume_claim_tests::{
     QUIET, WITHIN, Ws, drop_socket, hello_frame, next_of, now_ms, oid, scope_all, urlencode,
 };
 use crate::tunnel_tests::{enroll_agent, read_until, wait_agent_online};
+use roomler_ai_mod_network::tunnel::REJECT_REASON_ORIGIN_REFUSED;
 use roomler_ai_remote_control::signaling::REJECT_REASON_NO_SESSION;
 
 /// The window these cells run under, in seconds (D2's 60).
@@ -1203,6 +1208,60 @@ async fn a_forward_while_the_exit_is_away_is_refused_once_the_session_ends() {
     assert_eq!(
         after[refused]["reason"], REJECT_REASON_NO_SESSION,
         "{after:?}"
+    );
+}
+
+/// #4749 — the exit's socket drops, and a forward the client device asks for
+/// meanwhile is held. Then the server ends the client's connection, untold,
+/// its row left live, so the exit's claim, which reads both devices' rows,
+/// resumes. The held request, replayed through the whole forward path, meets
+/// the gate's origin check: the client is refused `acl_denied` with `origin
+/// refused`, and the exit hears no forward.
+#[tokio::test]
+async fn a_held_forward_from_an_origin_the_server_ended_is_refused_when_replayed() {
+    use roomler_ai_mod_fleet::hub::KickOutcome;
+
+    let mut l = live(WINDOW, "w4749-replay", false).await;
+    allow_loopback(&l.app, &l.seeded).await;
+    settle(&l).await;
+    drop_socket(l.exit_ws).await;
+    row_when(&l.app, l.sid, |d| half_away(d, "exit"))
+        .await
+        .expect("the exit's half is detached");
+    send(&mut l.client_ws, tcp_request(l.sid, 5)).await;
+    held_once(&l.app, l.sid).await;
+
+    let kicked = l
+        .app
+        .state
+        .fleet()
+        .rc_hub
+        .kick_removed_agent(l.client.id, false);
+    assert_eq!(
+        kicked,
+        KickOutcome::NotTold,
+        "the server ends the client's connection"
+    );
+
+    let (mut exit_ws, frames) = claim_resumed(&l.app, &l.exit.token, l.sid, "exit").await;
+    let answer = answer_of(&frames, l.sid);
+    assert_eq!(answer["t"], RESUMED, "the exit's claim resumes: {answer}");
+    let refused = next_of(&mut l.client_ws, REJECT, WITHIN)
+        .await
+        .expect("the replayed request is refused");
+    assert_eq!(refused["session_id"], l.sid.to_hex(), "{refused}");
+    assert_eq!(refused["flow_id"], json!(5), "{refused}");
+    assert_eq!(refused["kind"], "acl_denied", "{refused}");
+    assert!(
+        refused["reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with(REJECT_REASON_ORIGIN_REFUSED)),
+        "refused for its origin: {refused}"
+    );
+    let after = frames_for(&mut exit_ws, QUIET).await;
+    assert!(
+        !frames.iter().chain(&after).any(|f| f["t"] == FORWARD),
+        "the exit hears no forward: {frames:?} then {after:?}"
     );
 }
 

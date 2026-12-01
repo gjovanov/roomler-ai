@@ -181,7 +181,7 @@ it could not keep one.
 ⚠️ **An ephemeral primary is never swapped out** (#4370). While the primary
 enrollment is ephemeral, `set-primary` refuses, whatever label it is given:
 `promote_org_to_primary` checks it before anything else
-(`crates/agent-core/src/config.rs:2402-2415`), and the file stays as it was,
+(`crates/agent-core/src/config.rs:2408-2421`), and the file stays as it was,
 since `org_cmd` saves only after its arm succeeds
 (`agents/roomlerd/src/app.rs:3678-3685`). The swap would put the ephemeral row
 beside another org, which #4352 rules out. An `[[orgs]]` entry has no
@@ -357,7 +357,7 @@ either case: its signalling loop reconnects on its own ladder, and a retry at th
 refusal would race it.
 
 - **The wire.** `rc:overlay.join_refused { reason, detail }`
-  ([`signaling.rs:3525-3531`](../crates/remote_control/src/signaling.rs#L3525-L3531)) goes only to a
+  ([`signaling.rs:3544-3550`](../crates/remote_control/src/signaling.rs#L3544-L3550)) goes only to a
   node whose join set `supports_join_refusal`
   ([`signaling.rs:1722`](../crates/remote_control/src/signaling.rs#L1722)). An older node keeps the
   old silence, and the server's ERROR line, `alert = "overlay_join_refused"`
@@ -991,7 +991,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
   netstack`. FR-49 had made netstack the default for `enroll --overlay`, which
   made this the common case, and #2493 measured it on 0.4.143: no listener on
   the port, no peers, no log line. Now `for_org` turns a netstack secondary on
-  when it has its own port and key (`crates/agent-core/src/config.rs:2195-2197`),
+  when it has its own port and key (`crates/agent-core/src/config.rs:2201-2203`),
   and `derived_netstack` sends it to its stack rather than to the per-org TUN
   that the device-wide `overlay_multi_org` would pick
   (`agents/roomlerd/src/overlay.rs:328`). A port that is unset is **picked**:

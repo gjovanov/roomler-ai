@@ -100,7 +100,7 @@ const ORGS: Record<
     rooms: ReturnType<typeof room>[]
     machines: { online: number; total: number }
     // `presence` and `is_online` come from the client's socket (#4553); the
-    // stored `status` is the admin's state.
+    // stored `status` is the row's, which only a write to the database moves.
     clients: Array<{ id: string; name: string; status: string; presence: string; is_online: boolean }>
     box: string
   }

@@ -471,7 +471,7 @@ that seed — see the write-back rows below for what that did to the memory. Sin
 V5b's q3 a hold counts only if a valid window carried at least 70 % of it.
 Kill switches: `relay_ceiling_learn` (tribool, default on; off ⇒ `hi` = 0 ⇒ the
 plan ceiling verbatim and no memory) and `relay_max_hi_kbps`
-(`crates/agent-core/src/config_surface.rs:1162`, `:1274`; `mod.rs:969`). Direct
+(`crates/agent-core/src/config_surface.rs:1170`, `:1282`; `mod.rs:969`). Direct
 sessions never touch the learner (`governor.rs:786` gates on `constrained`).
 
 ⚠️ **Only the FFmpeg DC pump runs the learner.** `relay_max_hi_bps()` has one
@@ -4212,7 +4212,7 @@ pump's 4 s wait), `carrier_unknown`, `no_user`, or `learner_off` (`relay_max_hi_
 
 **Where the viewer's facts come from.** `PairFacts` (`media_pair_memory.rs:61`) is
 registered by session id in `AgentPeer::new`, before the pump starts. The user comes from
-the `rc:request`'s record (`agents/roomlerd/src/signaling.rs:5925`). The srflx addresses
+the `rc:request`'s record (`agents/roomlerd/src/signaling.rs:6070`). The srflx addresses
 are taken from the candidates the viewer trickles (`AgentPeer::add_remote_candidate`), at
 most 16. They are not read through `get_stats`: the vendored ICE agent's accessor is
 crate-private, and a stats read takes the ICE and SCTP locks. **Limit**: a candidate
@@ -4888,8 +4888,8 @@ beside `ROOMLERD_PATH_MODEL` (`media_inflight::mode`,
 With `ROOMLERD_PATH_MODEL=off` the budget stays off whatever its switch says, with one
 INFO line: its fields ride on the `path delivery` line, which `off` does not write. The
 config key is built as `path_model`'s: the field, its env fallback, the key's metadata,
-its echo and its check (`crates/agent-core/src/config.rs:1250`,
-`crates/agent-core/src/config_surface.rs:1468`). A set variable wins over the key, any
+its echo and its check (`crates/agent-core/src/config.rs:1256`,
+`crates/agent-core/src/config_surface.rs:1476`). A set variable wins over the key, any
 value but `off`, `shadow` or `on` is refused at `config set`, and remote config cannot
 set it ([remote-config.md](remote-config.md)). The read is in `media_inflight`, inside
 the FR-135 ratchet's media path, so the ratchet counts it (ledger `p2:BUDGET-1`).
@@ -6676,7 +6676,7 @@ encoder is never handed.
 | the sampler and the line | `agents/roomlerd/src/media_delivery.rs:660` (the field), `:1043` (`on_frame`), `:1121` (`on_pair_check`), `:1131` (`note_gate`), `:1283` (`on_handed`), `:1292` (`pump_count`), `:966` (`report`), `:1409` (`emit`) |
 | the VP9-444 pump | `agents/roomlerd/src/peer.rs:4349` (the send task's count), `:4363` and `:4391` (each frame taken, each chunk released), `:4446` (the pair), `:4565` (the gate's count), `:4584` (the step), `:5304` (the watermark), `:5339` (`on_handed`), `:5356` (a full channel) |
 | the FFmpeg pump | `agents/roomlerd/src/peer.rs:7408` (the send task's count), `:7429` and `:7484` (each frame taken, each chunk released), `:7813` (the pair), `:8216` (the gate's count, the ledger beside the channel), `:8291` (the step), `:10041` (`on_handed`), `:10058` (a full channel) |
-| the config key | `crates/agent-core/src/config.rs:1250` (the field), `:3650` (the env fallback); `crates/agent-core/src/config_surface.rs:1468` (the key), `:2184` (its echo), `:2779` (its check) |
+| the config key | `crates/agent-core/src/config.rs:1256` (the field), `:3658` (the env fallback); `crates/agent-core/src/config_surface.rs:1476` (the key), `:2193` (its echo), `:2789` (its check) |
 | the harness's outages and reads | `agents/roomlerd/src/media_delivery.rs:5062` (`Outages`), `:5334` (`out_direction`), `:7948` (`outaged`), `:9098` (`print_releases`), `:9158` (`recoveries`), `:9314` (`stalls_against_today`), `:9543` (`outages_against_today`) |
 | B2's view of the budget | `agents/roomlerd/src/media_inflight.rs:625` (`Over`), `:868` (`over`), `:925` (`held_each`), `:820` (`still_after`), `:833` (`take_mark`), `:738` (the mark in `step`), `:1873` (`Shadow::take_mark`); the opening: `:644` (`Over::opening`), `:897` (its reading in `over`), `:734` (the first measured rate, in `step`), `:1175` (the rate's provenance, in `rate_at`), `:986` (a new association's opening, in `on_new_association`) |
 | B2's push-backs | `agents/roomlerd/src/media_delivery.rs:255` (`SamplePushBack`), `:277` (`Burst`), `:321` (`BURST`), `:331` (`settle`), `:412` (`push_back_of`), `:454` (P3, with the opening's), `:903` (`Budget::over` at a sample's close), `:756` (`heartbeat`, the hand-off), `:789` (`due_read`), `:799` (`on_mark`), `:1043` (`on_frame`, the mark) |
@@ -6953,8 +6953,8 @@ frame asked or waited for (`Lane::mark`, `:1756`).
 Unlike the in-flight budget's, this switch acts with `ROOMLERD_PATH_MODEL=off`: only its counts ride
 that line, and its own lines are written either way. The config key is built as `inflight_budget`'s: the
 field, its env fallback, the key's metadata, its echo and its check
-(`crates/agent-core/src/config.rs:1258`, `:3653`; `crates/agent-core/src/config_surface.rs:1476`,
-`:2185`, `:2781`). A set variable wins over the key, any value but `off`, `shadow` or `on` is refused
+(`crates/agent-core/src/config.rs:1264`, `:3661`; `crates/agent-core/src/config_surface.rs:1484`,
+`:2194`, `:2791`). A set variable wins over the key, any value but `off`, `shadow` or `on` is refused
 at `config set`, and remote config cannot set it ([remote-config.md](remote-config.md)). The read is
 inside the FR-135 ratchet's media path, so the ratchet counts it (ledger `p4:DEADLINE-1`, which
 retires with FR-148 P5).
