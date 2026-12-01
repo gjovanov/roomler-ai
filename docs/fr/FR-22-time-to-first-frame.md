@@ -12,8 +12,11 @@ P5-0, is built, unit-locked and read on a host (a connection's end no longer wai
 tunnel peers' closes: the next dial comes 1.0 s after the end on 0.4.241, where 0.4.240 took
 6.0 s; lab, 2026-11-29). The hand-over, P5b, is built and unit-locked
 (2026-11-29) and no host has run it: its read on the corporate-laptop class is owed, and
-the FR stays open for it.** Tracking issue: `FR-22` (#819). Reader-facing doc:
-`docs/remote-control.md` §12.1, the hand-over in §12.1.8.
+the FR stays open for it. Part 6, the path wake (after a dial with no HTTP answer, the control
+socket's reconnect wait ends once another socket of the daemon has reached the server), is on
+master since 2026-12-01 (#4752, `9a253a47b`) and rides agent `0.4.243`: no host has run it,
+and its read on the same class is owed too.** Tracking issue: `FR-22` (#819). Reader-facing doc:
+`docs/remote-control.md` §12.1, the hand-over in §12.1.8, the path wake in `docs/real-time.md`.
 UX rather than picture quality — but it is the first thing every session is judged on,
 and the quality work is invisible to someone still looking at a blank stage.
 
@@ -284,10 +287,15 @@ leaves a warning with no ending.
       the loop's last dial began 10 s or more ahead of it, and by under 12 s otherwise; each such
       return carries the `(FR-22 P6)` line; and while no socket of the daemon could connect, the
       loop's dials are the ladder's own, with no P6 line among them.
-- [ ] **Part 6, docs.** `docs/real-time.md` ("The control socket at a network change") says what
+- [x] **Part 6, docs.** `docs/real-time.md` ("The control socket at a network change") says what
       the path wake is, when it fires and what it never does, with the key, the log line and
       `file:line` anchors, and the key stands beside `ws_flat_redial` wherever that key is
       listed. Ticked when the PR that carries them has merged.
+      *(Read on master on 2026-12-01, after #4752 merged as `9a253a47b`: `docs/real-time.md`
+      "The path wake (FR-22 Part 6)", the key beside `ws_flat_redial` in `docs/remote-config.md`
+      and in the daemon's config surface, and the `docs/README.md` row for `real-time.md`. The
+      flat-redial lever in `docs/overlay-communication.md` names the path wake since the PR that
+      ticks this box.)*
 
 ## Open decisions
 
@@ -938,4 +946,4 @@ socket at a network change"), which follows the code.
 
 | Phase | What ships | Switch | Done when |
 |---|---|---|---|
-| P6 | the signal, the note at the dial, the wake and the key | `ws_path_wake`, on by default; `off` is today's ladder | **built and unit-locked 2026-12-01**; no host has run it. Owed: the read on the corporate-laptop class (the criterion above) |
+| P6 | the signal, the note at the dial, the wake and the key | `ws_path_wake`, on by default; `off` is today's ladder | **built and unit-locked 2026-12-01, on master the same day (#4752, `9a253a47b`); it rides agent `0.4.243`**. No host has run it. Owed: the read on the corporate-laptop class (the criterion above) |
