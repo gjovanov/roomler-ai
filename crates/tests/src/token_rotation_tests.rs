@@ -21,9 +21,9 @@
 //! floors has been pushed the device's, and with the switch off no relay is
 //! told a floor.
 //!
-//! Every server here starts with `rc.agent_token_rotation` on (its default is
-//! off until the phase that completes the server's half), except where a
-//! cell is about the switch.
+//! Every server here starts with `rc.agent_token_rotation` on, set by the
+//! cell although it is the default since P1f, except where a cell is about
+//! the switch, which sets it off itself.
 
 use crate::agent_presence_tests::{connect_agent, open_agent_socket, say_hello};
 use crate::agent_removal_tests::{Heard, listen, still_served, wait_registered};
@@ -1101,13 +1101,13 @@ async fn a_rotation_takes_the_node_offline_and_orders_a_key() {
     );
 }
 
-/// With `rc.agent_token_rotation` off, its default, a first call is answered
-/// 404 and ends nothing: the device's socket stays served on the pod the call
-/// reached and on another, and a new socket of the same generation registers,
-/// so no floor was kept.
+/// With `rc.agent_token_rotation` off, set here since its default is on
+/// (P1f), a first call is answered 404 and ends nothing: the device's socket
+/// stays served on the pod the call reached and on another, and a new socket
+/// of the same generation registers, so no floor was kept.
 #[tokio::test]
 async fn a_rotation_switched_off_ends_no_connection() {
-    let (a, b) = TestApp::spawn_pair(|_| {}).await;
+    let (a, b) = TestApp::spawn_pair(|s| s.rc.agent_token_rotation = false).await;
     let seeded = a.seed_tenant("fr155offends").await;
 
     let (here, token) = enroll(&a, &seeded, "m-fr155-off-here").await;
