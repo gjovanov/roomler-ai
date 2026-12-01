@@ -2593,8 +2593,24 @@ and the way back (`refused_line`, `forward.rs:300`; the loop's refusal arm is `:
 the process ends in `end_on_refusal`, `:279`):
 
 ```text
-roomler: refused for good, not dialling again: tunnel revoked by server during open: tunnel-client row was deleted or quarantined; re-enrol to revive. The server no longer admits this tunnel client: re-enrol it (`roomler enroll`), or have an admin lift its quarantine, then run this command again.
+roomler: refused for good, not dialling again: tunnel revoked by server during open: tunnel-client row was deleted or quarantined; re-enrol to revive. The server no longer admits this tunnel client: re-enrol it (`roomler enroll`), then run this command again. Re-enrolling does not lift a quarantined or unenrolled status.
 ```
+
+The way back is one sentence for every refusal of the client's own row, since the
+classifier reads the code and never the reason. So it holds for each of the rule's four
+refusals (`Refusal`, `crates/modules/network/src/tunnel_admission.rs:29`, #4671):
+
+| The row's refusal | What re-enrolling (`roomler enroll`) does to it | Where |
+|---|---|---|
+| deleted | revives the row: `deleted_at` is cleared, and the new token is minted at the row's generation. Only an enrollment token minted by a holder of `MANAGE_AGENTS` (Manage devices) revives a removed row, its owner's included: any other is answered 409 `REMOVED_TUNNEL_CLIENT`, whose sentence says so. A row quarantined before its removal comes back quarantined | `revive_scope`, `crates/modules/network/src/routes/tunnel.rs:414`; the 409's sentence, `:137`; the mint, `:381` |
+| a token from before a removal | mints a token at the row's current generation, which the rule admits | the mint, `crates/modules/network/src/routes/tunnel.rs:381` |
+| quarantined, unenrolled | nothing: a re-enrolment never writes `status` (`revive`'s update, `crates/services/src/dao/tunnel_client.rs:225-230`), so the client is refused again | `rehydrate`, `:151`, and `claim`, `:172`, both through `revive`, `:215` |
+
+Nothing in the product sets or lifts either of the last two. A row is written `offline`
+(`create`, `crates/services/src/dao/tunnel_client.rs:88`), no route writes its `status`
+after that, and the one write of `quarantined` (`quarantine`, `:478`) has no caller but
+the integration tests. Only a write to the database sets or lifts them, as with a
+device's quarantine ([device-credentials.md](device-credentials.md#a-revived-device-starts-from-a-new-devices-settings-3627)).
 
 On Unix, `forward` and `socks5` without `--daemon` keep SIGPIPE ignored while they run
 (`Command::on_broken_pipe`, `agents/roomler-cli/src/cli.rs:904`). A write to a socket
@@ -2672,9 +2688,12 @@ in `client_mgr.rs` (`:4293`, `:4333`, `:4358`, `:4388`), and a declared route's 
 
 ## How a tunnel client's presence is read (#4553)
 
-A tunnel client's row carries a `status`, and nothing its socket does writes it. It is
-the admin's state: `online` and `offline` both mean active, and `quarantined` ends
-the socket at its next 60 s check. Whether the client is connected is derived on
+A tunnel client's row carries a `status`, and nothing its socket does writes it. The
+row is written `offline` (`create`, `crates/services/src/dao/tunnel_client.rs:88`), and
+no route writes its `status` after that: only a write to the database sets
+`quarantined` or `unenrolled` (#4671, [above](#a-refusal-that-cannot-heal-ends-the-client-4639)).
+`online` and `offline` both mean active, and the other two end the socket at its next
+60 s check. Whether the client is connected is derived on
 every read from its live tunnel socket, the way an agent's presence is derived from
 its hub registration (Phase A-1). ONE function does it,
 `derive_tunnel_client_presence` (`crates/modules/fleet/src/agent.rs:2936`), beside
@@ -2707,8 +2726,8 @@ flowchart TD
 
 ⚠️ **The heartbeat trail speaks only when the directory cannot answer.** An agent's
 `stale` is gated on the `Online` status its own socket writes at the hello and its
-clean teardown clears. A tunnel client cannot have that gate: its `status` stays the
-admin's, and with two pods a disconnect's write could land after the client
+clean teardown clears. A tunnel client cannot have that gate: no socket writes its
+`status`, since with two pods a disconnect's write could land after the client
 reconnected through the other pod. Its `last_seen_at` stays fresh for up to 180 s
 after a clean close, so read on its own it would show every client that just closed,
 or just enrolled, as `stale`. A directory that answered knows the sockets; the trail
