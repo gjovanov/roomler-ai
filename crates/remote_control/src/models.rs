@@ -491,6 +491,21 @@ pub struct AgentCaps {
     /// crashes": that is the word `ok`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crash_health: Option<CrashHealth>,
+    /// FR-156 P2a — this device's report of the last update push it took
+    /// ([`UpdateWaitWord`]): the push it answers, by the frame's `push_id`,
+    /// and what it does with it. Live, like `last_install`: stamped at every
+    /// announcement (a beat's caps replace the row's, so a word written into
+    /// the hello alone would be gone at the first beat that carries caps), and
+    /// only on the machine's primary enrollment, whose `update_mode` is
+    /// `self`: a secondary enrollment never acts on a push (FR-67 P7). A CLAIM
+    /// by the host, shown, never enforced on.
+    ///
+    /// `None` = no push to report, or an agent older than FR-156 P2b. A
+    /// dashboard reads "sent, no answer yet" from its push until a word that
+    /// names the push arrives, never "waiting" on the strength of a result's
+    /// `waits` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_wait: Option<UpdateWaitWord>,
     /// VP9 chroma format the agent will emit on the
     /// `data-channel-vp9-444` transport. Values: `"yuv444"` (default,
     /// current behaviour, VP9 profile 1) for sharpest text via
@@ -1261,6 +1276,19 @@ pub enum RpcCap {
     /// ⚠️ Equality-matched like every verb here. No other verb starts with
     /// `tunnel-`, and it is a prefix of none.
     TunnelResume,
+    /// FR-156 P2 — a push (`rc:agent.update`) waits on this device for its
+    /// live work to end, up to the push's `deadline_secs`, before it
+    /// installs, and the device reports the push it answers in its caps'
+    /// `update_wait` word. Advertised per install path, never per build:
+    /// Windows and a Linux system daemon from P2b, a per-user Linux daemon
+    /// under its root helper from P2b2, a Mac from P2c. The server reads it
+    /// into each push's `waits` (P2a). A device that does not advertise it
+    /// installs a push at once.
+    ///
+    /// ⚠️ Equality-matched like every verb here. No other verb starts with
+    /// `update-` yet; P3's `update-notice` will, and neither is a prefix of
+    /// the other.
+    UpdateWait,
 }
 
 impl RpcCap {
@@ -1298,11 +1326,12 @@ impl RpcCap {
             Self::RcResume => "rc-resume",
             Self::WsHandover => "ws-handover",
             Self::TunnelResume => "tunnel-resume",
+            Self::UpdateWait => "update-wait",
         }
     }
 
     /// Every verb THIS build knows about.
-    pub const ALL: [RpcCap; 26] = [
+    pub const ALL: [RpcCap; 27] = [
         Self::Exec,
         Self::Originate,
         Self::Ssh,
@@ -1329,6 +1358,7 @@ impl RpcCap {
         Self::RcResume,
         Self::WsHandover,
         Self::TunnelResume,
+        Self::UpdateWait,
     ];
 
     /// Parse a wire verb. `None` for anything unrecognised — see
@@ -2277,6 +2307,62 @@ impl CrashHealth {
         Self::CRASHING,
         Self::ROLLED_BACK,
         Self::ROLLBACK_FAILED,
+    ];
+}
+
+/// FR-156 P2a — a device's report of an update push, as its caps carry it
+/// ([`AgentCaps::update_wait`]): the push it answers and its state for it,
+/// with what it waits for and until when while it waits.
+///
+/// Only words, versions and unix times, as [`LastInstallWord`]: what it waits
+/// for is counted live work in `Busy`'s own words ("1 remote-control
+/// session(s)", "1 SSH connection(s)"), never a peer, a user or a path.
+/// Strings, not enums, for the additive-wire reason: a newer agent's state
+/// (FR-156 P3's "noticed") reaches an older reader as a word it can show or
+/// skip, not as a parse failure. The spellings are fixed ([`Self::STATES`],
+/// locked by test) and only ever added to. Every field has a default, so no
+/// shape a newer agent sends can fail the hello it rides in.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct UpdateWaitWord {
+    /// The push this word answers: the `push_id` of the `rc:agent.update` it
+    /// took. A dashboard matches it against the id its push's result carried.
+    #[serde(default)]
+    pub push_id: String,
+    /// One of [`Self::STATES`]. A word a reader does not know is shown as the
+    /// device's own word, or skipped, never an error.
+    #[serde(default)]
+    pub state: String,
+    /// While [`Self::WAITING`]: what a restart would cut, in `Busy`'s words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits_for: Vec<String>,
+    /// While [`Self::WAITING`]: when the deadline passes, unix seconds, on the
+    /// device's clock. It installs then whatever is live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_unix: Option<u64>,
+    /// The release the push installs (`0.4.243`), or, with
+    /// [`Self::UP_TO_DATE`], the one the device already runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+impl UpdateWaitWord {
+    /// Live work holds the install, until it ends or the deadline passes.
+    pub const WAITING: &'static str = "waiting";
+    /// The install runs: the device restarts when it is done.
+    pub const INSTALLING: &'static str = "installing";
+    /// The device already runs the release the push names: nothing to install.
+    pub const UP_TO_DATE: &'static str = "up_to_date";
+    /// The device installed the release the push named.
+    pub const DONE: &'static str = "done";
+    /// The device will not act on the push (auto-update off on it).
+    pub const DROPPED: &'static str = "dropped";
+    /// Every state a daemon may send, in wire spelling.
+    pub const STATES: [&'static str; 5] = [
+        Self::WAITING,
+        Self::INSTALLING,
+        Self::UP_TO_DATE,
+        Self::DONE,
+        Self::DROPPED,
     ];
 }
 
@@ -9095,6 +9181,82 @@ mod tests {
         );
     }
 
+    /// FR-156 P2a — spelled out literally, as the health words are: a rename
+    /// has to be a deliberate edit here, or every device's report would read
+    /// as a word the dashboard does not know.
+    #[test]
+    fn the_update_wait_states_are_locked() {
+        assert_eq!(
+            UpdateWaitWord::STATES,
+            ["waiting", "installing", "up_to_date", "done", "dropped"]
+        );
+    }
+
+    /// FR-156 P2a — a push's report survives every road the caps take, as
+    /// the health words do: the agent's JSON parsed into `AgentCaps` (the
+    /// hello, and a beat's re-announce), the BSON the server stores
+    /// (`AgentDao::update_capabilities` replaces the row's caps wholesale)
+    /// and the JSON it serves back to the devices page. A word the struct did
+    /// not declare would be dropped by the parse, and no row would show it.
+    #[test]
+    fn the_caps_keep_the_update_wait_word() {
+        let sent = caps_json_with(serde_json::json!({
+            "update_wait": {
+                "push_id": "6750a1b2c3d4e5f6a7b8c9d0",
+                "state": "waiting",
+                "waits_for": ["1 remote-control session(s)", "1 SSH connection(s)"],
+                "until_unix": 1_796_000_900u64,
+                "version": "0.4.243",
+            },
+        }));
+        let caps: AgentCaps = serde_json::from_value(sent.clone()).unwrap();
+        let word = caps.update_wait.clone().expect("the word parses");
+        assert_eq!(word.state, UpdateWaitWord::WAITING);
+        assert_eq!(word.waits_for.len(), 2);
+        let back = serde_json::to_value(&caps).unwrap();
+        assert_eq!(back["update_wait"], sent["update_wait"], "{back}");
+        let stored: AgentCaps = bson::from_bson(bson::to_bson(&caps).unwrap()).unwrap();
+        let served = serde_json::to_value(&stored).unwrap();
+        assert_eq!(
+            served["update_wait"], sent["update_wait"],
+            "via BSON: {served}"
+        );
+    }
+
+    /// FR-156 P2a — the typed side: caps without the word are `None` (no push
+    /// to report, or an agent older than P2b) and serve no key; a state this
+    /// build has never heard of parses and is carried as it is (FR-156 P3's
+    /// "noticed"); and a word missing its keys parses too, so no shape a newer
+    /// agent sends can fail the hello it rides in.
+    #[test]
+    fn the_update_wait_word_decodes_absent_unknown_and_short() {
+        let caps: AgentCaps =
+            serde_json::from_value(caps_json_with(serde_json::json!({}))).unwrap();
+        assert_eq!(caps.update_wait, None);
+        let served = serde_json::to_value(&caps).unwrap();
+        assert!(served.get("update_wait").is_none(), "{served}");
+
+        let caps: AgentCaps = serde_json::from_value(caps_json_with(serde_json::json!({
+            "update_wait": { "push_id": "p1", "state": "noticed", "noticed_unix": 1 },
+        })))
+        .unwrap();
+        let word = caps.update_wait.expect("an unknown state still parses");
+        assert_eq!(
+            (word.push_id.as_str(), word.state.as_str()),
+            ("p1", "noticed")
+        );
+        assert!(!UpdateWaitWord::STATES.contains(&word.state.as_str()));
+
+        let caps: AgentCaps = serde_json::from_value(caps_json_with(serde_json::json!({
+            "update_wait": {},
+        })))
+        .unwrap();
+        let word = caps.update_wait.expect("an empty word parses");
+        assert_eq!((word.push_id.as_str(), word.state.as_str()), ("", ""));
+        assert!(word.waits_for.is_empty());
+        assert_eq!((word.until_unix, word.version), (None, None));
+    }
+
     /// Spelled out literally rather than derived, so a rename has to be a
     /// deliberate edit here.
     #[test]
@@ -12062,7 +12224,6 @@ mod fr138_resume_tests {
             RpcCap::from_wire("tunnel-resume"),
             Some(RpcCap::TunnelResume)
         );
-        assert_eq!(RpcCap::ALL.len(), 26);
         assert!(!RETIRED_RPC_VERBS.contains(&"tunnel-resume"));
         for near in [
             "tunnel",
@@ -12087,6 +12248,42 @@ mod fr138_resume_tests {
                 !cap.wire().starts_with("tunnel-resume")
                     && !"tunnel-resume".starts_with(cap.wire()),
                 "{cap:?} and tunnel-resume must not be prefixes of each other"
+            );
+        }
+    }
+
+    /// FR-156 P2a: the push's verb is the 27th, spelled once, and matched by
+    /// equality: no near spelling and no other verb reads as it. A push's
+    /// `waits` is true only for a device that advertises exactly this, so a
+    /// near spelling read as it would show a wait the device never makes.
+    #[test]
+    fn update_wait_is_spelled_once_and_matched_by_equality() {
+        assert_eq!(RpcCap::UpdateWait.wire(), "update-wait");
+        assert_eq!(RpcCap::from_wire("update-wait"), Some(RpcCap::UpdateWait));
+        assert_eq!(RpcCap::ALL.len(), 27);
+        assert!(!RETIRED_RPC_VERBS.contains(&"update-wait"));
+        for near in [
+            "update",
+            "update-",
+            "update-wai",
+            "update-wait ",
+            "update-waits",
+            "UPDATE-WAIT",
+            "update-notice",
+            "wait",
+        ] {
+            assert!(
+                !caps(&[near]).has_rpc(RpcCap::UpdateWait),
+                "{near:?} must not read as update-wait"
+            );
+        }
+        let both = caps(&["tunnel-resume", "update-wait"]);
+        assert!(both.has_rpc(RpcCap::UpdateWait) && both.has_rpc(RpcCap::TunnelResume));
+        assert!(!caps(&["update-wait"]).has_rpc(RpcCap::TunnelResume));
+        for cap in RpcCap::ALL.into_iter().filter(|c| *c != RpcCap::UpdateWait) {
+            assert!(
+                !cap.wire().starts_with("update-wait") && !"update-wait".starts_with(cap.wire()),
+                "{cap:?} and update-wait must not be prefixes of each other"
             );
         }
     }

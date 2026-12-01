@@ -2825,10 +2825,10 @@ pub enum ServerMsg {
         message: String,
     },
 
-    /// S1a — operator-triggered forced self-update ("Update now" in the
-    /// admin UI, single or bulk). The agent runs one update cycle
-    /// immediately — the same download/verify/install path as its
-    /// periodic updater, still honouring the 5-min install-storm
+    /// S1a — operator-triggered forced self-update ("Update" in the
+    /// admin UI, single or bulk). A device older than FR-156 P2b runs one
+    /// update cycle immediately — the same download/verify/install path as
+    /// its periodic updater, still honouring the 5-min install-storm
     /// cooldown. Back-compat mirrors `Goodbye`: pre-S1a agents fail to
     /// decode the unknown tag in their `Err(e) => debug!` decoder branch
     /// and ignore it — no WS disruption.
@@ -2839,6 +2839,25 @@ pub enum ServerMsg {
         /// admin explicitly chose a version).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pin: Option<String>,
+        /// FR-156 P2a — how long the device may wait for its live work to
+        /// end before it installs, in seconds; `0` is at once. The server
+        /// resolves it and always sends a number: 900 when the operator
+        /// named none, at most 7 × 3600, and 0 while `rc.update_wait` is
+        /// off. `None` comes only from a server older than P2a, or one rolled
+        /// back to it, and a device that waits reads it as 900 (FR-156's
+        /// Decision 12). A device older than P2b ignores the field, since
+        /// this enum has no `deny_unknown_fields`, and installs at once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline_secs: Option<u32>,
+        /// FR-156 P2a — this push's id, which the device's report names
+        /// (`AgentCaps::update_wait`, [`crate::models::UpdateWaitWord`]), so
+        /// a dashboard can tell the word that answers its push from one that
+        /// answers an older push. Opaque to the device: a word that repeats
+        /// it is all it is for. The server mints one per request, the same
+        /// on every frame of a bulk push. `None` from a server older than
+        /// P2a; a device older than P2b ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        push_id: Option<String>,
     },
 
     /// The device config an operator has asked for, for the agent to
@@ -7771,25 +7790,100 @@ mod tests {
     fn agent_update_now_roundtrip() {
         // pin omitted entirely when None (wire-compat lock: old servers /
         // agents never see a null field).
-        let m = ServerMsg::UpdateNow { pin: None };
+        let m = ServerMsg::UpdateNow {
+            pin: None,
+            deadline_secs: None,
+            push_id: None,
+        };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""t":"rc:agent.update""#));
         assert!(!s.contains("pin"), "pin must be omitted when None: {s}");
+        assert!(
+            !s.contains("deadline_secs"),
+            "deadline_secs must be omitted when None: {s}"
+        );
+        assert!(
+            !s.contains("push_id"),
+            "push_id must be omitted when None: {s}"
+        );
         match serde_json::from_str::<ServerMsg>(&s).unwrap() {
-            ServerMsg::UpdateNow { pin } => assert_eq!(pin, None),
+            ServerMsg::UpdateNow { pin, .. } => assert_eq!(pin, None),
             other => panic!("expected UpdateNow, got {other:?}"),
         }
 
         let m = ServerMsg::UpdateNow {
             pin: Some("agent-v0.3.0-rc.260".to_string()),
+            deadline_secs: None,
+            push_id: None,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains(r#""pin":"agent-v0.3.0-rc.260""#));
         match serde_json::from_str::<ServerMsg>(&s).unwrap() {
-            ServerMsg::UpdateNow { pin } => {
+            ServerMsg::UpdateNow { pin, .. } => {
                 assert_eq!(pin.as_deref(), Some("agent-v0.3.0-rc.260"))
             }
             other => panic!("expected UpdateNow, got {other:?}"),
+        }
+    }
+
+    /// FR-156 P2a (W13) — the push's deadline and its id round-trip whole,
+    /// and today's frame, which names neither, still parses: no deadline and
+    /// no id, which a device that waits reads as 900 s (FR-156's Decision
+    /// 12). The frames are JSON, the shape every older reader sees.
+    #[test]
+    fn update_now_round_trips_its_deadline() {
+        // A server older than P2a: the tag alone, and with a pin.
+        for old in [
+            serde_json::json!({ "t": "rc:agent.update" }),
+            serde_json::json!({ "t": "rc:agent.update", "pin": "agent-v0.4.242" }),
+        ] {
+            match serde_json::from_value::<ServerMsg>(old.clone()).unwrap() {
+                ServerMsg::UpdateNow { deadline_secs, .. } => {
+                    assert_eq!(deadline_secs, None, "{old}")
+                }
+                other => panic!("expected UpdateNow, got {other:?}"),
+            }
+            let back =
+                serde_json::to_value(serde_json::from_value::<ServerMsg>(old.clone()).unwrap())
+                    .unwrap();
+            assert_eq!(back, old, "today's frame comes back as it was sent");
+        }
+
+        // A P2a server: the number it resolved, and the push's own id.
+        for frame in [
+            serde_json::json!({
+                "t": "rc:agent.update",
+                "deadline_secs": 900,
+                "push_id": "6750a1b2c3d4e5f6a7b8c9d0",
+            }),
+            serde_json::json!({
+                "t": "rc:agent.update",
+                "pin": "agent-v0.4.243",
+                "deadline_secs": 0,
+                "push_id": "6750a1b2c3d4e5f6a7b8c9d1",
+            }),
+            serde_json::json!({
+                "t": "rc:agent.update",
+                "deadline_secs": 25_200,
+                "push_id": "6750a1b2c3d4e5f6a7b8c9d2",
+            }),
+        ] {
+            let parsed: ServerMsg = serde_json::from_value(frame.clone()).unwrap();
+            match &parsed {
+                ServerMsg::UpdateNow { deadline_secs, .. } => {
+                    assert_eq!(
+                        deadline_secs.map(u64::from),
+                        frame["deadline_secs"].as_u64(),
+                        "{frame}"
+                    )
+                }
+                other => panic!("expected UpdateNow, got {other:?}"),
+            }
+            assert_eq!(
+                serde_json::to_value(&parsed).unwrap(),
+                frame,
+                "the deadline and the push's id round-trip whole"
+            );
         }
     }
 

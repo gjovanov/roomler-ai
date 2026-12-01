@@ -3911,7 +3911,7 @@ when one is needed (FR-27).
 
 | Component | Mechanism |
 |---|---|
-| `roomlerd` (daemon hosts) | Self-updater polls `/api/agent/latest-release` (4 h timer + startup cooldown; a check that fails on the NETWORK — DNS, connect, timeout — rechecks after 5, 15, then 60 min instead of the full interval, #1755, while a verdict such as a 403 rate limit keeps the interval), verifies SHA-256, hands off to MSI / `dpkg` / `installer` and restarts, but not over live work: a remote-control session, an SSH connection, an exec run, a transfer or a recording defers the periodic check by the hour, seven times at most ([below](#an-update-waits-for-live-work-3429)). A per-user Linux daemon cannot write `/usr`: there a root update helper (`roomler-update.service`) installs, and the daemon restarts onto the new binary once nothing it serves would be cut (FR-96). Admins can force it fleet-wide or per device (`POST …/agent/update`); ⚠️ `delivered: true` means only that the push reached the device's live socket — a device with `auto_update = false` ignores it and logs `update trigger dropped — auto-update is off on this device` (#1689). Crash-looping updates roll back to the last known-good version. On a Windows service install the post-install watcher's last act is to **settle** the `Roomler` service: it waits out a stop still in flight, starts the service when it reads STOPPED, and trusts RUNNING only after 15 s unbroken. Windows Installer's Restart Manager can stop the freshly installed service *after* the install has finished, and a single `sc start` answers 1056 ("already running") for a service that is still stopping (#2711). `last-install.json` records what it saw (`service Roomler: running (1 start; seen StopPending→Stopped→Running)`). The watcher writes its verdict without `println!` (#2934, #2935): an update driven by `roomler exec … self-update` leaves it the exec's stdout, whose reader is gone by then, and the panic that followed was filed as an agent crash |
+| `roomlerd` (daemon hosts) | Self-updater polls `/api/agent/latest-release` (4 h timer + startup cooldown; a check that fails on the NETWORK — DNS, connect, timeout — rechecks after 5, 15, then 60 min instead of the full interval, #1755, while a verdict such as a 403 rate limit keeps the interval), verifies SHA-256, hands off to MSI / `dpkg` / `installer` and restarts, but not over live work: a remote-control session, an SSH connection, an exec run, a transfer or a recording defers the periodic check by the hour, seven times at most ([below](#an-update-waits-for-live-work-3429)). A per-user Linux daemon cannot write `/usr`: there a root update helper (`roomler-update.service`) installs, and the daemon restarts onto the new binary once nothing it serves would be cut (FR-96). Admins can force it fleet-wide or per device (`POST …/agent/update`), since FR-156 P2a with a deadline for the device's live work ([below](#an-operators-push-and-its-deadline-fr-156-p2a)); ⚠️ `delivered: true` means only that the push reached the device's live socket — a device with `auto_update = false` ignores it and logs `update trigger dropped — auto-update is off on this device` (#1689). Crash-looping updates roll back to the last known-good version. On a Windows service install the post-install watcher's last act is to **settle** the `Roomler` service: it waits out a stop still in flight, starts the service when it reads STOPPED, and trusts RUNNING only after 15 s unbroken. Windows Installer's Restart Manager can stop the freshly installed service *after* the install has finished, and a single `sc start` answers 1056 ("already running") for a service that is still stopping (#2711). `last-install.json` records what it saw (`service Roomler: running (1 start; seen StopPending→Stopped→Running)`). The watcher writes its verdict without `println!` (#2934, #2935): an update driven by `roomler exec … self-update` leaves it the exec's stdout, whose reader is gone by then, and the panic that followed was filed as an agent crash |
 | `roomler` CLI (tunnel-only hosts) | `roomler self-update` (same proxy origin): since FR-97 P6b the release's `.asc` is checked against the pinned key on every OS, and Linux and macOS install too, the tarball or (where dpkg owns the binary) the `.deb` ([`tunnel-install.md` §10](tunnel-install.md)). On daemon hosts the MSI/.deb owns the binaries — the shim's `self-update` refuses by design |
 | `roomler-desktop` | Not in either MSI: the daemon refreshes it itself at start when the companion's recorded version differs from its own — looks its own release up in the update feed on roomler.ai, never at GitHub's API (#3818, [above](#enrollment--what-every-path-does)), downloads the signed asset, stages it beside the old EXE, stops the running companion **by PID** (found by the path it was started from, never by image name), promotes the new file and starts it again in the same session (`agents/roomlerd/src/companion.rs`, `swap`). ⚠️ **One refresher per install**: on a Windows service install that is the service host — the worker it spawns skips, because two refreshers raced and left the old companion running, holding the single-instance lock (#1686). A refresh that fails is retried every 4 h, and within minutes while the tray is too old to connect ([below](#a-tray-older-than-its-daemon-windows-3781)) |
 | wizard | Fetch-latest by nature; `setup-v<V>` is cut with every `agent-v<V>` (the lockstep job in `release-agent.yml`) |
@@ -4004,10 +4004,15 @@ flowchart TD
   the worker, from its claim until its result is posted, which the worker asks
   the service for at each decision ([below](#a-command-the-system-service-runs-4244)).
   A transfer or a recording, as since rc.19 and FR-85 ([recording.md](recording.md)).
-- **Only an operator's push installs at once.** `POST …/agent/update`
-  (`rc:agent.update`) skips the gate and keeps only the 5-min install-storm
-  cooldown. It says what it cuts, in the daemon's log:
-  `forced update proceeding despite: 1 remote-control session(s)`.
+- **An operator's push installs at once, on a daemon older than FR-156 P2b.**
+  `POST …/agent/update` (`rc:agent.update`) skips the gate and keeps only the
+  5-min install-storm cooldown. It says what it cuts, in the daemon's log:
+  `forced update proceeding despite: 1 remote-control session(s)`. Since
+  FR-156 P2a the push also carries a deadline, 15 min unless the operator
+  picks another: a daemon that advertises `update-wait` lets its live work
+  end first, for up to that long
+  ([below](#an-operators-push-and-its-deadline-fr-156-p2a)). No daemon
+  advertises it before FR-156 P2b, so until then every push installs at once.
 - **The recheck after a long control-socket outage waits too (#4245).** A
   daemon whose control socket comes back after an hour or more down checks for
   an update at once, for a push it may have missed while the socket was down
@@ -4149,6 +4154,133 @@ restart onto a replaced binary, and a Mac's update helper, through
   `netstate: network changed severity=Major control_path=false absorbed=0
   sample_ms=2 delta.summary=default_moved=false …` for a container's
   interface, and `control_path=true` for a move of the lookup.
+
+#### An operator's push and its deadline (FR-156 P2a)
+
+An operator's push (`POST …/agent/{agent_id}/update` for one device,
+`POST …/agent/update` for many) used to say only "install now". Since FR-156
+P2a it also says how long the device may wait for its live work to end first:
+the push's **deadline**. The server resolves it and always sends a number,
+and gives each push an id that the device's report names. P2a is the server
+and the devices page. The daemon that waits is FR-156 P2b
+([the spec](fr/FR-156-update-never-cuts-live-work-by-surprise.md)), so until a
+daemon advertises `update-wait`, every push still installs at once, and the
+page says so for each target.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as the devices page
+    participant S as the server (fleet module)
+    participant D as the device's daemon
+    P->>S: POST …/update, deadline_secs 900 (none from a script or a release)
+    S->>S: refuse a stale pin, a secondary enrollment, auto-update off (FR-2, FR-67 P7)
+    S->>S: push_deadline: 900 when none, at most 25200, 0 with rc.update_wait off
+    S->>D: rc:agent.update, deadline_secs 900, push_id p
+    S-->>P: each target: delivered, waits, push_id p, deadline_secs 900
+    Note over P: the row reads update sent, no answer yet, until a word names p
+    Note over D: a daemon older than P2b ignores both fields and installs at once
+    D->>S: from P2b, the next beat's caps: update_wait, push_id p, its state
+    S->>S: the caps replace the row's, as every beat's do
+    P->>S: the list again, every 30 s while the push is open
+    S-->>P: the row, with its word
+```
+
+The deadline the frame carries (`push_deadline`,
+`crates/modules/fleet/src/agent.rs:2408`):
+
+| The body's `deadline_secs` | `rc.update_wait` | The frame's `deadline_secs` |
+|---|---|---|
+| absent: a script, a release's push, a page older than P2a | on | 900, 15 min (`PUSH_DEADLINE_DEFAULT_SECS`, `:2397`) |
+| `0` | on | 0: install at once |
+| 1 to 25200 | on | as asked |
+| over 25200 | on | 25200, 7 h (`PUSH_DEADLINE_MAX_SECS`, `:2402`): the periodic budget, seven defers of an hour. Whichever budget ends first installs, so a longer deadline buys nothing |
+| anything | off | 0: every push at once, as before P2a |
+
+Each target's result (`TriggerUpdateResult`,
+`crates/modules/fleet/src/agent.rs:2329`; `Push::to`, `:2448`), and the line
+the page shows for it (`pushLine`, `ui/src/utils/updateWait.ts:125`):
+
+| `delivered` | `waits` | `push_id`, `deadline_secs` | The page's line |
+|---|---|---|---|
+| `false`, with `refused` and `refused_code` | `false` | absent | not updated from here: the refusal's short reason |
+| `false` | `false` | absent | offline: it updates on its next periodic check |
+| `true` | `false` | set | installs at once: its roomlerd does not wait for live work |
+| `true` | `true` | set, deadline 0 | installs now |
+| `true` | `true` | set | waits up to 15 min for its live work to end, then installs |
+
+The device's word for the push (`UpdateWaitWord`,
+`crates/remote_control/src/models.rs:2326`, on `AgentCaps::update_wait`,
+`:508`), and the row's chip for it (`pushChip`,
+`ui/src/utils/updateWait.ts:182`):
+
+| `state` | Means | The row's chip |
+|---|---|---|
+| `waiting` | live work holds the install: `waits_for` names it in `Busy`'s words, `until_unix` is when the deadline passes | `update waits until 14:05`, the work in its tooltip |
+| `installing` | the install runs; the device restarts when it is done | `installing 0.4.243` |
+| `up_to_date` | the device already runs the release | `up to date (0.4.243)`, for a push this page sent |
+| `done` | the device installed it | `updated to 0.4.243`, for a push this page sent |
+| `dropped` | the device will not act on it (auto-update is off on it) | `update dropped` |
+| any other | a newer daemon's state, such as P3's | `update: <state>`, for a push this page sent |
+
+| What | Where |
+|---|---|
+| the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2475`; `trigger_agents_update`, `:2569` |
+| one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2419` |
+| the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2836` |
+| the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1291`, matched by equality (`has_rpc`, `:1474`) |
+| the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1242` |
+| what the page reads before it offers a deadline | `features.update_wait`, `crates/api/src/routes/capabilities.rs:46` |
+| the page | the dialogs, each push's result and the row's chip, `ui/src/components/admin/AgentsSection.vue`; the pushes it sent, `sentPushes`, `ui/src/stores/agents.ts:1344` |
+
+- **`waits` is not waiting.** It says that the push reached a live socket of
+  the device's and that the device advertises `update-wait`, so it will wait
+  if it has live work. Only the device's word says that it does. From the push
+  until a word that names its `push_id` arrives, the row reads `update sent,
+  no answer yet`. A control socket that reads green while the device is
+  offline, such as a half-open one behind a TLS-inspecting middlebox, counts
+  as `delivered`, and its row keeps that line: nothing claims a wait that
+  never started.
+- **One id per request.** The server mints it once per call (an ObjectId's
+  hex), so every target of a bulk push carries the same one, and the device's
+  word only repeats it. A word that names another push is never read as this
+  one's answer.
+- **Only the primary's row.** A secondary enrollment never acts on a push,
+  and the server refuses one to it (`primary_org`, FR-67 P7), so the word
+  rides only the primary enrollment's caps. The server keeps it as it keeps
+  the rest of the caps: a hello's and every beat's caps replace the row's. It
+  adds no field, writer or filter of its own, and no wire tag, so the
+  composition baseline is unchanged.
+- **The page follows its own pushes.** It keeps each delivered push's id and
+  reads the list again every 30 s while one is open: for a device that waits,
+  until its word reaches up to date, done or dropped, or 15 min past the
+  deadline; for one that installs at once, for 10 min (`pushFollowed`,
+  `ui/src/utils/updateWait.ts:150`). A hidden tab skips its turn. A push from
+  a script or another page shows only the device's own word: waiting,
+  installing or dropped.
+- **Older ends.**
+  - A daemon older than P2b ignores `deadline_secs` and `push_id`, since
+    `ServerMsg` has no `deny_unknown_fields`, and installs at once. It
+    advertises no `update-wait`, so its result reads `waits: false`, and its
+    line says it installs at once.
+  - A daemon from P2b behind a server older than P2a, or one rolled back to
+    it, gets a frame with no number and reads it as 900 s (Decision 12): a
+    push that page calls immediate waits up to 15 min on a busy device.
+  - An older server drops the body's `deadline_secs` and the caps'
+    `update_wait`, since neither type has `deny_unknown_fields`. The page
+    ships with its server, so it never meets one.
+  - A page that has not read `features.update_wait: true` offers no deadline,
+    says each push installs at once, and sends `deadline_secs: 0`.
+- **What the log says.** One device: `operator-triggered agent self-update
+  admin=… agent=… pin=None delivered=true deadline_secs=900 push_id=…
+  waits=false`. Many: `operator-triggered bulk agent self-update admin=…
+  tenant=… requested=12 delivered=10 refused=1 pin=None waits=0
+  deadline_secs=900 push_id=…`.
+- **The kill switch.** `ROOMLER__RC__UPDATE_WAIT=false`: every push goes out
+  with `deadline_secs: 0`, as before P2a, and `/api/capabilities` reads
+  `features.update_wait: false`, so the page offers no deadline and says each
+  push installs at once. A daemon that waits then installs at once over work
+  a restart would cut, and still waits out a network move.
 
 #### macOS: the root update helper's gate (FR-151)
 
