@@ -11730,7 +11730,7 @@ fn attach_cursor_handler(
         // just-constructed RTCDataChannel hasn't completed the SCTP
         // handshake yet.
         let mut tracker = crate::capture::cursor::CursorTracker::new();
-        // rc.38 — bumped 33 ms (30 Hz) → 8 ms (120 Hz) after the field-test host
+        // rc.38 — bumped 33 ms (30 Hz) → 8 ms (125 Hz) after the field-test host
         // field test 2026-05-17 surfaced sluggish cursor tracking even
         // when the controller's local pointermove was timely.
         // Operator perceives "where the cursor is" via:
@@ -11740,7 +11740,7 @@ fn attach_cursor_handler(
         //       polled position (this poller's cadence).
         // The browser hides (a) once (b) reports a shape, so the
         // poller's cadence dominates "feels-responsive" once the
-        // first cursor shape arrives. 120 Hz matches RustDesk and is
+        // first cursor shape arrives. 125 Hz, about RustDesk's 120 Hz, is
         // cheap: each tick is one GetCursorInfo, well under 1 ms even on
         // weak hosts. A tick sends only what changed (the tracker sends a
         // bitmap when the image changes, `PosGate` the position, #4679),
@@ -16966,7 +16966,7 @@ mod session_end_tests {
     /// Where the tracker reports no pointer, the poller sends nothing after
     /// its one `cursor:hide`, so no failed send ends it: only the state or
     /// the session can. Red with the check reading only `Closed`: the
-    /// channel sits at `Closing` and the poller runs on at 120 Hz. (It waits
+    /// channel sits at `Closing` and the poller runs on at 125 Hz. (It waits
     /// through `Connecting` without sending, so this holds where the tracker
     /// does report a pointer too; red on Windows `mf-encoder` without that
     /// wait: its first send ends the poller before anything is closed.)
