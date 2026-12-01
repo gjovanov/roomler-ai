@@ -1976,7 +1976,10 @@ agent once the session reaches Active ([remote-control.md §11.9](remote-control
 `remote_sessions.carrier`. The freeze groups the day's Active sessions by it into
 `sessions.by_carrier` above, so "does TURN or DERP feel worse than direct" is answered from the
 same rows. ⚠️ A session with no carrier recorded — from before P9c, from an agent older than the
-field, or ended before the observation landed — is `unknown`, **never read as direct**.
+field, or ended before the observation landed — is `unknown`, **never read as direct**. Since FR-148
+AC33 a later sample can move the row: the agent reconciles a `direct` record with the viewer's report
+of its own relay and sends one more sample at each change, and the row holds the newest sample's code
+([remote-control.md §11.9](remote-control.md#119-the-carrier-a-session-rides-fr-102-p9c)).
 - **When the carrier reaches the server (P9d).** P9c sent it only on the agent's free-running 30 s
   heartbeat tick, and in an end-of-session sample that lands only where the server still holds the
   session live (the device-ended path; a controller-ended session's is dropped once `ended_at` is
@@ -2037,11 +2040,15 @@ the agent's `session carrier recorded (FR-102 P9c)` log line to check the value 
 addresses. A `turn` or `turn_local` there with `remote_typ=Prflx` is the far end's relay, learnt from
 its first check before its candidate came, and the line says so with `remote_relay="signalled"`
 (#3259, [remote-control.md §11.9](remote-control.md#119-the-carrier-a-session-rides-fr-102-p9c)).
+Since FR-148 AC33 a `turn` or `turn_local` with `remote_typ=Prflx` and a `remote_relay` other than
+`"signalled"` is one the viewer's report reconciled: the line names that report in `viewer_relay`,
+and a change after the record is a line of its own, `session carrier reconciled (FR-148 P4)`, with
+`from`, `to` and `viewer_relay`.
 
 ⚠️ **An overlay pair needs the device to allow it.** #1882's `access_policy.rc_overlay` is off unless
 the device opts in, and with it off the agent drops every overlay candidate. With it on, an agent
 whose overlay interface is named `roomler*` still never gathers on it: the interface-name rule
-(`is_overlay_iface`, [`peer.rs:14278`](../agents/roomlerd/src/peer.rs)) applies whatever
+(`is_overlay_iface`, [`peer.rs:14364`](../agents/roomlerd/src/peer.rs)) applies whatever
 `rc_overlay` says. So an overlay carrier comes from `rc_overlay` on AND either a macOS agent, whose
 `utunN` the name rule cannot see, or a controller whose route to the agent runs through the mesh.
 Measured on 2026-10-19 (FR-102 §8): a controller on the vmtest org's mesh viewing a Linux agent

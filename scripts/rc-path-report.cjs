@@ -41,6 +41,8 @@
 //   incoming session request      the controlling user, as its last 6 hex only
 //   session carrier recorded      the carrier class (FR-102 P9c), and since FR-148 P0 what
 //                                 carries the agent's own TURN allocation (`relay_transport`)
+//   session carrier reconciled    FR-148 AC33: the record reconciled with the viewer's report
+//                                 of its own relay; its `to` names the class from then on
 //   per-session ICE path detected the class's fallback on a build without the line above
 //   …opening ceiling seeded…      the remembered entry a session opened from, and the
 //                                 carrier half of its memory key
@@ -71,6 +73,10 @@
 //   without that line falls back to the ICE line: `relay=true` reads `turn (ice)`;
 //   a non-relay pair the pump runs constrained is an overlay remote on a relay
 //   tier, `mesh-relayed (pump)`; any other is `direct or mesh (ice)`.
+//   A later `session carrier reconciled` line (FR-148 AC33) names the class in
+//   its `to`: a `direct` record on a peer-reflexive remote reads `turn` or
+//   `turn-local` once the viewer reports its own relay. The pair is the same,
+//   so this is no change of path.
 //   THE RELAY TRANSPORT, from the same line on a newer agent (FR-148 P0): what
 //   carries the agent's own TURN allocation for the selected pair, from the TURN
 //   URL it allocated over: `udp`, `tcp` or `tls`; `none` where the agent's
@@ -79,15 +85,17 @@
 //   carrier line, counts as `no line`.
 //   What the lines cannot tell:
 //   - The transport of a relay the agent did not allocate: the browser's own
-//     transport to its TURN server never reaches the agent. So on a `turn`
-//     session whose relay is the browser's, `relay_transport` reads `none`, and
-//     the browser's leg may be TURN over UDP, TCP or TLS.
+//     transport to its TURN server reaches the agent only as the viewer's
+//     report, which this does not read. So on a `turn` session whose relay is
+//     the browser's, `relay_transport` reads `none`, and the browser's leg may
+//     be TURN over UDP, TCP or TLS.
 //   - The mesh relay's own transport, except on a session that read the memory:
 //     its key carries it (`relay:derp/tcp`), printed as the key's carrier.
 //   - A carrier change inside a session: the line is written once a peer
 //     connection, 2 s after the nomination, so it names the opening carrier. A
 //     change shows in the pump's flag instead (THE PATH below). Should the line
-//     repeat, the last one still names the class, as before.
+//     repeat, the last one still names the class, as before. A reconciled line
+//     moves the class and counts no change: it reads the same pair.
 //
 // THE PAIR, AND WHAT IT DEMONSTRATED
 //
@@ -354,6 +362,7 @@ const LINES = {
   start: /DC pump starting/,
   request: /incoming session request/,
   carrier: /session carrier recorded/,
+  reconciled: /session carrier reconciled/,
   ice: /per-session ICE path detected/,
   seed: /rate memory: opening ceiling seeded/,
   slowLink: /slow-link profile engaged/,
@@ -411,9 +420,11 @@ const FIELDS = [
   'relay_transport',
   'assumed_bps',
   'age_s',
+  // FR-148 AC33: the reconciled line's carrier, in the carrier line's words.
+  'to',
 ];
 /** Identifiers and labels: emitted as text, so an all-digit value stays a string. */
-const ID_FIELDS = new Set(['session_id', 'codec_label', 'encoder', 'carrier', 'relay_transport', 'peer_carrier', 'user6']);
+const ID_FIELDS = new Set(['session_id', 'codec_label', 'encoder', 'carrier', 'relay_transport', 'peer_carrier', 'user6', 'to']);
 
 /** The carrier line's vocabulary (`session_carrier::SessionCarrier::as_str`). */
 const CARRIER_CLASS = {
@@ -953,6 +964,13 @@ class PathReport {
         // The last line names it, as it names the class.
         const rt = relayTransportOf(f.relay_transport);
         if (rt) s.relay = rt;
+        break;
+      }
+      case 'reconciled': {
+        // FR-148 AC33: the record reconciled with the viewer's own leg names
+        // the class from here on. The pair is the same, so no change counts.
+        const c = text(f.to);
+        if (c) s.carrier = c;
         break;
       }
       case 'ice': {
@@ -1936,10 +1954,10 @@ function render(r) {
 
   L.push('## How this was read', '');
   L.push(
-    "- Carrier: the `session carrier recorded` line, else the ICE line and the pump's `constrained` flag, marked (ice) or (pump). " +
+    "- Carrier: the `session carrier recorded` line, as a later `session carrier reconciled` line names it (no change of path), else the ICE line and the pump's `constrained` flag, marked (ice) or (pump). " +
       "Relay: that line's `relay_transport` on a newer agent, what carries the agent's own TURN allocation (`udp`, `tcp` or `tls`), " +
       "`none` where the agent's selected candidate is no relay, `unknown` where the agent could not say, and `no line` where the carrier line lacks the field or there is none. " +
-      "A browser's own relay never reaches the agent: a `turn` session on it reads `none`, and its leg may be TURN over UDP, TCP or TLS.",
+      "A browser's own relay reaches the agent only as the viewer's report: a `turn` session on it reads `none`, and its leg may be TURN over UDP, TCP or TLS.",
   );
   L.push(
     '- Pair: the agent, the controlling user (its last 6 hex; `?` when its request line was not read) and the carrier class. ' +
@@ -3343,6 +3361,25 @@ function selfTest() {
     moved.path.changes,
   );
   ok(moved.carrier === 'direct', 'the session stays in the pair of its last carrier line, as before');
+  // FR-148 AC33: a reconciled line names the class from there on, and is no
+  // change of path; its address never leaves the database.
+  const reconciledAt = (dt, from, to, relay) => [
+    dt,
+    'session carrier reconciled (FR-148 P4)',
+    [['from', `"${from}"`], ['to', `"${to}"`], ['viewer_relay', `"${relay}"`], ['remote_typ', 'Prflx'], ['remote_addr', 'ADDR-SECRET-R']],
+  ];
+  const reconciledRun = (sid, extra) =>
+    runPairs(edge(sid, flat(20, (i) => (i === 9 ? { extra } : {})), { carrier: 'direct', relay: false, constrained: false })).sessions[0];
+  const raised = reconciledRun('e60002', [reconciledAt(600, 'direct', 'turn', 'udp')]);
+  ok(
+    raised.carrier === 'turn' && raised.path.changeCount === 0,
+    "a reconciled line names the session's class, and counts no change of path",
+    [raised.carrier, raised.path.changes],
+  );
+  const undone = reconciledRun('e60003', [reconciledAt(600, 'direct', 'turn_local', 'tls'), reconciledAt(900, 'turn_local', 'direct', 'none')]);
+  ok(undone.carrier === 'direct' && undone.path.changeCount === 0, 'the newest reconciled line names it, and neither counts a change', [undone.carrier, undone.path.changes]);
+  const local = reconciledRun('e60004', [reconciledAt(600, 'direct', 'turn_local', 'tcp')]);
+  ok(local.carrier === 'turn-local' && !JSON.stringify(local).includes('ADDR-SECRET'), "a reconciled turn_local reads turn-local, and its address is read nowhere", local.carrier);
 
   // F3: the slow-link profile never left.
   ok(pb.flags.f3 === true && pb.path.f3.held && !pb.path.f3.left && pb.path.planAboveProfileS === 1126, 'F3 on d40002: its plan stood above 1.00 for 1,126 s and its picture stayed in the profile', pb.path.f3);
