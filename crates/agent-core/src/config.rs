@@ -645,6 +645,12 @@ pub struct AgentConfig {
     /// in the config surface.
     #[serde(default)]
     pub ws_flat_redial: Option<bool>,
+    /// FR-22 P6 — after a control-socket dial that got no HTTP answer, end the
+    /// reconnect wait sooner once another socket of this daemon completes its
+    /// upgrade to the same server (`ROOMLERD_WS_PATH_WAKE`). Built-in default:
+    /// ON. See `ws_path_wake` in the config surface.
+    #[serde(default)]
+    pub ws_path_wake: Option<bool>,
     /// FR-138 — keep a live remote-control session's peer through the loss of
     /// the control socket, for the window the server announces (capped at
     /// 120 s), instead of closing it with the socket
@@ -3117,6 +3123,7 @@ pub fn test_fixture() -> AgentConfig {
         overlay_srflx_seek: None,
         ws_replaced_exit: None,
         ws_flat_redial: None,
+        ws_path_wake: None,
         rc_sessions_survive_reattach: None,
         control_ws_handover: None,
         overlay_warm_relay: None,
@@ -3368,7 +3375,7 @@ mod derived_port_tests {
     }
 }
 
-pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 98] {
+pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 99] {
     [
         ("SHARED_ENCODER", cfg.shared_encoder),
         ("AREA_MIN_BITRATE", cfg.area_min_bitrate),
@@ -3439,6 +3446,7 @@ pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 98]
         ("OVERLAY_SRFLX_SEEK", cfg.overlay_srflx_seek),
         ("WS_REPLACED_EXIT", cfg.ws_replaced_exit),
         ("WS_FLAT_REDIAL", cfg.ws_flat_redial),
+        ("WS_PATH_WAKE", cfg.ws_path_wake),
         (
             "RC_SESSIONS_SURVIVE_REATTACH",
             cfg.rc_sessions_survive_reattach,
@@ -3905,6 +3913,8 @@ pub enum MergeBase {
     /// administrators. It is never folded into an enrollment: whoever else
     /// could change it may have chosen what it holds. The caller writes a
     /// fresh config in its place and says so ([`describe_not_private`]).
+    /// A file that could not be judged as the machine's, a link, a folder, or
+    /// a path in a folder below the machine folder reads so too.
     NotPrivate {
         /// Why, on one line: the entry and the reason.
         reason: String,
@@ -3950,6 +3960,11 @@ impl MergeBase {
 /// machine tree is repaired first, as the save that follows will, and a config
 /// that then fails its check is [`MergeBase::NotPrivate`], never folded into;
 /// a config that does not load is recovered only from a `.prev` that passes.
+///
+/// At the machine-global location, an elevated save folds an enrollment only
+/// into the config file it judged, read through the same open file. A file
+/// that could not be judged as the machine's, a link, a folder, or a path in a
+/// folder below the machine folder is never folded into either.
 pub fn read_merge_base(path: &PathBuf) -> MergeBase {
     #[cfg(windows)]
     if let Some(tree) = machine_tree_of(path) {
@@ -3958,20 +3973,67 @@ pub fn read_merge_base(path: &PathBuf) -> MergeBase {
     merge_base(path, || Ok(()), try_load)
 }
 
-/// #3609 — [`read_merge_base`] at the machine-global location: the repair and
-/// the check before anything is folded (`machine_tree::may_fold`), and the
-/// `.prev` only where a start would take it ([`copy_beside_the_config`]).
+/// #3609 — [`read_merge_base`] at the machine-global location: the config
+/// opened once (`machine_tree::open_config`), the repair and the judgments of
+/// that open file before anything is folded (`machine_tree::may_fold`), what
+/// is folded read through the same handle, and the `.prev` only where a start
+/// would take it ([`copy_beside_the_config`]). A config that does not open for
+/// another reason is still judged, by its path and by the same rule
+/// (`machine_tree::may_recover`): a refusal is [`MergeBase::NotPrivate`], and
+/// otherwise it is [`MergeBase::Unreadable`].
 #[cfg(windows)]
 fn machine_merge_base(
-    path: &PathBuf,
+    path: &std::path::Path,
     tree: &crate::machine_tree::MachineTree,
     switches: crate::machine_tree::Switches,
 ) -> MergeBase {
+    use crate::machine_tree::ConfigOpen;
     // #4453 — a `.prev` beside a config that does not load is taken or
     // refused as a start takes or refuses it, by what it inherits as found
     // (`machine_tree::copy_inherits_as_found`).
     let copy = copy_beside_the_config(tree);
-    merge_base(path, || crate::machine_tree::may_fold(tree, switches), copy)
+    let config = match crate::machine_tree::open_config(tree, path) {
+        ConfigOpen::Absent => return MergeBase::Absent,
+        ConfigOpen::Denied(why) => {
+            return MergeBase::Denied {
+                reason: one_line(&why),
+            };
+        }
+        ConfigOpen::Failed(why) => {
+            if let Err(refused) = crate::machine_tree::may_recover(tree, path, switches) {
+                return MergeBase::NotPrivate {
+                    reason: one_line(&refused),
+                };
+            }
+            return MergeBase::Unreadable {
+                reason: one_line(&why),
+                recovered: copy(&prev_path(path)).ok(),
+            };
+        }
+        ConfigOpen::NotAFile(why) => {
+            return MergeBase::NotPrivate {
+                reason: one_line(&why),
+            };
+        }
+        ConfigOpen::File(config) => config,
+    };
+    if let Err(why) = crate::machine_tree::may_fold(tree, &config, switches) {
+        return MergeBase::NotPrivate {
+            reason: one_line(&why),
+        };
+    }
+    let loaded = match config.read_bytes(u64::MAX) {
+        Ok(Some(bytes)) => parse_bytes(bytes, path),
+        Ok(None) => Err(anyhow::anyhow!("{} is too large", path.display())),
+        Err(why) => Err(anyhow::anyhow!("{why}")),
+    };
+    match loaded {
+        Ok(cfg) => MergeBase::Loaded(cfg),
+        Err(e) => MergeBase::Unreadable {
+            reason: one_line(&format!("{e:#}")),
+            recovered: copy(&prev_path(path)).ok(),
+        },
+    }
 }
 
 /// The merge base at `path`. `private` says, once the file is known to be
@@ -4193,6 +4255,8 @@ fn parse_failure(raw: &str, e: &toml::de::Error) -> String {
 }
 
 fn try_load(path: &PathBuf) -> Result<AgentConfig> {
+    #[cfg(all(windows, test))]
+    crate::machine_tree::test_support::count_open(path, false);
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("reading config at {}", path.display()))?;
     parse_raw(&raw, &path.display().to_string())
@@ -8693,6 +8757,130 @@ tenant_id = "tid2"
                 set_aside_in(&tree, case, &mut wrong);
             }
             assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+
+        /// At the machine-global location, an elevated save folds an
+        /// enrollment only into the config file it judged, read through the
+        /// same open file: the config is opened once, with each switch on or
+        /// off. The repair's own open, which may change the file's owner and
+        /// DACL, is not one of them.
+        #[test]
+        fn an_elevated_save_reads_the_config_it_judged_through_one_open() {
+            if !elevated_or_skip("an elevated save's one open of its config") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for switches in [
+                Switches::ON,
+                Switches {
+                    repair: false,
+                    ..Switches::ON
+                },
+                Switches {
+                    check: false,
+                    ..Switches::ON
+                },
+                Switches {
+                    repair: false,
+                    check: false,
+                    held: false,
+                },
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = config_present(root.path(), ConfigPresent::Sealed);
+                let (got, opens) = opens_of(&tree.config(), || {
+                    machine_merge_base(&tree.config(), &tree, switches)
+                });
+                match got {
+                    MergeBase::Loaded(cfg) if cfg.machine_name == "host" => {}
+                    other => wrong.push(format!("{switches:?}: {other:?}")),
+                }
+                if opens != 1 {
+                    wrong.push(format!("{switches:?}: {opens} opens"));
+                }
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+
+        /// A machine config this process may not read is denied: nothing is
+        /// decided about it, and its owner and DACL stay as they are.
+        #[test]
+        fn a_machine_config_this_process_may_not_read_is_denied() {
+            if !elevated_or_skip("a machine config this process may not read") {
+                return;
+            }
+            // As an elevated writer's token holds them: the privileges that
+            // override a DACL held but disabled (#3073).
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+            let root = tempfile::tempdir().unwrap();
+            let tree = config_present(root.path(), ConfigPresent::Sealed);
+            set_dacl(&tree.config(), "D:P(A;;FA;;;SY)");
+            let as_set = sddl(&tree.config());
+            match base(&tree) {
+                MergeBase::Denied { .. } => {}
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(sddl(&tree.config()), as_set);
+        }
+
+        /// A machine config that does not open is still judged: here a handle
+        /// with no read sharing holds it for the whole call. With the check on
+        /// it is refused (`NotPrivate`); with the check off it is a config that
+        /// does not load (`Unreadable`).
+        #[test]
+        fn a_machine_config_that_does_not_open_is_still_judged() {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            if !elevated_or_skip("a machine config that does not open") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for switches in [
+                Switches::ON,
+                Switches {
+                    check: false,
+                    ..Switches::ON
+                },
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = config_present(root.path(), ConfigPresent::Sealed);
+                let held = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(tree.config())
+                    .unwrap();
+                let got = machine_merge_base(&tree.config(), &tree, switches);
+                drop(held);
+                let as_wanted = if switches.check {
+                    matches!(got, MergeBase::NotPrivate { .. })
+                } else {
+                    matches!(got, MergeBase::Unreadable { .. })
+                };
+                if !as_wanted {
+                    wrong.push(format!("{switches:?}: {got:?}"));
+                }
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+
+        /// At the machine-global location only a file of the machine folder
+        /// itself is folded into: a config in a folder below it is set aside.
+        #[test]
+        fn a_path_below_the_machine_folder_is_never_folded() {
+            if !elevated_or_skip("a config below the machine folder") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = config_present(root.path(), ConfigPresent::Sealed);
+            let below = tree.folder().join("below");
+            std::fs::create_dir(&below).unwrap();
+            let path = below.join("config.toml");
+            std::fs::write(&path, minimal_toml()).unwrap();
+            match machine_merge_base(&path, &tree, Switches::ON) {
+                MergeBase::NotPrivate { reason } => {
+                    assert_eq!(reason, "it is not a file of the machine folder itself")
+                }
+                other => panic!("folded: {other:?}"),
+            }
         }
     }
 

@@ -379,7 +379,7 @@ roles do not.
   The rest of the network module's gated writes followed in #4218, and a guard now
   holds the order in every module ([below](#a-gated-write-decides-its-gate-before-it-reads-its-body)).
 - ⚠️ **The forward itself reads no permission bit, and must not.**
-  `handle_forward_request` (`crates/modules/network/src/tunnel.rs:1510`) asks only
+  `handle_forward_request` (`crates/modules/network/src/tunnel.rs:1519`) asks only
   the policies: default deny, first match. The policy IS the grant. It exists to let
   people who hold no management bit reach what a holder named them for, so a bit on
   the forward would either defeat it or repeat it. When a policy names a role, the
@@ -687,6 +687,19 @@ the daemon writes there itself, its device keys and browser keys in `peer-auth\`
 comes out as the repair leaves it (#3956, the sites table below), so a repair
 changes something only where an entry drifted, and its log line says so.
 
+At the machine-global location, an elevated save (Setup, `roomlerd enroll
+--machine-global`, `roomlerd adopt-enrollment`) folds an enrollment only into
+the config file it judged, read through the same open file. It opens the file
+once, never through a link: the as-found rule and the check read the file's
+owner and DACL through that handle, and the bytes it folds come through it too
+(`crates/agent-core/src/config.rs:3977`; `open_config` and `may_fold`,
+`crates/agent-core/src/machine_tree.rs:1472`, `:1518`). A file it could not
+judge as the machine's, a link, a folder, or a path in a folder below the
+machine folder is never folded into, whatever `ROOMLERD_MACHINE_TREE_CHECK`
+reads. A file that does not open for any other reason is still judged, by the
+same rule, and a refusal reads as a config that is not the machine's
+(`may_recover`, `crates/agent-core/src/machine_tree.rs:1538`).
+
 The SYSTEM service's FR-94 anchor is no file: it is read only from `HKLM\SOFTWARE\Roomler\ExecService`, a key that SYSTEM or Administrators own and no other account may change, read or create, below a parent no other account may change, neither of them a registry link (#3737, [`fleet-rpc.md`](fleet-rpc.md#where-the-anchor-lives-3737)). A writer makes a key that fails that check again rather than sealing it where it stands, so a handle opened while it was loose reaches nothing.
 
 ### SYSTEM acts below the machine's folders by handle (FR-145)
@@ -764,7 +777,7 @@ The sites on it since P1:
 | The install clean-up's per-Machine arm | `roomler\<segment>` walked below `ProgramData`, then `remove_tree("service-logs")` | `agents/roomlerd/src/install_cleanup.rs:1160` |
 | The install clean-up's per-user arm | the profile the system records for the session account's SID (`ProfileList`), never `C:\Users\<name>`, which can be another account's folder or none; then `AppData\<area>\roomler` walked and `remove_tree(<segment>)` | `agents/roomlerd/src/install_cleanup.rs:1042`, `agents/roomlerd/src/system_context/user_profile.rs:62` |
 | The sweep of the vacated install folder | the folder above it walked from its base, then `remove_file` per product file and `remove_empty_dir` | `agents/roomlerd/src/install_cleanup.rs:349` |
-| #3737's readers (`PrivateFolder::open`, the earlier anchor files' deletes) | `HeldPath::below(ProgramData, dir)` | `crates/agent-core/src/machine_tree.rs:1770` |
+| #3737's readers (`PrivateFolder::open`, the earlier anchor files' deletes) | `HeldPath::below(ProgramData, dir)` | `crates/agent-core/src/machine_tree.rs:1919` |
 | The machine config's key files the daemon writes: a device key (`peer-auth\<tenant>.json`) and the browser keys (`<tenant>.controllers.json`), #3956 | `HeldPath::base(<machine folder>)`, then `open_or_make_dir("peer-auth", Seal::Private)`: opened as it is, or made sealed, with no leaf policy, since the keys folder is FR-94's to repair; then `write_file(.., Seal::Private)`, so each file comes out as that repair leaves it. A link at `peer-auth` leaves the key unwritten, and the hello offers none | `agents/roomlerd/src/peer_auth.rs:1193`, `crates/agent-core/src/machine_tree/held.rs:453` |
 
 P2 put the service logs on it (next table). P3 moves the remaining SYSTEM writers below
@@ -1451,9 +1464,9 @@ person at the device cannot turn the record off.
 The value in the daemon's line is never a secret, because no secret is on the config surface:
 `agent_token`, `ssh_host_key`, `overlay_wg_secret_key`, each `[[orgs]]` entry's own, and FR-52's
 password record have no row there, and `apply` refuses them like any unknown key
-(`crates/agent-core/src/config_surface.rs:2939`). Two tests lock it:
-`secrets_and_identity_are_not_exposed` (`:5084`) and
-`no_external_credential_key_is_editable_through_the_config_surface` (`:5906`).
+(`crates/agent-core/src/config_surface.rs:2949`). Two tests lock it:
+`secrets_and_identity_are_not_exposed` (`:5123`) and
+`no_external_credential_key_is_editable_through_the_config_surface` (`:5945`).
 
 #3831 widened the allowlist by one read: `EncoderCaps`, the companion's encoder matrix. The
 daemon answers it from the probe's cached summary alone (`caps::summarize_cached`,

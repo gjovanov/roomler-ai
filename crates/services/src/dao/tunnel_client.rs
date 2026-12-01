@@ -138,10 +138,10 @@ impl TunnelClientDao {
     /// nothing is written (#3328).
     ///
     /// `name` refreshes ONLY while `name_admin_set` is unset — same
-    /// rehydrate-clobber protection as `AgentDao::rehydrate`. `token_gen` and
-    /// an admin's name, labels and status are left alone, and so is the owner,
-    /// except that a REMOVED row a device manager revives becomes theirs
-    /// ([`ReviveScope::LiveOrRemoved`]).
+    /// rehydrate-clobber protection as `AgentDao::rehydrate`. `token_gen`,
+    /// `status` and an admin's name and labels are left alone (a re-enrollment
+    /// lifts no quarantine, #4671), and so is the owner, except that a REMOVED
+    /// row a device manager revives becomes theirs ([`ReviveScope::LiveOrRemoved`]).
     ///
     /// One update, a pipeline, so the write itself reads whether the row is
     /// removed: a removal or a revival that lands after the route's read can
@@ -408,7 +408,8 @@ impl TunnelClientDao {
     /// before every heartbeat. `rehydrate` is the one write whose JOB is the
     /// tombstone (re-enrolment revives it) and keeps its own filter too.
     ///
-    /// No socket writes `status` (#4553): it is the admin's state, and a
+    /// No socket writes `status` (#4553), and no route does once `create` wrote
+    /// it `Offline`: only a write to the database sets another (#4671). A
     /// tunnel client's presence is derived from its live socket
     /// (`fleet::agent::derive_tunnel_client_presence`), never stored. With two
     /// pods a disconnect's write could land after the reconnect on the other.
@@ -416,11 +417,10 @@ impl TunnelClientDao {
         doc! { "_id": client_id, "tenant_id": tenant_id, "deleted_at": null }
     }
 
-    /// Per plan §"What changed from v1" #4 — the WS handler polls
-    /// this row every 60 s and closes the connection if `status`
-    /// leaves `{Online, Offline}` (e.g. an admin sets `Quarantined`).
-    /// The 60 s lag is acceptable for v1; a Redis pub/sub fast-path
-    /// is a 3-day add later if it bites in practice.
+    /// Per plan §"What changed from v1" #4 — the WS handler polls this row every 60 s
+    /// and closes the connection if `status` leaves `{Online, Offline}` (only a write to
+    /// the database moves it, #4671). The 60 s lag is acceptable for v1; a Redis pub/sub
+    /// fast-path is a 3-day add later if it bites in practice.
     pub async fn touch_heartbeat(&self, client_id: ObjectId) -> DaoResult<bool> {
         self.base
             .update_by_id(

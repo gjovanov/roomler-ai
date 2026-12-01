@@ -292,6 +292,9 @@ impl AgentSocketLifecycle for NetworkAgentSocket {
             reply_deadline: None,
             tunnel_window: ctx.tunnel.window.clone(),
             conn_id: ctx.conn_id.clone(),
+            // #4749 — a device's row is judged by fleet's rule, which takes no
+            // generation.
+            admitted_gen: 0,
         };
         self.conns.insert(
             ctx.conn_id.clone(),

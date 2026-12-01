@@ -50,7 +50,7 @@ const FLAT_REDIALS_PER_OUTAGE: u32 = 30;
 /// FR-28 — the wait before one flat redial, drawn per dial. At most 1 s, so a
 /// socket is back within a second of its pod listening; drawn, because a roll
 /// ends a whole fleet's sockets in the same millisecond.
-const FLAT_REDIAL_WAIT_MS: std::ops::RangeInclusive<u64> = 500..=1000;
+pub(crate) const FLAT_REDIAL_WAIT_MS: std::ops::RangeInclusive<u64> = 500..=1000;
 
 /// FR-28 — redial at a flat pace while the front load balancer answers 502.
 ///
@@ -291,7 +291,7 @@ fn asks_for_query_form(
 
 /// `connect_async`, with the host's address from `ctl_dns`. An address literal,
 /// or a name nothing knows, takes `connect_async`'s own path unchanged.
-pub async fn connect(request: Request) -> Result<(Ws, Response), tungstenite::Error> {
+async fn connect_by_address(request: Request) -> Result<(Ws, Response), tungstenite::Error> {
     let Some((host, port)) = host_port(request.uri()) else {
         return connect_async(request).await;
     };
@@ -333,6 +333,22 @@ pub async fn connect(request: Request) -> Result<(Ws, Response), tungstenite::Er
     })))
 }
 
+/// [`connect_by_address`], the one way every WebSocket of this daemon dials.
+///
+/// FR-22 P6 — an upgrade it completes, on any of its paths (the remembered
+/// address, an address literal, or a name nothing knows), tells the loops that
+/// listen on its server's `host:port` that the path there works
+/// ([`upgrades_to`]). Only an opened socket counts: a refusal, an I/O failure
+/// and a timeout tell nobody.
+pub async fn connect(request: Request) -> Result<(Ws, Response), tungstenite::Error> {
+    let front = front_of(request.uri());
+    let done = connect_by_address(request).await;
+    if let (Ok(_), Some(front)) = (&done, &front) {
+        upgraded(front);
+    }
+    done
+}
+
 /// Host and port of a `ws(s)://` URL, the scheme's default port when it has none.
 fn host_port(uri: &Uri) -> Option<(String, u16)> {
     let host = uri.host()?.to_string();
@@ -341,6 +357,51 @@ fn host_port(uri: &Uri) -> Option<(String, u16)> {
         _ => 80,
     });
     Some((host, port))
+}
+
+/// FR-22 P6 — the switch for the control loops' path wake: `ws_path_wake` in
+/// the config, or `ROOMLERD_WS_PATH_WAKE`, read as every default-on gate is:
+/// only `0`, `false`, `no` or `off` turns it off. Read once per loop, where
+/// its context is built.
+pub fn path_wake_from_config() -> bool {
+    tunnel_core::env::flag("WS_PATH_WAKE", true)
+}
+
+/// FR-22 P6 — one counter per server, keyed `host:port` as `ctl_dns` keys the
+/// host's addresses, so the control socket's `/ws` and the relay's `/derp`
+/// share one. A counter exists once a loop listens ([`upgrades_to`]), and it
+/// lives as long as the process: there is one per server a loop dials.
+type UpgradeCounters =
+    std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<u64>>>;
+
+fn upgrade_counters() -> &'static UpgradeCounters {
+    static COUNTERS: std::sync::OnceLock<UpgradeCounters> = std::sync::OnceLock::new();
+    COUNTERS.get_or_init(Default::default)
+}
+
+/// The `host:port` a URL's server is counted under.
+fn front_of(uri: &Uri) -> Option<String> {
+    host_port(uri).map(|(host, port)| tunnel_core::ctl_dns::hostport(&host, port))
+}
+
+/// FR-22 P6 — a loop's ear for the upgrades this process completes to `url`'s
+/// host and port, whatever their path. `changed` answers at the next one; one
+/// before this call is seen already. `None` for a URL with no host.
+pub fn upgrades_to(url: &str) -> Option<tokio::sync::watch::Receiver<u64>> {
+    let front = front_of(&url.parse::<Uri>().ok()?)?;
+    let mut counters = upgrade_counters().lock().unwrap_or_else(|e| e.into_inner());
+    let counter = counters
+        .entry(front)
+        .or_insert_with(|| tokio::sync::watch::channel(0).0);
+    Some(counter.subscribe())
+}
+
+/// One upgrade to `front` completed: every loop that listens hears it.
+fn upgraded(front: &str) {
+    let counters = upgrade_counters().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(counter) = counters.get(front) {
+        counter.send_modify(|n| *n = n.wrapping_add(1));
+    }
 }
 
 /// #3656 — a loopback front for the dial tests. It records what each upgrade
@@ -798,5 +859,97 @@ mod tests {
         let seen = test_front::seen(&log);
         let carried: Vec<bool> = seen.iter().map(|s| s.authorization.is_some()).collect();
         assert_eq!(carried, [true, false, true, false], "{seen:?}");
+    }
+
+    /// FR-22 P6 — an upgrade tells the loops of its server whatever its path:
+    /// the relay's `/derp` wakes the ear on `/ws` of the same host and port,
+    /// and not one on another port. A name served from the address cache
+    /// tells its loops as an address literal does.
+    #[tokio::test]
+    async fn an_upgrade_tells_the_loops_of_its_host_and_port() {
+        use test_front::Verdict;
+        let (base, _log) = test_front::start(|_| Verdict::Accept).await;
+        let (elsewhere, _elsewhere_log) = test_front::start(|_| Verdict::Accept).await;
+        let control = upgrades_to(&format!("{base}/ws?role=agent&tid=t1")).expect("a host");
+        let other = upgrades_to(&format!("{elsewhere}/ws?role=agent&tid=t1")).expect("a host");
+        assert!(!control.has_changed().unwrap(), "nothing upgraded yet");
+
+        let relay = Dial {
+            url: format!("{base}/derp?role=agent&tid=t1"),
+            credential: Credential::token("tok/en"),
+        };
+        let _relay = dial(&relay, PER_DIAL)
+            .await
+            .unwrap()
+            .expect("the relay upgrades");
+        assert!(
+            control.has_changed().unwrap(),
+            "the /derp upgrade tells the /ws loop of the same host and port"
+        );
+        assert!(!other.has_changed().unwrap(), "another port hears nothing");
+
+        // The address cache's path: a name nothing but the cache answers.
+        let local: std::net::SocketAddr = base.trim_start_matches("ws://").parse().unwrap();
+        let hostport = format!("ctl-dns-p6.invalid:{}", local.port());
+        tunnel_core::ctl_dns::remember(&hostport, &[local]);
+        let named = upgrades_to(&format!("ws://{hostport}/ws")).unwrap();
+        let _named_relay = connect(
+            format!("ws://{hostport}/derp")
+                .into_client_request()
+                .unwrap(),
+        )
+        .await
+        .expect("connects to the remembered address");
+        assert!(
+            named.has_changed().unwrap(),
+            "the cache's path tells it too"
+        );
+    }
+
+    /// FR-22 P6 — only an opened socket shows the path works. A refusal (a
+    /// 401, the load balancer's 502, a 503), a front that closes before it
+    /// answers and a port nothing listens on tell no loop.
+    #[tokio::test]
+    async fn a_refusal_or_a_failed_dial_tells_no_loop() {
+        use test_front::Verdict;
+        for status in [401, 502, 503] {
+            let (base, _log) = test_front::start(move |_| Verdict::Refuse(status, None)).await;
+            let ear = upgrades_to(&format!("{base}/ws")).unwrap();
+            assert_eq!(
+                refused_with(dial(&control_dial(&base), PER_DIAL).await),
+                status
+            );
+            assert!(!ear.has_changed().unwrap(), "{status}");
+        }
+
+        // A front that closes each connection before it answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let ear = upgrades_to(&format!("{base}/ws")).unwrap();
+        let unanswered = dial(&control_dial(&base), PER_DIAL).await;
+        assert!(matches!(unanswered, Ok(Err(_))), "no answer, no upgrade");
+        assert!(
+            !ear.has_changed().unwrap(),
+            "a stream that ended unanswered"
+        );
+
+        // A port nothing listens on: the listener is gone with the statement.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let base = format!("ws://{closed}");
+        let ear = upgrades_to(&format!("{base}/ws")).unwrap();
+        let refused = dial(&control_dial(&base), PER_DIAL).await;
+        assert!(
+            matches!(refused, Ok(Err(tungstenite::Error::Io(_)))),
+            "a refused connect"
+        );
+        assert!(!ear.has_changed().unwrap(), "a refused connect");
     }
 }
