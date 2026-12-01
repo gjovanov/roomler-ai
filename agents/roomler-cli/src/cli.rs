@@ -908,10 +908,10 @@ impl Command {
     /// enrollment's, with `writev`; over TLS, native-tls writes with
     /// `send(MSG_NOSIGNAL)` (`SO_NOSIGPIPE` on macOS), and rustls, reqwest
     /// 0.13's default, would write every record with `writev`. `self-update`
-    /// makes its requests the same way, plaintext under the lab's
-    /// `allow_plaintext_server`. The two say their lines with `say!`, which
-    /// drops a line whose reader has gone. Every other command prints and
-    /// exits. `proxy` holds a TCP socket, but writes it with
+    /// makes its requests the same way, plaintext to a loopback server or
+    /// under the lab's `allow_plaintext_server`. The two say their lines with
+    /// `say!`, which drops a line whose reader has gone. Every other command
+    /// prints and exits. `proxy` holds a TCP socket, but writes it with
     /// `send(MSG_NOSIGNAL)` (tokio's `copy`), and its stdout is `ssh`'s pipe,
     /// whose close is the end it should have; each of `restart`'s polls
     /// across the daemon's restart is one request.
@@ -2457,9 +2457,9 @@ mod tests {
             lived_through_a_write_to_a_closed_peer(CELL, "enroll");
         }
 
-        /// #4707 — `self-update` makes its requests the same way, plaintext
-        /// under the lab's allowance (`allow_plaintext_server`): the child
-        /// runs its entry, then the write, which hands EPIPE back.
+        /// #4707 — `self-update` makes its requests the same way, plaintext to
+        /// a loopback server or under `allow_plaintext_server`: the child runs
+        /// its entry, then the write, which hands EPIPE back.
         #[test]
         fn self_update_lives_through_a_write_to_a_closed_peer() {
             const CELL: &str = "self_update_lives_through_a_write_to_a_closed_peer";

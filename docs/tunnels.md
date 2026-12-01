@@ -2554,11 +2554,12 @@ ignored while they run (`Command::on_broken_pipe`, `agents/roomler-cli/src/cli.r
 to a socket the server has closed then returns an error, never the signal (exit 141
 through the `roomler` shim). The write that raises it is `writev(2)`, which takes no
 `MSG_NOSIGNAL`: rustls writes every TLS record with it, as on the tunnel's `wss://`
-socket (#4639), and hyper writes a plaintext request with it, a loopback enrollment's
-or a self-update's under `allow_plaintext_server` (#4707). `enroll` and `self-update`
-speak TLS through native-tls today, which writes with `send(.., MSG_NOSIGNAL)`, so
-their HTTPS requests never raised it; reqwest 0.13 defaults to rustls. On macOS every
-socket std and mio make carries `SO_NOSIGPIPE`, so no socket write raises it there.
+socket (#4639), and hyper writes a plaintext request with it (#4707): an enrollment's
+or a self-update's to a loopback server, or a self-update's under
+`allow_plaintext_server`. `enroll` and `self-update` speak TLS through native-tls
+today, which writes with `send(.., MSG_NOSIGNAL)`, so their HTTPS requests never
+raised it; reqwest 0.13 defaults to rustls. On macOS every socket std and mio make
+carries `SO_NOSIGPIPE`, so no socket write raises it there.
 
 | Command | A write meets a socket the server has closed | Nothing reads its stdout |
 |---|---|---|
