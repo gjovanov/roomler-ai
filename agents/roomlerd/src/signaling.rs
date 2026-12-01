@@ -696,6 +696,101 @@ fn ladder_after_drop(backoff: Duration, started_outage: bool, lasted: Duration) 
     }
 }
 
+/// FR-22 P6 — the soonest a path wake brings the next dial, counted from the
+/// start of the attempt that failed: beside sockets that keep opening and
+/// closing, this loop dials through the wake at most once every 10 s. The
+/// limit is the loop's own. The relay redials 1 s after a session it opened.
+const PATH_WAKE_SPACING: Duration = Duration::from_secs(10);
+
+/// FR-22 P6 — the wait before the next dial once a socket of this daemon has
+/// reached the server: the larger of `draw`, a spread from FR-28's range so a
+/// fleet whose path comes back at once does not dial in the same millisecond,
+/// and what is left of [`PATH_WAKE_SPACING`] since the failed attempt began
+/// (`since_attempt`). `None` unless it ends before `remaining`, the time left
+/// of the ladder's own wait: a wake only ever brings a dial forward.
+fn path_wake_after(
+    remaining: Duration,
+    since_attempt: Duration,
+    draw: Duration,
+) -> Option<Duration> {
+    let after = draw.max(PATH_WAKE_SPACING.saturating_sub(since_attempt));
+    (after < remaining).then_some(after)
+}
+
+/// FR-22 P6 — the mark on a control dial that ended with no HTTP answer: it
+/// failed on the way, or nothing answered within [`WS_CONNECT_TIMEOUT`], a
+/// front that held the request included. Only such a wait may be cut short by
+/// a path wake: a refusal is the front speaking, FR-28's 502 too. It is set at
+/// the dial alone, on its last answer (#3656's redial, where there was one): a
+/// read or a send that fails later is `Io` too and must climb the ladder
+/// (#2221, FR-162). It prints what the dial's error printed: no log changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoHttpAnswer {
+    /// The dial failed: it reads as the context it stands in for.
+    Failed,
+    /// The dial ran out its [`WS_CONNECT_TIMEOUT`].
+    TimedOut,
+}
+
+impl std::fmt::Display for NoHttpAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed => f.write_str("ws connect"),
+            Self::TimedOut => write!(
+                f,
+                "ws connect timed out after {}s",
+                WS_CONNECT_TIMEOUT.as_secs()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NoHttpAnswer {}
+
+/// FR-22 P6 — whether a dial's error came with no HTTP answer: an `Io` or a
+/// `Tls` error (rustls's handshake failures arrive as `Io`, a refused
+/// certificate among them), or the stream's end before any response
+/// (`HandshakeIncomplete`). An answer of any status, a 401 or a 502 among
+/// them, and every other protocol error mean the front spoke.
+fn got_no_http_answer(e: &tokio_tungstenite::tungstenite::Error) -> bool {
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+    matches!(
+        e,
+        Error::Io(_) | Error::Tls(_) | Error::Protocol(ProtocolError::HandshakeIncomplete)
+    )
+}
+
+/// The error a failed control dial ends its attempt with: `ws connect` over
+/// the dial's own, and [`NoHttpAnswer`] in that place where no HTTP answer
+/// came (FR-22 P6).
+fn dial_failed(e: tokio_tungstenite::tungstenite::Error) -> anyhow::Error {
+    if got_no_http_answer(&e) {
+        anyhow::Error::new(e).context(NoHttpAnswer::Failed)
+    } else {
+        anyhow::Error::new(e).context("ws connect")
+    }
+}
+
+/// The error a control dial that ran out its [`WS_CONNECT_TIMEOUT`] ends its
+/// attempt with: no HTTP answer came (FR-22 P6).
+fn dial_timed_out() -> anyhow::Error {
+    anyhow::Error::new(NoHttpAnswer::TimedOut)
+}
+
+/// FR-22 P6 — the next upgrade of a socket of this daemon to this loop's
+/// server ([`crate::ws_connect::upgrades_to`]). Never with the switch off, nor
+/// once the counter's sender is gone: the arm then turns itself off instead of
+/// spinning. Cancel-safe, as a watch's `changed` is.
+async fn next_upgrade(rx: &mut Option<tokio::sync::watch::Receiver<u64>>) {
+    if let Some(r) = rx.as_mut() {
+        if r.changed().await.is_ok() {
+            return;
+        }
+        *rx = None;
+    }
+    std::future::pending().await
+}
+
 /// Multi-org P1 — per-enrollment context for one supervised signaling loop.
 /// `run_cmd` builds one per enabled enrollment (the config's scalar primary
 /// + each `[[orgs]]` entry) and spawns one [`run`] per context.
@@ -753,6 +848,12 @@ pub struct OrgCtx {
     /// FR-28 — the flat redial on a load balancer's 502, for this org's loop.
     /// As the config says unless a test passes its own ([`Self::with_flat_redial`]).
     pub flat_redial: crate::ws_connect::FlatRedial,
+    /// FR-22 P6 — the path wake, for this org's loop: after a dial that got no
+    /// HTTP answer, an upgrade of another socket of this daemon to the same
+    /// server brings the ladder's next dial forward. As the config says
+    /// (`ws_path_wake`, on unless turned off) unless a test passes its own
+    /// ([`Self::with_path_wake`]).
+    path_wake: bool,
     /// FR-22 Part 5 — this loop's handle on the hand-over of its control
     /// socket ([`crate::handover`]): what this connection's server said, and
     /// the race a MAJOR network change starts. One per loop, and every clone
@@ -801,6 +902,7 @@ impl OrgCtx {
             renewal: Default::default(),
             renewal_connected: Arc::new(tokio::sync::Notify::new()),
             flat_redial: crate::ws_connect::FlatRedial::from_config(),
+            path_wake: crate::ws_connect::path_wake_from_config(),
             rc_gather: Gather::AllInterfaces,
             tunnel_keep: None,
             rekey: Default::default(),
@@ -825,6 +927,7 @@ impl OrgCtx {
             renewal: Default::default(),
             renewal_connected: Arc::new(tokio::sync::Notify::new()),
             flat_redial: crate::ws_connect::FlatRedial::from_config(),
+            path_wake: crate::ws_connect::path_wake_from_config(),
             rc_gather: Gather::AllInterfaces,
             tunnel_keep: None,
             rekey: Default::default(),
@@ -853,6 +956,12 @@ impl OrgCtx {
     /// FR-28 — replace the flat redial the config picked (a test passes its own).
     pub fn with_flat_redial(mut self, flat_redial: crate::ws_connect::FlatRedial) -> Self {
         self.flat_redial = flat_redial;
+        self
+    }
+
+    /// FR-22 P6 — replace the path wake the config picked (a test passes its own).
+    pub fn with_path_wake(mut self, on: bool) -> Self {
+        self.path_wake = on;
         self
     }
 
@@ -1408,6 +1517,14 @@ pub async fn run(
     // FR-28 — off unless the device's config turned it on; off, this loop's
     // ladder is exactly the one above (`ws_connect::FlatRedial`).
     let mut flat_redial = ctx.flat_redial.clone();
+    // FR-22 P6 — the path wake's news: every upgrade a socket of this daemon
+    // completes to this loop's server, the relay's `/derp` and each org's
+    // `/ws` (`ws_connect::upgrades_to`). `None` with the switch off.
+    let mut upgrades = if ctx.path_wake {
+        crate::ws_connect::upgrades_to(&cfg.ws_url())
+    } else {
+        None
+    };
     // netstate PR-2b — a MAJOR network change during a reconnect backoff
     // cuts the wait and resets the ladder: the transition that killed this
     // WS has ended (or moved again), and an exponential grown to 60 s while
@@ -1541,6 +1658,11 @@ pub async fn run(
         // #2221 — how long this attempt runs decides whether its drop
         // restarts the ladder (see `ladder_after_drop`).
         let attempt_started = std::time::Instant::now();
+        // FR-22 P6 — only an upgrade from here on can cut this attempt's wait
+        // short: one before it says nothing of the path this attempt meets.
+        if let Some(upgrades) = upgrades.as_mut() {
+            upgrades.mark_unchanged();
+        }
         let attempt = connect_once(
             &ctx,
             &cfg,
@@ -1913,6 +2035,15 @@ pub async fn run(
                 // idle limit ends a kept session at once.
                 let wait = tokio::time::sleep(flat_wait.unwrap_or(backoff));
                 tokio::pin!(wait);
+                // FR-22 P6 — the path wake, on a ladder wait after a dial that
+                // got no HTTP answer. One draw a wait, so a second upgrade
+                // never brings the dial forward again (`path_wake_after`).
+                let path_wake = upgrades.is_some()
+                    && flat_wait.is_none()
+                    && e.downcast_ref::<NoHttpAnswer>().is_some();
+                let wake_draw = Duration::from_millis(rand::random_range(
+                    crate::ws_connect::FLAT_REDIAL_WAIT_MS,
+                ));
                 loop {
                     let kept = table.has_kept() || side_holds_any(&side);
                     tokio::select! {
@@ -1933,6 +2064,23 @@ pub async fn run(
                             // treadmill re-earns its verdict from scratch.
                             slowness_cycles = 0;
                             break;
+                        },
+                        // FR-22 P6 — a socket of this daemon reached the server,
+                        // so the path is back: the wait ends sooner. Nothing
+                        // else changes, and the timer above still doubles the
+                        // ladder and leads to the dial.
+                        _ = next_upgrade(&mut upgrades), if path_wake => {
+                            let now = tokio::time::Instant::now();
+                            let left = wait.deadline().saturating_duration_since(now);
+                            if let Some(after) =
+                                path_wake_after(left, attempt_started.elapsed(), wake_draw)
+                            {
+                                wait.as_mut().reset(now + after);
+                                info!(
+                                    saved_ms = left.saturating_sub(after).as_millis() as u64,
+                                    "signaling: a socket of this daemon reached the server, so the reconnect wait is cut short (FR-22 P6)"
+                                );
+                            }
                         },
                         _ = shutdown.changed() => {
                             if *shutdown.borrow() {
@@ -2246,15 +2394,12 @@ async fn connect_once(
                     }
                     return Err(ConnectError::AuthRejected);
                 }
-                return Err(ConnectError::Transient(
-                    anyhow::Error::new(e).context("ws connect"),
-                ));
+                // FR-22 P6 — marked where no HTTP answer came; the text is
+                // today's either way.
+                return Err(ConnectError::Transient(dial_failed(e)));
             }
             Err(_elapsed) => {
-                return Err(ConnectError::Transient(anyhow::anyhow!(
-                    "ws connect timed out after {}s",
-                    WS_CONNECT_TIMEOUT.as_secs()
-                )));
+                return Err(ConnectError::Transient(dial_timed_out()));
             }
         };
         debug!(status = ?response.status(), "ws upgrade complete");
@@ -9957,6 +10102,173 @@ mod tests {
             ladder_after_drop(climbed, false, LADDER_PROVEN_AFTER + Duration::from_secs(1)),
             climbed,
             "an attempt that never sent its hello keeps climbing, however long it hung"
+        );
+    }
+
+    /// FR-22 P6 — the wait once a socket of this daemon reached the server:
+    /// the draw, or what is left of the 10 s spacing since the failed attempt
+    /// began, and only when that ends before the ladder's own dial.
+    #[test]
+    fn a_path_wake_brings_a_dial_forward_and_never_back() {
+        let s = Duration::from_secs;
+        let ms = Duration::from_millis;
+        assert_eq!(PATH_WAKE_SPACING, s(10), "the docs and the key say 10 s");
+        assert_eq!(
+            path_wake_after(s(20), s(15), ms(700)),
+            Some(ms(700)),
+            "past the spacing, the draw alone"
+        );
+        assert_eq!(
+            path_wake_after(s(29), s(3), ms(700)),
+            Some(s(7)),
+            "3 s into the attempt, the spacing's 7 s bind"
+        );
+        assert_eq!(
+            path_wake_after(s(29), ms(9_800), ms(700)),
+            Some(ms(700)),
+            "a draw longer than what is left of the spacing"
+        );
+        assert_eq!(
+            path_wake_after(ms(700), s(15), ms(700)),
+            None,
+            "a draw equal to the time left brings nothing forward"
+        );
+        assert_eq!(
+            path_wake_after(s(7), s(3), ms(700)),
+            None,
+            "nor does a spacing equal to the time left"
+        );
+        assert_eq!(
+            path_wake_after(Duration::ZERO, s(15), ms(700)),
+            None,
+            "with no time left the ladder's dial is due"
+        );
+    }
+
+    /// FR-22 P6 — only a dial that got no HTTP answer is marked: the path
+    /// failed, not the front. An answer of any status and any other protocol
+    /// error are the front speaking.
+    #[test]
+    fn only_a_dial_with_no_http_answer_is_marked() {
+        use std::io::ErrorKind;
+        use tokio_tungstenite::tungstenite::{self, error::ProtocolError};
+        let marked = |e: anyhow::Error| e.downcast_ref::<NoHttpAnswer>().is_some();
+        for kind in [
+            ErrorKind::HostUnreachable,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::TimedOut,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset,
+        ] {
+            let e = tungstenite::Error::Io(std::io::Error::from(kind));
+            assert!(got_no_http_answer(&e), "{kind:?}");
+            assert!(marked(dial_failed(e)), "{kind:?}");
+        }
+        let unfinished = tungstenite::Error::Protocol(ProtocolError::HandshakeIncomplete);
+        assert!(got_no_http_answer(&unfinished));
+        assert!(
+            marked(dial_failed(unfinished)),
+            "the stream ended unanswered"
+        );
+        assert!(marked(dial_timed_out()), "the dial's own timeout");
+
+        let answered = |status: u16| {
+            tungstenite::Error::Http(Box::new(
+                tungstenite::http::Response::builder()
+                    .status(status)
+                    .body(None)
+                    .unwrap(),
+            ))
+        };
+        for status in [401, 502, 503] {
+            assert!(!got_no_http_answer(&answered(status)), "{status}");
+            assert!(!marked(dial_failed(answered(status))), "{status}");
+        }
+        for other in [
+            ProtocolError::SecWebSocketAcceptKeyMismatch,
+            ProtocolError::WrongHttpVersion,
+            ProtocolError::MissingUpgradeWebSocketHeader,
+            ProtocolError::ResetWithoutClosingHandshake,
+        ] {
+            let e = tungstenite::Error::Protocol(other);
+            assert!(!got_no_http_answer(&e), "{e}");
+            assert!(!marked(dial_failed(e)));
+        }
+    }
+
+    /// FR-22 P6 — the mark changes no line: a marked dial's error reads as the
+    /// same dial's error read before it, in the error and in its `cause`, and
+    /// FR-28's 502 check still finds the dial's own error under it.
+    #[test]
+    fn a_marked_dial_error_reads_as_it_always_did() {
+        use tokio_tungstenite::tungstenite::{self, error::ProtocolError};
+        let io =
+            || tungstenite::Error::Io(std::io::Error::from(std::io::ErrorKind::HostUnreachable));
+        let unfinished = || tungstenite::Error::Protocol(ProtocolError::HandshakeIncomplete);
+        for (marked, before) in [
+            (
+                dial_failed(io()),
+                anyhow::Error::new(io()).context("ws connect"),
+            ),
+            (
+                dial_failed(unfinished()),
+                anyhow::Error::new(unfinished()).context("ws connect"),
+            ),
+            (
+                dial_timed_out(),
+                anyhow::anyhow!(
+                    "ws connect timed out after {}s",
+                    WS_CONNECT_TIMEOUT.as_secs()
+                ),
+            ),
+        ] {
+            assert!(marked.downcast_ref::<NoHttpAnswer>().is_some());
+            assert_eq!(marked.to_string(), before.to_string());
+            assert_eq!(format!("{marked:#}"), format!("{before:#}"));
+            assert_eq!(error_chain(marked.as_ref()), error_chain(before.as_ref()));
+        }
+        assert_eq!(dial_failed(io()).to_string(), "ws connect");
+        assert_eq!(
+            dial_timed_out().to_string(),
+            "ws connect timed out after 30s"
+        );
+        assert!(matches!(
+            dial_failed(io()).downcast_ref::<tungstenite::Error>(),
+            Some(tungstenite::Error::Io(_))
+        ));
+    }
+
+    /// FR-22 P6 — the arm hears an upgrade, and once the counter's sender is
+    /// gone it turns itself off for good instead of answering at once forever.
+    /// With the switch off it has nothing to hear.
+    #[tokio::test]
+    async fn the_path_wake_hears_an_upgrade_and_turns_off_without_its_sender() {
+        let quiet = Duration::from_millis(100);
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        let mut ear = Some(rx);
+        tx.send_modify(|n| *n += 1);
+        tokio::time::timeout(Duration::from_secs(5), next_upgrade(&mut ear))
+            .await
+            .expect("an upgrade wakes it");
+        assert!(
+            tokio::time::timeout(quiet, next_upgrade(&mut ear))
+                .await
+                .is_err(),
+            "the same upgrade does not wake it twice"
+        );
+        drop(tx);
+        assert!(
+            tokio::time::timeout(quiet, next_upgrade(&mut ear))
+                .await
+                .is_err(),
+            "a sender gone is no wake"
+        );
+        assert!(ear.is_none(), "the arm turned itself off");
+        let mut off: Option<tokio::sync::watch::Receiver<u64>> = None;
+        assert!(
+            tokio::time::timeout(quiet, next_upgrade(&mut off))
+                .await
+                .is_err()
         );
     }
 
