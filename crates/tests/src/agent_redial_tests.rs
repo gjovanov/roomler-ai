@@ -11,7 +11,8 @@
 //!
 //! FR-22 P6 — and the path wake: after a dial that got no HTTP answer, an upgrade
 //! of another socket of the daemon to the same host and port ends the ladder's
-//! wait early.
+//! wait early. Its test goes one step further up the ladder, to the 16 s wait
+//! after the dial at 15 s.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -353,15 +354,15 @@ fn dialing_with_path_wake(
 }
 
 /// FR-22 P6 — the ladder up to its 16 s wait (dials at 0, 1, 3, 7 and 15 s),
-/// then an upgrade of `/derp` on the control socket's host and port 11 s into
+/// then an upgrade of `/derp` on the control socket's host and port 10 s into
 /// that wait, as the relay's when the path comes back. Hands back how many
-/// dials came before the upgrade, and how long after it the next one came, if
-/// it came within 3 s. The ladder's own next dial is 5 s after the upgrade.
-async fn the_dial_after_an_upgrade(url: &str, dials: &Dials) -> (usize, Option<Duration>) {
+/// dials had come when the upgrade completed, and the wait between the fifth
+/// dial and the sixth, read from the dials' own stamps: a check that runs late
+/// on a busy host reads the same figure.
+async fn the_wait_around_an_upgrade(url: &str, dials: &Dials) -> (usize, Duration) {
     until_dialled(dials, 5).await;
     let fifth = dials.lock().unwrap()[4];
-    tokio::time::sleep_until((fifth + Duration::from_secs(11)).into()).await;
-    let before = count(dials);
+    tokio::time::sleep_until((fifth + Duration::from_secs(10)).into()).await;
     let relay = roomlerd::ws_connect::Dial {
         url: format!("{}/derp", url.strip_suffix("/ws").unwrap()),
         credential: roomlerd::ws_connect::Credential::token("relay"),
@@ -370,27 +371,21 @@ async fn the_dial_after_an_upgrade(url: &str, dials: &Dials) -> (usize, Option<D
         .await
         .expect("the relay's dial answered in time")
         .expect("the front upgrades /derp");
-    let upgraded = Instant::now();
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    // Judged by the dial's own stamp: a check that runs late on a busy host
-    // still reads the ladder's dial, 5 s after the upgrade, as none.
-    let next = dials
-        .lock()
-        .unwrap()
-        .get(5)
-        .map(|at| at.saturating_duration_since(upgraded))
-        .filter(|after| *after < Duration::from_secs(3));
-    (before, next)
+    // Read in the poll that completed the upgrade: a woken dial is 0.5 s away
+    // at the least, so the upgrade's own run always reads five.
+    let before = count(dials);
+    until_dialled(dials, 6).await;
+    (before, gap_after(dials, 4))
 }
 
 /// FR-22 P6 — the path wake. Each `/ws` dial goes unanswered, as on a path with
 /// no way to the server, so the loop climbs to its 16 s wait after the dial at
-/// 15 s. 11 s into that wait the test upgrades `/derp` on the same host and
+/// 15 s. 10 s into that wait the test upgrades `/derp` on the same host and
 /// port, as the device's relay socket does when the path comes back, and the
-/// next control dial comes within 3 s of it, not 5 s later on the ladder. The
-/// same upgrade moves nothing with the switch off, where every dial got an HTTP
-/// answer (a 502, the flat redial off), or where every dial upgraded and was
-/// dropped (#2221).
+/// next control dial comes under 15 s after the one before it: the ladder's
+/// own never comes before 16 s. The same upgrade moves nothing with the switch
+/// off, where every dial got an HTTP answer (a 502, the flat redial off), or
+/// where every dial upgraded and was dropped (#2221): there the 16 s stand.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_upgrade_beside_an_unanswered_dial_brings_the_next_dial_forward() {
     let app = TestApp::spawn().await;
@@ -414,22 +409,25 @@ async fn an_upgrade_beside_an_unanswered_dial_brings_the_next_dial_forward() {
     }
     let ends = futures::future::join_all(
         runs.iter()
-            .map(|(_, _, url, dials, _, _)| the_dial_after_an_upgrade(url, dials)),
+            .map(|(_, _, url, dials, _, _)| the_wait_around_an_upgrade(url, dials)),
     )
     .await;
-    for ((name, forward, _, _, task, _stop), (before, next)) in runs.into_iter().zip(ends) {
+    for ((name, forward, _, _, task, _stop), (before, wait)) in runs.into_iter().zip(ends) {
         task.abort();
         assert_eq!(
             before, 5,
-            "{name}: the ladder's dials at 0, 1, 3, 7 and 15 s, and none in the 11 s after"
+            "{name}: the ladder's dials at 0, 1, 3, 7 and 15 s, and none before the upgrade"
         );
         if forward {
             assert!(
-                next.is_some(),
-                "{name}: the next dial within 3 s of the upgrade, not 5 s later on the ladder"
+                wait < Duration::from_secs(15),
+                "{name}: an upgrade 10 s into the 16 s wait brings the next dial forward: {wait:?}"
             );
         } else {
-            assert_eq!(next, None, "{name}: the upgrade moves no dial");
+            assert!(
+                wait >= Duration::from_millis(15_500),
+                "{name}: the upgrade moves no dial, so the ladder's 16 s wait stands: {wait:?}"
+            );
         }
     }
 }

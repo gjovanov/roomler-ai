@@ -872,10 +872,13 @@ socket at a network change"), which follows the code.
    `agents/roomlerd/src/ws_connect.rs`) marks the host and port of each upgrade it completes:
    the control socket's, the relay's, the hand-over's replacement. An HTTP refusal and a
    connect that fails mark nothing.
-2. **The note on a failed dial.** The control loop's dial notes when it got no HTTP answer at
-   all: an I/O or a TLS failure, an upgrade cut off ahead of any response, or the dial's own
-   30 s timeout. A read or a send that fails on a socket whose upgrade completed is not that,
-   whatever its error says, so the note is taken at the dial and nowhere else.
+2. **The note on a failed dial.** The control loop's dial notes when it ended with no HTTP
+   answer at all: an I/O or a TLS failure, an upgrade cut off ahead of any response, or the
+   dial's own 30 s timeout, whether it never connected or a front took the request and held
+   it. A read or a send that fails on a socket whose upgrade completed is not that, whatever
+   its error says, so the note is taken at the dial and nowhere else. Where a dial was refused
+   with no verdict on its credential and redialled once in the query form (#3656), the redial's
+   answer is the one that counts.
 3. **The wake.** A loop that waits after such a dial, and is not on FR-28's flat redial, also
    listens for the signal of its own server. When it comes, the wait ends 0.5 to 1 s later
    (FR-28's own draw), and never sooner than 10 s after the failed dial began. The wait can
@@ -895,9 +898,10 @@ socket at a network change"), which follows the code.
   carries no note and climbs the ladder, as #2221's reset and FR-162's count of sockets need.
 - **The MAJOR wake, the verdict on a live socket and the hand-over** are not touched. The
   hand-over's replacement marks its upgrade like any other socket.
-- **The pace.** Through the wake a loop dials once in 10 s at most, which is the relay's own
-  pace, and `/ws` is outside the per-address request limiter (`crates/api/src/lib.rs:416`,
-  `:429`).
+- **The pace.** Through the wake a loop dials once in 10 s at most: a woken dial comes no
+  sooner than 10 s after the attempt before it began. The limit is the loop's own, because the
+  relay keeps no such spacing (it redials 1 s after a session it had opened ends). `/ws` is
+  outside the per-address request limiter (`crates/api/src/lib.rs:416`, `:429`).
 
 #### Considered and not chosen
 
@@ -915,16 +919,20 @@ socket at a network change"), which follows the code.
 
 - **Every loop of a host dials within the same second.** A MAJOR change does that today, and
   here each loop draws its own 0.5 to 1 s. A daemon runs one loop per org.
-- **A front that completes one socket's upgrade while control dials get no answer.** The loop
-  dials once per such upgrade, 10 s apart at most, and its ladder goes on doubling underneath.
-  A socket that stays up marks once.
+- **A front that completes one socket's upgrade while control dials get no answer.** A wait is
+  cut short at most once, by the first such upgrade since its attempt began, and the dial that
+  follows comes no sooner than 10 s after that attempt began. The ladder goes on doubling
+  underneath, and a socket that stays up marks once. Where the dial that fails is the 30 s
+  timeout, the 10 s have passed already: beside another socket that keeps reconnecting, such a
+  loop can dial as often as every 31 s, where the ladder alone gives 30 s plus its step of up
+  to 60 s.
 - **A front that returns for a whole fleet at once.** Each daemon's control dial follows its own
   relay socket's upgrade by 0.5 to 1 s, so the fleet's control sockets come back inside the
   relays' 10 s, where the ladder spread them over 60 s. Each is one upgrade the server takes
   within that minute today, and FR-162's budget counts them per device.
 - **A device with no overlay.** It has no relay socket, so the signal reaches it only from
-  another control loop of the same daemon, and otherwise it keeps today's ladder (§ Open
-  decisions).
+  another control loop of the same daemon or from a hand-over's own dial, and otherwise it
+  keeps today's ladder (§ Open decisions).
 
 #### Phase
 

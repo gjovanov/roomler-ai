@@ -1373,13 +1373,13 @@ matter, is still proven on the fleet.
 
 #### The path wake (FR-22 Part 6)
 
-A control socket's dial that gets no HTTP answer (no route to the server, a reset, a TLS
-failure, or the dial's 30 s timeout) waits out the next step of the loop's ladder before it
-dials again: 1, 2, 4, 8, 16, 32 and then 60 s. A path that comes back early in a long step
-keeps the device away for the rest of it, while other sockets of the same daemon already
-reach the same server: the central relay's `/derp` socket redials at most 10 s apart
-(`DERP_BACKOFF_MAX`, `agents/roomlerd/src/derp.rs:50`), and another org's control socket on
-the same server keeps a ladder of its own.
+A control socket's dial that ends with no HTTP answer (no route to the server, a reset, a
+TLS failure, or nothing within the dial's 30 s) waits out the next step of the loop's
+ladder before it dials again: 1, 2, 4, 8, 16, 32 and then 60 s. A path that comes back
+early in a long step keeps the device away for the rest of it, while other sockets of the
+same daemon already reach the same server: the central relay's `/derp` socket waits at
+most 10 s between two dials (`DERP_BACKOFF_MAX`, `agents/roomlerd/src/derp.rs:50`), and
+another org's control socket on the same server keeps a ladder of its own.
 
 Part 6 lets them tell the loop. Every WebSocket of the daemon dials through
 `ws_connect::connect`, which counts each upgrade it completes under its server's
@@ -1423,16 +1423,24 @@ sequenceDiagram
   (`path_wake_after`).
 - It never counts an upgrade from before the failed attempt began: the loop reads the
   count as seen when each attempt starts.
-- Beside sockets that keep opening and dropping, the loop dials at most once every 10 s,
-  the relay's own spacing (`PATH_WAKE_SPACING`).
+- Beside sockets that keep opening and dropping, the loop dials through the wake at most
+  once every 10 s (`PATH_WAKE_SPACING`). The limit is the loop's own. The relay keeps no
+  such spacing: it redials 1 s after a session it had opened ends
+  (`agents/roomlerd/src/derp.rs:426`, `:617`).
 - A MAJOR network change still ends the wait at once, as before.
+
+**What it can add.** A dial that ran out its 30 s is one with no HTTP answer, whether it
+never connected or a front took the request and held it, and by then the 10 s have
+passed. Beside another socket of the daemon that keeps reconnecting, such a loop can dial
+as often as every 31 s, where the ladder alone gives 30 s plus its step of up to 60 s. A
+socket that stays up counts once, so this takes a second socket that keeps dropping.
 
 | Step | Code |
 |---|---|
 | Each upgrade the dial completes counts once for its `host:port`, on every path of the dial. A refusal, an I/O failure and a timeout count nothing | `connect` (`agents/roomlerd/src/ws_connect.rs:343`), `upgraded` (`:400`) |
 | A loop listens to its server's count where the switch is on | `upgrades_to` (`agents/roomlerd/src/ws_connect.rs:390`), at the top of `run` (`agents/roomlerd/src/signaling.rs:1523`) |
 | The count is read as seen when an attempt starts | `agents/roomlerd/src/signaling.rs:1663` |
-| A dial with no HTTP answer is marked, and its log text stays today's | `got_no_http_answer` (`agents/roomlerd/src/signaling.rs:755`), `dial_failed` (`:766`), `NoHttpAnswer` (`:728`), at the dial (`:2399`) and its timeout (`:2402`) |
+| A dial that ends with no HTTP answer is marked, by the last answer where #3656's one redial in the query form followed a refusal, and its log text stays today's | `got_no_http_answer` (`agents/roomlerd/src/signaling.rs:755`), `dial_failed` (`:766`), `NoHttpAnswer` (`:728`), at the dial (`:2399`) and its timeout (`:2402`) |
 | The wait's arm, and the moment it moves the dial to | the arm (`agents/roomlerd/src/signaling.rs:2072`), `path_wake_after` (`:711`), `PATH_WAKE_SPACING` (`:703`) |
 
 **The line.** One INFO line per wait it shortens, with `saved_ms`, how much sooner the
@@ -1457,9 +1465,9 @@ the count (`an_upgrade_tells_the_loops_of_its_host_and_port`,
 `a_refusal_or_a_failed_dial_tells_no_loop`). Through the real control loop, against a
 front that closes each `/ws` dial before it answers
 (`an_upgrade_beside_an_unanswered_dial_brings_the_next_dial_forward`,
-`crates/tests/src/agent_redial_tests.rs`): a `/derp` upgrade 11 s into the 16 s step
-brings the next dial within 3 s, and brings nothing with the switch off, after a 502, or
-after a socket that upgraded and then dropped.
+`crates/tests/src/agent_redial_tests.rs`): a `/derp` upgrade 10 s into the 16 s step
+brings the next dial to under 15 s after the one before it. With the switch off, after a
+502, or after a socket that upgraded and then dropped, the 16 s stand.
 
 ### How an agent socket ended (#3517)
 

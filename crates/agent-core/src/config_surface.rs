@@ -736,7 +736,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Advanced,
         live: false,
         kind: "tribool",
-        description: "FR-22 P6: after a control-socket dial that got no HTTP answer (the path to the server failed: no route, a reset, a TLS failure, the 30 s dial timeout), end the reconnect wait once another socket of this daemon completes its upgrade to the same server host and port, such as the central /derp relay or another org's control socket. The next dial then comes 0.5 to 1 s later, never sooner than 10 s after the failed attempt began, and never later than the ladder's own. Default ON: only off, false, no or 0 turns it off. A refusal of any status (FR-28's 502 included), a socket that upgrades and then drops, and every other wait keep the ladder as it was. Env: ROOMLERD_WS_PATH_WAKE. Restart required.",
+        description: "FR-22 P6: after a control-socket dial that ended with no HTTP answer (no route, a reset, a TLS failure, or nothing within the dial's 30 s, a front that took the request and held it included), end the reconnect wait once another socket of this daemon completes its upgrade to the same server host and port, such as the central /derp relay or another org's control socket. The next dial then comes 0.5 to 1 s later, never sooner than 10 s after the failed attempt began, and never later than the ladder's own. Default ON: only off, false, no or 0 turns it off. A refusal of any status (FR-28's 502 included), a socket that upgrades and then drops, and every other wait keep the ladder as it was. Env: ROOMLERD_WS_PATH_WAKE. Restart required.",
     },
     KeyMeta {
         key: "rc_sessions_survive_reattach",

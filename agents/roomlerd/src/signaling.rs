@@ -697,9 +697,9 @@ fn ladder_after_drop(backoff: Duration, started_outage: bool, lasted: Duration) 
 }
 
 /// FR-22 P6 — the soonest a path wake brings the next dial, counted from the
-/// start of the attempt that failed. It matches the central relay's own cap
-/// (`DERP_BACKOFF_MAX` in `derp.rs`), so beside sockets that keep opening and
-/// closing this loop dials at most once every 10 s, as the relay already does.
+/// start of the attempt that failed: beside sockets that keep opening and
+/// closing, this loop dials through the wake at most once every 10 s. The
+/// limit is the loop's own. The relay redials 1 s after a session it opened.
 const PATH_WAKE_SPACING: Duration = Duration::from_secs(10);
 
 /// FR-22 P6 — the wait before the next dial once a socket of this daemon has
@@ -717,13 +717,13 @@ fn path_wake_after(
     (after < remaining).then_some(after)
 }
 
-/// FR-22 P6 — the mark on a control dial that got no HTTP answer: the path to
-/// the server failed, and the server's front said nothing. Only such a
-/// failure's wait may be cut short by a path wake: a refusal is the front
-/// speaking, FR-28's 502 included. It is set where the dial fails and nowhere
-/// else, because a read or a send that fails after an upgrade is `Io` too and
-/// must climb the ladder (#2221, FR-162). It prints the text the dial's error
-/// printed before the mark, so no log line changes.
+/// FR-22 P6 — the mark on a control dial that ended with no HTTP answer: it
+/// failed on the way, or nothing answered within [`WS_CONNECT_TIMEOUT`], a
+/// front that held the request included. Only such a wait may be cut short by
+/// a path wake: a refusal is the front speaking, FR-28's 502 too. It is set at
+/// the dial alone, on its last answer (#3656's redial, where there was one): a
+/// read or a send that fails later is `Io` too and must climb the ladder
+/// (#2221, FR-162). It prints what the dial's error printed: no log changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NoHttpAnswer {
     /// The dial failed: it reads as the context it stands in for.
@@ -10112,7 +10112,7 @@ mod tests {
     fn a_path_wake_brings_a_dial_forward_and_never_back() {
         let s = Duration::from_secs;
         let ms = Duration::from_millis;
-        assert_eq!(PATH_WAKE_SPACING, s(10), "the central relay's own cap");
+        assert_eq!(PATH_WAKE_SPACING, s(10), "the docs and the key say 10 s");
         assert_eq!(
             path_wake_after(s(20), s(15), ms(700)),
             Some(ms(700)),
