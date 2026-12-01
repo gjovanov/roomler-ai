@@ -3,8 +3,9 @@
 **Issue:** [#4491](https://github.com/gjovanov/roomler-ai/issues/4491) · **Status:** P1, P1c and P1d built
 ([#4523](https://github.com/gjovanov/roomler-ai/pull/4523), [#4588](https://github.com/gjovanov/roomler-ai/pull/4588),
 [#4646](https://github.com/gjovanov/roomler-ai/pull/4646)); P1 and P1c field-verified on 0.4.241, P1 on Windows and
-Linux and P1c on Windows; F2, on the Mac, open; P1b and P2–P5 not built. D1 and D5 are ruled (Decisions 9 and
-10); D2–D4 and D6–D10 are open, each with a proposal.
+Linux and P1c on Windows; F2, on the Mac, open; P1b done (#4457's hold kept, Decision 11); P2–P5 not built. D1,
+D2, D4, D5, D6 and D7 are ruled (Decisions 9, 12, 11, 10, 13 and 14), and the report's shape with them (Decision
+15); D3 and D8–D10 are open, each with a proposal.
 **From:** the issue's design, and the operator's rulings of 2026-11-27 on
 [#3429](https://github.com/gjovanov/roomler-ai/issues/3429#issuecomment-7214879318) (the push, the notice, the rejoin)
 and [#4469](https://github.com/gjovanov/roomler-ai/issues/4469#issuecomment-7214882225) (fix the count, in P1). Where
@@ -93,7 +94,7 @@ reads as a pause.
 | an SSH connection | its client sent a packet within D1's window (90 s) | the server sends a keepalive every 30 s, and any packet back stamps the connection |
 | a tunnel flow | it moved bytes, either way, within the same window | a stamp beside every byte count its pumps add |
 | a Fleet RPC run, a transfer, a recording | it runs | unchanged: local work |
-| a network move in the last 10 min, an install in flight | its window lasts | unchanged; P2 makes both a wedge on every path |
+| a network move in the last 10 min, an install in flight | its window lasts | unchanged; P2 makes both a wedge on every path, and narrows the move to one of the control path (D6) |
 
 #### SSH: the keepalive and its answer
 
@@ -205,58 +206,162 @@ relaxed store.
 
 | Path | Today | After this FR |
 |---|---|---|
-| the periodic check (`run_periodic`, `updater.rs:3500`) | defers 1 h on live work and 2 min on a network move alone, and forces after 7 defers, over a move too (`decide_defer`, `:185-193`) | the same budget, on proven-live work. At the cap it forces over live work only, with the notice first (P3); a wedge is waited out |
-| the outage recheck (`agents/roomlerd/src/signaling.rs:785-789`) | the periodic cycle run early, held once beside a move (#4457) | unchanged; the hold as D4 decides |
-| an admin's push, single or bulk (`rc:agent.update`) | installs at once over everything, and is dropped inside the install cooldown | a deadline. Nothing live: it installs at once. Live work: a look every 60 s until the work ends or the deadline passes, then the notice and the install. A wedge is waited out, by `0` too. Reported for each target |
+| the periodic check (`run_periodic`, `updater.rs:3500`) | defers 1 h on live work and 2 min on a network move alone, and forces after 7 defers, over a move too (`decide_defer`, `:185-193`) | the same budget, on proven-live work. At the cap it forces over live work only, with the notice first (P3); a wedge is waited out, the move being one of the control path, rechecked every 120 s and backstopped at a day (D6) |
+| the outage recheck (`agents/roomlerd/src/signaling.rs:785-789`) | the periodic cycle run early, held once beside a move (#4457) | unchanged; the hold kept (D4, Decision 11) |
+| an admin's push, single or bulk (`rc:agent.update`) | installs at once over everything, and is dropped inside the install cooldown | a deadline. Nothing live: it installs at once. Live work: a look every 60 s until the work ends or the deadline passes, then the notice and the install. A wedge is waited out, by `0` too, up to D6's backstop. Reported for each target, by a word on the device's caps |
 | the Mac's root helper (FR-151) | the periodic gate on both halves. A push the root half recorded forces over both, a move included | the same budgets, and a recorded push is a deadline, never over the root half's move |
-| the replaced-binary restart (FR-96 P2b, a per-user Linux daemon) | waits for idle, never over a wedge, and cuts at 24 h (`agents/roomlerd/src/replaced_binary.rs:113-139`) | the same, on proven-live work. The notice comes before a cut at the ceiling, and a push's deadline bounds it (D7) |
+| the replaced-binary restart (FR-96 P2b, a per-user Linux daemon) | waits for idle, never over a wedge, and cuts at 24 h (`agents/roomlerd/src/replaced_binary.rs:113-139`) | the same, on proven-live work. The notice comes before a cut at the ceiling, and a push's deadline bounds it (D7, in P2b2) |
 | a person's own update (`roomlerd self-update`, "Apply update") | installs at once | unchanged: out of scope |
 
 #### The push's deadline
 
 - **The wire.** `ServerMsg::UpdateNow` (`crates/remote_control/src/signaling.rs:2750-2764`) gains
   `deadline_secs: Option<u32>`, and so do both request bodies (`TriggerUpdateRequest`, `agent.rs:2168-2183`;
-  `BulkTriggerUpdateRequest`, `:2351-2365`). Absent is the default, 900 s (D2), and `0` is now. The server clamps it
-  to the periodic budget, 7 × 3600 s, and so does the device. A device that waits advertises the verb `update-wait`
-  (`RpcCap`, `crates/remote_control/src/models.rs:975`, matched by equality in `has_rpc`, `:1391-1393`). An older
-  device reads the frame as today's push, since `ServerMsg` has no `deny_unknown_fields` (`signaling.rs:2336-2338`),
-  and installs at once. `TriggerUpdateResult` gains `waits`, so each row says which of the two it was.
+  `BulkTriggerUpdateRequest`, `:2351-2365`). A body that names none gets the default, 900 s, and `0` is now. The
+  route resolves the deadline and always sends a number: at most the periodic budget, 7 × 3600 s, and `0` while
+  `rc.update_wait` is off. The device clamps it again. A frame with no number comes only from a server older than
+  P2a, or one rolled back to it, and the device reads it as 900 s (Decision 12). The frame also carries `push_id`, an
+  id the server gives each push, which the device's report names (The report). A device advertises the verb
+  `update-wait` per install path, not per build
+  (`RpcCap`, `crates/remote_control/src/models.rs:975`, matched by equality in `has_rpc`, `:1391-1393`): Windows and
+  a Linux system daemon from P2b, a per-user Linux daemon under its root helper from P2b2, a Mac from P2c. So no row
+  reads a wait that the device's path does not make. An older device reads the frame as today's push, since
+  `ServerMsg` has no `deny_unknown_fields` (`signaling.rs:2336-2338`): it ignores `push_id` as it ignores
+  `deadline_secs`, and installs at once. `TriggerUpdateResult` gains `waits` and the target's `push_id`, so each row
+  says which of the two it was, and which push its report answers.
 - **The daemon.** `UpdateAsk::Operator` (`updater.rs:3244-3255`) carries the deadline, and the loop keeps one pending
   push; a later push replaces it, deadline and pin. Its first look probes the feed (`probe_once`, `:1882-1927`). A
   device already on the release answers so and waits for nothing, and a newer release's version is what the report
-  and the notice name. A pinned push names its pin, and runs `pin_version` (`:1830`) when it installs. Each look then
-  reads `gate_now`:
-  - a wedge (a move in the last 10 min, an install in flight): wait, and look again in 60 s, deadline or not;
-  - nothing cuttable: download, verify and install now;
+  and the notice name. A pinned push names its pin, and runs `pin_version` (`:1830`) when it installs. The deadline
+  runs on P1's host clock, which counts the host's sleep, so a device that slept past it reads it as passed (W18).
+  Each look then reads `gate_now`:
+  - a wedge (a move of the control path in the last 10 min, an install in flight: "What the update gate counts as a
+    move", below): wait, and look again in 60 s, deadline or not, up to D6's backstop of a day;
+  - nothing cuttable: download and verify, then read the gate again before the install, so a session that started
+    during the download is waited for (W15);
   - live work before the deadline: wait, and look again in 60 s;
-  - live work at the deadline: download and verify, then the notice (P3), then the install.
+  - live work at the deadline: download and verify, then the install, with today's warning
+    (`forced_update_warning`). The notice before it is P3's: until P3 ships, the install at the deadline carries the
+    warning alone.
 - **The budgets stay apart.** A push neither resets the periodic budget nor counts toward it: the timer's cycles keep
   their own count (`defers_after`, `updater.rs:3862-3873`), and whichever of the two reaches its end first installs.
   An install ends both.
 - **The cooldown.** A push inside the install cooldown (`STARTUP_UPDATE_COOLDOWN`, `:71`) is no longer dropped
   (`:3658-3670`). The install the cooldown guards is in flight, which is a wedge (`update_in_flight`, `:437-439`,
   for 10 min after the marker, `:430`), so the push waits it out and then runs. The marker is never cleared
-  (`recent_update_attempt`, `:261`), so a push in the 10 minutes after an install waits for the rest of them.
+  (`recent_update_attempt`, `:261`), so a push in the 10 minutes after an install waits for the rest of them. The
+  marker's wedge counts an install only (D6). The helpers drop a push in their own cooldown too: the Linux root
+  helper's wait is P2b2's (D7), and the Mac helper's is P2c's.
 - **The cap never forces over a wedge.** `decide_defer` (`:185-193`) forces at the cap over a move too, and two cells
   pin that (`:8094-8104`, `:8106-8118`). Under the ruling the periodic cap forces over cuttable work only, and a move
-  at the cap defers again by 2 min. Those two cells change in P2.
+  at the cap defers again by 2 min, even with live work counted ("What the update gate counts as a move", below).
+  Those two cells change in P2b. A wedge that never ends meets D6's backstop of a day.
 - **The Mac.** The forwarder records the push with its deadline (`forward_triggers_to`, `updater.rs:4243-4245`;
   `AskedBy::Operator`, `:3268-3277`), and `live_work` answers it in a new defaulted field beside `ask_age_secs`
   (`lib.rs:1902-1906`). The helper's rule for the root half's fresh ask (`helper_gate.rs:210-214`) becomes the
   deadline rule over both halves, looked at every 60 s by the waiting helper (its `TICK` is 5 s, `:52`), and never
   over the root half's move. A push the person's half recorded keeps FR-151's reach under the same deadline: their own
   work and the root half's remote-control sessions (`:215-229`). An ask with no deadline is today's: an older
-  daemon's, and the person's own click.
-  - **This half waits for #4372.** That issue is about how the helper is woken (its removal of the wake file fires
-    `WatchPaths` again), and it has its own owner. A push waiting on a Mac must wake the helper again, so before this
-    half starts, read #4372's state and wait for any open change to `helper_gate.rs`. An option here that changes how
-    a wake is read, or how the wake file is removed, goes to #4372's owner first.
-- **The report.** The device sends `rc:agent.update_wait` whenever its state changes: waiting (for what, in `Busy`'s
-  words, and until when), noticed (the cut's time and the version), installing, or done. The server keeps the newest
-  on the device's row, written only by the connection that holds the row, as the sleep notice is
-  (`crates/modules/fleet/src/socket.rs:709-735`), and the next hello clears it. The dashboard shows it for each device,
-  and the bulk push's result lists each target's (`AgentsSection.vue:2209-2233`). An older server ignores the tag
-  (`socket.rs:983-985`). The release lane pushes through the same routes, so it needs no session check of its own.
+  daemon's, and the person's own click. The helper waits out its own cooldown instead of dropping the push (W21),
+  and the daemon wakes it again while a push waits past the time the helper stays awake (W20).
+  - **This half, P2c, waits for the Mac's F2 (AC3) and for #4372's last read.** #4372 is about how the helper is
+    woken (its removal of the wake file fires `WatchPaths` again), and it has its own owner. A push waiting on a Mac
+    must wake the helper again, so before this half starts, read #4372's state and wait for any open change to
+    `helper_gate.rs`. An option here that changes how a wake is read, or how the wake file is removed, goes to the
+    owner of #4372 first.
+
+#### The report
+
+Decision 15, ruled 2026-12-01 (anchors at `dcbfe139e`, not at the spec's own pin).
+
+The device reports a push as a word on its caps, `update_wait`, beside `update_mode` and `last_install`
+(`crates/remote_control/src/models.rs:471`, `:483`), never as a message of its own. The word is stamped at every
+announcement, as those two are (`agents/roomlerd/src/signaling.rs:8813`, `:8819`). A beat's caps replace the row's,
+so a word written only into the hello would be gone at the first beat that carries caps. Stamped every time, it stays
+true across a reconnect and across FR-22's hand-over, each a new socket and a new hello, while the device still
+waits, and it is at most one beat late.
+
+- **What it says.** The push it answers, by its `push_id`, and the device's state for it, with the version: waiting
+  (for what, in `Busy`'s words, and until when), installing, up to date, done, or dropped (a push it will not act
+  on, W19). From P3 it also says noticed, with the cut's time. An install at D6's backstop says so, and a per-user
+  Linux daemon with no supervisor says "installed; it restarts when it is next started", never "waiting" (D7).
+- **Only the primary's row.** The word rides the per-enrollment stamp that `update_mode` uses. A secondary
+  enrollment never acts on a push (`agents/roomlerd/src/signaling.rs:6756-6775`). Its `update_mode` word is there
+  so the server refuses that push and says why. So only the primary enrollment's caps carry the word, and only its
+  row shows the report.
+- **The server's row.** The server keeps the word as it keeps the rest of the caps: the hello's and every beat's
+  caps replace the row's. There is no new tag, so no `CLIENT_MSG_OWNERS` row and no re-recorded composition
+  baseline, and the row gets no field, writer or filter of its own.
+- **The dashboard.** It shows each device's report, and the bulk push's result lists each target's. From a push's
+  time until a word that names that push arrives, the row reads "sent, no answer yet", never "waiting" on the
+  strength of `waits` alone. That also covers a control socket that reads green while the device is offline.
+- **Older ends.** An older server's serde drops the unknown caps field, since `AgentCaps` has no
+  `deny_unknown_fields` (`crates/remote_control/src/models.rs:310-311`), so its dashboard shows `delivered` alone.
+  An older device sends no word and advertises no `update-wait`, so its push reads `waits: false`, and its row says
+  it installs at once.
+
+The release lane pushes through the same routes, so it needs no session check of its own. After a roll it reads
+each row's report for as long as a deadline lasts, not the version alone (Decision 12).
+
+#### What the update gate counts as a move (D6)
+
+Decision 13, ruled 2026-12-01 (anchors at `dcbfe139e`, not at the spec's own pin).
+
+- **Today.** A move is netstate's Major: the default route moved, the uplink beneath an exit moved, or any address
+  was lost on any interface (`crates/tunnel-core/src/overlay/netstate.rs:253-255`, `:283`). The sample skips only
+  loopback, so a link-local IPv6 address counts too (`netstate.rs:665-667`). `net_transition_recent`
+  (`agents/roomlerd/src/updater.rs:213`) reads a Major in the last 600 s.
+- **The control path.** The update gate waits out a move of the control path only: the far-destination lookup
+  moved (`default_route`, `netstate.rs:858`), the uplink beneath an exit moved, or an address was lost on the
+  interface that either of them leaves by. Netstate keeps a second stamp for such a move, and `net_transition_recent`
+  reads it. `busy::now` fills `Busy`'s move from it (`agents/roomlerd/src/busy.rs:130`), so every gate that reads
+  `Busy` reads the narrower move: the periodic check and its cap, the outage recheck's hold (`updater.rs:3925`), a
+  push, the replaced-binary watch, and the Mac helper, through `live_work` (`crates/localapi/src/lib.rs:1959`).
+  Every other reader of netstate keeps today's Major. A lagged read of netstate counts as a control-path move, as
+  `next_major` reads a lag as a Major (`netstate.rs:425-426`): a delta lost to the lag may have been one.
+- **What it changes.** The end of a container's, a pod's or a WSL adapter's interface no longer holds an update. A
+  corporate full-tunnel VPN that reroutes still does: it moves the lookup.
+- **At the cap.** A move at the cap defers again and rechecks in 120 s, even with live work counted. Today
+  `periodic_gate` picks the hour whenever work is counted (`updater.rs:3816-3820`), so P2b changes that choice too.
+  Once the move's window has passed, the cap forces over the live work, with the warning (and the notice, from P3).
+- **The backstop.** After 24 h of wedge, the push and the cap install at the first look whose last control-path
+  move is older than 120 s. The install carries the warning, and P3's notice once P3 ships, and the report says it
+  installed at the backstop. 24 h matches the replaced-binary watch's `CEILING`
+  (`agents/roomlerd/src/replaced_binary.rs:48`).
+- **The marker.** The marker's wedge (`update_in_flight`, `agents/roomlerd/src/updater.rs:449-451`) counts an
+  install only. If FR-153's marker change lands first, P2b reads only an install's mark. If P2b lands first,
+  FR-153's spec updates its readers.
+- **The field cell** is F5b (Lab cells).
+
+#### The per-user Linux daemon (D7)
+
+Decision 14, ruled 2026-12-01, built in P2b2 after P2b (anchors at `dcbfe139e`, not at the spec's own pin).
+
+Today a per-user Linux daemon forwards a push to its root helper's wake file (`forward_triggers_to`,
+`agents/roomlerd/src/updater.rs:4239`). The helper installs with no gate, or drops the push inside its 300 s
+cooldown (`updater.rs:4509-4515`). The install cuts nothing, since the running process keeps its image. The cut is
+the replaced-binary watch's restart (`decide`, `agents/roomlerd/src/replaced_binary.rs:113-139`), which waits for
+idle, never over a wedge, cuts at 24 h, and comes no sooner than 120 s after the swap (`SETTLE`,
+`replaced_binary.rs:45`). The watch runs only under a supervisor that relaunches the daemon
+(`replaced_binary.rs:206-212`).
+
+After P2b2 the push's deadline bounds the watch, which cuts at the deadline and never over a wedge:
+
+1. The per-user daemon keeps the pending push in-process, since the push arrives on its own socket. The watch reads
+   it: before the deadline it restarts only when idle, and at the deadline it cuts.
+2. The root helper waits out its cooldown instead of returning, so a push in the 5 minutes after an install is no
+   longer lost while the dashboard reads `delivered`. That check runs before the helper splits by OS
+   (`agents/roomlerd/src/updater.rs:4517-4545`), so the Mac's helper meets it too, and again in its cycle
+   (`updater.rs:4650-4656`): the Mac's wait is P2c's.
+3. A daemon with no supervisor has no watch, so it reports "installed; it restarts when it is next started", never
+   "waiting".
+4. The watch's bound and the deadline run on P1's host clock. The watch reads `Instant` today
+   (`agents/roomlerd/src/replaced_binary.rs:113`), which stops during a suspend on Linux.
+5. The per-user daemon advertises `update-wait` only from P2b2.
+
+On this path a push gets more eager. Today it waits for idle for up to 24 h; under D7 it cuts at the deadline, 15
+minutes by default, as on every path, and the dashboard and the docs say so. Even "now" restarts no sooner than
+`SETTLE` after the swap. The path has its own install, its own watch and its own cells.
 
 ### The notice (P3)
 
@@ -321,8 +426,8 @@ relaxed store.
 ```mermaid
 flowchart TD
     C["a cycle: the timer, an outage recheck, a push's look,<br/>the Mac helper, the replaced-binary watch"] --> B["busy: proven-live work, and the wedges"]
-    B --> W{"a wedge?<br/>a move in the last 10 min, an install in flight"}
-    W -->|yes| WAIT["wait, look again at the path's recheck,<br/>and report it"]
+    B --> W{"a wedge?<br/>a move of the control path in the last 10 min,<br/>an install in flight"}
+    W -->|yes| WAIT["wait, look again at the path's recheck,<br/>and report it, up to D6's backstop at a day"]
     W -->|no| L{"proven-live work?"}
     L -->|no| I["download, verify, install"]
     L -->|yes| S{"the path's budget spent?<br/>7 defers, the push's deadline, the 24 h ceiling"}
@@ -343,12 +448,13 @@ sequenceDiagram
     participant V as viewer
     participant C as SSH client
     A->>S: push, deadline_secs 900
-    S->>D: rc:agent.update with deadline_secs 900
-    S-->>A: each target: delivered, waits
+    S->>D: rc:agent.update with deadline_secs 900, push_id p
+    S-->>A: each target: delivered, waits, push_id p
+    Note over A: the row reads sent, no answer yet, until a word names p
     D->>D: probe the feed: version v
     loop every 60 s, while live work and before the deadline
         D->>D: gate_now
-        D->>S: rc:agent.update_wait: what it waits for, until when, v
+        D->>S: the next beat's caps, update_wait: p, what it waits for, until when, v
     end
     Note over D: the deadline, a session still live
     D->>D: download and verify v
@@ -368,10 +474,10 @@ sequenceDiagram
 
 | Change | From → to | An older reader | Gate |
 |---|---|---|---|
-| `deadline_secs` on `rc:agent.update` | server → device | ignores it and installs at once (`signaling.rs:2336-2338`) | none needed: the result's `waits` is true only for `update-wait` |
+| `deadline_secs` and `push_id` on `rc:agent.update` | server → device | ignores both and installs at once (`signaling.rs:2336-2338`) | none needed: the result's `waits` is true only for `update-wait`. A newer device behind an older server reads no number as 900 s (Decision 12) |
 | the verbs `update-wait`, `update-notice` | device → server, in the hello | ignored (`models.rs:1384-1393`) | none needed |
-| `rc:agent.update_wait` | device → server | ignored, logged at debug (`socket.rs:983-985`) | none needed |
-| `deadline_secs` on both push routes, `waits` on the result | dashboard → server | none: the dashboard ships with its server | — |
+| the report, a word `update_wait` on the caps | device → server, in the hello and the beat | its serde drops an unknown caps field, so its dashboard shows `delivered` alone | none needed: no new tag (Decision 15) |
+| `deadline_secs` on both push routes, `waits` and `push_id` on the result | dashboard → server | none: the dashboard ships with its server | — |
 | `rc:update-notice` | device → viewer, on the control channel | dropped | none needed |
 | the update end, `limit: "update"` | device → server → viewer | a viewer that predates P3 does not redial `agent_hangup` | sent only after the server announces it |
 | `continues` | viewer → server → device | an older server or device decides it as a new request | none needed: a prompt is the safe answer |
@@ -382,7 +488,10 @@ sequenceDiagram
 | Phase | Switch | Off means |
 |---|---|---|
 | P1 | `ROOMLERD_LIVE_WORK_PROOF=0` | no keepalives (both configs as today), every open SSH connection counts, and no tunnel flow counts |
-| P2 | `ROOMLERD_UPDATE_DEADLINE=0`; on the server, `rc.update_wait` (`ROOMLER__RC__UPDATE_WAIT`) | on the device: a push installs at once, and the cap forces over a move, both as today. On the server: every push goes out with `deadline_secs: 0`, and the dashboard offers no deadline |
+| P2a | on the server, `rc.update_wait` (`ROOMLER__RC__UPDATE_WAIT`) | every push goes out with `deadline_secs: 0`, and the dashboard offers no deadline. A device that waits then installs at once over cuttable work, and still waits out a wedge |
+| P2b | `ROOMLERD_UPDATE_DEADLINE=0` | on Windows and a Linux system install: a push installs at once, and the cap forces over a move, both as today, and the device advertises no `update-wait`, so the server reads `waits: false` |
+| P2b2 | `ROOMLERD_UPDATE_DEADLINE=0`, on the per-user daemon | the push wakes the root helper, and the watch restarts at idle or cuts at its 24 h ceiling, as today; no `update-wait` |
+| P2c | the same switch, read by the daemon and carried to the Mac's helper in `LiveWorkInfo` | the helper's rules as today; no `update-wait` on the Mac |
 | P3 | `ROOMLERD_UPDATE_NOTICE=0`; on the server, `rc.update_end` (`ROOMLER__RC__UPDATE_END`) | on the device: no notice and no update end, so the restart cuts as today. On the server: no announcement, so devices end their sessions as today |
 | P4 | `ROOMLERD_UPDATE_REJOIN=0`; on the server, `rc.update_rejoin` (`ROOMLER__RC__UPDATE_REJOIN`) | `continues` is ignored, so the rejoin is P3's redial, decided as a new request |
 | P5 | none | — |
@@ -410,9 +519,9 @@ plist.
 | A local user or a party tries to | They get |
 |---|---|
 | hold updates off with fake live work: a busy forward, an SSH connection kept answering | at most the path's budget, as today: seven defers then the force, or the push's deadline |
-| hold updates off by moving the network every few minutes | a wait for as long as it lasts, since a wedge is never forced (D6). The device's report names it, and the dashboard shows the device waiting |
+| hold updates off by moving the network every few minutes | a wait while the control path keeps moving, since a wedge is never forced. After a day of it, D6's backstop installs at the first look whose last control-path move is older than 120 s (Decision 13). A move off the control path holds nothing. The device's report names the wait, and the dashboard shows the device waiting |
 | hurry an update past someone's work | nothing new: only an admin's push sets a deadline, and the device clamps it |
-| write another device's report | nothing: the row takes it only from the connection that holds it (`socket.rs:709-735`) |
+| write another device's report | nothing: the report is a word on the device's own caps, which only that device's own socket sends (Decision 15) |
 | claim an update end for a session | nothing: the hub takes `update` from the agent only (`hub.rs:691-701`) |
 | skip consent with `continues` | nothing where the device asks: it skips a prompt only for a session its own record holds, for the same controller, inside D3's window |
 
@@ -421,7 +530,9 @@ plist.
 Each phase lands its cells seam first, as FR-151's P1 did. A first commit adds the types and the functions with
 today's behaviour: every open SSH connection counts, `tunnel_flows` is 0, a push takes the forced arm, no notice, no
 update end, and `continues` ignored. Every behaviour cell is shown RED there, and the behaviour commits turn them
-GREEN. The wire pins arrive with the types, and each kill-switch cell is green on the seam by design.
+GREEN. The wire pins arrive with the types, and each kill-switch cell is green on the seam by design. So is each
+guard, a cell that pins today's behaviour where a phase must keep it: W1, W10 and W6's first half pass on master by
+design, so the RED rule is not theirs.
 
 | # | Cell | Asserts |
 |---|---|---|
@@ -455,20 +566,31 @@ GREEN. The wire pins arrive with the types, and each kill-switch cell is green o
 | P1d-3 | `macos_supervisor::with_no_switch_read_the_worker_is_handed_the_forwarded_knobs_alone` (Linux, macOS and Windows CI) | a root that reads no switch, every host today, hands its worker exactly the forwarded session knobs it reads, in `WORKER_ENV_FORWARD`'s order, as before |
 | P1d-4 | `macos_supervisor::every_live_work_switch_the_root_reads_reaches_the_worker_once` (Linux, macOS and Windows CI) | each switch of `LIVE_WORK_SWITCHES` the root reads gives exactly one entry, after the forwarded knobs, so a switch P2–P4 add reaches the worker with no change to the cell |
 | P1d-5 | `macos_supervisor::no_live_work_switch_is_also_a_forwarded_knob` (Linux, macOS and Windows CI) | no suffix is on both `LIVE_WORK_SWITCHES` and `WORKER_ENV_FORWARD`, so no switch is handed on twice |
-| W1 | `updater::a_push_with_nothing_live_installs_at_once` | `Busy::IDLE`: install, no notice |
+| W1 | `updater::a_push_with_nothing_live_installs_at_once` | `Busy::IDLE`: install, no notice. A guard: it passes on master by design |
 | W2 | `updater::a_push_waits_for_live_work_and_installs_when_it_ends` | a session: wait, a look in 60 s; the next look idle: install |
-| W3 | `updater::a_push_at_its_deadline_notices_then_installs` | a session at the deadline: the notice arm, then the install 60 s later, with the warning |
+| W3 | `updater::a_push_at_its_deadline_installs_with_the_warning` | a session at the deadline: the install, with the warning, and no notice before P3 (N1 puts the notice first) |
 | W4 | `updater::every_push_waits_out_a_wedge_now_included` | `deadline_secs` 0 beside a move, and a passed deadline beside an install in flight: wait |
 | W5 | `updater::a_later_push_replaces_the_pending_one` | its deadline and its pin |
-| W6 | `updater::a_push_leaves_the_periodic_budget_alone` | a push's looks leave `consecutive_defers` as it was; the cap installs first when it comes first |
-| W7 | `updater::the_cap_never_forces_over_a_wedge` | `decide_defer(0, true, 7)` defers; the cells at `updater.rs:8094-8118` change to say so |
+| W6 | `updater::a_push_leaves_the_periodic_budget_alone` | a push's looks leave `consecutive_defers` as it was (a guard: this half passes on master by design); the cap installs first when it comes first |
+| W7 | `updater::the_cap_never_forces_over_a_wedge` | `decide_defer(0, true, 7)` defers; the cells at `updater.rs:8094-8118` change to say so. At the cap a move rechecks in 120 s, with live work counted too |
 | W8 | `updater::a_push_in_the_cooldown_waits_it_out` | a marker 3 min old: wait, then the push runs |
 | W9 | `helper_gate::a_recorded_push_is_a_deadline` | a root ask 5 s old with 900 s and a person's session: an uncounted defer and a look in 60 s; at 900 s: forced, with the warning; beside the root half's move: a defer |
-| W10 | `helper_gate::an_ask_with_no_deadline_is_todays` | an older daemon's ask, and the person's click: forced, as today |
-| W11 | fleet `agent::a_push_carries_its_deadline_and_says_who_waits` | the default 900, `0`, the clamp; `waits` true only for `update-wait` |
-| W12 | fleet `socket::the_update_wait_report_stays_until_the_next_hello` | written only for the connection that holds the row, cleared by a hello |
-| W13 | `remote_control`: `update_now_round_trips_its_deadline` | and today's shape still parses it |
-| W14 | UI: the bulk result lists each target's wait | `AgentsSection` |
+| W10 | `helper_gate::an_ask_with_no_deadline_is_todays` | an older daemon's ask, and the person's click: forced, as today. A guard: it passes on master by design |
+| W11 | fleet `agent::a_push_carries_its_deadline_and_says_who_waits` | the default 900, `0`, the clamp; `waits` true only for `update-wait`; each push's own `push_id`, on the frame and on its target's result |
+| W12 | fleet `socket::the_update_wait_word_reaches_the_row_from_the_caps` | a hello's and a beat's caps carry the word to the row, and the next caps replace it, as `last_install`'s do |
+| W13 | `remote_control`: `update_now_round_trips_its_deadline` | and its `push_id`; today's shape still parses it |
+| W14 | UI: the bulk result lists each target's wait | `AgentsSection`; a row reads "sent, no answer yet" until a word names its push |
+| W15 | `updater::a_push_reads_the_gate_again_after_its_download` | a session that starts during the download is waited for |
+| W16 | `caps::update_wait_is_advertised_only_where_the_daemon_installs_itself` | in P2b, Windows and a Linux system daemon yes; a Mac, a per-user Linux daemon under its helper, and the switch off, no. P2b2 and P2c each change their own path to yes |
+| W17 | `signaling::the_update_wait_word_rides_every_announcement` | the word is stamped at every announcement, as `update_mode` and `last_install` are, and only on the primary enrollment's caps |
+| W18 | `updater::a_push_deadline_runs_on_the_host_clock` | a host that slept past its deadline reads it as passed (C1's clock) |
+| W19 | `updater::a_push_the_device_drops_is_reported` | auto-update off: the word answers the push as dropped. A secondary org's socket: dropped and logged as today, and that row carries no word, since only the primary's does; its `update_mode` already has the server refuse the push (Decision 15) |
+| W20 | `helper_gate::a_waiting_helper_is_woken_again_while_a_push_waits` | a push that waits past the time the helper stays awake: the daemon wakes it again, by changing its wake file in place, as #4372's fix reads a wake |
+| W21 | `helper_gate::a_push_in_the_helpers_cooldown_waits_it_out` | a push inside the helper's install cooldown is waited out, not dropped |
+| K2a | fleet: `rc.update_wait` off | every push goes out with `deadline_secs: 0`, and the dashboard offers no deadline. Green on the seam by design |
+| K2b | `updater`: `ROOMLERD_UPDATE_DEADLINE=0` | a push takes today's forced arm, the cap forces over a move, and the device advertises no `update-wait`. Green on the seam by design |
+| K2c | `helper_gate`: the switch carried in `LiveWorkInfo` | a daemon that reads it off gives the helper today's rule, and so does an older daemon's answer |
+| L2 | `crates/localapi`: `LiveWorkInfo` with the push's deadline | an older answer parses with no deadline, and the new field round-trips; FR-147's child reply carries it, bounded as its other fields are |
 | N1 | `updater::every_cut_is_noticed_60_s_ahead` | the push's deadline, the cap and the replaced-binary ceiling: the notice, then the cut; a restart that cuts nothing: no notice |
 | N2 | `updater::work_that_ends_in_the_notice_installs_at_once` | the next look idle: install before the 60 s |
 | N3 | `updater::a_wedge_in_the_notice_withdraws_it` | `ends_in_ms: null`, then the wait |
@@ -500,8 +622,11 @@ The periodic check runs at a 1-hour interval, as #3429's AC7 read set it.
 | F1b | P1 | F1's control: an SSH session opened after the lift and kept live | — | `busy=1 SSH connection(s) … next_check_secs=3600`, and nothing installs over it |
 | F2 | P1 | #4469's cell, on a lab Mac: a live SSH session to the root half over the mesh; the control socket cut for 61 min or more; the network moved before the lift; no defer chain pending | the helper defers by the hour and counts it: `busy=1 SSH connection(s), the network moved in the last 10 min … consecutive_defers=1 next_check_secs=3600 cycle=due` | the defer for the move alone, `next_check_secs=120`, then the install after the window; with F1b's live session, the hour |
 | F3 | P1 | a forward through the guest that carries a TCP connection moving bytes every few seconds, at a periodic check | the install, no defer line, and the forwarded connection cut | `busy=1 tunnel flow(s) … next_check_secs=3600`, and the connection holds. The same forward idle for 2 min: the install |
-| F4 | P2 | a bulk push to two guests, one with a remote-control session open | both install at once. The busy one logs `forced update proceeding despite: 1 remote-control session(s)` and its session is cut; the result shows only `delivered` | the idle guest installs at once. The busy one's row reads waiting, for 1 remote-control session, until the deadline, and it installs within a minute of the session's end |
-| F5 | P2 | a push with "now" right after a network move on the guest | the install at once, beside the move | the row reads waiting for the move, and the install comes after its window |
+| F4 | P2b | a bulk push to two guests, one with a remote-control session open | both install at once. The busy one logs `forced update proceeding despite: 1 remote-control session(s)` and its session is cut; the result shows only `delivered` | the idle guest installs at once. The busy one's row reads waiting, for 1 remote-control session, until the deadline, and it installs within a minute of the session's end |
+| F5 | P2b | a push with "now" right after a network move on the guest | the install at once, beside the move | the row reads waiting for the move, and the install comes after its window |
+| F5b | P2b | D6's cell: a lab Linux guest with Docker, running a container that exits every 3 minutes; a push, then a periodic check | read first: whether the container interface's end logs a Major (`netstate: network changed` with `severity=Major`). If it does, the periodic check defers for it 120 s at a time, and installs only when the cap forces | a push and a periodic check both install, and the row never reads waiting for a move |
+| F4m | P2c | F4 on a lab Mac, read twice: with the session on the root half, then on the person's half | the helper installs at once over the session, and the session is cut | on each half, the row reads waiting, for that session, until the deadline, and the update installs within a minute of the session's end |
+| F5m | P2c | F5 on a lab Mac, with a session open on each half | the install at once, beside the move | the row reads waiting for the move; after its window the update installs over both sessions, with the warning |
 | F6 | P3 | F4 with the session held past a 5-minute deadline, beside an SSH session | no countdown; the session ends `agent_disconnect`; the SSH client is told nothing and waits on its carrier | the viewer counts down 60 s with the version; the session ends `agent_hangup` with `limit: update`, shown as an update; the SSH client prints the line, then `Received disconnect … 11:` with the reason |
 | F7 | P4 | F6 on a device whose consent mode is `prompt` | the viewer comes back as a new session about 12 s later, and the host is asked again | the viewer pauses and rejoins by itself, linked, with no prompt inside D3's window, and the host's surface says it reconnected |
 
@@ -519,19 +644,25 @@ candidate, and is logged under the same box; a failure there reopens it.
 
 ## Phases
 
-Ship order: P1 first, since it is #4469's fix and the input every other phase reads; then P2, P3, P4 and P5. Each
-phase ships behind its switch and is field-proven before the next one starts. The server's half of P2, P3 and P4 is
-served before the agent release that uses it, and P3's announcement only from the build that carries the viewer's
-rule.
+Ship order: P1 first, since it is #4469's fix and the input every other phase reads; then P2, in four pull requests
+(P2a, P2b, P2b2 and P2c), then P3, P4 and P5. Each phase ships behind its switch and is field-proven before the next
+one starts. The rule is read per platform, as ruled on 2026-12-01: P2a and P2b start on P1's Windows and Linux proof
+(AC2, AC4), and P2c waits for the Mac's F2 (AC3) and for #4372's last read. P2a changes no device's behaviour until a
+device advertises the verb. The server's half of P2, P3 and P4 is served before the agent release that uses it, and
+P3's announcement only from the build that carries the viewer's rule. No part of P2 rides agent 0.4.242: its first
+agent change rides 0.4.243 at the earliest.
 
 | Phase | What | Kill switch, or back-out | Status |
 |---|---|---|---|
 | P0 | this spec and its row in `docs/fr/README.md` | none | merged 2026-11-27 ([#4499](https://github.com/gjovanov/roomler-ai/pull/4499), `dc0f6d8c0`) |
 | P1 | proven liveness: the keepalives and the read stamp, the connections' registry and its window; the flows' stamps, the process-wide list and the SOCKS front's counting copy; `Busy.tunnel_flows`, `LiveWorkInfo.tunnel_flows` and the helper's mapping; S1–S4, T1–T3, B1, U1, H1, L1 | `ROOMLERD_LIVE_WORK_PROOF=0` | merged 2026-11-28 ([#4523](https://github.com/gjovanov/roomler-ai/pull/4523), `05c2e6fdf`), field-verified on 0.4.241 on Windows and Linux (F1, F1b, F3); the Mac's F2 open |
-| P1b | D4: #4457's hold retired or kept, once F1 is GREEN on Windows and Linux | the hold's own code, kept until then | — |
+| P1b | D4: #4457's hold retired or kept, once F1 is GREEN on Windows and Linux | none: the hold's code is unchanged | done 2026-11-30: the hold kept (Decision 11, [the ruling](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7268438050)); its code unchanged, its two comments brought up to date with P1 |
 | P1c | the Windows service hands the live-work switch it reads to the worker it starts as the person, and starts it as before if that fails; P1c-1–P1c-11 | the old binary (no switch of its own) | merged 2026-11-29 ([#4588](https://github.com/gjovanov/roomler-ai/pull/4588), `edaf8a422`), field-verified on 0.4.241 (P1c's row) |
 | P1d | a one-row Mac's supervised worker, and a supervised two-row Mac's, is handed the FR-156 switches its root reads, from the one list P1c added; P1d-1–P1d-5 | the old binary (the worker reads the default) | merged 2026-11-29 ([#4646](https://github.com/gjovanov/roomler-ai/pull/4646), `62b051635`), not yet field-verified (F2, on the Mac) |
-| P2 | the push's deadline: the wire, the daemon's push arm, the wedge rule on every path and the cap, the Mac helper's deadline rule, the server's routes and the row's report, the dashboard; W1–W14 | `ROOMLERD_UPDATE_DEADLINE=0`; `rc.update_wait` | — |
+| P2a | first, the server: `deadline_secs` and `push_id` on `rc:agent.update` and on both push routes, which resolve the deadline (900 s by default, 7 h at most, 0 with the switch off); `waits` and the target's `push_id` on the result; the verb `update-wait`; the dashboard's deadline, each device's report from its caps, and "sent, no answer yet"; the two agent edits it needs to compile, which change nothing; W11–W14, K2a. It is served on prod before any agent release that carries P2b is published | `rc.update_wait` | — |
+| P2b | after P2a's merge, the daemon on Windows and on a Linux system install: the push's arm (one pending push, a look every 60 s, the gate read again after the download, the install at the deadline with the warning), the cooldown waited out, the wedge rule on every path and at the cap (a move rechecks in 120 s), D6's control-path move, its backstop at a day and the marker's install-only wedge, the report's word on the caps, and the verb on these two paths; W1–W8, W15–W19, K2b; F4, F5 and F5b. Its release is published only once P2a is served on prod | `ROOMLERD_UPDATE_DEADLINE=0` | — |
+| P2b2 | after P2b, the per-user Linux daemon under its root helper (D7): the pending push kept in-process and read by the replaced-binary watch, the root helper's cooldown waited out, an unsupervised daemon's report, the watch's bound and the deadline on P1's host clock, and the verb from this pull request; its own cells | `ROOMLERD_UPDATE_DEADLINE=0` | — |
+| P2c | once the Mac's F2 (AC3) and #4372's last read are done, the Mac helper's deadline rule: a recorded push is a deadline over both halves, never over the root half's move; the helper's cooldown waited out, and a waiting helper woken again; the deadline in `LiveWorkInfo` and in FR-147's child reply; the verb on the Mac; W9, W10, W20, W21, K2c, L2; F4m and F5m | the same switch, carried to the helper in `LiveWorkInfo` | — |
 | P3 | the notice and the update end: the arm, the viewer's countdown and its retry rule, the host's surfaces, SSH's line and disconnect with the Windows carry's frame, the Mac's verb, the hub's `update` limit and its announcement; N1–N8 | `ROOMLERD_UPDATE_NOTICE=0`; `rc.update_end` | — |
 | P4 | the rejoin: the viewer's pause and `continues`, the server's admission, the device's record and consent as D3 decides, the audit's link, the maximum length; R1–R4 | `ROOMLERD_UPDATE_REJOIN=0`; `rc.update_rejoin` | — |
 | P5 | the docs (AC12) | none | — |
@@ -556,14 +687,20 @@ rule.
 - [x] **AC4** (P1 field, tunnels): F3. A forward that carries bytes holds the update, and an idle one does not.
   Field-verified on 0.4.241: [the lab's GREEN](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7267788705);
   the install over the candidate is read at the next release (Lab cells).
-- [ ] **AC5** (#4457's hold): after AC2, D4 is decided and recorded here, and the hold is retired or kept by a pull
-  request of its own.
-- [ ] **AC6** (P2 unit cells, each RED on master first): W1–W10 cover the push's arm on the daemon and on the Mac
-  helper. With nothing live it installs at once; with live work it waits, and installs when the work ends; when the
-  deadline passes it installs, with the notice first; a wedge is waited out, even by "now".
-- [ ] **AC7** (P2 field): F4 and F5. In a bulk push to two lab guests, one with a session open, the idle guest installs
-  at once, the other waits and the admin sees it waiting, for each target, and it installs when its session ends. A
-  push with "now" waits out a network move.
+- [x] **AC5** (#4457's hold): after AC2, D4 is decided and recorded here, and the hold is retired or kept by a pull
+  request of its own. D4 ruled 2026-11-30: the hold is kept
+  ([the ruling](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7268438050)), recorded as Decision
+  11, and its two comments brought up to date with P1.
+- [ ] **AC6** (P2 unit cells, each RED on master first): W1–W10 and W15–W21 cover the push's arm on the daemon and on
+  the Mac helper. With nothing live it installs at once; with live work it waits, and installs when the work ends;
+  when the deadline passes it installs, with the warning (AC9 holds the notice); a wedge is waited out, even by
+  "now". "Each RED on master first" holds for the cells that change behaviour. The guards W1, W10 and W6's first
+  half pin today's behaviour and pass on master by design.
+- [ ] **AC7** (P2 field): F4 and F5, F5b on Linux, and F4m and F5m on the Mac. In a bulk push to two lab guests, one
+  with a session open, the idle guest installs at once, the other waits and the admin sees it waiting, for each
+  target, and it installs when its session ends. A push with "now" waits out a network move. On a Linux guest whose
+  containers come and go, a push and a periodic check both install, and the row never reads waiting for a move
+  (F5b). On a lab Mac the same holds with a session on the root half and with one on the person's (F4m, F5m).
 - [ ] **AC8** (P3 field): F6. With a session open past the deadline, the viewer shows the countdown, the session ends
   as an update and is recorded and shown so, and an SSH client prints the notice, then the reason.
 - [ ] **AC9** (P3 unit cells, each RED on master first): N1–N8, with the notice on every path that cuts, the
@@ -583,14 +720,16 @@ The operator's rulings of 2026-11-27, which bind this spec:
 1. **One busy model, proven live.** Every restart the daemon makes reads it, it counts only work it can prove is
    live, and the restart paths differ only in their budgets (#3429).
 2. **An admin's push is a deadline, not a trigger**: 15 minutes by default, and "now" is 0. A device with nothing live
-   installs at once; one with live work rechecks every minute (#3429, answer 1).
+   installs at once; one with live work rechecks every minute (#3429, answer 1). D2 set the longest deadline at 7 h on
+   2026-12-01 (Decision 12).
 3. **Every path waits out a state a restart could wedge, a push with "now" included** (#3429, answer 1). This refines
    the issue, whose design calls the periodic check "unchanged": at the cap the periodic check and the Mac helper force
    over a move today (`updater.rs:185-193`, `helper_gate.rs:270`), and after P2 they do not. D6 asks whether that wait
-   needs a ceiling.
+   needs a ceiling. D6 narrowed the move to the control path and gave the wait a backstop of a day on 2026-12-01
+   (Decision 13).
 4. **The device reports what it waits for and until when, and the bulk push shows it for each target.** The release
    lane's fleet push then needs no session check of its own (#3429, answer 1). The push is fire-and-forget today, so
-   this needs the report and a verb (P2).
+   this needs the report and a verb (P2). The report is a word on the device's caps (Decision 15).
 5. **A 60 s notice before any restart that cuts live work**, modelled on `rc:idle`: the viewer's countdown, the host's
    own surface, one stderr line for SSH, and the reason on the disconnect (#3429, answer 2).
 6. **The end is an update**, recorded and shown so, never as `agent_disconnect` (#3429, answer 2). It ships with the
@@ -602,7 +741,8 @@ The operator's rulings of 2026-11-27, which bind this spec:
    makes the count true on every OS at once, so the Mac helper reads a true SSH count with no change of its own. A
    tunnel flow is a new kind of work, which the helper does map (Design, "The Mac"). FR-151's ruling stands: the
    outage recheck on a Mac is an uncounted wake. #4469's lab cell is P1's Mac cell (F2), and #4469 closes with it.
-   #4457's hold stays until P1 is field-verified on Windows and Linux, and D4 then decides whether it retires.
+   #4457's hold stays until P1 is field-verified on Windows and Linux, and D4 then decides whether it retires. D4
+   kept it on 2026-11-30 (Decision 11).
 
 The operator's rulings on D1 and D5, of 2026-11-27
 ([#4491](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7219804519)):
@@ -616,15 +756,110 @@ P1's design note on D1, not part of the ruling: a liveness age counts the time t
 10. **D5: accepted.** The keepalives keep an idle SSH session whose client answers open past 600 s. The 600 s stays a
     reaper for a dead carrier, and there is no idle-limit setting.
 
+The ruling on D4, of 2026-11-30, on the operator's word of 2026-11-27 that D1 and D5 were ruled on
+([#4491](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7268438050); anchors at `faf64f139`):
+
+11. **D4: #4457's hold is kept**, against the proposal to retire it. P1 counts an SSH connection or a tunnel flow
+    until it has gone 90 s unheard (D1), so one that has ended still counts for up to 90 s after its end. A network
+    move can be what brings the control socket back: the outage recheck then comes seconds after the move, inside
+    those 90 s, and a session that the move ended still counts. Without the hold, that recheck defers by the hour and
+    counts the defer (`periodic_gate`, `agents/roomlerd/src/updater.rs:3816-3820`), #4407's hour in a narrower
+    window. With it (`cycle_arm`, `:3922-3926`), the next look comes once, 600 s later, and counts no defer
+    (`defers_after`, `:3874-3885`). By then the ended connection no longer counts and the move's window has passed,
+    so the update goes about 10 minutes after the recheck, as it would with no live work at all. The cost is
+    bounded: a session that is really live waits 10 minutes more for its hour, and the hold runs no check, so it
+    never installs over live work. P1 proves liveness for SSH connections and tunnel flows only. The other work the
+    gate counts (a remote-control session, a transfer, a Fleet RPC run, a recording) is counted by its own state,
+    and the hold also covers a move that ended one of those. The hold's code is unchanged. Its comment
+    (`OUTAGE_RECHECK_HOLD`, `:3832-3843`) now says why it stays after P1, and that its old reasoning still holds
+    with P1's proof off (`ROOMLERD_LIVE_WORK_PROOF=0`). So does the comment on the hold's condition (`:3916-3921`).
+
+The rulings on D2, D6 and D7, of 2026-12-01, with the report's shape from P2's plan, on the operator's word of
+2026-11-27 that D1, D4 and D5 were ruled on
+([#4491](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7306118951); anchors at `dcbfe139e`):
+
+12. **D2: a push's deadline is 900 s by default, and 7 h at most.** The route resolves the deadline and always sends a
+    number: 900 s when the request names none, at most 7 h, and 0 when `rc.update_wait` is off. The device clamps it
+    again. A frame with no number comes only from a server older than P2a, or one rolled back to it, and the device
+    reads it as 900 s. That protects live work an older dashboard does not know about. The cost: behind such a
+    server, a push the dashboard calls immediate waits up to 15 minutes on a busy device, and nobody sees why. It
+    never cuts work early, and it is bounded. 7 h is the periodic budget: `MAX_CONSECUTIVE_DEFERS`, 7
+    (`agents/roomlerd/src/updater.rs:84`), times `TRANSFER_DEFER_RECHECK`, 1 h (`:77`). Whichever budget ends first
+    installs, so a longer deadline would buy nothing. Weighed and accepted:
+    - A release's push names no deadline, so it waits up to 15 minutes on each busy device. The check after a roll
+      reads each row's report for that long, not the version alone, and the release notes of the agent that carries
+      P2b say so.
+    - Until P3, the deadline delays the cut but does not announce it: the install at the deadline carries today's
+      warning alone.
+    - An SSH connection or a tunnel flow still counts for up to 90 s after it ends (D1), so the install comes
+      90-150 s after its end. A remote-control session is counted by its own state.
+    - The deadline runs on P1's host clock, which counts sleep (W18). A laptop that slept past its deadline reads it
+      as passed.
+
+13. **D6: the update gate waits out a move of the control path only, with a backstop at a day**, against the
+    proposal of no ceiling. The wedge is `Busy::unforceable()` (`agents/roomlerd/src/busy.rs:81-83`): a move in the
+    last 600 s (`NET_TRANSITION_WINDOW`, `agents/roomlerd/src/updater.rs:92`, read by `net_transition_recent`,
+    `updater.rs:213`), or an install marker younger than 600 s. A move is netstate's Major: the default route
+    moving, or any address lost on any interface (`crates/tunnel-core/src/overlay/netstate.rs:283`), a link-local
+    IPv6 address too, since the sample skips only loopback (`netstate.rs:665-667`). Some hosts move their own
+    network all day: a Docker host or CI runner, where a stopped container or a torn-down compose network takes its
+    host-side interface with it; a cluster node, where pods come and go; a Windows host whose WSL or Hyper-V adapter
+    comes and goes. If such an interface goes at least every 10 minutes, the host reads a move all the time. Today
+    the cap forces over a move after seven 120 s defers, about 14 minutes (`NET_DEFER_RECHECK`, `updater.rs:98`).
+    P2 rules that nothing forces over a wedge, so without a ceiling those hosts would never update again, by push or
+    by timer, and nothing would say so. The ruling, whose field cell is F5b:
+    - **The control path.** The update gate waits out a move of the control path only: the far-destination lookup
+      moved (`default_route`, `netstate.rs:858`; a route lookup, not a scan of `/0`, so it sees through `/1`
+      captures and policy routing, `netstate.rs:128`), the uplink beneath an exit moved, or an address was lost on
+      the interface that either of them leaves by. Netstate keeps a second stamp for such a move, and
+      `net_transition_recent` reads it. Every other reader keeps today's Major, and a lagged read of netstate still
+      counts as a control-path move. The field case behind the rule, a corporate full-tunnel VPN that reroutes,
+      moves the lookup, so it still counts.
+    - **A backstop at a day.** After 24 h of wedge, the push and the cap install at the first look whose last
+      control-path move is older than 120 s. The install carries the warning (and P3's notice once P3 ships), and
+      the report says so. 24 h matches the replaced-binary watch's `CEILING`
+      (`agents/roomlerd/src/replaced_binary.rs:48`).
+    - **The marker's wedge counts an install only.** If FR-153's marker change lands first, P2b reads only an
+      install's mark. If P2b lands first, FR-153's spec updates its readers.
+
+14. **D7: the per-user Linux daemon, with five additions, in a pull request of its own, P2b2, after P2b.** The
+    proposal stands: the push's deadline bounds the replaced-binary watch, which cuts at the deadline and never over
+    a wedge. The code adds five things:
+    1. The per-user daemon keeps the pending push in-process, since the push arrives on its own socket. The watch
+       reads it: it restarts only when idle before the deadline, and cuts at the deadline.
+    2. The root helper waits out its 300 s cooldown instead of returning (`agents/roomlerd/src/updater.rs:4509-4515`).
+       Today a push in the 5 minutes after an install is lost while the dashboard reads `delivered`.
+    3. A daemon with no supervisor has no watch, so it reports "installed; it restarts when it is next started",
+       never "waiting".
+    4. The watch's bound and the deadline run on P1's host clock, not `Instant`, which stops during a suspend on
+       Linux.
+    5. The per-user daemon advertises `update-wait` only from P2b2.
+
+    P2b stays the system daemon on Windows and Linux, with its field cells on two guests. The per-user path has its
+    own install, its own watch and its own cells. The verb is advertised per install path, so the split leaves no
+    device claiming a wait it does not make. Weighed: on this path a push gets more eager. Today it waits for idle
+    for up to 24 h. Under D7 it cuts at 15 minutes by default, as Decision 12 sets for every path, and the dashboard
+    and the docs say so. Even "now" restarts no sooner than 120 s after the swap (`SETTLE`,
+    `agents/roomlerd/src/replaced_binary.rs:45`).
+
+15. **The report rides the caps as a word, not as a new message**, against the spec's `rc:agent.update_wait`. A
+    beat's caps replace the row's, so a word stamped at every announcement stays true across reconnects and
+    hand-overs, as `update_mode` and `last_install` already do (`agents/roomlerd/src/signaling.rs:8813`, `:8819`).
+    It needs no new tag and no re-recorded composition baseline. A secondary enrollment never acts on a push
+    (`agents/roomlerd/src/signaling.rs:6756-6775`). Its `update_mode` word is there so the server refuses that push
+    and says why, so only the primary's row carries the report. The dashboard reads "sent, no answer yet" until a
+    report for that push arrives, which also covers a control socket that reads green while the device is offline.
+    So the word names the push it answers, and the push frame carries an id the server gives each push, beside
+    `deadline_secs` (Design, "The report").
+
 ## Open decisions
+
+Ruled, and moved to Decisions: D1 (Decision 9), D2 (Decision 12), D4 (Decision 11), D5 (Decision 10), D6 (Decision 13)
+and D7 (Decision 14).
 
 | # | Question | Proposal |
 |---|---|---|
-| D2 | the push's deadline | 900 s by default. The longest an admin may choose is the periodic budget, 7 h |
 | D3 | consent on the rejoin | no prompt for the same controller within 2 minutes of the cut, and the host's surface says it reconnected |
-| D4 | #4457's hold, once F1 is GREEN | retire it. After P1 a connection counted at the recheck answered within the last 90 s, so the hold only delays a live session's hour by 10 minutes |
-| D6 | a ceiling on waiting out a wedge | none: a restart beside a move can lock a machine out. The device's report shows the wait, and the dashboard marks a device that has waited a day |
-| D7 | a per-user Linux daemon that a root helper updates, under a push's deadline | the deadline bounds the replaced-binary watch: it cuts at the deadline, with the notice, never over a wedge |
 | D8 | how the Mac helper asks the person's half to send the notice | a second verb of FR-147's child, beside `live_work` |
 | D9 | the same session id, or a linked new session | a linked new session. FR-138 keeps a row only while the device keeps its peer, and the same id would need a new peer inside a held row, with its slot, its consent and its audit |
 | D10 | should the Windows service hand on EVERY `ROOMLERD_*` value of its environment to the worker it starts as the person, the class the ICE bridge's note in `app.rs`'s `run_cmd` describes? | not taken in P1c, which hands on FR-156's switches only: it would change the behaviour of every knob an operator ever set that way on such a host, all of which have had no effect so far |
