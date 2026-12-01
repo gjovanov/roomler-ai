@@ -1106,7 +1106,7 @@ each stood behind the one before it.
 **Why a sleep closes in turn.** Before a sleep the loop reports its goodbye as sent
 before it closes anything (`agents/roomlerd/src/signaling.rs:2733`), and that report is
 what the sleep was being held for (`say_goodbye`,
-`agents/roomlerd/src/sleep_notice.rs:262`). The closes come after it, so the suspend
+`agents/roomlerd/src/sleep_notice.rs:269`). The closes come after it, so the suspend
 can land inside one. Where the
 monotonic clock counts the sleep (Windows, #3530), such a close was past its ceiling
 (`PEER_CLOSE_CEILING`, 60 s, `agents/roomlerd/src/peer_close.rs:28`) when the computer

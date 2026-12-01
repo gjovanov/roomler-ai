@@ -2857,7 +2857,7 @@ inhibitor, up to its `InhibitDelayMaxSec` (5 s by default). So while a
 remote-control session is live, the daemon holds one. On the signal it tells
 each live session's controller over that session's own control channel, then
 lets go. Each session registers its control channel as it starts
-(`sleep_notice.rs:99`); the watcher (`sleep_notice.rs:544`, the rule
+(`sleep_notice.rs:99`); the watcher (`sleep_notice.rs:562`, the rule
 `:149`) sends `peer.rs:5710`'s notice to all of them at once (`:93`):
 
 ```mermaid
