@@ -120,8 +120,8 @@ other pod) · cluster · stats · relay-region · remote-control · agent
   character, so the `input` event the soft keyboard types through never fires
   and a key's second owner is invisible. `softkbd.html` mounts the real
   `MobileKeyboard.vue` and a window-level capture listener running the real
-  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:15503`,
-  `:15593`), both recording what the host would get and WHO sent it.
+  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:15563`,
+  `:15653`), both recording what the host would get and WHO sent it.
   `softkbd.spec.ts` presses hardware keys (`page.keyboard.press`), types as the
   OS keyboard does (`insertText`: an `input` event and no keydown), composes
   through the IME (CDP `Input.imeSetComposition`), pastes, and asserts one
@@ -1047,7 +1047,7 @@ what it measured (`target_fps`, `width`, `height`, `codec`, `chroma`, `carrier`,
 - ⚠️ **A run's records are filed under the names it started with** (#4664). A run is one input
   channel, which opens only once its session was created. When it opens, the viewer reads the org
   the records go under (the page's, else the device's), the device and the session
-  (`startBench`, `ui/src/composables/useRemoteControl.ts:7671`). Every end clears one of them
+  (`startBench`, `ui/src/composables/useRemoteControl.ts:7723`). Every end clears one of them
   before `teardown()` stops the bench: Disconnect, a failure and a final `rc:terminate` or
   `rc:ended` drop the device, the ladder drops the session id, and a view that unmounts on its
   way off the org's routes no longer has the org in its URL. Read at the flush, a run's last batch
