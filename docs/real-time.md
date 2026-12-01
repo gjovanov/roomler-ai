@@ -1952,6 +1952,17 @@ with nothing written to it, the newest stays, and a hello on it registers. The f
 upgrade in front of its database write (`rc.token_exp_stamp_pause`, which no deployment
 sets): the oldest is dropped, and its place given back, while that write is still out.
 
+Two more hold what the budget at `act` does beside FR-22's hand-over, with the real daemon
+in the same process (`crates/tests/src/agent_handover_tests.rs`). Until its hello a
+replacement is one more waiting socket of its device.
+`under_the_socket_budget_at_act_a_hand_over_ends_no_socket`: the replacement and the socket
+at work are under a device's number, no socket ends, and the hand-over's record reads as it
+does with the budget at its default.
+`under_the_socket_budget_at_act_a_hand_over_past_the_number_ends_the_oldest_attempt`: with
+as many attempts as the number already waiting, the replacement is one over it. The oldest
+attempt is dropped with nothing written to it, the others still wait, and the daemon takes
+its replacement with no dial of its own.
+
 Nine more go through a person's real upgrade (FR-162 P2).
 `a_persons_sockets_are_counted_by_their_pages_seats` and
 `with_no_number_a_persons_seats_are_counted_at_act_and_none_ends` hold what a pod does
