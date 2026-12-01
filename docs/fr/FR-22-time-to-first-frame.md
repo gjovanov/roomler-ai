@@ -11,8 +11,9 @@ for) is DECIDED the same day: it gets built, in phases, shadow first (§ Part 5)
 P5-0, is built, unit-locked and read on a host (a connection's end no longer waits for its
 tunnel peers' closes: the next dial comes 1.0 s after the end on 0.4.241, where 0.4.240 took
 6.0 s; lab, 2026-11-29). The hand-over, P5b, is built and unit-locked
-(2026-11-29) and no host has run it: its read on the corporate-laptop class is owed, and
-the FR stays open for it. Part 6, the path wake (after a dial with no HTTP answer, the control
+(2026-11-29) and no host has run it: by the operator's ruling of 2026-12-01 (option (a)) it is
+judged by a lab read with the released `0.4.242` and by P5a's 7-day read, both owed, and
+the FR stays open for them. Part 6, the path wake (after a dial with no HTTP answer, the control
 socket's reconnect wait ends once another socket of the daemon has reached the server), is on
 master since 2026-12-01 (#4752, `9a253a47b`) and rides agent `0.4.243`: no host has run it,
 and its read on the same class is owed too.** Tracking issue: `FR-22` (#819). Reader-facing doc:
@@ -267,12 +268,20 @@ leaves a warning with no ending.
       change on a device in four orgs is four hand-overs). The read is
       `scripts/handover-shadow-read.cjs` (`docs/production-mongo-reads.md` §9), which also says
       what it takes a host class to be and where a record's own limits leave the bar weak.
-- [ ] **Part 5, the hand-over (P5b).** RED first, on a corporate laptop whose default route moves,
-      with the key at `shadow`: the after-drop reconnect's `session_created → ready` from the
-      part-4 records (`hidden:false`) reads 11–16 s. Then, with the key at `act`, the same read is
-      **< 3 s**, a live session whose own connection survived the change is still live after it,
-      and over at least 20 MAJOR changes on that host, with a night's idle and a resume after
-      sleep among them, its wrong hand-overs never reach the hold.
+- [ ] **Part 5, the hand-over (P5b).** On a lab guest whose default route moves to a second path
+      that carries a new socket while the old one is silent, with the released agent against
+      production's server at `act`: RED first with the device's key at `shadow` (the control
+      socket's next hello comes about 21 s after the daemon saw the change), then GREEN with the
+      key at `act` over two moves and two returns: the replacement's hello comes **under 3 s**
+      after the daemon saw the change, each change's record reads a hand-over that acted and was
+      not wrong, and no hold starts. And the box above (P5a) is met at its 7-day read. What a
+      corporate laptop gains is Part 6's box to show. *(Re-worded 2026-12-01 on the operator's
+      ruling, option (a) of the open decision below. As first written the box wanted, on a
+      corporate laptop whose default route moves: the after-drop reconnect's
+      `session_created → ready` from the part-4 records (`hidden:false`) at 11–16 s with the key
+      at `shadow` and under 3 s at `act`, a live session that kept its own connection through the
+      change still live after it, and over at least 20 MAJOR changes on that host, with a night's
+      idle and a resume after sleep among them, wrong hand-overs that never reach the hold.)*
 - [x] **Part 5, docs.** `docs/remote-control.md` says how a control socket is replaced after a
       network change: the race, its diagram, the config key, the shadow record's fields and the
       hold, in house style with `file:line` anchors, and `docs/README.md`'s row names it.
@@ -319,8 +328,10 @@ leaves a warning with no ending.
   plane to a new socket on the agent's own decision. P5a's shadow records decide whether it is
   offered at all. Turning it on for a device beyond the lab and the canary class is the
   operator's word, and so is P5c's default.
-- **P5b's corporate-laptop criterion (operator), open since 2026-12-01.** As written it wants an
-  after-drop reconnect under 3 s at `act` on a corporate laptop whose default route moves. The
+- **P5b's corporate-laptop criterion: DECIDED 2026-12-01 by the operator, option (a).** The box
+  is re-worded to it, and P5a's records are still read at 7 days. The question as it stood: as
+  written the box wanted an after-drop reconnect under 3 s at `act` on a corporate laptop whose
+  default route moves. The
   six records of 2026-11-30 from that host class are all changes where no path to the server
   existed for 34 s or more: a replacement socket had nothing to connect to, and no hand-over
   helps there. The traces of 2026-10-06 that the criterion was written from are the other
@@ -331,8 +342,9 @@ leaves a warning with no ending.
   Part 6's criterion carry what a corporate laptop gains; (b) keep the criterion and wait for a
   record of that kind on such a host; (c) reword it to the changes where the replacement's dial
   was ready. Recommended: (a), with the records still read at 7 days.
-- **Part 6 (the operator's to hold).** Built on his standing word of 2026-11-29 to take on what
-  this FR needs to close. Two choices were taken by default and are his to change. It is on by
+- **Part 6: DECIDED 2026-12-01 by the operator, both defaults stand.** The question as it stood:
+  Part 6 was built on the operator's standing word of 2026-11-29 to take on what this FR needs to
+  close, and two choices were taken by default for the operator to change. It is on by
   default, with the key as the way back; the other choice is off until set on a device, as
   P5b's key is. And a device with no overlay, which has no relay socket, keeps today's ladder;
   the other choice needs a signal such a host does not have today, and is decided once a field
@@ -364,6 +376,7 @@ leaves a warning with no ending.
 | 2026-11-29 | released `0.4.241` beside `0.4.240`; two lab guests with a webrtc-dc tunnel between them | **P5-0 read on a host: the next dial follows the end by the ladder's own wait.** A control connection was ended while its one tunnel peer's close was held for 20 s. On 0.4.241 the next `connecting to signaling server` line came 1.003 s, 1.003 s, 1.004 s and 1.003 s after the end, and the hello on the new connection 1.05 s after it. The close ran on to its 5 s budget beside the new connection and ended in the background at 20 s. On 0.4.240 the same cell gave 6.004 s, 6.004 s and 6.003 s, and 1.003 s when the close was not held. The reads: [0.4.240](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7249833674), [0.4.241](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7261490802). It is a made case: the fleet's logs of the week before held none. The P5-0 criterion is ticked on it. |
 | 2026-12-01 | released `0.4.241` on the fleet, at `shadow`; production's records | **P5a's first read: 30 records, and the rule would have handed over in none.** `scripts/handover-shadow-read.cjs` over the 31 hours from 2026-11-29 17:00Z: 7 records from 3 devices on Sunday, and 23 from 11 devices on Monday, a working day. Every record is at `shadow`. The replacement's dial was ready in 16, failed on an I/O error in 13 and timed out in 1; over the ready dials it took p50 309 ms and p90 875 ms on Sunday, and p50 388 ms and p90 7,896 ms on Monday. The old socket answered in 18, and its connection ended while the record watched it in 12. Hand-overs 0, wrong 0 and holds 0, so both bars read `NO VERDICT` for every class (on Monday: Windows 8 devices, macOS 2, Linux 1). The criterion wants 20 such changes in a class. The read is taken again on 2026-12-06, and a class still short then is named as not read ([the read](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7296563023)). |
 | 2026-12-01 | released `0.4.241` at `shadow`; three corporate laptops' own daemon logs, read through device exec (no database read) | **The single dial stays, and the wait that can go is the ladder's at the path's return.** Three events on 2026-11-30 left 6 shadow records: at midday a default route that moved to a VPN adapter on one laptop, in the evening a loss of the network on all three, and one more change on one of them an hour later. The replacement's dial failed in all 6: host unreachable in 3, a TLS handshake cut short in 1 (after 313 ms), a timeout at the full 10 s in 1, permission denied in 1. The old socket answered in 1 (420 ms) and ended on a read error in 5 (7.8 to 19.3 s after the change). From the change to the last dial that failed and to the first that connected, there was no path to the server for 61 to 67 s (the route move), for 98 to 110 s, 139 to 155 s and 250 to 266 s (the evening, one figure a laptop) and for 34 to 50 s (the late change). So a second dial inside the rule's 10 s connects in none, and the rule would have handed over in none. Three of the five returns can be timed against the daemon's relay socket to the same server. The control socket's hello came 16.6 s after it at the route move (no network change at the return, the loop on its 32 s step), 26.1 s and 31.0 s after it on a laptop with two control loops (the return was a Minor change and a demoted MAJOR, both loops on their 60 s step), and 1.5 s ahead of it where a MAJOR change 31 s earlier had restarted the ladder. § Part 6 is built from this ([the note](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7305805173)). |
+| 2026-12-01 | released `0.4.241` at `shadow`; production's records | **Monday's 23 records, by what both sockets did: in 11 of the 14 dials that did not connect, the path was gone for both sockets.** These are the same records as P5a's first read, grouped by the replacement's dial and the old socket's end at once. Of the 9 ready dials, 8 were beside an old socket that answered (in 0 to 444 ms). The ninth was ready at 7.9 s, later than the 5 s the rule can act on, and its old socket ended at the probe's 20 s limit. Of the 14 dials that did not connect (the network unreachable 4, the host unreachable 6, permission denied 1, a TLS handshake cut short 1, a timeout at the full 10 s 2), 3 were beside an old socket that answered (0.4 to 3.4 s). The other 11 were beside one whose connection ended: on a read error 1.3 to 19.3 s after the change in 8, at the probe's 20 s limit in 3. Five of those 11 are the laptops' of the row above, with no path for 34 s or more. Sunday's 7 records are all a ready dial (0.3 to 0.9 s) beside an old socket that answered. So no record is a change where the rule would have handed over, and both bars still read `NO VERDICT` ([the read](https://github.com/gjovanov/roomler-ai/issues/819#issuecomment-7324907952)). |
 
 ## Field-verification — 2026-10-06 (prod `0.4.116`) — the stall traced end to end
 
