@@ -31,9 +31,7 @@
 //! R4b does not change, and `publish` hands back only the frames the pump never
 //! took.
 
-// FR-135 R4b's seam: the stage's types, its plumbing in the pump and its
-// cells, with no behaviour. The next commit gives the bodies.
-#![allow(dead_code, unused_imports)]
+#![cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 
 use std::future::Future;
 use std::pin::Pin;
@@ -130,8 +128,16 @@ impl FrameCadence {
     /// Whether a frame that came at `now` is admitted: the first frame at or
     /// after the tick is, and moves the grid on by one interval.
     pub fn admit(&mut self, now: Instant) -> bool {
-        let _ = now;
-        false
+        let Some(tick) = self.next else {
+            self.next = Some(now + self.interval);
+            return true;
+        };
+        if now < tick {
+            return false;
+        }
+        let i = self.interval;
+        self.next = Some(if now < tick + i * 2 { tick + i } else { now });
+        true
     }
 }
 
@@ -175,8 +181,15 @@ impl<T> LatestSlot<T> {
     /// the same hold of the lock, so no reader takes the new value without what
     /// the old one carried. Hands back what `fold` made of the old one.
     pub fn publish_with<R>(&self, mut value: T, fold: impl FnOnce(&mut T, T) -> R) -> Option<R> {
-        let _ = (&mut value, fold);
-        None
+        let replaced = {
+            let mut slot = lock(&self.value);
+            let replaced = slot.take().map(|old| fold(&mut value, old));
+            *slot = Some(value);
+            replaced
+        };
+        self.ready.notify_one();
+        self.wake.notify_one();
+        replaced
     }
 
     /// The value, if one is waiting.
@@ -186,14 +199,39 @@ impl<T> LatestSlot<T> {
 
     /// The value, waiting for one until `deadline`: the encode side's take.
     pub fn take_until(&self, deadline: Instant) -> Option<T> {
-        let _ = deadline;
-        None
+        let mut slot = lock(&self.value);
+        loop {
+            if let Some(value) = slot.take() {
+                return Some(value);
+            }
+            let now = Instant::now();
+            if self.closed.load(Ordering::Acquire) || now >= deadline {
+                return None;
+            }
+            slot = match self.ready.wait_timeout(slot, deadline - now) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
     }
 
     /// [`Self::take_until`] for a reader on the runtime.
     pub async fn take_until_async(&self, deadline: Instant) -> Option<T> {
-        let _ = deadline;
-        None
+        loop {
+            let woken = self.wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if let Some(value) = self.try_take() {
+                return Some(value);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            let until = tokio::time::Instant::from_std(deadline);
+            if tokio::time::timeout_at(until, woken).await.is_err() {
+                return self.try_take();
+            }
+        }
     }
 
     /// No value will come again: every reader stops waiting.
@@ -239,17 +277,29 @@ impl Staged {
     /// is judged on the stage), as the pump's area leg judges it: on the frame
     /// as captured, before any downscale.
     pub fn new(frame: Frame, captured_at: Instant) -> Self {
+        let area_pm = frame
+            .damage
+            .area_permille(frame.width as u64 * frame.height as u64);
         Self {
             frame,
             captured_at,
-            motion: Vec::new(),
+            motion: vec![Motion {
+                at: captured_at,
+                area_pm,
+            }],
         }
     }
 
     /// Take on what `older`, a frame the pump never took, stood for: its damage
     /// into this frame's, and its motion before this frame's own.
     pub fn absorb(&mut self, older: &mut Staged) {
-        let _ = older;
+        self.frame.damage = union_damage(&older.frame, &self.frame);
+        let mut motion = std::mem::take(&mut older.motion);
+        motion.append(&mut self.motion);
+        if motion.len() > MAX_MOTION {
+            motion.drain(..motion.len() - MAX_MOTION);
+        }
+        self.motion = motion;
     }
 }
 
@@ -257,8 +307,21 @@ impl Staged {
 /// `older` is never encoded: both frames' rects. Unknown when either is, or
 /// when the two differ in size (an encoder rebuilds at a size change anyway).
 pub fn union_damage(older: &Frame, newer: &Frame) -> Damage {
-    let _ = (older, newer);
-    Damage::Unknown
+    if (older.width, older.height) != (newer.width, newer.height) {
+        return Damage::Unknown;
+    }
+    match (&older.damage, &newer.damage) {
+        (Damage::Tracked(a), Damage::Tracked(b)) => {
+            let mut rects = Vec::with_capacity(a.len() + b.len());
+            rects.extend_from_slice(a);
+            rects.extend_from_slice(b);
+            if rects.len() > MAX_RECTS {
+                rects = vec![bounding_box(&rects)];
+            }
+            Damage::Tracked(rects)
+        }
+        _ => Damage::Unknown,
+    }
 }
 
 fn bounding_box(rects: &[DirtyRect]) -> DirtyRect {
@@ -285,8 +348,18 @@ pub fn replay_motion(
     motion: &[Motion],
     mut on_flip: impl FnMut(RefineFlip, u32),
 ) -> bool {
-    let _ = (refine, motion, &mut on_flip);
-    false
+    let mut significant = false;
+    for m in motion {
+        if let Some(area_pm) = m.area_pm
+            && refine.area_major(area_pm)
+        {
+            significant = true;
+            if let Some(flip) = refine.note_real_frame_area(m.at, area_pm) {
+                on_flip(flip, area_pm);
+            }
+        }
+    }
+    significant
 }
 
 /// What one ask of the capture came back with (§6.2). The pump read all but
@@ -344,10 +417,18 @@ pub fn classify(
     waits_for: Option<WaitFor>,
     no_frame_for: Option<Duration>,
 ) -> CaptureEvent {
-    let _ = (took, waits_for, no_frame_for);
     match got {
         Ok(Some(frame)) => CaptureEvent::Frame(frame),
-        Ok(None) => CaptureEvent::Idle(IdleWhy::Unchanged),
+        Ok(None) => CaptureEvent::Waiting(if let Some(why) = waits_for {
+            WaitWhy::Parked(why)
+        } else if no_frame_for.is_some_and(|d| d >= FIRST_FRAME_WITHIN) {
+            WaitWhy::NoFirstFrame
+        } else if took < super::pace::EMPTY_FLOOR {
+            WaitWhy::AtOnce
+        } else {
+            return CaptureEvent::Idle(IdleWhy::Unchanged);
+        }),
+        Err(e) if super::stopped_at_screen(&e) => CaptureEvent::Stopped(StopWhy::AtScreen(e)),
         Err(e) => CaptureEvent::Lost(e),
     }
 }
@@ -647,8 +728,69 @@ pub fn start(
     opener: Opener,
     ladder: Ladder,
 ) -> (Box<dyn ScreenCapture>, Option<Stage>) {
-    let _ = (fps, label, opener, ladder);
-    (capturer, None)
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return (capturer, None);
+    };
+    let shared = Arc::new(Shared {
+        slot: LatestSlot::new(),
+        stop: CancellationToken::new(),
+        commands: Mutex::new(Commands::default()),
+        commanded: tokio::sync::Notify::new(),
+        facts: Mutex::new(Facts::of(&*capturer)),
+        stopped: Mutex::new(None),
+        took: Mutex::new(None),
+        rungs: AtomicU32::new(0),
+        ended: Mutex::new(false),
+        ended_cv: Condvar::new(),
+    });
+    let backend = capturer.backend();
+    // Handed over once the thread runs, so a spawn that fails gives it back.
+    let handoff = Arc::new(Mutex::new(Some(capturer)));
+    let spawned = {
+        let (shared, handoff, label) = (shared.clone(), handoff.clone(), label.to_string());
+        std::thread::Builder::new()
+            .name(format!("rc-cap-{label}"))
+            .spawn(move || {
+                let _end = EndGuard(shared.clone());
+                let Some(capturer) = lock(&handoff).take() else {
+                    return;
+                };
+                let stage = Run {
+                    shared,
+                    opener,
+                    ladder,
+                    cadence: FrameCadence::new(fps),
+                    fps,
+                    fps_asked: false,
+                    cap: None,
+                    label,
+                };
+                runtime.block_on(stage.run(capturer));
+            })
+    };
+    match spawned {
+        Ok(thread) => {
+            tracing::info!(
+                session = label,
+                backend,
+                fps,
+                "FR-135 R4b: this session's capture runs on a stage of its own"
+            );
+            let capture = StagedCapture {
+                shared: shared.clone(),
+                thread: Some(thread),
+                unavailable: None,
+            };
+            (Box::new(capture), Some(Stage { shared }))
+        }
+        Err(e) => {
+            tracing::warn!(%e, "FR-135 R4b: the capture stage did not start; the pump captures on its own clock");
+            let capturer = lock(&handoff)
+                .take()
+                .expect("a stage that never ran leaves its capture");
+            (capturer, None)
+        }
+    }
 }
 
 /// What the stage counts between its window lines.
@@ -680,7 +822,145 @@ struct Run {
 
 impl Run {
     async fn run(mut self, mut capturer: Box<dyn ScreenCapture>) {
-        let _ = (&mut self.cadence, &mut capturer);
+        let stop = self.shared.stop.clone();
+        let mut backoff = ReopenBackoff::new();
+        let mut opened_at = Instant::now();
+        let mut first_frame = false;
+        let mut told_no_frame = false;
+        let mut counts = Counts::default();
+        let mut line_at = Instant::now();
+        loop {
+            let commands = std::mem::take(&mut *lock(&self.shared.commands));
+            if let Some(fps) = commands.fps {
+                capturer.set_target_fps(fps);
+                self.cadence.set_fps(fps);
+                (self.fps, self.fps_asked) = (fps, true);
+            }
+            if let Some(cap) = commands.cap {
+                capturer.set_output_cap(cap);
+                self.cap = Some(cap);
+            }
+            if let Some(fps) = commands.reopen {
+                self.cadence.set_fps(fps);
+                self.fps = fps;
+                match self.reopen(capturer, "the transport flipped", None).await {
+                    Some(fresh) => capturer = fresh,
+                    None => return,
+                }
+                (opened_at, first_frame, told_no_frame) = (Instant::now(), false, false);
+            }
+
+            // The tick: the stage asks no sooner, so it reads back no frame the
+            // cadence would not admit.
+            if let Some(tick) = self.cadence.next_tick()
+                && tick > Instant::now()
+            {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return,
+                    _ = self.shared.commanded.notified() => continue,
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(tick)) => {}
+                }
+            }
+            if stop.is_cancelled() {
+                return;
+            }
+
+            let asked = Instant::now();
+            let got = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return,
+                got = capturer.next_frame() => got,
+            };
+            let took = asked.elapsed();
+            *lock(&self.shared.facts) = Facts::of(&*capturer);
+            counts.asks += 1;
+            counts.ask_us += took.as_micros() as u64;
+            let no_frame_for = (!first_frame).then(|| opened_at.elapsed());
+            match classify(got, took, capturer.waits_for(), no_frame_for) {
+                CaptureEvent::Frame(frame) => {
+                    first_frame = true;
+                    let now = Instant::now();
+                    if self.cadence.admit(now) {
+                        counts.frames += 1;
+                        let replaced = self.shared.slot.publish_with(
+                            Staged::new(frame, now),
+                            |new, mut old| {
+                                new.absorb(&mut old);
+                                old
+                            },
+                        );
+                        // Freed here, on the stage's thread, not the pump's.
+                        if let Some(old) = replaced {
+                            counts.replaced += 1;
+                            drop(old);
+                        }
+                    } else {
+                        counts.early += 1;
+                    }
+                }
+                CaptureEvent::Idle(IdleWhy::Unchanged) => counts.idle += 1,
+                CaptureEvent::Waiting(why) => {
+                    counts.waiting += 1;
+                    if why == WaitWhy::NoFirstFrame && !told_no_frame {
+                        told_no_frame = true;
+                        tracing::info!(
+                            session = self.label.as_str(),
+                            backend = capturer.backend(),
+                            "FR-135 R4b: the capture has produced no frame in the 2 s since it opened"
+                        );
+                    }
+                    let rest = super::pace::floor_remaining(took);
+                    if !rest.is_zero() {
+                        tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return,
+                            _ = tokio::time::sleep(rest) => {}
+                        }
+                    }
+                }
+                CaptureEvent::Lost(e) => {
+                    counts.lost += 1;
+                    tracing::warn!(
+                        session = self.label.as_str(),
+                        backend = capturer.backend(),
+                        %e,
+                        "FR-135 R4b: capture error — the stage reopens the capture"
+                    );
+                    match self
+                        .reopen(capturer, &e.to_string(), Some(&mut backoff))
+                        .await
+                    {
+                        Some(fresh) => capturer = fresh,
+                        None => return,
+                    }
+                    (opened_at, first_frame, told_no_frame) = (Instant::now(), false, false);
+                }
+                CaptureEvent::Stopped(why) => {
+                    *lock(&self.shared.stopped) = Some(why);
+                    return;
+                }
+            }
+
+            if line_at.elapsed() >= LINE_EVERY {
+                tracing::info!(
+                    session = self.label.as_str(),
+                    backend = capturer.backend(),
+                    fps = self.fps,
+                    asks = counts.asks,
+                    frames = counts.frames,
+                    replaced = counts.replaced,
+                    early = counts.early,
+                    idle = counts.idle,
+                    waiting = counts.waiting,
+                    lost = counts.lost,
+                    avg_ask_ms = counts.ask_us as f64 / counts.asks.max(1) as f64 / 1000.0,
+                    "FR-135 R4b: capture stage window"
+                );
+                counts = Counts::default();
+                line_at = Instant::now();
+            }
+        }
     }
 
     /// Release `old`, then open, then say so once (§6.2, #3272). `None` when
@@ -693,8 +973,71 @@ impl Run {
         why: &str,
         backoff: Option<&mut ReopenBackoff>,
     ) -> Option<Box<dyn ScreenCapture>> {
-        let _ = (&mut self.cadence, old, why, backoff);
-        None
+        let from = old.backend();
+        drop(old);
+        let stop = self.shared.stop.clone();
+        if let Some(backoff) = backoff {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return None,
+                _ = tokio::time::sleep(backoff.delay()) => {}
+            }
+        }
+        let open = (self.opener)(self.fps);
+        let mut fresh = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return None,
+            fresh = open => fresh,
+        };
+        if stop.is_cancelled() {
+            return None;
+        }
+        // A capture with no pixels: the open's own reason, or for a frameless
+        // capture that gives none (`NoopCapture::new`), one in its place. On
+        // the pump's clock either parked the pump for an hour (§2.4).
+        let no_capture = match fresh.unavailable() {
+            Some(reason) => Some(reason.clone()),
+            None if fresh.backend() == "none" => Some(CaptureUnavailable::new(
+                CaptureUnavailableCode::BackendError,
+                "the reopen found no capture",
+            )),
+            None => None,
+        };
+        if let Some(reason) = no_capture {
+            tracing::warn!(
+                session = self.label.as_str(),
+                from,
+                code = reason.code.wire(),
+                detail = reason.detail.as_str(),
+                "FR-135 R4b: the reopen found no capture — the stage stops"
+            );
+            self.shared.rungs.fetch_add(1, Ordering::Relaxed);
+            (self.ladder)(from, "none", &reason.detail);
+            *lock(&self.shared.stopped) = Some(StopWhy::Unavailable(reason));
+            return None;
+        }
+        // What the pump set on the old capture holds on the new one: its rate,
+        // and its output cap (peer:S27, on this path).
+        if self.fps_asked {
+            fresh.set_target_fps(self.fps);
+        }
+        if let Some(cap) = self.cap {
+            fresh.set_output_cap(cap);
+        }
+        let to = fresh.backend();
+        tracing::info!(
+            session = self.label.as_str(),
+            from,
+            to,
+            why,
+            "FR-135 R4b: the stage reopened the capture"
+        );
+        if to != from {
+            self.shared.rungs.fetch_add(1, Ordering::Relaxed);
+            (self.ladder)(from, to, why);
+        }
+        *lock(&self.shared.facts) = Facts::of(&*fresh);
+        Some(fresh)
     }
 }
 

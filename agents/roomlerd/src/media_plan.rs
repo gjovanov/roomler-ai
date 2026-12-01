@@ -300,11 +300,17 @@ impl Plan {
     /// FR-135 R4b (§6.9) — the capture moved from one backend to another, or
     /// to `none`.
     fn capture_step(&mut self, from: &'static str, to: &'static str, why: &str, at_ms: u64) {
-        let _ = (from, to, why, at_ms);
+        self.step(from, to, why, at_ms);
+        if let Some(capture) = self.capture.as_mut() {
+            capture.arm = to;
+        }
     }
 
     fn no_capture(&mut self, detail: &str) {
-        let _ = detail;
+        self.stopped = Some(Stopped {
+            why: "no_capture",
+            detail: bounded(detail),
+        });
     }
 }
 

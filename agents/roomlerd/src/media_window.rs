@@ -305,7 +305,7 @@ impl MediaWindow {
     /// FR-135 R4b — `n` capture rungs since the last call (`capture::stage`).
     #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
     pub fn on_capture_rungs(&mut self, n: u32) {
-        let _ = n;
+        self.capture_rungs = self.capture_rungs.saturating_add(n);
     }
 
     /// A key-flagged packet entered the channel's queue, `waited` after the

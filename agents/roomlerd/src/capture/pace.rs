@@ -881,7 +881,8 @@ mod tests {
             pump,
             &code,
             1,
-            "capture_wait = pace_capture, \"FFmpeg DC pump heartbeat (≈2s window)\"",
+            "capture_wait = pace_capture, capture_stage = stage.is_some(), \
+             \"FFmpeg DC pump heartbeat (≈2s window)\"",
         );
 
         for (pump, code) in [

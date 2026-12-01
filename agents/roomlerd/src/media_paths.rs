@@ -157,8 +157,12 @@ impl Rules {
     /// first of §7.1's three steps for a change to what an agent does. A device
     /// turns it on with `rc_media_canary=capture_wait`, and its flip is a
     /// release of its own (#3275).
+    ///
+    /// R4b's capture stage likewise (#4769), on the FFmpeg DataChannel pump.
+    /// It stands on the capture wait, so a device turns it on with
+    /// `rc_media_canary=capture_wait,capture_stage`.
     pub const THIS_BUILD: Rules = Rules {
-        built: Stats.bit() | MediaPlan.bit() | CaptureWait.bit(),
+        built: Stats.bit() | MediaPlan.bit() | CaptureWait.bit() | CaptureStage.bit(),
         new_by_default: Stats.bit() | MediaPlan.bit(),
     };
 }
@@ -556,8 +560,8 @@ mod tests {
 
     /// FR-135 R4a (#3275) — this build has `capture_wait`'s new code and runs
     /// the old by default. The device's canary key turns it on, a pushed legacy
-    /// entry sends the session back and wins, and nothing that stands on it has
-    /// code yet.
+    /// entry sends the session back and wins, and of what stands on it only
+    /// R4b's `capture_stage` has code yet (#4769).
     #[test]
     fn capture_wait_is_built_and_off_until_a_device_s_canary_asks() {
         assert!(CaptureWait.built());
@@ -572,7 +576,7 @@ mod tests {
         assert!(!s.is_new(CaptureWait));
         assert_eq!(s.refused_wire(), vec!["capture_wait:legacy"]);
 
-        for p in [CaptureStage, EncodeStage, HighRefresh] {
+        for p in [EncodeStage, HighRefresh] {
             assert!(!p.built(), "{p}");
         }
     }
@@ -608,8 +612,10 @@ mod tests {
 
     /// On a build where a path has new code but a path under it is still old
     /// by default, its canary entry is refused for that requirement, and a
-    /// default stands on its requirements: neither branch can fire in this
-    /// build, where no path with new code stands on another.
+    /// default stands on its requirements. In this build only the first can
+    /// fire, for `capture_stage` over `capture_wait`
+    /// (`capture_stage_is_built_and_off_until_a_device_s_canary_asks_with_the_wait`):
+    /// no path that is new by default stands on another.
     #[test]
     fn a_requirement_on_the_old_path_holds_a_canary_and_a_default_back() {
         let built_all = Rules {

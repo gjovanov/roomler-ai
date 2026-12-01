@@ -10543,13 +10543,18 @@ async fn media_pump_ffmpeg_dc(
                 viewer_painted = ?viewer.and_then(|v| v.report.painted),
                 viewer_decoder_hw = ?viewer.and_then(|v| v.report.decoder_hw),
                 // FR-148 P4b-6 6f: the frames the chain rule withheld, cumulative as
-                // `frames_dropped_backpressure` is; `capture_wait` stays last (`capture::pace`).
+                // `frames_dropped_backpressure` is; `capture_wait` and `capture_stage` stay last.
                 chain_withheld = kf_gate.chain_withheld(),
                 // FR-135 R4a (#3275), appended: whether this session waits in
                 // the capture (`capture_wait`) or sleeps here on an empty. With
                 // it, `frames_captured` + `frames_empty` is the asks a read
                 // compares between the two.
                 capture_wait = pace_capture,
+                // FR-135 R4b (#4769), appended: whether this session's capture
+                // runs on a stage (`capture_stage`). With it, `frames_captured`
+                // counts the frames the pump took, and the stage's own window
+                // line counts the captures.
+                capture_stage = stage.is_some(),
                 "FFmpeg DC pump heartbeat (≈2s window)"
             );
             delivery.heartbeat(&pc, session_id, &mut governor, seed_age); // FR-148 P0

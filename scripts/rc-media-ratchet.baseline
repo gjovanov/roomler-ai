@@ -7,4 +7,4 @@ agent_env_reads=182 # p4:DEADLINE-1: retires with FR-148 P5, when the deadline c
 viewer_knobs=32 # r0:CLOCK-1: retires after a week of field reads with the calibration on
 pump_lines_rtp=1312
 pump_lines_vp9_dc=1540 # p4b6:LAYER-1: retires with FR-148 P5, when the one controller owns the layering verdict, or L3 rejects layering and the verdict goes
-pump_lines_ffmpeg_dc=3910 # p4b6:CHAIN-1: retires with r4a:WAIT-1, at #3275's delete, when the sleeping arm and the switch's conditional go
+pump_lines_ffmpeg_dc=3995 # r4b:STAGE-1: retires with #4769's delete, after the stage's default flips and reads clean; p4b6:CHAIN-1 still retires with r4a:WAIT-1, at #3275's delete
