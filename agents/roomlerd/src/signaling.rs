@@ -6898,12 +6898,22 @@ async fn handle_server_msg(
         // actual check/download/install runs there (same gates as the
         // periodic path: 5-min install-storm cooldown; the live-work gate
         // is bypassed with a warn naming it: the operator asked NOW).
-        ServerMsg::UpdateNow { pin, .. } => {
+        ServerMsg::UpdateNow {
+            pin,
+            deadline_secs,
+            push_id,
+        } => {
+            // FR-156 P2b — the push as the updater keeps it: its deadline (900 s
+            // from a server older than P2a, Decision 12) and the id its report
+            // answers.
+            let push = crate::updater::Push::from_frame(pin, deadline_secs, push_id);
+            let pin = push.pin.clone();
             // Multi-org P1: the self-updater is machine-wide, so only the
             // PRIMARY enrollment may drive it — a secondary org's admin
             // must not force-update a binary shared with every other org.
             // The ignore is surfaced (log + LocalAPI OrgStatus counter)
-            // rather than silently swallowed.
+            // rather than silently swallowed. FR-156 P2b: its caps carry no
+            // report word, since only the primary's do (W19).
             if !ctx.is_primary {
                 let total = ctx
                     .updates_ignored
@@ -6918,8 +6928,14 @@ async fn handle_server_msg(
                 );
                 return Ok(());
             }
-            info!(?pin, "rc:agent.update — operator-triggered self-update");
-            if !crate::updater::request_update_now(pin) {
+            info!(
+                ?pin,
+                deadline_secs = push.deadline.as_secs(),
+                push_id = push.push_id.as_deref().unwrap_or("-"),
+                "rc:agent.update — operator-triggered self-update"
+            );
+            let taken = crate::updater::request_update_now(push.clone());
+            if !taken {
                 // Name the config key as well as the env var: the field case
                 // (#1689) was `auto_update = false` in config.toml, and an
                 // operator greps for the key they set.
@@ -6928,6 +6944,11 @@ async fn handle_server_msg(
                      (auto_update = false / ROOMLERD_AUTO_UPDATE=0), or 4 triggers \
                      are already queued"
                 );
+            }
+            // FR-156 P2b — a push the updater did not take is answered as
+            // dropped (W19).
+            if let Some(word) = crate::updater::arrival_report(ctx.is_primary, taken, &push) {
+                crate::updater::report(word);
             }
         }
 
@@ -8740,6 +8761,11 @@ struct Announced {
     /// promotion clearing a count is news on the next beat. Host-wide, so
     /// every org's connection says the same.
     crash_health: Option<roomler_ai_remote_control::models::CrashHealth>,
+    /// FR-156 P2b — the report's word for the push the updater answers
+    /// ([`crate::updater::update_wait_word`]), on the primary enrollment's
+    /// connection only: a secondary never acts on a push (Decision 15). A new
+    /// state is news on the next beat.
+    update_wait: Option<roomler_ai_remote_control::models::UpdateWaitWord>,
 }
 
 /// #3992 — what a connection's announcements are built from and that stays the
@@ -8827,6 +8853,11 @@ impl Announcer<'_> {
             }),
             last_install: health.last_install,
             crash_health: health.crash_health,
+            update_wait: if self.is_primary {
+                crate::updater::update_wait_word()
+            } else {
+                None
+            },
         }
     }
 
@@ -8956,6 +8987,13 @@ fn stub_caps(multi_org_tun: bool, is_primary: bool, words: &Announced) -> AgentC
     // re-announce REPLACES the stored caps, so a hello-only word would be gone
     // at the first login.
     caps.update_mode = Some(crate::updater::update_mode(is_primary).to_string());
+    // FR-156 P2b — `update-wait`, stamped beside `update_mode` and never in the
+    // memoized probe answer: it depends on auto-update, the enrollment, the
+    // switch and who installs, none of which the probe's answer knows (W16).
+    crate::updater::apply_update_wait_verb(
+        &mut caps.rpc,
+        crate::updater::advertises_update_wait(is_primary),
+    );
     // FR-67 P5 / #3332 — the last install's verdict and the crash ladder's
     // state, stamped here for the same reason: a beat's caps replace the row's,
     // so a word written only into the hello would be gone at the first beat
@@ -14566,6 +14604,48 @@ mod announce_tests {
             .beat(&mut hello.last, None)
             .expect("the promotion is news");
         assert_eq!(beat.crash_health.as_ref(), Some(&ok));
+        assert!(announcer.beat(&mut hello.last, None).is_none(), "once");
+    }
+
+    /// FR-156 W17 — the report's word for a push rides the hello and every
+    /// beat, as `update_mode` and `last_install` do, and only on the primary
+    /// enrollment's caps. A new state is news on the next beat, once.
+    #[test]
+    fn the_update_wait_word_rides_every_announcement() {
+        use roomler_ai_remote_control::models::UpdateWaitWord;
+        let _probe = crate::encode::caps::loop_fixture();
+        let waiting = UpdateWaitWord {
+            push_id: "65f0c2d4e1b3a79f00a1b2c3".into(),
+            state: UpdateWaitWord::WAITING.into(),
+            waits_for: vec!["1 remote-control session(s)".into()],
+            until_unix: Some(1_795_000_900),
+            version: Some("0.4.243".into()),
+        };
+        let _waits = crate::updater::word_here_for_test(Some(waiting.clone()));
+        let announcer = primary();
+        let mut hello = announcer.hello(None);
+        assert_eq!(hello.caps.update_wait.as_ref(), Some(&waiting), "the hello");
+        assert!(
+            announcer.beat(&mut hello.last, None).is_none(),
+            "no change, no caps"
+        );
+        let secondary = Announcer {
+            is_primary: false,
+            ..primary()
+        };
+        assert_eq!(secondary.hello(None).caps.update_wait, None, "a secondary");
+
+        let installing = UpdateWaitWord {
+            state: UpdateWaitWord::INSTALLING.into(),
+            waits_for: Vec::new(),
+            until_unix: None,
+            ..waiting
+        };
+        let _installs = crate::updater::word_here_for_test(Some(installing.clone()));
+        let beat = announcer
+            .beat(&mut hello.last, None)
+            .expect("a new state is news");
+        assert_eq!(beat.update_wait.as_ref(), Some(&installing));
         assert!(announcer.beat(&mut hello.last, None).is_none(), "once");
     }
 
