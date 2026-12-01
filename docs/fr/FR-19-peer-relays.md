@@ -94,7 +94,7 @@ head-of-line-blocking layer *below* the SCTP one FR-17 is about, on top of the 5
    (`crates/tunnel-core/src/overlay/netcheck.rs:207`). Marked as such because this spec's
    own §8 rule is that absence of measurement is never evidence of absence of capability.
 3. **A high UDP port is a real risk** on the corp-managed hosts, and the codebase already
-   says so: `crates/remote_control/src/signaling.rs:4154` — *"a corp egress that whitelists
+   says so: `crates/remote_control/src/signaling.rs:4173` — *"a corp egress that whitelists
    STUN:3478 still drops the ~10-13k relay band."*
 
 **NOT established — the port choice is a hypothesis, not a finding.** ⚠️ An earlier draft
@@ -200,13 +200,13 @@ two bound `addr:port`s selected by VNI.
 
 **This is the one change that can break the fleet silently. It ships first, alone, as P0.**
 
-`RelayStrategyWire` (`crates/remote_control/src/signaling.rs:3967`) documents itself as safe
+`RelayStrategyWire` (`crates/remote_control/src/signaling.rs:3986`) documents itself as safe
 to extend — *"an unknown/absent value ⇒ the client falls back to its local computation, so
-adding a variant later is forward-compatible"* (`:3951-3953`). **When this was written, the
+adding a variant later is forward-compatible"* (`:3970-3972`). **When this was written, the
 comment was wrong about the "unknown" half and the code did not implement it.** The enum is a
 plain `#[derive(Deserialize)]` with `#[serde(rename_all = "kebab-case")]` and **no
-`#[serde(other)]`** (`:3965-3966`), and the field had no custom decoder. `#[serde(default)]` on
-`NetmapPeer.relay_strategy` (`:4223`) handles a *missing* field, not an *unrecognised* one. An
+`#[serde(other)]`** (`:3984-3985`), and the field had no custom decoder. `#[serde(default)]` on
+`NetmapPeer.relay_strategy` (`:4242`) handles a *missing* field, not an *unrecognised* one. An
 unknown tag was a hard serde error failing the **entire enclosing `ServerMsg`**, and the
 agent's parse arm swallowed it at `debug!`.
 
@@ -229,12 +229,12 @@ Four requirements, all in P0:
 2. `#[serde(other)] Unknown` (or a `deserialize_with` mapping unknown → `None`), making the
    documented behaviour real. **This is a bug fix worth landing even if FR-19 never ships.**
    It landed in #811 as the `deserialize_with` form, `relay_strategy_lenient`
-   (`crates/remote_control/src/signaling.rs:4005`). Its doc says `#[serde(other)]` cannot
+   (`crates/remote_control/src/signaling.rs:4024`). Its doc says `#[serde(other)]` cannot
    express this, because serde permits it only on internally or adjacently tagged enums
-   (`:3998-3999`).
+   (`:4017-4018`).
 3. The variant stays a **unit variant**. The session is pushed **out-of-band** as its own
    `rc:overlay.relay_session` message keyed by node id. ⚠️ `RelayStrategyWire` derives
-   **`Copy`** (`crates/remote_control/src/signaling.rs:3965`); a `session` payload would break that derive and ripple through
+   **`Copy`** (`crates/remote_control/src/signaling.rs:3984`); a `session` payload would break that derive and ripple through
    `netmap.rs:94`, `relay_link.rs:1363-1386` and three by-value returns at
    `crates/modules/network/src/overlay.rs:2889/3003/3075` — and would also change the JSON from a string tag to a map.
 4. A test decoding `"org-relay"` against a **pre-FR-19 `NetmapPeer` shape**.
@@ -378,8 +378,8 @@ works, always measured, never assumed… chosen by a **server verdict over measu
 1. A node opts in locally (`relay_server_enabled`, `relay_server_port`) and advertises the
    capability verb `relay-server` through `models::RpcCap` — variant → `wire()` arm → `ALL`
    entry. ⚠️ Equality matching only: `relay` is a prefix of `relay-server`, the
-   `ssh`/`ssh-consent` trap. (`RpcCap::ALL` is `[RpcCap; 26]` at
-   `crates/remote_control/src/models.rs:1305`, `[RpcCap; 6]` when this was written, a
+   `ssh`/`ssh-consent` trap. (`RpcCap::ALL` is `[RpcCap; 27]` at
+   `crates/remote_control/src/models.rs:1334`, `[RpcCap; 6]` when this was written, a
    fixed-size array — the **compiler** forces the entry, not a test.)
 2. An admin approves the device — the offer is not the grant (§2, gate 3).
 3. The **server** mints the session and pushes it to both nodes plus the relay.
@@ -392,7 +392,7 @@ Verdict machinery to extend, verified against master:
 | Server verdict entry point | `crates/modules/network/src/overlay.rs:2889` `server_relay_verdict` |
 | …delegating to the pure decision | `crates/modules/network/src/overlay.rs:3094` `relay_verdict_core` |
 | Measured caps supersede presence | `crates/modules/network/src/overlay.rs:3039-3050` (in `verdict_from_nodes`, `:3022`) |
-| Wire verdict enum | `crates/remote_control/src/signaling.rs:3967` `RelayStrategyWire` |
+| Wire verdict enum | `crates/remote_control/src/signaling.rs:3986` `RelayStrategyWire` |
 | Client-side cascade consuming it | `crates/tunnel-core/src/overlay/relay_link.rs:1324` `relay_strategy` |
 
 ### 2. Gates — and an honest account of which are actually armed
@@ -430,7 +430,7 @@ is 24 bits, so two `u32`s differing above bit 23 would alias to one session.
 
 ⚠️ **Gate 2's default is not "deny" — it is "off, and permits everything."** The first draft
 claimed four default-deny gates; there are three. `OverlayAclMode` derives `#[default] Off`
-(`crates/remote_control/src/models.rs:4324`), documented as *"every node sees every peer…
+(`crates/remote_control/src/models.rs:4410`), documented as *"every node sees every peer…
 The default, so enabling the feature never breaks a live mesh"*; `Warn` *"ship[s] the
 permissive netmap"*; and `CLAUDE.md`'s own open-issues list records that **nothing has ever
 run under `enforce` in the field**. Tailscale's `cap/relay` is an *affirmative grant*; a
@@ -559,7 +559,7 @@ Three results, in order of consequence:
 3. **41641 is not a viable alternative**, so the high-port fallback is dead for this
    population.
 
-⚠️ **This narrows the codebase's own claim.** `crates/remote_control/src/signaling.rs:4155` says a corp egress
+⚠️ **This narrows the codebase's own claim.** `crates/remote_control/src/signaling.rs:4174` says a corp egress
 *"whitelists STUN:3478 still drops the ~10-13k relay band"*. Measured, CORPLAP-3 drops **11000
 and 41641** — it whitelists *only* 3478, so the constraint is "one allowed port", not "all
 but the relay band".
@@ -737,7 +737,7 @@ the count `stale_drops()` reads (`transport/derp.rs:461`) as `dropped_stale` whe
 
 ⚠️ A pair that is not on `relay:org` is not evidence of "no relay available": the node may
 never have measured, and an unmeasured capability is `None`, never `false` (`CapVectorWire`,
-`crates/remote_control/src/signaling.rs:3615-3619`).
+`crates/remote_control/src/signaling.rs:3634-3638`).
 ⚠️ `relay_server` must resolve from **the requesting tenant's own node row**. A multi-org
 device has N per-tenant rows with independently-set names; resolving from any other would
 leak tenant A's label for a shared device to tenant B, against `docs/multi-org.md:144-146`.
@@ -759,7 +759,7 @@ Verified against `origin/master`, 2026-08-28.
 | Mint + ACL gate + rate limit | `crates/modules/network/src/overlay.rs:1158` `handle_overlay_relay_request` (cross-tenant `:1170-1188`, ACL `:1190-1218`) — **P3c:** it now calls `crate::org_relay::maybe_mint` beside the TURN grant (`:1224`) |
 | **The mint itself (P3c)** | `crates/modules/network/src/org_relay.rs` — `maybe_mint` (gate 1 + idempotency + audit), `plan_mint` (gates 2–5, candidate ranking by probe reports), `revoke_where` + the four trigger wrappers, `reconcile_acl` (on every policy refan), `handle_relay_probe`; `OrgRelayState` holds sessions / per-relay VNI cursors / the Lamport clock / join extras / probes, pod-local |
 | Netmap shaping | `crates/modules/network/src/overlay.rs:3198` `shape_peer` |
-| Wire model | `crates/remote_control/src/signaling.rs:4094` `NetmapPeer`; `:3967` `RelayStrategyWire` |
+| Wire model | `crates/remote_control/src/signaling.rs:4113` `NetmapPeer`; `:3986` `RelayStrategyWire` |
 | Reachability report | new `rc:overlay.relay_probe`; **not** `CapVector` (`netcheck.rs:62`) |
 | Carrier health / demotion | `crates/tunnel-core/src/overlay/runtime/establish.rs:315` `sweep_carrier_health` |
 | Shape disjointness standard | `overlay/disco.rs:47-54`; `is_wg_shaped` `wg.rs:2903`; fix `payload_is_wg_or_disco` `remote_control/src/derp_frame.rs:39` |

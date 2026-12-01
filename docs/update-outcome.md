@@ -360,7 +360,7 @@ sequenceDiagram
     Note over UI: a marker beside presence, never instead of it
 ```
 
-**`last_install`** (`LastInstallWord`, `crates/remote_control/src/models.rs:2167`;
+**`last_install`** (`LastInstallWord`, `crates/remote_control/src/models.rs:2197`;
 the field, `:483`):
 
 | Field | What it says | From |
@@ -371,7 +371,7 @@ the field, `:483`):
 | `new_binary_version` | what the new binary answered, its last word (`0.4.240`) | the record's version probe |
 | `started_unix`, `finished_unix` | unix seconds | the record |
 
-**`crash_health`** (`CrashHealth`, `crates/remote_control/src/models.rs:2237`; the field, `:493`): `crashes`
+**`crash_health`** (`CrashHealth`, `crates/remote_control/src/models.rs:2267`; the field, `:493`): `crashes`
 inside the window (0 once the last crash is older), `window_secs` (600),
 `last_crash_unix` while there are crashes in the window, `accused_version` with
 `rollback_failed`, `last_known_good`. Its `state`, the first that holds
@@ -439,7 +439,7 @@ can name a person.
   heartbeat store the parsed caps (`update_hello`,
   `crates/services/src/dao/agent.rs:628`), and the
   device list serves them as stored (`caps_as_served`,
-  `crates/modules/fleet/src/agent.rs:2966`, which takes out `gui_worker`
+  `crates/modules/fleet/src/agent.rs:3064`, which takes out `gui_worker`
   alone). A word only reaches a row because `AgentCaps` declares it: the parse
   drops a key the struct does not know
   (`the_caps_keep_the_install_verdict_and_the_crash_health`).
