@@ -990,7 +990,7 @@ the viewer to the Mac's user-session roomlerd, a row a one-row Mac does not
 have. A two-row Mac's `-daemon` row keeps that sentence: there the person's
 own row serves the screen. Since #4566 the reason that daemon gives for
 declining the session's `files` channel names no row either
-(`FILES_ON_A_ONE_ROW_MAC`, `agents/roomlerd/src/peer.rs:13107`): "File transfer
+(`FILES_ON_A_ONE_ROW_MAC`, `agents/roomlerd/src/peer.rs:13136`): "File transfer
 on this Mac runs as the person signed in at its screen, in their screen worker,
 and none served this session. Reconnect once someone is signed in at the Mac."
 A two-row Mac keeps its own
@@ -1009,7 +1009,7 @@ after. The sentence:
 `capture::wayland_reason_tests::a_one_row_macs_no_display_hint_sends_the_viewer_to_no_row`
 (`agents/roomlerd/src/capture/mod.rs:4386`), and the files channel's:
 `peer::files_channel_tests::a_one_row_macs_declined_files_channel_names_no_row`
-(`agents/roomlerd/src/peer.rs:17732`).
+(`agents/roomlerd/src/peer.rs:17761`).
 
 ⚠️ **A sleeping macOS display streams nothing, and fails nothing either.** The
 stream opens, `capture: backend=scrap` logs, and then no frame ever arrives:
@@ -1334,7 +1334,7 @@ sequenceDiagram
     V-->>V: a snackbar once, and the reason<br/>on the audio control's title
 ```
 
-The pump ([`peer.rs:14650`](../agents/roomlerd/src/peer.rs#L14650)) sends it
+The pump ([`peer.rs:14679`](../agents/roomlerd/src/peer.rs#L14679)) sends it
 from every exit: a capture that does not open, an encoder that does not start,
 and a capture or encode that stops mid-session. The payload is built by
 [`peer.rs:5891`](../agents/roomlerd/src/peer.rs#L5891); the viewer parses it
@@ -4231,8 +4231,8 @@ sequenceDiagram
 
 | | |
 |---|---|
-| Decided by | the **agent**, the one party holding both halves: the codec its RTP track sends and the offer (`rtp_track_unanswerable`, `agents/roomlerd/src/peer.rs:14905`). A DataChannel transport is never refused: its track is a placeholder and takes VP8 instead (#2231, `rtp_track_codec`, `:14883`). An offer with no `m=video` is answered without the track |
-| Refused at | `rc:sdp.offer`, before the peer is built (`agents/roomlerd/src/signaling.rs:5954`). The warning names what the browser offered (`offered_video_codecs`, `peer.rs:14914`) |
+| Decided by | the **agent**, the one party holding both halves: the codec its RTP track sends and the offer (`rtp_track_unanswerable`, `agents/roomlerd/src/peer.rs:14934`). A DataChannel transport is never refused: its track is a placeholder and takes VP8 instead (#2231, `rtp_track_codec`, `:14912`). An offer with no `m=video` is answered without the track |
+| Refused at | `rc:sdp.offer`, before the peer is built (`agents/roomlerd/src/signaling.rs:5954`). The warning names what the browser offered (`offered_video_codecs`, `peer.rs:14943`) |
 | Wire | the existing `error` plus `limit: "no_common_codec"` (`LIMIT_NO_COMMON_CODEC`, `crates/remote_control/src/signaling.rs:135`). No new `EndReason`: an older server drops a frame that carries one it does not know (the FR-27 P10 lesson) |
 | Hub | names it only from the agent and only with `error` (`device_end_limit`, `crates/modules/fleet/src/hub.rs:732`), on both ends' `rc:terminate` and in the `session_ended` audit row |
 | Viewer | never retries it (`isRetryableTerminateReason`, `ui/src/composables/useRemoteControl.ts:353`) and says: *"This browser can't decode the video this device sends. Try Chrome, Edge or Safari, or turn on the OpenH264 plugin in Firefox's add-ons."* (`friendlyEndReason`, `:944`). An `rc:error` that arrives later for the same, already-ended session, from candidates still in flight, is ignored, so it cannot replace that sentence (`isFalloutOfEndedSession`, `:483`, #2326) |
@@ -5136,7 +5136,7 @@ and the worker keeps the peer (§11.16.1).
 | ⚠️ The consent prompt keeps the connection's own sender: `await_prompt_or_socket_end` reads its close to withdraw a prompt (#2416) | `agents/roomlerd/src/signaling.rs:417` |
 | The person at the device ends a kept session at once: it stops serving, says `rc:ended {reason}` on its control channel, closes after the grace, and its `rc:terminate` goes out on the current connection, or on the next one, after its hello. A pump with no encoder asks through the same channel, and a kept one's end is `no_video` too, never the person's `host_disconnect` (P2a-2, L10). The end is logged once, before it, as on every road (#4010) | `end_kept_by_device`, `agents/roomlerd/src/session_table.rs:1827`; `end_in_gap`, `agents/roomlerd/src/signaling.rs:9357`; `log_device_end`, `:9307`; `no_video`, `agents/roomlerd/src/session_table.rs:1465` |
 | The server's end of a session the table holds, attached or kept (a kick, the maximum length, a refused claim): control stops at once, `rc:ended {reason, limit}` goes on its control channel, and the peer closes after the grace, on a task of its own. Its viewer may not have rejoined since a resume, and to a viewer a bare close reads as a drop, which it redials: on an owner's or an auto-consent device that undid the kick. The viewer reads `rc:ended` as it reads `rc:terminate`, and the first of the two wins (§11.17). Off, or with no window open on this connection, the switch on included, the end closes the peer at once and says nothing, as before (P2a-2, C1; P4-0). A session kept under an earlier connection's window is no exception: with no window its claim is refused `agent_disconnect` at the hello, which its viewer redials after anyway. A GUI worker's delegated table always says it, since it holds only what the daemon offered `keepable` under its window | `close_terminated`, `agents/roomlerd/src/session_table.rs:1491`; its call in the `Terminate` arm, `agents/roomlerd/src/signaling.rs:6328`; `p4_0_a_kept_sessions_end_on_a_connection_with_no_window_closes_at_once`, `agents/roomlerd/src/session_table.rs:4750` |
-| A dead peer, `Failed` or `Closed`, is never kept and never resumed. Its state handler says `Terminate` once, on `Failed`, and the watchdog stops watching there, so one that died while its socket was dying told only that socket. A transient exit closes it and says its end, `error`, on the next connection; a claim answered after it died is refused the same way (P2a-2, M1) | `end_connection`, `agents/roomlerd/src/session_table.rs:1651`; `resume`, `:1588`; `AgentPeer::is_dead`, `agents/roomlerd/src/peer.rs:14443` |
+| A dead peer, `Failed` or `Closed`, is never kept and never resumed. Its state handler says `Terminate` once, on `Failed`, and the watchdog stops watching there, so one that died while its socket was dying told only that socket. A transient exit closes it and says its end, `error`, on the next connection; a claim answered after it died is refused the same way (P2a-2, M1) | `end_connection`, `agents/roomlerd/src/session_table.rs:1651`; `resume`, `:1588`; `AgentPeer::is_dead`, `agents/roomlerd/src/peer.rs:14472` |
 | A connection that ends before its server announced a window (the window comes after the hello) closes what it built, as before. What the last connection kept keeps its own deadline, and the next hello claims it (P2a-2, M3) | `end_connection`, `agents/roomlerd/src/session_table.rs:1651` |
 | What the server must hear is never lost to a full queue: an end at the device, a kept session's own end and reports, the answer to a claim the device can no longer honour, a request refused as busy. It waits, in order, for room on this connection's queue, and the loop's table arm sends it the moment there is room; with no connection, the next one's hello is followed by it. Nothing waits on it (P2a-2, L7) | `queue_end`, `agents/roomlerd/src/session_table.rs:1865`; `next_event`, `:1909` |
 | Kept sessions count against `rc_max_sessions`: a request that would put one beside a kept peer past it is refused as busy (`rc:terminate agent_hangup`), and the table never keeps more than the capacity | `full_beside_kept`, `agents/roomlerd/src/session_table.rs:1561` |
@@ -7526,10 +7526,10 @@ to-activate, so the browser never sees a bait-and-switch.
 
 ### 18.2 Data-channel handlers (0.1.31 → 0.1.33)
 
-- **Cursor DC** (0.1.31): agent pumps `cursor:pos` + `cursor:shape` at
-  ~30 Hz; browser paints the real OS cursor bitmap on an overlay
-  canvas. Synthetic initials-badge is the fallback when no shape has
-  been cached yet.
+- **Cursor DC** (0.1.31): agent polls the pointer every 8 ms and sends
+  `cursor:pos` + `cursor:shape` when they change (#4679, below); browser
+  paints the real OS cursor bitmap on an overlay canvas. Synthetic
+  initials-badge is the fallback when no shape has been cached yet.
   **Native OS cursor (current):** `cursor:shape` gained an optional
   `css` keyword — the agent matches the live `HCURSOR` against the
   stock `IDC_*` set and, for standard cursors (I-beam→`text`,
@@ -7549,7 +7549,7 @@ to-activate, so the browser never sees a bait-and-switch.
   (a bitmap of about 110×110 px or more: an enlarged accessibility
   pointer, a large application cursor, a high DPI) goes out with its
   bitmap scaled down, aspect kept, until the message fits
-  (`shape_message`, `agents/roomlerd/src/capture/cursor.rs:813`). `w`,
+  (`shape_message`, `agents/roomlerd/src/capture/cursor.rs:821`). `w`,
   `h`, `hx`, `hy` and `bgra` describe the scaled bitmap, the hotspot
   scaled with it and kept inside it, and `css` is kept, so the wire and
   the viewer are unchanged: the viewer draws such a pointer smaller than
@@ -7560,6 +7560,38 @@ to-activate, so the browser never sees a bait-and-switch.
   changes to it), and the pump goes on. Before the fix such a shape never
   arrived, silently: the viewer kept the previous pointer, even for a
   stock cursor, whose `css` only counts once its shape is cached.
+  **`cursor:pos` goes out when it changes (#4679):** the pump still
+  polls the pointer every 8 ms (`DEFAULT_POLL`,
+  `agents/roomlerd/src/capture/cursor.rs:45`), so a move leaves within
+  one poll, and a send gate decides what each poll sends (`PosGate`,
+  `agents/roomlerd/src/capture/cursor.rs:1015`). `cursor:shape` goes out
+  when the pointer changes to another image, before its position.
+  `cursor:pos` goes out when the viewer's copy would change: a new image
+  id, a new place in the encoded picture's pixels (compared after the
+  scale and the rounding, so a new encoded size moves a still pointer,
+  and two native places that round to one pixel send one message), or
+  the pointer showing again. `cursor:hide` goes out once when the
+  pointer goes, and is never repeated. While the pointer stays the same,
+  the shown `cursor:pos` goes out again once a second, counted from the
+  last `cursor:pos` sent, in the same bytes (`POS_RESTATE`,
+  `agents/roomlerd/src/capture/cursor.rs:972`, a constant with no knob);
+  a hidden pointer is not re-stated. The re-statement is for viewers from
+  before #4679, which place a drawn pointer from page sizes they read
+  only when a message comes: such a viewer puts it back in place within a
+  second of a window resize. Before, every poll that saw a pointer sent
+  its `cursor:pos`, moved or not: on a Linux X11 host with a still,
+  unattended desktop the channel carried about 125 messages a second,
+  more than the video. Nothing is lost between changes: the viewer opens
+  the channel reliable and ordered
+  (`ui/src/composables/useRemoteControl.ts:10799`) and keeps its copy of
+  the pointer until the session is torn down
+  (`ui/src/composables/useRemoteControl.ts:10299`). Each pump writes one
+  INFO line when it ends, `cursor poller: ended (#4679)`
+  (`agents/roomlerd/src/peer.rs:11857-11868`), with the session id,
+  `ran_ms`, `polls`, `pos_sent`, `pos_restated`, `shapes_sent`,
+  `shape_send_failed`, `hides_sent` and `why` (`session_end`,
+  `channel_gone` or `pos_send_failed`): the device's side of the
+  channel's rate.
 - **Clipboard DC** (0.1.32): thread-pinned `arboard::Clipboard` worker;
   JSON protocol `clipboard:read` / `clipboard:write` /
   `clipboard:content` / `clipboard:error` with `req_id` round-trip
@@ -7786,12 +7818,12 @@ to-activate, so the browser never sees a bait-and-switch.
   A folder whose path alone leaves a page no room is refused, named by its
   last part, shortened to fit if need be (`refusal`, `dir_pages.rs:148`).
   The listing's task sends the frames in order (`send_listing_frames`,
-  [`peer.rs:13813`](../agents/roomlerd/src/peer.rs#L13813)), each waiting
+  [`peer.rs:13842`](../agents/roomlerd/src/peer.rs#L13842)), each waiting
   while the channel holds more than the download pumps' 4 MiB high-water
   mark, and stops at the channel's end, the session's, or the first send
   that fails. A send that fails is a WARN, `files: answer not sent`, with
   the frame's kind, size, id and error, never an entry's name
-  (`send_files_frame`, `peer.rs:14266`); `files: dir listed` gains
+  (`send_files_frame`, `peer.rs:14295`); `files: dir listed` gains
   `capped`, `bytes` and `pages`. The viewer
   ([`remoteDirListing.ts`](../ui/src/composables/remoteDirListing.ts),
   moved out of `useRemoteControl.ts` by #4121) asks with `paged: true`,
@@ -7842,14 +7874,14 @@ to-activate, so the browser never sees a bait-and-switch.
   upload left open before the refused one, which a viewer's Cancel leaves
   open on the device. The end of an upload whose begin the channel refused
   gets no answer either (`refused_at_begin`, `files.rs:3264`, asked in the
-  End arm at `agents/roomlerd/src/peer.rs:13571`). The channel remembers its
+  End arm at `agents/roomlerd/src/peer.rs:13600`). The channel remembers its
   last 64 refused ids, the oldest forgotten first, and only ids that are one
   plain name. A begin with a refused id is a retry and runs as a fresh
   begin, and once accepted its id is off the list. A resume, whatever its
   answer, ends the dropping, and an accepted one takes its id off the list. A
   chunk or an end for an upload never begun is answered as before, and so is
   everything on the declined (#3757) and FILES-denied channels. Tests:
-  `peer::refused_upload_tests` (`agents/roomlerd/src/peer.rs:18189`), over
+  `peer::refused_upload_tests` (`agents/roomlerd/src/peer.rs:18218`), over
   a real channel through the production router, and
   `files::refused_begin_tests` (`files.rs:14126`).
   **A refused folder is said, not hidden** (#2930). The agent falls back to
