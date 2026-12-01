@@ -122,6 +122,9 @@ pub struct IfaceSnap {
     pub v4: Vec<std::net::Ipv4Addr>,
     pub v6_count: usize,
     pub vpn_class: bool,
+    /// FR-156 D6 — the interface's index (`if_addrs`), which a route lookup
+    /// names it by on Windows. `None` when no address carried one.
+    pub index: Option<u32>,
 }
 
 /// The effective default route per family: where a packet to a far
@@ -237,6 +240,10 @@ pub struct NetDelta {
     /// but one that must not spend the flap cooldown a real move after it
     /// needs ([`major_demoted`]).
     pub own_capture_only: bool,
+    /// FR-156 D6 — the control path moved: the move the update gate waits out
+    /// ([`last_control_path_move_within`]). Set before the flap cooldown, which
+    /// never clears it.
+    pub control_path_moved: bool,
     pub summary: String,
 }
 
@@ -331,6 +338,8 @@ pub(crate) fn diff(
         saw_addr_signal: saw_addr,
         saw_iface_signal: saw_iface,
         own_capture_only: default_route_moved && !uplink_moved && removed == 0,
+        // P2b1 seam: today's move, any Major (before the cooldown).
+        control_path_moved: severity == Severity::Major,
         summary,
     })
 }
@@ -354,39 +363,78 @@ fn major_demoted(
     })
 }
 
-/// Millis-since-[`mono_base`] of the last MATERIAL+MAJOR delta; 0 = never.
-/// A plain atomic (not part of the handle) so non-subscribers — the
+/// When netstate last saw each kind of move, in millis since [`mono_base`]; 0 =
+/// never. Plain atomics (not part of the handle) so non-subscribers — the
 /// self-updater's defer gate — can ask "did the network just move?" without
-/// holding a broadcast receiver.
-static LAST_MAJOR_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// holding a broadcast receiver. The monitor writes them itself, before it
+/// sends the delta, so a reader of them cannot lag. The process has one
+/// ([`STAMPS`]); a test hands its monitor its own.
+struct Stamps {
+    /// The last material MAJOR delta, as published: after the flap cooldown.
+    major: std::sync::atomic::AtomicU64,
+    /// FR-156 D6 — the last delta that moved the control path
+    /// ([`NetDelta::control_path_moved`]).
+    control_path: std::sync::atomic::AtomicU64,
+}
+
+static STAMPS: Stamps = Stamps::new();
+
+impl Stamps {
+    const fn new() -> Self {
+        Self {
+            major: std::sync::atomic::AtomicU64::new(0),
+            control_path: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn stamp(at: &std::sync::atomic::AtomicU64) {
+        let ms = mono_base().elapsed().as_millis() as u64;
+        // ms == 0 only within the first millisecond of process life; saturate to
+        // 1 so "never" (0) stays unambiguous.
+        at.store(ms.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn within(at: &std::sync::atomic::AtomicU64, window: Duration) -> bool {
+        let ms = at.load(std::sync::atomic::Ordering::Relaxed);
+        if ms == 0 {
+            return false;
+        }
+        mono_base()
+            .elapsed()
+            .saturating_sub(Duration::from_millis(ms))
+            < window
+    }
+
+    fn major_within(&self, window: Duration) -> bool {
+        Self::within(&self.major, window)
+    }
+
+    fn control_path_within(&self, window: Duration) -> bool {
+        Self::within(&self.control_path, window)
+    }
+}
 
 fn mono_base() -> std::time::Instant {
     static BASE: OnceLock<std::time::Instant> = OnceLock::new();
     *BASE.get_or_init(std::time::Instant::now)
 }
 
-fn stamp_major() {
-    let ms = mono_base().elapsed().as_millis() as u64;
-    // ms == 0 only within the first millisecond of process life; saturate to
-    // 1 so "never" (0) stays unambiguous.
-    LAST_MAJOR_MS.store(ms.max(1), std::sync::atomic::Ordering::Relaxed);
+/// `true` when a material MAJOR network change was published within
+/// `window`. `false` when netstate is off or no Major was ever seen. R5b read
+/// it until FR-156 D6, which reads [`last_control_path_move_within`] instead
+/// unless its switch is off.
+pub fn last_major_within(window: Duration) -> bool {
+    STAMPS.major_within(window)
 }
 
-/// `true` when a material MAJOR network change was published within
-/// `window`. R5b consumer: the self-updater defers a daemon restart while a
-/// transition is fresh — a restart there forfeits every ESTABLISHED
-/// (grandfathered) flow and, on a corp path that blackholes fresh TLS, locks
-/// the machine out until the next transition (field 2026-08-16). `false`
-/// when netstate is off or no Major was ever seen.
-pub fn last_major_within(window: Duration) -> bool {
-    let ms = LAST_MAJOR_MS.load(std::sync::atomic::Ordering::Relaxed);
-    if ms == 0 {
-        return false;
-    }
-    mono_base()
-        .elapsed()
-        .saturating_sub(Duration::from_millis(ms))
-        < window
+/// FR-156 D6 — `true` when the control path moved within `window`
+/// ([`NetDelta::control_path_moved`]). R5b's reader: the self-updater defers a
+/// daemon restart while a transition is fresh — a restart there forfeits every
+/// ESTABLISHED (grandfathered) flow and, on a corp path that blackholes fresh
+/// TLS, locks the machine out until the next transition (field 2026-08-16).
+/// `false` when netstate is off or the control path never moved.
+pub fn last_control_path_move_within(window: Duration) -> bool {
+    STAMPS.control_path_within(window)
 }
 
 /// A subscriber's view: the latest snapshot (always readable) + the delta
@@ -419,19 +467,50 @@ impl NetstateHandle {
 pub async fn next_major(rx: &mut Option<broadcast::Receiver<NetDelta>>) -> String {
     use tokio::sync::broadcast::error::RecvError;
     while let Some(r) = rx.as_mut() {
-        match r.recv().await {
-            Ok(d) if d.material && d.severity == Severity::Major => return d.summary,
-            Ok(_) => continue,
-            Err(RecvError::Lagged(_)) => {
-                return "netstate deltas lagged — assuming a Major happened".to_string();
-            }
-            Err(RecvError::Closed) => {
-                *rx = None;
-                break;
-            }
+        let read = r.recv().await;
+        if matches!(read, Err(RecvError::Closed)) {
+            *rx = None;
+            break;
+        }
+        if MoveKind::Major.seen_in(&read) {
+            return match read {
+                Ok(d) => d.summary,
+                Err(_) => "netstate deltas lagged — assuming a Major happened".to_string(),
+            };
         }
     }
     std::future::pending().await
+}
+
+/// FR-156 D6 — the two moves a reader of the delta stream can wait for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveKind {
+    /// A material MAJOR, as published (after the flap cooldown): the move
+    /// every subscriber reads.
+    Major,
+    /// A move of the control path ([`NetDelta::control_path_moved`]): the
+    /// move the update gate waits out ([`last_control_path_move_within`]).
+    ControlPath,
+}
+
+impl MoveKind {
+    /// Did this read of the delta stream see a move of this kind? A lag counts
+    /// as one of either kind, the conservative read: a delta lost to it may
+    /// have been one. A closed stream is none.
+    pub fn seen_in(self, read: &Result<NetDelta, broadcast::error::RecvError>) -> bool {
+        use tokio::sync::broadcast::error::RecvError;
+        match read {
+            Ok(d) => {
+                d.material
+                    && match self {
+                        MoveKind::Major => d.severity == Severity::Major,
+                        MoveKind::ControlPath => d.control_path_moved,
+                    }
+            }
+            Err(RecvError::Lagged(_)) => true,
+            Err(RecvError::Closed) => false,
+        }
+    }
 }
 
 /// The process-wide instance, spawned lazily on first call (needs a tokio
@@ -489,11 +568,12 @@ async fn run_monitor(
     sampler: fn() -> NetSnapshot,
 ) {
     let stop = stop_mark().subscribe();
-    run_monitor_until(raw_rx, snap_tx, delta_tx, prev, sampler, stop).await
+    run_monitor_until(raw_rx, snap_tx, delta_tx, prev, sampler, stop, &STAMPS).await
 }
 
-/// [`run_monitor`], with the stop mark it reads passed in. A test stands in
-/// its own, because the process's mark is never cleared.
+/// [`run_monitor`], with the stop mark it reads and the stamps it writes
+/// passed in. A test stands in its own, because the process's mark is never
+/// cleared and its stamps are the update gate's.
 async fn run_monitor_until(
     mut raw_rx: mpsc::UnboundedReceiver<(RawSignal, String)>,
     snap_tx: watch::Sender<Arc<NetSnapshot>>,
@@ -501,6 +581,7 @@ async fn run_monitor_until(
     mut prev: Arc<NetSnapshot>,
     sampler: fn() -> NetSnapshot,
     stop: watch::Receiver<bool>,
+    stamps: &'static Stamps,
 ) {
     let quiet = debounce();
     let mut last_major_pub: Option<tokio::time::Instant> = None;
@@ -579,6 +660,7 @@ async fn run_monitor_until(
                 }
                 info!(
                     severity = ?delta.severity,
+                    control_path = delta.control_path_moved,
                     absorbed,
                     sample_ms,
                     %delta.summary,
@@ -590,7 +672,9 @@ async fn run_monitor_until(
                     if !delta.own_capture_only {
                         last_network_major_pub = Some(now);
                     }
-                    stamp_major();
+                    Stamps::stamp(&stamps.major);
+                    // P2b1 seam: the control path's stamp is today's Major's.
+                    Stamps::stamp(&stamps.control_path);
                 }
                 let _ = snap_tx.send(next.clone());
                 let _ = delta_tx.send(delta); // no receivers = fine
@@ -611,6 +695,7 @@ async fn run_monitor_until(
                     saw_addr_signal: saw_addr,
                     saw_iface_signal: saw_iface,
                     own_capture_only: false,
+                    control_path_moved: false,
                     summary: format!("route churn, no snapshot delta ({} signals)", absorbed + 1),
                 });
             }
@@ -654,6 +739,7 @@ pub fn sample_snapshot() -> NetSnapshot {
         for a in addrs {
             let slot = ifaces.entry(a.name.clone()).or_default();
             slot.vpn_class = super::direct::lan_iface_denied(&a.name, "");
+            slot.index = slot.index.or(a.index);
             match a.addr {
                 if_addrs::IfAddr::V4(v4) => {
                     if !v4.ip.is_loopback() {
@@ -1454,6 +1540,7 @@ mod tests {
                         .collect(),
                     v6_count: 0,
                     vpn_class: super::super::direct::lan_iface_denied(name, ""),
+                    index: None,
                 },
             );
         }
@@ -2133,6 +2220,7 @@ sockaddrs: <DST,GATEWAY>
                 Arc::new(NetSnapshot::default()),
                 NetSnapshot::default,
                 stop_rx,
+                own_stamps(),
             ),
         )
         .await
@@ -2212,6 +2300,7 @@ sockaddrs: <DST,GATEWAY>
             Arc::new(NetSnapshot::default()),
             NetSnapshot::default,
             stop_rx,
+            own_stamps(),
         ));
         if mark_first {
             stop_tx.send_replace(true);
@@ -2326,5 +2415,333 @@ sockaddrs: <DST,GATEWAY>
             during >= 3,
             "the runtime ticked {during} times during a 300 ms sample: the sample held it"
         );
+    }
+
+    // ── FR-156 D6: the move the update gate waits out ────────────────────────
+
+    /// Stamps of a test's own: the process's are the update gate's.
+    fn own_stamps() -> &'static Stamps {
+        Box::leak(Box::new(Stamps::new()))
+    }
+
+    /// What a route lookup names interface `name` (index `index`) by on this
+    /// OS: the index on Windows, the name elsewhere.
+    fn looked_up_as(name: &str, index: u32) -> String {
+        if cfg!(windows) {
+            index.to_string()
+        } else {
+            name.to_string()
+        }
+    }
+
+    /// One interface: its name, its index, its IPv4 addresses and how many
+    /// IPv6 addresses it holds (a link-local one counts).
+    type Nic<'a> = (&'a str, u32, &'a [&'a str], usize);
+
+    /// A host holding `nics`, whose far lookup leaves by `lookup` (name,
+    /// index), with no exit: the uplink is the lookup.
+    fn host(nics: &[Nic], lookup: (&str, u32)) -> NetSnapshot {
+        let mut ifaces = BTreeMap::new();
+        for (name, index, v4, v6_count) in nics {
+            ifaces.insert(
+                name.to_string(),
+                IfaceSnap {
+                    v4: v4.iter().map(|a| a.parse::<Ipv4Addr>().unwrap()).collect(),
+                    v6_count: *v6_count,
+                    vpn_class: false,
+                    index: Some(*index),
+                },
+            );
+        }
+        let route = Some(DefaultRoute {
+            ifref: looked_up_as(lookup.0, lookup.1),
+            gateway: None,
+        });
+        NetSnapshot {
+            ifaces,
+            default_v4: route.clone(),
+            uplink_v4: route,
+            default_v6: None,
+            uplink_v6: None,
+            lan_captures: vec![],
+        }
+    }
+
+    /// The cases of `cases` whose delta from `from` is not what `want` says:
+    /// (a Major, a move of the control path).
+    fn not_as_wanted(
+        from: &NetSnapshot,
+        cases: Vec<(&str, NetSnapshot)>,
+        want: (bool, bool),
+    ) -> Vec<String> {
+        cases
+            .into_iter()
+            .filter_map(|(case, to)| {
+                let Some(d) = diff(from, &to, true, true) else {
+                    return Some(format!("{case}: no delta at all"));
+                };
+                let got = (d.severity == Severity::Major, d.control_path_moved);
+                (got != want).then(|| {
+                    format!(
+                        "{case}: major={} control_path={} ({})",
+                        got.0, got.1, d.summary
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// FR-156 D6 — an interface the lookup does not leave by ending is still a
+    /// Major, as it always was, and not a move of the control path: a
+    /// container's veth, whose only address is a link-local IPv6 one, and a
+    /// WSL adapter, which holds an IPv4 address too.
+    #[test]
+    fn an_interface_the_lookup_does_not_leave_by_ending_is_a_major_and_not_a_control_path_move() {
+        let nics: &[Nic] = &[
+            ("eth0", 2, &["192.0.2.10"], 1),
+            ("veth1a2b", 9, &[], 1),
+            ("vEthernet (WSL)", 41, &["203.0.113.1"], 1),
+        ];
+        let up = host(nics, ("eth0", 2));
+        let gone = |name: &str| {
+            let mut s = up.clone();
+            s.ifaces.remove(name);
+            s
+        };
+        let cases = vec![
+            ("a container's veth ended", gone("veth1a2b")),
+            ("a WSL adapter ended", gone("vEthernet (WSL)")),
+        ];
+        let wrong = not_as_wanted(&up, cases, (true, false));
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// FR-156 D6 — the far lookup moving is a Major and a move of the control
+    /// path: onto another interface (Wi-Fi to Ethernet, or a full-tunnel VPN
+    /// taking it), or to another gateway on the same one.
+    #[test]
+    fn a_lookup_move_is_a_major_and_a_control_path_move() {
+        let nics: &[Nic] = &[
+            ("eth0", 2, &["192.0.2.10"], 1),
+            ("wlan0", 3, &["198.51.100.20"], 1),
+        ];
+        let up = host(nics, ("eth0", 2));
+        let mut regated = up.clone();
+        for route in [&mut regated.default_v4, &mut regated.uplink_v4] {
+            route.as_mut().unwrap().gateway = Some("192.0.2.1".parse().unwrap());
+        }
+        let cases = vec![
+            (
+                "the lookup moved to another interface",
+                host(nics, ("wlan0", 3)),
+            ),
+            ("the lookup moved to another gateway", regated),
+        ];
+        let wrong = not_as_wanted(&up, cases, (true, true));
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// FR-156 D6 — an address lost on the interface the lookup leaves by is a
+    /// Major and a move of the control path, the lookup unmoved: an IPv4
+    /// address (a lease renumbered), an IPv6 one (a temporary address that
+    /// expired), and one on an alias of it (Linux's `eth0:1`), which the lookup
+    /// names by its device's name.
+    #[test]
+    fn an_address_lost_on_the_lookups_interface_is_a_major_and_a_control_path_move() {
+        let nics: &[Nic] = &[
+            ("eth0", 2, &["192.0.2.10", "192.0.2.11"], 2),
+            ("eth0:1", 2, &["192.0.2.12"], 0),
+            ("wlan0", 3, &["198.51.100.20"], 1),
+        ];
+        let up = host(nics, ("eth0", 2));
+        let with = |change: fn(&mut NetSnapshot)| {
+            let mut s = up.clone();
+            change(&mut s);
+            s
+        };
+        let cases = vec![
+            (
+                "an IPv4 address",
+                with(|s| {
+                    s.ifaces.get_mut("eth0").unwrap().v4.pop();
+                }),
+            ),
+            (
+                "an IPv6 address",
+                with(|s| s.ifaces.get_mut("eth0").unwrap().v6_count = 1),
+            ),
+            (
+                "an alias's address",
+                with(|s| {
+                    s.ifaces.remove("eth0:1");
+                }),
+            ),
+        ];
+        let wrong = not_as_wanted(&up, cases, (true, true));
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// FR-156 D6 — under an exit, the lookup lands on our own adapter, and the
+    /// uplink beneath it moving is a Major and a move of the control path. So
+    /// is an address lost on the interface the uplink leaves by.
+    #[test]
+    fn the_uplink_beneath_an_exit_moving_is_a_major_and_a_control_path_move() {
+        let nics: &[Nic] = &[
+            ("eth0", 2, &["192.0.2.10", "192.0.2.11"], 1),
+            ("eth1", 4, &["198.51.100.20"], 1),
+        ];
+        let under_exit = |uplink: (&str, u32)| {
+            let mut s = host(nics, ("roomler0", 30));
+            s.uplink_v4 = Some(DefaultRoute {
+                ifref: looked_up_as(uplink.0, uplink.1),
+                gateway: None,
+            });
+            s
+        };
+        let up = under_exit(("eth0", 2));
+        let mut lost = up.clone();
+        lost.ifaces.get_mut("eth0").unwrap().v4.pop();
+        let cases = vec![
+            ("the uplink moved", under_exit(("eth1", 4))),
+            ("an address lost on the uplink's interface", lost),
+        ];
+        let wrong = not_as_wanted(&up, cases, (true, true));
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// FR-156 D6 — a lagged read of the delta stream counts as a move of
+    /// either kind, as `next_major` has always read one as a Major: a delta
+    /// lost to the lag may have been one. A closed stream is neither.
+    #[tokio::test]
+    async fn a_lag_reads_as_a_major_and_a_control_path_move() {
+        use tokio::sync::broadcast::error::RecvError;
+        let mut wrong = Vec::new();
+        for kind in [MoveKind::Major, MoveKind::ControlPath] {
+            if !kind.seen_in(&Err(RecvError::Lagged(3))) {
+                wrong.push(format!("{kind:?}: a lag is no move"));
+            }
+            if kind.seen_in(&Err(RecvError::Closed)) {
+                wrong.push(format!("{kind:?}: a closed stream is a move"));
+            }
+        }
+        // `next_major` over a stream that lagged behind three Minors.
+        let up = host(&[("eth0", 2, &["192.0.2.10"], 1)], ("eth0", 2));
+        let mut more = up.clone();
+        more.ifaces
+            .get_mut("eth0")
+            .unwrap()
+            .v4
+            .push("192.0.2.11".parse().unwrap());
+        let minor = diff(&up, &more, true, false).expect("an address came");
+        let (tx, rx) = broadcast::channel(1);
+        for _ in 0..3 {
+            tx.send(minor.clone()).unwrap();
+        }
+        let mut rx = Some(rx);
+        match tokio::time::timeout(Duration::from_secs(5), next_major(&mut rx)).await {
+            Ok(said) if said == "netstate deltas lagged — assuming a Major happened" => {}
+            other => wrong.push(format!("next_major after a lag: {other:?}")),
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// FR-156 D6 — the flap cooldown does not hide a move of the control path
+    /// behind a container's Major in the same window. A container's veth ends:
+    /// a Major, published and stamped as ever, that does not stamp the control
+    /// path. A second later the lookup moves to Wi-Fi: the cooldown demotes it
+    /// to a Minor for the heavy lanes, as ever, and it stamps the control path,
+    /// which no cooldown damps. Each line of the monitor's says which it was.
+    #[tokio::test]
+    async fn the_flap_cooldown_does_not_hide_a_control_path_move_behind_a_containers_major() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+        fn before() -> NetSnapshot {
+            let nics: &[Nic] = &[
+                ("eth0", 2, &["192.0.2.10"], 1),
+                ("wlan0", 3, &["198.51.100.20"], 1),
+                ("veth1a2b", 9, &[], 1),
+            ];
+            host(nics, ("eth0", 2))
+        }
+        /// The host at the test's step: from 1 the veth is gone, from 2 the
+        /// lookup leaves by Wi-Fi.
+        fn sampled() -> NetSnapshot {
+            let mut s = before();
+            let step = STEP.load(Ordering::SeqCst);
+            if step >= 1 {
+                s.ifaces.remove("veth1a2b");
+            }
+            if step >= 2 {
+                let wifi = host(&[], ("wlan0", 3)).default_v4;
+                s.default_v4 = wifi.clone();
+                s.uplink_v4 = wifi;
+            }
+            s
+        }
+        let (logs, _logs) = Logs::start();
+        let stamps = own_stamps();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel();
+        let (snap_tx, _snap_rx) = watch::channel(Arc::new(before()));
+        let (delta_tx, mut deltas) = broadcast::channel(16);
+        let monitor = tokio::spawn(run_monitor_until(
+            raw_rx,
+            snap_tx,
+            delta_tx,
+            Arc::new(before()),
+            sampled,
+            stop_rx,
+            stamps,
+        ));
+        let window = Duration::from_secs(600);
+        let mut wrong: Vec<String> = Vec::new();
+
+        STEP.store(1, Ordering::SeqCst);
+        raw_tx.send((RawSignal::Iface, String::new())).unwrap();
+        let d = tokio::time::timeout(Duration::from_secs(10), deltas.recv())
+            .await
+            .expect("the veth's end is published within 10 s")
+            .expect("a delta");
+        if d.severity != Severity::Major {
+            wrong.push(format!("the veth's end is no Major: {}", d.summary));
+        }
+        if !stamps.major_within(window) {
+            wrong.push("the veth's Major is not stamped".into());
+        }
+        if stamps.control_path_within(window) {
+            wrong.push("the veth's Major stamped the control path".into());
+        }
+
+        STEP.store(2, Ordering::SeqCst);
+        raw_tx.send((RawSignal::Route, String::new())).unwrap();
+        let d = tokio::time::timeout(Duration::from_secs(10), deltas.recv())
+            .await
+            .expect("the lookup's move is published within 10 s")
+            .expect("a delta");
+        if d.severity != Severity::Minor || !d.summary.contains("[major demoted: flap cooldown]") {
+            wrong.push(format!("the cooldown did not demote it: {}", d.summary));
+        }
+        if !d.control_path_moved {
+            wrong.push(format!(
+                "the lookup's move is no control-path move: {}",
+                d.summary
+            ));
+        }
+        if !stamps.control_path_within(window) {
+            wrong.push("the cooldown hid the control path's move".into());
+        }
+
+        stop_tx.send_replace(true);
+        drop(raw_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), monitor).await;
+        let lines = logs.lines("INFO", "netstate: network changed");
+        let said: Vec<bool> = lines
+            .iter()
+            .map(|l| l.contains("control_path=true"))
+            .collect();
+        if said != [false, true] {
+            wrong.push(format!("the monitor's lines: {lines:#?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

@@ -207,17 +207,17 @@ pub(crate) fn active_work() -> usize {
     transfers + recording
 }
 
-/// R5b — did a material MAJOR network change land inside
-/// [`NET_TRANSITION_WINDOW`]? Feature-shaped: no-overlay builds have no
+/// R5b — did the network move inside [`NET_TRANSITION_WINDOW`]? FR-156 D6: the
+/// move [`gate_moved`] waits out. Feature-shaped: no-overlay builds have no
 /// netstate and never defer on this input.
 pub(crate) fn net_transition_recent() -> bool {
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     {
-        tunnel_core::overlay::netstate::last_major_within(NET_TRANSITION_WINDOW)
+        gate_moved(control_path_move_only(), netstate_moves())
     }
     #[cfg(not(any(feature = "overlay-l3", feature = "overlay-netstack")))]
     {
-        false
+        gate_moved(control_path_move_only(), NetMoves::default())
     }
 }
 
@@ -5210,6 +5210,42 @@ fn token_the_file_holds_for<'a>(
     (*agent_id == run.agent_id).then_some(token.as_str())
 }
 
+// ── FR-156 D6: the network move the update gate waits out ─────────────────
+
+/// What netstate saw move inside a window: any material Major, and the
+/// control path (`netstate::last_control_path_move_within`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct NetMoves {
+    pub any_major: bool,
+    pub control_path: bool,
+}
+
+/// Netstate's two stamps, read for [`NET_TRANSITION_WINDOW`].
+#[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+fn netstate_moves() -> NetMoves {
+    use tunnel_core::overlay::netstate;
+    NetMoves {
+        any_major: netstate::last_major_within(NET_TRANSITION_WINDOW),
+        control_path: netstate::last_control_path_move_within(NET_TRANSITION_WINDOW),
+    }
+}
+
+/// FR-156 D6 — the move [`net_transition_recent`] reports, and so every gate
+/// that reads `Busy`'s: with the switch on, a move of the control path; off,
+/// any material Major, as before.
+fn gate_moved(control_path_only: bool, moves: NetMoves) -> bool {
+    // P2b1 seam: today's move, any Major, whatever the switch says.
+    let _ = (control_path_only, moves.control_path);
+    moves.any_major
+}
+
+/// FR-156 D6's kill switch, `ROOMLERD_UPDATE_CONTROL_PATH_MOVE` (default on).
+/// On Windows the service hands it to the worker that runs this gate
+/// (`tunnel_core::env::LIVE_WORK_SWITCHES`).
+fn control_path_move_only() -> bool {
+    tunnel_core::env::flag(tunnel_core::env::UPDATE_CONTROL_PATH_MOVE, true)
+}
+
 // RETIRED-NAME-ANCHOR-BEGIN
 // The fixtures below are REAL published release-asset names. Rewriting them would
 // make these tests assert against files that never existed, and the picker they
@@ -9565,6 +9601,47 @@ mod tests {
             std::time::Duration::from_secs(60)
         ));
         println!("{CHECKED}");
+    }
+
+    // ── FR-156 D6: the network move the update gate waits out ─────────────
+
+    /// What netstate's two stamps read after a container's interface ended
+    /// and nothing else moved: a Major, and no move of the control path.
+    const A_CONTAINERS_MAJOR: NetMoves = NetMoves {
+        any_major: true,
+        control_path: false,
+    };
+
+    /// FR-156 D6 — `net_transition_recent` holds for a move of the control
+    /// path, a lookup move for one, and no longer for a container's Major
+    /// alone. Which delta stamps which is netstate's to say, in its own cells
+    /// (`netstate::tests`, the cooldown's case among them).
+    #[test]
+    fn the_gate_holds_for_a_control_path_move_and_not_for_a_containers_major_alone() {
+        let a_lookup_move = NetMoves {
+            any_major: true,
+            control_path: true,
+        };
+        assert!(
+            !gate_moved(true, A_CONTAINERS_MAJOR),
+            "a container's Major alone held the update"
+        );
+        assert!(gate_moved(true, a_lookup_move));
+        assert!(!gate_moved(true, NetMoves::default()));
+    }
+
+    /// FR-156 D6 — `ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0` restores today's
+    /// move, any material Major, and nothing else.
+    #[test]
+    fn the_control_path_switch_off_restores_todays_major() {
+        assert!(gate_moved(false, A_CONTAINERS_MAJOR));
+        assert!(!gate_moved(false, NetMoves::default()));
+        assert_eq!(
+            format!("ROOMLERD_{}", tunnel_core::env::UPDATE_CONTROL_PATH_MOVE),
+            "ROOMLERD_UPDATE_CONTROL_PATH_MOVE"
+        );
+        assert!(!tunnel_core::env::flag_value(Some("0"), true));
+        assert!(tunnel_core::env::flag_value(None, true), "on by default");
     }
 }
 // RETIRED-NAME-ANCHOR-END

@@ -4260,6 +4260,29 @@ mod tests {
         assert_eq!(named, ["ROOMLERD_LIVE_WORK_PROOF=0"]);
     }
 
+    /// FR-156 D6 — the control-path switch the service hands on replaces the
+    /// person's own of that name, as P1c-5's does: the worker runs the update
+    /// gate, and reads the service's value.
+    #[test]
+    fn the_services_control_path_switch_replaces_the_persons_own() {
+        let env = worker_env(|suffix| {
+            (suffix == tunnel_core::env::UPDATE_CONTROL_PATH_MOVE).then(|| "0".to_string())
+        });
+        let base = vec![
+            wide(r"Path=C:\Windows"),
+            wide("roomlerd_update_control_path_move=1"),
+        ];
+        let block = merge_env_block(base, &env).unwrap();
+        let named: Vec<String> = entries_of(&block)
+            .into_iter()
+            .filter(|e| {
+                e.to_ascii_uppercase()
+                    .starts_with("ROOMLERD_UPDATE_CONTROL_PATH_MOVE=")
+            })
+            .collect();
+        assert_eq!(named, ["ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0"]);
+    }
+
     /// FR-90 P1i — the process is in its job, and sees the session's variable
     /// over the identity's own environment.
     #[test]

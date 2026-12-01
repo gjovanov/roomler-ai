@@ -297,6 +297,12 @@ pub fn flag_value(value: Option<&str>, default: bool) -> bool {
     }
 }
 
+/// FR-156 D6's switch, by suffix: on (the default), the update gate waits out a
+/// move of the control path only (`netstate::last_control_path_move_within`);
+/// `ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0` waits out any material Major, as
+/// before. roomlerd's `updater::net_transition_recent` reads it.
+pub const UPDATE_CONTROL_PATH_MOVE: &str = "UPDATE_CONTROL_PATH_MOVE";
+
 /// FR-156's device switches, by suffix: P1's [`crate::liveness::SWITCH`]
 /// (`LIVE_WORK_PROOF`), and P2-P4 add theirs here. Each is a default-ON kill
 /// switch, read with [`flag`]`(suffix, true)` and turned off by
@@ -909,6 +915,40 @@ mod tests {
         assert_eq!(crate::liveness::SWITCH, "LIVE_WORK_PROOF");
     }
 
+    /// FR-156 D6 — the switches handed on include the control-path move's, by
+    /// its own constant: on Windows the worker the service starts as the person
+    /// runs the update gate, so it has to read the service's value.
+    #[test]
+    fn the_switches_handed_on_include_the_control_path_moves() {
+        assert!(LIVE_WORK_SWITCHES.contains(&UPDATE_CONTROL_PATH_MOVE));
+        assert_eq!(UPDATE_CONTROL_PATH_MOVE, "UPDATE_CONTROL_PATH_MOVE");
+    }
+
+    /// FR-156 D6 — the control-path switch is handed on as the service reads
+    /// it, as P1c-1 and P1c-4 hand P1's on: off under any off word, on under
+    /// any other value.
+    #[test]
+    fn the_control_path_switch_is_handed_on_as_the_service_reads_it() {
+        let named = |value: &str| {
+            (
+                "ROOMLERD_UPDATE_CONTROL_PATH_MOVE".to_string(),
+                value.to_string(),
+            )
+        };
+        let cases = [
+            ("0", "0"),
+            ("false", "0"),
+            ("Off", "0"),
+            (" no ", "0"),
+            ("1", "1"),
+            ("", "1"),
+        ];
+        for (set, want) in cases {
+            let got = worker_switches(reads(&[(UPDATE_CONTROL_PATH_MOVE, set)]));
+            assert_eq!(got, [named(want)], "{set:?}");
+        }
+    }
+
     // ── FR-156 P1c: the worker starts, even when the hand-on fails ───────────
 
     /// Every line at INFO and above that THIS thread logs while the guard
@@ -997,6 +1037,29 @@ mod tests {
             "ROOMLERD_LIVE_WORK_PROOF=0",
             "port 2223",
             "machine environment too, or unset it in the service",
+        ] {
+            assert!(warns[0].contains(said), "{said:?} in {:?}", warns[0]);
+        }
+    }
+
+    /// FR-156 D6 — a start that cannot hand the control-path switch on says
+    /// what the worker then waits out, in the same one WARN.
+    #[test]
+    fn a_worker_the_control_path_switch_cannot_be_handed_to_is_warned_about() {
+        let (logs, _guard) = Logs::start();
+        let handed = vec![("ROOMLERD_UPDATE_CONTROL_PATH_MOVE".into(), "0".into())];
+        let got = start_handing_on(
+            &handed,
+            || Err(anyhow::anyhow!("CreateEnvironmentBlock failed (err 8)")),
+            || Ok("as before"),
+        );
+        assert_eq!(got.unwrap(), "as before");
+        let warns = logs.warns();
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        for said in [
+            "ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0",
+            "reads UPDATE_CONTROL_PATH_MOVE off and the worker reads it on",
+            "a move of the control path only",
         ] {
             assert!(warns[0].contains(said), "{said:?} in {:?}", warns[0]);
         }
