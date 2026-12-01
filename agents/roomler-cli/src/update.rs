@@ -574,14 +574,22 @@ fn install_deb(deb: &[u8], offered: &str) -> Result<()> {
             version.trim()
         );
     }
-    let st = std::process::Command::new("dpkg")
-        .args(dpkg_install_args(&path))
-        .status()
-        .context("run dpkg -i")?;
+    let mut dpkg = std::process::Command::new("dpkg");
+    dpkg.args(dpkg_install_args(&path));
+    let st = run_to_its_end(dpkg).context("run dpkg -i")?;
     if !st.success() {
         bail!("dpkg -i exited {:?}", st.code());
     }
     Ok(())
+}
+
+/// #4707 — run `cmd`, the install's `dpkg -i`, to its end, and give back
+/// its exit status.
+#[cfg(unix)]
+pub(crate) fn run_to_its_end(
+    mut cmd: std::process::Command,
+) -> std::io::Result<std::process::ExitStatus> {
+    cmd.status()
 }
 
 /// `dpkg`'s arguments to install the verified `.deb` at `path`: dpkg's
@@ -927,6 +935,17 @@ mod tests {
     /// stops reading options at the first argument that is not one): the argv
     /// the real-dpkg cell ran, which kept an edited configuration file and read
     /// nothing from stdin, so nothing is asked on the person's terminal either.
+    /// #4707 — the install's status is dpkg's: a stand-in that exits 3 gives
+    /// 3 back through the spawn that runs dpkg.
+    #[cfg(unix)]
+    #[test]
+    fn the_install_gives_back_dpkgs_exit_status() {
+        let mut dpkg = std::process::Command::new("sh");
+        dpkg.args(["-c", "exit 3"]);
+        let status = run_to_its_end(dpkg).expect("the stand-in runs");
+        assert_eq!(status.code(), Some(3), "{status:?}");
+    }
+
     #[test]
     fn dpkg_keeps_an_edited_configuration_file_and_asks_nothing() {
         let deb = std::path::Path::new("/tmp/roomler-update-x/roomler-cli.deb");

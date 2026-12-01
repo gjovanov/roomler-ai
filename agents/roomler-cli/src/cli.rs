@@ -2341,20 +2341,29 @@ mod tests {
         }
 
         /// This test binary again, on `cell` alone, as its child, with `envs`
-        /// over a log at `info`: how it ended, and what it wrote.
-        fn run_child(cell: &str, envs: &[(&str, &str)]) -> std::process::Output {
+        /// over a log at `info`.
+        fn child_command(cell: &str, envs: &[(&str, &str)]) -> std::process::Command {
             let (_, module) = module_path!()
                 .split_once("::")
                 .expect("a module of the crate");
             let test = format!("{module}::{cell}");
-            std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("the test binary"));
+            child
                 .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
                 .env(CHILD, cell)
                 .env("RUST_LOG", "info")
                 .env_remove("NO_COLOR")
                 .env_remove("ROOMLER_TUNNEL_SERVER")
                 .env_remove("ROOMLER_TUNNEL_TOKEN")
-                .envs(envs.iter().copied())
+                .envs(envs.iter().copied());
+            child
+        }
+
+        /// [`child_command`] run with no input: how it ended, and what it
+        /// wrote.
+        fn run_child(cell: &str, envs: &[(&str, &str)]) -> std::process::Output {
+            child_command(cell, envs)
                 .stdin(std::process::Stdio::null())
                 .output()
                 .expect("the child runs")
@@ -2395,11 +2404,14 @@ mod tests {
         }
 
         /// End this process with 98 once `after` has passed: a child that
-        /// hangs must not hold its cell.
+        /// hangs must not hold its cell. Its line's failure is ignored:
+        /// `eprintln!` panics on a stderr whose reader has gone, and the
+        /// panic would end this thread before the exit.
         fn watchdog(after: Duration) {
             std::thread::spawn(move || {
+                use std::io::Write as _;
                 std::thread::sleep(after);
-                eprintln!("the child ran past {after:?}");
+                let _ = writeln!(std::io::stderr(), "the child ran past {after:?}");
                 std::process::exit(98);
             });
         }
@@ -2418,6 +2430,107 @@ mod tests {
                 }
             };
             std::process::exit(code)
+        }
+
+        /// End this process as `status` says its child ended: with its code,
+        /// or by its signal, raised here at its default disposition, so the
+        /// cell reads the child's own status.
+        fn exit_as(status: std::process::ExitStatus) -> ! {
+            if let Some(signal) = status.signal() {
+                // SAFETY: SIG_DFL installs no handler, and `raise` signals
+                // this thread, whose process the default action then ends.
+                unsafe {
+                    libc::signal(signal, libc::SIG_DFL);
+                    libc::raise(signal);
+                }
+            }
+            std::process::exit(status.code().unwrap_or(99))
+        }
+
+        /// `self-update`'s entry, which ends in its arm before any request
+        /// and leaves its disposition as this process's.
+        fn enter_self_update() {
+            let ended = run_cli(&A_SELF_UPDATE_THAT_ENDS_IN_ITS_ARM);
+            assert!(ended.is_err(), "`self-update` ends in its arm: {ended:?}");
+        }
+
+        /// How many numbered lines the stand-in for dpkg writes on each of
+        /// its stdout and stderr: with [`PAD`], more than a pipe holds, so
+        /// a stream the install stopped draining would stall the stand-in.
+        const LINES_EACH: usize = 1000;
+
+        /// The rest of each of the stand-in's lines.
+        const PAD: &str =
+            "................................................................................";
+
+        /// The stand-in's lines: `out <n> <PAD>` on its stdout and `err <n>
+        /// <PAD>` on its stderr, in turn.
+        const ITS_LINES: &str = r#"i=0
+while [ "$i" -lt "$EACH" ]; do
+  printf 'out %04d %s\n' "$i" "$PAD"
+  printf 'err %04d %s\n' "$i" "$PAD" >&2
+  i=$((i + 1))
+done"#;
+
+        /// A stand-in for dpkg, with no root and no dpkg: `sh` runs `first`,
+        /// then writes [`ITS_LINES`], then exits 0. Its SIGPIPE is at the
+        /// default, as std's spawn leaves every child's, and as dpkg's is.
+        fn a_stand_in_for_dpkg(first: &str) -> std::process::Command {
+            let mut sh = std::process::Command::new("sh");
+            sh.arg("-c")
+                .arg(format!("{first}\n{ITS_LINES}"))
+                .env("EACH", LINES_EACH.to_string())
+                .env("PAD", PAD);
+            sh
+        }
+
+        /// The stand-in run as the install runs dpkg
+        /// (`update::run_to_its_end`); then this process ends as it did.
+        /// First a newline, for a reader: one test at a time, libtest writes
+        /// `test <name> ... ` before the test runs and ends that line after
+        /// it, so the stand-in's first line would share it.
+        fn install_with_the_stand_in(first: &str) -> ! {
+            use std::io::Write as _;
+            let _ = std::io::stdout().write_all(b"\n");
+            exit_as(
+                crate::update::run_to_its_end(a_stand_in_for_dpkg(first))
+                    .expect("the stand-in runs"),
+            )
+        }
+
+        /// Whether `written` holds the stand-in's lines on the stream whose
+        /// lines start with `stream`, every one, in order, and no more.
+        fn said_in_order(written: &[u8], stream: &str) -> std::result::Result<(), String> {
+            let written = String::from_utf8_lossy(written);
+            let mut said = written
+                .lines()
+                .filter(|l| l.starts_with(&format!("{stream} ")));
+            for n in 0..LINES_EACH {
+                let want = format!("{stream} {n:04} {PAD}");
+                match said.next() {
+                    Some(line) if line == want => {}
+                    Some(line) => return Err(format!("{stream} line {n} is {line:?}")),
+                    None => return Err(format!("{stream} ends after {n} lines")),
+                }
+            }
+            match said.next() {
+                Some(more) => Err(format!("{stream} has a line too many: {more:?}")),
+                None => Ok(()),
+            }
+        }
+
+        /// What `from` gives up to and with the first line that ends with
+        /// `line`, or to its end.
+        fn read_to_line(from: &mut impl std::io::BufRead, line: &str) -> String {
+            let mut read = String::new();
+            loop {
+                let start = read.len();
+                match from.read_line(&mut read) {
+                    Ok(0) | Err(_) => return read,
+                    Ok(_) if read[start..].trim_end_matches('\n').ends_with(line) => return read,
+                    Ok(_) => {}
+                }
+            }
         }
 
         /// #4639's field run: a forward whose session met a socket the server
@@ -2711,6 +2824,99 @@ mod tests {
             assert!(!stderr.contains("panicked"), "{seen}");
             assert!(stderr.contains("latest-release HTTP status"), "{seen}");
             assert_eq!(requests.load(Ordering::SeqCst), 1, "{seen}");
+        }
+
+        /// #4707 — `roomler self-update 2>&1 | head -0` where dpkg owns the
+        /// binary: `self-update` drops its own lines and goes on to the
+        /// install. dpkg, and what it runs, must never write into the pipe
+        /// whose reader has gone: SIGPIPE is at its default there, so such a
+        /// write ends the install part-way. The child runs `self-update`'s
+        /// entry, closes its stdout's and stderr's readers, then a stand-in
+        /// for dpkg as the install runs it, and ends as the stand-in did:
+        /// it ran to its end, and exited 0.
+        #[test]
+        fn dpkg_runs_to_its_end_when_its_readers_have_gone() {
+            const CELL: &str = "dpkg_runs_to_its_end_when_its_readers_have_gone";
+            if child_of(CELL) {
+                watchdog(Duration::from_secs(60));
+                enter_self_update();
+                close_the_reader_of(&[libc::STDOUT_FILENO, libc::STDERR_FILENO]);
+                install_with_the_stand_in("");
+            }
+            let out = run_child(CELL, &[]);
+            let seen = told(&out);
+            assert_eq!(
+                out.status.signal(),
+                None,
+                "dpkg was ended by a signal: {seen}"
+            );
+            assert_eq!(out.status.code(), Some(0), "{seen}");
+        }
+
+        /// #4707 — the same when the readers go while dpkg writes
+        /// (`| head -4`): its first lines reach them, and once they have
+        /// gone dpkg still runs to its end. The stand-in writes a line on
+        /// each stream, then waits on its stdin, which the parent closes
+        /// once it has read both lines and closed its readers.
+        #[test]
+        fn dpkg_runs_to_its_end_when_its_readers_go_part_way() {
+            const CELL: &str = "dpkg_runs_to_its_end_when_its_readers_go_part_way";
+            if child_of(CELL) {
+                watchdog(Duration::from_secs(60));
+                enter_self_update();
+                install_with_the_stand_in(
+                    "printf 'out before\\n'; printf 'err before\\n' >&2; read -r go",
+                );
+            }
+            let mut child = child_command(CELL, &[])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("the child runs");
+            let go = child.stdin.take().expect("its stdin");
+            let mut stdout = std::io::BufReader::new(child.stdout.take().expect("its stdout"));
+            let mut stderr = std::io::BufReader::new(child.stderr.take().expect("its stderr"));
+            let out = read_to_line(&mut stdout, "out before");
+            let err = read_to_line(&mut stderr, "err before");
+            // The readers go, then the stand-in goes on.
+            drop(stdout);
+            drop(stderr);
+            drop(go);
+            let status = child.wait().expect("the child ends");
+            let seen = format!(
+                "exit code {:?}, signal {:?}\n--- stdout, read\n{out}\n--- stderr, read\n{err}",
+                status.code(),
+                status.signal()
+            );
+            assert!(out.lines().any(|l| l.ends_with("out before")), "{seen}");
+            assert!(err.lines().any(|l| l.ends_with("err before")), "{seen}");
+            assert_eq!(status.signal(), None, "dpkg was ended by a signal: {seen}");
+            assert_eq!(status.code(), Some(0), "{seen}");
+        }
+
+        /// #4707 — with live readers, every line dpkg writes reaches them, in
+        /// order within each stream. Each stream carries more than a pipe
+        /// holds, so the install must drain both at once: a stream left
+        /// alone would stall the stand-in until the watchdog ended it.
+        #[test]
+        fn every_dpkg_line_reaches_a_live_reader_in_order() {
+            const CELL: &str = "every_dpkg_line_reaches_a_live_reader_in_order";
+            if child_of(CELL) {
+                watchdog(Duration::from_secs(60));
+                enter_self_update();
+                install_with_the_stand_in("");
+            }
+            let out = run_child(CELL, &[]);
+            let ended = format!(
+                "exit code {:?}, signal {:?}",
+                out.status.code(),
+                out.status.signal()
+            );
+            assert_eq!(out.status.signal(), None, "{}", told(&out));
+            assert_eq!(out.status.code(), Some(0), "{}", told(&out));
+            said_in_order(&out.stdout, "out").unwrap_or_else(|e| panic!("{e}; {ended}"));
+            said_in_order(&out.stderr, "err").unwrap_or_else(|e| panic!("{e}; {ended}"));
         }
 
         /// #4639, end to end: a `forward` whose tunnel client is deleted while
