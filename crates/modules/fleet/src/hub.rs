@@ -9320,4 +9320,68 @@ mod tests {
         );
         assert!(!hub.is_agent_online(agent), "a whole envelope ends it");
     }
+
+    /// #4742 — a pod's shutdown reaches an agent socket whatever its read
+    /// loop is doing when the sweep runs. The loop builds `cancel.notified()`
+    /// inside each `select!` turn (`socket.rs:709`), so a loop that is
+    /// handling a message waits on nothing at that instant: it must find the
+    /// cancel latched on its next turn, and read `by=shutdown` the way the
+    /// loop builds it (`SocketEnd::Cancelled(cancel.reason())`). A loop that
+    /// is parked on its cancel wakes at once, as it always has.
+    #[tokio::test]
+    async fn a_pods_shutdown_reaches_a_busy_agent_socket_and_wakes_a_parked_one() {
+        use crate::socket_end::SocketEnd;
+        let hub = test_hub().await;
+        let register = |agent_id| {
+            hub.register_agent(
+                agent_id,
+                ObjectId::new(),
+                ObjectId::new(),
+                OsKind::Linux,
+                3,
+                false,
+                false,
+            )
+        };
+        let (busy_id, parked_id) = (ObjectId::new(), ObjectId::new());
+        let (_tx1, busy, _rx1) = register(busy_id);
+        let (_tx2, parked, _rx2) = register(parked_id);
+
+        // The parked connection's loop: its `select!` polled the cancel and
+        // found nothing, so it waits on it. It says so once it does.
+        let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel();
+        let parked_loop = tokio::spawn(async move {
+            let notified = parked.notified();
+            tokio::pin!(notified);
+            let first = futures::poll!(notified.as_mut());
+            waiting_tx.send(first.is_pending()).unwrap();
+            notified.await;
+            SocketEnd::Cancelled(parked.reason()).by()
+        });
+        assert!(waiting_rx.await.unwrap(), "parked: nothing has fired yet");
+
+        // The busy connection's loop is handling a message: nothing of it
+        // waits on its cancel while the sweep runs.
+        let swept = hub.cancel_all_agents();
+        assert_eq!(swept.len(), 2, "the sweep names both connections");
+        assert!(swept.contains(&busy_id) && swept.contains(&parked_id));
+
+        // Its next turn builds `cancel.notified()` afresh, and the cancel is
+        // there.
+        tokio::time::timeout(Duration::from_millis(50), busy.notified())
+            .await
+            .expect("the sweep latches its cancel for a loop that is mid-dispatch (#4742)");
+        assert_eq!(
+            SocketEnd::Cancelled(busy.reason()).by(),
+            Some("shutdown"),
+            "the busy loop's disconnect line"
+        );
+
+        // The parked loop wakes, as it always has.
+        let woke = tokio::time::timeout(Duration::from_millis(50), parked_loop)
+            .await
+            .expect("the sweep wakes a loop parked on its cancel")
+            .expect("the parked loop's task");
+        assert_eq!(woke, Some("shutdown"), "the parked loop's disconnect line");
+    }
 }
