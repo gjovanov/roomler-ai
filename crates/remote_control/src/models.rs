@@ -1261,6 +1261,19 @@ pub enum RpcCap {
     /// ⚠️ Equality-matched like every verb here. No other verb starts with
     /// `tunnel-`, and it is a prefix of none.
     TunnelResume,
+    /// FR-156 P2 — a push (`rc:agent.update`) waits on this device for its
+    /// live work to end, up to the push's `deadline_secs`, before it
+    /// installs, and the device reports the push it answers in its caps'
+    /// `update_wait` word. Advertised per install path, never per build:
+    /// Windows and a Linux system daemon from P2b, a per-user Linux daemon
+    /// under its root helper from P2b2, a Mac from P2c. The server reads it
+    /// into each push's `waits` (P2a). A device that does not advertise it
+    /// installs a push at once.
+    ///
+    /// ⚠️ Equality-matched like every verb here. No other verb starts with
+    /// `update-` yet; P3's `update-notice` will, and neither is a prefix of
+    /// the other.
+    UpdateWait,
 }
 
 impl RpcCap {
@@ -1298,11 +1311,12 @@ impl RpcCap {
             Self::RcResume => "rc-resume",
             Self::WsHandover => "ws-handover",
             Self::TunnelResume => "tunnel-resume",
+            Self::UpdateWait => "update-wait",
         }
     }
 
     /// Every verb THIS build knows about.
-    pub const ALL: [RpcCap; 26] = [
+    pub const ALL: [RpcCap; 27] = [
         Self::Exec,
         Self::Originate,
         Self::Ssh,
@@ -1329,6 +1343,7 @@ impl RpcCap {
         Self::RcResume,
         Self::WsHandover,
         Self::TunnelResume,
+        Self::UpdateWait,
     ];
 
     /// Parse a wire verb. `None` for anything unrecognised — see
@@ -12062,7 +12077,6 @@ mod fr138_resume_tests {
             RpcCap::from_wire("tunnel-resume"),
             Some(RpcCap::TunnelResume)
         );
-        assert_eq!(RpcCap::ALL.len(), 26);
         assert!(!RETIRED_RPC_VERBS.contains(&"tunnel-resume"));
         for near in [
             "tunnel",
@@ -12087,6 +12101,42 @@ mod fr138_resume_tests {
                 !cap.wire().starts_with("tunnel-resume")
                     && !"tunnel-resume".starts_with(cap.wire()),
                 "{cap:?} and tunnel-resume must not be prefixes of each other"
+            );
+        }
+    }
+
+    /// FR-156 P2a: the push's verb is the 27th, spelled once, and matched by
+    /// equality: no near spelling and no other verb reads as it. A push's
+    /// `waits` is true only for a device that advertises exactly this, so a
+    /// near spelling read as it would show a wait the device never makes.
+    #[test]
+    fn update_wait_is_spelled_once_and_matched_by_equality() {
+        assert_eq!(RpcCap::UpdateWait.wire(), "update-wait");
+        assert_eq!(RpcCap::from_wire("update-wait"), Some(RpcCap::UpdateWait));
+        assert_eq!(RpcCap::ALL.len(), 27);
+        assert!(!RETIRED_RPC_VERBS.contains(&"update-wait"));
+        for near in [
+            "update",
+            "update-",
+            "update-wai",
+            "update-wait ",
+            "update-waits",
+            "UPDATE-WAIT",
+            "update-notice",
+            "wait",
+        ] {
+            assert!(
+                !caps(&[near]).has_rpc(RpcCap::UpdateWait),
+                "{near:?} must not read as update-wait"
+            );
+        }
+        let both = caps(&["tunnel-resume", "update-wait"]);
+        assert!(both.has_rpc(RpcCap::UpdateWait) && both.has_rpc(RpcCap::TunnelResume));
+        assert!(!caps(&["update-wait"]).has_rpc(RpcCap::TunnelResume));
+        for cap in RpcCap::ALL.into_iter().filter(|c| *c != RpcCap::UpdateWait) {
+            assert!(
+                !cap.wire().starts_with("update-wait") && !"update-wait".starts_with(cap.wire()),
+                "{cap:?} and update-wait must not be prefixes of each other"
             );
         }
     }

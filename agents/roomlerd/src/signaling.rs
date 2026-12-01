@@ -6753,7 +6753,7 @@ async fn handle_server_msg(
         // actual check/download/install runs there (same gates as the
         // periodic path: 5-min install-storm cooldown; the live-work gate
         // is bypassed with a warn naming it: the operator asked NOW).
-        ServerMsg::UpdateNow { pin } => {
+        ServerMsg::UpdateNow { pin, .. } => {
             // Multi-org P1: the self-updater is machine-wide, so only the
             // PRIMARY enrollment may drive it — a secondary org's admin
             // must not force-update a binary shared with every other org.

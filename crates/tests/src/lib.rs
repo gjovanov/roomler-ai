@@ -323,6 +323,12 @@ mod plan_limit_tests;
 mod privacy_activity_tests;
 #[cfg(test)]
 mod privacy_gate_tests;
+/// FR-156 P2a — an operator's update push carries its deadline and its id to
+/// the device's socket, says which targets wait for their live work (the
+/// `update-wait` verb), sends every push at once with `rc.update_wait` off,
+/// and the device's `update_wait` word reaches its row from the caps.
+#[cfg(test)]
+mod push_deadline_tests;
 #[cfg(test)]
 mod rate_limit_tests;
 /// #4042 — a viewer's hang-up of a session that runs through the cross-pod

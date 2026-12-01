@@ -2254,6 +2254,12 @@ pub struct TriggerUpdateRequest {
     /// is refused unless this is set.
     #[serde(default)]
     pub force: bool,
+    /// FR-156 P2a — how long the device may wait for its live work to end
+    /// before it installs, in seconds; `0` is at once. Omitted = 900. The
+    /// route resolves it ([`push_deadline`]): at most 7 × 3600, and 0 while
+    /// `rc.update_wait` is off.
+    #[serde(default)]
+    pub deadline_secs: Option<u32>,
 }
 
 /// Order a release tag / bare semver as `(major, minor, patch, pre_rank)` —
@@ -2326,6 +2332,14 @@ pub struct TriggerUpdateResult {
     /// full outbound queue); offline agents pick the release up on their own
     /// periodic check anyway.
     pub delivered: bool,
+    /// FR-156 P2a — the device waits for its live work, up to the push's
+    /// deadline, before it installs: the push was `delivered` and the device
+    /// advertises `update-wait` (FR-156 P2b). `false` is a device that
+    /// installs a push at once, as every device before P2b does, or a push
+    /// that reached no socket. ⚠️ Not that it IS waiting: only the device's
+    /// own word says that (`AgentCaps::update_wait`), and the dashboard reads
+    /// "sent, no answer yet" until a word names this push.
+    pub waits: bool,
     /// FR-2: set (with the reason) when the push was NOT sent because the
     /// pin would downgrade this agent and `force` wasn't given. FR-67 P7:
     /// also when the device said it would not act on it (a secondary
@@ -2349,6 +2363,57 @@ fn device_refusal(
 ) -> Option<(&'static str, String)> {
     caps.update_refusal()
         .map(|r| (r.code(), r.reason().to_string()))
+}
+
+/// FR-156 P2a — the deadline a push goes out with, from what its body asked
+/// (`asked`) and the server's switch (`rc.update_wait`). Always a number:
+/// 900 when the body names none, the number asked up to 7 × 3600, and 0
+/// while the switch is off.
+///
+/// The seam: every push goes out at once, as before P2a.
+pub(crate) fn push_deadline(_asked: Option<u32>, _update_wait: bool) -> u32 {
+    0
+}
+
+/// FR-156 P2a — one push request, as it goes to every target it reaches: the
+/// pin and the deadline, the same for each.
+struct Push {
+    pin: Option<String>,
+    deadline_secs: u32,
+}
+
+impl Push {
+    fn new(pin: Option<String>, asked: Option<u32>, update_wait: bool) -> Self {
+        Self {
+            pin,
+            deadline_secs: push_deadline(asked, update_wait),
+        }
+    }
+
+    fn frame(&self) -> roomler_ai_remote_control::signaling::ServerMsg {
+        roomler_ai_remote_control::signaling::ServerMsg::UpdateNow {
+            pin: self.pin.clone(),
+            deadline_secs: Some(self.deadline_secs),
+        }
+    }
+
+    /// The push to one target: `send` takes the frame and says whether it
+    /// reached a live socket of the device's; the target's result comes back.
+    fn to(
+        &self,
+        aid: ObjectId,
+        _caps: &roomler_ai_remote_control::models::AgentCaps,
+        send: impl FnOnce(roomler_ai_remote_control::signaling::ServerMsg) -> bool,
+    ) -> TriggerUpdateResult {
+        let delivered = send(self.frame());
+        TriggerUpdateResult {
+            agent_id: aid.to_hex(),
+            delivered,
+            waits: false,
+            refused: None,
+            refused_code: None,
+        }
+    }
 }
 
 /// POST /api/tenant/{tid}/agent/{agent_id}/update — push `rc:agent.update`
@@ -2402,24 +2467,15 @@ pub async fn trigger_agent_update(
         return Err(ApiError::Conflict(reason));
     }
 
-    let pin = body.pin;
-    let delivered = state
-        .rc_hub
-        .send_to_agent(
-            aid,
-            roomler_ai_remote_control::signaling::ServerMsg::UpdateNow { pin: pin.clone() },
-        )
-        .is_ok();
+    let push = Push::new(body.pin, body.deadline_secs, state.settings.rc.update_wait);
+    let result = push.to(aid, &agent.capabilities, |frame| {
+        state.rc_hub.send_to_agent(aid, frame).is_ok()
+    });
     tracing::info!(
-        admin = %auth.user_id, agent = %aid, ?pin, delivered,
+        admin = %auth.user_id, agent = %aid, pin = ?push.pin, delivered = result.delivered,
         "operator-triggered agent self-update"
     );
-    Ok(Json(TriggerUpdateResult {
-        agent_id: aid.to_hex(),
-        delivered,
-        refused: None,
-        refused_code: None,
-    }))
+    Ok(Json(result))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -2436,6 +2492,10 @@ pub struct BulkTriggerUpdateRequest {
     /// one already-updated device.
     #[serde(default)]
     pub force: bool,
+    /// FR-156 P2a — the push's deadline, the same for every target (see
+    /// `TriggerUpdateRequest::deadline_secs`).
+    #[serde(default)]
+    pub deadline_secs: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2476,10 +2536,14 @@ pub async fn trigger_agents_update(
     .await?;
     let Json(body) = body?;
 
-    // (id, reported version, the device's own refusal) — the FR-2 guard needs
-    // the version per target (#3565: `None` while the daemon has not reported
-    // one), FR-67 P7 what the device's hello said.
-    type Target = (ObjectId, Option<String>, Option<(&'static str, String)>);
+    // (id, reported version, caps) — the FR-2 guard needs the version per
+    // target (#3565: `None` while the daemon has not reported one), FR-67 P7
+    // and FR-156 P2a what the device's caps say.
+    type Target = (
+        ObjectId,
+        Option<String>,
+        roomler_ai_remote_control::models::AgentCaps,
+    );
     let targets: Vec<Target> = match body.agent_ids {
         Some(ids) if !ids.is_empty() => {
             let mut out = Vec::with_capacity(ids.len());
@@ -2489,8 +2553,8 @@ pub async fn trigger_agents_update(
                 // Tenant-scope every explicit target — LIVE, like the
                 // "all devices" arm below, which lists live rows only.
                 let a = state.agents.find_live_in_tenant(tid, aid).await?;
-                let refusal = device_refusal(&a.capabilities);
-                out.push((aid, a.reported_version().map(str::to_string), refusal));
+                let version = a.reported_version().map(str::to_string);
+                out.push((aid, version, a.capabilities));
             }
             out
         }
@@ -2509,22 +2573,22 @@ pub async fn trigger_agents_update(
             page.items
                 .into_iter()
                 .filter_map(|a| {
-                    let refusal = device_refusal(&a.capabilities);
                     let version = a.reported_version().map(str::to_string);
-                    a.id.map(|i| (i, version, refusal))
+                    a.id.map(|i| (i, version, a.capabilities))
                 })
                 .collect()
         }
     };
 
+    let push = Push::new(body.pin, body.deadline_secs, state.settings.rc.update_wait);
     let mut results = Vec::with_capacity(targets.len());
     let mut delivered = 0usize;
     let mut refused = 0usize;
-    for (aid, version, device) in &targets {
+    for (aid, version, caps) in &targets {
         // FR-2: skip (never fail the batch) targets a stale pin would
         // downgrade. #3565: skip, unless forced, targets with no reported
         // version.
-        if let Some(pin) = body.pin.as_deref()
+        if let Some(pin) = push.pin.as_deref()
             && !body.force
             && let Some((code, reason)) = pin_refusal(pin, version.as_deref())
         {
@@ -2532,6 +2596,7 @@ pub async fn trigger_agents_update(
             results.push(TriggerUpdateResult {
                 agent_id: aid.to_hex(),
                 delivered: false,
+                waits: false,
                 refused: Some(reason),
                 refused_code: Some(code),
             });
@@ -2539,38 +2604,28 @@ pub async fn trigger_agents_update(
         }
         // FR-67 P7: skip (never fail the batch) a device that said it would
         // ignore or drop the push, and say why, rather than count it delivered.
-        if let Some((code, reason)) = device {
+        if let Some((code, reason)) = device_refusal(caps) {
             refused += 1;
             results.push(TriggerUpdateResult {
                 agent_id: aid.to_hex(),
                 delivered: false,
-                refused: Some(reason.clone()),
+                waits: false,
+                refused: Some(reason),
                 refused_code: Some(code),
             });
             continue;
         }
-        let ok = state
-            .rc_hub
-            .send_to_agent(
-                *aid,
-                roomler_ai_remote_control::signaling::ServerMsg::UpdateNow {
-                    pin: body.pin.clone(),
-                },
-            )
-            .is_ok();
-        if ok {
+        let result = push.to(*aid, caps, |frame| {
+            state.rc_hub.send_to_agent(*aid, frame).is_ok()
+        });
+        if result.delivered {
             delivered += 1;
         }
-        results.push(TriggerUpdateResult {
-            agent_id: aid.to_hex(),
-            delivered: ok,
-            refused: None,
-            refused_code: None,
-        });
+        results.push(result);
     }
     tracing::info!(
         admin = %auth.user_id, tenant = %tid,
-        requested = targets.len(), delivered, refused, pin = ?body.pin,
+        requested = targets.len(), delivered, refused, pin = ?push.pin,
         "operator-triggered bulk agent self-update"
     );
     Ok(Json(BulkTriggerUpdateResponse {
@@ -3714,5 +3769,131 @@ mod tunnel_client_presence_tests {
             sockets.clients.is_empty(),
             "the last socket out removes its client's entry"
         );
+    }
+}
+
+#[cfg(test)]
+mod push_deadline_tests {
+    //! FR-156 P2a — a push's deadline, its id, and which of its targets wait
+    //! for their live work. Everything is read as JSON, the shape the device
+    //! and the dashboard see.
+    use super::{Push, push_deadline};
+    use bson::oid::ObjectId;
+    use roomler_ai_remote_control::models::AgentCaps;
+    use roomler_ai_remote_control::signaling::ServerMsg;
+    use serde_json::Value;
+
+    fn caps(rpc: &[&str]) -> AgentCaps {
+        AgentCaps {
+            rpc: rpc.iter().map(|word| word.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// One push to one target: the frame handed to its socket, which takes
+    /// it when `live`, and the target's result.
+    fn push_one(push: &Push, caps: &AgentCaps, live: bool) -> (Value, Value) {
+        let mut sent = Value::Null;
+        let result = push.to(ObjectId::new(), caps, |frame: ServerMsg| {
+            sent = serde_json::to_value(&frame).unwrap();
+            live
+        });
+        (sent, serde_json::to_value(&result).unwrap())
+    }
+
+    /// W11 — the default 900, `0`, the clamp; `waits` true only for
+    /// `update-wait`; each push's own `push_id`, on the frame and on its
+    /// target's result.
+    #[test]
+    fn a_push_carries_its_deadline_and_says_who_waits() {
+        // The number: 900 when the body names none, `0` at once, the number
+        // asked up to 7 h, and never more.
+        assert_eq!(push_deadline(None, true), 900);
+        assert_eq!(push_deadline(Some(0), true), 0);
+        assert_eq!(push_deadline(Some(1_800), true), 1_800);
+        assert_eq!(push_deadline(Some(25_200), true), 25_200);
+        assert_eq!(push_deadline(Some(25_201), true), 25_200);
+        assert_eq!(push_deadline(Some(u32::MAX), true), 25_200);
+
+        let waits = caps(&["exec", "update-wait"]);
+        let push = Push::new(None, None, true);
+        let (frame, result) = push_one(&push, &waits, true);
+        assert_eq!(frame["t"], "rc:agent.update");
+        assert_eq!(
+            frame["deadline_secs"], 900,
+            "the frame names the number: {frame}"
+        );
+        assert!(
+            frame["push_id"].as_str().is_some_and(|id| !id.is_empty()),
+            "the frame names its push: {frame}"
+        );
+        assert_eq!(result["delivered"], true);
+        assert_eq!(result["waits"], true, "update-wait: it waits: {result}");
+        assert_eq!(
+            result["push_id"], frame["push_id"],
+            "the push the frame named"
+        );
+        assert_eq!(result["deadline_secs"], 900);
+
+        // The number asked goes out as asked, clamped, on the frame and on
+        // the result.
+        for (asked, sent) in [(0, 0), (1_800, 1_800), (u32::MAX, 25_200)] {
+            let (frame, result) = push_one(&Push::new(None, Some(asked), true), &waits, true);
+            assert_eq!(frame["deadline_secs"], sent, "{asked}");
+            assert_eq!(result["deadline_secs"], sent, "{asked}");
+        }
+
+        // `waits` is true only for `update-wait` itself, and only for a push
+        // that reached a socket. A device that installs at once still has the
+        // push's id: the row says it installs at once.
+        for rpc in [
+            &[][..],
+            &["exec"][..],
+            &["update"][..],
+            &["update-waits"][..],
+            &["update-notice"][..],
+            &["tunnel-resume"][..],
+        ] {
+            let (_, result) = push_one(&push, &caps(rpc), true);
+            assert_eq!(result["delivered"], true, "{rpc:?}");
+            assert_eq!(result["waits"], false, "{rpc:?} installs at once: {result}");
+            assert_eq!(result["push_id"], frame["push_id"], "{rpc:?}");
+        }
+        let (_, offline) = push_one(&push, &waits, false);
+        assert_eq!(offline["delivered"], false);
+        assert_eq!(offline["waits"], false, "no socket took it: {offline}");
+        assert!(
+            offline.get("push_id").is_none(),
+            "no push to answer: {offline}"
+        );
+        assert!(offline.get("deadline_secs").is_none(), "{offline}");
+
+        // Each push has its own id, and every target of one push the same.
+        let (a, _) = push_one(&Push::new(None, None, true), &waits, true);
+        let (b, _) = push_one(&Push::new(None, None, true), &waits, true);
+        assert_ne!(a["push_id"], b["push_id"], "two pushes, two ids");
+        let (other, _) = push_one(&push, &caps(&[]), true);
+        assert_eq!(other["push_id"], frame["push_id"], "one push, one id");
+
+        // A pin rides beside them, as before.
+        let pinned = Push::new(Some("agent-v0.4.243".into()), None, true);
+        let (frame, _) = push_one(&pinned, &waits, true);
+        assert_eq!(frame["pin"], "agent-v0.4.243");
+    }
+
+    /// K2a — with `rc.update_wait` off every push goes out at once:
+    /// `deadline_secs: 0`, whatever the body asked. Green on the seam by
+    /// design, which sends every push at once.
+    #[test]
+    fn with_the_switch_off_every_push_goes_out_at_once() {
+        for asked in [None, Some(0), Some(900), Some(25_200), Some(u32::MAX)] {
+            assert_eq!(push_deadline(asked, false), 0, "{asked:?}");
+            let (frame, _) = push_one(
+                &Push::new(None, asked, false),
+                &caps(&["update-wait"]),
+                true,
+            );
+            assert_eq!(frame["deadline_secs"], 0, "{asked:?}: {frame}");
+        }
     }
 }
