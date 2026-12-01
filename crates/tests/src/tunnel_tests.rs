@@ -87,6 +87,27 @@
 //!   (#4639) — a row that cannot be read, here gone outright, is answered
 //!   `origin_lookup_failed`, which every client retries, and no session starts.
 //!
+//! * `a_forward_from_an_origin_the_server_has_ended_is_refused_and_its_exit_hears_nothing`
+//!   (#4749) — once the server has ended a device origin's connection, its next
+//!   forward is refused `acl_denied` with `origin refused`, and audited, and the
+//!   session's exit hears nothing more from its side: no forward, no SDP offer,
+//!   ICE or QUIC candidate.
+//!
+//! * `a_forward_from_a_device_is_refused_while_its_row_refuses_it_or_cannot_be_read`
+//!   (#4749) — a device origin's forward reads its row: quarantined or deleted
+//!   refuses it with fleet's reason, a row that cannot be read refuses it too,
+//!   and none of it ends the session, whose next forward goes through once the
+//!   row is back.
+//!
+//! * `a_forward_from_a_deleted_tunnel_client_is_refused_before_its_sockets_next_check`
+//!   (#4749) — a tunnel client's forward asks the admission rule about its row:
+//!   once the client is deleted, its next forward is refused with the rule's
+//!   reason before its socket's 60 s check has run.
+//!
+//! * `a_forward_from_a_live_origin_is_admitted_as_before` (#4749) — the
+//!   control: a live device's forward (to another device, and to itself) and a
+//!   live tunnel client's reach the exit.
+//!
 //! * `agent_daemon_originated_forward_reaches_target` (P3b-2 PR-C) — the
 //!   DAEMON consumer end-to-end: origin A's REAL signaling loop runs with a
 //!   `TunnelClientHub`, the test drives `create_forward` on it (the LocalAPI
@@ -118,7 +139,9 @@
 //! field gate.
 
 use crate::fixtures::test_app::TestApp;
-use crate::tunnel_policy_permission_tests::{Ws as TunnelWs, connect_tunnel_client};
+use crate::tunnel_policy_permission_tests::{
+    Ws as TunnelWs, connect_tunnel_client, frame_for_flow,
+};
 use futures::{SinkExt, StreamExt};
 use roomler_ai_mod_fleet::hub::REMOVED_CLOSE_WITHIN;
 use roomlerd::config::AgentConfig;
@@ -2346,6 +2369,475 @@ async fn an_open_from_an_agent_origin_whose_row_is_gone_is_answered_origin_looku
         "a row that cannot be read is retried, never refused for good"
     );
     assert!(!started, "no session starts");
+}
+
+/// #4749 — the hello a device or a tunnel client sends before it opens a
+/// session as that session's client.
+fn client_hello() -> Value {
+    json!({
+        "t": "rc:tunnel.hello",
+        "role": "client",
+        "version": "0.3.0",
+        "supported_transports": ["webrtc-dc-v1"],
+    })
+}
+
+/// #4749 — the policy the forward cells run under: any principal of the org,
+/// a device's or a tunnel client's, may reach the loopback range's high ports
+/// on any of its devices, over TCP or UDP.
+async fn allow_loopback_forwards(app: &TestApp, seeded: &crate::fixtures::seed::SeededTenant) {
+    let resp = app
+        .auth_post(
+            &format!("/api/tenant/{}/tunnel-policy", seeded.tenant_id),
+            &seeded.admin.access_token,
+        )
+        .json(&json!({
+            "name": "allow-loopback",
+            "subjects": [{ "kind": "all_users" }],
+            "targets": [{ "kind": "all_agents" }],
+            "allowlist": [{
+                "host_pattern": { "kind": "cidr", "value": "127.0.0.0/8" },
+                "port_range": { "low": 9000, "high": 9999 }
+            }],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        resp.status().is_success(),
+        "the policy is created: {}",
+        resp.status()
+    );
+}
+
+/// #4749 — a forward request over `proto` (`tcp` or `udp`) for `flow` on
+/// `session`, to a port [`allow_loopback_forwards`] grants.
+fn forward_request(proto: &str, session: &str, flow: u64) -> Value {
+    json!({
+        "t": format!("rc:tunnel.{proto}.request"),
+        "session_id": session,
+        "flow_id": flow,
+        "dst_host": "127.0.0.1",
+        "dst_port": 9000,
+    })
+}
+
+/// #4749 — one of each frame, other than a forward request, that the server
+/// relays from a session's client to its exit, under the name the exit hears
+/// it by: an SDP offer, an ICE candidate and a QUIC candidate. `mark` tells
+/// one call's frames from another's.
+fn client_signals(session: &str, mark: u64) -> [Value; 3] {
+    [
+        json!({
+            "t": "rc:tunnel.sdp.offer",
+            "session_id": session,
+            "sdp": format!("v=0 offer {mark}"),
+        }),
+        json!({
+            "t": "rc:tunnel.ice",
+            "session_id": session,
+            "candidate": {
+                "candidate": format!("candidate:{mark} 1 udp 1 127.0.0.1 9 typ host"),
+            },
+        }),
+        json!({
+            "t": "rc:tunnel.quic.candidate",
+            "session_id": session,
+            "addrs": [format!("127.0.0.1:{}", 4000 + mark)],
+        }),
+    ]
+}
+
+/// #4749 — the forward of `flow` over `proto`, refused for its origin: the
+/// reject the session's client is told within 5 s, `acl_denied` with a reason
+/// that starts `origin refused`. The reason, or what was wrong.
+async fn refused_for_its_origin(
+    ws: &mut AgentWs,
+    proto: &str,
+    flow: u64,
+) -> Result<String, String> {
+    use roomler_ai_mod_network::tunnel::REJECT_REASON_ORIGIN_REFUSED;
+
+    let Some(reject) = frame_for_flow(ws, &format!("rc:tunnel.{proto}.reject"), flow).await else {
+        return Err(format!(
+            "{proto} flow {flow}: wants a reject, and none came within 5 s"
+        ));
+    };
+    let reason = reject["reason"].as_str().unwrap_or_default();
+    if reject["kind"] != "acl_denied" || !reason.starts_with(REJECT_REASON_ORIGIN_REFUSED) {
+        return Err(format!(
+            "{proto} flow {flow}: wants acl_denied with {REJECT_REASON_ORIGIN_REFUSED:?}: {reject}"
+        ));
+    }
+    Ok(reason.to_string())
+}
+
+/// #4749 — the flows of the forwards the exit hears, in order, up to and with
+/// `flow`'s, within 5 s. A forward the exit heard before `flow`'s is listed
+/// before it.
+async fn forwards_until(ws: &mut AgentWs, flow: u64) -> Vec<u64> {
+    let mut heard = Vec::new();
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(until, ws.next()).await {
+        let Message::Text(text) = msg else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if v["t"] == "rc:tunnel.tcp.forward" || v["t"] == "rc:tunnel.udp.forward" {
+            let at = v["flow_id"].as_u64().unwrap_or_default();
+            heard.push(at);
+            if at == flow {
+                break;
+            }
+        }
+    }
+    heard
+}
+
+/// #4749 — what the exit hears of `session` that the server relays from the
+/// session's client (a forward, an SDP offer, an ICE or a QUIC candidate),
+/// until the session's terminate or `until`: each such frame, and whether the
+/// terminate came.
+async fn relayed_until_its_end(
+    ws: &mut AgentWs,
+    session: &str,
+    until: tokio::time::Instant,
+) -> (Vec<Value>, bool) {
+    let relayed = [
+        "rc:tunnel.tcp.forward",
+        "rc:tunnel.udp.forward",
+        "rc:tunnel.sdp.offer",
+        "rc:tunnel.ice",
+        "rc:tunnel.quic.candidate",
+    ];
+    let mut heard = Vec::new();
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(until, ws.next()).await {
+        let Message::Text(text) = msg else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if v["session_id"] != session {
+            continue;
+        }
+        if v["t"] == "rc:tunnel.terminate" {
+            return (heard, true);
+        }
+        if relayed.iter().any(|t| v["t"] == *t) {
+            heard.push(v);
+        }
+    }
+    (heard, false)
+}
+
+/// #4749 — once the server has ended a device origin's connection, the forward
+/// gate reads that end before anything else: each forward the device asks for
+/// on its session, TCP and UDP, is refused `acl_denied` with `origin refused`,
+/// and audited, and the three frames the server relays from a session's client
+/// (an SDP offer, an ICE and a QUIC candidate) are relayed no more. The exit
+/// hears none of it, up to the session's end within the bound. The device's row
+/// stays live throughout: the end alone is what is read. Before the end, each
+/// of those frames reaches the exit.
+#[tokio::test]
+async fn a_forward_from_an_origin_the_server_has_ended_is_refused_and_its_exit_hears_nothing() {
+    use crate::tunnel_policy_permission_tests::assert_no_problems;
+    use bson::{doc, oid::ObjectId};
+    use roomler_ai_mod_fleet::hub::KickOutcome;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4749-ended").await;
+    allow_loopback_forwards(&app, &seeded).await;
+    let (a_id, a_tok) = enroll_agent(&app, &seeded, "mach-4749-ended-A", "origin-A").await;
+    let (b_id, b_tok) = enroll_agent(&app, &seeded, "mach-4749-ended-B", "exit-B").await;
+    let mut a_ws = connect_agent_ws(&app, &a_tok, "origin-A").await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    wait_agent_online(&app, &seeded, &a_id).await;
+    wait_agent_online(&app, &seeded, &b_id).await;
+    send_frame(&mut a_ws, client_hello()).await;
+    let session = open_tunnel_from(&mut a_ws, &b_id).await;
+
+    // While the server holds the device's connection, each frame reaches the
+    // exit.
+    for sent in client_signals(&session, 1) {
+        let t = sent["t"].as_str().expect("a frame's name").to_owned();
+        send_frame(&mut a_ws, sent).await;
+        let heard = read_until(&mut b_ws, &t)
+            .await
+            .unwrap_or_else(|| panic!("the exit hears the device's {t}"));
+        assert_eq!(heard["session_id"], session.as_str(), "{heard}");
+    }
+    for (proto, flow) in [("tcp", 1), ("udp", 2)] {
+        send_frame(&mut a_ws, forward_request(proto, &session, flow)).await;
+        frame_for_flow(&mut b_ws, &format!("rc:tunnel.{proto}.forward"), flow)
+            .await
+            .unwrap_or_else(|| panic!("the exit hears the device's {proto} forward"));
+    }
+
+    // The server ends the device's connection, untold; its row stays live.
+    let origin = ObjectId::parse_str(&a_id).unwrap();
+    let kicked = app.state.fleet().rc_hub.kick_removed_agent(origin, false);
+    assert_eq!(
+        kicked,
+        KickOutcome::NotTold,
+        "the server ends the device's connection"
+    );
+    let until = tokio::time::Instant::now() + REMOVED_CLOSE_WITHIN + Duration::from_secs(5);
+
+    for sent in client_signals(&session, 2) {
+        send_frame(&mut a_ws, sent).await;
+    }
+    let mut wrong = Vec::new();
+    for (proto, flow) in [("tcp", 3), ("udp", 4)] {
+        send_frame(&mut a_ws, forward_request(proto, &session, flow)).await;
+        if let Err(e) = refused_for_its_origin(&mut a_ws, proto, flow).await {
+            wrong.push(e);
+        }
+    }
+    let audited = app
+        .db
+        .collection::<bson::Document>("tunnel_audit")
+        .count_documents(doc! {
+            "tunnel_session_id": ObjectId::parse_str(&session).unwrap(),
+            "kind": "tcp_reject",
+            "reason": { "$regex": "origin refused" },
+        })
+        .await
+        .unwrap();
+    if audited != 2 {
+        wrong.push(format!("wants both refusals audited, and {audited} are"));
+    }
+    let (heard, ended) = relayed_until_its_end(&mut b_ws, &session, until).await;
+    if !heard.is_empty() {
+        wrong.push(format!(
+            "wants the exit to hear nothing more from the device, and it heard {heard:?}"
+        ));
+    }
+    if !ended {
+        wrong.push("wants the session to end within the bound".into());
+    }
+    assert_no_problems("a forward from an origin the server has ended", &wrong);
+}
+
+/// #4749 — a device origin's forward reads the device's own row, in the read
+/// that fetches the exit's, and judges it by fleet's rule for a device
+/// (`auth_agent::refusal_reason`), as the device's open does: quarantined or
+/// deleted refuses the forward `acl_denied` with `origin refused` and the
+/// rule's reason, and a row that cannot be read, here gone outright, refuses
+/// it too. A refusal ends neither the session nor the socket: with the row as
+/// it was, the next forward reaches the exit, and the exit never hears a
+/// refused one. The pod's row round is off here, so what is seen is the
+/// forward's own read.
+#[tokio::test]
+async fn a_forward_from_a_device_is_refused_while_its_row_refuses_it_or_cannot_be_read() {
+    use crate::tunnel_policy_permission_tests::assert_no_problems;
+    use bson::{doc, oid::ObjectId};
+    use roomler_ai_mod_network::tunnel::REJECT_REASON_ORIGIN_REFUSED;
+
+    let app = TestApp::spawn_with_settings(|s| s.rc.row_liveness_check = false).await;
+    let seeded = app.seed_tenant("t4749-row").await;
+    allow_loopback_forwards(&app, &seeded).await;
+    let (a_id, a_tok) = enroll_agent(&app, &seeded, "mach-4749-row-A", "origin-A").await;
+    let (b_id, b_tok) = enroll_agent(&app, &seeded, "mach-4749-row-B", "exit-B").await;
+    let mut a_ws = connect_agent_ws(&app, &a_tok, "origin-A").await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    wait_agent_online(&app, &seeded, &a_id).await;
+    wait_agent_online(&app, &seeded, &b_id).await;
+    send_frame(&mut a_ws, client_hello()).await;
+    let session = open_tunnel_from(&mut a_ws, &b_id).await;
+    let origin = ObjectId::parse_str(&a_id).unwrap();
+    let agents = app.db.collection::<bson::Document>("agents");
+    let as_it_was = agents
+        .find_one(doc! { "_id": origin })
+        .await
+        .unwrap()
+        .expect("the device's row");
+
+    let mut wrong = Vec::new();
+    let mut flow = 0;
+    for (name, row, why) in [
+        (
+            "Quarantined",
+            OriginRow::Set(doc! { "status": "quarantined" }),
+            Some("device is quarantined"),
+        ),
+        // A tombstone that still reads `online`.
+        (
+            "Deleted",
+            OriginRow::Set(doc! { "deleted_at": bson::DateTime::now() }),
+            Some("device has been deleted"),
+        ),
+        ("Gone", OriginRow::Gone, None),
+    ] {
+        // As it was, the forward reaches the exit, and no refused one came
+        // before it.
+        flow += 1;
+        send_frame(&mut a_ws, forward_request("tcp", &session, flow)).await;
+        let heard = forwards_until(&mut b_ws, flow).await;
+        if heard != [flow] {
+            wrong.push(format!(
+                "{name}: wants the exit to hear forward {flow} alone, and it heard {heard:?}"
+            ));
+        }
+        match row {
+            OriginRow::Set(fields) => {
+                let changed = agents
+                    .update_one(doc! { "_id": origin }, doc! { "$set": fields })
+                    .await
+                    .unwrap();
+                assert_eq!(changed.matched_count, 1, "{name}: the row is changed");
+            }
+            OriginRow::Gone => {
+                let deleted = agents.delete_one(doc! { "_id": origin }).await.unwrap();
+                assert_eq!(deleted.deleted_count, 1, "{name}: the row is deleted");
+            }
+        }
+        flow += 1;
+        send_frame(&mut a_ws, forward_request("tcp", &session, flow)).await;
+        match refused_for_its_origin(&mut a_ws, "tcp", flow).await {
+            Ok(reason) => {
+                if let Some(why) = why
+                    && reason != format!("{REJECT_REASON_ORIGIN_REFUSED}: {why}")
+                {
+                    wrong.push(format!(
+                        "{name}: wants the rule's reason {why:?}, and the reason is {reason:?}"
+                    ));
+                }
+            }
+            Err(e) => wrong.push(format!("{name}: {e}")),
+        }
+        // The row as it was.
+        agents.delete_one(doc! { "_id": origin }).await.unwrap();
+        agents.insert_one(as_it_was.clone()).await.unwrap();
+    }
+    flow += 1;
+    send_frame(&mut a_ws, forward_request("tcp", &session, flow)).await;
+    let heard = forwards_until(&mut b_ws, flow).await;
+    if heard != [flow] {
+        wrong.push(format!(
+            "wants the session to carry forward {flow} alone to the exit, and it heard {heard:?}"
+        ));
+    }
+    assert_no_problems("a forward from a device whose row refuses it", &wrong);
+}
+
+/// #4749 — a tunnel client's forward asks the admission rule
+/// (`tunnel_admission::refusal`) about the client's row, with the generation
+/// its socket was admitted at, as its open does: once the client is deleted,
+/// as its removal writes its row, its next forward is refused `acl_denied`
+/// with `origin refused` and the rule's reason, the exit hears no forward, and
+/// the socket is still served, its 60 s check yet to run.
+#[tokio::test]
+async fn a_forward_from_a_deleted_tunnel_client_is_refused_before_its_sockets_next_check() {
+    use bson::oid::ObjectId;
+    use roomler_ai_mod_network::tunnel::REJECT_REASON_ORIGIN_REFUSED;
+    use roomler_ai_mod_network::tunnel_admission::Refusal;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4749-client-deleted").await;
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    allow_loopback_forwards(&app, &seeded).await;
+    let (exit_id, exit_token) = enroll_agent(&app, &seeded, "mach-4749-client-exit", "exit").await;
+    let mut exit = connect_agent_ws(&app, &exit_token, "exit").await;
+    wait_agent_online(&app, &seeded, &exit_id).await;
+    let (client_id, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "mach-4749-client", "Deleted").await;
+    let cid = ObjectId::parse_str(&client_id).unwrap();
+    let mut client = connect_tunnel_client(&app, &token).await;
+    send_frame(&mut client, client_hello()).await;
+    let session = open_tunnel_from(&mut client, &exit_id).await;
+
+    send_frame(&mut client, forward_request("tcp", &session, 1)).await;
+    assert_eq!(
+        forwards_until(&mut exit, 1).await,
+        [1],
+        "the live client's forward reaches the exit"
+    );
+
+    assert!(
+        app.state
+            .network()
+            .tunnel_clients
+            .soft_delete(tid, cid)
+            .await
+            .unwrap(),
+        "the client's row reads deleted"
+    );
+    send_frame(&mut client, forward_request("tcp", &session, 2)).await;
+    let reason = refused_for_its_origin(&mut client, "tcp", 2)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        reason,
+        format!(
+            "{REJECT_REASON_ORIGIN_REFUSED}: {}",
+            Refusal::Deleted.reason()
+        ),
+        "the rule's reason"
+    );
+    served_unrevoked(&mut client)
+        .await
+        .expect("the socket is still served: its check has not run");
+    // A forward relayed to the exit would have been queued to it before the
+    // reject was queued to the client.
+    let mut heard = Vec::new();
+    let until = tokio::time::Instant::now() + Duration::from_secs(1);
+    while let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout_at(until, exit.next()).await
+    {
+        if let Ok(v) = serde_json::from_str::<Value>(&text)
+            && v["t"] == "rc:tunnel.tcp.forward"
+        {
+            heard.push(v);
+        }
+    }
+    assert!(heard.is_empty(), "the exit hears no forward: {heard:?}");
+}
+
+/// #4749 — the control: the forwards of a live origin reach their exit, as
+/// they did before the forward gate read the origin. A device's TCP and UDP
+/// forwards to another device, its forward to itself (the one row is both the
+/// origin's and the exit's), and a tunnel client's forward.
+#[tokio::test]
+async fn a_forward_from_a_live_origin_is_admitted_as_before() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("t4749-live").await;
+    allow_loopback_forwards(&app, &seeded).await;
+    let (a_id, a_tok) = enroll_agent(&app, &seeded, "mach-4749-live-A", "origin-A").await;
+    let (b_id, b_tok) = enroll_agent(&app, &seeded, "mach-4749-live-B", "exit-B").await;
+    let mut a_ws = connect_agent_ws(&app, &a_tok, "origin-A").await;
+    let mut b_ws = connect_agent_ws(&app, &b_tok, "exit-B").await;
+    wait_agent_online(&app, &seeded, &a_id).await;
+    wait_agent_online(&app, &seeded, &b_id).await;
+    send_frame(&mut a_ws, client_hello()).await;
+
+    let to_b = open_tunnel_from(&mut a_ws, &b_id).await;
+    for (proto, flow) in [("tcp", 1), ("udp", 2)] {
+        send_frame(&mut a_ws, forward_request(proto, &to_b, flow)).await;
+        let heard = frame_for_flow(&mut b_ws, &format!("rc:tunnel.{proto}.forward"), flow)
+            .await
+            .unwrap_or_else(|| panic!("the device's {proto} forward reaches the other device"));
+        assert_eq!(heard["session_id"], to_b.as_str(), "{heard}");
+    }
+
+    let to_a = open_tunnel_from(&mut a_ws, &a_id).await;
+    send_frame(&mut a_ws, forward_request("tcp", &to_a, 3)).await;
+    let heard = frame_for_flow(&mut a_ws, "rc:tunnel.tcp.forward", 3)
+        .await
+        .expect("the device's forward to itself reaches it");
+    assert_eq!(heard["session_id"], to_a.as_str(), "{heard}");
+
+    let (_, token) =
+        enroll_tunnel_client_with_token(&app, &seeded, "mach-4749-live-client", "Live").await;
+    let mut client = connect_tunnel_client(&app, &token).await;
+    send_frame(&mut client, client_hello()).await;
+    let from_client = open_tunnel_from(&mut client, &b_id).await;
+    send_frame(&mut client, forward_request("tcp", &from_client, 4)).await;
+    let heard = frame_for_flow(&mut b_ws, "rc:tunnel.tcp.forward", 4)
+        .await
+        .expect("the tunnel client's forward reaches the device");
+    assert_eq!(heard["session_id"], from_client.as_str(), "{heard}");
 }
 
 /// Enroll an agent via the agent LIBRARY (returns a full `AgentConfig` pointed
