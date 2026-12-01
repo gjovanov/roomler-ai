@@ -177,11 +177,17 @@ pub struct Found {
 /// into, read (`enroll_step::read_existing`, which on the machine location
 /// repairs and checks it first), and the path probed (`config::probe_writable`).
 /// A config this process may not read, or a path it may not write, stops the
-/// install here, before the enroll spends the token (#3116).
+/// install here, before the enroll spends the token (#3116). So does a file in
+/// the machine folder that was not the machine's as found and could not be
+/// kept aside.
 pub fn prepare(config_path: &Path) -> Result<Found, Failure> {
+    use crate::enroll_step::NotRead;
     use crate::orchestrator_agent::{NOTHING_SPENT, RUN_AS_ADMINISTRATOR, config_unwritable};
-    let existing = crate::enroll_step::read_existing(config_path).map_err(|said| {
-        Failure::config(format!("{said} {RUN_AS_ADMINISTRATOR} {NOTHING_SPENT}"))
+    let existing = crate::enroll_step::read_existing(config_path).map_err(|not| match not {
+        NotRead::Denied(said) => {
+            Failure::config(format!("{said} {RUN_AS_ADMINISTRATOR} {NOTHING_SPENT}"))
+        }
+        NotRead::Stopped(said) => Failure::config(format!("{said} {NOTHING_SPENT}")),
     })?;
     if let Err(e) = roomlerd::config::probe_writable(config_path) {
         return Err(Failure::config(config_unwritable(config_path, &e)));

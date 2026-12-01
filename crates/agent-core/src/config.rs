@@ -3919,14 +3919,27 @@ pub enum MergeBase {
         /// Why, on one line: the entry and the reason.
         reason: String,
     },
+    /// Windows, the machine-global config: the machine folder holds a file
+    /// that was not the machine's as found, and the elevated writer could not
+    /// keep it aside (`machine_tree::keep_aside_what_was_not_the_machines`).
+    /// Nothing is decided about the config, and the writer stops before it
+    /// spends an enrollment token.
+    Stopped {
+        /// Which file, why, and what to do, on one line.
+        reason: String,
+    },
 }
 
 impl MergeBase {
-    /// The config to fold the enrollment into, if there is one. `Denied` has
-    /// none to give; a caller stops on it before it gets here.
+    /// The config to fold the enrollment into, if there is one. `Denied` and
+    /// `Stopped` have none to give; a caller stops on them before it gets
+    /// here.
     pub fn into_config(self) -> Option<AgentConfig> {
         match self {
-            MergeBase::Absent | MergeBase::Denied { .. } | MergeBase::NotPrivate { .. } => None,
+            MergeBase::Absent
+            | MergeBase::Denied { .. }
+            | MergeBase::NotPrivate { .. }
+            | MergeBase::Stopped { .. } => None,
             MergeBase::Loaded(cfg) => Some(cfg),
             MergeBase::Unreadable { recovered, .. } => recovered,
         }
@@ -3981,29 +3994,35 @@ pub fn read_merge_base(path: &PathBuf) -> MergeBase {
 /// another reason is still judged, by its path and by the same rule
 /// (`machine_tree::may_recover`): a refusal is [`MergeBase::NotPrivate`], and
 /// otherwise it is [`MergeBase::Unreadable`].
+///
+/// Whatever the config's state, what the machine folder holds that was not
+/// the machine's as found is kept aside, the config too when it is refused
+/// (`machine_tree::keep_aside_what_was_not_the_machines`). When something
+/// cannot be kept aside, the answer is [`MergeBase::Stopped`].
 #[cfg(windows)]
 fn machine_merge_base(
     path: &std::path::Path,
     tree: &crate::machine_tree::MachineTree,
     switches: crate::machine_tree::Switches,
 ) -> MergeBase {
-    use crate::machine_tree::ConfigOpen;
+    use crate::machine_tree::{ConfigOpen, Outgoing};
     // #4453 — a `.prev` beside a config that does not load is taken or
     // refused as a start takes or refuses it, by what it inherits as found
     // (`machine_tree::copy_inherits_as_found`).
     let copy = copy_beside_the_config(tree);
     let config = match crate::machine_tree::open_config(tree, path) {
-        ConfigOpen::Absent => return MergeBase::Absent,
+        ConfigOpen::Absent => {
+            return after_keeping_aside(tree, Outgoing::Kept, switches, MergeBase::Absent);
+        }
         ConfigOpen::Denied(why) => {
-            return MergeBase::Denied {
+            let denied = MergeBase::Denied {
                 reason: one_line(&why),
             };
+            return after_keeping_aside(tree, Outgoing::Kept, switches, denied);
         }
         ConfigOpen::Failed(why) => {
-            if let Err(refused) = crate::machine_tree::may_recover(tree, path, switches) {
-                return MergeBase::NotPrivate {
-                    reason: one_line(&refused),
-                };
+            if let Err(not) = crate::machine_tree::may_recover(tree, path, switches) {
+                return not_folded(not);
             }
             return MergeBase::Unreadable {
                 reason: one_line(&why),
@@ -4011,16 +4030,22 @@ fn machine_merge_base(
             };
         }
         ConfigOpen::NotAFile(why) => {
-            return MergeBase::NotPrivate {
+            // A link or a folder at a name in the machine folder itself is
+            // kept aside as itself; the folder, or a path below it, never.
+            let outgoing = if path.parent() == Some(tree.folder()) {
+                Outgoing::Refused(path, &why)
+            } else {
+                Outgoing::Kept
+            };
+            let refused = MergeBase::NotPrivate {
                 reason: one_line(&why),
             };
+            return after_keeping_aside(tree, outgoing, switches, refused);
         }
         ConfigOpen::File(config) => config,
     };
-    if let Err(why) = crate::machine_tree::may_fold(tree, &config, switches) {
-        return MergeBase::NotPrivate {
-            reason: one_line(&why),
-        };
+    if let Err(not) = crate::machine_tree::may_fold(tree, &config, switches) {
+        return not_folded(not);
     }
     let loaded = match config.read_bytes(u64::MAX) {
         Ok(Some(bytes)) => parse_bytes(bytes, path),
@@ -4033,6 +4058,37 @@ fn machine_merge_base(
             reason: one_line(&format!("{e:#}")),
             recovered: copy(&prev_path(path)).ok(),
         },
+    }
+}
+
+/// What [`machine_merge_base`] answers once what the machine folder holds that
+/// was not the machine's as found is kept aside, `outgoing` saying what it
+/// makes of the file at the writer's path
+/// (`machine_tree::keep_aside_what_was_not_the_machines`): `answer`, or
+/// [`MergeBase::Stopped`] when something could not be kept aside.
+#[cfg(windows)]
+fn after_keeping_aside(
+    tree: &crate::machine_tree::MachineTree,
+    outgoing: crate::machine_tree::Outgoing<'_>,
+    switches: crate::machine_tree::Switches,
+    answer: MergeBase,
+) -> MergeBase {
+    match crate::machine_tree::keep_aside_what_was_not_the_machines(tree, outgoing, switches) {
+        Ok(()) => answer,
+        Err(why) => MergeBase::Stopped { reason: why },
+    }
+}
+
+/// [`machine_merge_base`]'s answer for a config `machine_tree::may_fold` or
+/// `machine_tree::may_recover` does not let the writer fold into.
+#[cfg(windows)]
+fn not_folded(not: crate::machine_tree::NotFolded) -> MergeBase {
+    use crate::machine_tree::NotFolded;
+    match not {
+        NotFolded::Refused(why) => MergeBase::NotPrivate {
+            reason: one_line(&why),
+        },
+        NotFolded::Stopped(why) => MergeBase::Stopped { reason: why },
     }
 }
 
@@ -4858,7 +4914,7 @@ fn save_with_base(path: &PathBuf, base: Base<'_>, cfg: &AgentConfig, kept: Kept)
     // replaced W4(c)'s four `icacls` steps (#3073, #3291): it runs in-process,
     // and on a chain already as it should be it changes nothing.
     #[cfg(windows)]
-    let machine = machine_tree_for_a_save(path).map_err(anyhow::Error::msg)?;
+    let machine = machine_tree_for_a_save(path, kept == Kept::Drop).map_err(anyhow::Error::msg)?;
     #[cfg(windows)]
     if let Some(tree) = &machine
         && crate::machine_tree::Switches::from_env().repair
@@ -5081,7 +5137,7 @@ pub fn machine_config_as_found(path: &std::path::Path) -> Result<()> {
 /// there was nothing to take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`.
 #[cfg(windows)]
 pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, String> {
-    let Some(tree) = machine_tree_for_a_save(path)? else {
+    let Some(tree) = machine_tree_for_a_save(path, false)? else {
         return Ok(false);
     };
     if !crate::machine_tree::Switches::from_env().repair {
@@ -5106,7 +5162,7 @@ pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, 
 /// take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`.
 #[cfg(windows)]
 pub fn take_machine_parent(path: &std::path::Path) -> std::result::Result<bool, String> {
-    let Some(tree) = machine_tree_for_a_save(path)? else {
+    let Some(tree) = machine_tree_for_a_save(path, false)? else {
         return Ok(false);
     };
     if !crate::machine_tree::Switches::from_env().repair {
@@ -5541,20 +5597,31 @@ fn copy_beside_the_config(
 }
 
 /// #4453 — [`machine_tree_of`] for an elevated save at `path` ([`save_with_base`],
-/// [`take_machine_folder`], [`take_machine_parent`]), which also sets aside a
-/// `.prev` beside the config that a start would not take
-/// (`machine_tree::set_aside_a_copy_a_start_refuses`). As every change the
-/// machine tree makes, it is off with `ROOMLERD_MACHINE_TREE_REPAIR=0`. `Err`
-/// names the file and what to do when it is neither moved nor kept as found.
+/// [`take_machine_folder`], [`take_machine_parent`]), which also keeps aside
+/// what the machine folder holds that was not the machine's as found
+/// (`machine_tree::keep_aside_what_was_not_the_machines`): the copy, the key
+/// files, and the config at `path` when the save keeps nothing of it
+/// (`fresh`). As every change the machine tree makes, it is off with
+/// `ROOMLERD_MACHINE_TREE_REPAIR=0`. `Err` names the file and what to do when
+/// something cannot be kept aside.
 #[cfg(windows)]
 fn machine_tree_for_a_save(
     path: &std::path::Path,
+    fresh: bool,
 ) -> std::result::Result<Option<crate::machine_tree::MachineTree>, String> {
+    use crate::machine_tree::Outgoing;
     let tree = machine_tree_of(path);
-    if let Some(tree) = &tree
-        && crate::machine_tree::Switches::from_env().repair
-    {
-        crate::machine_tree::set_aside_a_copy_a_start_refuses(tree)?;
+    if let Some(tree) = &tree {
+        let outgoing = if fresh && path.parent() == Some(tree.folder()) {
+            Outgoing::Fresh(path)
+        } else {
+            Outgoing::Kept
+        };
+        crate::machine_tree::keep_aside_what_was_not_the_machines(
+            tree,
+            outgoing,
+            crate::machine_tree::Switches::from_env(),
+        )?;
     }
     Ok(tree)
 }
