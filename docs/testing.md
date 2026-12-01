@@ -275,6 +275,24 @@ Fixed since:
 > [`unenrolled.rs:543`](../agents/roomlerd/src/unenrolled.rs#L543).
 
 > [!WARNING]
+> **A unit test announces a sleep on an announcement of its own, never on the process's**
+> (#4743). Every signalling loop a lib test runs in process reads the one sleep announcement: a
+> dial inside an announced sleep is held, and a connection that comes up inside one is told at
+> once to say goodbye, so the loop sends `rc:agent.sleeping`, clears every session setup and
+> closes its socket. `sleep_notice`'s reconnect test announced a sleep there for about 150 ms,
+> behind a lock no other module took. A `session_setup_cells` cell that ran in that window lost
+> its connection about 30 ms after its hello and failed at "the device answers the request", not
+> at the end of its 20 s `PATIENCE`. Beside that test at `--test-threads=2` it failed 19 runs in
+> 20, every other cell of the module failed the same way, and with one test thread it passed 20
+> in 20: in a whole run it failed only when its turn on `DENY_ENV_LOCK` fell inside that window.
+> The two tests that announce now make an `Announcement` of their own and pass it to
+> `register_control_on` and `hold_for`
+> ([`sleep_notice.rs:226`](../agents/roomlerd/src/sleep_notice.rs#L226),
+> [`:351`](../agents/roomlerd/src/sleep_notice.rs#L351)); only the OS hooks write the
+> process's ([`:323`](../agents/roomlerd/src/sleep_notice.rs#L323)). A test that needs the real
+> one runs in a binary of its own, as `crates/tests/tests/sleep_announce_agent.rs` does.
+
+> [!WARNING]
 > **A cell that races a grace puts nothing but the step under test inside it** (#3443).
 > `control_dc_record`'s pick-up cells drop a controller's session, and that controller's next
 > session must find the recording still held by the reattach grace. Until #3443 the next
