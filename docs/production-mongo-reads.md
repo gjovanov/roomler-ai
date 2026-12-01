@@ -636,15 +636,29 @@ wrote the record: `HANDOVER_EXPLAIN=1` read `created_at_1` with no sort stage, a
 hand-picked window both of its ends: the reader has no rest between its day queries, and a
 window given by its start alone gets one more short query for its tail.
 
-**Changed for P5b, so rehearse it again before it reads production.** The rehearsal above read
+**Changed for P5b, and rehearsed again on 2026-11-30.** The rehearsal above read
 the P5a script. This one's filter also takes the hold's phrase, its last `$project` adds the
 `held` mark, its fold counts holds apart, and its seed adds four races at `act` and a hold
-(16 batches, and 4 rows from `--fixtures-agents`). Before a production read with it, run it
-on a throwaway `mongo:7` that holds the fleet module's indexes and the new seed:
-`HANDOVER_EXPLAIN=1` and `stats` on the pinned index with `blocking-sort none` in each shape of
-read, then a read of the seed's window. The fold's counts over that seed are
+(16 batches, and 4 rows from `--fixtures-agents`). It ran on a throwaway `mongo:7` (server
+7.0.31) that held the fleet module's indexes and the new seed, and each of its 39 checks
+held. `HANDOVER_EXPLAIN=1` and `stats` read the pinned index with `blocking-sort none` and no
+collection scan in each of the four shapes of read (the fleet, an org, a device, several
+devices), and the plan mode ran no read. The reads of the seed gave every wanted line: 19
+for the fleet and for an org, 14 and 15 for two devices, and 12 for a day that holds no
+record. A read that asks for more than 8 days was refused ahead of any query. A later change
+to the filter, to the last `$project` or to the seed owes the same rehearsal first. The
+fold's counts over that seed are
 `OUT races 15 devices 5 …`, `OUT acted 2 wrong 1 bye 1 | not acted by held=1 no_window=1` and
 `OUT holds 1`.
+
+**A rehearsal is fenced from production.** Its seed step writes, and the host it runs on may
+hold a way into production: a cluster context, or the port-forward another read has open on
+the loopback address. So the rehearsal's server is a container named for the run, with that
+name as its hostname, on a port Docker picks, bound to 127.0.0.1. Ahead of the seed, the
+server the URI reaches must report that hostname (`db.hostInfo().system.hostname`) and hold
+no database of its own, and the call runs with `KUBECONFIG=/dev/null`. The container is
+removed with its volumes (`docker rm -fv`): the `mongo` image declares two, and a removal
+with no `-v` leaves both on the host.
 
 ## 10. The close census: what a peer's close did, across the fleet
 
@@ -899,7 +913,7 @@ force, and they are the same with a ceiling given and with none.
 roles, buckets and field lists and compares them with the document a pod writes. A field
 renamed on one side alone fails it, and so does a bucket whose top moved.
 
-**Rehearsed, and not read on production yet.** On 2026-11-29 the reader ran once against a
+**Rehearsed, then read on production.** On 2026-11-29 the reader ran once against a
 throwaway `mongo:7` (server 7.0.31) on a host of its own, seeded with `--fixtures` and pointed
 at by `SOCKETS_URI` and `SOCKETS_DB`, as §9's reader had been. The seed's database had the
 one index the pods give the collection (`ts`, with the 90-day expiry).
@@ -914,6 +928,12 @@ one index the pods give the collection (`ts`, with the 90-day expiry).
 | a window of 10 001 records | `est-records 10001`, then `STOPPED the window holds over 10000 records`, and nothing folded |
 | the seed plus one record of `v: 2` | `STOPPED 1 record(s) of another shape (v=2)`, and no role line |
 
-The first read of production comes after a roll carries the count and one hour of the clock
-has ended on each pod. A change to the reader's query or to the record's shape owes a new
-rehearsal first.
+The reader ran this rehearsal again each time its lines changed: on 2026-11-30 with a
+person's seats (23 checks) and with the wait's counts (25 checks), each on a throwaway
+`mongo:7` on a host of its own. A change to the reader's query or to the record's shape owes
+a new rehearsal first.
+
+**First read on production, 2026-11-30 00:02Z.** It read the one clock hour each pod had
+written by then: 2 records from 2 pods, with no hour missing. The plan read the index `ts_1`
+with no sort stage and no collection scan. The counts are in FR-162's field log
+(`docs/fr/FR-162-socket-budget-per-identity.md`).

@@ -5,8 +5,9 @@
 device's oldest waiting socket over its number is ended (#4713). Production stays at `shadow` until AC1's day is read.
 No budget acts on a role before that role's counts are read. P2 and P3 are built too (2026-11-30), ahead of P0's
 week (decided 2026-11-30): a person's seats with their marks (#4716, #4717, #4728), and the waiting step and the
-wait of a tunnel client's and a relay's socket. The budget of each of their roles stays unset until that week is
-read.
+wait of a tunnel client's and a relay's socket (#4731). The budget of each of their roles stays unset until that
+week is read. All of it runs on production at `shadow` (2026-11-30, the field log has each roll), and P4's docs are
+written. AC3, AC4 and AC8 are met. AC1's reads start on 2026-12-01.
 **Builds on:** [FR-69](FR-69-modular-monolith.md) (one mechanism in the core, a policy with each role's owner)
 **Related:** [FR-22](FR-22-time-to-first-frame.md) Part 5 (a daemon's second socket at a network change),
 [FR-138](FR-138-the-session-outlives-its-control-socket.md) (what a device's hello claims back),
@@ -636,12 +637,20 @@ As above, this section names each item and its file, and the line numbers are in
     people do in a week, and no budget acts on them before P2.
 - [ ] **AC2 (P0).** At `off` an upgrade takes no permit, and at `shadow` no socket is ended. Both hold in tests, and
   AC1's reads show no socket ended by the budget.
-- [ ] **AC3 (P1).** Through the real server, a device identity over its budget holds the budget at most, its newest
-  socket is one that stays, and a hello on it registers. The test is RED before P1.
-- [ ] **AC4 (P1).** The lab cell reads RED on the lab server before P1 and GREEN at `act`.
+- [x] **AC3 (P1).** Through the real server, a device identity over its budget holds the budget at most, its newest
+  socket is one that stays, and a hello on it registers. The test is RED before P1. *(The cell
+  `at_act_a_device_over_its_number_holds_the_number_and_its_newest_socket_registers`: RED on master with P1's
+  cells and none of its server code, run 46393759597. `ok` on P1's head, run 46406860369, and on its merge commit,
+  run 46410939654.)*
+- [x] **AC4 (P1).** The lab cell reads RED on the lab server before P1 and GREEN at `act`. *(2026-11-30, one lab
+  server with a database and a cache of its own. RED on `hosted-20261130-857ec91`, GREEN on
+  `hosted-20261130-4bba0bf` at `act`: the field log has the counts.)*
 - [ ] **AC5 (P1).** After a roll of production at `act`, every device that was online before it is online again,
   with the denominator taken from the server. Every socket the budget ended was older than a newer socket of the same
-  device. FR-22's hand-over cells still pass at `act` in the lab.
+  device. FR-22's hand-over cells still pass at `act` in the lab. *(The last clause is held in CI since #4738, by two
+  cells with the real daemon and a server at `act`: `under_the_socket_budget_at_act_a_hand_over_ends_no_socket` and
+  `under_the_socket_budget_at_act_a_hand_over_past_the_number_ends_the_oldest_attempt`, run 46542819020. The lab
+  read, with a released client, stays owed.)*
 - [ ] **AC6 (P2).** Written for D3's answer, (a). Its number is written with P0's numbers. Through the real server at
   `act`, on one pod: a page that dials again is let in at any count, and no other page's socket ends. The socket it
   replaced shares its seat and is not counted again. The budget ends it only when 90 s have passed since it was
@@ -672,7 +681,9 @@ As above, this section names each item and its file, and the line numbers are in
   the hours' records show how many sockets the budget ended, and how many of those had sent their open or their
   registration. The second count is a sign that the number is too low: it reads 0, or the number is raised and the
   day is run again.
-- [ ] **AC8 (P4). Docs.** The docs of P4 are in, in house style, with a `docs/README.md` row.
+- [x] **AC8 (P4). Docs.** The docs of P4 are in, in house style, with a `docs/README.md` row. *(Each phase wrote its
+  part in its own PR: `docs/real-time.md`, `docs/deployment.md` and `docs/production-mongo-reads.md` §11. The two
+  `docs/README.md` rows came with #4731.)*
 
 ## Open decisions
 
@@ -733,3 +744,14 @@ As above, this section names each item and its file, and the line numbers are in
 | Date | Where | What |
 |---|---|---|
 | 2026-11-29 | — | Claimed. Nothing is built and nothing is measured |
+| 2026-11-29 | production | **P0 on production** (#4693): `hosted-20261129-0159f84` on both pods since 23:03Z, at `shadow` |
+| 2026-11-30 | production | **The first read of the hour's record**, at 00:02Z, of the one hour each pod had written (23:00Z, which holds the roll's own reconnects): 2 records from 2 pods, none missing. Device: 22 identity-hours, the most sockets one identity held 1. Person: 2 and 3. Relay: 19 and 1. No tunnel client. 0 would end and 0 ended in every role. The read's plan uses the index `ts_1`, with no sort stage and no collection scan. No criterion is ticked on one hour |
+| 2026-11-30 | CI | **AC3.** The cell is RED on master with P1's cells and none of its server code (run 46393759597: `the oldest socket was not closed within 10 s: every socket stays`), and `ok` on P1's head (run 46406860369) and on its merge commit (run 46410939654) |
+| 2026-11-30 | lab | **AC4.** One lab device opens eight control sockets, oldest first, says no hello on any and holds them 40 s. On `hosted-20261130-857ec91`, the build ahead of P1, asked for `act` and running at `shadow`: all eight stay open, and the pod counts sockets 8, waiting 8, would_end 4, ended 0. On `hosted-20261130-4bba0bf`, P1, at `act`: the four oldest are dropped with nothing written to them and the four newest stay open, and the pod counts sockets 4, waiting 4, ended 4, ended_then_worked 0. RED ran first. The device's number is the default, 4 |
+| 2026-11-30 | production | **P1 on production** (#4713) at `shadow` since 14:36Z (`hosted-20261130-7057f25`). It ends no socket. One count changed its measure at that roll, so the hours on each side of it are two reads and the roll's own hour is in neither |
+| 2026-11-30 | production | **P2, the page's part** (#4716) since 15:47Z (`hosted-20261130-fa35c37`). The socket store's script that the site serves holds the seat-ended line, the close code and the page's name in the dial, where at 15:18Z it held none of them. 22 of 22 devices with an open control socket ahead of the roll had one again a minute after it |
+| 2026-11-30 | production | **P2, the server's part** (#4717) since 16:44Z (`hosted-20261130-11c88c2`). A pod's own table, read through `/api/cluster/status`: no key for a person's seats at 15:57Z, and at 16:44Z `person_seats` with 5 seats for 5 sockets of 2 persons, 0 sockets that named no page, 0 told and 0 ended. 21 of 21 devices back |
+| 2026-11-30 | production | **P2, the marks** (#4728) since 20:35Z (`hosted-20261130-f73e01c`). The table held `person_level` at 19:28Z and holds none at 20:38Z: a person's seats run at the table's one level. 24 of 24 devices back. In the new pods' first three minutes: 15 forwards allowed and relayed, 21 relay registrations, 0 refused, 0 error lines |
+| 2026-11-30 | production | **P3** (#4731) since 22:31Z (`hosted-20261130-a2d66b3`, the image of master `a2d66b3f3`: on the image's paths it differs from P3's commit in test modules only). Each role's gauge in the table holds the wait's three counts, each 0, where at 21:51Z it held none of them. The relay read 14 sockets of 14 devices on a pod, none waiting. 22 of 24 devices were back: the two others are the rows of one development machine whose virtual machine was off. In the new pods' first five minutes: 33 forwards allowed and relayed, 23 relay registrations, 0 refused, 0 error lines. No tunnel client's socket was open on production, so that role's step is shown by its cells: the 23 socket-budget cells read `ok` in master's integration run 46511922883 on that commit |
+| 2026-12-01 | production | **Twenty hours of the hour's record, in four parts**, read between 00:00Z and 00:35Z: P0's code (11-29 23:00Z to 11-30 14:00Z, 34 records), P1's with a person's seats (17:00Z to 20:00Z, 6), P2 complete (21:00Z, 2) and P3 (23:00Z, 2). Every hour of both pods is there, and every record is at `shadow`. Device: 434, 72, 25 and 24 identity-hours; the most sockets one device held 2; the most it held waiting 1, in each part. Person: 36, 9, 3 and 3 identity-hours; the most sockets 4 and the most seats 4; no socket that named no page, none held past its time or its count, nobody told and nobody answered at the ceiling. Relay: 375, 61, 21 and 21; the most 2; in P3's hour the most waiting 1. No tunnel client. Every would-end and ended count is 0 in all 44 records, and so is each of the wait's three counts in P3's hour. The five roll hours of 2026-11-30 (14:00Z, 15:00Z, 16:00Z, 20:00Z and 22:00Z) are in none of the four parts. Each read's plan uses `ts_1`, with no sort stage and no collection scan. No criterion is ticked on them: a device's day is read after 16:00Z, and the other roles want the week ([the read](https://github.com/gjovanov/roomler-ai/issues/4686#issuecomment-7296562591)) |
+| 2026-12-01 | CI | **A hand-over under the budget at `act`** (#4738, tests and docs). Two cells run the real daemon in the same process against a server whose budget is at `act`. Under a device's number a hand-over ends no socket, and its record reads `acted=true wrong=false exit=handover`. With as many attempts as the number already waiting, the replacement is one over it: the oldest attempt is dropped with nothing written to it, the others still wait, and the daemon takes its replacement with no dial of its own. Both read `ok` by name in run 46542819020, on the tree of the merge commit `bd9d44580`. It holds AC5's last clause in CI; the lab read stays owed |
