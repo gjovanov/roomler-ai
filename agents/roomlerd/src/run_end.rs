@@ -55,6 +55,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::config::{self, WriteLock};
+use crate::one_row::WritePermit;
+use crate::one_row::write::Gate;
 
 /// How long a deliberate end waits for its run's mark before it exits anyway.
 /// A mark takes milliseconds: the write lock is held only across another
@@ -63,6 +65,20 @@ use crate::config::{self, WriteLock};
 /// the mark, [`exit_deliberately`] waits only for the log's last lines, about
 /// a second at most (`logging::finish`).
 pub const MARK_BUDGET: Duration = Duration::from_secs(2);
+
+/// FR-155 P3b — between two tries of a mark's take of the one-row lock. The
+/// mark's thread stops trying two of these before [`MARK_BUDGET`], so it
+/// answers inside the budget that the exit waits.
+const MARK_EVERY: Duration = Duration::from_millis(100);
+
+/// FR-155 P3b — set as a deliberate end starts to mark its run: the start's
+/// settle (`one_row::write::start`) then writes no run marks over the end's.
+static ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a deliberate end has started to mark this run.
+pub fn ending() -> bool {
+    ENDING.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 /// What a deliberate end did to its run's mark.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +97,10 @@ pub enum Marked {
     /// Not finished within the budget. The next start counts the run as a
     /// crash.
     OutOfTime,
+    /// FR-155 P3b — another run held the one-row lock for the whole budget:
+    /// nothing was written. The next start reads the run as ended by its
+    /// host while the lock is still held, and as a crash once it is free.
+    OneRowHeld,
 }
 
 /// The run this process marked as starting, and what writing its end takes.
@@ -88,17 +108,21 @@ struct Book {
     path: PathBuf,
     /// The daemon-wide write lock (P6), once `run_cmd` has made it.
     lock: OnceLock<WriteLock>,
+    /// FR-155 P3b — the run's one-row gate, taken before `lock`.
+    gate: OnceLock<Gate>,
 }
 
 static BOOK: OnceLock<Book> = OnceLock::new();
 
-/// `run_cmd` calls this once the start's mark is saved: from here, a
-/// deliberate end marks this run clean. Once a process; a later call changes
-/// nothing.
+/// `run_cmd` calls this once the start's mark is saved, or kept for the
+/// start's settle while another run holds the one-row lock (FR-155 P3b): from
+/// here, a deliberate end marks this run clean. Once a process; a later call
+/// changes nothing.
 pub fn open(config_path: &Path) {
     let _ = BOOK.set(Book {
         path: config_path.to_path_buf(),
         lock: OnceLock::new(),
+        gate: OnceLock::new(),
     });
 }
 
@@ -111,13 +135,35 @@ pub fn share_write_lock(lock: &WriteLock) {
     }
 }
 
+/// FR-155 P3b — the run's one-row gate, which a mark takes before the write
+/// lock, both inside the one [`MARK_BUDGET`].
+pub fn share_write_gate(gate: &Gate) {
+    if let Some(book) = BOOK.get() {
+        let _ = book.gate.set(gate.clone());
+    }
+}
+
+/// FR-155 P3b — the stop's take of the one-row lock (its mark, W11), at most
+/// [`MARK_BUDGET`]: `None` when another run holds it all that time, and the
+/// stop then marks nothing.
+pub async fn stop_take(gate: &Gate) -> Option<WritePermit> {
+    gate.take_within(MARK_BUDGET, MARK_EVERY, None).await.ok()
+}
+
 /// Before a deliberate end: mark this run clean, at most [`MARK_BUDGET`],
 /// and say in the log what came of it. `why` names the end.
 pub fn mark_deliberate_end(why: &str) -> Marked {
     let Some(book) = BOOK.get() else {
         return Marked::NoRun;
     };
-    let marked = mark_within(book.path.clone(), book.lock.get().cloned(), MARK_BUDGET);
+    ENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+    let gate = book.gate.get().cloned().unwrap_or_default();
+    let marked = mark_within(
+        book.path.clone(),
+        book.lock.get().cloned(),
+        &gate,
+        MARK_BUDGET,
+    );
     say(&marked, why);
     marked
 }
@@ -162,13 +208,27 @@ pub fn mark_quit_by_macos() {
 
 /// Mark the run clean in the config at `path`, holding `lock` when one is
 /// given, and wait for that at most `budget`.
-pub(crate) fn mark_within(path: PathBuf, lock: Option<WriteLock>, budget: Duration) -> Marked {
+pub(crate) fn mark_within(
+    path: PathBuf,
+    lock: Option<WriteLock>,
+    gate: &Gate,
+    budget: Duration,
+) -> Marked {
+    let gate = gate.clone();
     let (done, marked) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("roomlerd-deliberate-end".into())
         .spawn(move || {
             // A thread of its own, outside any runtime, so the wait for the
             // lock blocks nothing else, and an exit may leave it behind.
+            // FR-155 P3b — the one-row lock first, then the write lock, and
+            // they are let go of in the other order (the guard drops first).
+            let Ok(_permit) =
+                gate.take_within_blocking(budget.saturating_sub(MARK_EVERY * 2), MARK_EVERY)
+            else {
+                let _ = done.send(Marked::OneRowHeld);
+                return;
+            };
             let _guard = lock.as_ref().map(|lock| lock.blocking_lock());
             let _ = done.send(mark(path));
         });
@@ -217,6 +277,13 @@ fn say(marked: &Marked, why: &str) {
             %error,
             "a deliberate end: this run could not be marked clean, so the next start counts it \
              as a crash (#4292)"
+        ),
+        Marked::OneRowHeld => tracing::warn!(
+            why,
+            lock = crate::one_row::ONE_ROW_LOCK,
+            "a deliberate end: another run held the one-row lock all through the budget, so \
+             this run is not marked clean; the next start reads it as ended by its host while \
+             that lock is held (FR-155)"
         ),
         Marked::OutOfTime => tracing::warn!(
             why,
@@ -270,6 +337,50 @@ mod tests {
 
     fn on_disk(path: &Path) -> AgentConfig {
         config::load(&path.to_path_buf()).expect("the config loads")
+    }
+
+    /// M71 — a deliberate end while another run holds the one-row lock ends
+    /// within its budget, says why, and leaves the file as it was; once the
+    /// lock is free, the same end marks the run clean, and lets go of it.
+    #[test]
+    fn a_deliberate_end_with_the_lock_held_ends_within_its_budget() {
+        use crate::one_row::write::testing::{FakeLock, gate};
+        let dir = tempfile::tempdir().unwrap();
+        let path = enrolled(dir.path());
+        start_a_run(&path, NOW);
+        let before = std::fs::read(&path).unwrap();
+        let lock = FakeLock::new();
+        let gate = gate(&lock);
+        lock.hold_elsewhere(true);
+        let start = Instant::now();
+        let marked = mark_within(path.clone(), Some(write_lock()), &gate, MARK_BUDGET);
+        assert_eq!(marked, Marked::OneRowHeld);
+        assert!(start.elapsed() <= MARK_BUDGET + Duration::from_millis(500));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing written");
+        assert!(lock.opens() > 1, "tried through the budget");
+
+        lock.hold_elsewhere(false);
+        assert_eq!(
+            mark_within(path.clone(), Some(write_lock()), &gate, MARK_BUDGET),
+            Marked::Clean
+        );
+        assert!(!on_disk(&path).last_run_unhealthy);
+        assert_eq!(lock.alive.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// M71, the stop's part — the stop's take while another run holds the
+    /// lock gives up at [`MARK_BUDGET`], and takes it at once when free.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_with_the_lock_held_ends_within_its_budget() {
+        use crate::one_row::write::testing::{FakeLock, gate};
+        let lock = FakeLock::new();
+        let gate = gate(&lock);
+        lock.hold_elsewhere(true);
+        let start = tokio::time::Instant::now();
+        assert!(stop_take(&gate).await.is_none(), "not taken while held");
+        assert_eq!(start.elapsed(), MARK_BUDGET);
+        lock.hold_elsewhere(false);
+        assert!(stop_take(&gate).await.is_some(), "taken when free");
     }
 
     /// #4292 — the bug's cell, as the lab ran it (FR-150's C14): a run
@@ -366,7 +477,10 @@ mod tests {
         let path = enrolled(dir.path());
         start_a_run(&path, NOW);
         assert_eq!(start_a_run(&path, NOW + 60), PreviousRun::Crashed);
-        assert_eq!(mark_within(path.clone(), None, MARK_BUDGET), Marked::Clean);
+        assert_eq!(
+            mark_within(path.clone(), None, &Gate::off(), MARK_BUDGET),
+            Marked::Clean
+        );
         assert_eq!(start_a_run(&path, NOW + 120), PreviousRun::Clean);
         let cfg = on_disk(&path);
         assert_eq!(cfg.crash_count, 1, "the crash before the end still counts");
@@ -388,7 +502,7 @@ mod tests {
         for n in 0..6 {
             assert_eq!(start_a_run(&path, now), PreviousRun::Clean, "start {n}");
             assert_eq!(
-                mark_within(path.clone(), Some(write_lock()), MARK_BUDGET),
+                mark_within(path.clone(), Some(write_lock()), &Gate::off(), MARK_BUDGET),
                 Marked::Clean,
                 "end {n}"
             );
@@ -414,7 +528,12 @@ mod tests {
         let held = lock.try_lock().expect("the test holds the lock");
         let started = Instant::now();
         assert_eq!(
-            mark_within(path.clone(), Some(lock.clone()), Duration::from_millis(300)),
+            mark_within(
+                path.clone(),
+                Some(lock.clone()),
+                &Gate::off(),
+                Duration::from_millis(300)
+            ),
             Marked::OutOfTime
         );
         let waited = started.elapsed();
@@ -439,7 +558,7 @@ mod tests {
         start_a_run(&path, NOW);
         std::fs::rename(&path, config::prev_path(&path)).unwrap();
         assert_eq!(
-            mark_within(path.clone(), Some(write_lock()), MARK_BUDGET),
+            mark_within(path.clone(), Some(write_lock()), &Gate::off(), MARK_BUDGET),
             Marked::NoConfig
         );
         assert!(!path.exists(), "the mark must not reinstate the config");
@@ -455,7 +574,7 @@ mod tests {
         std::fs::copy(&path, config::prev_path(&path)).unwrap();
         std::fs::write(&path, b"\0\0\0\0").unwrap();
         assert_eq!(
-            mark_within(path.clone(), None, MARK_BUDGET),
+            mark_within(path.clone(), None, &Gate::off(), MARK_BUDGET),
             Marked::NoConfig
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"\0\0\0\0");
@@ -469,7 +588,7 @@ mod tests {
         let path = enrolled(dir.path());
         let before = std::fs::read(&path).unwrap();
         assert_eq!(
-            mark_within(path.clone(), None, MARK_BUDGET),
+            mark_within(path.clone(), None, &Gate::off(), MARK_BUDGET),
             Marked::AlreadyClean
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);

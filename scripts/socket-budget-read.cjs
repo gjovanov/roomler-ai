@@ -31,7 +31,19 @@
 //     has none, and one line says so;
 //   - the budget's own counts under the number in force: would end, and of those how
 //     many then went on to carry work, which a number must not cause; ended; the
-//     youngest socket it ended or marked.
+//     youngest socket it ended or marked;
+//   - the wait's own counts, apart from the number's (FR-162 P3: a tunnel client's socket
+//     and a relay socket wait for their work for a time): sockets still waiting when their
+//     wait ran out, how many of those then carried work, which a wait must not cause, and
+//     how many it ended. A record written before these counts holds none, and the line
+//     says in how many records they are counted.
+// And for a person, from the records whose pod counted seats (one for each page, and one
+// for each socket that names none): person-hours by the peak of seats and the most one
+// person held; in how many a ceiling of 1, 2, 4, 8 or 16 would have been passed; and the
+// seat rules' counts, which are sockets that named no page, replaced sockets still held
+// when their time had passed or that were the oldest of more than a seat keeps, newest
+// pages told, and sockets answered at the ceiling. A ceiling is read from the peaks: they
+// are what each person held, whatever number was in force.
 // And for each pod the hours on record and the hours missing between its first and its
 // last, so a gap is seen and never read as zero. A pod is printed as `pod-1`, `pod-2`:
 // its id is its host's address, which no line here carries.
@@ -61,12 +73,20 @@ const BUCKETS = ['1', '2', '3-4', '5-8', '9-16', '17+'];
 const BUCKET_TOP = [1, 2, 4, 8, 16, Infinity];
 // The numbers a window is read against: the buckets' tops, so each count is exact.
 const NUMBERS = [1, 2, 4, 8, 16];
-// A record's fields, and a role's. The core's test holds these four lists to what a pod
-// writes, so a field the pod gains or renames is one this reader is made to know.
+// A record's fields, and a role's. The core's test holds these lists to what a pod writes,
+// so a field the pod gains or renames is one this reader is made to know.
 const RECORD = ['v', 'ts', 'from', 'to', 'pod', 'epoch', 'level', 'roles'];
 const SUMS = ['identities', 'would_end', 'would_end_then_worked', 'ended', 'ended_then_worked'];
 const MOSTS = ['most', 'most_waiting'];
 const OTHERS = ['number', 'peaks', 'waiting_peaks', 'youngest_ms'];
+// The wait's own counts (FR-162 P3), in every role. A record written before them holds
+// none: it reads as not counting them, and never as a zero.
+const WAITS = ['waited_out', 'waited_out_ended', 'waited_out_then_worked'];
+// A person's seats, inside the person's role (FR-162 P2): one for each page, and one for each
+// socket that names none. A pod that counts no seats writes none, and the fold says in how
+// many records they are counted.
+const SEATS = ['level', 'peaks', 'most', 'unnamed', 'replaced_late', 'replaced_over', 'newest_told', 'answered'];
+const SEAT_SUMS = SEATS.filter((k) => !['level', 'peaks', 'most'].includes(k));
 
 // A stored int64 reaches mongosh as a Long, which no arithmetic reads.
 function num(x) {
@@ -102,6 +122,20 @@ function plain(row) {
     SUMS.concat(MOSTS).forEach((c) => {
       one[c] = num(of[c]) || 0;
     });
+    one.waits = null;
+    if (WAITS.some((c) => of[c] !== undefined && of[c] !== null)) {
+      one.waits = {};
+      WAITS.forEach((c) => {
+        one.waits[c] = num(of[c]) || 0;
+      });
+    }
+    one.seats = null;
+    if (role === 'person' && of.seats) {
+      one.seats = { level: String(of.seats.level || '-'), peaks: peaks(of.seats.peaks), most: num(of.seats.most) || 0 };
+      SEAT_SUMS.forEach((c) => {
+        one.seats[c] = num(of.seats[c]) || 0;
+      });
+    }
     roles[role] = one;
   });
   return { v: num(row.v), ts: at(row.ts), from: at(row.from), to: at(row.to), pod: String(row.pod || '-'), epoch: String(row.epoch || '-'), level: String(row.level || '-'), roles };
@@ -110,6 +144,37 @@ function plain(row) {
 // Identity-hours whose waiting peak was over `n`: every bucket whose top is.
 function over(waiting, n) {
   return waiting.reduce((sum, count, i) => sum + (BUCKET_TOP[i] > n ? count : 0), 0);
+}
+
+// A person's seats, from the records whose pod counted them. A ceiling is read from the
+// peaks, which are what each person held, whatever number was in force.
+function seatLines(rows) {
+  const persons = rows.filter((r) => r.roles.person.identities);
+  const counted = persons.filter((r) => r.roles.person.seats);
+  const head = 'person: seats counted in ' + counted.length + ' of ' + persons.length + ' record(s) with a person';
+  if (!counted.length) return [head];
+  const t = { peaks: BUCKETS.map(() => 0), most: 0 };
+  SEAT_SUMS.forEach((c) => {
+    t[c] = 0;
+  });
+  counted.forEach((r) => {
+    const of = r.roles.person.seats;
+    of.peaks.forEach((n, i) => {
+      t.peaks[i] += n;
+    });
+    t.most = Math.max(t.most, of.most);
+    SEAT_SUMS.forEach((c) => {
+      t[c] += of[c];
+    });
+  });
+  // A ceiling that was acted on caps the peaks it is read from.
+  const acted = counted.filter((r) => r.roles.person.seats.level === 'act' && r.roles.person.number !== null).length;
+  const note = acted ? ['NOTE person: ' + acted + ' record(s) with a ceiling in force at act: there a peak of seats is at most the ceiling, so read a ceiling from the other hours'] : [];
+  return note.concat([
+    head + '; peak ' + BUCKETS.map((b, i) => b + '=' + t.peaks[i]).join(' ') + '; most ' + t.most,
+    'person: person-hours over a ceiling of ' + NUMBERS.map((n) => n + ': ' + over(t.peaks, n)).join(', ') + ' (seats)',
+    'person: sockets that named no page ' + t.unnamed + '; replaced sockets held past their time ' + t.replaced_late + ', past the count a seat keeps ' + t.replaced_over + '; newest page told ' + t.newest_told + '; answered at the ceiling ' + t.answered,
+  ]);
 }
 
 function fold(rows, window, perHour) {
@@ -184,13 +249,25 @@ function fold(rows, window, perHour) {
       out.push(role + ': the least of those numbers no identity passed with no work yet: ' + (least === undefined ? 'none, a peak was over 16' : least));
     }
     out.push(role + ': number in force ' + said(numbers) + ' (records); would end ' + t.would_end + ', then worked ' + t.would_end_then_worked + '; ended ' + t.ended + ', then worked ' + t.ended_then_worked + '; youngest ' + (t.youngest === null ? '-' : t.youngest + ' ms'));
+    // The wait's counts, from the records that carry them.
+    const held = rows.filter((r) => r.roles[role].identities);
+    const waited = held.filter((r) => r.roles[role].waits);
+    if (waited.length) {
+      const w = {};
+      WAITS.forEach((c) => {
+        w[c] = waited.reduce((sum, r) => sum + r.roles[role].waits[c], 0);
+      });
+      out.push(role + ': wait ran out ' + w.waited_out + ', then worked ' + w.waited_out_then_worked + '; ended ' + w.waited_out_ended + ' (in ' + waited.length + ' of ' + held.length + ' record(s) with the role)');
+    }
+    if (role === 'person') seatLines(rows).forEach((line) => out.push(line));
   });
   if (perHour) {
     rows.forEach((r) => {
       ROLES.forEach((role) => {
         const of = r.roles[role];
         if (!of.identities) return;
-        out.push('hour ' + iso(r.ts) + ' ' + name(r.pod) + ' ' + role + ' identities=' + of.identities + ' most=' + of.most + ' most_waiting=' + of.most_waiting + ' would_end=' + of.would_end + ' then_worked=' + of.would_end_then_worked + ' ended=' + of.ended);
+        out.push('hour ' + iso(r.ts) + ' ' + name(r.pod) + ' ' + role + ' identities=' + of.identities + ' most=' + of.most + ' most_waiting=' + of.most_waiting + ' would_end=' + of.would_end + ' then_worked=' + of.would_end_then_worked + ' ended=' + of.ended + (of.waits ? WAITS.map((c) => ' ' + c + '=' + of.waits[c]).join('') : ''));
+        if (of.seats) out.push('hour ' + iso(r.ts) + ' ' + name(r.pod) + ' person seats most=' + of.seats.most + SEAT_SUMS.map((c) => ' ' + c + '=' + of.seats[c]).join(''));
       });
     });
   }
@@ -235,8 +312,10 @@ const L = (n) => ({ toNumber: () => n });
 const T0 = Date.UTC(2026, 11, 1, 10, 0, 0);
 const MIN = 60000;
 // One role's hour: its number, identities, peaks, most, the same with no work yet,
-// then what the budget would have ended, how many of those then worked, the youngest.
-function role(number, ids, peaks, most, waiting, mostWaiting, wouldEnd, thenWorked, youngest) {
+// then what the budget would have ended, how many of those then worked, the youngest, and
+// the wait's three counts in WAITS' order.
+function role(number, ids, peaks, most, waiting, mostWaiting, wouldEnd, thenWorked, youngest, waits) {
+  const w = waits || [0, 0, 0];
   const named = (a) => {
     const d = {};
     BUCKETS.forEach((b, i) => {
@@ -244,18 +323,30 @@ function role(number, ids, peaks, most, waiting, mostWaiting, wouldEnd, thenWork
     });
     return d;
   };
-  return { number: number === null ? null : L(number), identities: L(ids), peaks: named(peaks), most: L(most), waiting_peaks: named(waiting), most_waiting: L(mostWaiting), would_end: L(wouldEnd || 0), would_end_then_worked: L(thenWorked || 0), ended: L(0), ended_then_worked: L(0), youngest_ms: youngest === undefined ? null : L(youngest) };
+  return { number: number === null ? null : L(number), identities: L(ids), peaks: named(peaks), most: L(most), waiting_peaks: named(waiting), most_waiting: L(mostWaiting), would_end: L(wouldEnd || 0), would_end_then_worked: L(thenWorked || 0), ended: L(0), ended_then_worked: L(0), youngest_ms: youngest === undefined ? null : L(youngest), waited_out: L(w[0]), waited_out_ended: L(w[1]), waited_out_then_worked: L(w[2]) };
 }
 const NOBODY = () => role(null, 0, [0, 0, 0, 0, 0, 0], 0, [0, 0, 0, 0, 0, 0], 0);
+// A person's role with its seats: their peaks, the most, then the five counts in SEAT_SUMS' order.
+function seated(of, peaks, most, sums, level) {
+  of.seats = { level: level || 'shadow', peaks: {}, most: L(most) };
+  BUCKETS.forEach((b, i) => {
+    of.seats.peaks[b] = L(peaks[i]);
+  });
+  SEAT_SUMS.forEach((c, i) => {
+    of.seats[c] = L(sums[i]);
+  });
+  return of;
+}
 // [pod, process, hour, from and to (ms from the hour's start), roles]
 const RECORDS = [
   // A person's sockets carry work from their first frame: none of them ever waits.
-  ['pod-a-address', 'e1', 0, 20 * MIN, 60 * MIN + 5000, { device: role(4, 10, [7, 2, 1, 0, 0, 0], 3, [8, 1, 1, 0, 0, 0], 3), person: role(null, 5, [4, 0, 1, 0, 0, 0], 4, [0, 0, 0, 0, 0, 0], 0) }],
+  ['pod-a-address', 'e1', 0, 20 * MIN, 60 * MIN + 5000, { device: role(4, 10, [7, 2, 1, 0, 0, 0], 3, [8, 1, 1, 0, 0, 0], 3), person: seated(role(null, 5, [4, 0, 1, 0, 0, 0], 4, [0, 0, 0, 0, 0, 0], 0), [4, 1, 0, 0, 0, 0], 2, [3, 2, 1, 0, 0]) }],
   // A pod that stopped inside the hour, and the process after it: two records of one hour.
   ['pod-b-address', 'e2', 0, 10000, 40 * MIN, { device: role(4, 3, [3, 0, 0, 0, 0, 0], 1, [3, 0, 0, 0, 0, 0], 1) }],
   ['pod-b-address', 'e3', 0, 40 * MIN + 30000, 60 * MIN + 4000, { device: role(4, 4, [2, 1, 0, 0, 0, 1], 20, [3, 0, 0, 0, 0, 1], 18, 14, 0, 40) }],
   ['pod-a-address', 'e1', 1, 5000, 60 * MIN + 2000, { device: role(4, 12, [9, 2, 0, 1, 0, 0], 6, [10, 1, 0, 1, 0, 0], 6, 2, 1, 1500) }],
-  ['pod-b-address', 'e3', 1, 4000, 60 * MIN + 1000, { device: role(4, 4, [4, 0, 0, 0, 0, 0], 1, [4, 0, 0, 0, 0, 0], 1), relay: role(null, 2, [2, 0, 0, 0, 0, 0], 1, [0, 0, 0, 0, 0, 0], 0) }],
+  // A relay socket waits for its registration (FR-162 P3): one's wait ran out, and it then registered.
+  ['pod-b-address', 'e3', 1, 4000, 60 * MIN + 1000, { device: role(4, 4, [4, 0, 0, 0, 0, 0], 1, [4, 0, 0, 0, 0, 0], 1), relay: role(null, 2, [2, 0, 0, 0, 0, 0], 1, [1, 0, 0, 0, 0, 0], 1, 0, 0, undefined, [1, 0, 1]) }],
   // Hour 2 is missing for pod a.
   ['pod-a-address', 'e1', 3, 1000, 60 * MIN + 3000, { device: role(4, 9, [9, 0, 0, 0, 0, 0], 1, [9, 0, 0, 0, 0, 0], 1) }],
 ];
@@ -322,15 +413,23 @@ function selfTest() {
     'device: identity-hours over a number of 1: 5, 2: 3, 4: 2, 8: 1, 16: 1 (sockets with no work yet)',
     'device: the least of those numbers no identity passed with no work yet: none, a peak was over 16',
     'device: number in force 4=6 (records); would end 16, then worked 1; ended 0, then worked 0; youngest 40 ms',
+    'device: wait ran out 0, then worked 0; ended 0 (in 6 of 6 record(s) with the role)',
     'person: 5 identity-hours; peak 1=4 2=0 3-4=1 5-8=0 9-16=0 17+=0; most 4',
     'person: identity-hours over a number of 1: 1, 2: 1, 4: 0, 8: 0, 16: 0 (all its sockets)',
     'person: no socket was held with no work yet',
     'person: number in force none=6 (records); would end 0, then worked 0; ended 0, then worked 0; youngest -',
+    'person: wait ran out 0, then worked 0; ended 0 (in 1 of 1 record(s) with the role)',
+    'person: seats counted in 1 of 1 record(s) with a person; peak 1=4 2=1 3-4=0 5-8=0 9-16=0 17+=0; most 2',
+    'person: person-hours over a ceiling of 1: 1, 2: 0, 4: 0, 8: 0, 16: 0 (seats)',
+    'person: sockets that named no page 3; replaced sockets held past their time 2, past the count a seat keeps 1; newest page told 0; answered at the ceiling 0',
     'tunnel_client: no identity held a socket',
     'relay: 2 identity-hours; peak 1=2 2=0 3-4=0 5-8=0 9-16=0 17+=0; most 1',
     'relay: identity-hours over a number of 1: 0, 2: 0, 4: 0, 8: 0, 16: 0 (all its sockets)',
-    'relay: no socket was held with no work yet',
+    'relay: with no work yet, peak 1=1 2=0 3-4=0 5-8=0 9-16=0 17+=0; most 1',
+    'relay: identity-hours over a number of 1: 0, 2: 0, 4: 0, 8: 0, 16: 0 (sockets with no work yet)',
+    'relay: the least of those numbers no identity passed with no work yet: 1',
     'relay: number in force none=6 (records); would end 0, then worked 0; ended 0, then worked 0; youngest -',
+    'relay: wait ran out 1, then worked 1; ended 0 (in 1 of 1 record(s) with the role)',
   ];
   want.forEach((line, i) => check('line ' + i, lines[i], line));
   check('the line count', lines.length, want.length);
@@ -340,8 +439,22 @@ function selfTest() {
   check('no pod id leaves', lines.join('\n').includes('address'), false);
 
   const hours = fold(rows, window, true);
-  check('with hours: the line count', hours.length, 27);
-  check('with hours: a restarted pod', hours[22], 'hour 2026-12-01T10:00Z pod-2 device identities=4 most=20 most_waiting=18 would_end=14 then_worked=0 ended=0');
+  check('with hours: the line count', hours.length, 36);
+  check('with hours: the seats of an hour', hours[29], 'hour 2026-12-01T10:00Z pod-1 person seats most=2 unnamed=3 replaced_late=2 replaced_over=1 newest_told=0 answered=0');
+  check('with hours: a restarted pod', hours[31], 'hour 2026-12-01T10:00Z pod-2 device identities=4 most=20 most_waiting=18 would_end=14 then_worked=0 ended=0 waited_out=0 waited_out_ended=0 waited_out_then_worked=0');
+  check('with hours: the wait of a relay', hours[34], 'hour 2026-12-01T11:00Z pod-2 relay identities=2 most=1 most_waiting=1 would_end=0 then_worked=0 ended=0 waited_out=1 waited_out_ended=0 waited_out_then_worked=1');
+  // A record written before the wait's counts reads as it did: no wait line, and no wait in its hour's line.
+  const older = stored(T0).map((d) => {
+    const roles = {};
+    Object.keys(d.roles).forEach((r) => {
+      roles[r] = Object.assign({}, d.roles[r]);
+      WAITS.forEach((c) => delete roles[r][c]);
+    });
+    return plain(Object.assign({}, d, { roles }));
+  });
+  const asBefore = (perHour) => fold(older, { since: T0, until: T0 + 4 * HOUR }, perHour);
+  check('a record with no wait counts: read as before', asBefore(false), lines.filter((l) => !l.includes(': wait ran out ')));
+  check('a record with no wait counts: its hours as before', asBefore(true).slice(-9), hours.slice(-9).map((l) => l.replace(/ waited_out=.*$/, '')));
   check('with hours: no pod id leaves', hours.join('\n').includes('address'), false);
 
   // A record of another shape stops the fold: its fields may mean something else.
@@ -353,7 +466,7 @@ function selfTest() {
   const acting = stored(T0).map(plain);
   acting[0].level = 'act';
   const noted = fold(acting, window, false);
-  check('act: said', [noted.length, noted[1], noted[2].slice(0, 24)], [20, 'records 6 from 2 pod(s), 3 process(es); level act=1 shadow=5', 'NOTE 1 record(s) at act:']);
+  check('act: said', [noted.length, noted[1], noted[2].slice(0, 24)], [28, 'records 6 from 2 pod(s), 3 process(es); level act=1 shadow=5', 'NOTE 1 record(s) at act:']);
   const none = fold([], window, false);
   check('no record: says so', [none.length, none[1], none[2].slice(0, 9)], [3, 'records 0 from 0 pod(s), 0 process(es); level -', 'NO RECORD']);
 
@@ -363,11 +476,30 @@ function selfTest() {
   // The lists the core's test pins are the fields a fixture has, so a fixture cannot lag the record.
   const fixture = stored(T0)[0];
   check('a fixture has the record fields', Object.keys(fixture).filter((k) => k !== '_id'), RECORD);
-  check('a fixture has the role fields', Object.keys(fixture.roles.device).sort(), SUMS.concat(MOSTS, OTHERS).sort());
+  check('a fixture has the role fields', Object.keys(fixture.roles.device).sort(), SUMS.concat(MOSTS, OTHERS, WAITS).sort());
   // A record that lacks a role, or a field, reads as nothing counted.
   const bare = plain({ v: L(1), ts: new Date(T0), from: new Date(T0), to: new Date(T0 + 5), pod: 'p', epoch: 'e', level: 'shadow', roles: { device: { identities: L(3), peaks: { 1: L(3) } } } });
   check('a bare record: device', [bare.roles.device.identities, bare.roles.device.peaks, bare.roles.device.number, bare.roles.device.youngest_ms], [3, [3, 0, 0, 0, 0, 0], null, null]);
   check('a bare record: relay', [bare.roles.relay.identities, bare.roles.relay.most], [0, 0]);
+  check('a bare record: no wait counted', [bare.roles.device.waits, bare.roles.relay.waits], [null, null]);
+  // A pod that counts no seats writes none: the fold says in how many records they are counted, and reads no zero for them.
+  check('a bare record: no seats', [bare.roles.person.seats, bare.roles.device.seats], [null, null]);
+  const unseated = stored(T0).map(plain);
+  unseated[0].roles.person.seats = null;
+  const told = fold(unseated, window, false);
+  check('no seats counted: said', [told.length, told[16]], [25, 'person: seats counted in 0 of 1 record(s) with a person']);
+  // Every count of the seats is read, and only inside the person's role.
+  const full = plain({ v: L(1), ts: new Date(T0), from: new Date(T0), to: new Date(T0 + 5), pod: 'p', epoch: 'e', level: 'shadow', roles: { person: seated({ identities: L(2) }, [0, 1, 1, 0, 0, 0], 3, [5, 6, 7, 8, 9]), device: seated({ identities: L(1) }, [1, 0, 0, 0, 0, 0], 1, [1, 1, 1, 1, 1]) } });
+  check('the seats: every count', [full.roles.person.seats, full.roles.device.seats], [{ level: 'shadow', peaks: [0, 1, 1, 0, 0, 0], most: 3, unnamed: 5, replaced_late: 6, replaced_over: 7, newest_told: 8, answered: 9 }, null]);
+  // A ceiling in force at act is said: its hours' peaks are capped by it. At act with no number, and at shadow with one, nothing is.
+  const ceiling = (level, number) => {
+    const rows = stored(T0).map(plain);
+    rows[0].roles.person.seats.level = level;
+    rows[0].roles.person.number = number;
+    return fold(rows, window, false).filter((line) => line.startsWith('NOTE person: ')).length;
+  };
+  check('a ceiling in force at act: said', [ceiling('act', 8), ceiling('act', null), ceiling('shadow', 8)], [1, 0, 0]);
+  check('a fixture has the seat fields', Object.keys(stored(T0)[0].roles.person.seats), SEATS);
   // What a rehearsal imports reads as what the pod stores.
   const first = stored(T0)[0];
   check('the seed reads like the record', plain(JSON.parse(JSON.stringify(ejson(first)))), plain(first));
@@ -377,7 +509,7 @@ function selfTest() {
   const wanted = seedLines(T0, false);
   check('the wanted lines leave the window out', wanted.filter((l) => l.startsWith('window ')).length, 0);
   check('the wanted lines are the fold of the seed', wanted, fold(stored(T0).map(plain), { since: T0, until: T0 + 4 * HOUR }, false).slice(1));
-  check('with the hours, a line for each record and role that held a socket', seedLines(T0, true).length - wanted.length, 8);
+  check('with the hours, a line for each record and role that held a socket, and one for the seats of an hour', seedLines(T0, true).length - wanted.length, 9);
 
   const now = Date.UTC(2026, 11, 8, 0, 0, 0);
   check('the window: a week by default', windowOf({}, now), { since: now - 7 * DAY, until: now });

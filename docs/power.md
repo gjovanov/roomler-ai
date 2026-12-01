@@ -205,7 +205,7 @@ sequenceDiagram
 heartbeat as an optional `power`
 ([`signaling.rs:727`](../crates/remote_control/src/signaling.rs#L727)). It is a
 claim by the device, shown and never enforced on. The keeper publishes it before
-anything connects ([`app.rs:5130`](../agents/roomlerd/src/app.rs#L5130)) and
+anything connects ([`app.rs:5258`](../agents/roomlerd/src/app.rs#L5258)) and
 after every pass, with what it actually holds, not what it wanted
 ([`power.rs:371`](../agents/roomlerd/src/power.rs#L371)). A request the OS has
 not answered yet holds nothing (§1.1).
@@ -237,9 +237,9 @@ every live control connection its goodbye
 
 The connection's own arm sends the frame, says it has gone out, closes every
 WebRTC peer and tunnel peer, and closes the socket
-([`signaling.rs:2614`](../agents/roomlerd/src/signaling.rs#L2614)). Then the run
+([`signaling.rs:2722`](../agents/roomlerd/src/signaling.rs#L2722)). Then the run
 loop holds every new dial until the wake
-([`signaling.rs:1439`](../agents/roomlerd/src/signaling.rs#L1439),
+([`signaling.rs:1487`](../agents/roomlerd/src/signaling.rs#L1487),
 [`sleep_notice.rs:329`](../agents/roomlerd/src/sleep_notice.rs#L329)
 `hold_while_asleep`). A dial inside the window the OS gave the computer to go to
 sleep would say hello again and erase the reason.
@@ -247,7 +247,7 @@ sleep would say hello again and erase the reason.
 ### 3.3 The server
 
 - The fleet socket treats `rc:agent.sleeping` as the goodbye
-  ([`socket.rs:882`](../crates/modules/fleet/src/socket.rs#L882)). It records the
+  ([`socket.rs:886`](../crates/modules/fleet/src/socket.rs#L886)). It records the
   notice first, then leaves its loop, so the ordinary teardown runs at once: the
   hub unregistration, the `Offline` write, and the offline transition. Without
   the goodbye the device would read online until the receive deadline reaped a
@@ -345,7 +345,7 @@ shipped in `0.4.190`: an older agent says no goodbye, and an older CLI has no
 | `devices_tests` (`roomler-cli`), `devicePresence.spec.ts` (UI) | what `roomler devices`, `roomler status` and the dashboard print |
 | [`sleep_announce_tests.rs:104`](../crates/tests/src/sleep_announce_tests.rs#L104) | the server's half through the real socket: the goodbye ends the connection at once, the agent row, the grid and the presence event carry the reason, the next hello erases it |
 | [`sleep_announce_tests.rs:213`](../crates/tests/src/sleep_announce_tests.rs#L213) | only the connection that said hello can mark the device asleep |
-| [`sleep_announce_agent.rs:165`](../crates/tests/tests/sleep_announce_agent.rs#L165) | the agent's half: the real signalling loop says goodbye, does not redial during the sleep, comes back at the wake, and then reads plain offline after a stop. Its own test binary, because the announcement is process-wide |
+| [`sleep_announce_agent.rs:168`](../crates/tests/tests/sleep_announce_agent.rs#L168) | the agent's half: the real signalling loop says goodbye, does not redial during the sleep, comes back at the wake, and then reads plain offline after a stop. Its own test binary, because the announcement is process-wide |
 
 ### 3.8 Seen in the field
 

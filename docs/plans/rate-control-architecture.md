@@ -60,7 +60,7 @@ from scratchpad to `scripts/`.
 
 ## FR-A — Encoder rate changes without an IDR (first)
 
-**A0 — measure on silicon.** Extend `Command::EncoderSmoke` (`app.rs:440–499`, dispatch
+**A0 — measure on silicon.** Extend `Command::EncoderSmoke` (`app.rs:442–501`, dispatch
 `encoder_smoke_cmd` :6762) with `--reconfigure-sweep [--width/--height 1280×800]
 [--frames-per-rung 30] [--constrained] [--json]`: synthetic desktop frame with a moving 200×200
 block (solid colours make P-frames ~0 bytes and hide CBR/QVBR); 30 frames at 6 M, then rungs
@@ -259,11 +259,13 @@ brings the old `100.65.0.5 ↔ 100.65.0.6` pair back.
 
 **C2 — #1237, the sibling route war (independent; do first).** Two facts from the design pass:
 each per-org adapter already holds a **narrowed** on-link `/(96+plen)` v6 address
-(`agents/roomlerd/src/overlay.rs:686–688` → `tun.rs:4143–4158`), but `defend_self_route` (`tun.rs:3136–3153`) evicts and
-asserts the **whole /96** on every adapter — the damage is the route-change notification storm, not
-a routing hole; and the same missing notion of "own adapters" makes `non_overlay_v4_addrs`
-(`tun.rs:2984–2999`) count the sibling's address as a foreign CGNAT address, so the primary's
-**block floor is silently withheld** on multi-org hosts.
+(`agents/roomlerd/src/overlay.rs:686–688` → `tun.rs:7948–7963`), but `defend_self_route` (`tun.rs:6447`) evicted and
+asserted the **whole /96** on every adapter — the damage was the route-change notification storm, not
+a routing hole; and the same missing notion of "own adapters" made `non_overlay_v4_addrs`
+(`tun.rs:6190`) count the sibling's address as a foreign CGNAT address, so the primary's
+**block floor was silently withheld** on multi-org hosts. Since #1246 `defend_self_route` defends only
+the adapter's narrowed prefix (`tun.rs:6465–6473`), and the whole /96 only with its switch off
+(`OVERLAY_V6_DEFEND_NARROW=0`, `tun.rs:4950`; the branch at `tun.rs:6468–6471`).
 - Own-adapter registry in tunnel-core (`tun.rs` `mod system`: `OWN_TUNS: Mutex<BTreeMap<luid,
   if_name>>`, registered at the end of `SystemTun::up_with`, deregistered in a new `Drop`;
   `is_own_luid`/`own_if_names`; alias belt `IF_NAME`, `IF_NAME-*` for a second process).

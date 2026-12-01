@@ -193,14 +193,20 @@ mod tests {
         .await
         .expect("start local TURN host");
 
+        // Each allocation's TURN client socket binds loopback, where the host
+        // is: unpinned, it would bind 0.0.0.0, and on Windows that raises a
+        // firewall prompt (#4500, docs/testing.md "How tests bind").
+        let loopback = Some((Ipv4Addr::LOCALHOST, None));
+
         // A minted cred allocates + lands a relay on the configured relay IP.
         let (user, pass) =
             host.mint_credentials("controller-uid", Duration::from_secs(600), 1_700_000_000);
-        let relay = crate::transport::relay::allocate_turn_relay(
+        let relay = crate::transport::relay::allocate_turn_relay_from(
             host.local_addr(),
             user,
             pass,
             LocalTurnHost::REALM.to_owned(),
+            loopback,
         )
         .await
         .expect("minted cred should allocate");
@@ -214,11 +220,12 @@ mod tests {
         // right key from the username and the MESSAGE-INTEGRITY check fails.
         let bad = tokio::time::timeout(
             Duration::from_secs(8),
-            crate::transport::relay::allocate_turn_relay(
+            crate::transport::relay::allocate_turn_relay_from(
                 host.local_addr(),
                 "1700000600:controller-uid".to_owned(),
                 "deadbeefdeadbeefdeadbeefdeadbeef".to_owned(),
                 LocalTurnHost::REALM.to_owned(),
+                loopback,
             ),
         )
         .await;

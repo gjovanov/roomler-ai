@@ -811,8 +811,8 @@ flowchart LR
   finds their session with the same `loginctl` walk
   (`launch::unix::spawn_session_user`) and their account through NSS
   (`exec::drop_to_std`). So `launch::spawn` runs on a blocking thread, for a
-  start (`recording/manager.rs:704`) and for `record --where`
-  (`recording/manager.rs:1038`). No timeout surrounds it: a recorder spawned
+  start (`recording/manager.rs:705`) and for `record --where`
+  (`recording/manager.rs:1039`). No timeout surrounds it: a recorder spawned
   after its caller had given up would run with nothing holding it. #3855 — the
   account itself is looked up 1.5 s at most, through the one lookup in flight
   for that account that exec and SSH ask too (`docs/roomler-ssh.md`, "The
@@ -1517,8 +1517,8 @@ sequenceDiagram
 
 | Piece | Where | What it guarantees |
 |---|---|---|
-| The record context crosses | `delegate.rs:747` (`SessionParams::record`), `agents/roomlerd/src/signaling.rs:4677` (sent AFTER the consent mode is resolved), `agents/roomlerd/src/signaling.rs:3584` (the worker stores it) | the worker's `SdpOffer` builds the channel's `SessionCtx` with its own consent broker, indicator and companion (`agents/roomlerd/src/signaling.rs:5250`). A daemon older than P1e-mac sends none, and the channel refuses `unavailable`, as before (`agents/roomlerd/src/peer.rs:1355`) |
-| The row says what the worker can do | `delegate_worker.rs:106` (`own_caps`: `record` = `remote::advertised()` in the worker), `delegate.rs:2242` (`effective_record`), `agents/roomlerd/src/signaling.rs:7931` (`Announcer::now`, which the hello and every heartbeat announce, on a loop that holds the host: the primary, and on a one-row Mac every org, FR-43 P3b) | the hub keeps `RECORD` only when the PERSON's gate is on. An older worker sends an empty list, so the device never advertises what it cannot serve |
+| The record context crosses | `delegate.rs:747` (`SessionParams::record`), `agents/roomlerd/src/signaling.rs:5356` (sent AFTER the consent mode is resolved), `agents/roomlerd/src/signaling.rs:3848` (the worker stores it) | the worker's `SdpOffer` builds the channel's `SessionCtx` with its own consent broker, indicator and companion (`agents/roomlerd/src/signaling.rs:5929`). A daemon older than P1e-mac sends none, and the channel refuses `unavailable`, as before (`agents/roomlerd/src/peer.rs:1355`) |
+| The row says what the worker can do | `delegate_worker.rs:106` (`own_caps`: `record` = `remote::advertised()` in the worker), `delegate.rs:2242` (`effective_record`), `agents/roomlerd/src/signaling.rs:8654` (`Announcer::now`, which the hello and every heartbeat announce, on a loop that holds the host: the primary, and on a one-row Mac every org, FR-43 P3b) | the hub keeps `RECORD` only when the PERSON's gate is on. An older worker sends an empty list, so the device never advertises what it cannot serve |
 | An OFF is live | `remote.rs:601` (`subscribe_gates`), `delegate_worker.rs:625-644` (re-sends its caps on a change) | the person switching remote recording off reaches the hub within a heartbeat, not at the next attach; the worker's own loop also stops a remote recording in progress |
 | The worker's account of a recording | `delegate.rs:1962` (noted where the grant crosses), `delegate.rs:2952` (`records_session_of`) | `RecordingActivity` is the ONE message outside the delegation whitelist the worker may send, and only about a session handed over with `RECORD` (bounded memory, `delegate.rs:805`). The server bounds it again to a live session of this agent |
 
@@ -1542,7 +1542,7 @@ sequenceDiagram
   for the new console user and stops the old worker's process group, recorder
   included. The partial is finalized as `interrupted` the next time that
   person records (the recorder reconciles its staging folder as it starts,
-  `child.rs:423-431`); a recording never follows a user switch.
+  `child.rs:424-432`); a recording never follows a user switch.
 - **Both audio sources on a supervised Mac.** Computer audio since FR-97 P2a
   (ScreenCaptureKit, in the worker's session: the worker advertises
   `remote-audio` while the owner allows it, as any host does). The microphone

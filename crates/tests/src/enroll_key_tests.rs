@@ -750,6 +750,7 @@ async fn an_ephemeral_key_cannot_add_a_second_org_to_an_enrolled_device() {
         &cfg,
         &path,
         std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        &roomlerd::one_row::write::Gate::off(),
         minted["key"].as_str().unwrap(),
         None,
         None,

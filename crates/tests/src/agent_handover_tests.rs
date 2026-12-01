@@ -22,12 +22,19 @@
 //! way up is cut under the control socket: with both sides at `act` the
 //! daemon's next connection starts on the replacement, with no dial, and at
 //! `shadow` nothing is handed over.
+//!
+//! FR-162 AC5 — the same hand-over on a server whose socket budget runs at
+//! `act`. Until its hello a replacement is one more waiting socket of its
+//! device. Under the device's number no socket ends. One over it, the socket
+//! that ends is the oldest that waits, which is never the replacement, and
+//! the hand-over is taken as it is with nothing beside it.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
+use roomler_core::ws::budget::{Level, Role};
 use roomlerd::{config::AgentConfig, encode::EncoderPreference, signaling};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -234,7 +241,10 @@ fn spawn_adopting(
             view_tx,
             Default::default(),
             broker,
-            roomlerd::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            roomlerd::tunnel::client_mgr::TunnelClientHub::new_with(
+                "test".into(),
+                Gather::LoopbackOnly,
+            ),
             remote_cfg,
             roomlerd::rc_sessions::RcSessionRegistry::new(),
         )
@@ -437,7 +447,7 @@ fn lines_with(logged: &Logged, needle: &str) -> usize {
 struct Raced {
     logged: Logged,
     _log: roomler_log_capture::Scope,
-    _app: TestApp,
+    app: TestApp,
     cfg: AgentConfig,
     relay: Relay,
     stop: tokio::sync::watch::Sender<bool>,
@@ -448,11 +458,20 @@ impl Raced {
     /// Up, told the server's level, and with the window open: all a
     /// hand-over needs but the network change.
     async fn up(key: &str, tag: &str) -> Raced {
+        Raced::up_under(key, tag, None).await
+    }
+
+    /// [`Raced::up`] on a server whose socket budget runs at `budget`, where
+    /// one is given. With none the setting keeps its default.
+    async fn up_under(key: &str, tag: &str, budget: Option<&str>) -> Raced {
         let logged = Logged::default();
         let _log = logged.install();
         let app = TestApp::spawn_with_settings(|s| {
             s.rc.control_ws_handover = "act".into();
             s.rc.session_resume_secs = 60;
+            if let Some(level) = budget {
+                s.ws.socket_budget = level.to_string();
+            }
         })
         .await;
         crate::rc_resume_claim_tests::scope_all(&app).await;
@@ -479,7 +498,7 @@ impl Raced {
         Raced {
             logged,
             _log,
-            _app: app,
+            app,
             cfg,
             relay,
             stop,
@@ -580,5 +599,152 @@ async fn at_shadow_the_same_path_hands_nothing_over() {
     assert!(continued.is_none(), "{}", raced.logged.text());
     assert_eq!(lines_with(&raced.logged, HANDED_OVER), 0);
     assert_eq!(lines_with(&raced.logged, DIALLED), 1);
+    raced.down().await;
+}
+
+/// A control socket of a device as a test opens one.
+type Attempt =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// What `socket` reads next that is not a keepalive.
+async fn next_answer(
+    socket: &mut Attempt,
+) -> Option<Result<Message, tokio_tungstenite::tungstenite::Error>> {
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            other => return other,
+        }
+    }
+}
+
+/// The replacement's hello was answered: the daemon wrote its server's level
+/// a second time.
+async fn the_replacement_was_heard(raced: &Raced) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while lines_with(&raced.logged, HEARD) < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        lines_with(&raced.logged, HEARD),
+        2,
+        "the replacement's hello was not answered"
+    );
+}
+
+/// FR-162 AC5 — the hand-over of the cell above with both sides at `act`, on
+/// a server whose socket budget runs at `act` too. A hand-over is one waiting
+/// socket of its device, the replacement, beside the one at work. That is
+/// under a device's number, so the budget ends no socket, and the
+/// hand-over's record reads as it does with the budget at its default.
+#[tokio::test]
+async fn under_the_socket_budget_at_act_a_hand_over_ends_no_socket() {
+    let raced = Raced::up_under("act", "fr162hoact", Some("act")).await;
+    let budget = &raced.app.state.socket_budget;
+    assert_eq!(budget.level(), Level::Act);
+    let before = budget.gauges(Role::Device);
+    assert_eq!((before.sockets, before.waiting), (1, 0), "{before:?}");
+
+    raced.the_route_moves();
+    let continued = line_with(&raced.logged, CONTINUED, Duration::from_secs(8)).await;
+    assert!(
+        continued.is_some(),
+        "no hand-over:\n{}",
+        raced.logged.text()
+    );
+    assert_eq!(lines_with(&raced.logged, HANDED_OVER), 1);
+    assert_eq!(lines_with(&raced.logged, DIALLED), 1);
+    the_replacement_was_heard(&raced).await;
+
+    let record = line_with(&raced.logged, RECORD, Duration::from_secs(25))
+        .await
+        .expect("the hand-over wrote no record");
+    for (key, value) in [("acted", "true"), ("wrong", "false"), ("exit", "handover")] {
+        assert!(says(&record, key, value), "{key}={value}: {record}");
+    }
+    let after = budget.gauges(Role::Device);
+    assert_eq!(
+        (
+            after.waiting,
+            after.ended_total,
+            after.ended_then_worked_total
+        ),
+        (0, 0, 0),
+        "{after:?}"
+    );
+    raced.down().await;
+}
+
+/// FR-162 AC5 — a hand-over with as many attempts as a device's number
+/// already waiting on the server, whose socket budget runs at `act`. The
+/// replacement is one waiting socket over the number, so the budget ends
+/// one: the oldest that waits, an attempt, dropped with nothing written to
+/// it. The replacement is the newest and stays, the socket at work is not a
+/// waiting one, and the hand-over is taken as it is with nothing beside it.
+#[tokio::test]
+async fn under_the_socket_budget_at_act_a_hand_over_past_the_number_ends_the_oldest_attempt() {
+    let raced = Raced::up_under("act", "fr162hoover", Some("act")).await;
+    let budget = &raced.app.state.socket_budget;
+    assert_eq!(budget.level(), Level::Act);
+    let number = raced.app.state.settings.ws.device_waiting_at_most();
+
+    // As many attempts as the number, straight to the server, with no hello.
+    let mut attempts = Vec::new();
+    for _ in 0..number {
+        attempts.push(open_agent_socket(&raced.app, &raced.cfg.agent_token).await);
+    }
+    let before = budget.gauges(Role::Device);
+    assert_eq!(
+        (before.sockets, before.waiting, before.ended_total),
+        (number + 1, number, 0),
+        "{before:?}"
+    );
+
+    // The replacement's upgrade is one over the number. The oldest attempt's
+    // stream ends with no close frame, which a client reads as an error.
+    raced.the_route_moves();
+    let mut oldest = attempts.remove(0);
+    let ended = tokio::time::timeout(Duration::from_secs(10), next_answer(&mut oldest))
+        .await
+        .expect("the oldest attempt was not dropped within 10 s");
+    assert!(
+        matches!(ended, Some(Err(_))),
+        "the server wrote to the oldest attempt: {ended:?}"
+    );
+
+    let continued = line_with(&raced.logged, CONTINUED, Duration::from_secs(8)).await;
+    assert!(
+        continued.is_some(),
+        "no hand-over:\n{}",
+        raced.logged.text()
+    );
+    assert_eq!(lines_with(&raced.logged, HANDED_OVER), 1);
+    assert_eq!(lines_with(&raced.logged, DIALLED), 1);
+    the_replacement_was_heard(&raced).await;
+
+    // One socket was ended, and it carried no work. The attempts that are
+    // left still wait, and the replacement's wait is over.
+    let mut after = budget.gauges(Role::Device);
+    for _ in 0..200 {
+        if after.waiting == number - 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        after = budget.gauges(Role::Device);
+    }
+    assert_eq!(
+        (
+            after.waiting,
+            after.ended_total,
+            after.ended_then_worked_total
+        ),
+        (number - 1, 1, 0),
+        "{after:?}"
+    );
+    for attempt in &mut attempts {
+        let read = tokio::time::timeout(Duration::from_millis(200), next_answer(attempt)).await;
+        assert!(read.is_err(), "only the oldest attempt is ended: {read:?}");
+    }
+    drop((attempts, oldest));
     raced.down().await;
 }

@@ -32,6 +32,9 @@ pub mod acceptor;
 pub use roomler_node_core::acl;
 pub mod client_mgr;
 pub mod dialer;
+/// FR-158 P3a — the exit's kept table: its quic-v1 tunnel sessions, kept
+/// while the control socket redials and claimed back in the next hello.
+pub(crate) mod kept;
 pub(crate) mod netwatch;
 pub mod peer;
 /// FR-84 D6 / #1035 — name who holds a port a declared route cannot bind.
