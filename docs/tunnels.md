@@ -1335,7 +1335,8 @@ nothing, and the session goes on. A claim in the device's next hello takes the h
 and the session carries forwards again; what nobody claims by `resume_by` ends. P2a built the window, the record, the
 detach and every end. P2b builds the claim that resumes a session, its fencing, the forward requests held while the
 exit is away, and the hello's registration read. The devices' half is P3: P3a builds the exit's
-([below](#the-exit-keeps-its-sessions-for-the-window-p3a)), and P3b the client's. A device advertises `tunnel-resume`
+([below](#the-exit-keeps-its-sessions-for-the-window-p3a)), and P3b the client's
+([below](#the-client-keeps-its-sessions-for-the-window-p3b)). A device advertises `tunnel-resume`
 only while its own switch is on, which it is not by default, so nothing is kept until both devices of a session turn
 it on, whatever the setting says ([FR-158](fr/FR-158-tunnel-session-outlives-control-sockets.md) §3.3).
 
@@ -1578,10 +1579,9 @@ run on the pod's two maps with what it starts recorded (`Spawns`, `tunnel_resume
 The exit device keeps the quic-v1 sessions it serves through the loss of its control socket, in its org loop's kept
 table (`KeptTunnels`, `agents/roomlerd/src/tunnel/kept.rs:207`, owned by `run`,
 `agents/roomlerd/src/signaling.rs:1368`, and lent to each connection), claims them in its next hello, and takes back
-what the server answers. The client's half is P3b. Until it ships, a client's own socket loss ends its sessions as
-P1b ends them, so P3a keeps a session through its exit's redial while the client's socket stays up (cell B), and not
-through a roll. The server keeps a session only while both devices' connections hold a window, so the client device
-turns its switch on too.
+what the server answers. The client's half is P3b ([below](#the-client-keeps-its-sessions-for-the-window-p3b)): with
+both, a session is kept through either device's redial and through a roll. The server keeps a session only while both
+devices' connections hold a window, so the client device turns its switch on too.
 
 The switch is read once a connection, at its hello (`signaling.rs:2313`), and the window is the last
 `rc:agent.tunnel_resume_window` that connection heard (`set_window`, `kept.rs:279`): at most 120 s (`WINDOW_CAP`,
@@ -1668,7 +1668,130 @@ Locked by lib tests in `agents/roomlerd/src/tunnel/kept.rs`: `every_exit_keeps_o
 `an_in_flight_tunnel_connection_survives_its_exits_control_socket_cycling`
 (`crates/tests/src/tunnel_survival_tests.rs:475`), run with both switches on: the pods announce a 60 s window to both
 devices, which run with the switch on, and the forward runs the same session before and after the exit's redial.
-Cell A, the roll, stays ignored until P3b.
+Cells A, the roll, and C, the client's redial, run with P3b ([below](#the-client-keeps-its-sessions-for-the-window-p3b)).
+
+#### The client keeps its sessions for the window (P3b)
+
+The daemon's tunnel client keeps the quic-v1 sessions its flows serve through the loss of its control socket
+(`TunnelClientHub`, `agents/roomlerd/src/tunnel/client_mgr.rs:125`, whose flows outlive each connection), claims them
+in its next hello as `{session_id, role: client}`, and sends nothing for a claimed session until the server answers.
+With P3a's exit, a session is kept through either device's redial and through a roll.
+
+The switch is the device's own, the one P3a reads (`tunnel_sessions_survive_reattach`): read once a connection,
+before its hello, it is handed to the hub too (`begin_connection`, `client_mgr.rs:479`, from `connect_once`,
+`agents/roomlerd/src/signaling.rs:2312`). The window is the connection's last `rc:agent.tunnel_resume_window`, which
+the hub reads on its way to the exit's arm (`set_window`, `client_mgr.rs:554`, from the hub's intercept, `:1278`): at
+most 120 s (`WINDOW_CAP`), withdrawn by 0, and ignored with the switch off. The hub holds what it keeps in one table
+(`Keep`, `client_mgr.rs:170`), each session away, claimed or resumed (`Held`, `:186`).
+
+**At the socket's loss** (`detach`, `client_mgr.rs:644`, from `SinkGuard::drop`, `:1336`), for the session each flow
+runs:
+
+| The flow's session | The switch on and a window | Otherwise |
+|---|---|---|
+| quic-v1, serving (its carrier installed behind the flow's listener), its source still open | kept until now plus the window: its demux entry stays, and a timer ends it at the deadline (`arm_deadline`, `:1367`) | ends, as P1b ends it |
+| quic-v1, kept by an earlier loss, its claim not answered | keeps the deadline that loss set: a deadline is set once (FR-138's M3) | the same |
+| quic-v1, in setup, or its source ended | ends, as P1b ends it | the same |
+| on another transport (webrtc-dc-v1, quic-derp-v1) | left as it was (P1b) | the same |
+
+A session resumed after an earlier loss is kept again with a new deadline, and one no flow names any more ends.
+
+**The connection's end** (`connection_ended`, `client_mgr.rs:614`, from `run`, `signaling.rs:1586`, with the exit
+`run` took):
+
+| The connection ended | The hub |
+|---|---|
+| on a transient or net-change exit | keeps what the loss kept |
+| on a terminal exit (a shutdown, a goodbye, a key rotation, a sleep, a resume from suspend) | ends every session it keeps |
+| by an exit that skipped its arm (a `?`) | ends what that connection's loss kept; a claim the connection left unanswered waits again with its own deadline |
+
+**The claim.** Before the hello the hub ends what can no longer be claimed: everything when it reads the switch off,
+and otherwise each session past its deadline or whose source ended, and each past the room the exit's claims leave in
+the hello's 256 (`MAX_CLAIMS`, `agents/roomlerd/src/tunnel/kept.rs:56`). The hello names the rest once each, oldest
+session id first, after the exit's (`kept_tunnels`, `signaling.rs:2396`), and each waits for its answer:
+
+| The hub hears | What happens |
+|---|---|
+| `rc:tunnel.resumed`, before the deadline | settles the claim: its timer stops, the session holds no deadline until its next loss, and its sends go out on this socket (`resumed`, `client_mgr.rs:571`) |
+| `rc:tunnel.resumed` after the deadline | the session ends there, and the frame passes on to the exit's arm, which answers `rc:tunnel.terminate` (P3a) |
+| `rc:tunnel.resumed` for a session the hub does not keep | passes on to the exit's arm, as before |
+| `rc:tunnel.resumed` again, for a session it settled | nothing |
+| `rc:tunnel.terminate`, a refused claim among them | the session's source takes it, as it takes any terminate: the session ends, and its flow opens a new one |
+| nothing by the deadline | the session's timer ends it, whether or not a control socket is up (`deadline_passed`, `client_mgr.rs:740`) |
+
+**A kept session's sends wait until it is resumed** (`send_kept`, `client_mgr.rs:791`, from `DaemonSink::send`,
+`:1432`): none goes out ahead of `rc:tunnel.resumed`.
+
+| The session | A send |
+|---|---|
+| not kept | goes out on the socket the session was opened over, as before |
+| resumed | goes out on the socket up now |
+| away, or claimed and not answered | waits for the answer, at most 64 a session (`MAX_WAITING_SENDS`, `client_mgr.rs:164`, as many as the server holds for an exit that is away), and past them fails at once. A waiting send fails when the session ends, and at its deadline |
+| a terminate, while away or claimed | ends the session, and is not sent. A removed flow (`kill_flow`, `client_mgr.rs:1147`) sends none for a session whose claim is not answered |
+
+**The backstop** (`request_forward`, `crates/tunnel-core/src/driver.rs:2160`). A forward request whose answer times out
+counts toward the session's P7 backstop, which ends the session at three in a row, only when it timed out on the
+control socket it went out on: the sink's epoch (`TunnelSignalingSink::epoch`,
+`crates/tunnel-core/src/signaling_link.rs:36`) did not move between the send and the timeout. The hub's sink reads the
+losses its session was kept through (`DaemonSink::epoch`, `client_mgr.rs:1467`); every other sink keeps the default,
+0, and counts every timeout as before.
+
+**Every way out of the hub's kept sessions ends the session** (`end_taken`, `client_mgr.rs:761`): its deadline, a
+terminal exit, a refused claim, an exit that skipped its arm (what that loss kept), a source that ended, the claim
+past the room in 256, the switch read off, the flow's end of the session (`end_session`, `client_mgr.rs:2442`) and
+the flow's removal. Its demux entry goes, so its source ends, its carrier reads dead and the flow's next cycle opens a
+new session, as P1b's end does; its waiting sends fail.
+
+A roll, both halves kept:
+
+```mermaid
+sequenceDiagram
+    participant C as client device
+    participant A as pod A
+    participant B as pod B
+    participant X as exit device
+    Note over C,X: a live quic-v1 session, both devices' switches on, both connections told a window
+    Note over A: A rolls: both control sockets drop
+    Note over C: kept: the hub holds the session until now + window
+    Note over X: kept: the table holds the session until now + window
+    Note over C: a new local connection: its forward request waits
+    C->>B: rc:agent.hello { tunnel-resume, kept_tunnels: [sid as client] }
+    par in any order
+        B->>C: rc:tunnel.resumed { sid }
+    and
+        B->>C: rc:agent.tunnel_resume_window { secs }
+    end
+    Note over C: settled: the waiting request goes out on this socket
+    C->>B: rc:tunnel.tcp.request (held while the exit is away)
+    X->>B: rc:agent.hello { tunnel-resume, kept_tunnels: [sid as exit] }
+    par in any order
+        B->>X: rc:tunnel.resumed { sid }
+    and
+        B->>X: rc:tunnel.tcp.forward (the held request)
+    end
+    Note over C,X: the same session, both halves settled
+```
+
+Locked by lib tests in `agents/roomlerd/src/tunnel/client_mgr.rs`:
+`a_kept_quic_session_keeps_its_demux_entry_when_its_socket_drops`, `a_session_opened_as_its_socket_dropped_is_not_kept`,
+`a_promoted_session_on_a_kept_route_is_kept_or_ended_as_it_was_live`, `a_kept_sessions_egress_follows_the_next_socket`,
+`a_kept_sessions_send_waits_until_resumed_and_fails_at_its_deadline`,
+`a_kept_session_ends_at_its_deadline_and_its_flow_reopens`, `a_terminal_exit_ends_the_kept_client_sessions`,
+`a_stranded_exit_ends_the_client_sessions_its_loss_kept`, `the_hub_claims_its_kept_sessions_with_role_client`,
+`resumed_is_consumed_by_the_hub_only_for_a_session_it_holds`, `a_kept_sessions_waiting_opens_are_capped`,
+`the_client_keeps_only_with_the_switch_on_and_a_window`,
+`a_kept_sessions_deadline_is_set_once_and_survives_a_reconnect_without_a_window` and
+`every_way_out_of_the_clients_kept_table_ends_its_session`, beside P1b's three, which hold the path with the switch
+off; in `crates/tunnel-core/src/driver.rs`: `a_request_lost_with_its_socket_does_not_count_toward_the_backstop` and
+`a_timeout_on_the_socket_it_went_out_on_still_counts`. A macOS CI step runs the hub's cells
+(`.github/workflows/ci.yml:1770`). And the integration cells in `crates/tests/src/tunnel_survival_tests.rs`, with both
+switches on (`Switches::On`, `:172`): cell A, `an_in_flight_tunnel_connection_survives_a_rolled_pod` (`:401`), a roll
+with three connections opening as the pod goes down, and cell C,
+`an_in_flight_tunnel_connection_survives_its_clients_control_socket_cycling` (`:495`), in each of which the forward
+runs the same session before and after. Two hold today's behaviour after a roll:
+`after_a_rolled_pod_the_forward_serves_a_new_connection` (`:431`) on the default rig, and
+`with_the_switch_off_a_window_changes_nothing` (`:452`), with the pods' window on and the devices' switch off, where
+the flow opens a new session as it did before FR-158.
 
 ### An update waits for a flow that moves bytes (FR-156 P1)
 
@@ -1823,7 +1946,9 @@ session: the session's Source ends, its carrier reads `dead()`, and the flow's n
 cycle opens a session on the next socket while the listener holds new connections.
 One that becomes the flow's only as the socket drops (an open finishing then, or a
 re-upgrade promoted after it) ends there (`end_if_its_socket_dropped`). A session on
-another transport is left as it was.
+another transport is left as it was. With FR-158's two switches on, a session that
+serves is kept for its claim instead (P3b,
+[above](#the-client-keeps-its-sessions-for-the-window-p3b)).
 
 ```mermaid
 sequenceDiagram
