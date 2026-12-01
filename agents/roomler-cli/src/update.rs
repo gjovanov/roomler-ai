@@ -584,12 +584,109 @@ fn install_deb(deb: &[u8], offered: &str) -> Result<()> {
 }
 
 /// #4707 — run `cmd`, the install's `dpkg -i`, to its end, and give back
-/// its exit status.
+/// its exit status, whatever happens to the readers of this process's
+/// stdout and stderr.
+///
+/// Where one of ours is a terminal, the child's is ours, inherited
+/// ([`child_stream`]): a terminal's reader does not go (its hangup is
+/// SIGHUP), and dpkg shows it what it always has. Any other (a pipe, a
+/// file, `/dev/null`) the child gets as a pipe of its own, which a thread
+/// of this process reads to its end and says on ours a line at a time
+/// ([`forward_lines`]). The child's SIGPIPE is at its default, as std's
+/// spawn leaves every child's, and dpkg's maintainer scripts inherit it:
+/// on a pipe of ours whose reader had gone, the child's next write ended
+/// the install part-way. Our write returns EPIPE instead, since
+/// `self-update` keeps SIGPIPE ignored (`cli::OnBrokenPipe::ReturnError`),
+/// and the line is dropped.
+///
+/// Each pipe and its thread are made before the child is, so a failure to
+/// make either fails the install before dpkg starts; once it has, only the
+/// wait can fail. Both streams are read at once, neither waiting on the
+/// other, and both to their end before the status comes back, so every
+/// line of the child's is said before the command's next. As with
+/// [`std::process::Command::output`], a process the child starts that
+/// keeps one of its streams open keeps this waiting until it closes it.
 #[cfg(unix)]
 pub(crate) fn run_to_its_end(
     mut cmd: std::process::Command,
 ) -> std::io::Result<std::process::ExitStatus> {
-    cmd.status()
+    use std::io::IsTerminal as _;
+    std::thread::scope(move |scope| {
+        let stdout = child_side(scope, std::io::stdout().is_terminal(), std::io::stdout())?;
+        let stderr = child_side(scope, std::io::stderr().is_terminal(), std::io::stderr())?;
+        let mut child = cmd.stdout(stdout).stderr(stderr).spawn()?;
+        // The pipes' write ends this process holds go with the command, so
+        // each thread reads to its end once the child's ends are closed.
+        drop(cmd);
+        child.wait()
+    })
+}
+
+/// What a child of the install has for one of its stdout and stderr.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildStream {
+    /// Ours, inherited.
+    Inherited,
+    /// A pipe of its own, which this process reads and says on ours.
+    Forwarded,
+}
+
+/// A child's stream, by whether ours is a terminal: a terminal is
+/// inherited, as it always was, and anything else is forwarded.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn child_stream(ours_is_a_terminal: bool) -> ChildStream {
+    if ours_is_a_terminal {
+        ChildStream::Inherited
+    } else {
+        ChildStream::Forwarded
+    }
+}
+
+/// What the child gets for our stream `ours` ([`child_stream`]): ours
+/// itself, or the write end of a pipe whose read end a thread of `scope`
+/// forwards onto `ours`.
+#[cfg(unix)]
+fn child_side<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    ours_is_a_terminal: bool,
+    mut ours: impl std::io::Write + Send + 'scope,
+) -> std::io::Result<std::process::Stdio> {
+    Ok(match child_stream(ours_is_a_terminal) {
+        ChildStream::Inherited => std::process::Stdio::inherit(),
+        ChildStream::Forwarded => {
+            let (from, to) = std::io::pipe()?;
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || forward_lines(from, &mut ours))?;
+            to.into()
+        }
+    })
+}
+
+/// The longest line [`forward_lines`] holds: a longer one is said in
+/// pieces, in order.
+#[cfg(unix)]
+const LONGEST_LINE: u64 = 64 * 1024;
+
+/// `from` read to its end and said on `ours` a line at a time, each with
+/// [`crate::cli::write_line`], which drops a line whose reader has gone. A
+/// line it cannot write for any other reason is dropped too, and the
+/// reading goes on: whatever happens to `ours`, the child writing `from`
+/// never meets a pipe whose reader has gone.
+#[cfg(unix)]
+fn forward_lines(from: impl std::io::Read, ours: &mut impl std::io::Write) {
+    use std::io::{BufRead as _, Read as _};
+    let mut from = std::io::BufReader::new(from);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match (&mut from).take(LONGEST_LINE).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                let _ = crate::cli::write_line(ours, &line);
+            }
+        }
+    }
 }
 
 /// `dpkg`'s arguments to install the verified `.deb` at `path`: dpkg's
@@ -944,6 +1041,14 @@ mod tests {
         dpkg.args(["-c", "exit 3"]);
         let status = run_to_its_end(dpkg).expect("the stand-in runs");
         assert_eq!(status.code(), Some(3), "{status:?}");
+    }
+
+    /// #4707 — a stream of ours that is a terminal reaches dpkg inherited,
+    /// as it always has; anything else is a pipe whose lines the CLI says.
+    #[test]
+    fn a_terminal_is_inherited_and_anything_else_forwarded() {
+        assert_eq!(child_stream(true), ChildStream::Inherited);
+        assert_eq!(child_stream(false), ChildStream::Forwarded);
     }
 
     #[test]

@@ -910,7 +910,10 @@ impl Command {
     /// 0.13's default, would write every record with `writev`. `self-update`
     /// makes its requests the same way, plaintext to a loopback server or
     /// under the lab's `allow_plaintext_server`. The two say their lines with
-    /// `say!`, which drops a line whose reader has gone. Every other command
+    /// `say!`, which drops a line whose reader has gone, and `self-update`'s
+    /// install says dpkg's lines by the same rule where a stream is not a
+    /// terminal (`update::run_to_its_end`), so that the reader's going never
+    /// cuts dpkg, whose SIGPIPE is at its default. Every other command
     /// prints and exits. `proxy` holds a TCP socket, but writes it with
     /// `send(MSG_NOSIGNAL)` (tokio's `copy`), and its stdout is `ssh`'s pipe,
     /// whose close is the end it should have; each of `restart`'s polls
@@ -1034,13 +1037,22 @@ fn unless_epipe<T>(written: std::io::Result<T>, dropped: T) -> std::io::Result<T
 /// SIGPIPE. Here such a line is dropped, by [`unless_epipe`]'s rule, and the
 /// command goes on with its work, its status saying whether it did it. Any
 /// other failure to write is the command's error, where `println!` panicked.
-/// The line is formatted first and goes out in one `write_all`.
+/// The line is formatted first and goes out in one `write_all`
+/// ([`write_line`]).
 pub(crate) fn print_line(line: std::fmt::Arguments<'_>) -> Result<()> {
-    use std::io::Write as _;
     let mut text = line.to_string();
     text.push('\n');
-    unless_epipe(std::io::stdout().lock().write_all(text.as_bytes()), ())
-        .context("writing to stdout")
+    write_line(&mut std::io::stdout().lock(), text.as_bytes()).context("writing to stdout")
+}
+
+/// #4707 — `line` written whole on `out` and flushed, or dropped when its
+/// reader has gone, by [`unless_epipe`]'s rule; any other failure is
+/// returned. [`print_line`] writes with it, and so does `self-update`'s
+/// install for each line dpkg writes, on this process's stdout or stderr,
+/// where that is not a terminal (`update::run_to_its_end`). The flush:
+/// stdout holds a line with no newline until one comes.
+pub(crate) fn write_line(out: &mut impl std::io::Write, line: &[u8]) -> std::io::Result<()> {
+    unless_epipe(out.write_all(line).and_then(|()| out.flush()), ())
 }
 
 /// [`print_line`] in `println!`'s form: each line keeps its format string,
