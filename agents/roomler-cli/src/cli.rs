@@ -1984,13 +1984,15 @@ mod tests {
         assert!(r.is_err(), "--json must not be accepted on `forward`");
     }
 
-    /// #4639 — what a write to a closed peer does while each command runs
-    /// ([`Command::on_broken_pipe`]). Only `forward` and `socks5` that run
-    /// their tunnel in this process keep SIGPIPE ignored; with `--daemon` each
-    /// is one LocalAPI request, which prints and exits as every other command
+    /// #4639, #4707 — what a write to a closed peer does while each command
+    /// runs ([`Command::on_broken_pipe`]). Only a command that talks to the
+    /// server from this process keeps SIGPIPE ignored: `forward` and `socks5`
+    /// that run their tunnel here, and `enroll` and `self-update`, which make
+    /// their requests here. With `--daemon`, `forward` and `socks5` are each
+    /// one LocalAPI request, which prints and exits as every other command
     /// does. Every command the parser knows has a row, and every subcommand.
     #[test]
-    fn only_a_command_that_runs_a_tunnel_keeps_sigpipe_ignored() {
+    fn only_a_command_that_talks_to_the_server_keeps_sigpipe_ignored() {
         use OnBrokenPipe::{EndQuietly, ReturnError};
         const A: &str = "507f1f77bcf86cd799439011";
         let forward = ["forward", "--agent", A, "--local", "1", "--remote", "h:1"];
@@ -2016,7 +2018,7 @@ mod tests {
                     "--name",
                     "n",
                 ],
-                EndQuietly,
+                ReturnError,
             ),
             (&["kill", "f"], EndQuietly),
             (&["route", "add", "--agent", A, "--local", "1"], EndQuietly),
@@ -2027,7 +2029,8 @@ mod tests {
             (&["route", "edit", "r"], EndQuietly),
             (&["run"], EndQuietly),
             (&["diagnose"], EndQuietly),
-            (&["self-update"], EndQuietly),
+            (&["self-update"], ReturnError),
+            (&["self-update", "--check"], ReturnError),
             (&["status"], EndQuietly),
             (&["logs"], EndQuietly),
             (&["peers"], EndQuietly),
@@ -2204,7 +2207,7 @@ mod tests {
         }
     }
 
-    /// #4639 — what a write to a closed peer does to the CLI. SIGPIPE's
+    /// #4639, #4707 — what a write to a closed peer does to the CLI. SIGPIPE's
     /// disposition is the whole process's, so each cell runs its subject in a
     /// process of its own: this test binary again, on that cell alone, with
     /// `ROOMLER_CLI_TEST_CHILD` naming the cell, and reads how the process
@@ -2246,6 +2249,35 @@ mod tests {
             "--start-transport",
             "webrtc",
         ];
+
+        /// `enroll`, which makes its request to the server, ending at that
+        /// request before it opens a socket: a server URL with no scheme does
+        /// not parse.
+        const AN_ENROLL_THAT_ENDS_IN_ITS_ARM: [&str; 8] = [
+            "roomler",
+            "enroll",
+            "--server",
+            "no-scheme",
+            "--token",
+            "t",
+            "--name",
+            "n",
+        ];
+
+        /// `self-update`, which makes its requests to the server, ending in its
+        /// arm before the first: the config it is pointed at is not there.
+        const A_SELF_UPDATE_THAT_ENDS_IN_ITS_ARM: [&str; 4] = [
+            "roomler",
+            "self-update",
+            "--config",
+            "/nonexistent/roomler-cli-test/config.toml",
+        ];
+
+        /// Set in an `enroll` cell's child: the server it enrolls with.
+        const SERVER: &str = "ROOMLER_CLI_TEST_SERVER";
+
+        /// Set in an `enroll` cell's child: the config file it writes.
+        const CONFIG: &str = "ROOMLER_CLI_TEST_CONFIG";
 
         /// What the upgrade tells a client whose row is gone
         /// (`crates/modules/network/src/tunnel.rs`, its goodbye).
@@ -2328,6 +2360,22 @@ mod tests {
             });
         }
 
+        /// End this process as `roomler`'s `main` ends it (std's `Termination`
+        /// for its `Result`): 0 on `Ok`; the error on stderr and 1 on `Err`.
+        /// Before the test harness writes its verdict, which a stdout whose
+        /// reader has gone would fail.
+        fn exit_as_main_does(ended: Result<()>) -> ! {
+            use std::io::Write as _;
+            let code = match ended {
+                Ok(()) => 0,
+                Err(e) => {
+                    let _ = writeln!(std::io::stderr(), "Error: {e:?}");
+                    1
+                }
+            };
+            std::process::exit(code)
+        }
+
         /// #4639's field run: a forward whose session met a socket the server
         /// had closed died of SIGPIPE (141 through the shim) before it read the
         /// refusal that ends it with 7. The child runs the CLI's entry for
@@ -2341,15 +2389,53 @@ mod tests {
             const CELL: &str =
                 "a_command_that_holds_a_socket_lives_through_a_write_to_a_closed_peer";
             if child_of(CELL) {
-                write_to_a_closed_peer();
+                write_to_a_closed_peer(&A_FORWARD_THAT_ENDS_IN_ITS_ARM);
                 return;
             }
-            let out = run_child(CELL, &[]);
+            lived_through_a_write_to_a_closed_peer(CELL, "forward");
+        }
+
+        /// #4707 — `enroll` makes its request to the server, which can close
+        /// the connection while the request is written. hyper writes a
+        /// plaintext request (a loopback enrollment) with `writev`, which
+        /// takes no `MSG_NOSIGNAL`, so under the default a server that closed
+        /// mid-request ended `enroll` by the signal; rustls, reqwest 0.13's
+        /// default TLS, writes every TLS record the same way. The child runs
+        /// `enroll`'s entry, then that write: under `enroll`'s disposition it
+        /// hands EPIPE back.
+        #[test]
+        fn enroll_lives_through_a_write_to_a_closed_peer() {
+            const CELL: &str = "enroll_lives_through_a_write_to_a_closed_peer";
+            if child_of(CELL) {
+                write_to_a_closed_peer(&AN_ENROLL_THAT_ENDS_IN_ITS_ARM);
+                return;
+            }
+            lived_through_a_write_to_a_closed_peer(CELL, "enroll");
+        }
+
+        /// #4707 — `self-update` makes its requests the same way, plaintext
+        /// under the lab's allowance (`allow_plaintext_server`): the child
+        /// runs its entry, then the write, which hands EPIPE back.
+        #[test]
+        fn self_update_lives_through_a_write_to_a_closed_peer() {
+            const CELL: &str = "self_update_lives_through_a_write_to_a_closed_peer";
+            if child_of(CELL) {
+                write_to_a_closed_peer(&A_SELF_UPDATE_THAT_ENDS_IN_ITS_ARM);
+                return;
+            }
+            lived_through_a_write_to_a_closed_peer(CELL, "self-update");
+        }
+
+        /// The parent's half of a cell whose child is [`write_to_a_closed_peer`]
+        /// after `command`'s entry: the child lived through the write, which
+        /// handed EPIPE back.
+        fn lived_through_a_write_to_a_closed_peer(cell: &str, command: &str) {
+            let out = run_child(cell, &[]);
             let seen = told(&out);
             assert_eq!(
                 out.status.signal(),
                 None,
-                "a write to a closed peer ended `forward` by a signal: {seen}"
+                "a write to a closed peer ended `{command}` by a signal: {seen}"
             );
             assert!(out.status.success(), "{seen}");
             assert!(
@@ -2358,14 +2444,15 @@ mod tests {
             );
         }
 
-        /// The child's half: `forward`'s entry, then `writev` to a TCP peer
-        /// that has closed until the kernel answers EPIPE. The first write
-        /// after the peer's FIN goes out and draws its RST; a later one meets
-        /// EPIPE (ECONNRESET first, when the RST lands before the FIN is read).
-        fn write_to_a_closed_peer() {
+        /// The child's half: the CLI's entry for `entry`, a command that ends
+        /// in its arm, then `writev` to a TCP peer that has closed until the
+        /// kernel answers EPIPE. The first write after the peer's FIN goes out
+        /// and draws its RST; a later one meets EPIPE (ECONNRESET first, when
+        /// the RST lands before the FIN is read).
+        fn write_to_a_closed_peer(entry: &[&str]) {
             use std::io::Write as _;
-            let ended = run_cli(&A_FORWARD_THAT_ENDS_IN_ITS_ARM);
-            assert!(ended.is_err(), "the forward ends in its arm: {ended:?}");
+            let ended = run_cli(entry);
+            assert!(ended.is_err(), "{entry:?} ends in its arm: {ended:?}");
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
             let mut ours =
                 std::net::TcpStream::connect(listener.local_addr().expect("its address"))
@@ -2439,6 +2526,147 @@ mod tests {
                 Some(crate::forward::REFUSED_EXIT_CODE),
                 "{seen}"
             );
+        }
+
+        /// #4707 — `roomler enroll … | head -0`: an `enroll` whose stdout
+        /// reader has gone does its work and says by its status whether it
+        /// did, with no panic. Its line is dropped. A server that takes the
+        /// enrollment: the config is written, and the status is 0. A server
+        /// that refuses it: no config, and the status is 1, as `main` ends.
+        #[test]
+        fn enroll_whose_stdout_reader_goes_exits_0_once_enrolled_and_1_when_refused() {
+            const CELL: &str =
+                "enroll_whose_stdout_reader_goes_exits_0_once_enrolled_and_1_when_refused";
+            if child_of(CELL) {
+                watchdog(Duration::from_secs(60));
+                let server = std::env::var(SERVER).expect("the server");
+                let config = std::env::var(CONFIG).expect("the config");
+                close_the_reader_of(&[libc::STDOUT_FILENO]);
+                exit_as_main_does(run_cli(&[
+                    "roomler",
+                    "enroll",
+                    "--server",
+                    server.as_str(),
+                    "--token",
+                    "an-enrollment-token",
+                    "--name",
+                    "a-laptop",
+                    "--config",
+                    config.as_str(),
+                ]));
+            }
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            let dir = tempfile::tempdir().expect("a temp dir");
+
+            let (taken, requests) = runtime.block_on(a_server_that_answers(
+                "200 OK",
+                r#"{"tunnel_client_token":"the-new-clients-token"}"#,
+            ));
+            let config = dir.path().join("enrolled.toml");
+            let out = run_child(
+                CELL,
+                &[
+                    (SERVER, taken.as_str()),
+                    (CONFIG, config.to_str().expect("a UTF-8 path")),
+                    ("NO_PROXY", "127.0.0.1"),
+                ],
+            );
+            let seen = told(&out);
+            assert_eq!(out.status.signal(), None, "{seen}");
+            assert_eq!(out.status.code(), Some(0), "{seen}");
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains("panicked"),
+                "{seen}"
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{seen}");
+            let written = std::fs::read_to_string(&config)
+                .unwrap_or_else(|e| panic!("the config is written: {e}\n{seen}"));
+            assert!(written.contains("the-new-clients-token"), "{written}");
+
+            let (refused, requests) = runtime.block_on(a_server_that_answers(
+                "403 Forbidden",
+                r#"{"error":"the enrollment token was already used"}"#,
+            ));
+            let config = dir.path().join("refused.toml");
+            let out = run_child(
+                CELL,
+                &[
+                    (SERVER, refused.as_str()),
+                    (CONFIG, config.to_str().expect("a UTF-8 path")),
+                    ("NO_PROXY", "127.0.0.1"),
+                ],
+            );
+            let seen = told(&out);
+            assert_eq!(out.status.signal(), None, "{seen}");
+            assert_eq!(out.status.code(), Some(1), "{seen}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stderr.contains("panicked"), "{seen}");
+            assert!(stderr.contains("enrollment failed (HTTP 403"), "{seen}");
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{seen}");
+            assert!(!config.exists(), "a refused enrollment writes no config");
+        }
+
+        /// #4707 — `roomler self-update --check | head -0`: a check whose
+        /// stdout reader has gone reads the release feed and says by its
+        /// status whether it did, with no panic. Its lines are dropped. A feed
+        /// that offers a newer release: 0. A feed that fails: 1.
+        #[test]
+        fn self_update_check_whose_stdout_reader_goes_exits_0_and_1_when_the_feed_fails() {
+            const CELL: &str =
+                "self_update_check_whose_stdout_reader_goes_exits_0_and_1_when_the_feed_fails";
+            if child_of(CELL) {
+                watchdog(Duration::from_secs(60));
+                close_the_reader_of(&[libc::STDOUT_FILENO]);
+                exit_as_main_does(run_cli(&["roomler", "self-update", "--check"]));
+            }
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("a runtime");
+
+            let (feed, requests) = runtime.block_on(a_server_that_answers(
+                "200 OK",
+                r#"[{"tag_name":"tunnel-v999.0.0","assets":[]}]"#,
+            ));
+            let out = run_child(
+                CELL,
+                &[
+                    ("ROOMLER_TUNNEL_SERVER", feed.as_str()),
+                    ("ROOMLER_TUNNEL_TOKEN", "a-clients-token"),
+                    ("NO_PROXY", "127.0.0.1"),
+                ],
+            );
+            let seen = told(&out);
+            assert_eq!(out.status.signal(), None, "{seen}");
+            assert_eq!(out.status.code(), Some(0), "{seen}");
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains("panicked"),
+                "{seen}"
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{seen}");
+
+            let (feed, requests) =
+                runtime.block_on(a_server_that_answers("503 Service Unavailable", ""));
+            let out = run_child(
+                CELL,
+                &[
+                    ("ROOMLER_TUNNEL_SERVER", feed.as_str()),
+                    ("ROOMLER_TUNNEL_TOKEN", "a-clients-token"),
+                    ("NO_PROXY", "127.0.0.1"),
+                ],
+            );
+            let seen = told(&out);
+            assert_eq!(out.status.signal(), None, "{seen}");
+            assert_eq!(out.status.code(), Some(1), "{seen}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stderr.contains("panicked"), "{seen}");
+            assert!(stderr.contains("latest-release HTTP status"), "{seen}");
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{seen}");
         }
 
         /// #4639, end to end: a `forward` whose tunnel client is deleted while
@@ -2640,6 +2868,63 @@ mod tests {
                 reason: "tunnel_client_deleted".into(),
             };
             let _ = ws.send(Message::Close(Some(close))).await;
+        }
+
+        /// A loopback HTTP server, the server `enroll` or `self-update`
+        /// reaches: it reads each request whole, counts it, answers it with
+        /// `status` and `body`, and closes. Its URL, and the count of the
+        /// requests it read. A request is counted before its answer goes out,
+        /// so a child that has read the answer was counted.
+        async fn a_server_that_answers(
+            status: &'static str,
+            body: &'static str,
+        ) -> (String, Arc<AtomicUsize>) {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a loopback listener");
+            let url = format!("http://{}", listener.local_addr().expect("its address"));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let counted = requests.clone();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let counted = counted.clone();
+                    tokio::spawn(async move {
+                        // The head, then the body its `content-length` names.
+                        let mut request = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => request.extend_from_slice(&chunk[..n]),
+                            }
+                            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                            else {
+                                continue;
+                            };
+                            let head =
+                                String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                            let length = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if request.len() >= end + 4 + length {
+                                break;
+                            }
+                        }
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        let answer = format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(answer.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            (url, requests)
         }
     }
 }
