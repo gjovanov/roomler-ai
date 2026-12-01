@@ -215,10 +215,29 @@ agent's context: one poll at 300k is a cache read of about $0.06.
 So every brief for a background agent carries the rule:
 
 1. Run a long wait in the background, with an end marker in its log.
-2. Wait for it in bounded foreground calls (the `waitfor` helper, at most 170 s each, under the Bash tool's 180 s).
+2. Wait for it in bounded foreground calls (the `waitfor` helper, at most 140 s each since 1.1, under the Bash tool's
+   180 s), one call per response.
 3. Never end the turn while waiting.
 4. Stop your own background tasks before the final turn end.
 5. Hand a wait longer than 90 minutes to the parent with a `WAIT:` line.
+
+#### waitfor 1.1: a wait sent twice (2026-11-30)
+
+Sometimes the model puts the same `waitfor` call twice in one response, and the Bash tool runs the two in turn. At
+1.0's 170 s, the agent's next request came 342 s after the first call, past its 5-minute cache. That was all 6 of the
+agents' own cold waits from 11-28 16:09Z to 11-30 19:35Z, at 200k to 350k each.
+
+1.1 makes two changes. The default wait is 140 s, so two calls back to back end within 280 s. And a duplicate does not
+wait: it answers `RUNNING 0s` at once, with exit 3, when it is the same call (the same target and the same `--max`),
+starts less than 1.5 s after that call ended `RUNNING`, and comes from another Bash tool call. At most 3 such answers
+come in a row.
+
+"Another Bash tool call" is read from stdout. The Bash tool writes each call's output to a file of its own, while a
+script that calls `waitfor` in a loop shares one file, a pipe or `/dev/null`, so its waits are never skipped. The
+1.5 s window is measured: duplicates started 333 to 737 ms after the earlier call ended (8 of 8), and real next calls
+came at least 1,556 ms after the result (848 of 848). Any error in the guard's state means the call waits, as in 1.0.
+[`agent-hub.md` §12.6](../agent-hub.md#126-the-session-tools-no-re-read-a-pack-would-replace) has the rest, with
+the kill switch.
 
 ### P0: the ledger
 
@@ -274,7 +293,8 @@ dated backup for a rollback.
 
 ### As built: where the code differs from this design (2026-11-30)
 
-The tools follow the design above except in eight places, found while P6 was written.
+The tools follow the design above except in nine places: eight found while P6 was written, and one that Cache Keeper
+0.5.2 added.
 [`agent-hub.md` §12.6](../agent-hub.md#126-the-session-tools-no-re-read-a-pack-would-replace) describes the code.
 
 1. The gate checks the kind of session first (a hub worker, then a hub coordinator), and each kind has its own
@@ -293,6 +313,12 @@ The tools follow the design above except in eight places, found while P6 was wri
 7. An unknown login also covers a request that the status line first saw more than 30 minutes after it ran.
 8. The idle handoff's re-check cancels it when 2 minutes or less of the cache are left, not only once the cache is
    cold.
+9. When a prompt nobody typed meets the guard's held text in the box, it is kept (`held-in-box`). This check comes
+   ahead of the draft, person-pending, loop and first-message rules.
+10. hub-guard tells a coordinator by the hubs its context has run a tick or resume of. Up to 0.7.1, a context that
+    crestore or a Pack & Clear had started from a pack was not judged until its first tick had run. 0.7.2 also counts
+    the hub of the prompt itself, so a context's first tick is judged too. A worker's message or a notification that
+    comes before that first tick still goes in with no line.
 
 ## Phases
 
@@ -300,15 +326,15 @@ The tools follow the design above except in eight places, found while P6 was wri
 |---|---|---|---|
 | P0 | The ledger, and its baseline from 2026-11-21 | built: ledger 1.1.0 (2026-11-28), with a TTL what-if; 1.2.0 splits an agent's gap at the end of its response (P10); 1.2.1 (2026-11-29) takes each request's start by one rule | it only reads |
 | P1 | Warmth knows the login: Cache Keeper's snapshot, strip, warning and hold | installed 2026-11-28 13:17Z (Cache Keeper 0.5.0) | Cache Keeper's off file |
-| P2 | The gate for normal sessions and its replay, Pack & Clear's queue, crestore's cold restores | installed 2026-11-28 13:17Z (Cache Keeper 0.5.0, acct-sync, crestore). 0.5.1, installed 17:25Z with the fixes of its review, fails open when the queue cannot be written, counts a replay the engine refuses as a failure, backs a failing replay off and then hands the prompt to the person (a parked prompt never stops the session), holds only origins nobody types, and names itself in the replay. First field run 21:28Z (AC2) | Cache Keeper's off file |
-| P3 | hub-guard 0.7.0, on top of 0.6.1: the rotation aware of the login, no idle handoff on a cold cache, the logged quiet path, a cold worker's mail through the hub | installed 2026-11-30 18:40Z, after FR-152 closed | hub-guard's off file |
-| P4 | A message that would wake a cold subagent or agent is refused | installed with P3, 2026-11-30 18:40Z | hub-guard's off file |
+| P2 | The gate for normal sessions and its replay, Pack & Clear's queue, crestore's cold restores | installed 2026-11-28 13:17Z (Cache Keeper 0.5.0, acct-sync, crestore). 0.5.1, installed 17:25Z with the fixes of its review, fails open when the queue cannot be written, counts a replay the engine refuses as a failure, backs a failing replay off and then hands the prompt to the person (a parked prompt never stops the session), holds only origins nobody types, and names itself in the replay. First field run 21:28Z (AC2). 0.5.2, installed 2026-11-30 20:16Z: a cleared context's first message ends once any message has gone in, whatever its origin, or once Claude has answered in it, so the gate and the guard work again in a session the gate cleared; and the guard's held text back in the prompt box is no draft: a prompt nobody typed waits for the person's choice on it (sent, carried, changed; an hour at most) | Cache Keeper's off file; `held` for the held text |
+| P3 | hub-guard 0.7.0, on top of 0.6.1: the rotation aware of the login, no idle handoff on a cold cache, the logged quiet path, a cold worker's mail through the hub | installed 2026-11-30 18:40Z, after FR-152 closed. hub-guard 0.7.2, installed 2026-12-01 21:59Z, judges a coordinator context's first tick too, and a let-through whose input it cannot read, or that an error caused, writes its line and a `cold-gate` journal line | hub-guard's off file |
+| P4 | A message that would wake a cold subagent or agent is refused | installed with P3, 2026-11-30 18:40Z. hub-guard 0.7.1, installed 2026-12-01 20:58Z, reads an agent by the last request the API served, so a run that ended on an API error is judged by the cache it really left | hub-guard's off file |
 | P5 | Field: a real login change, the cold prompts of each kind of session, and seven days of the ledger | started 2026-11-28; a normal session's cold prompt verified (AC2), and Pack & Clear's queue (AC4) | - |
 | P6 | Docs: the session-tools section of `agent-hub.md` §12, and links from FR-152 and FR-154 | written 2026-11-30: [§12.6](../agent-hub.md#126-the-session-tools-no-re-read-a-pack-would-replace), with §12.3 to §12.5 brought up to hub-guard 0.7.0 | - |
 | P7 | The main thread's cache at an hour in overage too: the user setting `promptCacheTtl` | installed 2026-11-28 13:41Z | the kit's rollback removes the key |
 | P8 | A fresh context loads the browser tools in its first call: acct-sync's pack, the hub-handoff document, the hub's rotation | acct-sync and hub-handoff installed 2026-11-28 16:04Z; the hub's part installed with P3, 2026-11-30 18:40Z | each kit's rollback |
 | P9 | Compaction re-reads | measured 2026-11-28: by design, no change | - |
-| P10 | Resumes: no change but the unknown login (installed with P8). The agents' long waits: polled with the `waitfor` helper and a rule in every brief | `waitfor` installed 2026-11-28 16:09Z; the rule in the briefs from 2026-11-28; the hub's copy installed with P3, 2026-11-30 18:40Z. An agent's response that thinks past its cache is logged, by design (ledger 1.2.0) | the brief lines' removal |
+| P10 | Resumes: no change but the unknown login (installed with P8). The agents' long waits: polled with the `waitfor` helper and a rule in every brief | `waitfor` installed 2026-11-28 16:09Z; the rule in the briefs from 2026-11-28; the hub's copy installed with P3, 2026-11-30 18:40Z. An agent's response that thinks past its cache is logged, by design (ledger 1.2.0). `waitfor` 1.1, installed 2026-11-30 19:38Z: 140 s by default, and a second copy of the same call returns at once | the brief lines' removal; `waitfor`'s `dup-guard.off` |
 
 ## Acceptance criteria
 
@@ -336,7 +362,15 @@ The tools follow the design above except in eight places, found while P6 was wri
     - *the 13 clears the gate started were all on contexts cold by the clock;*
     - *the other 38 were a person's: 28 by the button and 10 by a typed command;*
     - *one typed Pack & Clear on a context warm and under an hour old was called off (M3).*
-- [ ] **AC5** The idle handoff never starts on a cold cache.
+- [x] **AC5** The idle handoff never starts on a cold cache. **Verified** on hub-guard 0.7.0, read from its journal and
+  the transcripts for 2026-11-30 18:40Z to 12-01 20:33Z.
+  - *All 39 idle handoffs that ran started on the 1-hour tier, 45 minutes after their session's last request. Of the
+    37 whose first request the transcripts show, 35 read 80 % or more of their context from the cache. The other two
+    read 59.9 % and 79.5 %: a warm prefix with a large write after it, never a cold start. No idle handoff is in the
+    ledger's cold set.*
+  - *Every check that met a cold cache skipped the handoff: one after a login change (128k, `other-login`), and five
+    whose timers fired 240 to 245 minutes after the last request, at the wake from a four-hour sleep (183k to 270k,
+    `late`).*
 - [ ] **AC6** A message that would wake a cold subagent or agent of 150k or more is refused with advice, and one to a
   warm agent goes through.
 - [ ] **AC7** None of this ever drops a person's prompt, holds it without offering a choice, or clears it.
@@ -401,8 +435,18 @@ FR-154 and `docs/README.md`'s row for `agent-hub.md` link the section.
 | 2026-11-30 | FR-152 closed (#4730): its AC8 held over the seven days | Its one row to rule was a tick warm by the clock that re-read 249k after a login change. That is the case this FR's warmth rule takes (AC1) |
 | 2026-11-30 | P3, P4 and the hub's halves of P8 and P10 installed at 18:40Z: hub-guard 0.7.0 and the hub skill | At +10 min, 28 of the 32 running sessions had reloaded hub-guard, with 0 failures; the other 4 were inside a long turn. No 0.7.0 event by 18:56Z: AC3, AC5 and AC6 wait for their first cases |
 | 2026-11-30 | P6: the docs | [`agent-hub.md` §12.6](../agent-hub.md#126-the-session-tools-no-re-read-a-pack-would-replace) written, and §12.3 to §12.5 brought up to hub-guard 0.7.0 (AC9). Eight places where the code differs from the design are listed under Key design |
-| 2026-11-30 | The gate's let-throughs since 0.5.0, read with the code | Two ways a cold prompt nobody typed still gets in, now known limits in §12.6. A context made by a clear counts as new until a person writes in it, so the gate lets its cold prompts in as `first-message`: 5 times, at 169k to 211k. The guard's own held answer in the prompt box reads as a person's draft: 3 times, at 213k to 362k. Cache Keeper 0.5.2 is being built for both |
+| 2026-11-30 | The gate's let-throughs since 0.5.0, read with the code | Two ways a cold prompt nobody typed still gets in, now known limits in §12.6. A context made by a clear counts as new until a person writes in it, so the gate lets its cold prompts in as `first-message`: 5 times, at 169k to 211k. The guard's own held answer in the prompt box reads as a person's draft: 3 times, at 213k to 362k (corrected on 12-01: 3 holds, after which 5 prompts went in, 4 notifications after 2 holds in normal sessions and a tick in a hub coordinator). Cache Keeper 0.5.2 is being built for both |
 | 2026-11-30 | The agents' waits since the rule (11-28 16:09Z), read in the transcripts | All 6 of the agents' own cold waits were one `waitfor` call sent twice in one response. The Bash tool runs the two in turn, so the next request came 342 s later, past the 5-minute cache. `waitfor` 1.1 is being built: a 140 s default, and a guard that returns at once from the duplicate |
+| 2026-11-30 | P10: `waitfor` 1.1 built and installed (19:38:51Z) | Baseline from 11-28 16:09Z to 11-30 19:35Z: 2,623 calls, 8 responses that sent one twice (one sent it three times), 6 of them cold (the pair spanned 342 s, and the next request came at 344 to 346 s). 1.1 passes 28 tests and caught 8 of 8 broken copies. In the real harness a pair answered `RUNNING 5s` then `RUNNING 0s`, and three loop styles waited every time. Installed: the same pair, then a full wait in the next response |
+| 2026-11-30 | P2: Cache Keeper 0.5.2 built and installed (20:16Z) | 302 tests (285 + 17; 13 of the new fail on 0.5.1). Its check on 0.5.1's journal since 11-28 fails: 5 `first-message` let-throughs at 169,849 to 211,527 tokens, and 4 `draft` let-throughs 214 to 334 ms after 2 holds (212,595 and 361,802 tokens). 28 of 31 running sessions loaded 0.5.2 within 2 min; the other 3 were inside a turn that had begun before the install |
+| 2026-12-01 | The held text's first field case (Cache Keeper 0.5.2) | A person's answer was held on a 311k context, cold for 8.8 h. Another session's message came 0.33 s later and was kept (`held-in-box`), not let in as a draft. The person pressed Pack & Clear 2 s later, the clear carried the answer, and the message was replayed into the fresh context |
+| 2026-12-01 | A real login change at 07:45:19Z, read in every transcript with a request in the 2 h before it, and in the journals (AC1, in part) | 6 sessions had requests in those 2 h. A hub's tick, cold by the login, met hub-guard, which rotated the coordinator instead of re-reading 256k. An idle handoff on another login was skipped (128k). A normal session inside a turn at the change re-read 170k at its next request, 1 s later: no tool can hold a request inside a turn (a known limit now). No other session of 150k or more had a next prompt after the change, so the workers' and normal sessions' parts of AC1 still wait for a planned change |
+| 2026-12-01 | The dev box restarted at 15:09Z, and crestore brought the sessions back | The ledger from 15:09Z to 15:25Z: no re-read of 100k or more in 76 sessions and 95 agents |
+| 2026-12-01 | The day-after reads of `waitfor` 1.1 and Cache Keeper 0.5.2 | `waitfor` 1.1 since 11-30 19:38:51Z: 973 calls, one response that sent a call twice (a test pair, which the guard skipped), no next request past 300 s, and no false skip. Cache Keeper 0.5.2 since 11-30 20:16Z: no `first-message` let-through, no `draft` let-through after a hold, and one prompt kept behind held text, then replayed into the fresh context. All 26 running sessions were on 0.5.2 |
+| 2026-12-01 | hub-guard 0.7.0 after 26 hours (AC3, AC5, AC6), with the ledger from its install | AC5 is verified (above). AC3 has no case: no cold hub worker received mail, and the ledger has no worker row. AC6 failed in the field on 11-30 at 22:48Z: a normal session resumed two of its agents after a short DNS outage, and each re-read its whole context (239k and 233k, 7.5 min after its last served request). The agent check's reader took the outage's synthetic error answer, which counts no tokens, and the failed retries for the agents' last use, so it read them as small and warm. In the ledger from the install to 12-01 20:33Z, FR-161's cold set is 5 re-reads of 150k or more, $6.30, all from prompts nobody typed: these two, two agents' own waits (one a wait sent three times, 3 minutes before `waitfor` 1.1 went live, and one a run of API retries in the same outage), and the turn across the login change |
+| 2026-12-01 | The dev box slept from 16:13Z to 20:11Z, so every open context was cold at the wake | In normal sessions Cache Keeper's gate held a prompt nobody typed in each of three sessions (183k to 217k), packed each, and replayed all 5 prompts it kept into the fresh contexts. Five idle checks skipped their handoffs (AC5). A hub worker's task notification went in at 196k, as the known limit for a worker's other prompts says. A hub's tick went into its coordinator's 270k context, cold for 3 hours, and hub-guard wrote no line for it: neither a rotation nor the let-through line that AC8 asks for. The network was still down after the wake, so both prompts' requests failed and nothing was re-read: the ledger has no cold re-read of 150k or more after the wake. The silent tick's cause and its fix are in the last row of the day |
+| 2026-12-01 | P4: hub-guard 0.7.1 installed at 20:58Z, the fix for AC6's field failure | Its reader counts only answers the API served. Tests: 233, where 0.7.0 had 232, and 15 reader checks, where it had 8; 5 of the new checks fail on 0.7.0. On copies of the two agents' transcripts cut at each message, 0.7.0 reads 0 tokens and a last use 4 minutes old, the last failed retry, so the message goes. 0.7.1 reads 226,209 and 221,645 tokens and a last use 7.5 minutes old, the last served request, on the 5-minute tier, so both messages are refused. The installed copy gives the same answers. At +10 minutes, 22 of the 25 running sessions had reloaded it, with no failure: of the other 3, two were inside a turn and one had been cleared into a fresh context |
+| 2026-12-01 | P3: the silent tick's cause, and hub-guard 0.7.2 installed at 21:59Z | The gate knew a coordinator only by the hubs its context had run a tick or resume of, and with none it returned before any read or line. This coordinator's context was a new process that crestore had started from a pack at 15:44Z. Its first tick was due at 16:16Z, after the sleep began, so the tick at the wake was its first. Every context continued from a pack was blind the same way until its first tick. 0.7.2 also counts the hub that the prompt itself ticks or resumes. A let-through whose input it cannot read, or that an error caused, writes its `cold: let through (…)` line and a `cold-gate` journal line. Tests: 242, where 0.7.1 had 233; 7 of the new ones fail on 0.7.1, the field case among them. The install writes `plugin.json` last, as 0.7.1's did: every reload notice in the transcripts since 11-20 names `plugin.json` or `hooks.json`, never a module file. At +10 minutes, 16 of the 28 running sessions had reloaded it, both hubs' coordinators among them, with no failure. 7 of the other 12 had reloaded 0.7.1 at 20:58 and been idle since: the second change of `plugin.json` had not reached them. Four were inside a turn, and one had been cleared. Since 0.7.0's install, Cache Keeper let 2 cold prompts of 150k or more through to a coordinator: hub-guard rotated one (07:51Z) and wrote nothing for the other (this one) |
 
 ## Related
 
