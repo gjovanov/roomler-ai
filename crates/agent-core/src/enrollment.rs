@@ -450,6 +450,7 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         overlay_srflx_seek: None,
         ws_replaced_exit: None,
         ws_flat_redial: None,
+        ws_path_wake: None,
         rc_sessions_survive_reattach: None,
         control_ws_handover: None,
         overlay_warm_relay: None,
