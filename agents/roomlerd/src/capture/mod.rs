@@ -66,6 +66,10 @@ pub mod gate;
 /// #3272 — the pump's side of [`ScreenCapture::next_frame`]'s contract.
 pub mod pace;
 
+/// FR-135 R4b — the capture stage: a thread of its own that asks the capture
+/// at the cadence and hands the newest frame over a one-frame slot.
+pub mod stage;
+
 /// FR-119 P2b-3 — the captured display's refresh rate, per OS.
 pub mod refresh;
 
