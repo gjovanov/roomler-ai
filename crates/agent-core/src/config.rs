@@ -3905,6 +3905,8 @@ pub enum MergeBase {
     /// administrators. It is never folded into an enrollment: whoever else
     /// could change it may have chosen what it holds. The caller writes a
     /// fresh config in its place and says so ([`describe_not_private`]).
+    /// A file that could not be judged as the machine's, a link, a folder, or
+    /// a path in a folder below the machine folder reads so too.
     NotPrivate {
         /// Why, on one line: the entry and the reason.
         reason: String,
@@ -3950,6 +3952,11 @@ impl MergeBase {
 /// machine tree is repaired first, as the save that follows will, and a config
 /// that then fails its check is [`MergeBase::NotPrivate`], never folded into;
 /// a config that does not load is recovered only from a `.prev` that passes.
+///
+/// At the machine-global location, an elevated save folds an enrollment only
+/// into the config file it judged, read through the same open file. A file
+/// that could not be judged as the machine's, a link, a folder, or a path in a
+/// folder below the machine folder is never folded into either.
 pub fn read_merge_base(path: &PathBuf) -> MergeBase {
     #[cfg(windows)]
     if let Some(tree) = machine_tree_of(path) {
@@ -3958,20 +3965,67 @@ pub fn read_merge_base(path: &PathBuf) -> MergeBase {
     merge_base(path, || Ok(()), try_load)
 }
 
-/// #3609 — [`read_merge_base`] at the machine-global location: the repair and
-/// the check before anything is folded (`machine_tree::may_fold`), and the
-/// `.prev` only where a start would take it ([`copy_beside_the_config`]).
+/// #3609 — [`read_merge_base`] at the machine-global location: the config
+/// opened once (`machine_tree::open_config`), the repair and the judgments of
+/// that open file before anything is folded (`machine_tree::may_fold`), what
+/// is folded read through the same handle, and the `.prev` only where a start
+/// would take it ([`copy_beside_the_config`]). A config that does not open for
+/// another reason is still judged, by its path and by the same rule
+/// (`machine_tree::may_recover`): a refusal is [`MergeBase::NotPrivate`], and
+/// otherwise it is [`MergeBase::Unreadable`].
 #[cfg(windows)]
 fn machine_merge_base(
-    path: &PathBuf,
+    path: &std::path::Path,
     tree: &crate::machine_tree::MachineTree,
     switches: crate::machine_tree::Switches,
 ) -> MergeBase {
+    use crate::machine_tree::ConfigOpen;
     // #4453 — a `.prev` beside a config that does not load is taken or
     // refused as a start takes or refuses it, by what it inherits as found
     // (`machine_tree::copy_inherits_as_found`).
     let copy = copy_beside_the_config(tree);
-    merge_base(path, || crate::machine_tree::may_fold(tree, switches), copy)
+    let config = match crate::machine_tree::open_config(tree, path) {
+        ConfigOpen::Absent => return MergeBase::Absent,
+        ConfigOpen::Denied(why) => {
+            return MergeBase::Denied {
+                reason: one_line(&why),
+            };
+        }
+        ConfigOpen::Failed(why) => {
+            if let Err(refused) = crate::machine_tree::may_recover(tree, path, switches) {
+                return MergeBase::NotPrivate {
+                    reason: one_line(&refused),
+                };
+            }
+            return MergeBase::Unreadable {
+                reason: one_line(&why),
+                recovered: copy(&prev_path(path)).ok(),
+            };
+        }
+        ConfigOpen::NotAFile(why) => {
+            return MergeBase::NotPrivate {
+                reason: one_line(&why),
+            };
+        }
+        ConfigOpen::File(config) => config,
+    };
+    if let Err(why) = crate::machine_tree::may_fold(tree, &config, switches) {
+        return MergeBase::NotPrivate {
+            reason: one_line(&why),
+        };
+    }
+    let loaded = match config.read_bytes(u64::MAX) {
+        Ok(Some(bytes)) => parse_bytes(bytes, path),
+        Ok(None) => Err(anyhow::anyhow!("{} is too large", path.display())),
+        Err(why) => Err(anyhow::anyhow!("{why}")),
+    };
+    match loaded {
+        Ok(cfg) => MergeBase::Loaded(cfg),
+        Err(e) => MergeBase::Unreadable {
+            reason: one_line(&format!("{e:#}")),
+            recovered: copy(&prev_path(path)).ok(),
+        },
+    }
 }
 
 /// The merge base at `path`. `private` says, once the file is known to be
