@@ -1410,28 +1410,42 @@ pub fn machine_config_opens(tree: &MachineTree, switches: Switches) -> bool {
 /// off that is logged, and the fold goes on as before.
 #[cfg(windows)]
 pub fn may_fold(tree: &MachineTree, switches: Switches) -> Result<(), String> {
-    match as_found(tree) {
-        Ok(()) | Err(Refusal::Absent) => {}
-        Err(Refusal::NotPrivate(why)) if !switches.check => {
-            tracing::warn!(
-                reason = %why,
-                "machine tree: the machine config was not the machine's as found; \
-                 ROOMLERD_MACHINE_TREE_CHECK=0, so an enrollment is folded into it anyway"
-            );
-        }
-        Err(Refusal::NotPrivate(why)) => return Err(why),
-    }
+    fold_on(as_found(tree), switches.check, Stage::AsFound)?;
     if switches.repair {
         set_aside_a_copy_a_start_refuses(tree).map(|()| log_repairs(&repair(tree, true)))?;
     }
-    match check_config(tree) {
+    fold_on(check_config(tree), switches.check, Stage::Checked)
+}
+
+/// Which of [`may_fold`]'s two judgments of the machine config a verdict is
+/// on: the one as found, or the check after the repair.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    AsFound,
+    Checked,
+}
+
+/// What [`may_fold`] makes of one judgment of the machine config: `Ok` goes
+/// on with the fold, `Err` is the reason it is refused. With the check
+/// switched off, a refusal is logged and the fold goes on.
+#[cfg(windows)]
+fn fold_on(judged: Result<(), Refusal>, check: bool, stage: Stage) -> Result<(), String> {
+    match judged {
         Ok(()) | Err(Refusal::Absent) => Ok(()),
-        Err(Refusal::NotPrivate(why)) if !switches.check => {
-            tracing::warn!(
-                reason = %why,
-                "machine tree: the machine config is not private; \
-                 ROOMLERD_MACHINE_TREE_CHECK=0, so an enrollment is folded into it anyway"
-            );
+        Err(Refusal::NotPrivate(why)) if !check => {
+            match stage {
+                Stage::AsFound => tracing::warn!(
+                    reason = %why,
+                    "machine tree: the machine config was not the machine's as found; \
+                     ROOMLERD_MACHINE_TREE_CHECK=0, so an enrollment is folded into it anyway"
+                ),
+                Stage::Checked => tracing::warn!(
+                    reason = %why,
+                    "machine tree: the machine config is not private; \
+                     ROOMLERD_MACHINE_TREE_CHECK=0, so an enrollment is folded into it anyway"
+                ),
+            }
             Ok(())
         }
         Err(Refusal::NotPrivate(why)) => Err(why),
@@ -1852,6 +1866,8 @@ mod win {
         read_data: bool,
         write: bool,
     ) -> Result<Option<Entry>, String> {
+        #[cfg(test)]
+        super::test_support::count_open(path, write);
         let base = READ_CONTROL | if read_data { GENERIC_READ } else { 0 };
         let attempt = |access: u32| {
             std::fs::OpenOptions::new()
@@ -3216,6 +3232,34 @@ pub mod test_support {
         }
     }
 
+    #[cfg(test)]
+    thread_local! {
+        /// The path [`opens_of`] counts the opens of on this thread, and its count.
+        static COUNTED: std::cell::RefCell<Option<(PathBuf, usize)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// What `f` returns, and how many times it opened `path` on this thread:
+    /// through [`super::win::open`] without the rights to change its owner and
+    /// DACL, and through the config loader's read by name.
+    #[cfg(test)]
+    pub fn opens_of<T>(path: &Path, f: impl FnOnce() -> T) -> (T, usize) {
+        COUNTED.with(|counted| *counted.borrow_mut() = Some((path.to_path_buf(), 0)));
+        let out = f();
+        let opens = COUNTED.with(|counted| counted.borrow_mut().take());
+        (out, opens.map_or(0, |(_, n)| n))
+    }
+
+    /// One open of `path`, for [`opens_of`]; one with `write` (the rights to
+    /// change its owner and DACL) is not counted.
+    #[cfg(test)]
+    pub fn count_open(path: &Path, write: bool) {
+        COUNTED.with(|counted| match counted.borrow_mut().as_mut() {
+            Some((at, n)) if !write && at.as_path() == path => *n += 1,
+            _ => {}
+        });
+    }
+
     /// A protected DACL of SYSTEM and Administrators alone, `(OI)(CI)` on a
     /// folder: what the repair leaves on the machine folder.
     pub fn sealed(sddl: &str, folder: bool) -> bool {
@@ -3465,7 +3509,7 @@ fn rename_where_none_is(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn ace(kind: u8, flags: u8, mask: u32, sid: &str) -> Ace {
@@ -3671,6 +3715,40 @@ mod tests {
         for on in ["1", "true", "yes", "on", "", "disable", "00"] {
             assert!(!off_word(on), "{on:?}");
         }
+    }
+
+    /// An elevated save folds an enrollment into the machine config only on a
+    /// judgment of a file: one judged the machine's goes on, one that could not
+    /// be judged as the machine's is refused whatever the check's switch says,
+    /// and one judged not the machine's is refused unless the check is off.
+    #[cfg(windows)]
+    #[test]
+    fn a_fold_goes_on_only_on_a_judgment_of_a_file() {
+        let mut wrong = Vec::new();
+        for stage in [Stage::AsFound, Stage::Checked] {
+            for check in [true, false] {
+                let refused = |why: &str| Err::<(), String>(why.to_string());
+                for (judged, want) in [
+                    (Ok(()), Ok(())),
+                    (
+                        Err(Refusal::Absent),
+                        refused("it could not be judged as the machine's"),
+                    ),
+                    (
+                        Err(Refusal::NotPrivate("its reason".into())),
+                        if check { refused("its reason") } else { Ok(()) },
+                    ),
+                ] {
+                    let got = fold_on(judged.clone(), check, stage);
+                    if got != want {
+                        wrong.push(format!(
+                            "{stage:?}, check {check}: {judged:?} gives {got:?}, want {want:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 
     /// `map_generic` turns each generic bit into the file rights it stands
@@ -4266,7 +4344,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    mod on_ntfs {
+    pub(crate) mod on_ntfs {
         use super::super::test_support::*;
         use super::super::*;
 
@@ -5651,7 +5729,7 @@ mod tests {
         /// SeTakeOwnership held but DISABLED, as in a service's SYSTEM token.
         /// A shell can hand its children a token with them enabled, and then
         /// an open or a rewrite passes that the daemon's would not (#3073).
-        fn disable_dacl_override_privileges() {
+        pub(crate) fn disable_dacl_override_privileges() {
             use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
             use windows_sys::Win32::Security::{
                 AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
