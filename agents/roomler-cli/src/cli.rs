@@ -861,11 +861,16 @@ enum OnBrokenPipe {
     /// closes the pipe (field-hit at rc.368, through `roomlerd cli`).
     EndQuietly,
     /// SIGPIPE ignored, as Rust starts: the write hands EPIPE back, and the
-    /// command ends by its own path. A command that holds a tunnel for the
-    /// process's life needs it: rustls writes every TLS record with `writev`,
-    /// which takes no `MSG_NOSIGNAL`, so under the default a write to a socket
-    /// the server had already closed ended `roomler forward` by the signal
-    /// (141 through the shim) before it read the refusal that ends it with 7.
+    /// command ends by its own path. A command that talks to the server from
+    /// this process needs it, because on Linux a socket written with `writev`,
+    /// which takes no `MSG_NOSIGNAL`, raises the signal once the server has
+    /// closed it. rustls writes every TLS record that way, so under the
+    /// default a write to a socket the server had already closed ended
+    /// `roomler forward` by the signal (141 through the shim) before it read
+    /// the refusal that ends it with 7 (#4639). hyper writes a plaintext
+    /// request that way too (#4707). Under it `println!` panics on a stdout
+    /// whose reader has gone, so a command that prints says its lines with
+    /// `say!`.
     ReturnError,
 }
 
@@ -889,18 +894,27 @@ impl OnBrokenPipe {
 }
 
 impl Command {
-    /// #4639 — what a write to a closed peer does while this command runs
-    /// ([`OnBrokenPipe`]). Every command and subcommand is named, with no
-    /// wildcard, so a new one says which it is.
+    /// #4639, #4707 — what a write to a closed peer does while this command
+    /// runs ([`OnBrokenPipe`]). Every command and subcommand is named, with no
+    /// wildcard, so a new one says which it is. The four that talk to the
+    /// server from this process keep SIGPIPE ignored.
     ///
     /// `forward` and `socks5` run their tunnel in this process: the control
     /// socket, the data plane and the local listener live as long as it does,
     /// and the command ends by its own path (a refusal that cannot heal exits
     /// 7, [`forward::REFUSED_EXIT_CODE`]). With `--daemon` each is one LocalAPI
-    /// request. Every other command prints and exits. `proxy` holds a TCP
-    /// socket, but writes it with `send(MSG_NOSIGNAL)` (tokio's `copy`), and
-    /// its stdout is `ssh`'s pipe, whose close is the end it should have; each
-    /// of `restart`'s polls across the daemon's restart is one request.
+    /// request. `enroll` makes its request here and says what failed when the
+    /// server closes mid-request: hyper writes a plaintext request, a loopback
+    /// enrollment's, with `writev`; over TLS, native-tls writes with
+    /// `send(MSG_NOSIGNAL)` (`SO_NOSIGPIPE` on macOS), and rustls, reqwest
+    /// 0.13's default, would write every record with `writev`. `self-update`
+    /// makes its requests the same way, plaintext under the lab's
+    /// `allow_plaintext_server`. The two say their lines with `say!`, which
+    /// drops a line whose reader has gone. Every other command prints and
+    /// exits. `proxy` holds a TCP socket, but writes it with
+    /// `send(MSG_NOSIGNAL)` (tokio's `copy`), and its stdout is `ssh`'s pipe,
+    /// whose close is the end it should have; each of `restart`'s polls
+    /// across the daemon's restart is one request.
     fn on_broken_pipe(&self) -> OnBrokenPipe {
         use OnBrokenPipe::{EndQuietly, ReturnError};
         match self {
@@ -911,8 +925,8 @@ impl Command {
                     ReturnError
                 }
             }
-            Command::Enroll { .. }
-            | Command::Kill { .. }
+            Command::Enroll { .. } | Command::SelfUpdate { .. } => ReturnError,
+            Command::Kill { .. }
             | Command::Route {
                 action:
                     RouteAction::Add { .. }
@@ -924,7 +938,6 @@ impl Command {
             }
             | Command::Run {}
             | Command::Diagnose { .. }
-            | Command::SelfUpdate { .. }
             | Command::Status { .. }
             | Command::Logs { .. }
             | Command::Peers { .. }
@@ -1004,14 +1017,41 @@ impl std::io::Write for LogStdout {
     }
 }
 
-/// `written`, or `dropped` when the write met a reader who has gone.
-#[cfg(unix)]
+/// `written`, or `dropped` when the write met a reader who has gone: EPIPE on
+/// Unix, and on Windows a closed pipe's `ERROR_NO_DATA`, which std reads as
+/// `BrokenPipe` too.
 fn unless_epipe<T>(written: std::io::Result<T>, dropped: T) -> std::io::Result<T> {
     match written {
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(dropped),
         written => written,
     }
 }
+
+/// #4707 — `println!` for a command that keeps SIGPIPE ignored
+/// ([`OnBrokenPipe::ReturnError`]) and prints: `enroll` and `self-update`,
+/// through `say!`. There `println!` panics on a stdout whose reader has gone
+/// ("failed printing to stdout"), as it does on Windows, which has no
+/// SIGPIPE. Here such a line is dropped, by [`unless_epipe`]'s rule, and the
+/// command goes on with its work, its status saying whether it did it. Any
+/// other failure to write is the command's error, where `println!` panicked.
+/// The line is formatted first and goes out in one `write_all`.
+pub(crate) fn print_line(line: std::fmt::Arguments<'_>) -> Result<()> {
+    use std::io::Write as _;
+    let mut text = line.to_string();
+    text.push('\n');
+    unless_epipe(std::io::stdout().lock().write_all(text.as_bytes()), ())
+        .context("writing to stdout")
+}
+
+/// [`print_line`] in `println!`'s form: each line keeps its format string,
+/// inline captures and all, and gains only the `?`, as in
+/// `say!("Updated to {latest_ver}.")?`.
+macro_rules! say {
+    ($($arg:tt)*) => {
+        $crate::cli::print_line(format_args!($($arg)*))
+    };
+}
+pub(crate) use say;
 
 /// Entry point for the standalone `roomler` binary — parses the process's
 /// own argv.
@@ -1037,6 +1077,9 @@ where
     // The normal Unix CLI contract until the command says otherwise below: a
     // write to a closed pipe ends the process quietly
     // ([`OnBrokenPipe::EndQuietly`]), parsing included (clap's help and usage).
+    // Every command keeps it but the four that talk to the server from this
+    // process, which keep SIGPIPE ignored ([`OnBrokenPipe::ReturnError`]):
+    // `forward` and `socks5` without `--daemon`, `enroll` and `self-update`.
     // For BOTH callers: this entry is only ever a CLI invocation (the daemon's
     // `run` path never comes through here), so the process-wide disposition is
     // exactly scoped.
@@ -1055,7 +1098,8 @@ where
     ));
 
     let cli = Cli::parse_from(args);
-    // #4639 — the command's own: `forward` and `socks5` keep SIGPIPE ignored.
+    // #4639, #4707 — the command's own: `forward` and `socks5` without
+    // `--daemon`, `enroll` and `self-update` keep SIGPIPE ignored.
     cli.command.on_broken_pipe().apply();
     match cli.command {
         Command::Enroll {
@@ -1400,7 +1444,7 @@ async fn enroll_cmd(
         allow_plaintext_server: false,
     };
     let path = config::save(&cfg, cfg_path.as_deref()).context("saving tunnel config")?;
-    println!("Enrolled. Config written to {}", path.display());
+    say!("Enrolled. Config written to {}", path.display())?;
     Ok(())
 }
 

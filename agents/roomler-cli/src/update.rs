@@ -41,6 +41,7 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use tunnel_core::pgp_verify;
 
+use crate::cli::say;
 use crate::config::TunnelConfig;
 
 /// This build's version (the workspace `version`, e.g. `0.4.149`).
@@ -152,16 +153,16 @@ pub async fn self_update(cfg: &TunnelConfig, check_only: bool) -> Result<()> {
         .tag_name
         .trim_start_matches("tunnel-v")
         .trim_start_matches('v');
-    println!("roomler: current {CURRENT}, latest {latest_ver}");
+    say!("roomler: current {CURRENT}, latest {latest_ver}")?;
 
     if !is_newer(latest_ver, CURRENT) {
-        println!("Already up to date.");
+        say!("Already up to date.")?;
         return Ok(());
     }
     if check_only {
-        println!(
+        say!(
             "Update available: {CURRENT} -> {latest_ver} (run `self-update` without --check to install)."
-        );
+        )?;
         return Ok(());
     }
 
@@ -184,7 +185,7 @@ pub async fn self_update(cfg: &TunnelConfig, check_only: bool) -> Result<()> {
     //    corporate AV trusts it over a raw github.com pull), pinned to the
     //    version the manifest offered, so a release published in between
     //    cannot swap the bytes under the check.
-    println!("Downloading {} ...", asset.name);
+    say!("Downloading {} ...", asset.name)?;
     let bytes = http
         .get(format!(
             "{base}/api/tunnel/installer/{token}?version={latest_ver}"
@@ -201,7 +202,7 @@ pub async fn self_update(cfg: &TunnelConfig, check_only: bool) -> Result<()> {
     // 4) Verify: the manifest's digest when it has one, then the pinned key.
     if let Some(expected) = asset.digest.as_deref() {
         verify_sha256(&bytes, expected)?;
-        println!("SHA-256 matches the manifest.");
+        say!("SHA-256 matches the manifest.")?;
     }
     let url = asset.browser_download_url.as_deref().with_context(|| {
         format!(
@@ -230,7 +231,7 @@ pub async fn self_update(cfg: &TunnelConfig, check_only: bool) -> Result<()> {
             asset.name
         )
     })?;
-    println!("Signature verified against the pinned release key.");
+    say!("Signature verified against the pinned release key.")?;
 
     // 5) Install.
     match kind {
@@ -245,7 +246,7 @@ pub async fn self_update(cfg: &TunnelConfig, check_only: bool) -> Result<()> {
         }
         Kind::Deb => install_deb(&bytes, latest_ver)?,
     }
-    println!("Updated to {latest_ver}. Restart roomler to run the new version.");
+    say!("Updated to {latest_ver}. Restart roomler to run the new version.")?;
     Ok(())
 }
 
