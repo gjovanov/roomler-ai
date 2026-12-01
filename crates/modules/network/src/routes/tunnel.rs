@@ -694,8 +694,8 @@ pub struct TunnelClientResponse {
     pub machine_id: String,
     pub os: OsKind,
     pub client_version: String,
-    /// The admin's state (`online`/`offline` = active, `quarantined`,
-    /// `revoked`), never presence: no socket writes it (#4553).
+    /// `online`/`offline` = active, written `offline` with the row; only a write
+    /// to the database sets `quarantined` or `unenrolled` (#4671). Never presence (#4553).
     pub status: AgentStatus,
     pub last_seen_at: String,
     /// #4553 — `online` | `stale` | `offline`, from the client's live

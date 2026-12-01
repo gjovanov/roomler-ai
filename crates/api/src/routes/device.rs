@@ -87,7 +87,7 @@ pub struct DeviceRow {
     /// clients: the same three states from the client's tunnel socket, this
     /// pod's seat or any pod's directory record, and the `last_seen_at`
     /// trail only while the directory cannot answer (#4553,
-    /// `derive_tunnel_client_presence`). `status` beside it is the admin's.
+    /// `derive_tunnel_client_presence`). Their `status` is written `offline` with the row (#4671).
     pub presence: AgentPresence,
     pub is_online: bool,
     pub last_seen_at: String,

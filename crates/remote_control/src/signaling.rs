@@ -3301,9 +3301,9 @@ pub enum ServerMsg {
         close_connection: bool,
     },
 
-    /// Server → client: status changed mid-session (admin set
-    /// `Quarantined`, soft-deleted the row, etc.). The WS will be
-    /// closed immediately after. Mirrors the T1 stub frame the
+    /// Server → client: status changed mid-session (a write to the
+    /// database set `Quarantined`, the row was soft-deleted, etc.). The WS
+    /// will be closed immediately after. Mirrors the T1 stub frame the
     /// revocation re-check task already emits in `ws/tunnel.rs`.
     #[serde(rename = "rc:tunnel.revoked")]
     TunnelRevoked { reason: String },
