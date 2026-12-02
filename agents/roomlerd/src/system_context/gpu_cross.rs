@@ -256,7 +256,7 @@ fn prove_on(out: &Out, cells: &[String], source: Source) -> Result<(), NotTried>
                 }
             }
             Ok(landed) => {
-                // As a session's pump feeds a cell: even sides (N3).
+                // Even sides for NVENC's GPU input (N3): no odd native size is proven.
                 let (fed_width, fed_height) = verdict::even_dims(width, height);
                 for cell in cells {
                     out.step(&format!("encode:{cell}"));
@@ -300,11 +300,11 @@ fn can_tell(reference: &[u8]) -> Result<(), NotTried> {
     }
 }
 
-/// N1: `carry` is skipped only while the readback's copy may still run on the
-/// panel's device ([`Refusal::in_flight`]); every cell then takes that
-/// refusal, and nothing more goes on that device. A refusal before anything
-/// was submitted leaves the device idle, and `bytes` read what a finished copy
-/// wrote: `carry` runs, and each cell gets `carry`'s own verdict.
+/// N1: `carry` is skipped after a `fence_late` or a `fence` refusal
+/// ([`Refusal::in_flight`]), and every cell takes that refusal: nothing more
+/// goes on that device. A `fence` refusal skips it wherever it was raised, since
+/// the step does not say whether the copy was submitted: a transient one costs
+/// `carry`'s verdict (PR 2 makes it exact). After any other, `carry` runs.
 fn carry_after(readback: &Result<(), Refusal>) -> Result<(), Refusal> {
     match readback {
         Err(refusal) if refusal.in_flight() => Err(refusal.clone()),
@@ -837,11 +837,11 @@ mod tests {
         Refusal::new(step, "at 0, waiting for 1, after 1000 ms")
     }
 
-    /// N1, red first: `carry` is skipped only while the readback's copy may
-    /// still run on the panel's device, a fence refused or late, and every
-    /// cell takes that refusal. A refusal before anything was submitted, and
-    /// `bytes`, which read what a finished copy wrote, leave the device idle:
-    /// `carry` runs, and each form is decided on its own.
+    /// N1, red first: `carry` is skipped after a `fence_late` or a `fence`
+    /// refusal, and every cell takes that refusal. A `fence` refusal skips it
+    /// wherever it was raised, since the step does not say whether the copy was
+    /// submitted: a transient one costs a verdict (PR 2 makes it exact). After
+    /// any other refusal, `bytes` included, `carry` runs.
     #[test]
     fn carry_is_skipped_only_while_the_readback_may_still_run() {
         assert_eq!(

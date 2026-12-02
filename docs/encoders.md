@@ -656,8 +656,8 @@ fault the device. So the child keeps those objects until it exits, a deliberate 
 process about to end (`keep_until_exit`, `agents/roomlerd/src/system_context/gpu_cross.rs:320`),
 and nothing more goes on that device: after the readback's, `carry` does not run, and each cell
 takes that refusal (`carry_after`, `agents/roomlerd/src/system_context/gpu_cross.rs:308`).
-A refusal before anything was submitted (`queue`, `readback_buffer`, …) leaves the device idle:
-`carry` runs, and each cell gets its own verdict.
+A `fence` refusal skips `carry` wherever it was raised: its step does not say whether the copy was
+submitted. A transient one costs a verdict (R17's PR 2 makes it exact); any other lets `carry` run.
 
 **D3D12 is resolved at run time.** `d3d12.dll` is loaded by name from System32 only
 (`LOAD_LIBRARY_SEARCH_SYSTEM32`), the first time a device is asked for

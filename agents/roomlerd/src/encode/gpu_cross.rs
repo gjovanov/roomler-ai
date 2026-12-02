@@ -343,8 +343,8 @@ pub(crate) fn cells_to_prove(
         .collect()
 }
 
-/// The size a cell is opened at and fed: even sides, as a session's pump
-/// masks them (`& !1`), so an odd panel does not refuse a cell for its size.
+/// A cell is opened and fed at even sides, as NVENC's GPU input refuses an odd
+/// side. Its verdict covers no odd native size; PR 3 decides how one is fed.
 pub(crate) fn even_dims(width: u32, height: u32) -> (u32, u32) {
     (width & !1, height & !1)
 }
@@ -1518,8 +1518,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// N3, red first: a cell opens and is fed at even sides, as a session's
-    /// pump masks them, so an odd panel does not refuse a cell for its size.
+    /// N3, red first: a cell opens and is fed at even sides, as NVENC's GPU
+    /// input refuses an odd side; its verdict covers no odd native size.
     #[test]
     fn an_odd_panel_is_fed_at_even_dims() {
         assert_eq!(even_dims(1365, 767), (1364, 766));
