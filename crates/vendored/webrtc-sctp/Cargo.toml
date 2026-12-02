@@ -252,6 +252,27 @@
 #     exchange with a handle's snapshot after every packet and without,
 #     compared packet by packet. Its twin now holds the agent's side behind
 #     a lock, which a handle needs.
+#   - src/association/delivery.rs and src/association/association_internal.rs
+#     (FR-148 P0 step 4b-5b): the clock counts the SACKs the handler accepts
+#     and finishes, and keeps the instant of the last on tokio's clock, the
+#     one the association's timers run on (`DeliveryClock::acks`, two
+#     lock-free loads). A SACK dropped before the association is established
+#     or as older than the cumulative point, and one whose processing fails,
+#     is not counted, so the association's own SACK statistic, which counts
+#     an older one too, is not reused. The count moves last in `handle_sack`,
+#     after the windows the SACK stored in the gauges, and after its instant,
+#     both `SeqCst`: a reader that loads the count, then the gauges, reads the
+#     windows of the last SACK it counted, or later ones, and never a count
+#     above 0 without an instant. The agent's open-time train counts the
+#     acknowledgements in its span and the longest gap between two, and reads
+#     the peer's window only once a SACK has said it: one side of a new
+#     association holds 0 until its first SACK. Counting only: nothing the
+#     association does changes.
+#     src/association/association_internal/association_internal_test.rs
+#     holds its tests (an accepted SACK and its instant; a SACK dropped
+#     before the association is established, one older than the cumulative
+#     point and one whose processing fails; a reader thread that reads the
+#     count, then the window, while SACKs come; and the order in the source).
 
 [package]
 edition = "2021"

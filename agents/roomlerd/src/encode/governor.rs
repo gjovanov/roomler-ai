@@ -1479,6 +1479,9 @@ impl RateGovernor {
         if elapsed < VIEWER_WINDOW {
             return None;
         }
+        // FR-148 P0 (4b-6, C5) — the window from the last close to this one:
+        // whether the open-time train's span fences it, before its readings.
+        self.belief.fence_window(self.viewer_window_at, now);
         self.viewer_window_at = now;
         // FR-79 — the PREVIOUS window's verdict, read before this one is
         // classified: it is one of the four facts the validity gate reads (see
@@ -2384,6 +2387,27 @@ impl RateGovernor {
     /// ([`super::pipe::Pipe::note_stall`]). Nothing else moves.
     pub fn note_path_stall(&mut self) {
         self.belief.note_stall();
+    }
+
+    /// FR-148 P0 (4b-6, C5) — the open-time train's span, as the delivery
+    /// sampler that holds its state reads it: its first write, its end
+    /// (`None` while it is open), and whether its reset was `lowered` or
+    /// `skipped_busy`. The windows any part of which lies inside the span
+    /// are no reading for the shadow model or the pair memory, nor, after
+    /// such a reset, the next [`super::pipe::STALL_WINDOWS`] after the last
+    /// of them ([`super::pipe::Pipe::note_probe`]); the `path model` line's
+    /// rule names `probe`. Nothing else moves: the sibling of
+    /// [`Self::note_path_stall`], in plain values, as this module reads no
+    /// train.
+    pub fn note_path_probe(&mut self, start: Instant, end: Option<Instant>, burst: bool) {
+        self.belief.note_probe(start, end, burst);
+    }
+
+    /// FR-148 P0 (4b-6, C5) — the windows the train's fence kept out, for the
+    /// cells beyond this module ([`super::pipe::Pipe::probe_windows`]).
+    #[cfg(test)]
+    pub(crate) fn probe_windows(&self) -> u32 {
+        self.belief.probe_windows()
     }
 
     /// FR-148 D48 — a sample rule acted on a closed sample, at the pump's
@@ -8551,5 +8575,201 @@ mod tests {
         g.link_rx_bps = None;
         g.note_path_rate(acting(1_400_000, false, 200));
         assert_eq!(source(&g), (None, None), "the budget acts, no hold");
+    }
+
+    /// FR-148 P0 step 4b-6 (C5) — the open-time train's fence, as the governor
+    /// is handed it ([`RateGovernor::note_path_probe`]): the windows the span
+    /// overlaps, and after a `lowered` or `skipped_busy` reset the next
+    /// [`crate::encode::pipe::STALL_WINDOWS`], reach neither the shadow model
+    /// nor the pair memory, while `Pipe`'s own floor takes each as before.
+    mod fences {
+        use super::*;
+        use crate::encode::pipe::Ruled;
+
+        /// What the windows before a span deliver, and what the span's carry.
+        const CALM: u32 = 1_200_000;
+        const SPAN_RX: u32 = 6_000_000;
+
+        /// What the governor holds after a window: the shadow model's floor,
+        /// the pair memory's best delivery, `Pipe`'s own floor, the windows
+        /// the fence kept out, and the rule the `path model` line names.
+        type Held = (Option<u32>, Option<u32>, Option<u32>, u32, Option<Ruled>);
+
+        fn held(s: &V5bSession) -> Held {
+            (
+                s.g.belief.model().floor(s.t).map(|f| f.bps),
+                s.g.memory()
+                    .closing(s.t, P1_NOW_UNIX)
+                    .best
+                    .map(|(bps, _)| bps),
+                s.g.belief_bps(s.t).1,
+                s.g.belief.probe_windows(),
+                s.g.belief.ruled(s.t).map(|(rule, _)| rule),
+            )
+        }
+
+        /// A session of five windows at [`CALM`]: the model's floor and the
+        /// memory's best are it.
+        fn calm() -> V5bSession {
+            let mut s = V5bSession::open(true, None);
+            s.g.open_memory(None, P1_NOW_UNIX, s.t);
+            for _ in 0..5 {
+                deliver(&mut s, CALM);
+            }
+            assert_eq!(held(&s), (Some(CALM), Some(CALM), Some(CALM), 0, None));
+            s
+        }
+
+        /// One second whose viewer reports `bps` delivered.
+        fn deliver(s: &mut V5bSession, bps: u32) {
+            let link = viewer_rate::pack_link(bps, 0);
+            s.window(u64::from(bps) / 8, Some(28), link, false);
+        }
+
+        /// C5: a window is fenced when any part of it lies inside the span:
+        /// it starts before the span's end (an open span has none yet) and
+        /// closes after the train's first write. Overlapping by one
+        /// millisecond at either edge is enough; a window that ends at the
+        /// first write, or starts at the span's end, is not fenced. A fenced
+        /// window's delivery reaches neither the shadow model nor the pair
+        /// memory, and its rule is `probe`; `Pipe`'s own floor takes it.
+        #[test]
+        fn the_governor_keeps_the_span_out_of_the_model_and_the_memory() {
+            type Span = fn(Instant) -> (Instant, Option<Instant>);
+            let rows: [(&str, Span, bool); 6] = [
+                (
+                    "a span that ends 1 ms into the window",
+                    |from| {
+                        let start = from - Duration::from_secs(4);
+                        (start, Some(from + Duration::from_millis(1)))
+                    },
+                    true,
+                ),
+                (
+                    "a span whose first write is 1 ms before the window's close",
+                    |from| (from + Duration::from_millis(999), None),
+                    true,
+                ),
+                (
+                    "a span inside the window",
+                    |from| {
+                        let start = from + Duration::from_millis(200);
+                        (start, Some(start + Duration::from_millis(500)))
+                    },
+                    true,
+                ),
+                (
+                    "a span open across the window",
+                    |from| (from - Duration::from_secs(2), None),
+                    true,
+                ),
+                (
+                    "a window that ends at the first write",
+                    |from| (from + Duration::from_secs(1), None),
+                    false,
+                ),
+                (
+                    "a window that starts at the span's end",
+                    |from| (from - Duration::from_secs(4), Some(from)),
+                    false,
+                ),
+            ];
+            for (name, span, fenced) in rows {
+                let mut s = calm();
+                let (start, end) = span(s.t);
+                s.g.note_path_probe(start, end, false);
+                deliver(&mut s, SPAN_RX);
+                let want = if fenced {
+                    (Some(CALM), Some(CALM), Some(SPAN_RX), 1, Some(Ruled::Probe))
+                } else {
+                    (Some(SPAN_RX), Some(SPAN_RX), Some(SPAN_RX), 0, None)
+                };
+                assert_eq!(held(&s), want, "{name}");
+            }
+        }
+
+        /// C5: after a `skipped_busy` reset, and after a `lowered` one, the
+        /// next [`crate::encode::pipe::STALL_WINDOWS`] windows after the span's
+        /// last are fenced too, and use the count as a stall's do: a window
+        /// that delivered nothing uses none. After a `restored` reset none
+        /// is. A reset known only after the span (a hand-off after the
+        /// drain) arms the count when it comes, and a span arms it once.
+        #[test]
+        fn a_skipped_busy_fences_the_next_stall_windows() {
+            for (name, burst) in [
+                ("skipped_busy", true),
+                ("lowered", true),
+                ("restored", false),
+            ] {
+                let mut s = calm();
+                let start = s.t + Duration::from_millis(100);
+                let end = Some(start + Duration::from_millis(400));
+                s.g.note_path_probe(start, end, burst);
+                deliver(&mut s, SPAN_RX);
+                let spanned = (Some(CALM), Some(CALM), Some(SPAN_RX), 1, Some(Ruled::Probe));
+                assert_eq!(held(&s), spanned, "{name}: the span's window");
+                // A window that delivered nothing uses none of the count.
+                s.g.note_path_probe(start, end, burst);
+                deliver(&mut s, 0);
+                assert_eq!(held(&s), spanned, "{name}: an empty window");
+                // The first window that delivers after the span: the burst's.
+                s.g.note_path_probe(start, end, burst);
+                deliver(&mut s, 7_000_000);
+                let want = if burst {
+                    (
+                        Some(CALM),
+                        Some(CALM),
+                        Some(7_000_000),
+                        2,
+                        Some(Ruled::Probe),
+                    )
+                } else {
+                    (
+                        Some(7_000_000),
+                        Some(7_000_000),
+                        Some(7_000_000),
+                        1,
+                        Some(Ruled::Probe),
+                    )
+                };
+                assert_eq!(held(&s), want, "{name}: the window after the span");
+                // `STALL_WINDOWS` is one: the next reaches both.
+                s.g.note_path_probe(start, end, burst);
+                deliver(&mut s, 8_000_000);
+                let (model, memory, _, fenced, _) = held(&s);
+                assert_eq!(
+                    (model, memory),
+                    (Some(8_000_000), Some(8_000_000)),
+                    "{name}"
+                );
+                assert_eq!(fenced, if burst { 2 } else { 1 }, "{name}");
+            }
+            // A `lowered` reset known after the span, at a hand-off after the
+            // drain: the windows before it delivered nothing, and the first
+            // that delivers after it is the burst's.
+            let mut s = calm();
+            let start = s.t + Duration::from_millis(100);
+            let end = Some(start + Duration::from_millis(400));
+            s.g.note_path_probe(start, end, false);
+            deliver(&mut s, SPAN_RX);
+            s.g.note_path_probe(start, end, false);
+            deliver(&mut s, 0);
+            assert_eq!(held(&s).3, 1, "no burst before the reset");
+            s.g.note_path_probe(start, end, true);
+            deliver(&mut s, 7_000_000);
+            let want = (
+                Some(CALM),
+                Some(CALM),
+                Some(7_000_000),
+                2,
+                Some(Ruled::Probe),
+            );
+            assert_eq!(held(&s), want, "the late reset's burst");
+            // The same span noted again does not arm it again.
+            s.g.note_path_probe(start, end, true);
+            deliver(&mut s, 8_000_000);
+            assert_eq!(held(&s).0, Some(8_000_000), "armed once a span");
+            assert_eq!(held(&s).3, 2);
+        }
     }
 }
