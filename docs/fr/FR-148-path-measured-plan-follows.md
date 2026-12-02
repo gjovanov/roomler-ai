@@ -209,7 +209,7 @@ keeps a burst reading apart from sustained evidence: a probe moves the bracket's
 delivery raises the floor.
 
 It also supplies what two open items wait for: a capacity reading for FR-135's D12 ("Plan grant by measured
-capacity?", `docs/fr/FR-135-one-rc-media-pipeline.md:1530`) and an under-drive clause for FR-63's flip criterion.
+capacity?", `docs/fr/FR-135-one-rc-media-pipeline.md:1675`) and an under-drive clause for FR-63's flip criterion.
 
 ### 4.3 No decision lasts a session, and every plan move has a computed cost
 
@@ -362,7 +362,7 @@ retiring it (§13).
    of 31,743 and 193 of 6,685 later, and every constrained window spending 5 Mbit/s or more was over the shadow
    (313 of 313). The read over seven days ran on 2026-11-16 (AC5, §15). PRs #3307 and #3374 and the fixes for
    #3472 were parked behind it. FR-135's rule on agent-behaviour phases names two conditions, this read's start
-   and FR-70 AC10's read (`docs/fr/FR-135-one-rc-media-pipeline.md:1246`). The first is met. D6 stands (§8).
+   and FR-70 AC10's read (`docs/fr/FR-135-one-rc-media-pipeline.md:1380`). The first is met. D6 stands (§8).
 7. The inferred mechanisms of §11, measured or struck.
 
 **P1, the model drives the open and the memory.**
@@ -441,7 +441,7 @@ flag split.
 
 **P5, one controller.** FR-63's B2 flips on the model under the amended criterion. B3 and B4's deletions follow.
 FR-135's fallback stands: if the flip is not live four weeks after R7's shadow week ends, R8 proceeds on the governor
-(`docs/fr/FR-135-one-rc-media-pipeline.md:1523`).
+(`docs/fr/FR-135-one-rc-media-pipeline.md:1668`).
 
 **P6, docs.** `docs/rate-control.md` rewritten around the model, `docs/remote-control.md`'s carrier section, the
 index row.
