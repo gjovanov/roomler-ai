@@ -67,6 +67,28 @@ pub struct Enrolled {
     pub previous_row: Option<PreviousRow>,
 }
 
+/// Why [`read_existing`] gives the fold nothing to go on with: the caller
+/// stops before the enroll spends the token. Each holds the text for the
+/// person, which says what was found.
+#[derive(Debug)]
+pub enum NotRead {
+    /// #3116 — this process may not read the path at all: the file is closed
+    /// to it, not damaged. The caller adds what to do, which is per platform.
+    Denied(String),
+    /// A file in the machine folder that was not the machine's as found could
+    /// not be kept aside (`MergeBase::Stopped`). The text names the file and
+    /// what to do.
+    Stopped(String),
+}
+
+impl std::fmt::Display for NotRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotRead::Denied(said) | NotRead::Stopped(said) => f.write_str(said),
+        }
+    }
+}
+
 /// What a fold found at the config path.
 pub struct Existing {
     /// The config to fold into: the one at the path, or its last good copy.
@@ -90,7 +112,11 @@ pub struct Existing {
 /// computer's administrators, once the machine tree is repaired, is set aside:
 /// `cfg` is `None`, so a fresh config is written in its place, and the warning
 /// says so.
-pub fn read_existing(path: &Path) -> Result<Existing, String> {
+///
+/// At the machine-global location on Windows, a file in the machine folder
+/// that was not the machine's as found and could not be kept aside is
+/// [`NotRead::Stopped`]: the caller stops before the enroll spends the token.
+pub fn read_existing(path: &Path) -> Result<Existing, NotRead> {
     match roomlerd::config::read_merge_base(&path.to_path_buf()) {
         MergeBase::Absent => Ok(Existing {
             cfg: None,
@@ -112,7 +138,13 @@ pub fn read_existing(path: &Path) -> Result<Existing, String> {
         }
         MergeBase::Denied { reason } => {
             tracing::warn!(path = %path.display(), %reason, "the existing config may not be read by this process");
-            Err(roomlerd::config::describe_denied(path, &reason))
+            Err(NotRead::Denied(roomlerd::config::describe_denied(
+                path, &reason,
+            )))
+        }
+        MergeBase::Stopped { reason } => {
+            tracing::warn!(path = %path.display(), %reason, "the machine folder holds a file that was not the machine's as found, and it is not moved; the install stops");
+            Err(NotRead::Stopped(format!("{reason}.")))
         }
         MergeBase::NotPrivate { reason } => {
             tracing::warn!(path = %path.display(), %reason, "the existing config is not private to this computer's administrators; it is set aside");

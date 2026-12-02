@@ -54,7 +54,7 @@ So: **one daemon, many orgs**. Everything below follows from that.
 
 A `roomlerd run` takes a guard that belongs to the machine, not to its config, before anything
 above: before the start's purge of the overlay's routes, the LocalAPI pipe and the first connect
-(`start_gate`, `agents/roomlerd/src/app.rs:4052`; the guard is
+(`start_gate`, `agents/roomlerd/src/app.rs:4062`; the guard is
 `agents/roomlerd/src/machine_guard.rs`). A run that finds it held leaves there, whatever config it
 loaded and elevated or not, and marks, saves and counts nothing.
 
@@ -86,7 +86,7 @@ loaded and elevated or not, and marks, saves and counts nothing.
   machine's guard, which already makes it the only privileged daemon on the machine, so the
   config's single-instance lock no longer decides whether that worker runs, and the worker still
   takes the lock, so every other start finds it as before (`config_lock`,
-  `agents/roomlerd/src/app.rs:4116`; the rule is `machine_guard::relaxes_config_lock`).
+  `agents/roomlerd/src/app.rs:4126`; the rule is `machine_guard::relaxes_config_lock`).
 - A start that can neither take nor read the guard runs without it and logs
   `machine guard unavailable; running without it` at WARN: a machine left with no daemon is the one
   answer the guard must never give.
@@ -183,7 +183,7 @@ enrollment is ephemeral, `set-primary` refuses, whatever label it is given:
 `promote_org_to_primary` checks it before anything else
 (`crates/agent-core/src/config.rs:2408-2421`), and the file stays as it was,
 since `org_cmd` saves only after its arm succeeds
-(`agents/roomlerd/src/app.rs:3678-3685`). The swap would put the ephemeral row
+(`agents/roomlerd/src/app.rs:3688-3695`). The swap would put the ephemeral row
 beside another org, which #4352 rules out. An `[[orgs]]` entry has no
 `ephemeral`, so the swap would leave:
 - **the moved row** in `[[orgs]]`, where the device no longer knows it is
