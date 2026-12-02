@@ -3642,8 +3642,9 @@ async fn connect_once(
             Some(sid) = carrier_ready_rx.recv() => {
                 let _stage = watchdog::enter(ctx.pump, "carrier_ready");
                 // FR-102 P9d — the carrier observation for a LIVE session just
-                // landed (`session_carrier::observe` set the OnceLock and
-                // signalled). Send ONE `rc:session.stats` for it NOW, by the
+                // landed (`session_carrier::observe` recorded it and
+                // signalled; FR-148 AC33: or the viewer's report reconciled
+                // it). Send ONE `rc:session.stats` for it NOW, by the
                 // SAME road the 30 s tick uses: this loop's `peers` to find
                 // the peer, and the peer's OWN sender (the FR-43 seam) to
                 // carry the sample — this loop's `outbound_tx`, which the arm
@@ -6399,14 +6400,14 @@ async fn handle_server_msg(
             if !matches!(reason, AgentCloseReason::ReplacedByNewerConnection) {
                 setups.clear();
             }
-            return match reason {
-                AgentCloseReason::AgentDeleted | AgentCloseReason::PolicyRejected => {
-                    Err(ConnectError::FatalGoodbye { reason, message })
-                }
-                AgentCloseReason::ReplacedByNewerConnection => {
-                    Err(ConnectError::ReplacedByNewer { message })
-                }
-            };
+            // #4774 — then the socket ends with a close frame before the loop
+            // leaves, as at a shutdown or a sleep, within `WS_SEND_TIMEOUT`.
+            // The error says what comes next, whatever the close did: a
+            // removed or refused device stops (exit 7 on the primary), and a
+            // connection a newer one replaced backs off. Before, the loop left
+            // without one, and the pod read the socket's end as a failed read
+            // (`cause=error kind=eof`).
+            return Err(end_on_goodbye(ws, reason, message).await);
         }
 
         // Controller-oriented messages shouldn't reach us.
@@ -9801,6 +9802,31 @@ pub(crate) fn exec_refusal(decision: crate::consent::Decision, shown: Shown) -> 
     }
 }
 
+/// #4774 — how a connection that the server's `rc:goodbye` ended leaves, once
+/// the goodbye arm (`handle_server_msg`) has ended its peers: the socket ends
+/// with a close frame, as at a shutdown or a sleep, and the loop gets the error
+/// that says what comes next. `AgentDeleted` and `PolicyRejected` end the loop
+/// for good: the primary org's `run` writes the sentinel and exits 7, and a
+/// secondary org's loop ends alone. A connection that a newer one replaced
+/// (`ReplacedByNewerConnection`) backs off and dials again.
+///
+/// The close goes through [`send_frame`], so a link that takes no write holds
+/// it for [`WS_SEND_TIMEOUT`] at most. A close that fails or runs out changes
+/// nothing else: the error is the same. Before #4774 the loop left without
+/// one, the socket was dropped with the connection, and the pod read its end
+/// as a failed read (`cause=error kind=eof`).
+///
+/// At the end of the file's code, so no anchor above moves.
+async fn end_on_goodbye(ws: &mut Ws, reason: AgentCloseReason, message: String) -> ConnectError {
+    let _ = send_frame(ws, Message::Close(None)).await;
+    match reason {
+        AgentCloseReason::AgentDeleted | AgentCloseReason::PolicyRejected => {
+            ConnectError::FatalGoodbye { reason, message }
+        }
+        AgentCloseReason::ReplacedByNewerConnection => ConnectError::ReplacedByNewer { message },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10001,7 +10027,7 @@ mod tests {
             (
                 "a goodbye that removes the device",
                 "peers.end_connection(ConnExit::Goodbye).await;",
-                "returnmatchreason{",
+                "returnErr(end_on_goodbye(ws,reason,message).await);",
             ),
         ];
         for (exit, teardown, until) in clears {
@@ -10483,6 +10509,53 @@ mod tests {
             second.is_err(),
             "exactly one sample, nothing else: {second:?}"
         );
+    }
+
+    /// FR-148 AC33 — the sample carries the reconciled code. A session
+    /// recorded `direct` on a peer-reflexive remote carries `direct` until
+    /// the viewer reports its relay, and `turn` from then on, through the
+    /// helper both the 30 s tick and the early send call.
+    #[tokio::test]
+    async fn session_stats_carry_the_reconciled_code() {
+        use crate::session_carrier::{CandidateKind, PairView, RemoteRelay, SessionCarrier};
+        let sid = bson::oid::ObjectId::new();
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(8);
+        let peer = peer_with_sender(sid, tx).await;
+        let pair = PairView {
+            local_kind: CandidateKind::Host,
+            remote_kind: CandidateKind::Prflx,
+            local_addr: "192.168.1.9".into(),
+            remote_addr: "203.0.113.7".into(),
+            remote_relay: RemoteRelay::NotShown,
+        };
+        peer.carrier_for_test().record(
+            SessionCarrier::Direct,
+            Some(&pair),
+            false,
+            std::time::Instant::now(),
+        );
+        let before = send_one_session_stats(sid, &peer, "ac33-test").await;
+        let first = rx.try_recv();
+        let changed = peer
+            .carrier_for_test()
+            .note(sid, Some(crate::media_deadline::ViewerRelay::Tls));
+        let after = send_one_session_stats(sid, &peer, "ac33-test").await;
+        let second = rx.try_recv();
+        // A WebRTC peer frees nothing on drop: close it before any assertion
+        // can panic.
+        peer.close().await;
+
+        assert!(
+            before && after,
+            "both samples are queued on the peer's sender"
+        );
+        assert!(changed, "the viewer's report reconciled the record");
+        let code = |m: Result<ClientMsg, mpsc::error::TryRecvError>| match m {
+            Ok(ClientMsg::SessionStats { carrier, .. }) => carrier,
+            other => panic!("not a session stats sample: {other:?}"),
+        };
+        assert_eq!(code(first).as_deref(), Some("direct"), "the record");
+        assert_eq!(code(second).as_deref(), Some("turn"), "reconciled");
     }
 
     /// FR-102 P9d — `try_send`, never an await: a sender whose queue is full
@@ -13199,7 +13272,7 @@ mod tests {
                 (
                     "a goodbye",
                     "peers.end_connection(ConnExit::Goodbye).await;",
-                    "returnmatchreason{",
+                    "returnErr(end_on_goodbye(ws,reason,message).await);",
                 ),
                 (
                     "a key rotation",
@@ -15748,5 +15821,171 @@ mod one_row_write_tests {
             0,
             "let go"
         );
+    }
+}
+
+/// #4774 — a connection that the server's `rc:goodbye` ended closes its socket
+/// with a close frame before the loop leaves, whatever the reason, and the loop
+/// leaves with the error it always did.
+#[cfg(test)]
+mod goodbye_close_tests {
+    use super::{
+        AgentCloseReason, ConnectError, Duration, Message, WS_SEND_TIMEOUT, Ws, end_on_goodbye,
+    };
+    use futures::StreamExt;
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    /// Every reason a goodbye carries.
+    const REASONS: [AgentCloseReason; 3] = [
+        AgentCloseReason::AgentDeleted,
+        AgentCloseReason::PolicyRejected,
+        AgentCloseReason::ReplacedByNewerConnection,
+    ];
+
+    /// The goodbye's text, as the server sent it.
+    const WORDS: &str = "the server's words";
+
+    /// A connected pair on loopback: the daemon's end, then the far end.
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (near, far) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        (near.unwrap(), far.unwrap().0)
+    }
+
+    /// The daemon's control socket over `near`.
+    async fn control(near: TcpStream) -> Ws {
+        WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(near), Role::Client, None).await
+    }
+
+    /// Writes to `near` until the kernel takes no more, for good: a write
+    /// right after 250 ms of quiet takes nothing. The far end never reads, so
+    /// both buffers fill and its window closes. What was still in flight is
+    /// acked in the quiet, and the room an ack freed is taken by the next
+    /// write; a socket can free room too small to say it is writable. A set
+    /// send buffer is not autotuned, so it stays where it was set. The writes
+    /// are the socket's own, each a system call: a `try_write` after a
+    /// refusal is refused by tokio without one.
+    async fn fill(near: &TcpStream) {
+        let sock = socket2::SockRef::from(near);
+        sock.set_send_buffer_size(64 * 1024).unwrap();
+        let chunk = vec![0u8; 64 * 1024];
+        let mut sent = 0usize;
+        loop {
+            let before = sent;
+            loop {
+                match sock.send(&chunk) {
+                    Ok(n) => sent += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("write failed after {sent} bytes: {e}"),
+                }
+                assert!(sent < 1 << 30, "the socket never filled");
+            }
+            if sent == before && sent > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Whether the loop left with the error a goodbye of `reason` always gave.
+    fn left_as_before(reason: AgentCloseReason, ended: &ConnectError) -> bool {
+        match reason {
+            AgentCloseReason::AgentDeleted | AgentCloseReason::PolicyRejected => matches!(
+                ended,
+                ConnectError::FatalGoodbye { reason: said, message }
+                    if *said == reason && message == WORDS
+            ),
+            AgentCloseReason::ReplacedByNewerConnection => {
+                matches!(ended, ConnectError::ReplacedByNewer { message } if message == WORDS)
+            }
+        }
+    }
+
+    /// Whatever the reason, the far end reads a close frame and then the
+    /// socket's end, and the loop leaves with the error it always did. Before
+    /// #4774 the far end read the end alone, which a pod logs as `kind=eof`.
+    #[tokio::test]
+    async fn a_goodbye_closes_the_socket_with_a_close_frame_for_every_reason() {
+        for reason in REASONS {
+            let (near, far) = tcp_pair().await;
+            let mut far = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+            let mut ws = control(near).await;
+            let ended = end_on_goodbye(&mut ws, reason, WORDS.to_string()).await;
+            // The loop's return drops the socket.
+            drop(ws);
+            let heard = tokio::time::timeout(Duration::from_secs(10), far.next())
+                .await
+                .unwrap_or_else(|_| panic!("{reason:?}: the far end heard nothing"));
+            assert!(
+                matches!(heard, Some(Ok(Message::Close(None)))),
+                "{reason:?}: the far end read {heard:?}, not a close frame"
+            );
+            assert!(left_as_before(reason, &ended), "{reason:?}: {ended:?}");
+        }
+    }
+
+    /// A link that takes no write holds a goodbye's end for `WS_SEND_TIMEOUT`
+    /// at most, as it holds a shutdown's, and the loop leaves with the same
+    /// error. The far end never reads, so the buffers are full before the
+    /// goodbye and the close cannot go out.
+    #[tokio::test]
+    async fn a_goodbye_on_a_socket_that_takes_no_write_ends_within_the_send_bound() {
+        for reason in REASONS {
+            let (near, far) = tcp_pair().await;
+            fill(&near).await;
+            let mut ws = control(near).await;
+            // The clock moves only while the send waits, so what it reads
+            // is the send's hold, to the bound.
+            tokio::time::pause();
+            let start = tokio::time::Instant::now();
+            let ended = end_on_goodbye(&mut ws, reason, WORDS.to_string()).await;
+            let held = start.elapsed();
+            tokio::time::resume();
+            assert!(
+                held >= WS_SEND_TIMEOUT,
+                "{reason:?}: the end took {held:?}, so no close waited on the full socket"
+            );
+            assert!(
+                held < WS_SEND_TIMEOUT + Duration::from_secs(1),
+                "{reason:?}: held for {held:?}, past the bound"
+            );
+            assert!(left_as_before(reason, &ended), "{reason:?}: {ended:?}");
+            drop(far);
+        }
+    }
+
+    /// The goodbye arm (`handle_server_msg`) ends the session peers, the
+    /// tunnel peers and, for a removal, the setups, in the order it always
+    /// did, and then leaves through `end_on_goodbye`.
+    #[test]
+    fn the_goodbye_arm_ends_its_peers_then_leaves_through_end_on_goodbye() {
+        let code: String = include_str!("signaling.rs")
+            .split("\nmod tests {")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        let start = "ServerMsg::Goodbye{reason,message}=>{";
+        assert_eq!(code.matches(start).count(), 1, "one goodbye arm");
+        let (_, arm) = code.split_once(start).unwrap();
+        let (arm, _) = arm
+            .split_once("returnErr(end_on_goodbye(ws,reason,message).await);")
+            .expect("the arm leaves through end_on_goodbye");
+        let mut at = 0;
+        for step in [
+            "peers.end_connection(ConnExit::Goodbye).await;",
+            "close_all_tunnel_peers(tunnel_peers,ConnExit::Goodbye).await;",
+            "kept_quic_peers.end_all(tunnel_quic_peers,ConnExit::Goodbye);",
+            "close_all_tunnel_quic_peers(tunnel_quic_peers).await;",
+            "if!matches!(reason,AgentCloseReason::ReplacedByNewerConnection){setups.clear();}",
+        ] {
+            let found = arm[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("{step} is not after the step before it"));
+            at += found + step.len();
+        }
     }
 }

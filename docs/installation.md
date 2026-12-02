@@ -3006,8 +3006,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:8808`](../agents/roomlerd/src/signaling.rs#L8808)), built
-into the caps by one function ([`:8874`](../agents/roomlerd/src/signaling.rs#L8874)).
+`rc_*` floor ([`signaling.rs:8809`](../agents/roomlerd/src/signaling.rs#L8809)), built
+into the caps by one function ([`:8875`](../agents/roomlerd/src/signaling.rs#L8875)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
@@ -4378,14 +4378,14 @@ what `Busy` reads at that look:
 
 | What | Where |
 |---|---|
-| the frame read into a push | the `UpdateNow` arm, `agents/roomlerd/src/signaling.rs:6905`; `Push`, `agents/roomlerd/src/updater.rs:4440`, `from_frame_at`, `:4470` |
+| the frame read into a push | the `UpdateNow` arm, `agents/roomlerd/src/signaling.rs:6906`; `Push`, `agents/roomlerd/src/updater.rs:4440`, `from_frame_at`, `:4470` |
 | the push's arm, chosen per cycle | `cycle_arm_with`, `agents/roomlerd/src/updater.rs:4344` |
 | one look, the download, the gate again, the install | `look_at_push`, `:3953`; `push_ends`, `:4093`; `keep_waiting`, `:4117` |
 | the periodic gate and its cap | `periodic_gate_with`, `:4207`; `decide_defer`, `:187` |
 | D6's backstop | `WedgeClock::due`, `:4673`; the quiet control path, `moved_within`, `:6296` |
-| the report | `report`, `:4702`; `update_wait_word`, `:4709`; on the caps, `agents/roomlerd/src/signaling.rs:9011` |
+| the report | `report`, `:4702`; `update_wait_word`, `:4709`; on the caps, `agents/roomlerd/src/signaling.rs:9012` |
 | the record behind `done` | `record_push`, `agents/roomlerd/src/updater.rs:4809`; `done_word`, `:4865` |
-| the verb | `update_wait_verb`, `:4901`; `advertises_update_wait`, `:4924`; on the caps, `agents/roomlerd/src/signaling.rs:8997` |
+| the verb | `update_wait_verb`, `:4901`; `advertises_update_wait`, `:4924`; on the caps, `agents/roomlerd/src/signaling.rs:8998` |
 | the switch | `UPDATE_DEADLINE`, `crates/tunnel-core/src/env.rs:305`; handed on with `LIVE_WORK_SWITCHES`, `:333` |
 
 - **The push.** A frame with no number reads as 900 s (Decision 12:
@@ -4959,7 +4959,7 @@ follows the same rule: its note is in
 | the companion | stderr | `agents/roomler-desktop/src/desktop_log.rs:143` | the same function |
 | the Setup wizard | stderr | `agents/roomler-setup/src/main.rs:77` | the same function, as `roomlerd::logging::colour` |
 | the CLI: `roomler`, and `roomlerd cli` behind the `roomler` shim | stdout | `agents/roomler-cli/src/cli.rs:1109` | a copy (`agents/roomler-cli/src/cli.rs:1510`) |
-| the DERP relay | stdout | `crates/derp-relay/src/main.rs:921` | a copy (`crates/derp-relay/src/main.rs:1563`) |
+| the DERP relay | stdout | `crates/derp-relay/src/main.rs:925` | a copy (`crates/derp-relay/src/main.rs:1650`) |
 | the server | stdout | `crates/api/src/main.rs:27` | `crates/api/src/logging.rs:58` |
 
 The rule has four homes, word for word, each with the same table test
@@ -5028,5 +5028,5 @@ and the codes with colour on: the daemon's compact layer on stdout and through t
 log-file branch's filtered writer, #3230 (`crates/agent-core/src/logging.rs:2706`,
 `:2711`, `:2717`), the companion (`agents/roomler-desktop/src/desktop_log.rs:333`), the
 CLI (`agents/roomler-cli/src/cli.rs:2207`) and the relay
-(`crates/derp-relay/src/main.rs:2645`). The wizard's binary has no tests (`test = false`,
+(`crates/derp-relay/src/main.rs:2732`). The wizard's binary has no tests (`test = false`,
 the UAC naming rule), so its chain is read, not run.

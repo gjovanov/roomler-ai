@@ -122,7 +122,9 @@ mod tests {
     fn the_goodbye_and_the_two_codes_are_refusals_that_cannot_heal() {
         let cells = [
             (
-                revoked("tunnel-client row was deleted or quarantined; re-enrol to revive"),
+                // What the upgrade tells an unenrolled client: the server's
+                // `Refusal::reason` (`crates/modules/network/src/tunnel_admission.rs`).
+                revoked("tunnel client is unenrolled"),
                 Refused::Origin,
             ),
             (
@@ -182,7 +184,8 @@ mod tests {
     fn a_text_that_holds_revoked_is_not_a_refusal() {
         let cells = [
             anyhow::anyhow!("invalid peer certificate: Revoked"),
-            anyhow::anyhow!("tunnel revoked by server during open: re-enrol to revive"),
+            // The driver's text for a deleted client's goodbye (`Refusal::reason`).
+            anyhow::anyhow!("tunnel revoked by server during open: tunnel client has been deleted"),
             anyhow::anyhow!(
                 "server error during tunnel.open: origin_revoked: tunnel client has been deleted"
             ),

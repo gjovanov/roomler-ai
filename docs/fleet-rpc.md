@@ -91,10 +91,10 @@ awaits.**
 
 **Only the target's answer resolves a command** (#4676). Each command's waiter
 holds the agent id of the device the command went to (`ExecWaiters`,
-[`hub.rs:3984`](../crates/modules/fleet/src/hub.rs#L3984)). Both places that
+[`hub.rs:4014`](../crates/modules/fleet/src/hub.rs#L4014)). Both places that
 park a command fill it: `exec_on_agent`
-([`hub.rs:3409`](../crates/modules/fleet/src/hub.rs#L3409)) and FR-94's
-`start_exec` ([`hub.rs:3456`](../crates/modules/fleet/src/hub.rs#L3456)). An
+([`hub.rs:3425`](../crates/modules/fleet/src/hub.rs#L3425)) and FR-94's
+`start_exec` ([`hub.rs:3472`](../crates/modules/fleet/src/hub.rs#L3472)). An
 answer reaches the hub from two places, and each passes the device that
 answered:
 
@@ -104,15 +104,15 @@ answered:
 | The device's SYSTEM service: `POST /api/agent/service/rpc/{request_id}/result` ([`exec_service.rs:410-441`](../crates/modules/fleet/src/exec_service.rs#L410)) | the service credential's device, once `complete` matched the shared row to it |
 
 `Hub::deliver_exec_result`
-([`hub.rs:3468`](../crates/modules/fleet/src/hub.rs#L3468)) resolves a waiter
+([`hub.rs:3484`](../crates/modules/fleet/src/hub.rs#L3484)) resolves a waiter
 only for its target. The check and the removal are one step (`remove_if` in
-`ExecWaiters::deliver`, [`hub.rs:4027`](../crates/modules/fleet/src/hub.rs#L4027)),
+`ExecWaiters::deliver`, [`hub.rs:4057`](../crates/modules/fleet/src/hub.rs#L4057)),
 and every other answer leaves the waiter where it is: the target's own answer,
 or the guard at the caller's deadline
 ([`hub.rs:758`](../crates/modules/fleet/src/hub.rs#L758)), removes it, as for a
 command nobody answers. A cancel resolves its caller the same way: the device
 answers `rc:rpc.cancel` with an `rc:rpc.result` carrying `error`
-([`hub.rs:3477`](../crates/modules/fleet/src/hub.rs#L3477)). What each caller
+([`hub.rs:3493`](../crates/modules/fleet/src/hub.rs#L3493)). What each caller
 does with the delivery:
 
 | `ExecDelivery` | What it means | The read loop | The service route |
@@ -577,8 +577,8 @@ run the command as root:
 |---|---|---|
 | The policy `PUT` | `console_user` off Windows needs the agent's stored `console-user` word | [`agent_exec.rs:981`](../crates/modules/fleet/src/agent_exec.rs#L981) |
 | Every command (`authorize`) | the connection on this pod advertises `console-user`, else `run_as_unavailable` | [`agent_exec.rs:371`](../crates/modules/fleet/src/agent_exec.rs#L371) |
-| The push itself | the hub refuses a frame carrying `run_as` to a connection without the word, whoever the caller | [`hub.rs:3404`](../crates/modules/fleet/src/hub.rs#L3404) |
-| The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7086`](../agents/roomlerd/src/signaling.rs#L7086) |
+| The push itself | the hub refuses a frame carrying `run_as` to a connection without the word, whoever the caller | [`hub.rs:3420`](../crates/modules/fleet/src/hub.rs#L3420) |
+| The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7087`](../agents/roomlerd/src/signaling.rs#L7087) |
 
 The word is kept per connection, never read from the stored row, for the reason
 `ssh-grant-ack` is: after a rollback the row still promises what the running
