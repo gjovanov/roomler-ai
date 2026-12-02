@@ -104,6 +104,8 @@ pub fn dc_capture_stage(paths: &MediaPaths, pace_capture: bool) -> bool {
 pub struct FrameCadence {
     interval: Duration,
     next: Option<Instant>,
+    /// When the last frame was admitted.
+    last: Option<Instant>,
 }
 
 impl FrameCadence {
@@ -111,12 +113,22 @@ impl FrameCadence {
         Self {
             interval: interval_of(fps),
             next: None,
+            last: None,
         }
     }
 
-    /// A new rate from the next tick on.
+    /// A new rate. A rise pulls the next tick in to one new interval after the
+    /// last frame admitted, so a pace lifted is met at once, not after the old
+    /// interval (#4782's second review, A8); a fall, or the same rate, takes
+    /// effect from the next tick on.
     pub fn set_fps(&mut self, fps: u32) {
-        self.interval = interval_of(fps);
+        let interval = interval_of(fps);
+        if interval < self.interval
+            && let (Some(next), Some(last)) = (self.next, self.last)
+        {
+            self.next = Some(next.min(last + interval));
+        }
+        self.interval = interval;
     }
 
     /// Start the grid again: the next frame is admitted whenever it comes, and
@@ -146,6 +158,7 @@ impl FrameCadence {
     pub fn admit(&mut self, now: Instant) -> bool {
         let Some(tick) = self.next else {
             self.next = Some(now + self.interval);
+            self.last = Some(now);
             return true;
         };
         if now < tick {
@@ -153,6 +166,7 @@ impl FrameCadence {
         }
         let i = self.interval;
         self.next = Some(if now < tick + i * 2 { tick + i } else { now });
+        self.last = Some(now);
         true
     }
 }
