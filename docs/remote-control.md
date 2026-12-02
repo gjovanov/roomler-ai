@@ -1962,7 +1962,7 @@ names both:
 `capture_stage:requires:capture_wait`, and the session runs the old path.
 
 The pump reads the switch once, where its capture opens
-(`capture::stage::dc_capture_stage`, `agents/roomlerd/src/capture/stage.rs:91`),
+(`capture::stage::dc_capture_stage`, `agents/roomlerd/src/capture/stage.rs:89`),
 and keeps what it read until it ends. A session enters the stage only on R4a's
 waiting arm, so a Mac and a session on GPU frames, which R4a holds back, never do.
 The VP9 DC pump and the RTP pump have no stage. A first open that found no
@@ -1980,7 +1980,7 @@ flowchart LR
         RE --> TICK
         KIND -->|"no capture"| END["the stage ends<br/>with its reason"]
     end
-    PUB --> SLOT["LatestSlot: one frame.<br/>A frame not yet taken is replaced,<br/>and its damage and motion pass on"]
+    PUB --> SLOT["LatestSlot: one frame.<br/>A frame not yet taken is replaced,<br/>and its motion passes on"]
     SLOT -->|"the newest frame,<br/>or nothing after 16 ms"| PUMP["the pump: scale,<br/>encode, send"]
     END -->|"the pump's next take<br/>is the error"| TELL["FR-80's notice to its viewer<br/>and the followers, the plan's<br/>stopped, and the pump ends"]
 ```
@@ -1989,20 +1989,20 @@ flowchart LR
 |---|---|---|
 | Who asks the capture | the pump, between its encodes | the stage, at the cadence, while the pump encodes |
 | The pump's ask | the capture's `next_frame` | the newest frame from the slot, or nothing after `TAKE_WAIT`, 16 ms |
-| The pace | the pump's loop | `FrameCadence`: the stage asks at a tick and keeps the first frame at or after it. The grid moves one interval a frame, a late frame does not move it, and a stall banks no burst. A capture slower than the rate is asked again at once. The rate is the lower of the capture's own and the pump's `FpsPace` (`Stage::pace`, called past the pump's gate on every pass), so the stage reads back no more frames than the pump takes. The pace moves the cadence only: the capture's rate and its open gate stay as they are |
-| The pump's congestion gate | the pump captures nothing while it holds | the stage asks nothing while it holds (`Stage::hold`); an ask in flight finishes. When the gate opens, the frame the stage kept through the hold is withheld in the slot before the pump's next take, and the stage asks at once. Its next frame takes the kept one's damage and motion in. When the capture says nothing changed, the kept frame is the screen now and goes to the pump stamped then: at once on an `Idle`, and after one cadence interval with no fresh frame on a capture whose "unchanged" comes at once (scrap's acquire of 0). A parked capture keeps it until it wakes |
-| A frame the pump has not taken | — | replaced by the next one. Its damage joins the next frame's (`union_damage`) and its motion is carried (`Staged::absorb`), so the frame the pump takes still marks every region that changed since the last one it took |
-| `idle_refine`'s area leg | one note per frame the pump captures | one note per frame the stage kept, at its capture instant (`replay_motion`), so a slow encode reads the same motion |
-| A capture error | the pump backs off and reopens | the stage reopens: it lets go of the old capture, backs off (500 ms, up to 10 s), opens through the pump's own paced open with #3918's hook, sets the rate and the output cap again, and writes one line |
-| A capture that moves to another rung: a reopen onto another backend, or the SYSTEM-context capture's fall from DXGI to GDI inside its worker and its climb back | nothing says so | one ladder step in `rc:media-plan` (from, to, why) and one INFO line. The rung is the capture's `ScreenCapture::rung`: its backend, or for the SYSTEM-context capture the arm its worker answered on last (`dxgi-direct`, its fp16 form, `dxgi-scrap`, `gdi`), read after every ask and at every reopen. Its `backend()` stays `system-context`, and the plan's `capture.arm` takes the step's `to` until the encoder next opens, which writes the backend there again. The media window counts the steps (`capture_rungs`), but no line prints that count in R4b |
+| The pace | the pump's loop | `FrameCadence`: the stage asks at a tick and keeps the first frame at or after it. The grid moves one interval a frame, a late frame does not move it, and a stall banks no burst. A capture slower than the rate is asked again at once. The rate is the lower of the capture's own and the pump's `FpsPace` (`Stage::pace`, called past the pump's gate on every pass), so the stage reads back no more frames than the pump takes. The pace moves the cadence only: the capture's rate and its open gate stay as they are. While the pace sets the rate, the pump hands the stage its next take's due time once its pace has slept (`Stage::due`), and the stage puts its next ask that long before it: its asks' measured time and 2 ms (`Align`). The frame the pump takes was then captured just before the take; unaligned, it had waited in the slot up to a paced interval, half of one on average (25 ms at a pace of 20, 250 ms at 2). Each due is met once and in order: the pump hands over its next due before its take, and where both waits end on one timer tick that due can come before the stage asked for this one, so it waits for that ask, or the take would find nothing. With no ask measured yet, with no pace, or with an ask as long as the interval, the grid runs on as it was, capture-bound when the ask is the slower. A rate that rises pulls the next tick in to one new interval after the last frame, so a pace lifted is met at once; a fall takes effect from the next tick |
+| The pump's congestion gate | the pump captures nothing while it holds | the stage asks nothing while it holds (`Stage::hold`); an ask in flight finishes. When the gate opens, the frame the stage kept through the hold is withheld in the slot before the pump's next take, and the stage asks at once. Its next frame takes the kept one's motion in. When the capture says nothing changed, the kept frame is the screen now and goes to the pump stamped then: at once on an `Idle`, and after one cadence interval with no fresh frame on a capture whose "unchanged" comes at once (scrap's acquire of 0). A parked capture keeps it until it wakes. A reopen lets go of it with any other frame of the old capture (below): the new capture's word that nothing changed cannot hand over the old one's |
+| A frame the pump has not taken | — | replaced by the next one. Its motion is carried (`Staged::absorb`), so the area leg still judges every capture since the frame the pump took last. The replacement's own damage then reads unknown, the answer that over-counts: nothing on this pump reads a staged frame's damage, and the encoders read none |
+| `idle_refine`'s area leg | one note per frame the pump captures | one note per frame the stage kept, at its capture instant (`replay_motion`), so a slow encode reads the same motion. A capture is noted no earlier than the refine's last note, which the bytes leg makes after its encode, so the window stays oldest first |
+| A capture error | the pump backs off and reopens | the stage reopens: it lets go of the old capture, backs off (500 ms, up to 10 s), opens through the pump's own paced open with #3918's hook, sets the rate and the output cap again, and writes one line. From the moment a reopen clears the arm, nothing the old capture produced reaches the pump: the reopen drains the slot, a frame withheld at the gate or not, as the pump's own clock, whose reopen is inline, leaves no older frame to take. While the new capture opens, the pump's take finds nothing and it re-encodes its last frame as a keepalive. The flip's reopen (below) runs the same way |
+| A capture that moves to another rung: a reopen onto another backend, or the SYSTEM-context capture's fall from DXGI to GDI inside its worker and its climb back | nothing says so | one ladder step in `rc:media-plan` (from, to, why) and one INFO line. The rung is the capture's `ScreenCapture::rung`: its backend, or for the SYSTEM-context capture the arm its worker answered on last (`dxgi-direct`, `dxgi-scrap`, `gdi`), read after every ask and at every reopen. Rungs compare by family: a pixel-format change in place, HDR or ACM turned on or off, moves `dxgi-direct` to `dxgi-direct-fp16` and back, and is no step. It shows in its own INFO line, and at a reopen as that line's `from` and `to`. Its `backend()` stays `system-context`, and the plan's `capture.arm` takes the step's `to` until the encoder next opens, which writes the backend there again. The media window counts the steps (`capture_rungs`), but no line prints that count in R4b |
 | A reopen that finds no capture | the pump waits on it for an hour, and nobody is told | the stage stops. The pump sends FR-80's notice to its viewer and the followers, the plan's `stopped` reads `no_capture` with the code and the backend's words, and the pump ends |
-| The transport flip's reopen | the pump reopens, in its `recapture` timer | the pump asks the stage, which reopens on its own thread |
+| The transport flip's reopen | the pump reopens, in its `recapture` timer | the pump asks the stage, which reopens on its own thread. A rate the pump asks while the reopen waits is the rate it opens at. Once the reopen lands, with the new capture's facts written, the pump sends `rc:video-info` again with the new capture's arm (`Stage::take_reopens`, read in the heartbeat), and a payload it read before the reopen began stores no capture off X (`Pipeline::publish_staged_video_info`: #3918's join gate fails closed) |
 | The pipeline's liveness beat | an open holds the pump's loop, so 10 s into one the pipeline reads stale (rc.443) | a reopen holds nothing: the loop beats through it |
 | The session's end, or an aborted pump | the capture drops with the pump | the pump's end stops the stage and waits up to 1 s (`STOP_WAIT`) for it to let go of its capture, on its own thread. An ask or an open in flight is cancelled at once; one whose call holds the stage's thread finishes first, and nothing bounds that: a Windows open (the SYSTEM-context worker's desktop and seat retries, its device) or a portal ask whose helper has exited can run past 1 s. The drop then returns with one WARN, and the stage drops the capture on its own thread when the call comes back. The pump's own clock waited out the same open inline |
 
 **What an ask came back with.** A capture's `Ok(None)` had six meanings, and the
 pump could not tell them apart (FR-135 §2.4). On the stage each ask is named
-(`capture::stage::classify`, `agents/roomlerd/src/capture/stage.rs:459`), in this
+(`capture::stage::classify`, `agents/roomlerd/src/capture/stage.rs:528`), in this
 order:
 
 | The ask came back with | Event | The stage |
@@ -2069,6 +2069,7 @@ as the thread's name does:
 | `FR-135 R4b: capture error — the stage reopens the capture` | WARN | a capture lost |
 | `FR-135 R4b: the stage reopened the capture` | INFO | each reopen, with `from`, `to` (rungs) and `why` |
 | `FR-135 R4b: the capture moved to another arm in place` | INFO | a fall or a climb back inside the capture, with `from` and `to` |
+| `FR-135 R4b: the capture's pixel format changed in place` | INFO | HDR or ACM turned on or off under the DXGI-direct arm, with `from` and `to`: no rung |
 | `FR-135 R4b: the reopen found no capture — the stage stops` | WARN | with the code and the backend's words |
 | `FFmpeg DC pump: the capture stage stopped — ending the pump` | WARN | the pump's side of the same stop |
 | `FR-135 R4b: the capture stage did not start; the pump captures on its own clock` | WARN | no thread could be started |
@@ -2076,18 +2077,20 @@ as the thread's name does:
 
 | Where | What |
 |---|---|
-| `agents/roomlerd/src/capture/stage.rs:106`, `:142` | `FrameCadence` and its `admit` |
-| `agents/roomlerd/src/capture/stage.rs:163`, `:205`, `:230`, `:238`, `:267` | `LatestSlot`: `publish_with` folds the replaced frame into the new one under the lock, `withhold` keeps a frame back when the gate opens and `refresh` hands it over, `take_until_async` is the pump's take |
-| `agents/roomlerd/src/capture/stage.rs:354`, `:391`, `:534` | `union_damage`, `replay_motion`, and `Took::judge`, the pump's staged branch |
-| `agents/roomlerd/src/capture/stage.rs:713`, `:730` | `Stage::pace` and `Stage::hold`: the pump's pace and its gate |
-| `agents/roomlerd/src/capture/stage.rs:745`, `:832` | `StagedCapture`, the pump's end, and its `Drop` |
-| `agents/roomlerd/src/capture/stage.rs:853`, `:999`, `:1200` | `start`, the stage's loop, and its reopen |
+| `agents/roomlerd/src/capture/stage.rs:104`, `:158`, `:197` | `FrameCadence` and its `admit`, and `Align`, which meets a paced pump's take |
+| `agents/roomlerd/src/capture/stage.rs:256`, `:298`, `:323`, `:331`, `:360` | `LatestSlot`: `publish_with` folds the replaced frame into the new one under the lock, `withhold` keeps a frame back when the gate opens and `refresh` hands it over, `take_until_async` is the pump's take |
+| `agents/roomlerd/src/capture/stage.rs:436`, `:459`, `:611` | `Staged::absorb`, `replay_motion`, and `Took::judge`, the pump's staged branch |
+| `agents/roomlerd/src/capture/stage.rs:784`, `:792`, `:810`, `:827` | `Stage::take_reopens`, `Stage::due`, `Stage::pace` and `Stage::hold`: a reopen landed, the paced take's due, the pump's pace and its gate |
+| `agents/roomlerd/src/capture/stage.rs:842`, `:935` | `StagedCapture`, the pump's end, and its `Drop` |
+| `agents/roomlerd/src/capture/stage.rs:956`, `:1117`, `:1334` | `start`, the stage's loop, and its reopen |
 | `agents/roomlerd/src/capture/mod.rs:673`, `agents/roomlerd/src/system_context/capture_pump.rs:404` | `ScreenCapture::rung`, and the SYSTEM-context capture's: the arm its worker answered on |
 | `agents/roomlerd/src/peer.rs:6962` | the pump moves its capture onto the stage, with the opener and the ladder it builds |
-| `agents/roomlerd/src/peer.rs:7955`, `:8326`, `:8415`, `:8485`, `:8717` | the flip's reopen, the gate's hold, the pace, the motion replayed on a taken frame, the stop |
-| `agents/roomlerd/src/peer.rs:10369`, `:10625` | the rungs into the window, the heartbeat's `capture_stage` |
+| `agents/roomlerd/src/peer.rs:7955`, `:8333`, `:8422`, `:8445`, `:8496`, `:8728` | the flip's reopen, the gate's hold, the pace, the paced take's due, the motion replayed on a taken frame, the stop |
+| `agents/roomlerd/src/peer.rs:8061`, `:8103` | the count of the capture's opens, read before the payload's arm, and the staged publish |
+| `agents/roomlerd/src/peer.rs:10380`, `:10385`, `:10643` | the rungs into the window, `rc:video-info` again after a reopen, the heartbeat's `capture_stage` |
 | `agents/roomlerd/src/media_plan.rs:477`, `:484` | the ladder step and `no_capture` |
-| `agents/roomlerd/src/media_share.rs:756`, `:778` | `CaptureOpens`: the pipeline's hook for an open that outlives the pump's borrow |
+| `agents/roomlerd/src/media_share.rs:806`, `:828` | `CaptureOpens`: the pipeline's hook for an open that outlives the pump's borrow |
+| `agents/roomlerd/src/media_share.rs:670`, `:685`, `:712` | `Pipeline::opens_epoch`, `publish_staged_video_info`, and `capture_opens_again`, which counts each open: a staged payload stores no capture off X once an open began after its arm was read |
 
 Pinned by `capture::stage::tests`, red at the branch's seam commit and green with
 the stage: the cadence (`a_frame_is_never_held_for_its_tick`,
@@ -2119,6 +2122,30 @@ leg's judgment of a folded frame (`a_staged_frame_is_judged_on_each_capture_it_s
 The way-out cell now blocks in an ask and in an open, waits out `STOP_WAIT` and
 panics; the GPU-frames cell runs the real `dc_capture_wait`; the motion cell runs
 `Took::judge`, the branch the pump calls.
+
+#4782's second review added more, red at that round's seam commit and green with
+each fix: the paced take met
+(`a_paced_take_finds_a_frame_captured_just_before_it_on_a_test_clock`, a model on a
+test clock at a pace of 20 with an 8 ms capture, whose mean frame age at the take
+was 25 ms on the stage's own grid and is now within the ask and 2 ms; it also holds
+a 60 ms capture to its own rate; `the_stage_meets_the_pump_s_due_only_with_an_ask_measured_and_room_for_it`;
+and `a_paced_pump_takes_a_frame_captured_just_before_its_take` on the stage's
+thread, 31 ms before and under 1 ms after on the development machine), a rate asked
+while a reopen waits (`a_rate_asked_while_a_reopen_waits_is_the_rate_it_opens_at`),
+the pump told of a reopen (`a_reopen_reads_no_arm_until_the_new_capture_s_facts_are_written`,
+extended), a payload read before a reopen
+(`media_share`'s `a_staged_payload_read_before_a_reopen_publishes_no_capture_off_x`,
+which on Linux also reads the join refused), no frame of the old capture past a
+reopen (`a_reopened_capture_never_hands_over_the_frame_withheld_at_the_gate`, and
+`a_reopen_while_the_gate_holds_lets_no_frame_of_the_old_capture_through`), a
+replaced frame (`a_replaced_frame_passes_its_motion_to_its_replacement`), a
+pixel-format change (`a_pixel_format_change_is_no_ladder_step`), a rate that rises
+(`a_rate_that_rises_pulls_the_next_tick_in`, `a_rate_that_rises_is_asked_at_once`),
+and a replay never behind the refine's last note
+(`a_replayed_capture_never_goes_in_behind_the_refine_s_last_note`).
+`an_open_names_the_arm_it_came_up_on` opens the real SYSTEM-context capture, so it
+proves something only on a box with a desktop; anywhere else it prints that it
+proves nothing and passes.
 
 Not in R4b: the VP9 DC pump, the RTP pump, the GPU form, rates above 60, the
 native backends, and the rate path. A viewer has no words of its own for
