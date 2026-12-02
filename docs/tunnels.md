@@ -1913,6 +1913,77 @@ task actually end), `a_completion_with_no_entry_or_a_stale_attempt_is_closed_lat
 `the_in_flight_bound_refuses_the_extra_setup_until_one_completes` and
 `a_result_the_loop_cannot_receive_is_closed_by_the_task`.
 
+### An open to an exit that is not connected is answered at once (#4821)
+
+After a server roll every client opens its sessions again at once, and an open can
+reach a pod before the exit's control socket is back on it: that pod's hub does not
+hold the exit, and no other pod holds a presence record for it. Until #4821 such an
+open went on. The pod relayed the quic-v1 setup to no exit, warned
+(`crates/modules/network/src/tunnel.rs:1365`), and answered `rc:tunnel.opened` with
+quic-v1 anyway (`:1373`). The client waited its whole `QUIC_READY_TIMEOUT` (30 s,
+`crates/tunnel-core/src/driver.rs:285`) for a ready that could not come, then opened
+again forcing webrtc-dc-v1 (`agents/roomler-cli/src/forward.rs:336`), and `roomler
+forward` stayed there until its session ended (a daemon flow re-upgrades later, FR-86
+P2 below). A webrtc-dc-v1 open did no better: its offer reached no exit either
+(`tunnel.rs:2253`), and the client waited `PEER_READY_TIMEOUT` (30 s, `driver.rs:276`).
+The field read on 0.4.243 (#4821) saw a route's local port closed for about 34 s, and
+counted eight of those warnings in the roll's first seconds.
+
+Step 3d of `handle_tunnel_open` (`tunnel.rs:1134-1158`) answers such an open at once,
+before a session exists:
+
+| The exit, when the open arrives | The open's answer |
+|---|---|
+| held by this pod's hub | the open goes on as before, however slow the exit's setup is (#1761, above) |
+| held by another pod, by a fresh presence record (step 3a½, `tunnel.rs:1024`) | `rc:error` `agent_on_other_pod`, as before: the client dials again and lands on the exit's pod |
+| held by no pod | `rc:error` `agent_offline`, `device is not connected; retry the open`, with the open's nonce. No session starts |
+
+```mermaid
+sequenceDiagram
+    participant C as client
+    participant S as pod
+    participant E as exit
+    Note over S,E: a roll: the exit's control socket is not back yet
+    C->>S: rc:tunnel.open (quic-v1, nonce)
+    S-->>C: rc:error agent_offline (nonce), no session
+    E->>S: rc:agent.hello
+    Note over C: its backoff: 1 s, then 2 s, …
+    C->>S: rc:tunnel.open (quic-v1, nonce)
+    S->>E: rc:tunnel.quic.setup
+    S-->>C: rc:tunnel.opened (quic-v1)
+```
+
+- **Every client retries it.** `refused_for_good` does not name `agent_offline`
+  ([below](#a-refusal-that-cannot-heal-ends-the-client-4639)): `roomler forward` and
+  `roomler socks5` retry on their backoff (1 s, doubling to 30 s), a daemon's flow on
+  its ladder, and a client older than the classifier retried every open error. A retry
+  asks for the transport its client wanted, so the first one after the exit's hello
+  opens on quic-v1. A roll costs a route a few seconds of reconnect, not 30 s and its
+  best transport.
+- **It is remote control's answer to the same miss** (`agent_offline`,
+  `crates/modules/remote/src/controller.rs:1054`): a device whose hello the pod has not
+  registered yet is not connected at that moment, and the retry finds it.
+- **The earlier answers keep their order.** Step 3d comes after the target's checks
+  (steps 1 to 3a½), the opener's own row (3b) and a retired grant (3c), so a refusal
+  that cannot heal is never turned into a retry. It reads the hub again rather than
+  reuse step 3a½'s read, since 3a½'s Redis read (up to 250 ms) and 3b's row read come
+  between.
+- **What still waits.** The relay's warning stays for the instant between step 3d and
+  the relay, and for an exit whose queue is full: such a client waits as before.
+- **Counted.** Each answer is one `info` line, `tunnel open answered at once: the
+  device is not connected`, and one more `tunnel_exit_offline_total` on
+  `GET /api/cluster/status` (`crates/core/src/cluster/metrics.rs:26`,
+  `crates/api/src/cluster/metrics.rs:57`), beside `tunnel_rehome_total`. After a roll
+  the relay's warning should be rare, and this counter should rise instead.
+
+| Cell (`crates/tests/src/tunnel_open_exit_not_connected_tests.rs`) | Locks |
+|---|---|
+| `an_open_to_an_exit_that_is_not_connected_is_answered_at_once_and_its_retry_opens_on_quic_v1` (`:141`) | a tunnel client's quic-v1 open to an exit that connected once and is gone: `agent_offline` with the nonce, and no session; with the exit back, the retry opens on quic-v1 and the exit hears the setup |
+| `a_devices_open_to_an_exit_that_is_not_connected_is_answered_at_once_with_its_nonce` (`:201`) | a daemon's path: a device's open over its own control socket is answered the same, with its nonce, and no session starts |
+| `an_open_to_a_connected_exit_opens_on_quic_v1_as_before` (`:244`) | the control: a connected exit opens on quic-v1, and hears the setup with the client's token |
+| `an_open_to_an_exit_another_pod_holds_is_still_answered_agent_on_other_pod` (`:284`) | two pods: the rehome answer keeps its place for a quic-v1 open |
+| `refusal::tests::every_other_code_and_a_lost_link_are_retried` (`crates/tunnel-core/src/refusal.rs:152`) | `agent_offline` is retried |
+
 ### The flow owns the listener; a session is a carrier (FR-86 P1)
 
 Until 0.4.113 a tunnel session bound the route's loopback port itself and ran its
@@ -2574,7 +2645,7 @@ a new code never stops a client.
 | `rc:tunnel.revoked`, the upgrade's goodbye before close 4003 | the client itself | ends, exit 7 | ends, exit 7 | never meets it: the frame carries no open nonce |
 | `rc:error` `origin_revoked` | the client's own row | ends, exit 7 | ends, exit 7 | stops, and opens once more at the next control socket |
 | `rc:error` `cross_tenant` | the device: it is in another org | ends, exit 7 | that device's proxy ends; the mesh serves on | stops for good |
-| any other code (`origin_unavailable`, `agent_unavailable`, `agent_on_other_pod`, `origin_lookup_failed`, one it does not know), a lost link, a timeout | nothing for good | retried: 1 s, doubling to 30 s, and 1 s again after a session that ran | retried, per device | retried on its ladder: 1 s to 30 s, sooner after a network change |
+| any other code (`origin_unavailable`, `agent_unavailable`, `agent_on_other_pod`, `agent_offline` ([#4821](#an-open-to-an-exit-that-is-not-connected-is-answered-at-once-4821)), `origin_lookup_failed`, one it does not know), a lost link, a timeout | nothing for good | retried: 1 s, doubling to 30 s, and 1 s again after a session that ran | retried, per device | retried on its ladder: 1 s to 30 s, sooner after a network change |
 
 A client removed while it holds a session hears `rc:tunnel.revoked` from the 60 s
 check ([one rule](#one-rule-admits-a-tunnel-client-4574)). That ends the session, not

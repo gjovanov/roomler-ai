@@ -119,7 +119,7 @@ rejected there is NO data plane crossing pods), keyspace notifications
   `TunnelOpenReject{reason:"rehome"}` ⇒ the headless CLI redials itself
   (it owns its WS; tid from its JWT) + retry-once. No post-open relay:
   tunnel DATA is P2P/coturn and survives pod loss; the dropped
-  agent→client WS bookkeeping gets a metric, not a proxy.
+  agent→client WS bookkeeping gets a metric, not a proxy. A miss that no pod holds is answered `agent_offline` at once, and the client retries on its backoff (#4821, [tunnels.md](tunnels.md#an-open-to-an-exit-that-is-not-connected-is-answered-at-once-4821)).
 - **media signaling (C-4)** — *the ONE server-proxy*. Redial is wrong here
   (the room's owner is wherever `call/start` landed, not `hash(tid)`; one
   browser WS serves all the user's tenants). Viewer→owner commands ride an
