@@ -94,8 +94,12 @@ socket2 = "0.5"
 # the one it saves a dependency on. This crate restores on drop.
 rpassword = "7.5.4"
 
-# SIGPIPE reset at the CLI entry (cli::run_from) so `roomler … | head` dies
-# quietly on EPIPE instead of panicking — Rust starts with SIGPIPE ignored.
+# SIGPIPE at the CLI entry (cli::run_from): reset to its default, so
+# `roomler … | head` ends quietly on EPIPE instead of panicking (Rust starts
+# with SIGPIPE ignored). A command can choose otherwise
+# (Command::on_broken_pipe): forward and socks5 without --daemon, enroll and
+# self-update keep it ignored, so a write to a socket the server has closed
+# returns EPIPE and the command ends by its own path.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 # FR-97 P6b — `self-update` on Linux and macOS reads the binary out of the

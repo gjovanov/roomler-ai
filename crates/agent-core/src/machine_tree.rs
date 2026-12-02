@@ -62,6 +62,12 @@
 //!   Setup then seals the parent through one handle ([`seal_machine_parent`]).
 //!   An elevated writer folds a new enrollment only into a config that passes
 //!   the check after the repair ([`may_fold`]); any other is replaced by a fresh one.
+//!   Each elevated save keeps aside what the machine folder holds that a
+//!   reader loads and that was not the machine's as found: the copy, each key
+//!   file, and the config when it is refused or the save keeps nothing of it
+//!   ([`keep_aside_what_was_not_the_machines`]). One it cannot keep aside stops
+//!   the save, and Setup and `roomlerd enroll --machine-global` stop before
+//!   they spend the enrollment token.
 //!
 //! - **[`HeldPath`]** (FR-145, the child module [`held`]) is how a process
 //!   running as SYSTEM, or elevated, acts below the machine's folders: every
@@ -1200,7 +1206,8 @@ fn check_keys(tree: &MachineTree) -> Result<(), Refusal> {
 
 /// [`check_chain`] as far as the config: the entries that decide who could
 /// have written it (the parent, the machine folder, the file), not the keys.
-/// What an elevated writer asks before it folds into it ([`may_fold`]).
+/// An elevated writer asks the same of the config it opened, through that
+/// file's handle ([`config_checked`]), before it folds into it ([`may_fold`]).
 #[cfg(windows)]
 fn check_config(tree: &MachineTree) -> Result<(), Refusal> {
     // No config, no question: a waiting or attended host, whatever its folder
@@ -1209,6 +1216,25 @@ fn check_config(tree: &MachineTree) -> Result<(), Refusal> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Refusal::Absent),
         _ => {}
     }
+    path_checked(tree, &tree.config())
+}
+
+/// [`check_config`] for the file at `path` in the machine folder, in the
+/// config's place: the parent and the machine folder as it checks them, then
+/// the file, opened by its path and judged.
+#[cfg(windows)]
+fn path_checked(tree: &MachineTree, path: &Path) -> Result<(), Refusal> {
+    check_folders(tree)?;
+    let Some(file) = open_entry(path, win::Kind::File, true)? else {
+        return Err(Refusal::Absent);
+    };
+    judge(path, &file, WRITE_LIKE)
+}
+
+/// The parent and the machine folder as [`check_config`] checks them, each
+/// opened by path and judged before the next is opened.
+#[cfg(windows)]
+fn check_folders(tree: &MachineTree) -> Result<(), Refusal> {
     let Some(parent) = open_entry(tree.parent(), win::Kind::Dir, false)? else {
         return Err(Refusal::Absent);
     };
@@ -1216,19 +1242,25 @@ fn check_config(tree: &MachineTree) -> Result<(), Refusal> {
     let Some(folder) = open_entry(tree.folder(), win::Kind::Dir, false)? else {
         return Err(Refusal::Absent);
     };
-    judge(tree.folder(), &folder, WRITE_LIKE)?;
-    let config = tree.config();
-    let Some(file) = open_entry(&config, win::Kind::File, true)? else {
-        return Err(Refusal::Absent);
-    };
-    judge(&config, &file, WRITE_LIKE)
+    judge(tree.folder(), &folder, WRITE_LIKE)
+}
+
+/// [`check_config`] for the file [`open_config`] opened, in the config's
+/// place: the parent and the machine folder checked as it checks them, and
+/// the file's owner and DACL read through `config`'s handle.
+#[cfg(windows)]
+fn config_checked(tree: &MachineTree, config: &HeldFile) -> Result<(), Refusal> {
+    check_folders(tree)?;
+    let sd = config.security().map_err(Refusal::NotPrivate)?;
+    verdict(&sd, WRITE_LIKE, &config.path.display().to_string()).map_err(Refusal::NotPrivate)
 }
 
 /// #3666 — is the machine config under `tree` the machine's AS FOUND, before
 /// any repair ([`the_machines`]): what R asks first, before it changes the tree
 /// ([`holds_the_machines`]), what an elevated writer asks before it folds into the config
-/// ([`may_fold`]), and what `roomlerd re-enroll` and `roomlerd org` ask before
-/// they load it. [`Refusal::Absent`] with no config; an entry that is a link,
+/// ([`may_fold`], through the handle it opened: [`config_as_found`]), and what
+/// `roomlerd re-enroll` and `roomlerd org` ask of the config they load
+/// ([`may_load`], the same way). [`Refusal::Absent`] with no config; an entry that is a link,
 /// or one this process may not open or read, is [`Refusal::NotPrivate`].
 #[cfg(windows)]
 pub fn as_found(tree: &MachineTree) -> Result<(), Refusal> {
@@ -1242,15 +1274,30 @@ fn found_as_the_machines(tree: &MachineTree, file: &Path) -> Result<(), Refusal>
     if !there(file) {
         return Err(Refusal::Absent);
     }
-    fn read(path: &Path, kind: win::Kind) -> Result<(Sd, String), Refusal> {
-        let Some(entry) = open_entry(path, kind, false)? else {
-            return Err(Refusal::Absent);
-        };
-        Ok((security(path, &entry)?, path.display().to_string()))
-    }
-    let parent = read(tree.parent(), win::Kind::Dir)?;
-    let folder = read(tree.folder(), win::Kind::Dir)?;
-    let file = read(file, win::Kind::File)?;
+    the_machines_with(tree, || read_as_found(file, win::Kind::File))
+}
+
+/// [`as_found`] for the file [`open_config`] opened, in the config's place:
+/// the parent and the machine folder read as [`found_as_the_machines`] reads
+/// them, and the file's owner and DACL read through `config`'s handle.
+#[cfg(windows)]
+fn config_as_found(tree: &MachineTree, config: &HeldFile) -> Result<(), Refusal> {
+    the_machines_with(tree, || {
+        let sd = config.security().map_err(Refusal::NotPrivate)?;
+        Ok((sd, config.path.display().to_string()))
+    })
+}
+
+/// [`the_machines`] on the parent and the machine folder, each opened by path
+/// and read in that order, and on the file `file` reads after them.
+#[cfg(windows)]
+fn the_machines_with(
+    tree: &MachineTree,
+    file: impl FnOnce() -> Result<(Sd, String), Refusal>,
+) -> Result<(), Refusal> {
+    let parent = read_as_found(tree.parent(), win::Kind::Dir)?;
+    let folder = read_as_found(tree.folder(), win::Kind::Dir)?;
+    let file = file()?;
     the_machines(
         (&parent.0, &parent.1),
         (&folder.0, &folder.1),
@@ -1258,6 +1305,16 @@ fn found_as_the_machines(tree: &MachineTree, file: &Path) -> Result<(), Refusal>
         win::is_administrator,
     )
     .map_err(Refusal::NotPrivate)
+}
+
+/// The owner and DACL of the entry at `path`, opened as [`open_entry`] opens
+/// it, with its name. [`Refusal::Absent`] when it is not there.
+#[cfg(windows)]
+fn read_as_found(path: &Path, kind: win::Kind) -> Result<(Sd, String), Refusal> {
+    let Some(entry) = open_entry(path, kind, false)? else {
+        return Err(Refusal::Absent);
+    };
+    Ok((security(path, &entry)?, path.display().to_string()))
 }
 
 /// Is anything at `path`? Any answer but "not there" counts: a wrong answer
@@ -1391,14 +1448,66 @@ pub fn machine_config_opens(tree: &MachineTree, switches: Switches) -> bool {
     private_machine_config(tree, switches).is_ok()
 }
 
+/// What [`open_config`] found at the path an elevated writer is about to fold
+/// an enrollment into, or `roomlerd re-enroll` and `roomlerd org` are about to
+/// load.
+#[cfg(windows)]
+pub enum ConfigOpen {
+    /// Nothing is there.
+    Absent,
+    /// This process may not open it to read (#3116). The reason names it.
+    Denied(String),
+    /// It could not be opened for another reason, which names it. The writer
+    /// still judges it, by its path ([`may_recover`]); a load refuses it.
+    Failed(String),
+    /// It is not a plain file of the machine folder itself: a link, a folder,
+    /// or a path in a folder below the machine folder. The reason says which.
+    NotAFile(String),
+    /// The file, open to read: [`may_fold`] or [`may_load`] judges it, and the
+    /// writer reads what it folds, or the load what it loads
+    /// ([`HeldFile::read_bytes`]), through this one handle.
+    File(HeldFile),
+}
+
+/// Open the file at `path` that an elevated writer (Setup's machine write,
+/// `roomlerd enroll --machine-global`, `roomlerd adopt-enrollment`) is about
+/// to fold a new enrollment into, or that `roomlerd re-enroll` and `roomlerd
+/// org` are about to load: once, to read, never through a link
+/// ([`win::open`]). `path` is the machine config, or another file of `tree`'s
+/// machine folder itself, which is judged in the config's place. A path in a
+/// folder below the machine folder, or outside it, is
+/// [`ConfigOpen::NotAFile`], and nothing is opened.
+#[cfg(windows)]
+pub fn open_config(tree: &MachineTree, path: &Path) -> ConfigOpen {
+    let of_the_folder = path
+        .strip_prefix(tree.folder())
+        .is_ok_and(|name| name.components().count() <= 1);
+    if !of_the_folder {
+        return ConfigOpen::NotAFile("it is not a file of the machine folder itself".to_string());
+    }
+    match win::open_as(path, win::Kind::File, true, false) {
+        Ok(None) => ConfigOpen::Absent,
+        Ok(Some(entry)) => ConfigOpen::File(HeldFile {
+            file: entry.file,
+            path: path.to_path_buf(),
+        }),
+        Err(win::NotOpened::Failed(std::io::ErrorKind::PermissionDenied, why)) => {
+            ConfigOpen::Denied(why)
+        }
+        Err(win::NotOpened::Failed(_, why)) => ConfigOpen::Failed(why),
+        Err(win::NotOpened::NotPlain(why)) => ConfigOpen::NotAFile(why),
+    }
+}
+
 /// May an elevated writer (Setup's machine write, `roomlerd enroll
 /// --machine-global`, `roomlerd adopt-enrollment`) fold a new enrollment into
-/// the machine config under `tree`? R first (unless switched off), as the save
+/// `config`, the file [`open_config`] opened in the machine folder under
+/// `tree`? R first (unless switched off), as the save
 /// that follows will run it, then B as far as the config ([`check_config`]):
 /// the parent, the machine folder and the file, not the keys. A config that
 /// fails is never folded into, whoever owns it: whoever else could change it
 /// may have chosen what it holds, so the writer writes a fresh one in its
-/// place (`config::MergeBase::NotPrivate`). `Ok` with no config there. With the
+/// place (`config::MergeBase::NotPrivate`). With the
 /// check switched off a refusal is logged and the config folded into, as
 /// before #3609.
 ///
@@ -1408,30 +1517,137 @@ pub fn machine_config_opens(tree: &MachineTree, switches: Switches) -> bool {
 /// administrator chose from one another account moved into an open folder.
 /// A config that was not is refused with no repair; with the check switched
 /// off that is logged, and the fold goes on as before.
+///
+/// Whatever that judgment says, what the machine folder holds that was not the
+/// machine's as found is kept aside ([`keep_aside_what_was_not_the_machines`]),
+/// the config too when it was refused. When something cannot be kept aside,
+/// the writer stops ([`NotFolded::Stopped`]).
+///
+/// Both judgments read `config`'s owner and DACL through its handle
+/// ([`config_as_found`], [`config_checked`]), and the writer reads what it
+/// folds through the same handle: it folds only into the file they judged.
+/// When the file could not be judged as the machine's, the fold is refused,
+/// whatever the check's switch says ([`fold_on`]).
 #[cfg(windows)]
-pub fn may_fold(tree: &MachineTree, switches: Switches) -> Result<(), String> {
-    match as_found(tree) {
-        Ok(()) | Err(Refusal::Absent) => {}
-        Err(Refusal::NotPrivate(why)) if !switches.check => {
-            tracing::warn!(
-                reason = %why,
-                "machine tree: the machine config was not the machine's as found; \
-                 ROOMLERD_MACHINE_TREE_CHECK=0, so an enrollment is folded into it anyway"
-            );
-        }
-        Err(Refusal::NotPrivate(why)) => return Err(why),
-    }
+pub fn may_fold(
+    tree: &MachineTree,
+    config: &HeldFile,
+    switches: Switches,
+) -> Result<(), NotFolded> {
+    let as_found = config_as_found(tree, config);
+    keep_aside_beside(tree, &config.path, &as_found, switches)?;
+    fold_on(as_found, switches.check, Stage::AsFound).map_err(NotFolded::Refused)?;
     if switches.repair {
-        set_aside_a_copy_a_start_refuses(tree).map(|()| log_repairs(&repair(tree, true)))?;
+        log_repairs(&repair(tree, true));
     }
-    match check_config(tree) {
-        Ok(()) | Err(Refusal::Absent) => Ok(()),
-        Err(Refusal::NotPrivate(why)) if !switches.check => {
-            tracing::warn!(
-                reason = %why,
-                "machine tree: the machine config is not private; \
-                 ROOMLERD_MACHINE_TREE_CHECK=0, so an enrollment is folded into it anyway"
-            );
+    fold_on(config_checked(tree, config), switches.check, Stage::Checked)
+        .map_err(NotFolded::Refused)
+}
+
+/// [`may_fold`]'s judgments for a file [`open_config`] could not open
+/// ([`ConfigOpen::Failed`]): the file at `path` judged by its path, in the
+/// config's place, each verdict through [`fold_on`]: as found
+/// ([`found_as_the_machines`]), with what was not the machine's kept aside as
+/// [`may_fold`] keeps it, then R (unless switched off), then the check
+/// ([`path_checked`]). When they pass, the writer goes on as for a config
+/// that does not load: nothing of the file is read, and only the copy beside
+/// it may be recovered from.
+#[cfg(windows)]
+pub fn may_recover(tree: &MachineTree, path: &Path, switches: Switches) -> Result<(), NotFolded> {
+    let as_found = found_as_the_machines(tree, path);
+    keep_aside_beside(tree, path, &as_found, switches)?;
+    fold_on(as_found, switches.check, Stage::AsFound).map_err(NotFolded::Refused)?;
+    if switches.repair {
+        log_repairs(&repair(tree, true));
+    }
+    fold_on(path_checked(tree, path), switches.check, Stage::Checked).map_err(NotFolded::Refused)
+}
+
+/// Why [`may_fold`] or [`may_recover`] does not let an elevated writer fold an
+/// enrollment into the machine config.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotFolded {
+    /// The config was not the machine's, for this reason: the writer writes a
+    /// fresh one in its place (`config::MergeBase::NotPrivate`).
+    Refused(String),
+    /// What the machine folder holds that was not the machine's as found could
+    /// not be kept aside: the text names it and what to do, and the writer
+    /// stops (`config::MergeBase::Stopped`).
+    Stopped(String),
+}
+
+/// [`keep_aside_what_was_not_the_machines`] for [`may_fold`] and
+/// [`may_recover`], with the file at `path` as their judgment of it as found
+/// (`as_found`) left it: kept, or refused.
+#[cfg(windows)]
+fn keep_aside_beside(
+    tree: &MachineTree,
+    path: &Path,
+    as_found: &Result<(), Refusal>,
+    switches: Switches,
+) -> Result<(), NotFolded> {
+    let outgoing = match as_found {
+        Ok(()) => Outgoing::Kept,
+        Err(Refusal::NotPrivate(why)) => Outgoing::Refused(path, why),
+        Err(Refusal::Absent) => Outgoing::Refused(path, "it could not be judged as the machine's"),
+    };
+    keep_aside_what_was_not_the_machines(tree, outgoing, switches).map_err(NotFolded::Stopped)
+}
+
+/// May `roomlerd re-enroll` or `roomlerd org` load `config`, the file
+/// [`open_config`] opened in the machine folder under `tree`? The as-found rule
+/// only, with the file's owner and DACL read through that handle
+/// ([`config_as_found`]), and no repair: a verb that saves repairs in its save.
+/// The verb reads what it loads through the same handle
+/// ([`HeldFile::read_bytes`]), so it loads only the file judged. When the file
+/// could not be judged as the machine's, the load is refused, whatever the
+/// check's switch says ([`fold_on`]); with the check switched off, a verdict
+/// that the file was not the machine's is logged, and the load goes on.
+#[cfg(windows)]
+pub fn may_load(tree: &MachineTree, config: &HeldFile, switches: Switches) -> Result<(), String> {
+    fold_on(config_as_found(tree, config), switches.check, Stage::Load)
+}
+
+/// Which judgment of the machine config a verdict is on: [`may_fold`]'s and
+/// [`may_recover`]'s as found or after the repair, or [`may_load`]'s.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    AsFound,
+    Checked,
+    Load,
+}
+
+/// What [`may_fold`], [`may_recover`] and [`may_load`] make of one judgment of
+/// the machine config: `Ok` lets the writer, or the load, go on, `Err` is the
+/// reason it is refused. A judgment that could not judge the file as the
+/// machine's ([`Refusal::Absent`]) refuses it, whatever the check's switch
+/// says. With the check switched off, a verdict that the file is not the
+/// machine's is logged and the writer, or the load, goes on.
+#[cfg(windows)]
+fn fold_on(judged: Result<(), Refusal>, check: bool, stage: Stage) -> Result<(), String> {
+    match judged {
+        Ok(()) => Ok(()),
+        Err(Refusal::Absent) => Err("it could not be judged as the machine's".to_string()),
+        Err(Refusal::NotPrivate(why)) if !check => {
+            match stage {
+                Stage::AsFound => tracing::warn!(
+                    reason = %why,
+                    "machine tree: the machine config was not the machine's as found; \
+                     ROOMLERD_MACHINE_TREE_CHECK=0, so an enrollment is folded into it anyway"
+                ),
+                Stage::Checked => tracing::warn!(
+                    reason = %why,
+                    "machine tree: the machine config is not private; \
+                     ROOMLERD_MACHINE_TREE_CHECK=0, so an enrollment is folded into it anyway"
+                ),
+                Stage::Load => tracing::warn!(
+                    reason = %why,
+                    "machine tree: the machine config was not the machine's as found; \
+                     ROOMLERD_MACHINE_TREE_CHECK=0, so it is loaded anyway"
+                ),
+            }
             Ok(())
         }
         Err(Refusal::NotPrivate(why)) => Err(why),
@@ -1586,8 +1802,9 @@ pub enum OpenFor {
     Delete,
 }
 
-/// A file of a [`HeldFolder`], opened below the folder's handle. Closed on
-/// drop.
+/// A file of a [`HeldFolder`], opened below the folder's handle, or the
+/// machine config an elevated writer folds an enrollment into, opened by its
+/// path and never through a link ([`open_config`]). Closed on drop.
 #[cfg(windows)]
 pub struct HeldFile {
     file: std::fs::File,
@@ -1852,6 +2069,31 @@ mod win {
         read_data: bool,
         write: bool,
     ) -> Result<Option<Entry>, String> {
+        open_as(path, kind, read_data, write).map_err(|not| match not {
+            NotOpened::Failed(_, why) | NotOpened::NotPlain(why) => why,
+        })
+    }
+
+    /// Why [`open_as`] opened nothing. Each reason names the path, in the
+    /// words [`open`] gives it.
+    pub(super) enum NotOpened {
+        /// The open failed, with the kind of the OS error.
+        Failed(std::io::ErrorKind, String),
+        /// It opened a link (a junction or a symbolic link), or an entry of the
+        /// other kind.
+        NotPlain(String),
+    }
+
+    /// [`open`], with an OS error's kind kept apart from the refusal of a
+    /// link or of an entry of the other kind ([`NotOpened`]).
+    pub(super) fn open_as(
+        path: &Path,
+        kind: Kind,
+        read_data: bool,
+        write: bool,
+    ) -> Result<Option<Entry>, NotOpened> {
+        #[cfg(test)]
+        super::test_support::count_open(path, write);
         let base = READ_CONTROL | if read_data { GENERIC_READ } else { 0 };
         let attempt = |access: u32| {
             std::fs::OpenOptions::new()
@@ -1859,29 +2101,32 @@ mod win {
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
                 .open(path)
         };
+        let failed =
+            |e: std::io::Error| NotOpened::Failed(e.kind(), format!("{}: {e}", path.display()));
         let (file, writable) = match write.then(|| attempt(base | WRITE_DAC | WRITE_OWNER)) {
             Some(Ok(file)) => (file, true),
             _ => match attempt(base) {
                 Ok(file) => (file, false),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(format!("{}: {e}", path.display())),
+                Err(e) => return Err(failed(e)),
             },
         };
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let meta = file.metadata().map_err(failed)?;
         let noun = match kind {
             Kind::Dir => "folder",
             Kind::File => "file",
         };
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(format!(
+            return Err(NotOpened::NotPlain(format!(
                 "{} is a link (a junction or a symbolic link), not a plain {noun}",
                 path.display()
-            ));
+            )));
         }
         if meta.is_dir() != (kind == Kind::Dir) {
-            return Err(format!("{} is not a plain {noun}", path.display()));
+            return Err(NotOpened::NotPlain(format!(
+                "{} is not a plain {noun}",
+                path.display()
+            )));
         }
         Ok(Some(Entry { file, writable }))
     }
@@ -3216,6 +3461,34 @@ pub mod test_support {
         }
     }
 
+    #[cfg(test)]
+    thread_local! {
+        /// The path [`opens_of`] counts the opens of on this thread, and its count.
+        static COUNTED: std::cell::RefCell<Option<(PathBuf, usize)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// What `f` returns, and how many times it opened `path` on this thread:
+    /// through [`super::win::open`] without the rights to change its owner and
+    /// DACL, and through the config loader's read by name.
+    #[cfg(test)]
+    pub fn opens_of<T>(path: &Path, f: impl FnOnce() -> T) -> (T, usize) {
+        COUNTED.with(|counted| *counted.borrow_mut() = Some((path.to_path_buf(), 0)));
+        let out = f();
+        let opens = COUNTED.with(|counted| counted.borrow_mut().take());
+        (out, opens.map_or(0, |(_, n)| n))
+    }
+
+    /// One open of `path`, for [`opens_of`]; one with `write` (the rights to
+    /// change its owner and DACL) is not counted.
+    #[cfg(test)]
+    pub fn count_open(path: &Path, write: bool) {
+        COUNTED.with(|counted| match counted.borrow_mut().as_mut() {
+            Some((at, n)) if !write && at.as_path() == path => *n += 1,
+            _ => {}
+        });
+    }
+
     /// A protected DACL of SYSTEM and Administrators alone, `(OI)(CI)` on a
     /// folder: what the repair leaves on the machine folder.
     pub fn sealed(sddl: &str, folder: bool) -> bool {
@@ -3357,40 +3630,276 @@ pub mod test_support {
     }
 }
 
-/// #4453 — an elevated save of the machine config (its merge base, its write,
-/// and the taking of the machine folder and its parent) sets aside a
-/// `config.toml.prev` that a start would not take ([`copy_inherits_as_found`]),
-/// and says so in one line: it is moved to `config.toml.prev.set-aside` beside
-/// it (`-1` to `-9` when that name is taken; an entry with the name is never
-/// replaced), a name no reader loads, kept for whoever looks into it. A link
-/// at its name is moved as itself, never followed. One that cannot be moved
-/// stays at its name, keeping the entries it was found with as its own
-/// ([`keep_as_found`]). A `.prev` a start takes, or none, is left as it is.
-/// `Err` when it is neither moved nor kept: it names the file and what to do,
-/// and the save stops there.
+/// What an elevated save of the machine config does with the file at the
+/// save's own path, for [`keep_aside_what_was_not_the_machines`].
 #[cfg(windows)]
-pub(crate) fn set_aside_a_copy_a_start_refuses(tree: &MachineTree) -> Result<(), String> {
-    let why = match copy_inherits_as_found(tree) {
-        Ok(()) | Err(Refusal::Absent) => return Ok(()),
-        Err(Refusal::NotPrivate(why)) => why,
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Outgoing<'a> {
+    /// It stays where it is: the save keeps it as its copy, or the writer
+    /// judged it and folds into it.
+    Kept,
+    /// The save keeps nothing of the file at this path in the machine folder:
+    /// it is judged here, as found.
+    Fresh(&'a Path),
+    /// The writer's own judgment of the file at this path, as found, refused
+    /// it, for this reason.
+    Refused(&'a Path, &'a str),
+}
+
+/// An elevated save of the machine config (its merge base, its write, and the
+/// taking of the machine folder and its parent) keeps aside each file in the
+/// machine folder that a reader loads and that was not the machine's as found:
+/// the copy `config.toml.prev`, each key file the daemon loads from
+/// `peer-auth\` (`peer-auth\` whole when it is not a plain folder, or its owner
+/// is not an administrator of this computer), and the file at the save's own
+/// path as `outgoing` says. The rule is the one the tree is judged by outside a
+/// save ([`the_machines`]): the parent closed to [`REPLACE`], and the machine
+/// folder, `peer-auth\` and the file closed to [`PLANT`], each owner an
+/// administrator ([`closed_as_found`]). A tree that passes the check passes
+/// it, so on such a tree nothing is kept aside. Every file is judged before
+/// the first is moved.
+///
+/// Each is moved, never deleted, to a name in the machine folder that no
+/// reader loads: `config.toml.prev.set-aside`, `peer-auth.<name>.set-aside`,
+/// `peer-auth.set-aside` or `config.toml.set-aside` (`-1` to `-9` when that
+/// name is taken: an entry with the name is never written over). A link at a
+/// name is moved as itself, never followed. A copy whose own owner or entries
+/// were open, and which cannot be moved, stays at its name, keeping the
+/// entries it was found with as its own ([`keep_as_found`]). Anything else
+/// that cannot be moved is an `Err` that names it and what to do, and the save
+/// stops there. One line says what is kept aside, and why. It writes no owner
+/// and no DACL.
+///
+/// Off with `ROOMLERD_MACHINE_TREE_REPAIR=0`, as every change the machine tree
+/// makes, and where the parent or the machine folder is not a plain folder, or
+/// this process may not change the folder's owner and DACL. With
+/// `ROOMLERD_MACHINE_TREE_CHECK=0` the copy is judged as a start judges a copy
+/// beside its config ([`copy_inherits_as_found`]), and a key file,
+/// `peer-auth\` or a config that was not the machine's is said in one line and
+/// left where it is.
+#[cfg(windows)]
+pub(crate) fn keep_aside_what_was_not_the_machines(
+    tree: &MachineTree,
+    outgoing: Outgoing<'_>,
+    switches: Switches,
+) -> Result<(), String> {
+    if !switches.repair {
+        return Ok(());
+    }
+    let Ok(Some(parent)) = win::open(tree.parent(), win::Kind::Dir, false, false) else {
+        return Ok(());
     };
-    let copy = tree.prev();
+    let Ok(Some(folder)) = win::open(tree.folder(), win::Kind::Dir, false, true) else {
+        return Ok(());
+    };
+    if !folder.writable {
+        return Ok(());
+    }
+    let found = not_the_machines(tree, &parent, &folder, outgoing, switches.check);
+    let check = switches.check;
+    if let Some((path, why)) = &found.config {
+        if check {
+            keep_aside(path, &aside_name(tree, path, ""), why, Aside::Config, false)?;
+        } else {
+            tracing::warn!(
+                path = %path.display(), reason = %why,
+                "machine tree: the machine config was not the machine's as found; \
+                 ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is"
+            );
+        }
+    }
+    if let Some((why, own)) = &found.copy {
+        let copy = tree.prev();
+        keep_aside(&copy, &aside_name(tree, &copy, ""), why, Aside::Copy, *own)?;
+    }
+    if let Some(why) = &found.keys {
+        let keys = tree.keys();
+        if check {
+            let aside = tree.folder().join("peer-auth.set-aside");
+            keep_aside(&keys, &aside, why, Aside::Keys, false)?;
+        } else {
+            tracing::warn!(
+                path = %keys.display(), reason = %why,
+                "machine tree: peer-auth was not the machine's as found; \
+                 ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is"
+            );
+        }
+    }
+    for (key, why) in &found.key_files {
+        if check {
+            let aside = aside_name(tree, key, "peer-auth.");
+            keep_aside(key, &aside, why, Aside::KeyFile, false)?;
+        } else {
+            tracing::warn!(
+                path = %key.display(), reason = %why,
+                "machine tree: a key file was not the machine's as found; \
+                 ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// What [`keep_aside_what_was_not_the_machines`] found was not the machine's
+/// as found, each with why.
+#[cfg(windows)]
+struct NotTheMachines {
+    /// The file at the save's own path ([`Outgoing`]).
+    config: Option<(PathBuf, String)>,
+    /// The copy, and whether its own owner or entries were open.
+    copy: Option<(String, bool)>,
+    /// `peer-auth\` itself: not a plain folder, or not an administrator's.
+    keys: Option<String>,
+    /// Each key file the daemon loads, while `peer-auth\` itself is not.
+    key_files: Vec<(PathBuf, String)>,
+}
+
+/// [`keep_aside_what_was_not_the_machines`]'s judgments, all of them: the
+/// parent and the machine folder read once, through the handles it opened
+/// (`parent`, `folder`), and each file opened by path, never through a link.
+#[cfg(windows)]
+fn not_the_machines(
+    tree: &MachineTree,
+    parent: &win::Entry,
+    folder: &win::Entry,
+    outgoing: Outgoing<'_>,
+    check: bool,
+) -> NotTheMachines {
+    let closed = |path: &Path, entry: &win::Entry, counts: u32| {
+        win::read_sd(&entry.file)
+            .map_err(|e| format!("{}: reading its security: {e}", path.display()))
+            .and_then(|sd| {
+                closed_as_found(
+                    &sd,
+                    counts,
+                    &path.display().to_string(),
+                    win::is_administrator,
+                )
+            })
+    };
+    let chain =
+        closed(tree.parent(), parent, REPLACE).and_then(|()| closed(tree.folder(), folder, PLANT));
+    let config = match outgoing {
+        Outgoing::Kept => None,
+        Outgoing::Fresh(path) => {
+            judged_file(path, &chain).map(|(why, _)| (path.to_path_buf(), why))
+        }
+        Outgoing::Refused(path, why) => there(path).then(|| (path.to_path_buf(), why.to_string())),
+    };
+    let copy = if check {
+        judged_file(&tree.prev(), &chain)
+    } else {
+        match copy_inherits_as_found(tree) {
+            Ok(()) | Err(Refusal::Absent) => None,
+            Err(Refusal::NotPrivate(why)) => Some((why, true)),
+        }
+    };
+    let (mut keys, mut files) = (None, Vec::new());
+    let path = tree.keys();
+    match win::open(&path, win::Kind::Dir, false, false) {
+        Ok(None) => {}
+        Err(why) => keys = Some(why),
+        Ok(Some(entry)) => match win::read_sd(&entry.file) {
+            Err(e) => keys = Some(format!("{}: reading its security: {e}", path.display())),
+            Ok(sd) if !win::is_administrator(&sd.owner) => {
+                keys = closed_as_found(
+                    &sd,
+                    PLANT,
+                    &path.display().to_string(),
+                    win::is_administrator,
+                )
+                .err();
+            }
+            Ok(_) => {
+                let chain = chain.clone().and_then(|()| closed(&path, &entry, PLANT));
+                files = key_files(&path)
+                    .into_iter()
+                    .filter_map(|key| judged_file(&key, &chain).map(|(why, _)| (key, why)))
+                    .collect();
+            }
+        },
+    }
+    NotTheMachines {
+        config,
+        copy,
+        keys,
+        key_files: files,
+    }
+}
+
+/// The file at `path`, opened as [`open_entry`] opens it, judged as found
+/// below `chain` (the folders above it, as found): its owner and entries closed
+/// to [`PLANT`] ([`closed_as_found`]). `None` when nothing is there, or it and
+/// `chain` were closed; otherwise why, and whether its own owner or entries
+/// were open (a link, a folder, or a file that does not open, counted so).
+#[cfg(windows)]
+fn judged_file(path: &Path, chain: &Result<(), String>) -> Option<(String, bool)> {
+    let own = match win::open(path, win::Kind::File, false, false) {
+        Ok(None) => return None,
+        Ok(Some(entry)) => win::read_sd(&entry.file)
+            .map_err(|e| format!("{}: reading its security: {e}", path.display()))
+            .and_then(|sd| {
+                closed_as_found(
+                    &sd,
+                    PLANT,
+                    &path.display().to_string(),
+                    win::is_administrator,
+                )
+            }),
+        Err(why) => Err(why),
+    };
+    match (chain, own) {
+        (Ok(()), Ok(())) => None,
+        (Err(why), own) => Some((why.clone(), own.is_err())),
+        (Ok(()), Err(why)) => Some((why, true)),
+    }
+}
+
+/// The first name `path` is kept aside under, in the machine folder:
+/// `<prefix><its name>.set-aside`.
+#[cfg(windows)]
+fn aside_name(tree: &MachineTree, path: &Path, prefix: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    tree.folder().join(format!("{prefix}{name}.set-aside"))
+}
+
+/// What [`keep_aside`] keeps aside, for its line.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Aside {
+    Config,
+    Copy,
+    Keys,
+    KeyFile,
+}
+
+/// `path`, which was not the machine's as found (`why`), moved to the first
+/// free name of `first` and `first-1` to `first-9` ([`rename_where_none_is`]),
+/// and one line saying so. Nothing at `path` is nothing to keep aside. A copy
+/// whose own owner or entries were open (`own`), and which is not moved, is
+/// kept as found ([`keep_as_found`]). `Err` names anything else that is not
+/// moved, and what to do.
+#[cfg(windows)]
+fn keep_aside(path: &Path, first: &Path, why: &str, what: Aside, own: bool) -> Result<(), String> {
     let mut not_moved = "every name it is set aside under is taken".to_string();
     for n in 0..10 {
-        let aside = copy.with_extension(match n {
-            0 => "prev.set-aside".to_string(),
-            n => format!("prev.set-aside-{n}"),
-        });
-        match rename_where_none_is(&copy, &aside) {
+        let aside = match n {
+            0 => first.to_path_buf(),
+            n => {
+                let mut name = first.as_os_str().to_os_string();
+                name.push(format!("-{n}"));
+                PathBuf::from(name)
+            }
+        };
+        match rename_where_none_is(path, &aside) {
             Ok(()) => {
-                tracing::warn!(
-                    path = %aside.display(), reason = %why,
-                    "machine tree: a config.toml.prev that a start would not take is set aside"
-                );
+                said_kept_aside(&aside, why, what);
                 return Ok(());
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            // Nothing at its name any more: another writer moved it meanwhile.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => {
                 not_moved = e.to_string();
@@ -3398,7 +3907,51 @@ pub(crate) fn set_aside_a_copy_a_start_refuses(tree: &MachineTree) -> Result<(),
             }
         }
     }
-    match keep_as_found(&copy) {
+    if what == Aside::Copy && own {
+        return keep_the_copy_as_found(path, why, &not_moved);
+    }
+    tracing::warn!(
+        path = %path.display(), reason = %why, %not_moved,
+        "machine tree: a file that was not the machine's as found is not moved; the save stops"
+    );
+    Err(format!(
+        "{} was not the machine's as found ({why}), and it is not moved ({not_moved}). The \
+         save stops: from an elevated prompt, move it out of {}, then run the save again",
+        path.display(),
+        path.parent().unwrap_or(path).display()
+    ))
+}
+
+/// The line for what [`keep_aside`] moved to `aside`.
+#[cfg(windows)]
+fn said_kept_aside(aside: &Path, why: &str, what: Aside) {
+    match what {
+        Aside::Copy => tracing::warn!(
+            path = %aside.display(), reason = %why,
+            "machine tree: a config.toml.prev that a start would not take is set aside"
+        ),
+        Aside::Config => tracing::warn!(
+            path = %aside.display(), reason = %why,
+            "machine tree: the machine config that was not the machine's as found is kept aside"
+        ),
+        Aside::Keys => tracing::warn!(
+            path = %aside.display(), reason = %why,
+            "machine tree: peer-auth that was not the machine's as found is kept aside whole"
+        ),
+        Aside::KeyFile => tracing::warn!(
+            path = %aside.display(), reason = %why,
+            "machine tree: a key file that was not the machine's as found is kept aside"
+        ),
+    }
+}
+
+/// #4453 — a copy whose own owner or entries were open, which [`keep_aside`]
+/// did not move: it stays at its name, keeping the entries it was found with
+/// as its own ([`keep_as_found`]). `Err` when it is neither moved nor kept: it
+/// names the file and what to do, and the save stops there.
+#[cfg(windows)]
+fn keep_the_copy_as_found(copy: &Path, why: &str, not_moved: &str) -> Result<(), String> {
+    match keep_as_found(copy) {
         Ok(()) => {
             tracing::warn!(
                 path = %copy.display(), reason = %why, %not_moved,
@@ -3418,7 +3971,7 @@ pub(crate) fn set_aside_a_copy_a_start_refuses(tree: &MachineTree) -> Result<(),
                  it does not keep the entries it was found with ({not_kept}). The save stops: \
                  from an elevated prompt, move it out of {}, then run the save again",
                 copy.display(),
-                tree.folder().display()
+                copy.parent().unwrap_or(copy).display()
             ))
         }
     }
@@ -3465,7 +4018,7 @@ fn rename_where_none_is(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn ace(kind: u8, flags: u8, mask: u32, sid: &str) -> Ace {
@@ -3671,6 +4224,40 @@ mod tests {
         for on in ["1", "true", "yes", "on", "", "disable", "00"] {
             assert!(!off_word(on), "{on:?}");
         }
+    }
+
+    /// An elevated save folds an enrollment into the machine config only on a
+    /// judgment of a file: one judged the machine's goes on, one that could not
+    /// be judged as the machine's is refused whatever the check's switch says,
+    /// and one judged not the machine's is refused unless the check is off.
+    #[cfg(windows)]
+    #[test]
+    fn a_fold_goes_on_only_on_a_judgment_of_a_file() {
+        let mut wrong = Vec::new();
+        for stage in [Stage::AsFound, Stage::Checked] {
+            for check in [true, false] {
+                let refused = |why: &str| Err::<(), String>(why.to_string());
+                for (judged, want) in [
+                    (Ok(()), Ok(())),
+                    (
+                        Err(Refusal::Absent),
+                        refused("it could not be judged as the machine's"),
+                    ),
+                    (
+                        Err(Refusal::NotPrivate("its reason".into())),
+                        if check { refused("its reason") } else { Ok(()) },
+                    ),
+                ] {
+                    let got = fold_on(judged.clone(), check, stage);
+                    if got != want {
+                        wrong.push(format!(
+                            "{stage:?}, check {check}: {judged:?} gives {got:?}, want {want:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 
     /// `map_generic` turns each generic bit into the file rights it stands
@@ -4266,7 +4853,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    mod on_ntfs {
+    pub(crate) mod on_ntfs {
         use super::super::test_support::*;
         use super::super::*;
 
@@ -5388,7 +5975,10 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let tree = config_present(root.path(), ConfigPresent::Sealed);
             std::fs::write(tree.prev(), "taken").unwrap();
-            assert_eq!(set_aside_a_copy_a_start_refuses(&tree), Ok(()));
+            assert_eq!(
+                keep_aside_what_was_not_the_machines(&tree, Outgoing::Kept, Switches::ON),
+                Ok(())
+            );
             assert_eq!(std::fs::read_to_string(tree.prev()).unwrap(), "taken");
 
             let root = tempfile::tempdir().unwrap();
@@ -5396,7 +5986,10 @@ mod tests {
             std::fs::write(tree.prev(), "the copy").unwrap();
             let taken = tree.folder().join("config.toml.prev.set-aside");
             std::fs::write(&taken, "one set aside earlier").unwrap();
-            assert_eq!(set_aside_a_copy_a_start_refuses(&tree), Ok(()));
+            assert_eq!(
+                keep_aside_what_was_not_the_machines(&tree, Outgoing::Kept, Switches::ON),
+                Ok(())
+            );
             assert!(tree.prev().symlink_metadata().is_err(), "not at its name");
             assert_eq!(
                 std::fs::read_to_string(&taken).unwrap(),
@@ -5409,7 +6002,10 @@ mod tests {
             std::fs::create_dir(&elsewhere).unwrap();
             std::fs::write(elsewhere.join("kept"), "kept").unwrap();
             junction(&tree.prev(), &elsewhere);
-            assert_eq!(set_aside_a_copy_a_start_refuses(&tree), Ok(()));
+            assert_eq!(
+                keep_aside_what_was_not_the_machines(&tree, Outgoing::Kept, Switches::ON),
+                Ok(())
+            );
             assert!(tree.prev().symlink_metadata().is_err(), "the link is moved");
             let link = tree.folder().join("config.toml.prev.set-aside-2");
             assert_ne!(
@@ -5437,7 +6033,10 @@ mod tests {
             let found = read(&tree.prev(), win::Kind::File).dacl.unwrap();
             assert!(found.iter().all(|a| a.flags & INHERITED != 0), "{found:?}");
             let held = held_open(&tree.prev());
-            assert_eq!(set_aside_a_copy_a_start_refuses(&tree), Ok(()));
+            assert_eq!(
+                keep_aside_what_was_not_the_machines(&tree, Outgoing::Kept, Switches::ON),
+                Ok(())
+            );
             drop(held);
             assert_eq!(std::fs::read_to_string(tree.prev()).unwrap(), "the copy");
             assert!(
@@ -5469,7 +6068,8 @@ mod tests {
             std::fs::write(tree.prev(), "the copy").unwrap();
             set_dacl(&tree.prev(), "D:NO_ACCESS_CONTROL");
             let held = held_open(&tree.prev());
-            let why = set_aside_a_copy_a_start_refuses(&tree).expect_err("the save stops");
+            let why = keep_aside_what_was_not_the_machines(&tree, Outgoing::Kept, Switches::ON)
+                .expect_err("the save stops");
             drop(held);
             assert!(
                 why.contains(&tree.prev().display().to_string()),
@@ -5651,7 +6251,7 @@ mod tests {
         /// SeTakeOwnership held but DISABLED, as in a service's SYSTEM token.
         /// A shell can hand its children a token with them enabled, and then
         /// an open or a rewrite passes that the daemon's would not (#3073).
-        fn disable_dacl_override_privileges() {
+        pub(crate) fn disable_dacl_override_privileges() {
             use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
             use windows_sys::Win32::Security::{
                 AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,

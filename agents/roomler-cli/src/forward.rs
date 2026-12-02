@@ -300,8 +300,8 @@ pub(crate) fn exit_refused(e: &anyhow::Error, refused: tunnel_core::refusal::Ref
 fn refused_line(e: &anyhow::Error, refused: tunnel_core::refusal::Refused) -> String {
     let way_back = match refused {
         tunnel_core::refusal::Refused::Origin => {
-            "The server no longer admits this tunnel client: re-enrol it (`roomler enroll`), \
-             or have an admin lift its quarantine, then run this command again."
+            "The server no longer admits this tunnel client: re-enrol it (`roomler enroll`), then \
+             run this command again. Re-enrolling does not lift a quarantined or unenrolled status."
         }
         tunnel_core::refusal::Refused::Target => {
             "The device belongs to another org than this tunnel client: name a device of its \
@@ -868,8 +868,8 @@ mod tests {
         let cells = [
             (
                 OpenRefusal::Revoked {
-                    reason: "tunnel-client row was deleted or quarantined; re-enrol to revive"
-                        .into(),
+                    // What the upgrade tells a quarantined client (`Refusal::reason`).
+                    reason: "tunnel client is quarantined".into(),
                 },
                 Refused::Origin,
             ),
@@ -960,15 +960,17 @@ mod tests {
     fn the_last_line_of_a_refused_client_names_the_refusal_and_the_way_back() {
         use tunnel_core::refusal::{OpenRefusal, Refused};
         let revoked: anyhow::Error = OpenRefusal::Revoked {
-            reason: "tunnel-client row was deleted or quarantined; re-enrol to revive".into(),
+            // What the upgrade tells a deleted client: the server's
+            // `Refusal::reason` (`crates/modules/network/src/tunnel_admission.rs`).
+            reason: "tunnel client has been deleted".into(),
         }
         .into();
         assert_eq!(
             refused_line(&revoked, Refused::Origin),
             "roomler: refused for good, not dialling again: tunnel revoked by server during \
-             open: tunnel-client row was deleted or quarantined; re-enrol to revive. The server \
-             no longer admits this tunnel client: re-enrol it (`roomler enroll`), or have an \
-             admin lift its quarantine, then run this command again."
+             open: tunnel client has been deleted. The server no longer admits this tunnel \
+             client: re-enrol it (`roomler enroll`), then run this command again. Re-enrolling \
+             does not lift a quarantined or unenrolled status."
         );
         let cross: anyhow::Error = OpenRefusal::Error {
             code: "cross_tenant".into(),

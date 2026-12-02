@@ -696,6 +696,101 @@ fn ladder_after_drop(backoff: Duration, started_outage: bool, lasted: Duration) 
     }
 }
 
+/// FR-22 P6 — the soonest a path wake brings the next dial, counted from the
+/// start of the attempt that failed: beside sockets that keep opening and
+/// closing, this loop dials through the wake at most once every 10 s. The
+/// limit is the loop's own. The relay redials 1 s after a session it opened.
+const PATH_WAKE_SPACING: Duration = Duration::from_secs(10);
+
+/// FR-22 P6 — the wait before the next dial once a socket of this daemon has
+/// reached the server: the larger of `draw`, a spread from FR-28's range so a
+/// fleet whose path comes back at once does not dial in the same millisecond,
+/// and what is left of [`PATH_WAKE_SPACING`] since the failed attempt began
+/// (`since_attempt`). `None` unless it ends before `remaining`, the time left
+/// of the ladder's own wait: a wake only ever brings a dial forward.
+fn path_wake_after(
+    remaining: Duration,
+    since_attempt: Duration,
+    draw: Duration,
+) -> Option<Duration> {
+    let after = draw.max(PATH_WAKE_SPACING.saturating_sub(since_attempt));
+    (after < remaining).then_some(after)
+}
+
+/// FR-22 P6 — the mark on a control dial that ended with no HTTP answer: it
+/// failed on the way, or nothing answered within [`WS_CONNECT_TIMEOUT`], a
+/// front that held the request included. Only such a wait may be cut short by
+/// a path wake: a refusal is the front speaking, FR-28's 502 too. It is set at
+/// the dial alone, on its last answer (#3656's redial, where there was one): a
+/// read or a send that fails later is `Io` too and must climb the ladder
+/// (#2221, FR-162). It prints what the dial's error printed: no log changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoHttpAnswer {
+    /// The dial failed: it reads as the context it stands in for.
+    Failed,
+    /// The dial ran out its [`WS_CONNECT_TIMEOUT`].
+    TimedOut,
+}
+
+impl std::fmt::Display for NoHttpAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed => f.write_str("ws connect"),
+            Self::TimedOut => write!(
+                f,
+                "ws connect timed out after {}s",
+                WS_CONNECT_TIMEOUT.as_secs()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NoHttpAnswer {}
+
+/// FR-22 P6 — whether a dial's error came with no HTTP answer: an `Io` or a
+/// `Tls` error (rustls's handshake failures arrive as `Io`, a refused
+/// certificate among them), or the stream's end before any response
+/// (`HandshakeIncomplete`). An answer of any status, a 401 or a 502 among
+/// them, and every other protocol error mean the front spoke.
+fn got_no_http_answer(e: &tokio_tungstenite::tungstenite::Error) -> bool {
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+    matches!(
+        e,
+        Error::Io(_) | Error::Tls(_) | Error::Protocol(ProtocolError::HandshakeIncomplete)
+    )
+}
+
+/// The error a failed control dial ends its attempt with: `ws connect` over
+/// the dial's own, and [`NoHttpAnswer`] in that place where no HTTP answer
+/// came (FR-22 P6).
+fn dial_failed(e: tokio_tungstenite::tungstenite::Error) -> anyhow::Error {
+    if got_no_http_answer(&e) {
+        anyhow::Error::new(e).context(NoHttpAnswer::Failed)
+    } else {
+        anyhow::Error::new(e).context("ws connect")
+    }
+}
+
+/// The error a control dial that ran out its [`WS_CONNECT_TIMEOUT`] ends its
+/// attempt with: no HTTP answer came (FR-22 P6).
+fn dial_timed_out() -> anyhow::Error {
+    anyhow::Error::new(NoHttpAnswer::TimedOut)
+}
+
+/// FR-22 P6 — the next upgrade of a socket of this daemon to this loop's
+/// server ([`crate::ws_connect::upgrades_to`]). Never with the switch off, nor
+/// once the counter's sender is gone: the arm then turns itself off instead of
+/// spinning. Cancel-safe, as a watch's `changed` is.
+async fn next_upgrade(rx: &mut Option<tokio::sync::watch::Receiver<u64>>) {
+    if let Some(r) = rx.as_mut() {
+        if r.changed().await.is_ok() {
+            return;
+        }
+        *rx = None;
+    }
+    std::future::pending().await
+}
+
 /// Multi-org P1 — per-enrollment context for one supervised signaling loop.
 /// `run_cmd` builds one per enabled enrollment (the config's scalar primary
 /// + each `[[orgs]]` entry) and spawns one [`run`] per context.
@@ -753,6 +848,12 @@ pub struct OrgCtx {
     /// FR-28 — the flat redial on a load balancer's 502, for this org's loop.
     /// As the config says unless a test passes its own ([`Self::with_flat_redial`]).
     pub flat_redial: crate::ws_connect::FlatRedial,
+    /// FR-22 P6 — the path wake, for this org's loop: after a dial that got no
+    /// HTTP answer, an upgrade of another socket of this daemon to the same
+    /// server brings the ladder's next dial forward. As the config says
+    /// (`ws_path_wake`, on unless turned off) unless a test passes its own
+    /// ([`Self::with_path_wake`]).
+    path_wake: bool,
     /// FR-22 Part 5 — this loop's handle on the hand-over of its control
     /// socket ([`crate::handover`]): what this connection's server said, and
     /// the race a MAJOR network change starts. One per loop, and every clone
@@ -801,6 +902,7 @@ impl OrgCtx {
             renewal: Default::default(),
             renewal_connected: Arc::new(tokio::sync::Notify::new()),
             flat_redial: crate::ws_connect::FlatRedial::from_config(),
+            path_wake: crate::ws_connect::path_wake_from_config(),
             rc_gather: Gather::AllInterfaces,
             tunnel_keep: None,
             rekey: Default::default(),
@@ -825,6 +927,7 @@ impl OrgCtx {
             renewal: Default::default(),
             renewal_connected: Arc::new(tokio::sync::Notify::new()),
             flat_redial: crate::ws_connect::FlatRedial::from_config(),
+            path_wake: crate::ws_connect::path_wake_from_config(),
             rc_gather: Gather::AllInterfaces,
             tunnel_keep: None,
             rekey: Default::default(),
@@ -853,6 +956,12 @@ impl OrgCtx {
     /// FR-28 — replace the flat redial the config picked (a test passes its own).
     pub fn with_flat_redial(mut self, flat_redial: crate::ws_connect::FlatRedial) -> Self {
         self.flat_redial = flat_redial;
+        self
+    }
+
+    /// FR-22 P6 — replace the path wake the config picked (a test passes its own).
+    pub fn with_path_wake(mut self, on: bool) -> Self {
+        self.path_wake = on;
         self
     }
 
@@ -1408,6 +1517,14 @@ pub async fn run(
     // FR-28 — off unless the device's config turned it on; off, this loop's
     // ladder is exactly the one above (`ws_connect::FlatRedial`).
     let mut flat_redial = ctx.flat_redial.clone();
+    // FR-22 P6 — the path wake's news: every upgrade a socket of this daemon
+    // completes to this loop's server, the relay's `/derp` and each org's
+    // `/ws` (`ws_connect::upgrades_to`). `None` with the switch off.
+    let mut upgrades = if ctx.path_wake {
+        crate::ws_connect::upgrades_to(&cfg.ws_url())
+    } else {
+        None
+    };
     // netstate PR-2b — a MAJOR network change during a reconnect backoff
     // cuts the wait and resets the ladder: the transition that killed this
     // WS has ended (or moved again), and an exponential grown to 60 s while
@@ -1541,6 +1658,11 @@ pub async fn run(
         // #2221 — how long this attempt runs decides whether its drop
         // restarts the ladder (see `ladder_after_drop`).
         let attempt_started = std::time::Instant::now();
+        // FR-22 P6 — only an upgrade from here on can cut this attempt's wait
+        // short: one before it says nothing of the path this attempt meets.
+        if let Some(upgrades) = upgrades.as_mut() {
+            upgrades.mark_unchanged();
+        }
         let attempt = connect_once(
             &ctx,
             &cfg,
@@ -1913,6 +2035,15 @@ pub async fn run(
                 // idle limit ends a kept session at once.
                 let wait = tokio::time::sleep(flat_wait.unwrap_or(backoff));
                 tokio::pin!(wait);
+                // FR-22 P6 — the path wake, on a ladder wait after a dial that
+                // got no HTTP answer. One draw a wait, so a second upgrade
+                // never brings the dial forward again (`path_wake_after`).
+                let path_wake = upgrades.is_some()
+                    && flat_wait.is_none()
+                    && e.downcast_ref::<NoHttpAnswer>().is_some();
+                let wake_draw = Duration::from_millis(rand::random_range(
+                    crate::ws_connect::FLAT_REDIAL_WAIT_MS,
+                ));
                 loop {
                     let kept = table.has_kept() || side_holds_any(&side);
                     tokio::select! {
@@ -1933,6 +2064,23 @@ pub async fn run(
                             // treadmill re-earns its verdict from scratch.
                             slowness_cycles = 0;
                             break;
+                        },
+                        // FR-22 P6 — a socket of this daemon reached the server,
+                        // so the path is back: the wait ends sooner. Nothing
+                        // else changes, and the timer above still doubles the
+                        // ladder and leads to the dial.
+                        _ = next_upgrade(&mut upgrades), if path_wake => {
+                            let now = tokio::time::Instant::now();
+                            let left = wait.deadline().saturating_duration_since(now);
+                            if let Some(after) =
+                                path_wake_after(left, attempt_started.elapsed(), wake_draw)
+                            {
+                                wait.as_mut().reset(now + after);
+                                info!(
+                                    saved_ms = left.saturating_sub(after).as_millis() as u64,
+                                    "signaling: a socket of this daemon reached the server, so the reconnect wait is cut short (FR-22 P6)"
+                                );
+                            }
                         },
                         _ = shutdown.changed() => {
                             if *shutdown.borrow() {
@@ -2246,20 +2394,21 @@ async fn connect_once(
                     }
                     return Err(ConnectError::AuthRejected);
                 }
-                return Err(ConnectError::Transient(
-                    anyhow::Error::new(e).context("ws connect"),
-                ));
+                // FR-22 P6 — marked where no HTTP answer came; the text is
+                // today's either way.
+                return Err(ConnectError::Transient(dial_failed(e)));
             }
             Err(_elapsed) => {
-                return Err(ConnectError::Transient(anyhow::anyhow!(
-                    "ws connect timed out after {}s",
-                    WS_CONNECT_TIMEOUT.as_secs()
-                )));
+                return Err(ConnectError::Transient(dial_timed_out()));
             }
         };
         debug!(status = ?response.status(), "ws upgrade complete");
         (ws, token)
     };
+    // FR-156 P2b1b — the address this control socket reached, a dialled one
+    // or the hand-over's: netstate looks up the route toward it, and a move
+    // of that route is a move of the control path.
+    crate::ws_connect::note_control_peer(&cfg.ws_url(), &ws);
 
     // rc.58: now that the WS handshake is done, flip the watchdog's
     // `signaling` pump on for the lifetime of this connection. The
@@ -3493,8 +3642,9 @@ async fn connect_once(
             Some(sid) = carrier_ready_rx.recv() => {
                 let _stage = watchdog::enter(ctx.pump, "carrier_ready");
                 // FR-102 P9d — the carrier observation for a LIVE session just
-                // landed (`session_carrier::observe` set the OnceLock and
-                // signalled). Send ONE `rc:session.stats` for it NOW, by the
+                // landed (`session_carrier::observe` recorded it and
+                // signalled; FR-148 AC33: or the viewer's report reconciled
+                // it). Send ONE `rc:session.stats` for it NOW, by the
                 // SAME road the 30 s tick uses: this loop's `peers` to find
                 // the peer, and the peer's OWN sender (the FR-43 seam) to
                 // carry the sample — this loop's `outbound_tx`, which the arm
@@ -6250,14 +6400,14 @@ async fn handle_server_msg(
             if !matches!(reason, AgentCloseReason::ReplacedByNewerConnection) {
                 setups.clear();
             }
-            return match reason {
-                AgentCloseReason::AgentDeleted | AgentCloseReason::PolicyRejected => {
-                    Err(ConnectError::FatalGoodbye { reason, message })
-                }
-                AgentCloseReason::ReplacedByNewerConnection => {
-                    Err(ConnectError::ReplacedByNewer { message })
-                }
-            };
+            // #4774 — then the socket ends with a close frame before the loop
+            // leaves, as at a shutdown or a sleep, within `WS_SEND_TIMEOUT`.
+            // The error says what comes next, whatever the close did: a
+            // removed or refused device stops (exit 7 on the primary), and a
+            // connection a newer one replaced backs off. Before, the loop left
+            // without one, and the pod read the socket's end as a failed read
+            // (`cause=error kind=eof`).
+            return Err(end_on_goodbye(ws, reason, message).await);
         }
 
         // Controller-oriented messages shouldn't reach us.
@@ -6753,7 +6903,7 @@ async fn handle_server_msg(
         // actual check/download/install runs there (same gates as the
         // periodic path: 5-min install-storm cooldown; the live-work gate
         // is bypassed with a warn naming it: the operator asked NOW).
-        ServerMsg::UpdateNow { pin } => {
+        ServerMsg::UpdateNow { pin, .. } => {
             // Multi-org P1: the self-updater is machine-wide, so only the
             // PRIMARY enrollment may drive it — a secondary org's admin
             // must not force-update a binary shared with every other org.
@@ -9610,6 +9760,31 @@ pub(crate) fn exec_refusal(decision: crate::consent::Decision, shown: Shown) -> 
     }
 }
 
+/// #4774 — how a connection that the server's `rc:goodbye` ended leaves, once
+/// the goodbye arm (`handle_server_msg`) has ended its peers: the socket ends
+/// with a close frame, as at a shutdown or a sleep, and the loop gets the error
+/// that says what comes next. `AgentDeleted` and `PolicyRejected` end the loop
+/// for good: the primary org's `run` writes the sentinel and exits 7, and a
+/// secondary org's loop ends alone. A connection that a newer one replaced
+/// (`ReplacedByNewerConnection`) backs off and dials again.
+///
+/// The close goes through [`send_frame`], so a link that takes no write holds
+/// it for [`WS_SEND_TIMEOUT`] at most. A close that fails or runs out changes
+/// nothing else: the error is the same. Before #4774 the loop left without
+/// one, the socket was dropped with the connection, and the pod read its end
+/// as a failed read (`cause=error kind=eof`).
+///
+/// At the end of the file's code, so no anchor above moves.
+async fn end_on_goodbye(ws: &mut Ws, reason: AgentCloseReason, message: String) -> ConnectError {
+    let _ = send_frame(ws, Message::Close(None)).await;
+    match reason {
+        AgentCloseReason::AgentDeleted | AgentCloseReason::PolicyRejected => {
+            ConnectError::FatalGoodbye { reason, message }
+        }
+        AgentCloseReason::ReplacedByNewerConnection => ConnectError::ReplacedByNewer { message },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9810,7 +9985,7 @@ mod tests {
             (
                 "a goodbye that removes the device",
                 "peers.end_connection(ConnExit::Goodbye).await;",
-                "returnmatchreason{",
+                "returnErr(end_on_goodbye(ws,reason,message).await);",
             ),
         ];
         for (exit, teardown, until) in clears {
@@ -9957,6 +10132,173 @@ mod tests {
             ladder_after_drop(climbed, false, LADDER_PROVEN_AFTER + Duration::from_secs(1)),
             climbed,
             "an attempt that never sent its hello keeps climbing, however long it hung"
+        );
+    }
+
+    /// FR-22 P6 — the wait once a socket of this daemon reached the server:
+    /// the draw, or what is left of the 10 s spacing since the failed attempt
+    /// began, and only when that ends before the ladder's own dial.
+    #[test]
+    fn a_path_wake_brings_a_dial_forward_and_never_back() {
+        let s = Duration::from_secs;
+        let ms = Duration::from_millis;
+        assert_eq!(PATH_WAKE_SPACING, s(10), "the docs and the key say 10 s");
+        assert_eq!(
+            path_wake_after(s(20), s(15), ms(700)),
+            Some(ms(700)),
+            "past the spacing, the draw alone"
+        );
+        assert_eq!(
+            path_wake_after(s(29), s(3), ms(700)),
+            Some(s(7)),
+            "3 s into the attempt, the spacing's 7 s bind"
+        );
+        assert_eq!(
+            path_wake_after(s(29), ms(9_800), ms(700)),
+            Some(ms(700)),
+            "a draw longer than what is left of the spacing"
+        );
+        assert_eq!(
+            path_wake_after(ms(700), s(15), ms(700)),
+            None,
+            "a draw equal to the time left brings nothing forward"
+        );
+        assert_eq!(
+            path_wake_after(s(7), s(3), ms(700)),
+            None,
+            "nor does a spacing equal to the time left"
+        );
+        assert_eq!(
+            path_wake_after(Duration::ZERO, s(15), ms(700)),
+            None,
+            "with no time left the ladder's dial is due"
+        );
+    }
+
+    /// FR-22 P6 — only a dial that got no HTTP answer is marked: the path
+    /// failed, not the front. An answer of any status and any other protocol
+    /// error are the front speaking.
+    #[test]
+    fn only_a_dial_with_no_http_answer_is_marked() {
+        use std::io::ErrorKind;
+        use tokio_tungstenite::tungstenite::{self, error::ProtocolError};
+        let marked = |e: anyhow::Error| e.downcast_ref::<NoHttpAnswer>().is_some();
+        for kind in [
+            ErrorKind::HostUnreachable,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::TimedOut,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset,
+        ] {
+            let e = tungstenite::Error::Io(std::io::Error::from(kind));
+            assert!(got_no_http_answer(&e), "{kind:?}");
+            assert!(marked(dial_failed(e)), "{kind:?}");
+        }
+        let unfinished = tungstenite::Error::Protocol(ProtocolError::HandshakeIncomplete);
+        assert!(got_no_http_answer(&unfinished));
+        assert!(
+            marked(dial_failed(unfinished)),
+            "the stream ended unanswered"
+        );
+        assert!(marked(dial_timed_out()), "the dial's own timeout");
+
+        let answered = |status: u16| {
+            tungstenite::Error::Http(Box::new(
+                tungstenite::http::Response::builder()
+                    .status(status)
+                    .body(None)
+                    .unwrap(),
+            ))
+        };
+        for status in [401, 502, 503] {
+            assert!(!got_no_http_answer(&answered(status)), "{status}");
+            assert!(!marked(dial_failed(answered(status))), "{status}");
+        }
+        for other in [
+            ProtocolError::SecWebSocketAcceptKeyMismatch,
+            ProtocolError::WrongHttpVersion,
+            ProtocolError::MissingUpgradeWebSocketHeader,
+            ProtocolError::ResetWithoutClosingHandshake,
+        ] {
+            let e = tungstenite::Error::Protocol(other);
+            assert!(!got_no_http_answer(&e), "{e}");
+            assert!(!marked(dial_failed(e)));
+        }
+    }
+
+    /// FR-22 P6 — the mark changes no line: a marked dial's error reads as the
+    /// same dial's error read before it, in the error and in its `cause`, and
+    /// FR-28's 502 check still finds the dial's own error under it.
+    #[test]
+    fn a_marked_dial_error_reads_as_it_always_did() {
+        use tokio_tungstenite::tungstenite::{self, error::ProtocolError};
+        let io =
+            || tungstenite::Error::Io(std::io::Error::from(std::io::ErrorKind::HostUnreachable));
+        let unfinished = || tungstenite::Error::Protocol(ProtocolError::HandshakeIncomplete);
+        for (marked, before) in [
+            (
+                dial_failed(io()),
+                anyhow::Error::new(io()).context("ws connect"),
+            ),
+            (
+                dial_failed(unfinished()),
+                anyhow::Error::new(unfinished()).context("ws connect"),
+            ),
+            (
+                dial_timed_out(),
+                anyhow::anyhow!(
+                    "ws connect timed out after {}s",
+                    WS_CONNECT_TIMEOUT.as_secs()
+                ),
+            ),
+        ] {
+            assert!(marked.downcast_ref::<NoHttpAnswer>().is_some());
+            assert_eq!(marked.to_string(), before.to_string());
+            assert_eq!(format!("{marked:#}"), format!("{before:#}"));
+            assert_eq!(error_chain(marked.as_ref()), error_chain(before.as_ref()));
+        }
+        assert_eq!(dial_failed(io()).to_string(), "ws connect");
+        assert_eq!(
+            dial_timed_out().to_string(),
+            "ws connect timed out after 30s"
+        );
+        assert!(matches!(
+            dial_failed(io()).downcast_ref::<tungstenite::Error>(),
+            Some(tungstenite::Error::Io(_))
+        ));
+    }
+
+    /// FR-22 P6 — the arm hears an upgrade, and once the counter's sender is
+    /// gone it turns itself off for good instead of answering at once forever.
+    /// With the switch off it has nothing to hear.
+    #[tokio::test]
+    async fn the_path_wake_hears_an_upgrade_and_turns_off_without_its_sender() {
+        let quiet = Duration::from_millis(100);
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        let mut ear = Some(rx);
+        tx.send_modify(|n| *n += 1);
+        tokio::time::timeout(Duration::from_secs(5), next_upgrade(&mut ear))
+            .await
+            .expect("an upgrade wakes it");
+        assert!(
+            tokio::time::timeout(quiet, next_upgrade(&mut ear))
+                .await
+                .is_err(),
+            "the same upgrade does not wake it twice"
+        );
+        drop(tx);
+        assert!(
+            tokio::time::timeout(quiet, next_upgrade(&mut ear))
+                .await
+                .is_err(),
+            "a sender gone is no wake"
+        );
+        assert!(ear.is_none(), "the arm turned itself off");
+        let mut off: Option<tokio::sync::watch::Receiver<u64>> = None;
+        assert!(
+            tokio::time::timeout(quiet, next_upgrade(&mut off))
+                .await
+                .is_err()
         );
     }
 
@@ -10125,6 +10467,53 @@ mod tests {
             second.is_err(),
             "exactly one sample, nothing else: {second:?}"
         );
+    }
+
+    /// FR-148 AC33 — the sample carries the reconciled code. A session
+    /// recorded `direct` on a peer-reflexive remote carries `direct` until
+    /// the viewer reports its relay, and `turn` from then on, through the
+    /// helper both the 30 s tick and the early send call.
+    #[tokio::test]
+    async fn session_stats_carry_the_reconciled_code() {
+        use crate::session_carrier::{CandidateKind, PairView, RemoteRelay, SessionCarrier};
+        let sid = bson::oid::ObjectId::new();
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(8);
+        let peer = peer_with_sender(sid, tx).await;
+        let pair = PairView {
+            local_kind: CandidateKind::Host,
+            remote_kind: CandidateKind::Prflx,
+            local_addr: "192.168.1.9".into(),
+            remote_addr: "203.0.113.7".into(),
+            remote_relay: RemoteRelay::NotShown,
+        };
+        peer.carrier_for_test().record(
+            SessionCarrier::Direct,
+            Some(&pair),
+            false,
+            std::time::Instant::now(),
+        );
+        let before = send_one_session_stats(sid, &peer, "ac33-test").await;
+        let first = rx.try_recv();
+        let changed = peer
+            .carrier_for_test()
+            .note(sid, Some(crate::media_deadline::ViewerRelay::Tls));
+        let after = send_one_session_stats(sid, &peer, "ac33-test").await;
+        let second = rx.try_recv();
+        // A WebRTC peer frees nothing on drop: close it before any assertion
+        // can panic.
+        peer.close().await;
+
+        assert!(
+            before && after,
+            "both samples are queued on the peer's sender"
+        );
+        assert!(changed, "the viewer's report reconciled the record");
+        let code = |m: Result<ClientMsg, mpsc::error::TryRecvError>| match m {
+            Ok(ClientMsg::SessionStats { carrier, .. }) => carrier,
+            other => panic!("not a session stats sample: {other:?}"),
+        };
+        assert_eq!(code(first).as_deref(), Some("direct"), "the record");
+        assert_eq!(code(second).as_deref(), Some("turn"), "reconciled");
     }
 
     /// FR-102 P9d — `try_send`, never an await: a sender whose queue is full
@@ -12841,7 +13230,7 @@ mod tests {
                 (
                     "a goodbye",
                     "peers.end_connection(ConnExit::Goodbye).await;",
-                    "returnmatchreason{",
+                    "returnErr(end_on_goodbye(ws,reason,message).await);",
                 ),
                 (
                     "a key rotation",
@@ -15348,5 +15737,171 @@ mod one_row_write_tests {
             0,
             "let go"
         );
+    }
+}
+
+/// #4774 — a connection that the server's `rc:goodbye` ended closes its socket
+/// with a close frame before the loop leaves, whatever the reason, and the loop
+/// leaves with the error it always did.
+#[cfg(test)]
+mod goodbye_close_tests {
+    use super::{
+        AgentCloseReason, ConnectError, Duration, Message, WS_SEND_TIMEOUT, Ws, end_on_goodbye,
+    };
+    use futures::StreamExt;
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    /// Every reason a goodbye carries.
+    const REASONS: [AgentCloseReason; 3] = [
+        AgentCloseReason::AgentDeleted,
+        AgentCloseReason::PolicyRejected,
+        AgentCloseReason::ReplacedByNewerConnection,
+    ];
+
+    /// The goodbye's text, as the server sent it.
+    const WORDS: &str = "the server's words";
+
+    /// A connected pair on loopback: the daemon's end, then the far end.
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (near, far) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        (near.unwrap(), far.unwrap().0)
+    }
+
+    /// The daemon's control socket over `near`.
+    async fn control(near: TcpStream) -> Ws {
+        WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(near), Role::Client, None).await
+    }
+
+    /// Writes to `near` until the kernel takes no more, for good: a write
+    /// right after 250 ms of quiet takes nothing. The far end never reads, so
+    /// both buffers fill and its window closes. What was still in flight is
+    /// acked in the quiet, and the room an ack freed is taken by the next
+    /// write; a socket can free room too small to say it is writable. A set
+    /// send buffer is not autotuned, so it stays where it was set. The writes
+    /// are the socket's own, each a system call: a `try_write` after a
+    /// refusal is refused by tokio without one.
+    async fn fill(near: &TcpStream) {
+        let sock = socket2::SockRef::from(near);
+        sock.set_send_buffer_size(64 * 1024).unwrap();
+        let chunk = vec![0u8; 64 * 1024];
+        let mut sent = 0usize;
+        loop {
+            let before = sent;
+            loop {
+                match sock.send(&chunk) {
+                    Ok(n) => sent += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("write failed after {sent} bytes: {e}"),
+                }
+                assert!(sent < 1 << 30, "the socket never filled");
+            }
+            if sent == before && sent > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Whether the loop left with the error a goodbye of `reason` always gave.
+    fn left_as_before(reason: AgentCloseReason, ended: &ConnectError) -> bool {
+        match reason {
+            AgentCloseReason::AgentDeleted | AgentCloseReason::PolicyRejected => matches!(
+                ended,
+                ConnectError::FatalGoodbye { reason: said, message }
+                    if *said == reason && message == WORDS
+            ),
+            AgentCloseReason::ReplacedByNewerConnection => {
+                matches!(ended, ConnectError::ReplacedByNewer { message } if message == WORDS)
+            }
+        }
+    }
+
+    /// Whatever the reason, the far end reads a close frame and then the
+    /// socket's end, and the loop leaves with the error it always did. Before
+    /// #4774 the far end read the end alone, which a pod logs as `kind=eof`.
+    #[tokio::test]
+    async fn a_goodbye_closes_the_socket_with_a_close_frame_for_every_reason() {
+        for reason in REASONS {
+            let (near, far) = tcp_pair().await;
+            let mut far = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+            let mut ws = control(near).await;
+            let ended = end_on_goodbye(&mut ws, reason, WORDS.to_string()).await;
+            // The loop's return drops the socket.
+            drop(ws);
+            let heard = tokio::time::timeout(Duration::from_secs(10), far.next())
+                .await
+                .unwrap_or_else(|_| panic!("{reason:?}: the far end heard nothing"));
+            assert!(
+                matches!(heard, Some(Ok(Message::Close(None)))),
+                "{reason:?}: the far end read {heard:?}, not a close frame"
+            );
+            assert!(left_as_before(reason, &ended), "{reason:?}: {ended:?}");
+        }
+    }
+
+    /// A link that takes no write holds a goodbye's end for `WS_SEND_TIMEOUT`
+    /// at most, as it holds a shutdown's, and the loop leaves with the same
+    /// error. The far end never reads, so the buffers are full before the
+    /// goodbye and the close cannot go out.
+    #[tokio::test]
+    async fn a_goodbye_on_a_socket_that_takes_no_write_ends_within_the_send_bound() {
+        for reason in REASONS {
+            let (near, far) = tcp_pair().await;
+            fill(&near).await;
+            let mut ws = control(near).await;
+            // The clock moves only while the send waits, so what it reads
+            // is the send's hold, to the bound.
+            tokio::time::pause();
+            let start = tokio::time::Instant::now();
+            let ended = end_on_goodbye(&mut ws, reason, WORDS.to_string()).await;
+            let held = start.elapsed();
+            tokio::time::resume();
+            assert!(
+                held >= WS_SEND_TIMEOUT,
+                "{reason:?}: the end took {held:?}, so no close waited on the full socket"
+            );
+            assert!(
+                held < WS_SEND_TIMEOUT + Duration::from_secs(1),
+                "{reason:?}: held for {held:?}, past the bound"
+            );
+            assert!(left_as_before(reason, &ended), "{reason:?}: {ended:?}");
+            drop(far);
+        }
+    }
+
+    /// The goodbye arm (`handle_server_msg`) ends the session peers, the
+    /// tunnel peers and, for a removal, the setups, in the order it always
+    /// did, and then leaves through `end_on_goodbye`.
+    #[test]
+    fn the_goodbye_arm_ends_its_peers_then_leaves_through_end_on_goodbye() {
+        let code: String = include_str!("signaling.rs")
+            .split("\nmod tests {")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        let start = "ServerMsg::Goodbye{reason,message}=>{";
+        assert_eq!(code.matches(start).count(), 1, "one goodbye arm");
+        let (_, arm) = code.split_once(start).unwrap();
+        let (arm, _) = arm
+            .split_once("returnErr(end_on_goodbye(ws,reason,message).await);")
+            .expect("the arm leaves through end_on_goodbye");
+        let mut at = 0;
+        for step in [
+            "peers.end_connection(ConnExit::Goodbye).await;",
+            "close_all_tunnel_peers(tunnel_peers,ConnExit::Goodbye).await;",
+            "kept_quic_peers.end_all(tunnel_quic_peers,ConnExit::Goodbye);",
+            "close_all_tunnel_quic_peers(tunnel_quic_peers).await;",
+            "if!matches!(reason,AgentCloseReason::ReplacedByNewerConnection){setups.clear();}",
+        ] {
+            let found = arm[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("{step} is not after the step before it"));
+            at += found + step.len();
+        }
     }
 }

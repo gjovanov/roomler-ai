@@ -1172,12 +1172,12 @@ pub struct RcSettings {
     /// no level is read as `off`. Env: `ROOMLER__RC__CONTROL_WS_HANDOVER`.
     #[serde(default = "default_control_ws_handover")]
     pub control_ws_handover: String,
-    /// #4649 — a test's send deadline for a tunnel client's socket: how long
-    /// one write to it may take before the socket ends as a lost link. `None`
-    /// everywhere else: a deployment runs the network module's own 30 s
-    /// (`TUNNEL_SEND_DEADLINE`, `crates/modules/network/src/tunnel.rs`), and,
-    /// as for `tunnel_ping_every`, `serde(skip)` keeps this out of the
-    /// environment and every config file. The integration tests set it short.
+    /// #4649 — a test's base send deadline for a tunnel client's socket: one
+    /// write to it may take this long plus its bytes' time at the floor rate
+    /// (#4680) before the socket ends as a lost link. `None` everywhere else:
+    /// a deployment runs the network module's 30 s (`TUNNEL_SEND_DEADLINE`, in
+    /// `crates/modules/network/src/tunnel.rs`), and `serde(skip)` keeps this out
+    /// of the environment and every config file. The tests set the base short.
     #[serde(skip)]
     pub tunnel_send_deadline: Option<std::time::Duration>,
     /// #4600 — a test's period for the server's Ping on a user socket (`/ws`
@@ -1230,6 +1230,25 @@ pub struct RcSettings {
     /// live rows. Env: `ROOMLER__RC__ROW_LIVENESS_CHECK`.
     #[serde(default = "default_true")]
     pub row_liveness_check: bool,
+    /// FR-156 P2a — an operator's update push carries a deadline: the device
+    /// may wait that long for its live work to end before it installs (900 s
+    /// unless the push names one, at most 7 h), and the dashboard offers the
+    /// choice. Default **true**. `false` is the kill switch: every push goes
+    /// out with `deadline_secs: 0`, so a device that waits installs at once
+    /// over work a restart would cut (it still waits out a network move), and
+    /// the dashboard offers no deadline (`/api/capabilities`
+    /// `features.update_wait`). Env: `ROOMLER__RC__UPDATE_WAIT`.
+    #[serde(default = "default_true")]
+    pub update_wait: bool,
+    /// #4600 — a test's period for the server's keepalive Ping on a DERP
+    /// socket (`/derp`), which then ends after three periods with no frame
+    /// from the node. `None` everywhere else: a deployment runs the network
+    /// module's own 30 s, so 90 s (`DERP_KEEPALIVE`,
+    /// `crates/modules/network/src/derp.rs`), and, as for
+    /// `tunnel_ping_every`, `serde(skip)` keeps this out of the environment
+    /// and every config file. The integration tests set it short.
+    #[serde(skip)]
+    pub derp_ping_every: Option<std::time::Duration>,
 }
 
 fn default_agent_token_ttl_secs() -> u64 {
@@ -1278,6 +1297,8 @@ impl Default for RcSettings {
             registration_row_check_pause: None,
             token_exp_stamp_pause: None,
             row_liveness_check: true,
+            update_wait: true,
+            derp_ping_every: None,
         }
     }
 }
@@ -1970,6 +1991,7 @@ impl Settings {
             .set_default("rc.tunnel_instance_id", true)?
             .set_default("rc.control_ws_handover", "shadow")?
             .set_default("rc.row_liveness_check", true)?
+            .set_default("rc.update_wait", true)?
             .set_default("s3.enabled", false)?
             .set_default("s3.endpoint", "http://localhost:9000")?
             .set_default("s3.access_key", "minioadmin")?
@@ -2492,6 +2514,22 @@ mod tunnel_resume_tests {
         assert_eq!(RcSettings::default().tunnel_resume_secs, 0);
         assert!(
             include_str!("settings.rs").contains(".set_default(\"rc.tunnel_resume_secs\", 0)"),
+            "the loader names the default too"
+        );
+    }
+}
+
+#[cfg(test)]
+mod update_wait_tests {
+    use super::RcSettings;
+
+    /// FR-156 P2a: a push carries its deadline unless a deployment turns the
+    /// switch off, and the loader names the default too.
+    #[test]
+    fn the_push_deadline_is_on_by_default() {
+        assert!(RcSettings::default().update_wait);
+        assert!(
+            include_str!("settings.rs").contains(".set_default(\"rc.update_wait\", true)"),
             "the loader names the default too"
         );
     }

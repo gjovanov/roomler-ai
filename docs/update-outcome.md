@@ -268,7 +268,7 @@ $ roomler status
   the sentence per word, `last_install_line`, `:2987`).
 - **The startup log**: one line, always prefixed `last install:`, right after
   `agent starting` (`post_install::log_at_startup`, `post_install.rs:2233`,
-  called from `run_cmd`, `agents/roomlerd/src/app.rs:4517`). `journalctl -u
+  called from `run_cmd`, `agents/roomlerd/src/app.rs:4527`). `journalctl -u
   roomlerd -g "last install"`, `roomler logs --grep "last install"`, or the
   dashboard's log viewer, since WARN lines ride the centralized upload. The
   level is `startup_level`'s (`post_install.rs:2217`): the two quiet states and a watcher
@@ -360,7 +360,7 @@ sequenceDiagram
     Note over UI: a marker beside presence, never instead of it
 ```
 
-**`last_install`** (`LastInstallWord`, `crates/remote_control/src/models.rs:2167`;
+**`last_install`** (`LastInstallWord`, `crates/remote_control/src/models.rs:2197`;
 the field, `:483`):
 
 | Field | What it says | From |
@@ -371,7 +371,7 @@ the field, `:483`):
 | `new_binary_version` | what the new binary answered, its last word (`0.4.240`) | the record's version probe |
 | `started_unix`, `finished_unix` | unix seconds | the record |
 
-**`crash_health`** (`CrashHealth`, `crates/remote_control/src/models.rs:2237`; the field, `:493`): `crashes`
+**`crash_health`** (`CrashHealth`, `crates/remote_control/src/models.rs:2267`; the field, `:493`): `crashes`
 inside the window (0 once the last crash is older), `window_secs` (600),
 `last_crash_unix` while there are crashes in the window, `accused_version` with
 `rollback_failed`, `last_known_good`. Its `state`, the first that holds
@@ -401,31 +401,31 @@ can name a person.
 - ⚠️ **The signalling loop never reads a record** (#3439's rule). The
   refresher is a thread of its own (`health_words::start`,
   `health_words.rs:95`, started by `run_cmd` once enrolled,
-  `agents/roomlerd/src/app.rs:5456`), and the hello and the heartbeat read only
-  its cache (`Announced::now`, `agents/roomlerd/src/signaling.rs:8650`).
+  `agents/roomlerd/src/app.rs:5466`), and the hello and the heartbeat read only
+  its cache (`Announced::now`, `agents/roomlerd/src/signaling.rs:8800`).
   `start` waits up to 2 s for the first read (`FIRST_READ_WAIT`,
   `health_words.rs:43`), before the loop connects; a hello sent before it
   landed carries neither word, and the first beat after it re-announces.
 - ⚠️ **Stamped in `stub_caps`, as P7's `update_mode` is**
-  (`signaling.rs:8819`, `:8820`). A heartbeat that re-announces replaces the
+  (`signaling.rs:8969`, `:8970`). A heartbeat that re-announces replaces the
   stored caps whole (`AgentDao::update_capabilities`,
   `crates/services/src/dao/agent.rs:607`), so a word stamped in the hello alone
   would be erased at the first re-announce. The same beat gives §3's Windows
   case its re-announce: it compares what it read with what it last announced,
-  `Announced` whole (`if now == last.0`, `signaling.rs:8785`), so the
+  `Announced` whole (`if now == last.0`, `signaling.rs:8935`), so the
   `InProgress` of the first hello after an update is replaced on the first beat
   after the verdict lands: within the refresher's 30 s, or at once, since the
-  settle asks for a read (`refresh_soon`, `app.rs:5991`).
+  settle asks for a read (`refresh_soon`, `app.rs:6001`).
 - ⚠️ **`rolled_back` compares like for like.** `last_known_good_version` is
   written only by the clean-run promotion (`record_clean_run_at`,
-  `crates/agent-core/src/config.rs:2709`), from the running daemon's own
+  `crates/agent-core/src/config.rs:2715`), from the running daemon's own
   `CARGO_PKG_VERSION`, so the raw stored string, trimmed, is compared with the
   running version: never a parsed version, never the shown form. The mark
   alone says nothing, because it is saved before the rollback runs and a
   daemon still on the accused build holds it too
   (`rolled_back_needs_the_last_known_good_running_not_the_mark_alone`). Five
   minutes into a clean run the promotion resets the count and the mark, and
-  asks for a read (`app.rs:5980`), and the word goes back to `ok`.
+  asks for a read (`app.rs:5990`), and the word goes back to `ok`.
 - **Host-wide.** One daemon, one updater, one ladder: every org's connection
   of a multi-org device announces the same two words.
 - **The devices page** (`docs/ui.md`, the "needs a person" chips): the install
@@ -439,7 +439,7 @@ can name a person.
   heartbeat store the parsed caps (`update_hello`,
   `crates/services/src/dao/agent.rs:628`), and the
   device list serves them as stored (`caps_as_served`,
-  `crates/modules/fleet/src/agent.rs:2966`, which takes out `gui_worker`
+  `crates/modules/fleet/src/agent.rs:3064`, which takes out `gui_worker`
   alone). A word only reaches a row because `AgentCaps` declares it: the parse
   drops a key the struct does not know
   (`the_caps_keep_the_install_verdict_and_the_crash_health`).

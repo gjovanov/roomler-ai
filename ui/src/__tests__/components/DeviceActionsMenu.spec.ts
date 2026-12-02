@@ -117,7 +117,7 @@ describe('DeviceActionsMenu', () => {
   it('offers an agent every action, Edit name & tags included', async () => {
     const items = await openMenu({ row: row(), agent: { id: 'a' } as Agent, node, networkMounted: true })
     expect(titles(items)).toEqual([
-      'Update now',
+      'Update…',
       'Rotate overlay key…',
       'Crash reports',
       'Daemon logs',
@@ -164,13 +164,13 @@ describe('DeviceActionsMenu', () => {
     expect(titles(items)).toContain('Device console')
   })
 
-  it('says why Update now will not take, and greys it', async () => {
+  it('says why Update… will not take, and greys it', async () => {
     const items = await openMenu({
       row: row(),
       agent: { id: 'a' } as Agent,
       updateBlocked: 'auto-update is off on the device',
     })
-    const update = items.find((i) => i.textContent?.includes('Update now'))!
+    const update = items.find((i) => i.textContent?.includes('Update…'))!
     expect(update.textContent).toContain('auto-update is off on the device')
     expect(update.className).toContain('v-list-item--disabled')
   })

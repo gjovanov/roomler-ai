@@ -767,6 +767,73 @@ its log lines are in
 the design and its argument in
 [FR-155](fr/FR-155-one-row-new-credentials.md#every-regional-relay-holds-a-and-b-for-the-devices-generation-p1e).
 
+#### A socket that goes silent is ended (#4600)
+
+A node can go without closing its `/derp` socket: a laptop that slept, a NAT that
+dropped its mapping, a network that changed. Until #4600 the central relay kept such a
+socket, and the registration on it, until a write to it failed, which takes as long as
+the TCP stack facing the vanished node goes on retransmitting. Meanwhile the frames
+toward its key went into the dead socket's queue instead of reading as a miss. Now the
+relay ends a socket that has gone silent.
+
+| What | How | Where |
+|---|---|---|
+| The keepalive | a WebSocket Ping every 30 s from the socket's write task, the first at once. Unchanged since #509 | `DERP_KEEPALIVE` (`crates/modules/network/src/derp.rs:98`), the write task (`:816`) |
+| The deadline | the read loop ends a socket that has delivered no frame for 3 periods, 90 s. Any frame resets it before it is matched: data, the node's own Ping, its Pong to the server's, a text frame, a Close. Its clock starts again where the read loop starts, so the server's own reads after the registration frame never count as the node's silence | `DERP_SILENT_PERIODS` (`:107`), `keepalive` (`:111`), `read_frames` (`:967`); the resets at `:843-845` and `:987-989` |
+| The registration | the registration frame is awaited under the same deadline, armed at the upgrade (`:601-602`). A frame that has arrived is read first, then the socket budget's end (FR-162 P3), and the deadline last | `registration_frame` (`:927`), called at `:639` |
+| The end | a lost link. The loop ends as it does at a failed read, and the socket's teardown runs as it always has. One INFO line says why ([real-time.md § DERP](real-time.md#derp)) | `:882`, the teardown `:893-909` |
+
+⚠️ **The end never takes a newer registration of the key.** The teardown removes the
+registry entry only while it is still this socket's (`remove_if(same_channel)`), and
+it releases the directory record only when that removal was its own, through the
+token the record holds (`on_derp_teardown`, a compare-and-delete). So a node that
+dialed again before its old socket went silent keeps its new registration on this pod,
+and on another pod the record the new registration wrote stays.
+
+⚠️ **The deadline never waits on a write.** The write task owns the socket's sink, so
+a write stuck on a node that stopped reading holds only that task, and the read loop
+takes no lock. A write that fails ends the task, and with it the loop, as before.
+
+The clients, and why these numbers. Only one client dials `/derp`: the daemon, for the
+central relay and the regional ones alike. The tunnel CLI's `quic-derp-v1` rides the
+daemon's socket (`crates/tunnel-core/src/driver.rs:1710`) and dials none of its own.
+
+| Daemon | What it sends on an idle link | Where |
+|---|---|---|
+| since agent-v0.3.0-rc.203, the first that dials `/derp` | its registration frame at once, then a Pong to each of the server's Pings: it reads its socket for the socket's whole life | `agents/roomlerd/src/derp.rs:438-449`, `:578-581` |
+| since agent-v0.3.0-rc.293 | a Ping of its own every 25 s too, and it dials again after 80 s with no inbound frame | `DERP_KEEPALIVE`, `DERP_RX_DEADLINE` (`agents/roomlerd/src/derp.rs:56`, `:61`) |
+
+30 s is the server's Ping, kept as it is: ten periods inside the 300 s idle timeout of
+the proxy in front of the pods. 3 periods is the deadline the tunnel client's socket
+runs since #4571 ([tunnels.md](tunnels.md#a-socket-that-goes-silent-is-ended-4571)).
+The slowest healthy node, agent-v0.3.0-rc.203 to rc.292, sends a frame only in answer
+to the server's Ping: one every 30 s, three in each deadline, so a late or a lost one
+never ends it. A node since rc.293 sends one every 25 s on its own as well, and gives a
+dead link up on its side after 80 s, before the server's 90 s. The integration tests
+run the keepalive at 1 s through `rc.derp_ping_every`, a `serde(skip)` field
+(`crates/config/src/settings.rs:1251`): no environment variable or file can set it, so
+a deployment always runs 30 s and 90 s.
+
+**The regional relays.** `crates/derp-relay` runs the same keepalive and the same
+deadline on a PoP's `/derp` socket, with the same numbers, in its own code:
+
+| What | How | Where |
+|---|---|---|
+| The keepalive | a Ping every 30 s from the socket's write task, the first one period in | `DERP_KEEPALIVE` (`crates/derp-relay/src/main.rs:1283`), the write task (`:1388-1405`), its Ping (`:1398`) |
+| The deadline | 3 periods, 90 s, armed at the upgrade. Any frame resets it before it is matched, the registration frame's included | `DERP_SILENT_PERIODS` (`:1290`), `keepalive` (`:1297`), armed at `:1318-1320`; the resets at `:1339-1341` and `:1424-1426` |
+| The registration | awaited under the deadline: a frame that has arrived is read first, the deadline last. A socket with no frame by then is dropped with nothing written to it | `:1327-1337` |
+| The read loop | the write task's end and a generation floor's end (FR-155 P1e) are heard first, then the frames, and the deadline last. Its end is a lost link, and the teardown that was there runs: the registry entry goes only while it is still this socket's (`remove_if(same_channel)`), so a newer registration of the key stays, and the socket leaves the list of connections the floors read | `:1407-1453`, the teardown `:1455-1462` |
+
+Its first Ping goes one period in, not at once: a daemon dials a regional relay only
+since agent-v0.3.0-rc.302 (`spawn_regional`, `agents/roomlerd/src/derp.rs:342`), so
+every node there pings every 25 s on its own and answers each Ping, about six frames
+in each deadline. The relay's tests run the keepalive at 1 s through
+`RelayState::ping_every` (`crates/derp-relay/src/main.rs:886`), which only a test sets: `main` builds its state
+with `RelayState::new`, which sets 30 s, and no environment variable or file can set
+it, so a PoP always runs 30 s and 90 s. Each end writes one INFO line
+([real-time.md § DERP](real-time.md#derp)), and a PoP takes the change on its own roll
+([scripts/relay-pop/README.md](../scripts/relay-pop/README.md#a-socket-that-goes-silent-4600)).
+
 ### Client side
 
 ```mermaid
@@ -928,10 +995,10 @@ receiving node's line tells `backpressure` and `unrouted`.
 |---|---|---|---|
 | sending node, `DerpConn::send_to` (`crates/tunnel-core/src/transport/derp.rs:307`) | the shared outbound queue already holds 512 frames (`OUTBOUND_QUEUE`, `:55`) | `dropped_full` (`:308`), one count for every conn of the mux | the drop line |
 | sending node, the WS writer (`agents/roomlerd/src/derp.rs:550`) | the frame waited past the age bound (above) | `dropped_stale` (`DerpMux::note_stale_drop`, `crates/tunnel-core/src/transport/derp.rs:456`) | the drop line |
-| relay, both: central `forward_frame` (`crates/modules/network/src/derp.rs:899`), regional (`crates/derp-relay/src/main.rs:1513`) | a bulk frame of an org past its plan's monthly relay (FR-115) | `derp_allowance_shaped_total` | INFO, at most one per network and source per 30 s (central) or per network per 10 s (regional) |
-| central relay only (`crates/modules/network/src/derp.rs:882`, `:917`) | the overlay ACL denies the pair; a tunnel-leg frame over its rate | the ACL drop is not counted; `derp_tunnel_shaped_total` | INFO `derp: dropped a frame the overlay ACL denies`; the shaper's INFO at most one per network and source per 30 s |
-| relay, both: central (`crates/modules/network/src/derp.rs:933`), regional (`crates/derp-relay/src/main.rs:1524`) | no registration for (network, dst) here: the peer is offline, or registered on another pod or relay | `derp_miss_total` | INFO, at most one per network and destination per 30 s; on the central relay also its census line each minute (`crates/modules/network/src/derp.rs:290`) |
-| relay, both: central (`crates/modules/network/src/derp.rs:957`), regional (`crates/derp-relay/src/main.rs:1547`) | the destination's send queue refused it: full (a slow or half-open consumer), or closed by a socket on its way out | `derp_full_total` | WARN, at most one per network and destination per 30 s; the central relay's census line |
+| relay, both: central `forward_frame` (`crates/modules/network/src/derp.rs:1048`), regional (`crates/derp-relay/src/main.rs:1600`) | a bulk frame of an org past its plan's monthly relay (FR-115) | `derp_allowance_shaped_total` | INFO, at most one per network and source per 30 s (central) or per network per 10 s (regional) |
+| central relay only (`crates/modules/network/src/derp.rs:1031`, `:1066`) | the overlay ACL denies the pair; a tunnel-leg frame over its rate | the ACL drop is not counted; `derp_tunnel_shaped_total` | INFO `derp: dropped a frame the overlay ACL denies`; the shaper's INFO at most one per network and source per 30 s |
+| relay, both: central (`crates/modules/network/src/derp.rs:1082`), regional (`crates/derp-relay/src/main.rs:1611`) | no registration for (network, dst) here: the peer is offline, or registered on another pod or relay | `derp_miss_total` | INFO, at most one per network and destination per 30 s; on the central relay also its census line each minute (`crates/modules/network/src/derp.rs:312`) |
+| relay, both: central (`crates/modules/network/src/derp.rs:1106`), regional (`crates/derp-relay/src/main.rs:1634`) | the destination's send queue refused it: full (a slow or half-open consumer), or closed by a socket on its way out | `derp_full_total` | WARN, at most one per network and destination per 30 s; the central relay's census line |
 | receiving node, `DerpMux::deliver` (`crates/tunnel-core/src/transport/derp.rs:622`) | the mux holds no route for the frame's source | `dropped_unrouted` (`:623`), and `DERP_INBOUND_UNROUTED`; the runtime is told to follow that peer onto DERP | the drop line; `NodeStatus.derp_inbound_drops`, which `roomler status` prints |
 | receiving node, `DerpMux::deliver` (`crates/tunnel-core/src/transport/derp.rs:603`, `:611`) | a routed consumer's queue (256 frames, `INBOUND_QUEUE`, `:80`) is full, or closed since a better tier replaced the carrier | `dropped_backpressure` (`:604`, `:617`), and `DERP_INBOUND_BACKPRESSURE` | the drop line; `NodeStatus.derp_inbound_drops` |
 
@@ -976,7 +1043,7 @@ another pod/relay)"* and *"derp: dropped a frame on a full destination queue
 (slow or half-open consumer)"*, each with `network_id`, `src` and `dst` (each
 key as its first 8 hex characters) and the running total. A regional relay writes
 the same two as *"derp-relay: dropped a frame …"*, with `network`, `src`, `dst`
-and its own totals (`ForwardDrops`, `crates/derp-relay/src/main.rs:1417`). It has
+and its own totals (`ForwardDrops`, `crates/derp-relay/src/main.rs:1504`). It has
 no periodic census line, so its totals are on these lines alone
 ([the regional relay's doc](../scripts/relay-pop/README.md#the-drop-lines-fr-148-d52)).
 A drop on a relay is in no node's line: a T3 that no node's count explains
@@ -1132,7 +1199,7 @@ where the same hosts took 3.1 s on the ladder and the same promotes' other hosts
 
 | Lever | What it changes | Switch |
 |---|---|---|
-| Flat redial | On a 502 at the upgrade, the control socket and the central `/derp` socket redial every 0.5 to 1 s instead of waiting out the next step (`agents/roomlerd/src/ws_connect.rs:75`), up to 30 times an outage. Every other failure keeps the ladder. In every agent since 0.4.200. With the pre-pull it had about 1 s a wave left to buy, and it bought most of it: 1.9–2.9 s with it on, against 3.1 s for the same hosts on the ladder (FR-28's AC3, read 2026-11-22) | `ws_flat_redial`, default OFF |
+| Flat redial | On a 502 at the upgrade, the control socket and the central `/derp` socket redial every 0.5 to 1 s instead of waiting out the next step (`agents/roomlerd/src/ws_connect.rs:75`), up to 30 times an outage. Every other failure keeps the ladder (with one aside for the control socket: after a dial with no HTTP answer, the ladder's wait can end once another socket of the daemon has reached the server. That is the path wake, `ws_path_wake`, FR-22 Part 6: [real-time.md](real-time.md#the-path-wake-fr-22-part-6)). The flat redial is in every agent since 0.4.200. With the pre-pull it had about 1 s a wave left to buy, and it bought most of it: 1.9–2.9 s with it on, against 3.1 s for the same hosts on the ladder (FR-28's AC3, read 2026-11-22) | `ws_flat_redial`, default OFF |
 | Pre-pull | With #3320, a promote puts the image on both nodes 30 s before the roll, so a replacement starts without pulling ([deployment.md](deployment.md)). In force since 2026-11-07: a roll takes 25 s instead of 33.9 s (the table above) | The deploy repo's DaemonSet file |
 
 ⚠️ **A server that accepts and drops must still climb** (#2221), or a fleet reconnects to it every second. So only a
@@ -1371,10 +1438,10 @@ match this node`), and an org-relay grant that needs them is refused.
   So the child usually exits before the daemon's run loop has heard the stop,
   and #1867's WARN used to go out on every restart. The daemon now marks its
   stop as the first thing each arm of `run`'s shutdown `select!` does
-  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6055`, `:6091`,
-  `:6103`). After the child exits, the supervisor waits out the first part of
+  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6065`, `:6101`,
+  `:6113`). After the child exits, the supervisor waits out the first part of
   the backoff, at most 1 s (`STOP_GRACE`,
-  `crates/tunnel-core/src/overlay/netstate.rs:1277`), before it says anything:
+  `crates/tunnel-core/src/overlay/netstate.rs:1640`), before it says anything:
 
   | The child exits | Logged | Respawned |
   |---|---|---|
@@ -1402,7 +1469,7 @@ match this node`), and an org-relay grant that needs them is refused.
   channel closed — monitor stopping (subscribers degrade to timers)` or its
   `mid-burst` twin, so a restart still logged one WARN from netstate. When
   its feed closes, the network monitor now reads the mark (`feed_closed`,
-  `crates/tunnel-core/src/overlay/netstate.rs:631`), on every OS:
+  `crates/tunnel-core/src/overlay/netstate.rs:977`), on every OS:
 
   | The feed closes | Logged |
   |---|---|
@@ -1420,7 +1487,7 @@ match this node`), and an org-relay grant that needs them is refused.
   `ip route get` on Linux, and on Windows a route-table read that can also
   repair a LAN route (`lan_repair`). It used to run inline on a tokio worker,
   so every burst of a carrier flap held a worker for the whole sample. It now
-  runs under `spawn_blocking` (`crates/tunnel-core/src/overlay/netstate.rs:541`),
+  runs under `spawn_blocking` (`crates/tunnel-core/src/overlay/netstate.rs:859`),
   the monitor's log lines carry `sample_ms`, and a sample over 1 s is a WARN.
   A sample that panics still stops the monitor, as it did inline: the panic
   hook records one crash, and a sampler that panicked on every burst would
@@ -1668,7 +1735,7 @@ interface holds would be refused, and a refused add still reaches every
 routing-socket listener (measured on the runner: `RTM_ADD: Add Route: …
 errno 17`). The daemon's route monitor counts an `RTM_ADD` whatever its errno
 (`classify_bsd_monitor_line`,
-`crates/tunnel-core/src/overlay/netstate.rs:998`), so a wave that retried the
+`crates/tunnel-core/src/overlay/netstate.rs:1361`), so a wave that retried the
 add would start the next wave every time.
 
 * **Every wave decides again.** The route guard's wave runs
@@ -1695,7 +1762,7 @@ add would start the next wave every time.
   what the lookup found and what `route` complained about.
 * **A wave that finds the table as decided writes nothing.** Its reads are the
   interface list and two `route -n get` lookups, and the monitor does not count
-  a lookup (`RTM_GET`, `netstate.rs:1006`), so a steady state does not start
+  a lookup (`RTM_GET`, `netstate.rs:1369`), so a steady state does not start
   the next wave. On a Mac, `roomler status`'s `pulled=` does not climb with
   `tick=` (the ⚠️ note above).
 * **What a withhold leaves.** The address stays its own peer with its own host
@@ -1882,16 +1949,16 @@ Each org's list is now decided by that org's own control socket (`fn peers`,
   `overlay::runtime_alive` (`agents/roomlerd/src/overlay.rs:122`): the tenant's
   runtime slot exists and its event channel is open. The daemon builds its
   LocalAPI state only with that probe (`DaemonState::for_daemon`,
-  `localapi_state.rs:603`, from `agents/roomlerd/src/app.rs:5343`); the
+  `localapi_state.rs:603`, from `agents/roomlerd/src/app.rs:5353`); the
   constructor without one is test-only.
 - **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1080`) is
   additive. Its `since_ms` is when this device lost that socket, stamped by the
   connection's guard before its flag drops
-  (`agents/roomlerd/src/signaling.rs:1030`); the server's last frame came at most
+  (`agents/roomlerd/src/signaling.rs:1139`); the server's last frame came at most
   the socket's 80 s receive deadline before. In a kept row `connection`,
   `stalled`, `rtt_ms` and `last_seen_ms` stay live, and `online` is the server's
   word from before the loss, never rewritten. A token refused at the upgrade is
-  kept and marked too: any HTTP 401 there refuses it (`signaling.rs:2234`), and a
+  kept and marked too: any HTTP 401 there refuses it (`signaling.rs:2382`), and a
   middlebox the machine trusts can answer one while the mesh runs on.
 - **Several orgs.** Each org's rows carry their own mark and time: the primary's
   outage no longer hides a secondary's live peers, and a secondary's outage no
@@ -1908,7 +1975,7 @@ Each org's list is now decided by that org's own control socket (`fn peers`,
   `--json` carries the mark on each kept peer, and the desktop app draws a kept
   peer's dot amber ([desktop-companion.md](desktop-companion.md#the-companions-side)).
   A remote-control session's relay-tier cap (`overlay_remote_is_relay_tier`,
-  `agents/roomlerd/src/peer.rs:2240`) and the carrier readers of FR-128 and
+  `agents/roomlerd/src/peer.rs:2277`) and the carrier readers of FR-128 and
   FR-148 read the live carrier instead of an unknown peer: a session on a relay
   stays capped through the outage rather than going uncapped at its next 5 s
   recheck.

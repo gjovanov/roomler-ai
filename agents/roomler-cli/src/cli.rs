@@ -861,11 +861,16 @@ enum OnBrokenPipe {
     /// closes the pipe (field-hit at rc.368, through `roomlerd cli`).
     EndQuietly,
     /// SIGPIPE ignored, as Rust starts: the write hands EPIPE back, and the
-    /// command ends by its own path. A command that holds a tunnel for the
-    /// process's life needs it: rustls writes every TLS record with `writev`,
-    /// which takes no `MSG_NOSIGNAL`, so under the default a write to a socket
-    /// the server had already closed ended `roomler forward` by the signal
-    /// (141 through the shim) before it read the refusal that ends it with 7.
+    /// command ends by its own path. A command that talks to the server from
+    /// this process needs it, because on Linux a socket written with `writev`,
+    /// which takes no `MSG_NOSIGNAL`, raises the signal once the server has
+    /// closed it. rustls writes every TLS record that way, so under the
+    /// default a write to a socket the server had already closed ended
+    /// `roomler forward` by the signal (141 through the shim) before it read
+    /// the refusal that ends it with 7 (#4639). hyper writes a plaintext
+    /// request that way too (#4707). Under it `println!` panics on a stdout
+    /// whose reader has gone, so a command that prints says its lines with
+    /// `say!`.
     ReturnError,
 }
 
@@ -889,18 +894,30 @@ impl OnBrokenPipe {
 }
 
 impl Command {
-    /// #4639 — what a write to a closed peer does while this command runs
-    /// ([`OnBrokenPipe`]). Every command and subcommand is named, with no
-    /// wildcard, so a new one says which it is.
+    /// #4639, #4707 — what a write to a closed peer does while this command
+    /// runs ([`OnBrokenPipe`]). Every command and subcommand is named, with no
+    /// wildcard, so a new one says which it is. The four that talk to the
+    /// server from this process keep SIGPIPE ignored.
     ///
     /// `forward` and `socks5` run their tunnel in this process: the control
     /// socket, the data plane and the local listener live as long as it does,
     /// and the command ends by its own path (a refusal that cannot heal exits
     /// 7, [`forward::REFUSED_EXIT_CODE`]). With `--daemon` each is one LocalAPI
-    /// request. Every other command prints and exits. `proxy` holds a TCP
-    /// socket, but writes it with `send(MSG_NOSIGNAL)` (tokio's `copy`), and
-    /// its stdout is `ssh`'s pipe, whose close is the end it should have; each
-    /// of `restart`'s polls across the daemon's restart is one request.
+    /// request. `enroll` makes its request here and says what failed when the
+    /// server closes mid-request: hyper writes a plaintext request, a loopback
+    /// enrollment's, with `writev`; over TLS, native-tls writes with
+    /// `send(MSG_NOSIGNAL)` (`SO_NOSIGPIPE` on macOS), and rustls, reqwest
+    /// 0.13's default, would write every record with `writev`. `self-update`
+    /// makes its requests the same way, plaintext to a loopback server or
+    /// under the lab's `allow_plaintext_server`. The two say their lines with
+    /// `say!`, which drops a line whose reader has gone, and `self-update`'s
+    /// install says dpkg's lines by the same rule where a stream is not a
+    /// terminal (`update::run_to_its_end`), so that the reader's going never
+    /// cuts dpkg, whose SIGPIPE is at its default. Every other command
+    /// prints and exits. `proxy` holds a TCP socket, but writes it with
+    /// `send(MSG_NOSIGNAL)` (tokio's `copy`), and its stdout is `ssh`'s pipe,
+    /// whose close is the end it should have; each of `restart`'s polls
+    /// across the daemon's restart is one request.
     fn on_broken_pipe(&self) -> OnBrokenPipe {
         use OnBrokenPipe::{EndQuietly, ReturnError};
         match self {
@@ -911,8 +928,8 @@ impl Command {
                     ReturnError
                 }
             }
-            Command::Enroll { .. }
-            | Command::Kill { .. }
+            Command::Enroll { .. } | Command::SelfUpdate { .. } => ReturnError,
+            Command::Kill { .. }
             | Command::Route {
                 action:
                     RouteAction::Add { .. }
@@ -924,7 +941,6 @@ impl Command {
             }
             | Command::Run {}
             | Command::Diagnose { .. }
-            | Command::SelfUpdate { .. }
             | Command::Status { .. }
             | Command::Logs { .. }
             | Command::Peers { .. }
@@ -1004,14 +1020,50 @@ impl std::io::Write for LogStdout {
     }
 }
 
-/// `written`, or `dropped` when the write met a reader who has gone.
-#[cfg(unix)]
+/// `written`, or `dropped` when the write met a reader who has gone: EPIPE on
+/// Unix, and on Windows a closed pipe's `ERROR_NO_DATA`, which std reads as
+/// `BrokenPipe` too.
 fn unless_epipe<T>(written: std::io::Result<T>, dropped: T) -> std::io::Result<T> {
     match written {
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(dropped),
         written => written,
     }
 }
+
+/// #4707 — `println!` for a command that keeps SIGPIPE ignored
+/// ([`OnBrokenPipe::ReturnError`]) and prints: `enroll` and `self-update`,
+/// through `say!`. There `println!` panics on a stdout whose reader has gone
+/// ("failed printing to stdout"), as it does on Windows, which has no
+/// SIGPIPE. Here such a line is dropped, by [`unless_epipe`]'s rule, and the
+/// command goes on with its work, its status saying whether it did it. Any
+/// other failure to write is the command's error, where `println!` panicked.
+/// The line is formatted first and goes out in one `write_all`
+/// ([`write_line`]).
+pub(crate) fn print_line(line: std::fmt::Arguments<'_>) -> Result<()> {
+    let mut text = line.to_string();
+    text.push('\n');
+    write_line(&mut std::io::stdout().lock(), text.as_bytes()).context("writing to stdout")
+}
+
+/// #4707 — `line` written whole on `out` and flushed, or dropped when its
+/// reader has gone, by [`unless_epipe`]'s rule; any other failure is
+/// returned. [`print_line`] writes with it, and so does `self-update`'s
+/// install for each line dpkg writes, on this process's stdout or stderr,
+/// where that is not a terminal (`update::run_to_its_end`). The flush:
+/// stdout holds a line with no newline until one comes.
+pub(crate) fn write_line(out: &mut impl std::io::Write, line: &[u8]) -> std::io::Result<()> {
+    unless_epipe(out.write_all(line).and_then(|()| out.flush()), ())
+}
+
+/// [`print_line`] in `println!`'s form: each line keeps its format string,
+/// inline captures and all, and gains only the `?`, as in
+/// `say!("Updated to {latest_ver}.")?`.
+macro_rules! say {
+    ($($arg:tt)*) => {
+        $crate::cli::print_line(format_args!($($arg)*))
+    };
+}
+pub(crate) use say;
 
 /// Entry point for the standalone `roomler` binary — parses the process's
 /// own argv.
@@ -1037,6 +1089,9 @@ where
     // The normal Unix CLI contract until the command says otherwise below: a
     // write to a closed pipe ends the process quietly
     // ([`OnBrokenPipe::EndQuietly`]), parsing included (clap's help and usage).
+    // Every command keeps it but the four that talk to the server from this
+    // process, which keep SIGPIPE ignored ([`OnBrokenPipe::ReturnError`]):
+    // `forward` and `socks5` without `--daemon`, `enroll` and `self-update`.
     // For BOTH callers: this entry is only ever a CLI invocation (the daemon's
     // `run` path never comes through here), so the process-wide disposition is
     // exactly scoped.
@@ -1055,7 +1110,8 @@ where
     ));
 
     let cli = Cli::parse_from(args);
-    // #4639 — the command's own: `forward` and `socks5` keep SIGPIPE ignored.
+    // #4639, #4707 — the command's own: `forward` and `socks5` without
+    // `--daemon`, `enroll` and `self-update` keep SIGPIPE ignored.
     cli.command.on_broken_pipe().apply();
     match cli.command {
         Command::Enroll {
@@ -1400,7 +1456,7 @@ async fn enroll_cmd(
         allow_plaintext_server: false,
     };
     let path = config::save(&cfg, cfg_path.as_deref()).context("saving tunnel config")?;
-    println!("Enrolled. Config written to {}", path.display());
+    say!("Enrolled. Config written to {}", path.display())?;
     Ok(())
 }
 
@@ -1984,13 +2040,15 @@ mod tests {
         assert!(r.is_err(), "--json must not be accepted on `forward`");
     }
 
-    /// #4639 — what a write to a closed peer does while each command runs
-    /// ([`Command::on_broken_pipe`]). Only `forward` and `socks5` that run
-    /// their tunnel in this process keep SIGPIPE ignored; with `--daemon` each
-    /// is one LocalAPI request, which prints and exits as every other command
+    /// #4639, #4707 — what a write to a closed peer does while each command
+    /// runs ([`Command::on_broken_pipe`]). Only a command that talks to the
+    /// server from this process keeps SIGPIPE ignored: `forward` and `socks5`
+    /// that run their tunnel here, and `enroll` and `self-update`, which make
+    /// their requests here. With `--daemon`, `forward` and `socks5` are each
+    /// one LocalAPI request, which prints and exits as every other command
     /// does. Every command the parser knows has a row, and every subcommand.
     #[test]
-    fn only_a_command_that_runs_a_tunnel_keeps_sigpipe_ignored() {
+    fn only_a_command_that_talks_to_the_server_keeps_sigpipe_ignored() {
         use OnBrokenPipe::{EndQuietly, ReturnError};
         const A: &str = "507f1f77bcf86cd799439011";
         let forward = ["forward", "--agent", A, "--local", "1", "--remote", "h:1"];
@@ -2016,7 +2074,7 @@ mod tests {
                     "--name",
                     "n",
                 ],
-                EndQuietly,
+                ReturnError,
             ),
             (&["kill", "f"], EndQuietly),
             (&["route", "add", "--agent", A, "--local", "1"], EndQuietly),
@@ -2027,7 +2085,8 @@ mod tests {
             (&["route", "edit", "r"], EndQuietly),
             (&["run"], EndQuietly),
             (&["diagnose"], EndQuietly),
-            (&["self-update"], EndQuietly),
+            (&["self-update"], ReturnError),
+            (&["self-update", "--check"], ReturnError),
             (&["status"], EndQuietly),
             (&["logs"], EndQuietly),
             (&["peers"], EndQuietly),
@@ -2204,7 +2263,7 @@ mod tests {
         }
     }
 
-    /// #4639 — what a write to a closed peer does to the CLI. SIGPIPE's
+    /// #4639, #4707 — what a write to a closed peer does to the CLI. SIGPIPE's
     /// disposition is the whole process's, so each cell runs its subject in a
     /// process of its own: this test binary again, on that cell alone, with
     /// `ROOMLER_CLI_TEST_CHILD` naming the cell, and reads how the process
@@ -2247,10 +2306,39 @@ mod tests {
             "webrtc",
         ];
 
-        /// What the upgrade tells a client whose row is gone
-        /// (`crates/modules/network/src/tunnel.rs`, its goodbye).
-        const UPGRADE_REFUSAL: &str =
-            "tunnel-client row was deleted or quarantined; re-enrol to revive";
+        /// `enroll`, which makes its request to the server, ending at that
+        /// request before it opens a socket: a server URL with no scheme does
+        /// not parse.
+        const AN_ENROLL_THAT_ENDS_IN_ITS_ARM: [&str; 8] = [
+            "roomler",
+            "enroll",
+            "--server",
+            "no-scheme",
+            "--token",
+            "t",
+            "--name",
+            "n",
+        ];
+
+        /// `self-update`, which makes its requests to the server, ending in its
+        /// arm before the first: the config it is pointed at is not there.
+        const A_SELF_UPDATE_THAT_ENDS_IN_ITS_ARM: [&str; 4] = [
+            "roomler",
+            "self-update",
+            "--config",
+            "/nonexistent/roomler-cli-test/config.toml",
+        ];
+
+        /// Set in an `enroll` cell's child: the server it enrolls with.
+        const SERVER: &str = "ROOMLER_CLI_TEST_SERVER";
+
+        /// Set in an `enroll` cell's child: the config file it writes.
+        const CONFIG: &str = "ROOMLER_CLI_TEST_CONFIG";
+
+        /// What the upgrade tells a deleted client in its goodbye, as the
+        /// 60 s check does: the server's `Refusal::reason`
+        /// (`crates/modules/network/src/tunnel_admission.rs`).
+        const UPGRADE_REFUSAL: &str = "tunnel client has been deleted";
 
         /// The token the server hands the client for its QUIC session, which
         /// the device checks.
@@ -2265,20 +2353,29 @@ mod tests {
         }
 
         /// This test binary again, on `cell` alone, as its child, with `envs`
-        /// over a log at `info`: how it ended, and what it wrote.
-        fn run_child(cell: &str, envs: &[(&str, &str)]) -> std::process::Output {
+        /// over a log at `info`.
+        fn child_command(cell: &str, envs: &[(&str, &str)]) -> std::process::Command {
             let (_, module) = module_path!()
                 .split_once("::")
                 .expect("a module of the crate");
             let test = format!("{module}::{cell}");
-            std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            let mut child =
+                std::process::Command::new(std::env::current_exe().expect("the test binary"));
+            child
                 .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
                 .env(CHILD, cell)
                 .env("RUST_LOG", "info")
                 .env_remove("NO_COLOR")
                 .env_remove("ROOMLER_TUNNEL_SERVER")
                 .env_remove("ROOMLER_TUNNEL_TOKEN")
-                .envs(envs.iter().copied())
+                .envs(envs.iter().copied());
+            child
+        }
+
+        /// [`child_command`] run with no input: how it ended, and what it
+        /// wrote.
+        fn run_child(cell: &str, envs: &[(&str, &str)]) -> std::process::Output {
+            child_command(cell, envs)
                 .stdin(std::process::Stdio::null())
                 .output()
                 .expect("the child runs")
@@ -2319,13 +2416,133 @@ mod tests {
         }
 
         /// End this process with 98 once `after` has passed: a child that
-        /// hangs must not hold its cell.
+        /// hangs must not hold its cell. Its line's failure is ignored:
+        /// `eprintln!` panics on a stderr whose reader has gone, and the
+        /// panic would end this thread before the exit.
         fn watchdog(after: Duration) {
             std::thread::spawn(move || {
+                use std::io::Write as _;
                 std::thread::sleep(after);
-                eprintln!("the child ran past {after:?}");
+                let _ = writeln!(std::io::stderr(), "the child ran past {after:?}");
                 std::process::exit(98);
             });
+        }
+
+        /// End this process as `roomler`'s `main` ends it (std's `Termination`
+        /// for its `Result`): 0 on `Ok`; the error on stderr and 1 on `Err`.
+        /// Before the test harness writes its verdict, which a stdout whose
+        /// reader has gone would fail.
+        fn exit_as_main_does(ended: Result<()>) -> ! {
+            use std::io::Write as _;
+            let code = match ended {
+                Ok(()) => 0,
+                Err(e) => {
+                    let _ = writeln!(std::io::stderr(), "Error: {e:?}");
+                    1
+                }
+            };
+            std::process::exit(code)
+        }
+
+        /// End this process as `status` says its child ended: with its code,
+        /// or by its signal, raised here at its default disposition, so the
+        /// cell reads the child's own status.
+        fn exit_as(status: std::process::ExitStatus) -> ! {
+            if let Some(signal) = status.signal() {
+                // SAFETY: SIG_DFL installs no handler, and `raise` signals
+                // this thread, whose process the default action then ends.
+                unsafe {
+                    libc::signal(signal, libc::SIG_DFL);
+                    libc::raise(signal);
+                }
+            }
+            std::process::exit(status.code().unwrap_or(99))
+        }
+
+        /// `self-update`'s entry, which ends in its arm before any request
+        /// and leaves its disposition as this process's.
+        fn enter_self_update() {
+            let ended = run_cli(&A_SELF_UPDATE_THAT_ENDS_IN_ITS_ARM);
+            assert!(ended.is_err(), "`self-update` ends in its arm: {ended:?}");
+        }
+
+        /// How many numbered lines the stand-in for dpkg writes on each of
+        /// its stdout and stderr: with [`PAD`], more than a pipe holds, so
+        /// a stream the install stopped draining would stall the stand-in.
+        const LINES_EACH: usize = 1000;
+
+        /// The rest of each of the stand-in's lines.
+        const PAD: &str =
+            "................................................................................";
+
+        /// The stand-in's lines: `out <n> <PAD>` on its stdout and `err <n>
+        /// <PAD>` on its stderr, in turn.
+        const ITS_LINES: &str = r#"i=0
+while [ "$i" -lt "$EACH" ]; do
+  printf 'out %04d %s\n' "$i" "$PAD"
+  printf 'err %04d %s\n' "$i" "$PAD" >&2
+  i=$((i + 1))
+done"#;
+
+        /// A stand-in for dpkg, with no root and no dpkg: `sh` runs `first`,
+        /// then writes [`ITS_LINES`], then exits 0. Its SIGPIPE is at the
+        /// default, as std's spawn leaves every child's, and as dpkg's is.
+        fn a_stand_in_for_dpkg(first: &str) -> std::process::Command {
+            let mut sh = std::process::Command::new("sh");
+            sh.arg("-c")
+                .arg(format!("{first}\n{ITS_LINES}"))
+                .env("EACH", LINES_EACH.to_string())
+                .env("PAD", PAD);
+            sh
+        }
+
+        /// The stand-in run as the install runs dpkg
+        /// (`update::run_to_its_end`); then this process ends as it did.
+        /// First a newline, for a reader: one test at a time, libtest writes
+        /// `test <name> ... ` before the test runs and ends that line after
+        /// it, so the stand-in's first line would share it.
+        fn install_with_the_stand_in(first: &str) -> ! {
+            use std::io::Write as _;
+            let _ = std::io::stdout().write_all(b"\n");
+            exit_as(
+                crate::update::run_to_its_end(a_stand_in_for_dpkg(first))
+                    .expect("the stand-in runs"),
+            )
+        }
+
+        /// Whether `written` holds the stand-in's lines on the stream whose
+        /// lines start with `stream`, every one, in order, and no more.
+        fn said_in_order(written: &[u8], stream: &str) -> std::result::Result<(), String> {
+            let written = String::from_utf8_lossy(written);
+            let mut said = written
+                .lines()
+                .filter(|l| l.starts_with(&format!("{stream} ")));
+            for n in 0..LINES_EACH {
+                let want = format!("{stream} {n:04} {PAD}");
+                match said.next() {
+                    Some(line) if line == want => {}
+                    Some(line) => return Err(format!("{stream} line {n} is {line:?}")),
+                    None => return Err(format!("{stream} ends after {n} lines")),
+                }
+            }
+            match said.next() {
+                Some(more) => Err(format!("{stream} has a line too many: {more:?}")),
+                None => Ok(()),
+            }
+        }
+
+        /// What `from` gives up to and with the first line that ends with
+        /// `line`, or to its end.
+        fn read_to_line(from: &mut impl std::io::BufRead, line: &str) -> String {
+            let mut read = String::new();
+            loop {
+                let start = read.len();
+                match from.read_line(&mut read) {
+                    Ok(0) | Err(_) => return read,
+                    Ok(_) if read[start..].trim_end_matches('\n').ends_with(line) => return read,
+                    Ok(_) => {}
+                }
+            }
         }
 
         /// #4639's field run: a forward whose session met a socket the server
@@ -2341,15 +2558,53 @@ mod tests {
             const CELL: &str =
                 "a_command_that_holds_a_socket_lives_through_a_write_to_a_closed_peer";
             if child_of(CELL) {
-                write_to_a_closed_peer();
+                write_to_a_closed_peer(&A_FORWARD_THAT_ENDS_IN_ITS_ARM);
                 return;
             }
-            let out = run_child(CELL, &[]);
+            lived_through_a_write_to_a_closed_peer(CELL, "forward");
+        }
+
+        /// #4707 — `enroll` makes its request to the server, which can close
+        /// the connection while the request is written. hyper writes a
+        /// plaintext request (a loopback enrollment) with `writev`, which
+        /// takes no `MSG_NOSIGNAL`, so under the default a server that closed
+        /// mid-request ended `enroll` by the signal; rustls, reqwest 0.13's
+        /// default TLS, writes every TLS record the same way. The child runs
+        /// `enroll`'s entry, then that write: under `enroll`'s disposition it
+        /// hands EPIPE back.
+        #[test]
+        fn enroll_lives_through_a_write_to_a_closed_peer() {
+            const CELL: &str = "enroll_lives_through_a_write_to_a_closed_peer";
+            if child_of(CELL) {
+                write_to_a_closed_peer(&AN_ENROLL_THAT_ENDS_IN_ITS_ARM);
+                return;
+            }
+            lived_through_a_write_to_a_closed_peer(CELL, "enroll");
+        }
+
+        /// #4707 — `self-update` makes its requests the same way, plaintext to
+        /// a loopback server or under `allow_plaintext_server`: the child runs
+        /// its entry, then the write, which hands EPIPE back.
+        #[test]
+        fn self_update_lives_through_a_write_to_a_closed_peer() {
+            const CELL: &str = "self_update_lives_through_a_write_to_a_closed_peer";
+            if child_of(CELL) {
+                write_to_a_closed_peer(&A_SELF_UPDATE_THAT_ENDS_IN_ITS_ARM);
+                return;
+            }
+            lived_through_a_write_to_a_closed_peer(CELL, "self-update");
+        }
+
+        /// The parent's half of a cell whose child is [`write_to_a_closed_peer`]
+        /// after `command`'s entry: the child lived through the write, which
+        /// handed EPIPE back.
+        fn lived_through_a_write_to_a_closed_peer(cell: &str, command: &str) {
+            let out = run_child(cell, &[]);
             let seen = told(&out);
             assert_eq!(
                 out.status.signal(),
                 None,
-                "a write to a closed peer ended `forward` by a signal: {seen}"
+                "a write to a closed peer ended `{command}` by a signal: {seen}"
             );
             assert!(out.status.success(), "{seen}");
             assert!(
@@ -2358,14 +2613,15 @@ mod tests {
             );
         }
 
-        /// The child's half: `forward`'s entry, then `writev` to a TCP peer
-        /// that has closed until the kernel answers EPIPE. The first write
-        /// after the peer's FIN goes out and draws its RST; a later one meets
-        /// EPIPE (ECONNRESET first, when the RST lands before the FIN is read).
-        fn write_to_a_closed_peer() {
+        /// The child's half: the CLI's entry for `entry`, a command that ends
+        /// in its arm, then `writev` to a TCP peer that has closed until the
+        /// kernel answers EPIPE. The first write after the peer's FIN goes out
+        /// and draws its RST; a later one meets EPIPE (ECONNRESET first, when
+        /// the RST lands before the FIN is read).
+        fn write_to_a_closed_peer(entry: &[&str]) {
             use std::io::Write as _;
-            let ended = run_cli(&A_FORWARD_THAT_ENDS_IN_ITS_ARM);
-            assert!(ended.is_err(), "the forward ends in its arm: {ended:?}");
+            let ended = run_cli(entry);
+            assert!(ended.is_err(), "{entry:?} ends in its arm: {ended:?}");
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
             let mut ours =
                 std::net::TcpStream::connect(listener.local_addr().expect("its address"))
@@ -2439,6 +2695,240 @@ mod tests {
                 Some(crate::forward::REFUSED_EXIT_CODE),
                 "{seen}"
             );
+        }
+
+        /// #4707 — `roomler enroll … | head -0`: an `enroll` whose stdout
+        /// reader has gone does its work and says by its status whether it
+        /// did, with no panic. Its line is dropped. A server that takes the
+        /// enrollment: the config is written, and the status is 0. A server
+        /// that refuses it: no config, and the status is 1, as `main` ends.
+        #[test]
+        fn enroll_whose_stdout_reader_goes_exits_0_once_enrolled_and_1_when_refused() {
+            const CELL: &str =
+                "enroll_whose_stdout_reader_goes_exits_0_once_enrolled_and_1_when_refused";
+            if child_of(CELL) {
+                watchdog(Duration::from_secs(60));
+                let server = std::env::var(SERVER).expect("the server");
+                let config = std::env::var(CONFIG).expect("the config");
+                close_the_reader_of(&[libc::STDOUT_FILENO]);
+                exit_as_main_does(run_cli(&[
+                    "roomler",
+                    "enroll",
+                    "--server",
+                    server.as_str(),
+                    "--token",
+                    "an-enrollment-token",
+                    "--name",
+                    "a-laptop",
+                    "--config",
+                    config.as_str(),
+                ]));
+            }
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            let dir = tempfile::tempdir().expect("a temp dir");
+
+            let (taken, requests) = runtime.block_on(a_server_that_answers(
+                "200 OK",
+                r#"{"tunnel_client_token":"the-new-clients-token"}"#,
+            ));
+            let config = dir.path().join("enrolled.toml");
+            let out = run_child(
+                CELL,
+                &[
+                    (SERVER, taken.as_str()),
+                    (CONFIG, config.to_str().expect("a UTF-8 path")),
+                    ("NO_PROXY", "127.0.0.1"),
+                ],
+            );
+            let seen = told(&out);
+            assert_eq!(out.status.signal(), None, "{seen}");
+            assert_eq!(out.status.code(), Some(0), "{seen}");
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains("panicked"),
+                "{seen}"
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{seen}");
+            let written = std::fs::read_to_string(&config)
+                .unwrap_or_else(|e| panic!("the config is written: {e}\n{seen}"));
+            assert!(written.contains("the-new-clients-token"), "{written}");
+
+            let (refused, requests) = runtime.block_on(a_server_that_answers(
+                "403 Forbidden",
+                r#"{"error":"the enrollment token was already used"}"#,
+            ));
+            let config = dir.path().join("refused.toml");
+            let out = run_child(
+                CELL,
+                &[
+                    (SERVER, refused.as_str()),
+                    (CONFIG, config.to_str().expect("a UTF-8 path")),
+                    ("NO_PROXY", "127.0.0.1"),
+                ],
+            );
+            let seen = told(&out);
+            assert_eq!(out.status.signal(), None, "{seen}");
+            assert_eq!(out.status.code(), Some(1), "{seen}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stderr.contains("panicked"), "{seen}");
+            assert!(stderr.contains("enrollment failed (HTTP 403"), "{seen}");
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{seen}");
+            assert!(!config.exists(), "a refused enrollment writes no config");
+        }
+
+        /// #4707 — `roomler self-update --check | head -0`: a check whose
+        /// stdout reader has gone reads the release feed and says by its
+        /// status whether it did, with no panic. Its lines are dropped. A feed
+        /// that offers a newer release: 0. A feed that fails: 1.
+        #[test]
+        fn self_update_check_whose_stdout_reader_goes_exits_0_and_1_when_the_feed_fails() {
+            const CELL: &str =
+                "self_update_check_whose_stdout_reader_goes_exits_0_and_1_when_the_feed_fails";
+            if child_of(CELL) {
+                watchdog(Duration::from_secs(60));
+                close_the_reader_of(&[libc::STDOUT_FILENO]);
+                exit_as_main_does(run_cli(&["roomler", "self-update", "--check"]));
+            }
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("a runtime");
+
+            let (feed, requests) = runtime.block_on(a_server_that_answers(
+                "200 OK",
+                r#"[{"tag_name":"tunnel-v999.0.0","assets":[]}]"#,
+            ));
+            let out = run_child(
+                CELL,
+                &[
+                    ("ROOMLER_TUNNEL_SERVER", feed.as_str()),
+                    ("ROOMLER_TUNNEL_TOKEN", "a-clients-token"),
+                    ("NO_PROXY", "127.0.0.1"),
+                ],
+            );
+            let seen = told(&out);
+            assert_eq!(out.status.signal(), None, "{seen}");
+            assert_eq!(out.status.code(), Some(0), "{seen}");
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains("panicked"),
+                "{seen}"
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{seen}");
+
+            let (feed, requests) =
+                runtime.block_on(a_server_that_answers("503 Service Unavailable", ""));
+            let out = run_child(
+                CELL,
+                &[
+                    ("ROOMLER_TUNNEL_SERVER", feed.as_str()),
+                    ("ROOMLER_TUNNEL_TOKEN", "a-clients-token"),
+                    ("NO_PROXY", "127.0.0.1"),
+                ],
+            );
+            let seen = told(&out);
+            assert_eq!(out.status.signal(), None, "{seen}");
+            assert_eq!(out.status.code(), Some(1), "{seen}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stderr.contains("panicked"), "{seen}");
+            assert!(stderr.contains("latest-release HTTP status"), "{seen}");
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{seen}");
+        }
+
+        /// #4707 — `roomler self-update 2>&1 | head -0` where dpkg owns the
+        /// binary: `self-update` drops its own lines and goes on to the
+        /// install. dpkg, and what it runs, must never write into the pipe
+        /// whose reader has gone: SIGPIPE is at its default there, so such a
+        /// write ends the install part-way. The child runs `self-update`'s
+        /// entry, closes its stdout's and stderr's readers, then a stand-in
+        /// for dpkg as the install runs it, and ends as the stand-in did:
+        /// it ran to its end, and exited 0.
+        #[test]
+        fn dpkg_runs_to_its_end_when_its_readers_have_gone() {
+            const CELL: &str = "dpkg_runs_to_its_end_when_its_readers_have_gone";
+            if child_of(CELL) {
+                watchdog(Duration::from_secs(60));
+                enter_self_update();
+                close_the_reader_of(&[libc::STDOUT_FILENO, libc::STDERR_FILENO]);
+                install_with_the_stand_in("");
+            }
+            let out = run_child(CELL, &[]);
+            let seen = told(&out);
+            assert_eq!(
+                out.status.signal(),
+                None,
+                "dpkg was ended by a signal: {seen}"
+            );
+            assert_eq!(out.status.code(), Some(0), "{seen}");
+        }
+
+        /// #4707 — the same when the readers go while dpkg writes
+        /// (`| head -4`): its first lines reach them, and once they have
+        /// gone dpkg still runs to its end. The stand-in writes a line on
+        /// each stream, then waits on its stdin, which the parent closes
+        /// once it has read both lines and closed its readers.
+        #[test]
+        fn dpkg_runs_to_its_end_when_its_readers_go_part_way() {
+            const CELL: &str = "dpkg_runs_to_its_end_when_its_readers_go_part_way";
+            if child_of(CELL) {
+                watchdog(Duration::from_secs(60));
+                enter_self_update();
+                install_with_the_stand_in(
+                    "printf 'out before\\n'; printf 'err before\\n' >&2; read -r go",
+                );
+            }
+            let mut child = child_command(CELL, &[])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("the child runs");
+            let go = child.stdin.take().expect("its stdin");
+            let mut stdout = std::io::BufReader::new(child.stdout.take().expect("its stdout"));
+            let mut stderr = std::io::BufReader::new(child.stderr.take().expect("its stderr"));
+            let out = read_to_line(&mut stdout, "out before");
+            let err = read_to_line(&mut stderr, "err before");
+            // The readers go, then the stand-in goes on.
+            drop(stdout);
+            drop(stderr);
+            drop(go);
+            let status = child.wait().expect("the child ends");
+            let seen = format!(
+                "exit code {:?}, signal {:?}\n--- stdout, read\n{out}\n--- stderr, read\n{err}",
+                status.code(),
+                status.signal()
+            );
+            assert!(out.lines().any(|l| l.ends_with("out before")), "{seen}");
+            assert!(err.lines().any(|l| l.ends_with("err before")), "{seen}");
+            assert_eq!(status.signal(), None, "dpkg was ended by a signal: {seen}");
+            assert_eq!(status.code(), Some(0), "{seen}");
+        }
+
+        /// #4707 — with live readers, every line dpkg writes reaches them, in
+        /// order within each stream. Each stream carries more than a pipe
+        /// holds, so the install must drain both at once: a stream left
+        /// alone would stall the stand-in until the watchdog ended it.
+        #[test]
+        fn every_dpkg_line_reaches_a_live_reader_in_order() {
+            const CELL: &str = "every_dpkg_line_reaches_a_live_reader_in_order";
+            if child_of(CELL) {
+                watchdog(Duration::from_secs(60));
+                enter_self_update();
+                install_with_the_stand_in("");
+            }
+            let out = run_child(CELL, &[]);
+            let ended = format!(
+                "exit code {:?}, signal {:?}",
+                out.status.code(),
+                out.status.signal()
+            );
+            assert_eq!(out.status.signal(), None, "{}", told(&out));
+            assert_eq!(out.status.code(), Some(0), "{}", told(&out));
+            said_in_order(&out.stdout, "out").unwrap_or_else(|e| panic!("{e}; {ended}"));
+            said_in_order(&out.stderr, "err").unwrap_or_else(|e| panic!("{e}; {ended}"));
         }
 
         /// #4639, end to end: a `forward` whose tunnel client is deleted while
@@ -2640,6 +3130,63 @@ mod tests {
                 reason: "tunnel_client_deleted".into(),
             };
             let _ = ws.send(Message::Close(Some(close))).await;
+        }
+
+        /// A loopback HTTP server, the server `enroll` or `self-update`
+        /// reaches: it reads each request whole, counts it, answers it with
+        /// `status` and `body`, and closes. Its URL, and the count of the
+        /// requests it read. A request is counted before its answer goes out,
+        /// so a child that has read the answer was counted.
+        async fn a_server_that_answers(
+            status: &'static str,
+            body: &'static str,
+        ) -> (String, Arc<AtomicUsize>) {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a loopback listener");
+            let url = format!("http://{}", listener.local_addr().expect("its address"));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let counted = requests.clone();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let counted = counted.clone();
+                    tokio::spawn(async move {
+                        // The head, then the body its `content-length` names.
+                        let mut request = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => request.extend_from_slice(&chunk[..n]),
+                            }
+                            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                            else {
+                                continue;
+                            };
+                            let head =
+                                String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                            let length = head
+                                .lines()
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if request.len() >= end + 4 + length {
+                                break;
+                            }
+                        }
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        let answer = format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(answer.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            });
+            (url, requests)
         }
     }
 }

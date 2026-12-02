@@ -3099,7 +3099,14 @@ pub unsafe fn spawn_into_job(
 /// session through 2223 stops counting, and an update cuts it. A value set only
 /// where the worker reads it and the service does not (the machine environment
 /// after boot, the person's own) still reaches the worker alone, which leaves
-/// the keepalives on and the counting off, the safe way round.
+/// the keepalives on and the counting off, the safe way round. For
+/// `ROOMLERD_UPDATE_CONTROL_PATH_MOVE` (FR-156 D6) it is the update gate
+/// itself, which the worker runs: a service set back to waiting out any
+/// network move would leave its worker waiting out the control path's only.
+/// For `ROOMLERD_UPDATE_SERVER_ROUTE` (FR-156 P2b1b) it is netstate's lookup
+/// toward the server, which the worker's control socket feeds: a service set
+/// to look up no such route would leave its worker waiting out that route's
+/// moves too.
 ///
 /// Empty when the service sets none of them, and the worker's spawn is then
 /// today's ([`spawn_in_session`]).
@@ -4258,6 +4265,52 @@ mod tests {
             })
             .collect();
         assert_eq!(named, ["ROOMLERD_LIVE_WORK_PROOF=0"]);
+    }
+
+    /// FR-156 D6 — the control-path switch the service hands on replaces the
+    /// person's own of that name, as P1c-5's does: the worker runs the update
+    /// gate, and reads the service's value.
+    #[test]
+    fn the_services_control_path_switch_replaces_the_persons_own() {
+        let env = worker_env(|suffix| {
+            (suffix == tunnel_core::env::UPDATE_CONTROL_PATH_MOVE).then(|| "0".to_string())
+        });
+        let base = vec![
+            wide(r"Path=C:\Windows"),
+            wide("roomlerd_update_control_path_move=1"),
+        ];
+        let block = merge_env_block(base, &env).unwrap();
+        let named: Vec<String> = entries_of(&block)
+            .into_iter()
+            .filter(|e| {
+                e.to_ascii_uppercase()
+                    .starts_with("ROOMLERD_UPDATE_CONTROL_PATH_MOVE=")
+            })
+            .collect();
+        assert_eq!(named, ["ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0"]);
+    }
+
+    /// FR-156 P2b1b — the server-route switch the service hands on replaces
+    /// the person's own of that name, as D6's does: the worker dials the
+    /// control socket and runs netstate, and reads the service's value.
+    #[test]
+    fn the_services_server_route_switch_replaces_the_persons_own() {
+        let env = worker_env(|suffix| {
+            (suffix == tunnel_core::env::UPDATE_SERVER_ROUTE).then(|| "0".to_string())
+        });
+        let base = vec![
+            wide(r"Path=C:\Windows"),
+            wide("roomlerd_update_server_route=1"),
+        ];
+        let block = merge_env_block(base, &env).unwrap();
+        let named: Vec<String> = entries_of(&block)
+            .into_iter()
+            .filter(|e| {
+                e.to_ascii_uppercase()
+                    .starts_with("ROOMLERD_UPDATE_SERVER_ROUTE=")
+            })
+            .collect();
+        assert_eq!(named, ["ROOMLERD_UPDATE_SERVER_ROUTE=0"]);
     }
 
     /// FR-90 P1i — the process is in its job, and sees the session's variable

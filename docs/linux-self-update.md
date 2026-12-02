@@ -132,8 +132,8 @@ its own updater's next check installed the release a second time.
 
 Since #2724, on Linux, the command restarts the daemon running beside it once its
 install has completed, the way `roomler restart` does
-(`restart_daemon_beside_self_update`, `agents/roomlerd/src/app.rs:6920`, called
-at `app.rs:6897`):
+(`restart_daemon_beside_self_update`, `agents/roomlerd/src/app.rs:6930`, called
+at `app.rs:6907`):
 
 ```mermaid
 sequenceDiagram
@@ -425,7 +425,7 @@ stateDiagram-v2
     Replaced --> Settled: unchanged for 2 min
     Settled --> Ignored: --version says the same release, or it does not run (asked again in 10 min)
     Settled --> Waiting: --version says another release
-    Waiting --> Waiting: a session, SSH, an exec run, a transfer or a recording (up to 24 h) — or a network transition, or its own install in flight (never forced)
+    Waiting --> Waiting: a session, SSH, an exec run, a transfer or a recording (up to 24 h) — or a move of the control path, or its own install in flight (never forced)
     Waiting --> Restart: idle, or the 24 h ceiling cuts the work
     Restart --> [*]: graceful exit 9, and systemd starts the new binary
 ```
@@ -614,7 +614,7 @@ our stdin.
 | the daemon's own package, as root: a system daemon, or FR-96's helper (`linux_install_candidates`, `agents/roomlerd/src/updater.rs:2424-2439`) | `apt-get install -y -o Dpkg::Options::=--force-confold <deb>`, then `dpkg --force-confold --install <deb>` | `/dev/null` (`run_linux_install_candidates`, `:2621`) |
 | the daemon's own package, not root | `pkexec`, then `sudo -n`, in front of the same `apt-get` | `/dev/null` |
 | the companion's package (`install_commands`, `agents/roomlerd/src/companion/package_sync.rs:138`) | `apt-get install -y --no-remove -o DPkg::Lock::Timeout=60 -o Dpkg::Options::=--force-confold <deb>`, with `INSTALL_ENV` | `/dev/null` (`run_bounded`) |
-| the tunnel CLI's `self-update` (`dpkg_install_args`, `agents/roomler-cli/src/update.rs:592`) | `dpkg --force-confold -i <deb>` | the person's terminal; dpkg asks nothing there either |
+| the tunnel CLI's `self-update` (`dpkg_install_args`, `agents/roomler-cli/src/update.rs:698`) | `dpkg --force-confold -i <deb>` | the person's terminal; dpkg asks nothing there either |
 | `install.sh`'s `deb_install` (#3926, [installation.md](installation.md)) | `dpkg --force-confold -i`, then `apt-get … -o Dpkg::Options::=--force-confold` | `/dev/null` |
 
 **What a person finds afterwards:** their file as they left it, a deleted one still deleted,

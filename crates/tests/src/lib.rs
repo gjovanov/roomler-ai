@@ -147,6 +147,12 @@ mod billing_tests;
 mod cluster_tests;
 #[cfg(test)]
 mod cors_tests;
+/// #4600 — the DERP socket's receive deadline on real servers: a node gone
+/// silent is ended and its registration let go, a healthy idle node stays, a
+/// socket that never registers is ended, and the end of an old socket leaves a
+/// newer registration of its key in place, on its own pod or another.
+#[cfg(test)]
+mod derp_deadline_tests;
 /// A device's crash reports and uploaded logs are read under `MANAGE_AGENTS`
 /// (audit views: a removed device still reads), and what a device uploads is
 /// scrubbed again at ingest, every string field included.
@@ -323,6 +329,12 @@ mod plan_limit_tests;
 mod privacy_activity_tests;
 #[cfg(test)]
 mod privacy_gate_tests;
+/// FR-156 P2a — an operator's update push carries its deadline and its id to
+/// the device's socket, says which targets wait for their live work (the
+/// `update-wait` verb), sends every push at once with `rc.update_wait` off,
+/// and the device's `update_wait` word reaches its row from the caps.
+#[cfg(test)]
+mod push_deadline_tests;
 #[cfg(test)]
 mod rate_limit_tests;
 /// #4042 — a viewer's hang-up of a session that runs through the cross-pod
