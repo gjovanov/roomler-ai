@@ -2130,7 +2130,7 @@ test clock at a pace of 20 with an 8 ms capture, whose mean frame age at the tak
 was 25 ms on the stage's own grid and is now within the ask and 2 ms; it also holds
 a 60 ms capture to its own rate; `the_stage_meets_the_pump_s_due_only_with_an_ask_measured_and_room_for_it`;
 and `a_paced_pump_takes_a_frame_captured_just_before_its_take` on the stage's
-thread, 31 ms before and under 1 ms after on the development machine), a rate asked
+thread, whose mean age was 31 ms before and 0 to 2.3 ms after over 20 runs on the development machine, every paced pass but its first finding a frame), a rate asked
 while a reopen waits (`a_rate_asked_while_a_reopen_waits_is_the_rate_it_opens_at`),
 the pump told of a reopen (`a_reopen_reads_no_arm_until_the_new_capture_s_facts_are_written`,
 extended), a payload read before a reopen
