@@ -1929,7 +1929,7 @@ P2 below). A webrtc-dc-v1 open did no better: its offer reached no exit either
 The field read on 0.4.243 (#4821) saw a route's local port closed for about 34 s, and
 counted eight of those warnings in the roll's first seconds.
 
-Step 3d of `handle_tunnel_open` (`tunnel.rs:1134-1158`) answers such an open at once,
+Step 3d of `handle_tunnel_open` (`tunnel.rs:1134-1159`) answers such an open at once,
 before a session exists:
 
 | The exit, when the open arrives | The open's answer |
