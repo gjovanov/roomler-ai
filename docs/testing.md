@@ -490,7 +490,7 @@ Production builds every `OrgCtx` through `primary` or `secondary`, which write
 `Gather::AllInterfaces`, and calls `with_rc_gather` nowhere, so a daemon's sessions and tunnel
 answerers gather on every interface, as before
 (`a_daemons_session_peers_gather_on_every_interface` pins it,
-[`signaling.rs:10510`](../agents/roomlerd/src/signaling.rs#L10510)). It builds its hubs with
+[`signaling.rs:10535`](../agents/roomlerd/src/signaling.rs#L10535)). It builds its hubs with
 `TunnelClientHub::new`, which writes `Gather::AllInterfaces`, and never with `new_with`, so a
 daemon's flows gather on every interface too (`a_daemons_tunnel_flows_gather_on_every_interface`
 pins it, [`client_mgr.rs:2940`](../agents/roomlerd/src/tunnel/client_mgr.rs#L2940)). The CLI writes
