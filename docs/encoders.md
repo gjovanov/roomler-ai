@@ -428,7 +428,7 @@ A page from before #3651 that reads what a newer page stored (a tab in a session
 not reload, and a roll can go back) stays safe. The per-device `hevc-420` / `h264-420`
 read as no override there and stay stored. The per-browser keys hold only values that
 page knows: `hevc-420` shows as HEVC × Auto and still asks for 4:2:0, because connect
-reads the chroma key directly (`resolveChroma`, `useRemoteControl.ts:11904` for HEVC, `:11800` for H.264),
+reads the chroma key directly (`resolveChroma`, `useRemoteControl.ts:11909` for HEVC, `:11805` for H.264),
 and `h264-420` shows as Auto × Standard (4:2:0) and runs the auto rank at 4:2:0. A page
 from before #4101 still reads a stored `data-channel-h264` as `auto`, as it always did.
 
