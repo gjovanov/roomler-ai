@@ -5123,6 +5123,61 @@ pub fn load_as_found_without_writing(path: &PathBuf) -> Result<AgentConfig> {
     load_judged(path, false)
 }
 
+/// What [`read_machine_config`] found of the machine config under a tree.
+#[cfg(windows)]
+#[derive(Debug)]
+pub enum MachineConfig {
+    /// Nothing is there. A copy beside it is not read.
+    Absent,
+    /// This process may not open it to read. The reason names it.
+    Denied(String),
+    /// It did not open for another reason, which names it.
+    Failed(String),
+    /// It was not the machine's as found, or it is not a plain file of the
+    /// machine folder. The reason says which.
+    NotTheMachines(String),
+    /// The machine's as found, as the open that was judged holds it: the
+    /// config, or why it does not load.
+    TheMachines(std::result::Result<Box<AgentConfig>, String>),
+}
+
+/// The machine config under `tree`, for a reader that runs on no config and
+/// writes none: the desktop companion. One open of it
+/// (`machine_tree::open_config`) is both what the as-found rule judges
+/// (`machine_tree::may_load`, with `switches`) and what is read, as in
+/// [`machine_load_as_found`]. Nothing is repaired, no copy is read, and
+/// nothing is written: a config that does not load is
+/// [`MachineConfig::TheMachines`] with the reason.
+#[cfg(windows)]
+pub fn read_machine_config(
+    tree: &crate::machine_tree::MachineTree,
+    switches: crate::machine_tree::Switches,
+) -> MachineConfig {
+    use crate::machine_tree::ConfigOpen;
+    let path = tree.config();
+    let config = match crate::machine_tree::open_config(tree, &path) {
+        ConfigOpen::Absent => return MachineConfig::Absent,
+        ConfigOpen::Denied(why) => return MachineConfig::Denied(one_line(&why)),
+        ConfigOpen::Failed(why) => return MachineConfig::Failed(one_line(&why)),
+        ConfigOpen::NotAFile(why) => return MachineConfig::NotTheMachines(one_line(&why)),
+        ConfigOpen::File(config) => config,
+    };
+    if let Err(why) = crate::machine_tree::may_load(tree, &config, switches) {
+        return MachineConfig::NotTheMachines(one_line(&why));
+    }
+    let read = match config.read_bytes(u64::MAX) {
+        Ok(Some(bytes)) => String::from_utf8(bytes)
+            .map_err(|e| format!("reading config at {}: {e}", path.display())),
+        Ok(None) => Err(format!("{} is too large", path.display())),
+        Err(why) => Err(why),
+    };
+    MachineConfig::TheMachines(read.and_then(|raw| {
+        let cfg = parse_raw(&raw, &path.display().to_string()).map_err(|e| format!("{e:#}"))?;
+        note_unknown_keys_in(&path, &raw);
+        Ok(Box::new(cfg))
+    }))
+}
+
 /// What `roomlerd re-enroll` loads: [`load_as_found`]'s config, except that
 /// with no config at the machine-global location on Windows it loads nothing
 /// (`None`), not even the copy.
