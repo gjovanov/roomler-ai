@@ -172,7 +172,7 @@ and the UI must show "device too old" rather than a spinner.
 is satisfied because the daemon is SYSTEM/root.
 
 On a one-row Mac, root's daemon takes the one-row lock before this save (FR-155
-P3b, `agents/roomlerd/src/signaling.rs:4505-4589`). While a conversion or a
+P3b, `agents/roomlerd/src/signaling.rs:4509-4593`). While a conversion or a
 `--revert` holds it, a push that needs no write to the file is answered at once;
 one that needs a write writes nothing and is not answered yet: the newest such
 push is kept, then written and answered on its connection once the lock is free,

@@ -1025,11 +1025,11 @@ UDP-blocked:
     an admission ticket, whatever ticket the org loop's slot already holds, and no
     later list on that connection asks again (`DerpTicketConn::on_regions`,
     `agents/roomlerd/src/relay_probe.rs:176`, from the arm at
-    `agents/roomlerd/src/signaling.rs:6459`). The arm that takes the reply fills the
+    `agents/roomlerd/src/signaling.rs:6463`). The arm that takes the reply fills the
     slot, which the regional dialer reads at each connect attempt
     (`agents/roomlerd/src/derp.rs:366`), and schedules the ticket's renewal on the same
     connection, at about 90 % of its remaining validity
-    (`agents/roomlerd/src/signaling.rs:6501`, `relay_probe.rs:193`).
+    (`agents/roomlerd/src/signaling.rs:6505`, `relay_probe.rs:193`).
     The renewal ends with its connection, so a later connection's ask never waits on
     it. So while a daemon is connected it holds a regional relay ticket that has not
     ended, after any number of reconnects, and the tickets minted stay about one per
@@ -1050,6 +1050,28 @@ registration wrote nothing, and its line says why:
 A registration that a rotation ended closes with
 `derp: closing: a token rotation ended this connection (by=rotated)`, then the usual
 `derp: node disconnected`.
+
+**A socket that goes silent (#4600).** The central relay pings each `/derp` socket
+every 30 s and ends one that has delivered no frame for 90 s, three of its periods,
+as a lost link: its registration goes as after a read that failed, and a newer
+registration of the same key stays, on its pod or another. The registration frame is
+awaited under the same deadline, armed at the upgrade
+([overlay-communication.md § 6](overlay-communication.md#a-socket-that-goes-silent-is-ended-4600)).
+Each end says why in one INFO line:
+
+| Line | Fields | What ended the socket |
+|---|---|---|
+| `derp: no registration frame within the receive deadline; ending the socket as a lost link` | `agent_id`, `node`, `silent_s` | no frame within 90 s of the upgrade. Nothing was registered, so no line follows it |
+| `derp: the node delivered no frame within its receive deadline; ending its socket as a lost link` | `agent_id`, `network_id`, `node`, `pk`, `silent_s` | a registered node sent nothing for 90 s. The usual `derp: node disconnected` follows |
+
+The regional relays (`crates/derp-relay`) do the same with the same numbers, their
+first Ping one period in, and say why in their own two lines
+([overlay-communication.md § 6](overlay-communication.md#a-socket-that-goes-silent-is-ended-4600)):
+
+| Line | Fields | What ended the socket |
+|---|---|---|
+| `derp-relay: no registration frame within the receive deadline; ending the socket as a lost link` | `network`, `silent_s` | no frame within 90 s of the upgrade. Nothing was registered, so no line follows it |
+| `derp-relay: the node delivered no frame within its receive deadline; ending its socket as a lost link` | `network`, `silent_s` | a registered node sent nothing for 90 s. The usual `derp-relay: node disconnected` follows |
 
 ## Connection hygiene
 
@@ -1076,14 +1098,26 @@ A registration that a rotation ended closes with
   every 30 s and a 90 s receive deadline of their own. The server pings that socket
   every 30 s as well and ends one that has delivered no frame for 90 s, as a lost
   link (#4571, [tunnels.md](tunnels.md#a-socket-that-goes-silent-is-ended-4571)).
-  Each write the server makes to it has a 30 s send deadline, and one that misses it
-  ends the socket the same way; the server's own end of the socket completes within
-  10 s (#4649,
+  Each write the server makes to it has a send deadline of 30 s plus its size at
+  32 KiB/s (#4680), and one that misses it ends the socket the same way; the server's
+  own end of the socket completes within 10 s (#4649,
   [tunnels.md](tunnels.md#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)).
   A frame from outside the connection (what the session's exit relays, an overlay
   push) is put on its queue at once, and a full queue (4,096 frames, or 16 MiB) ends
   the socket as a lost link (#4662, `crates/modules/network/src/tunnel/queue.rs:279`,
   [tunnels.md](tunnels.md#every-push-returns-at-once-and-a-full-queue-ends-the-socket-4662)).
+- Each overlay node keeps one `/derp` socket to a relay. The central relay pings it
+  every 30 s and ends one that has delivered no frame for 90 s as a lost link, a socket
+  that never sends its registration frame too (#4600, `DERP_KEEPALIVE`,
+  `DERP_SILENT_PERIODS`, `crates/modules/network/src/derp.rs:98`, `:107`;
+  [overlay-communication.md § 6](overlay-communication.md#a-socket-that-goes-silent-is-ended-4600)).
+  Every daemon that dials it answers each Ping, and since agent-v0.3.0-rc.293 it also
+  pings every 25 s and dials again after 80 s with no inbound frame
+  (`agents/roomlerd/src/derp.rs:56`, `:61`). A regional relay does the same, with the
+  same numbers and its first Ping one period in (`DERP_KEEPALIVE`,
+  `DERP_SILENT_PERIODS`, `crates/derp-relay/src/main.rs:1283`, `:1290`;
+  [scripts/relay-pop/README.md](../scripts/relay-pop/README.md#a-socket-that-goes-silent-4600)):
+  every daemon that dials one, since agent-v0.3.0-rc.302, pings every 25 s on its own.
 - Each agent's control socket (`/ws?role=agent`) has its own writer on the server, with
   a bounded queue in front of it (#4675, core's writer with no Ping period,
   `crates/modules/fleet/src/socket.rs:292-295`, started once the Hub admits the
@@ -1169,7 +1203,7 @@ When the network monitor reports a MAJOR change (the default route moved or addr
 vanished, as when a VPN comes up or goes away), the loop does not wait for its keepalive to
 learn whether the control socket survived it. It pings at once and reads the answer at two
 ticks of 10 s (`WS_NETCHANGE_PROBE_DEADLINE`, `agents/roomlerd/src/signaling.rs:530`;
-the arm, `:3178`). A frame since the ping keeps the socket. A first silent tick
+the arm, `:3182`). A frame since the ping keeps the socket. A first silent tick
 pings again, and a second ends the connection as `netchange_probe`, about 20 s after the
 change. The two windows are deliberate: behind a throttling VPN a healthy socket answers in
 6 to 15 s, and the first cut, one window of 5 s, cycled working sockets all over such a
@@ -1230,14 +1264,14 @@ it what it sees and goes on: the probe, each first frame, the connection's end, 
 
 | Step | Code |
 |---|---|
-| The hello says `ws-handover`, unless the device's key says `off` | `Handover::began` (`agents/roomlerd/src/handover.rs:907`), read once per connection (`agents/roomlerd/src/signaling.rs:2472`) |
-| The server's word arrives, silence is `off`, and a word the hello did not ask for is not stored | the `rc:agent.handover` arm (`agents/roomlerd/src/signaling.rs:6442`), `Handover::server_said` (`agents/roomlerd/src/handover.rs:917`) |
-| The probe starts a race where both say `shadow` or more | the MAJOR arm (`agents/roomlerd/src/signaling.rs:3223`), `Handover::probe` (`agents/roomlerd/src/handover.rs:1078`) |
+| The hello says `ws-handover`, unless the device's key says `off` | `Handover::began` (`agents/roomlerd/src/handover.rs:907`), read once per connection (`agents/roomlerd/src/signaling.rs:2476`) |
+| The server's word arrives, silence is `off`, and a word the hello did not ask for is not stored | the `rc:agent.handover` arm (`agents/roomlerd/src/signaling.rs:6446`), `Handover::server_said` (`agents/roomlerd/src/handover.rs:917`) |
+| The probe starts a race where both say `shadow` or more | the MAJOR arm (`agents/roomlerd/src/signaling.rs:3227`), `Handover::probe` (`agents/roomlerd/src/handover.rs:1078`) |
 | The old socket's first frame, and its first pong that answers the probe's own ping | `Handover::frame` (`agents/roomlerd/src/handover.rs:952`), at the loop's four receive arms |
 | The connection's end, stamped when its exit is named | `SessionTable::end_connection` (`agents/roomlerd/src/session_table.rs:1651`), taken by `run` (`agents/roomlerd/src/signaling.rs:1703`) |
 | The replacement's dial and its goodbye | `dial_replacement` (`agents/roomlerd/src/handover.rs:595`), `close_unused` (`:627`) |
 | The race on the clock, and the verdict | `race` (`agents/roomlerd/src/handover.rs:440`), `Facts::record` (`:270`) |
-| At `act`: the offer, the loop's last look at its socket, and its take or its no | the offer arm (`agents/roomlerd/src/signaling.rs:3240`), `Handover::took` (`agents/roomlerd/src/handover.rs:1032`), `Handover::declined` (`:1059`) |
+| At `act`: the offer, the loop's last look at its socket, and its take or its no | the offer arm (`agents/roomlerd/src/signaling.rs:3244`), `Handover::took` (`agents/roomlerd/src/handover.rs:1032`), `Handover::declined` (`:1059`) |
 | After a take: the old socket read for what it says, and acted on by nothing | `look_after` (`agents/roomlerd/src/handover.rs:697`) |
 | A wrong hand-over counted, and the hold | `Handover::finished` (`agents/roomlerd/src/handover.rs:1244`), `State::wrong_at` (`:815`) |
 
@@ -1506,7 +1540,7 @@ flowchart LR
 | `cause` | its fields | what ended the socket |
 |---|---|---|
 | `close` | `code`, `reason` (quoted) | the device sent a close frame with a status code |
-| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2858`) |
+| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2862`), and since #4774 its end on the server's `rc:goodbye`, once its peers have ended (`end_on_goodbye`, `:9777`). So a told device whose row was removed or quarantined ends its socket this way before the 5 s of `removed` or `quarantined` (below) pass; before #4774 that line read `cause=error kind=eof`. A replaced connection's line still reads `by=replaced`: the Hub cancels its loop at once, before the daemon's close can arrive |
 | `error` | `kind`, `error` (quoted) | the read failed; `kind` below |
 | `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:736`). The check runs on a tick, so `elapsed_s` reads past the deadline |
 | `send_deadline` | — | a write to the device did not complete within its send deadline, 30 s plus the write's size at 32 KiB/s ([above](#connection-hygiene), #4675): a lost link. The loop sees the writer's end in the arm right after the cancel's (`socket.rs:721`), and the device dials again |
@@ -1740,8 +1774,8 @@ person `act` ends the idle seat open longest for one page more
 |---|---|---|---|---|
 | `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1965`, `:2065`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:637`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2257`) |
 | `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:146`, `:226`) | the signed-in user | at work, as its page's seat (`admit_person`, `crates/core/src/ws/budget.rs:772`) | from its first frame |
-| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:3192`, `:3253`) | the tunnel client | waiting (`admit`) | once its session is in the pod's table (`enter_session`, `crates/modules/network/src/tunnel/budget.rs:142`), or once the overlay admits its client's join over it (`after_join`, `crates/modules/network/src/tunnel/budget.rs:179`) |
-| `relay` | `admit` (`crates/modules/network/src/derp.rs:327`, `:450`) | the device, as a role of its own | waiting (`admit`) | once its registration frame is read and admitted, ahead of the write of its registration (`registers`, `crates/modules/network/src/derp.rs:726`) |
+| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:3231`, `:3292`) | the tunnel client | waiting (`admit`) | once its session is in the pod's table (`enter_session`, `crates/modules/network/src/tunnel/budget.rs:142`), or once the overlay admits its client's join over it (`after_join`, `crates/modules/network/src/tunnel/budget.rs:179`) |
+| `relay` | `admit` (`crates/modules/network/src/derp.rs:349`, `:472`) | the device, as a role of its own | waiting (`admit`) | once its registration frame is read and admitted, ahead of the write of its registration (`registers`, `crates/modules/network/src/derp.rs:765`) |
 
 ```mermaid
 stateDiagram-v2
@@ -1777,10 +1811,10 @@ stateDiagram-v2
   device's is `ROOMLER__WS__SOCKET_BUDGET_DEVICE`, 4 by default and never under 4. A tunnel
   client's is `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT`: unset by default, which counts its
   sockets against no number, and never under 8 (`WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR`,
-  `crates/config/src/settings.rs:1800`), since each forward and SOCKS5 process holds a
+  `crates/config/src/settings.rs:1810`), since each forward and SOCKS5 process holds a
   socket and they all dial again at once after a roll. A device's on the relay is
   `ROOMLER__WS__SOCKET_BUDGET_RELAY`: unset by default, and never under 4
-  (`WS_SOCKET_BUDGET_RELAY_FLOOR`, `crates/config/src/settings.rs:1812`). At `shadow` the
+  (`WS_SOCKET_BUDGET_RELAY_FLOOR`, `crates/config/src/settings.rs:1822`). At `shadow` the
   number decides which sockets the record marks. At `act` it decides which are ended:
   for each socket over the number, the oldest that still waits, and never the one just
   let in.
@@ -1814,9 +1848,9 @@ stateDiagram-v2
 - **A tunnel client's socket waits until it carries work** (FR-162 P3). It turns to working
   at one of two steps, each `Permit::working` with nothing awaited between it and what it
   guards: the write of its session into the pod's table (`enter_session`, called in
-  `handle_tunnel_open`, `crates/modules/network/src/tunnel.rs:1195`), and the overlay's
+  `handle_tunnel_open`, `crates/modules/network/src/tunnel.rs:1219`), and the overlay's
   admission of its client's join over it (`after_join`,
-  `crates/modules/network/src/tunnel.rs:422`). A join is admitted once its node's row is
+  `crates/modules/network/src/tunnel.rs:446`). A join is admitted once its node's row is
   written and kept, past the owner's settlement (`handle_overlay_join` answers `true`,
   `crates/modules/network/src/overlay.rs:266`, through
   `relay_overlay_msg_from_node_judged`, `:99`). A join the overlay refuses is no work: the
@@ -1824,11 +1858,11 @@ stateDiagram-v2
   first enters no session, and its loop drops it. A join the overlay admits on a socket
   the budget ended while the join ran is not work either: the loop drops the socket, and
   its end leaves the node, as a link lost right after a join does. Its task hears the end
-  while it waits as well: in its loop (`crates/modules/network/src/tunnel.rs:360`), in the
-  read of each frame (`:385`), and ahead of each wait of its start, where it asks and
+  while it waits as well: in its loop (`crates/modules/network/src/tunnel.rs:384`), in the
+  read of each frame (`:409`), and ahead of each wait of its start, where it asks and
   never cuts a wait already begun: the upgrade asks once the read of the client's row has
-  answered, ahead of the socket's task (`:3333`), and the task asks ahead of its presence
-  (`:177`) and ahead of the read of the client's row for its audit (`:182`). Each of
+  answered, ahead of the socket's task (`:3372`), and the task asks ahead of its presence
+  (`:200`) and ahead of the read of the client's row for its audit (`:205`). Each of
   those gives back what the socket took by then, its permit and, past the presence, its
   presence seat, and writes nothing.
 - **The budget never sends an answer of its own.** An answer the open's own checks give
@@ -1838,25 +1872,30 @@ stateDiagram-v2
   (`rc:tunnel.revoked`, `rc:error` with `origin_revoked` or `cross_tenant`): the client
   reads a lost connection and dials again by its growing wait.
 - **A device's relay socket waits for its registration** (FR-162 P3, `crate::derp_budget`).
-  Its wait for the registration frame hears the budget's end (`first_frame`,
-  `crates/modules/network/src/derp.rs:610`), and a socket ended by then is dropped ahead of the registration's
+  Its wait for the registration frame hears the budget's end (`first_frame`, in
+  `registration_frame`, `crates/modules/network/src/derp.rs:934`), and a socket ended by then is dropped ahead of the registration's
   reads. Its task asks ahead of each of its reads as well, and never cuts a read already
-  begun: ahead of the read of its node (`:582`), at its first frame, which is ahead of
-  the retired-key read (`ended_at_frame`, `:615`), and ahead of the read of the device's
-  generation (`:683`). Each gives back its permit and drops the socket with nothing
+  begun: ahead of the read of its node (`:610`), at its first frame, which is ahead of
+  the retired-key read (`ended_at_frame`, `:654`), and ahead of the read of the device's
+  generation (`:722`). Each gives back its permit and drops the socket with nothing
   written, and a registration frame read by then is counted as work that reached an
   ended socket. It turns to working once the frame is read and admitted, at one step ahead of
-  the write of its registration (`registers`, `crates/modules/network/src/derp.rs:726`). Nothing is awaited
+  the write of its registration (`registers`, `crates/modules/network/src/derp.rs:765`). Nothing is awaited
   between that step and the write, and nothing between the read of the device's
   generation and the write (FR-155). A socket the budget ended first writes no
   registration, replaces none, and is dropped with nothing written. The registration in
   place, and a socket whose registration a newer one replaced, carry work: the budget
   never ends them, and the relay's own ends, a move to another pod and a credential's
   rotation, end them through the relay's own record and are not counted by the budget.
+  Nor is the relay's receive deadline (#4600, [§ DERP](#derp)), which ends a node
+  silent for 90 s.
   Its wait is `RELAY_WAIT`, 30 s (`crates/modules/network/src/derp_budget.rs:29`): a daemon sends the frame the moment
   its upgrade is done and gives a dial up after 30 s. With
   `ROOMLER__WS__SOCKET_BUDGET_RELAY_WAIT_SECS` set (never under 15) it ends the socket at
-  `act`, and unset it only counts, as a tunnel client's does.
+  `act`, and unset it only counts, as a tunnel client's does. At every level the receive
+  deadline drops a socket that sends no frame within 90 s of its upgrade (#4600,
+  [§ DERP](#derp)); when the budget's end and the deadline are both due, the budget's
+  is heard first.
 - **A tunnel client's socket has a time to wait for its work** (`SocketWait`,
   `crates/modules/network/src/socket_wait.rs:25`, over `Permit::waited_long`,
   `crates/core/src/ws/budget.rs:1529`). A released client asks for its session as soon as
@@ -1886,26 +1925,26 @@ stateDiagram-v2
   back when that is another socket's queue that is still open. A socket says its own end to
   its queue as its loop leaves, ahead of the entry's release (`OriginQueue::close`,
   `crates/modules/network/src/tunnel/queue.rs:306`, called at
-  `crates/modules/network/src/tunnel.rs:673`), so its queue reads ended from that step on,
+  `crates/modules/network/src/tunnel.rs:697`), so its queue reads ended from that step on,
   whenever its write side lets the receiver go. When that socket ended while
   the join ran, its end found the entry this socket's and left the node as it was, so the
   socket of the refused join leaves the node in its place (`Joined::LeaveNode`,
-  `crates/modules/network/src/tunnel.rs:435`). A socket's end gives the entry back and
+  `crates/modules/network/src/tunnel.rs:459`). A socket's end gives the entry back and
   leaves the overlay only while it is its own (`release_entry`,
   `crates/modules/network/src/tunnel/budget.rs:126`, at
-  `crates/modules/network/src/tunnel.rs:688`). A leave from a socket that does not hold the
+  `crates/modules/network/src/tunnel.rs:712`). A leave from a socket that does not hold the
   entry is ignored. So the end of another socket of the client, the budget's or its
   client's, leaves the node in its peers' maps. A socket the budget ended takes the loop's
   own way out: it closes its own presence seat and gives its permit back, and its write
   side is aborted with nothing written.
 - **A socket the budget ended is dropped, and the server writes nothing to it.** No
   close frame, and no typed goodbye. A daemon that still holds such a socket reads a
-  lost connection (`agents/roomlerd/src/signaling.rs:4260`). Every version counts that
+  lost connection (`agents/roomlerd/src/signaling.rs:4264`). Every version counts that
   as a failed attempt and answers by its reconnect ladder: a wait of at least 1 s that
   doubles up to 60 s, until a connection lasts 30 s (`ladder_after_drop`,
   `agents/roomlerd/src/signaling.rs:691`). So a device whose sockets a pod keeps ending
   dials that pod more and more slowly. ⚠️ A close frame would undo that. A daemon reads
-  one as a clean end (`agents/roomlerd/src/signaling.rs:4246`): its backoff goes back
+  one as a clean end (`agents/roomlerd/src/signaling.rs:4250`): its backoff goes back
   to 1 s and it dials again with no wait. Most such sockets are attempts the daemon
   gave up, and nothing reads their end.
 - **A device that is refused hears the refusal, whatever the budget did.** A socket
@@ -1918,7 +1957,7 @@ stateDiagram-v2
   that predates its client's removal, get `rc:tunnel.revoked` and the close frame 4003
   from the upgrade. The read of the client's row that decides it does not hear the
   budget's end, and the budget's end is asked once that read has answered and neither
-  goodbye was due (`crates/modules/network/src/tunnel.rs:3333`).
+  goodbye was due (`crates/modules/network/src/tunnel.rs:3372`).
 - **The level a pod runs at is the setting's** (`from_setting`,
   `crates/core/src/ws/budget.rs:591`, read at `crates/api/src/state.rs:524`). The build's
   ceiling is `act` since P1, because a device's waiting socket hears its end and closes.
@@ -1985,7 +2024,7 @@ stateDiagram-v2
   a bound for any page.
 - **The ceiling is a number of seats** (`ROOMLER__WS__SOCKET_BUDGET_PERSON`, unset by
   default and never under 8: `person_seats_at_most`,
-  `crates/config/src/settings.rs:1850`). With no number, nothing is held against one.
+  `crates/config/src/settings.rs:1860`). With no number, nothing is held against one.
 - **At `act`, one page more than the ceiling is let in**, and the seat open longest that
   carries no call and no session ends for it (`idle_seat`,
   `crates/core/src/ws/budget.rs:406`). Its page reads the line

@@ -205,7 +205,7 @@ sequenceDiagram
 heartbeat as an optional `power`
 ([`signaling.rs:727`](../crates/remote_control/src/signaling.rs#L727)). It is a
 claim by the device, shown and never enforced on. The keeper publishes it before
-anything connects ([`app.rs:5258`](../agents/roomlerd/src/app.rs#L5258)) and
+anything connects ([`app.rs:5268`](../agents/roomlerd/src/app.rs#L5268)) and
 after every pass, with what it actually holds, not what it wanted
 ([`power.rs:371`](../agents/roomlerd/src/power.rs#L371)). A request the OS has
 not answered yet holds nothing (§1.1).
@@ -237,7 +237,7 @@ every live control connection its goodbye
 
 The connection's own arm sends the frame, says it has gone out, closes every
 WebRTC peer and tunnel peer, and closes the socket
-([`signaling.rs:2867`](../agents/roomlerd/src/signaling.rs#L2867)). Then the run
+([`signaling.rs:2871`](../agents/roomlerd/src/signaling.rs#L2871)). Then the run
 loop holds every new dial until the wake
 ([`signaling.rs:1604`](../agents/roomlerd/src/signaling.rs#L1604),
 [`sleep_notice.rs:347`](../agents/roomlerd/src/sleep_notice.rs#L347)
