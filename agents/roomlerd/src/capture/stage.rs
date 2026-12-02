@@ -511,29 +511,46 @@ struct Commands {
     reopen: Option<u32>,
 }
 
-/// What the pump reads of the capture without asking the stage.
+/// What the pump reads of the capture without asking the stage, in two kinds.
+///
+/// What an open fixes is read once an open, at [`start`] and at the end of a
+/// reopen: the backend, the display's refresh rate (every backend reads it at
+/// its open), the Linux arm, and the monitor count, which scrap and WGC answer
+/// by enumerating the displays (an X connection, a DXGI factory). What moves
+/// while a capture runs is read after each ask: every backend answers those
+/// from a field or an atomic.
 #[derive(Clone, Copy)]
 struct Facts {
     backend: &'static str,
     refresh_hz: Option<u16>,
     arm: Option<CaptureArm>,
+    monitor_count: u8,
     waits_for: Option<WaitFor>,
     readback_totals: Option<(u64, u64)>,
-    monitor_count: u8,
     frames_unchanged: u64,
 }
 
 impl Facts {
+    /// All of them, when a capture opens.
     fn of(capture: &dyn ScreenCapture) -> Self {
-        Self {
+        let mut facts = Self {
             backend: capture.backend(),
             refresh_hz: capture.refresh_hz(),
             arm: capture.arm(),
-            waits_for: capture.waits_for(),
-            readback_totals: capture.readback_totals(),
             monitor_count: capture.monitor_count(),
-            frames_unchanged: capture.frames_unchanged(),
-        }
+            waits_for: None,
+            readback_totals: None,
+            frames_unchanged: 0,
+        };
+        facts.moved(capture);
+        facts
+    }
+
+    /// What moves, after an ask.
+    fn moved(&mut self, capture: &dyn ScreenCapture) {
+        self.waits_for = capture.waits_for();
+        self.readback_totals = capture.readback_totals();
+        self.frames_unchanged = capture.frames_unchanged();
     }
 }
 
@@ -771,12 +788,13 @@ pub fn start(
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return (capturer, None);
     };
+    let facts = Facts::of(&*capturer);
     let shared = Arc::new(Shared {
         slot: LatestSlot::new(),
         stop: CancellationToken::new(),
         commands: Mutex::new(Commands::default()),
         commanded: tokio::sync::Notify::new(),
-        facts: Mutex::new(Facts::of(&*capturer)),
+        facts: Mutex::new(facts),
         stopped: Mutex::new(None),
         took: Mutex::new(None),
         rungs: AtomicU32::new(0),
@@ -803,6 +821,7 @@ pub fn start(
                     fps,
                     fps_asked: false,
                     cap: None,
+                    facts,
                     label,
                 };
                 runtime.block_on(stage.run(capturer));
@@ -857,10 +876,17 @@ struct Run {
     fps_asked: bool,
     /// The output cap the pump set last, which a reopen applies again.
     cap: Option<Option<(u32, u32)>>,
+    /// The capture's facts as the stage read them last; the pump reads a copy.
+    facts: Facts,
     label: String,
 }
 
 impl Run {
+    /// Hand the pump the facts as they stand.
+    fn publish_facts(&self) {
+        *lock(&self.shared.facts) = self.facts;
+    }
+
     async fn run(mut self, mut capturer: Box<dyn ScreenCapture>) {
         let stop = self.shared.stop.clone();
         let mut backoff = ReopenBackoff::new();
@@ -913,11 +939,12 @@ impl Run {
                 got = capturer.next_frame() => got,
             };
             let took = asked.elapsed();
-            *lock(&self.shared.facts) = Facts::of(&*capturer);
+            self.facts.moved(&*capturer);
+            self.publish_facts();
             counts.asks += 1;
             counts.ask_us += took.as_micros() as u64;
             let no_frame_for = (!first_frame).then(|| opened_at.elapsed());
-            match classify(got, took, capturer.waits_for(), no_frame_for) {
+            match classify(got, took, self.facts.waits_for, no_frame_for) {
                 CaptureEvent::Frame(frame) => {
                     first_frame = true;
                     let now = Instant::now();
@@ -1076,7 +1103,8 @@ impl Run {
             self.shared.rungs.fetch_add(1, Ordering::Relaxed);
             (self.ladder)(from, to, why);
         }
-        *lock(&self.shared.facts) = Facts::of(&*fresh);
+        self.facts = Facts::of(&*fresh);
+        self.publish_facts();
         Some(fresh)
     }
 }
