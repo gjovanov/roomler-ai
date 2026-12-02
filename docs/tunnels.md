@@ -2251,7 +2251,7 @@ kept session holds the request (`hold_forward`, `:1597`), so a held request's re
 
 | Test | What it locks |
 |---|---|
-| `tunnel_tests::a_forward_from_an_origin_the_server_has_ended_is_refused_and_its_exit_hears_nothing` (`crates/tests/src/tunnel_tests.rs:2545`) | a device whose connection the server ended, its row live: each TCP and UDP forward is refused `acl_denied` and audited, and the exit hears no forward, SDP offer, ICE or QUIC candidate up to the session's end |
+| `tunnel_tests::a_forward_from_an_origin_the_server_has_ended_is_refused_and_its_exit_hears_nothing` (`crates/tests/src/tunnel_tests.rs:2688`) | a device whose connection the server ended, its row live: each TCP and UDP forward is refused `acl_denied` and audited, and the exit hears no forward, SDP offer, ICE or QUIC candidate up to the session's end |
 | `…::a_forward_from_a_device_is_refused_while_its_row_refuses_it_or_cannot_be_read` (`:2634`) | quarantined and deleted refuse with the rule's reason, a row that is gone as unreadable; the session carries the next forward once the row is back |
 | `…::a_forward_from_a_deleted_tunnel_client_is_refused_before_its_sockets_next_check` (`:2733`) | a deleted tunnel client's next forward is refused with the rule's reason while its socket is still served |
 | `…::a_forward_from_a_live_origin_is_admitted_as_before` (`:2803`) | the control: a device's forwards to another device and to itself, and a tunnel client's, reach the exit |
@@ -2489,7 +2489,7 @@ never a lookup failure.
 
 | Asked by | The token's generation | When the rule refuses | When the row cannot be read | Where it asks |
 |---|---|---|---|---|
-| the socket's upgrade | the one the upgrade is handed | `rc:tunnel.revoked` and close 4003; the socket does not start | no frame; the socket is dropped | `ws_upgrade_tunnel_client`, `crates/modules/network/src/tunnel.rs:3337` |
+| the socket's upgrade | the one the upgrade is handed | `rc:tunnel.revoked` with the rule's reason, then close 4003; the socket does not start | no frame; the socket is dropped | `ws_upgrade_tunnel_client`, `crates/modules/network/src/tunnel.rs:3337` |
 | the 60 s check, on every tick while the socket is open | the one the upgrade admitted | the session's exit is told first, once, then `rc:tunnel.revoked` with the rule's reason; the socket closes, in bounded time ([below](#each-write-has-a-deadline-and-the-servers-end-is-bounded-4649)) | the socket stays open | `spawn_revocation_check`, `crates/modules/network/src/tunnel.rs:2661` |
 | each `rc:tunnel.open` on the socket | the one the upgrade admitted | `rc:error` `origin_revoked` with the rule's reason; no session starts, and the session the socket holds is left as it is | `rc:error` `origin_lookup_failed`; no session starts | `open_refusal`, `crates/modules/network/src/tunnel.rs:2397` |
 | each forward request on the socket ([the forward's origin check](#a-forward-reads-its-origin-as-it-reads-its-exit-4749)) | the one the upgrade admitted | the forward's reject, `acl_denied` with `origin refused: ` and the rule's reason; the exit hears nothing, and the session and the socket stay | the same reject, with `origin refused: its row could not be read` | `forward_rows`, `crates/modules/network/src/tunnel.rs:1833` |
@@ -2551,10 +2551,10 @@ which reads the deletion before the status.
   forward ([the forward's origin check](#a-forward-reads-its-origin-as-it-reads-its-exit-4749)).
 
 The cells: `an_open_from_an_agent_origin_whose_row_is_refused_is_answered_origin_revoked`
-(`crates/tests/src/tunnel_tests.rs:2291`, a row quarantined, deleted, and both) and
+(`crates/tests/src/tunnel_tests.rs:2434`, a row quarantined, deleted, and both) and
 `an_open_from_an_agent_origin_whose_row_is_gone_is_answered_origin_lookup_failed`
-(`:2348`). A live device's open opens in
-`agent_originates_tunnel_authorized_and_relayed_to_target` (`:1743`).
+(`:2491`). A live device's open opens in
+`agent_originates_tunnel_authorized_and_relayed_to_target` (`:1886`).
 
 ### A refusal that cannot heal ends the client (#4639)
 
@@ -2593,8 +2593,13 @@ and the way back (`refused_line`, `forward.rs:300`; the loop's refusal arm is `:
 the process ends in `end_on_refusal`, `:279`):
 
 ```text
-roomler: refused for good, not dialling again: tunnel revoked by server during open: tunnel-client row was deleted or quarantined; re-enrol to revive. The server no longer admits this tunnel client: re-enrol it (`roomler enroll`), then run this command again. Re-enrolling does not lift a quarantined or unenrolled status.
+roomler: refused for good, not dialling again: tunnel revoked by server during open: tunnel client has been deleted. The server no longer admits this tunnel client: re-enrol it (`roomler enroll`), then run this command again. Re-enrolling does not lift a quarantined or unenrolled status.
 ```
+
+The refusal in it is the server's reason as sent, here a deleted client's at the upgrade.
+The upgrade, the 60 s check and an open all send the rule's own reason (`Refusal::reason`,
+`crates/modules/network/src/tunnel_admission.rs:45`), so a quarantined or unenrolled
+client reads `tunnel client is quarantined` or `tunnel client is unenrolled` there.
 
 The way back is one sentence for every refusal of the client's own row, since the
 classifier reads the code and never the reason. So it holds for each of the rule's four

@@ -3339,8 +3339,8 @@ pub fn ws_upgrade_tunnel_client(
             token_gen,
             state.fleet.settings.rc.token_generation_check,
         );
-        // Every refusal but the generation's takes the deleted row's
-        // goodbye, so a refusal added to the rule is never admitted here.
+        // Every refusal but the generation's is told its own reason, with the
+        // deleted row's close, so a refusal added to the rule is never admitted.
         if let Some(row_refusal) = refusal.filter(|r| !matches!(r, Refusal::Generation(_))) {
             // rc.53: mirror of the agent refusal path. Tunnel-clients
             // have their own taxonomy (`ServerMsg::TunnelRevoked`) and
@@ -3350,7 +3350,7 @@ pub fn ws_upgrade_tunnel_client(
             // logs "tunnel revoked" instead of opaque socket close.
             info!(%tunnel_client_id, reason = row_refusal.reason(), "tunnel-client is quarantined or deleted; refusing WS with rc:tunnel.revoked");
             let revoked = roomler_ai_remote_control::signaling::ServerMsg::TunnelRevoked {
-                reason: "tunnel-client row was deleted or quarantined; re-enrol to revive".into(),
+                reason: row_refusal.reason().into(),
             };
             send_goodbye_and_close(socket, &revoked, 4003, "tunnel_client_deleted").await;
             return;

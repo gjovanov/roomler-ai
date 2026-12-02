@@ -44,6 +44,12 @@
 //!   admitted at: an open the rule refuses is answered `rc:error` with code
 //!   `origin_revoked` and the rule's reason, and a socket the rule admits opens.
 //!
+//! * `the_upgrade_tells_a_client_refused_for_its_row_the_rules_own_reason`
+//!   (#4671) — the upgrade asks the same rule, with the token it is handed: a
+//!   connect the rule refuses reads `rc:tunnel.revoked` with the rule's
+//!   reason, for a deleted, quarantined or unenrolled row its own, then the
+//!   close 4003.
+//!
 //! * `agent_originates_tunnel_authorized_and_relayed_to_target` (P3b-2)
 //!   — an agent drives the tunnel-CLIENT role over its own agent WS
 //!   (`Principal::Agent`), opens a tunnel to another agent, and the
@@ -1024,6 +1030,143 @@ async fn the_check_closes_a_socket_the_rule_refuses_within_one_period() {
         let told = told.unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(told, want.reason(), "{name}: the rule's reason");
     }
+}
+
+/// The goodbye the upgrade gives a socket it refuses, read in order within
+/// 10 s: the reason of the `rc:tunnel.revoked` that comes first, then the
+/// close frame's code and reason. A Ping or a Pong is passed over; any other
+/// frame, or a socket that ends without a close frame, is an `Err` naming
+/// what came.
+async fn the_upgrades_goodbye(ws: &mut TunnelWs) -> Result<(String, u16, String), String> {
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut reason: Option<String> = None;
+    loop {
+        let frame = match tokio::time::timeout_at(until, ws.next()).await {
+            Ok(Some(Ok(frame))) => frame,
+            Ok(Some(Err(e))) => return Err(format!("read: {e}, told {reason:?}")),
+            Ok(None) => {
+                return Err(format!(
+                    "the socket ended with no close frame, told {reason:?}"
+                ));
+            }
+            Err(_) => return Err(format!("no close frame within 10 s, told {reason:?}")),
+        };
+        match frame {
+            Message::Ping(_) | Message::Pong(_) => {}
+            Message::Text(t) if reason.is_none() => {
+                let v: Value =
+                    serde_json::from_str(&t).map_err(|e| format!("{e}: {}", t.as_str()))?;
+                if v["t"] != "rc:tunnel.revoked" {
+                    return Err(format!("told {} before rc:tunnel.revoked", t.as_str()));
+                }
+                let said = v["reason"]
+                    .as_str()
+                    .ok_or_else(|| format!("no reason: {v}"))?;
+                reason = Some(said.to_string());
+            }
+            Message::Close(Some(close)) if reason.is_some() => {
+                return Ok((
+                    reason.unwrap_or_default(),
+                    u16::from(close.code),
+                    close.reason.as_str().to_string(),
+                ));
+            }
+            other => return Err(format!("{other:?}, told {reason:?}")),
+        }
+    }
+}
+
+/// #4671 — the upgrade tells a client it refuses for its own row the rule's
+/// reason (`Refusal::reason`), as the 60 s check, an open's `origin_revoked`
+/// and the HTTP routes' 401 do. One client per refusal the rule gives, each
+/// row changed so that the rule gives it before the client dials (the
+/// generation's row stays live): every connect reads `rc:tunnel.revoked` with
+/// the rule's reason, then the close 4003. Its reason is the deleted row's,
+/// `tunnel_client_deleted`, for every refusal of the row, and
+/// `tunnel_client_superseded` for the generation's.
+#[tokio::test]
+async fn the_upgrade_tells_a_client_refused_for_its_row_the_rules_own_reason() {
+    use crate::tunnel_policy_permission_tests::assert_no_problems;
+    use bson::{doc, oid::ObjectId};
+    use roomler_ai_mod_network::tunnel_admission::{Refusal, refusal};
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("tunnel-upgrade-refusal").await;
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let network = app.state.network();
+    let clients = app.db.collection::<bson::Document>("tunnel_clients");
+    // `rc.token_generation_check`, on in every test app.
+    let enforced = app.state.settings.rc.token_generation_check;
+    assert!(enforced, "the generation's case needs the switch on");
+
+    // One client per refusal the rule gives, named by it, with the reason of
+    // the close its goodbye ends on.
+    let generation = Refusal::Generation(
+        roomler_ai_mod_fleet::auth_agent::generation_refusal(0, 1, false, true)
+            .expect("fleet's generation reason"),
+    );
+    let mut wrong = Vec::new();
+    for (want, close_reason) in [
+        (Refusal::Deleted, "tunnel_client_deleted"),
+        (Refusal::Quarantined, "tunnel_client_deleted"),
+        (Refusal::Unenrolled, "tunnel_client_deleted"),
+        (generation, "tunnel_client_superseded"),
+    ] {
+        let name = match want {
+            Refusal::Deleted => "Deleted",
+            Refusal::Quarantined => "Quarantined",
+            Refusal::Unenrolled => "Unenrolled",
+            Refusal::Generation(_) => "Generation",
+        };
+        let machine = format!("mach-upgrade-refuses-{name}");
+        let (id, token) = enroll_tunnel_client_with_token(&app, &seeded, &machine, name).await;
+        let cid = ObjectId::parse_str(&id).unwrap();
+        // Enrollment mints the token at the row's generation.
+        let token_gen = tunnel_client_row(&app, tid, cid).await.token_gen;
+        match want {
+            Refusal::Deleted => {
+                assert!(network.tunnel_clients.soft_delete(tid, cid).await.unwrap());
+            }
+            Refusal::Quarantined => {
+                assert!(network.tunnel_clients.quarantine(tid, cid).await.unwrap());
+            }
+            Refusal::Unenrolled => {
+                clients
+                    .update_one(
+                        doc! { "_id": cid },
+                        doc! { "$set": { "status": "unenrolled" } },
+                    )
+                    .await
+                    .unwrap();
+            }
+            // The row stays live, at a later generation.
+            Refusal::Generation(_) => {
+                clients
+                    .update_one(doc! { "_id": cid }, doc! { "$inc": { "token_gen": 1 } })
+                    .await
+                    .unwrap();
+            }
+        }
+        let row = tunnel_client_row(&app, tid, cid).await;
+        assert_eq!(
+            refusal(&row, token_gen, enforced),
+            Some(want),
+            "{name}: the rule gives it for the changed row"
+        );
+
+        let mut ws = connect_tunnel_client(&app, &token).await;
+        match the_upgrades_goodbye(&mut ws).await {
+            Ok((reason, code, close))
+                if reason == want.reason() && code == 4003 && close == close_reason => {}
+            Ok((reason, code, close)) => wrong.push(format!(
+                "{name}: told {reason:?}, then close {code} {close:?}; the rule's reason is {:?}, \
+                 then close 4003 {close_reason:?}",
+                want.reason()
+            )),
+            Err(e) => wrong.push(format!("{name}: {e}")),
+        }
+    }
+    assert_no_problems("the upgrade's goodbye to a client the rule refuses", &wrong);
 }
 
 /// The answer an `rc:tunnel.open` gets on `ws`: the first `rc:tunnel.opened`
