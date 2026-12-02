@@ -2914,6 +2914,11 @@ async fn enroll_cmd(config_path: &Path, opts: EnrollOptions<'_>) -> Result<()> {
                 eprintln!("WARNING: {said}");
                 None
             }
+            // A file in the machine folder that was not the machine's as found
+            // could not be kept aside: the token is not spent.
+            config::MergeBase::Stopped { reason } => {
+                bail!("{reason}. Nothing was enrolled, and the enrollment token is still unused.")
+            }
             config::MergeBase::Absent
             | config::MergeBase::Unreadable { .. }
             | config::MergeBase::Denied { .. } => None,
@@ -3263,6 +3268,11 @@ fn adopt_enrollment_cmd(config_path: &Path, from: &Path, take: &[String]) -> Res
             tracing::warn!(path = %target.display(), %reason, "adopt-enrollment: {said}");
             eprintln!("WARNING: {said}");
             (adopt_line::Found::NotPrivate, None)
+        }
+        // A file in the machine folder that was not the machine's as found
+        // could not be kept aside: nothing is written.
+        config::MergeBase::Stopped { reason } => {
+            bail!("{reason}. The enrollment is not adopted.")
         }
     };
     let previous = existing.clone();

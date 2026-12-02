@@ -3924,14 +3924,27 @@ pub enum MergeBase {
         /// Why, on one line: the entry and the reason.
         reason: String,
     },
+    /// Windows, the machine-global config: the machine folder holds a file
+    /// that was not the machine's as found, and the elevated writer could not
+    /// keep it aside (`machine_tree::keep_aside_what_was_not_the_machines`).
+    /// Nothing is decided about the config, and the writer stops before it
+    /// spends an enrollment token.
+    Stopped {
+        /// Which file, why, and what to do, on one line.
+        reason: String,
+    },
 }
 
 impl MergeBase {
-    /// The config to fold the enrollment into, if there is one. `Denied` has
-    /// none to give; a caller stops on it before it gets here.
+    /// The config to fold the enrollment into, if there is one. `Denied` and
+    /// `Stopped` have none to give; a caller stops on them before it gets
+    /// here.
     pub fn into_config(self) -> Option<AgentConfig> {
         match self {
-            MergeBase::Absent | MergeBase::Denied { .. } | MergeBase::NotPrivate { .. } => None,
+            MergeBase::Absent
+            | MergeBase::Denied { .. }
+            | MergeBase::NotPrivate { .. }
+            | MergeBase::Stopped { .. } => None,
             MergeBase::Loaded(cfg) => Some(cfg),
             MergeBase::Unreadable { recovered, .. } => recovered,
         }
@@ -3986,29 +3999,35 @@ pub fn read_merge_base(path: &PathBuf) -> MergeBase {
 /// another reason is still judged, by its path and by the same rule
 /// (`machine_tree::may_recover`): a refusal is [`MergeBase::NotPrivate`], and
 /// otherwise it is [`MergeBase::Unreadable`].
+///
+/// Whatever the config's state, what the machine folder holds that was not
+/// the machine's as found is kept aside, the config too when it is refused
+/// (`machine_tree::keep_aside_what_was_not_the_machines`). When something
+/// cannot be kept aside, the answer is [`MergeBase::Stopped`].
 #[cfg(windows)]
 fn machine_merge_base(
     path: &std::path::Path,
     tree: &crate::machine_tree::MachineTree,
     switches: crate::machine_tree::Switches,
 ) -> MergeBase {
-    use crate::machine_tree::ConfigOpen;
+    use crate::machine_tree::{ConfigOpen, Outgoing};
     // #4453 — a `.prev` beside a config that does not load is taken or
     // refused as a start takes or refuses it, by what it inherits as found
     // (`machine_tree::copy_inherits_as_found`).
     let copy = copy_beside_the_config(tree);
     let config = match crate::machine_tree::open_config(tree, path) {
-        ConfigOpen::Absent => return MergeBase::Absent,
+        ConfigOpen::Absent => {
+            return after_keeping_aside(tree, Outgoing::Kept, switches, MergeBase::Absent);
+        }
         ConfigOpen::Denied(why) => {
-            return MergeBase::Denied {
+            let denied = MergeBase::Denied {
                 reason: one_line(&why),
             };
+            return after_keeping_aside(tree, Outgoing::Kept, switches, denied);
         }
         ConfigOpen::Failed(why) => {
-            if let Err(refused) = crate::machine_tree::may_recover(tree, path, switches) {
-                return MergeBase::NotPrivate {
-                    reason: one_line(&refused),
-                };
+            if let Err(not) = crate::machine_tree::may_recover(tree, path, switches) {
+                return not_folded(not);
             }
             return MergeBase::Unreadable {
                 reason: one_line(&why),
@@ -4016,16 +4035,22 @@ fn machine_merge_base(
             };
         }
         ConfigOpen::NotAFile(why) => {
-            return MergeBase::NotPrivate {
+            // A link or a folder at a name in the machine folder itself is
+            // kept aside as itself; the folder, or a path below it, never.
+            let outgoing = if path.parent() == Some(tree.folder()) {
+                Outgoing::Refused(path, &why)
+            } else {
+                Outgoing::Kept
+            };
+            let refused = MergeBase::NotPrivate {
                 reason: one_line(&why),
             };
+            return after_keeping_aside(tree, outgoing, switches, refused);
         }
         ConfigOpen::File(config) => config,
     };
-    if let Err(why) = crate::machine_tree::may_fold(tree, &config, switches) {
-        return MergeBase::NotPrivate {
-            reason: one_line(&why),
-        };
+    if let Err(not) = crate::machine_tree::may_fold(tree, &config, switches) {
+        return not_folded(not);
     }
     let loaded = match config.read_bytes(u64::MAX) {
         Ok(Some(bytes)) => parse_bytes(bytes, path),
@@ -4038,6 +4063,37 @@ fn machine_merge_base(
             reason: one_line(&format!("{e:#}")),
             recovered: copy(&prev_path(path)).ok(),
         },
+    }
+}
+
+/// What [`machine_merge_base`] answers once what the machine folder holds that
+/// was not the machine's as found is kept aside, `outgoing` saying what it
+/// makes of the file at the writer's path
+/// (`machine_tree::keep_aside_what_was_not_the_machines`): `answer`, or
+/// [`MergeBase::Stopped`] when something could not be kept aside.
+#[cfg(windows)]
+fn after_keeping_aside(
+    tree: &crate::machine_tree::MachineTree,
+    outgoing: crate::machine_tree::Outgoing<'_>,
+    switches: crate::machine_tree::Switches,
+    answer: MergeBase,
+) -> MergeBase {
+    match crate::machine_tree::keep_aside_what_was_not_the_machines(tree, outgoing, switches) {
+        Ok(()) => answer,
+        Err(why) => MergeBase::Stopped { reason: why },
+    }
+}
+
+/// [`machine_merge_base`]'s answer for a config `machine_tree::may_fold` or
+/// `machine_tree::may_recover` does not let the writer fold into.
+#[cfg(windows)]
+fn not_folded(not: crate::machine_tree::NotFolded) -> MergeBase {
+    use crate::machine_tree::NotFolded;
+    match not {
+        NotFolded::Refused(why) => MergeBase::NotPrivate {
+            reason: one_line(&why),
+        },
+        NotFolded::Stopped(why) => MergeBase::Stopped { reason: why },
     }
 }
 
@@ -4869,7 +4925,7 @@ fn save_with_base(path: &PathBuf, base: Base<'_>, cfg: &AgentConfig, kept: Kept)
     // replaced W4(c)'s four `icacls` steps (#3073, #3291): it runs in-process,
     // and on a chain already as it should be it changes nothing.
     #[cfg(windows)]
-    let machine = machine_tree_for_a_save(path).map_err(anyhow::Error::msg)?;
+    let machine = machine_tree_for_a_save(path, kept == Kept::Drop).map_err(anyhow::Error::msg)?;
     #[cfg(windows)]
     if let Some(tree) = &machine
         && crate::machine_tree::Switches::from_env().repair
@@ -5237,7 +5293,7 @@ fn machine_copy_loaded(path: &PathBuf, writes: bool) -> Result<AgentConfig> {
 /// there was nothing to take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`.
 #[cfg(windows)]
 pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, String> {
-    let Some(tree) = machine_tree_for_a_save(path)? else {
+    let Some(tree) = machine_tree_for_a_save(path, false)? else {
         return Ok(false);
     };
     if !crate::machine_tree::Switches::from_env().repair {
@@ -5262,7 +5318,7 @@ pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, 
 /// take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`.
 #[cfg(windows)]
 pub fn take_machine_parent(path: &std::path::Path) -> std::result::Result<bool, String> {
-    let Some(tree) = machine_tree_for_a_save(path)? else {
+    let Some(tree) = machine_tree_for_a_save(path, false)? else {
         return Ok(false);
     };
     if !crate::machine_tree::Switches::from_env().repair {
@@ -5703,20 +5759,31 @@ fn copy_beside_the_config(
 }
 
 /// #4453 — [`machine_tree_of`] for an elevated save at `path` ([`save_with_base`],
-/// [`take_machine_folder`], [`take_machine_parent`]), which also sets aside a
-/// `.prev` beside the config that a start would not take
-/// (`machine_tree::set_aside_a_copy_a_start_refuses`). As every change the
-/// machine tree makes, it is off with `ROOMLERD_MACHINE_TREE_REPAIR=0`. `Err`
-/// names the file and what to do when it is neither moved nor kept as found.
+/// [`take_machine_folder`], [`take_machine_parent`]), which also keeps aside
+/// what the machine folder holds that was not the machine's as found
+/// (`machine_tree::keep_aside_what_was_not_the_machines`): the copy, the key
+/// files, and the config at `path` when the save keeps nothing of it
+/// (`fresh`). As every change the machine tree makes, it is off with
+/// `ROOMLERD_MACHINE_TREE_REPAIR=0`. `Err` names the file and what to do when
+/// something cannot be kept aside.
 #[cfg(windows)]
 fn machine_tree_for_a_save(
     path: &std::path::Path,
+    fresh: bool,
 ) -> std::result::Result<Option<crate::machine_tree::MachineTree>, String> {
+    use crate::machine_tree::Outgoing;
     let tree = machine_tree_of(path);
-    if let Some(tree) = &tree
-        && crate::machine_tree::Switches::from_env().repair
-    {
-        crate::machine_tree::set_aside_a_copy_a_start_refuses(tree)?;
+    if let Some(tree) = &tree {
+        let outgoing = if fresh && path.parent() == Some(tree.folder()) {
+            Outgoing::Fresh(path)
+        } else {
+            Outgoing::Kept
+        };
+        crate::machine_tree::keep_aside_what_was_not_the_machines(
+            tree,
+            outgoing,
+            crate::machine_tree::Switches::from_env(),
+        )?;
     }
     Ok(tree)
 }
@@ -8741,9 +8808,11 @@ tenant_id = "tid2"
 
         /// #3666 — a writer that folds nothing keeps nothing the folder held:
         /// not the outgoing config as `.prev`, not an old `.prev`, not the
-        /// keys this build does not know.
+        /// keys this build does not know. Neither the config nor its copy
+        /// was the machine's as found, so each is kept aside, holding what it
+        /// held, under a name no reader loads.
         #[test]
-        fn a_fresh_machine_save_keeps_nothing_the_folder_held() {
+        fn a_fresh_machine_save_carries_nothing_the_folder_held_into_the_new_config() {
             if !elevated_or_skip("a fresh machine save") {
                 return;
             }
@@ -8758,6 +8827,13 @@ tenant_id = "tid2"
             let written = std::fs::read_to_string(tree.config()).unwrap();
             assert!(!written.contains("planted"), "{written}");
             assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+            for name in [CONFIG_ASIDE, SET_ASIDE] {
+                assert_eq!(
+                    std::fs::read_to_string(tree.folder().join(name)).ok(),
+                    Some(planted()),
+                    "{name} holds what the folder held"
+                );
+            }
         }
 
         fn other_account() -> String {
@@ -9341,6 +9417,277 @@ tenant_id = "tid2"
                 other => panic!("folded: {other:?}"),
             }
         }
+
+        /// The key file the trees of `machine_tree::test_support` hold in the
+        /// keys folder, and what it holds.
+        const KEY: &str = "66f0c0ffee00000000000a01.json";
+        const KEY_TEXT: &str = r#"{"version":1}"#;
+        /// The name in the machine folder a config that was not the machine's
+        /// as found is kept aside under. No reader loads it.
+        const CONFIG_ASIDE: &str = "config.toml.set-aside";
+        /// What a line says of a key file or a config that was not the
+        /// machine's as found, with the check switched off.
+        const LEFT_WITH_THE_CHECK_OFF: &str =
+            "ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is";
+
+        /// The name in the machine folder the key file `name` is kept aside
+        /// under. No reader loads it.
+        fn key_aside(tree: &MachineTree, name: &str) -> std::path::PathBuf {
+            tree.folder().join(format!("peer-auth.{name}.set-aside"))
+        }
+
+        /// The names in `tree`'s machine folder that something is kept aside
+        /// under.
+        fn kept_aside(tree: &MachineTree) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(tree.folder())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".set-aside"))
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// Lines of `text` that hold `words` and name `path` in their `path`
+        /// field.
+        fn lines_naming(text: &str, words: &str, path: &std::path::Path) -> usize {
+            let field = format!("path={} ", path.display());
+            text.lines()
+                .filter(|line| line.contains(words) && line.contains(&field))
+                .count()
+        }
+
+        /// An elevated save that keeps nothing of the config it found keeps
+        /// aside a key file that was not the machine's as found: the folder it
+        /// is in let Users add to it. The key file is moved to
+        /// `peer-auth.<name>.set-aside` in the machine folder, holding what it
+        /// held, and the tree the save leaves passes the check.
+        #[test]
+        fn a_fresh_machine_save_keeps_aside_a_key_file_it_did_not_judge() {
+            if !elevated_or_skip("a fresh machine save beside a key file") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = unsealed_tree(root.path());
+            stand_in(&tree);
+            save_fresh(&tree.config(), &test_fixture()).unwrap();
+            assert!(
+                tree.keys().join(KEY).symlink_metadata().is_err(),
+                "the key file is not at its name"
+            );
+            assert_eq!(
+                std::fs::read_to_string(key_aside(&tree, KEY))
+                    .ok()
+                    .as_deref(),
+                Some(KEY_TEXT)
+            );
+            assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+        }
+
+        /// An elevated writer's merge base keeps aside a key file that was not
+        /// the machine's as found, beside a config it folds into: the key
+        /// file's entries let Users write to it.
+        #[test]
+        fn a_fold_keeps_aside_a_key_file_that_was_not_the_machines_as_found() {
+            if !elevated_or_skip("a fold beside a key file Users may write") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = config_present(root.path(), ConfigPresent::KeyFileInheritsWrite);
+            match base(&tree) {
+                MergeBase::Loaded(cfg) => assert_eq!(cfg.machine_name, "host"),
+                other => panic!("{other:?}"),
+            }
+            assert!(
+                tree.keys().join(KEY).symlink_metadata().is_err(),
+                "the key file is not at its name"
+            );
+            assert_eq!(
+                std::fs::read_to_string(key_aside(&tree, KEY))
+                    .ok()
+                    .as_deref(),
+                Some(KEY_TEXT)
+            );
+            assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+        }
+
+        /// A save keeps aside a copy (`.prev`) that was not the machine's as
+        /// found, though its own owner and entries are as an elevated save
+        /// leaves them: the folder it is in let Users add to it.
+        #[test]
+        fn a_save_keeps_aside_a_copy_it_did_not_judge() {
+            if !elevated_or_skip("a save beside a copy in an open folder") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = missing_config(root.path(), MissingConfig::CopyInAnOpenFolder);
+            let copy = std::fs::read(tree.prev()).unwrap();
+            stand_in(&tree);
+            save(&tree.config(), &test_fixture()).unwrap();
+            assert!(
+                tree.prev().symlink_metadata().is_err(),
+                "the copy is not at its name"
+            );
+            assert_eq!(
+                std::fs::read(tree.folder().join(SET_ASIDE)).ok(),
+                Some(copy)
+            );
+            assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+        }
+
+        /// A save that cannot keep aside a copy that was not the machine's as
+        /// found (every name it is kept aside under is in use) stops, names
+        /// the copy, and leaves the parent, the folder and the copy as it
+        /// found them: their owners and entries, and what the copy holds. No
+        /// config is written.
+        #[test]
+        fn a_save_that_cannot_keep_aside_what_it_did_not_judge_stops_and_leaves_the_tree_as_it_was()
+        {
+            if !elevated_or_skip("a save that cannot keep a copy aside") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = missing_config(root.path(), MissingConfig::CopyInAnOpenFolder);
+            for n in 0..10 {
+                let name = match n {
+                    0 => SET_ASIDE.to_string(),
+                    n => format!("{SET_ASIDE}-{n}"),
+                };
+                std::fs::write(tree.folder().join(name), "in use").unwrap();
+            }
+            let copy = std::fs::read(tree.prev()).unwrap();
+            let found = [sddl(tree.parent()), sddl(tree.folder()), sddl(&tree.prev())];
+            stand_in(&tree);
+            let why = save_fresh(&tree.config(), &test_fixture()).expect_err("the save stops");
+            assert!(
+                format!("{why:#}").contains(&tree.prev().display().to_string()),
+                "it names the copy: {why:#}"
+            );
+            assert_eq!(
+                [sddl(tree.parent()), sddl(tree.folder()), sddl(&tree.prev())],
+                found,
+                "the owners and entries as found"
+            );
+            assert_eq!(std::fs::read(tree.prev()).unwrap(), copy);
+            assert!(
+                tree.config().symlink_metadata().is_err(),
+                "no config is written"
+            );
+        }
+
+        /// A config an elevated writer's merge base refuses as found is kept
+        /// aside as `config.toml.set-aside`, holding what it held: its name is
+        /// free for the fresh config the writer writes in its place.
+        #[test]
+        fn a_config_that_was_not_the_machines_as_found_is_kept_aside() {
+            if !elevated_or_skip("a config refused as found, kept aside") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            std::fs::write(tree.config(), minimal_toml()).unwrap();
+            match base(&tree) {
+                MergeBase::NotPrivate { .. } => {}
+                other => panic!("folded: {other:?}"),
+            }
+            assert!(
+                tree.config().symlink_metadata().is_err(),
+                "the config is not at its name"
+            );
+            assert_eq!(
+                std::fs::read_to_string(tree.folder().join(CONFIG_ASIDE)).ok(),
+                Some(minimal_toml())
+            );
+        }
+
+        /// A fold into a tree an elevated save left keeps nothing aside: the
+        /// copy and the key file stay at their names, and the key file holds
+        /// what it held.
+        #[test]
+        fn a_fold_into_a_sealed_tree_keeps_aside_nothing() {
+            if !elevated_or_skip("a fold into a sealed tree") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = config_present(root.path(), ConfigPresent::Sealed);
+            match base(&tree) {
+                MergeBase::Loaded(cfg) => assert_eq!(cfg.machine_name, "host"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(kept_aside(&tree), Vec::<String>::new());
+            assert!(tree.prev().exists(), "the copy stays at its name");
+            assert_eq!(
+                std::fs::read_to_string(tree.keys().join(KEY)).unwrap(),
+                KEY_TEXT
+            );
+        }
+
+        /// A fresh save on a waiting host's tree, which holds no config, no
+        /// copy and no key file, keeps nothing aside, and the tree it leaves
+        /// passes the check.
+        #[test]
+        fn a_fresh_save_on_a_waiting_tree_keeps_aside_nothing() {
+            if !elevated_or_skip("a fresh save on a waiting tree") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            stand_in(&tree);
+            save_fresh(&tree.config(), &test_fixture()).unwrap();
+            assert_eq!(kept_aside(&tree), Vec::<String>::new());
+            assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+        }
+
+        /// With the check switched off (`ROOMLERD_MACHINE_TREE_CHECK=0`), an
+        /// elevated writer's merge base still keeps aside a copy a start would
+        /// not take. A key file and a config that were not the machine's as
+        /// found stay at their names, and one line names each.
+        #[test]
+        fn with_the_check_off_the_copy_is_kept_aside_and_a_key_file_and_the_config_are_said() {
+            if !elevated_or_skip("the check switched off, beside what was not the machine's") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = unsealed_tree(root.path());
+            std::fs::write(tree.config(), minimal_toml()).unwrap();
+            // A copy a start does not take.
+            inherits_from_the_folder(&tree, USERS);
+            let copy = std::fs::read(tree.prev()).unwrap();
+            let key = tree.keys().join(KEY);
+            let (said, guard) = captured();
+            let got = machine_merge_base(
+                &tree.config(),
+                &tree,
+                Switches {
+                    check: false,
+                    ..Switches::ON
+                },
+            );
+            drop(guard);
+            match got {
+                MergeBase::Loaded(_) => {}
+                other => panic!("{other:?}"),
+            }
+            let aside = tree.folder().join(SET_ASIDE);
+            assert!(
+                tree.prev().symlink_metadata().is_err(),
+                "the copy is not at its name"
+            );
+            assert_eq!(std::fs::read(&aside).ok(), Some(copy));
+            assert_eq!(std::fs::read_to_string(&key).unwrap(), KEY_TEXT);
+            assert_eq!(
+                std::fs::read_to_string(tree.config()).unwrap(),
+                minimal_toml()
+            );
+            let text = said.text();
+            let lines = [
+                lines_naming(&text, "that a start would not take is set aside", &aside),
+                lines_naming(&text, LEFT_WITH_THE_CHECK_OFF, &key),
+                lines_naming(&text, LEFT_WITH_THE_CHECK_OFF, &tree.config()),
+            ];
+            assert_eq!(lines, [1, 1, 1], "one line names each:\n{text}");
+        }
     }
 
     /// #4176 — a machine config that is missing is restored at a start only
@@ -9551,6 +9898,34 @@ tenant_id = "tid2"
             let text = std::fs::read_to_string(tree.config()).unwrap();
             assert!(text.contains("future_key = \"checked\""), "{text}");
             assert!(!text.contains("later"), "{text}");
+        }
+
+        /// A start's restore of a missing machine config, from a copy that
+        /// passes, keeps nothing aside: the key file stays at its name, and
+        /// the tree passes the check.
+        #[test]
+        fn a_copy_a_start_restores_is_restored_and_nothing_is_kept_aside() {
+            if !elevated_or_skip("a restore that keeps nothing aside") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = missing_config(root.path(), MissingConfig::Restorable);
+            stand_in(&tree);
+            tick(&tree);
+            let cfg = load(&tree.config()).expect("restored");
+            assert!(cfg.has_primary_enrollment());
+            assert_eq!(crate::machine_tree::check(&tree), Ok(()));
+            let aside: Vec<String> = std::fs::read_dir(tree.folder())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".set-aside"))
+                .collect();
+            assert!(aside.is_empty(), "nothing is kept aside: {aside:?}");
+            assert!(
+                tree.keys().join("66f0c0ffee00000000000a01.json").exists(),
+                "the key file stays at its name"
+            );
         }
     }
 
