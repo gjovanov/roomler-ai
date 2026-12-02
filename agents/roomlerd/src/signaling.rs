@@ -2405,6 +2405,10 @@ async fn connect_once(
         debug!(status = ?response.status(), "ws upgrade complete");
         (ws, token)
     };
+    // FR-156 P2b1b — the address this control socket reached, a dialled one
+    // or the hand-over's: netstate looks up the route toward it, and a move
+    // of that route is a move of the control path.
+    crate::ws_connect::note_control_peer(&cfg.ws_url(), &ws);
 
     // rc.58: now that the WS handshake is done, flip the watchdog's
     // `signaling` pump on for the lifetime of this connection. The

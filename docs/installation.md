@@ -285,7 +285,7 @@ new name. Two changes close it:
 
 | Where | What it does |
 |---|---|
-| the daemon's start (`agents/roomlerd/src/app.rs:4253`, `crates/agent-core/src/config.rs:4823`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
+| the daemon's start (`agents/roomlerd/src/app.rs:4253`, `crates/agent-core/src/config.rs:4834`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
 | the wizard (`agents/roomler-setup/src/orchestrator_agent.rs:660`, `:996`) | On a perMachine reinstall it reads the config to fold into only once the daemon the MSI restarted answers on its LocalAPI (up to 90 s), which a daemon serves only after its startup saves, so an older daemon's save cannot land after the wizard's write either. After the write it asks that daemon to restart through its own LocalAPI (`RestartDaemon`, the companion's Apply now), as `install.sh` restarts the Linux unit. That is the internal arm: the restart is not counted as a crash, and an ephemeral device does not take it for the OS stop that unenrolls it. When the daemon declines or does not answer, the Done page says why: the enrollment is written and takes effect at its next start. |
 
 **A reinstall of the pre-logon service needs Roomler Setup run as
@@ -576,9 +576,9 @@ file is a *normal* answer for that caller.
 
 | Reader | For | When the file is absent or unreadable |
 |---|---|---|
-| `config::load` (`crates/agent-core/src/config.rs:3746`) | the config the process **runs on** | promotes `config.toml.prev` if it parses, without the copy's run marks (#4157) — ERROR *"…from the previous good copy"*, and the host carries on; with no usable previous copy, ERROR *"…the host must be enrolled (again)"* or *"…the host must be re-enrolled"* (`:3831`, `:3839`), and the load fails. Each line is worded for what happened to the live file (below) |
-| `config::read_if_present` (`crates/agent-core/src/config.rs:3870`) | a **probe** for a file that may legitimately not exist | `None`, and at most a `debug!` |
-| `config::load_without_restore` (`crates/agent-core/src/config.rs:5485`, #4379) | the config the macOS supervisor's **enrolled worker** runs on | the load fails as it is: no `config.toml.prev` is read and nothing is written, and that worker ends with exit 78 and its own line (below) |
+| `config::load` (`crates/agent-core/src/config.rs:3746`) | the config the process **runs on** | promotes `config.toml.prev` if it parses, without the copy's run marks (#4157) — ERROR *"…from the previous good copy"*, and the host carries on; with no usable previous copy, ERROR *"…the host must be enrolled (again)"* or *"…the host must be re-enrolled"* (`:3836`, `:3844`), and the load fails. Each line is worded for what happened to the live file (below) |
+| `config::read_if_present` (`crates/agent-core/src/config.rs:3875`) | a **probe** for a file that may legitimately not exist | `None`, and at most a `debug!` |
+| `config::load_without_restore` (`crates/agent-core/src/config.rs:5641`, #4379) | the config the macOS supervisor's **enrolled worker** runs on | the load fails as it is: no `config.toml.prev` is read and nothing is written, and that worker ends with exit 78 and its own line (below) |
 
 A start restores a missing file too (#4157). An enrolled device's start whose `config.toml` is missing but whose `config.toml.prev`
 loads and holds an enrollment takes the single-instance lock, then `load` restores the copy with the *"config missing — RESTORED"*
@@ -626,7 +626,7 @@ host now runs on an older config, and that must never look like a normal boot.
 
 | The live file | ERROR line | Where |
 |---|---|---|
-| **is not there**: the read's own `NotFound` | *"config missing — RESTORED from the previous good copy; the live file was not there"* | `crates/agent-core/src/config.rs:3784` |
+| **is not there**: the read's own `NotFound` | *"config missing — RESTORED from the previous good copy; the live file was not there"* | `crates/agent-core/src/config.rs:3789` |
 | **is there and does not load**: it may not be read (`PermissionDenied`), does not parse, or is all NUL | *"config unreadable — RECOVERED from the previous good copy; the live file was likely truncated by an unclean shutdown"* | `:3672` |
 
 "Not there" is read off the read's own error (`not_found`, `:3919`), never off an `exists()`
@@ -642,7 +642,7 @@ copy could not be used).
 
 | The live file | ERROR line | Where |
 |---|---|---|
-| **is not there**: the read's own `NotFound` | *"config missing and no usable previous copy — the host must be enrolled (again)"* | `crates/agent-core/src/config.rs:3831` |
+| **is not there**: the read's own `NotFound` | *"config missing and no usable previous copy — the host must be enrolled (again)"* | `crates/agent-core/src/config.rs:3836` |
 | **is there and does not load**: it may not be read, does not parse, or is all NUL | *"config unreadable and no usable previous copy — the host must be re-enrolled"* | `:3719` |
 
 Before #4102 both took the second line, so a device with no config at all, such as one never
@@ -671,7 +671,7 @@ question; two moved to `read_if_present`.
 start, clean stop and end of its own choosing (`mark_run_starting`, `mark_clean_shutdown`,
 `crates/agent-core/src/config.rs:2706`, `:2728`), at the clean-run promotion
 (`record_clean_run_at`, `:2715`), at every `ConfigSet`, and at enrollment. The daemon, the
-desktop app and the setup wizard all write it through `config::save` (`:4775`). Each save
+desktop app and the setup wizard all write it through `config::save` (`:4786`). Each save
 serialises the `AgentConfig` struct, and before #2078 that erased every key the running build
 does not model:
 
@@ -898,12 +898,12 @@ Details worth knowing:
   another account to change it (`machine_tree.rs:789`). With neither file, it
   leaves the tree as it is (above, #4485). It repairs the attempt
   record in every case, and what was not closed stays refused at every start and
-  tick, until an elevated save writes a closed tree. An elevated save whose config does not load takes the `.prev` beside it only where a start would, by the same rule: from one a start refuses it recovers nothing, and it says so in one line (#4453, `crates/agent-core/src/config.rs:4003`). Whatever the config's state, an elevated save (its merge base, its write, and the taking of the machine folder and its parent) keeps aside each file in the machine folder that a reader loads and that was not the machine's as found, by this rule, and deletes none. Each goes to a name no reader loads (`-1` to `-9` when that name is in use, so nothing is written over): a `.prev` to `config.toml.prev.set-aside` beside it, saying `machine tree: a config.toml.prev that a start would not take is set aside`; a key file in `peer-auth\` to `peer-auth.<name>.set-aside` in the machine folder, saying `machine tree: a key file that was not the machine's as found is kept aside`, after which the device makes a new key and each browser that knew the old one warns once; `peer-auth\` itself, when it is not a plain folder or its owner is not an administrator, to `peer-auth.set-aside`, whole, saying `machine tree: peer-auth that was not the machine's as found is kept aside whole`; and a config the save refused, or one a fresh save keeps nothing of, to `config.toml.set-aside`, saying `machine tree: the machine config that was not the machine's as found is kept aside` (`crates/agent-core/src/machine_tree.rs:3658`). On a tree that passes the check, nothing is kept aside. A `.prev` whose own owner or entries were open, and which cannot be moved, stays at its name, keeping the entries it was found with as its own. Anything else that cannot be moved stops the save with every owner and entry as found, naming the file and what to do (`machine tree: a file that was not the machine's as found is not moved; the save stops`), and Setup and `roomlerd enroll --machine-global` stop there before they spend the enrollment token. With `ROOMLERD_MACHINE_TREE_CHECK=0`, a `.prev` a start would not take is still set aside, and a key file, `peer-auth\` or a config that was not the machine's is said in one line ending `ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is`, and left. A config that was not the
-  machine's is never run, never folded into (below), and `roomlerd re-enroll`
-  and `roomlerd org` refuse it with nothing sent. Such a device stays without
-  SYSTEM mode until the entry is removed and an elevated Setup or `roomlerd
-  enroll --machine-global` writes a fresh config: an Explorer prompt confirmed
-  by an account that is an administrator only through a domain group is the
+  tick, until an elevated save writes a closed tree. An elevated save whose config does not load takes the `.prev` beside it only where a start would, by the same rule: from one a start refuses it recovers nothing, and it says so in one line (#4453, `crates/agent-core/src/config.rs:4008`). Whatever the config's state, an elevated save (its merge base, its write, and the taking of the machine folder and its parent) keeps aside each file in the machine folder that a reader loads and that was not the machine's as found, by this rule, and deletes none. Each goes to a name no reader loads (`-1` to `-9` when that name is in use, so nothing is written over): a `.prev` to `config.toml.prev.set-aside` beside it, saying `machine tree: a config.toml.prev that a start would not take is set aside`; a key file in `peer-auth\` to `peer-auth.<name>.set-aside` in the machine folder, saying `machine tree: a key file that was not the machine's as found is kept aside`, after which the device makes a new key and each browser that knew the old one warns once; `peer-auth\` itself, when it is not a plain folder or its owner is not an administrator, to `peer-auth.set-aside`, whole, saying `machine tree: peer-auth that was not the machine's as found is kept aside whole`; and a config the save refused, or one a fresh save keeps nothing of, to `config.toml.set-aside`, saying `machine tree: the machine config that was not the machine's as found is kept aside` (`crates/agent-core/src/machine_tree.rs:3681`). On a tree that passes the check, nothing is kept aside. A `.prev` whose own owner or entries were open, and which cannot be moved, stays at its name, keeping the entries it was found with as its own. Anything else that cannot be moved stops the save with every owner and entry as found, naming the file and what to do (`machine tree: a file that was not the machine's as found is not moved; the save stops`), and Setup and `roomlerd enroll --machine-global` stop there before they spend the enrollment token. With `ROOMLERD_MACHINE_TREE_CHECK=0`, a `.prev` a start would not take is still set aside, and a key file, `peer-auth\` or a config that was not the machine's is said in one line ending `ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is`, and left. A config that was not the
+  machine's is never run, never folded into (below), and `roomlerd re-enroll` and `roomlerd
+  org` refuse it with nothing sent (they load only the config file they judged, read through
+  the same open file). Such a device stays without SYSTEM mode until the entry is removed and
+  an elevated Setup or `roomlerd enroll --machine-global` writes a fresh config: an Explorer
+  prompt confirmed by an account that is an administrator only through a domain group is the
   realistic way there.
 
   Then it checks the tree: each entry a plain folder or file, owned by SYSTEM
@@ -938,7 +938,7 @@ Details worth knowing:
   step that ran the installer for one started without elevation) and
   `roomlerd enroll --machine-global` take the machine folder and
   `%PROGRAMDATA%\roomler` for Administrators before they save
-  (`crates/agent-core/src/config.rs:5139`): the repair takes over nothing
+  (`crates/agent-core/src/config.rs:5295`): the repair takes over nothing
   another account owns, and a person's daemon may have made both to stage
   received files before the service ever ran. The folder's owner and nothing
   else; for `%PROGRAMDATA%\roomler` its owner, and what it inherits derived
@@ -956,7 +956,7 @@ Details worth knowing:
   warns. And with
   `roomlerd adopt-enrollment` they carry an
   existing machine config over only when it is private to the computer's
-  administrators once the repair has run (`machine_tree.rs:1529`), and was the
+  administrators once the repair has run (`machine_tree.rs:1532`), and was the
   machine's as found before it (#3666; Setup reads it before it seals
   `%PROGRAMDATA%\roomler`): one that is not is set aside, and a fresh one is
   written in its place, keeping no `.prev` and no key this build does not know
@@ -3006,8 +3006,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:8778`](../agents/roomlerd/src/signaling.rs#L8778)), built
-into the caps by one function ([`:8839`](../agents/roomlerd/src/signaling.rs#L8839)).
+`rc_*` floor ([`signaling.rs:8782`](../agents/roomlerd/src/signaling.rs#L8782)), built
+into the caps by one function ([`:8843`](../agents/roomlerd/src/signaling.rs#L8843)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
@@ -3783,8 +3783,8 @@ sequenceDiagram
 | Side of the race | Since #3080 | Where |
 |---|---|---|
 | **The reader** | The reap reads `ps` until `ps` **exits**, never until end-of-file, within 10 s, on the blocking pool. The child is reaped either way. A `ps` that fails or runs out of time only skips the reap, which leaves things as they were before #2987 | `agents/roomlerd/src/macos_supervisor.rs:1764`, `:1713`; `crates/tunnel-core/src/child.rs:86` |
-| **The holders** | The two long-lived children spawned at start, `route -n monitor` and the worker chain, mark every descriptor above stderr close-on-exec between `fork` and `exec`. Neither keeps a pipe but its own stdio | `crates/tunnel-core/src/child.rs:450`, `crates/tunnel-core/src/overlay/netstate.rs:1380`, `macos_supervisor.rs:1504` |
-| **A second reader** | netstate's `route -n get` is read the same bounded way, within 5 s | `crates/tunnel-core/src/overlay/netstate.rs:1090` |
+| **The holders** | The two long-lived children spawned at start, `route -n monitor` and the worker chain, mark every descriptor above stderr close-on-exec between `fork` and `exec`. Neither keeps a pipe but its own stdio | `crates/tunnel-core/src/child.rs:450`, `crates/tunnel-core/src/overlay/netstate.rs:1616`, `macos_supervisor.rs:1504` |
+| **A second reader** | netstate's `route -n get` is read the same bounded way, within 5 s | `crates/tunnel-core/src/overlay/netstate.rs:1326` |
 
 ⚠️ **Restoring a Mac on a release without the fix.** Kill the daemon's own
 `route -n monitor` child by its PID, after checking that its parent PID is the
@@ -3990,7 +3990,7 @@ flowchart TD
   set it for the `Roomler` service and for its worker: a SystemContext worker
   inherits the service's environment, and one started as the person is handed
   the switch ([FR-156 P1c](fr/FR-156-update-never-cuts-live-work-by-surprise.md#kill-switches),
-  `worker_switches`, `crates/tunnel-core/src/env.rs:331`), so the 2223 server
+  `worker_switches`, `crates/tunnel-core/src/env.rs:344`), so the 2223 server
   and the worker's count agree. If the worker cannot be started with it, it
   is started without it, and the service's log says so in a WARN that names
   FR-156 P1c. A machine-wide value reaches the service and a SystemContext
@@ -4099,7 +4099,7 @@ until the next transition. Since FR-156 D6 the move it waits out is a move of
 the **control path**, the way the daemon reaches its server. netstate stamps
 such a move apart from its Major, from the same change
 (`last_control_path_move_within`,
-`crates/tunnel-core/src/overlay/netstate.rs:458`), and
+`crates/tunnel-core/src/overlay/netstate.rs:509`), and
 `net_transition_recent` reads that stamp (`agents/roomlerd/src/updater.rs:213`;
 `gate_moved`, `:5236`). `busy::now` fills `Busy`'s move from it
 (`agents/roomlerd/src/busy.rs:130`), so every gate that reads `Busy` waits out
@@ -4112,9 +4112,10 @@ restart onto a replaced binary, and a Mac's update helper, through
 |---|---|---|
 | the far lookup moved: onto another interface or gateway, or a full-tunnel VPN that connects, reroutes or drops, or this device's own exit coming or going | yes | yes |
 | the uplink beneath an active exit moved | yes | yes |
-| an address was lost on the interface the lookup or the uplink leaves by, before or after the change: a lease renumbered, an IPv6 temporary address that expired, a full-tunnel VPN's adapter at its disconnect | yes | yes |
-| an interface that neither the lookup nor the uplink leaves by ended, or lost an address: a container's, a pod's or a WSL adapter's | yes | no |
-| an address or an interface came, the lookup stayed, and nothing was lost | no | no |
+| the route to the server moved: the lookup toward the address the control connection is connected to took another interface or gateway, or newly fails or newly answers, as when a split-tunnel VPN starts or stops routing the server's own address (FR-156 P2b1b) | no, on its own | yes |
+| an address was lost on the interface the lookup, the uplink or the route to the server leaves by, before or after the change: a lease renumbered, an IPv6 temporary address that expired, a full-tunnel VPN's adapter at its disconnect, or a split tunnel's that routes the server | yes | yes |
+| an interface that none of them leaves by ended, or lost an address: a container's, a pod's or a WSL adapter's | yes | no |
+| an address or an interface came, every lookup stayed, and nothing was lost | no | no |
 
 - **Why.** Before D6, R5b waited out any Major, and an address lost on any
   interface is one, a link-local IPv6 address too, since the sample skips
@@ -4124,36 +4125,72 @@ restart onto a replaced binary, and a Mac's update helper, through
   often, and an update there could wait out the cap. Those interfaces carry
   neither the lookup nor the uplink, so their end no longer holds an update. A
   corporate full-tunnel VPN that reroutes still does: it moves the lookup.
-- **The rule** (`lost_on_control_path`, `netstate.rs:353`). The
-  interfaces are the lookup's and the uplink's, for both address families,
-  before and after the change, named the way the lookup names them: by the
-  interface index on Windows, by the device's name on Linux and macOS, where an
-  alias's address (`eth0:1`) counts for its device. An interface that ended
-  lost every address it held. A split-tunnel VPN moves neither the lookup nor
-  the uplink, even when it routes the server's own address, so its connect and
-  its disconnect hold no update. A route lookup toward that address is
-  [FR-156's Decision 16](fr/FR-156-update-never-cuts-live-work-by-surprise.md#decisions),
-  for P2b's later part.
+- **The rule** (`lost_on_control_path`, `netstate.rs:400`). The
+  interfaces are the lookup's, the uplink's and each route to the server's, for
+  both address families, before and after the change, named the way the lookup
+  names them: by the interface index on Windows, by the device's name on Linux
+  and macOS, where an alias's address (`eth0:1`) counts for its device. An
+  interface that ended lost every address it held. A split-tunnel VPN moves
+  neither the lookup nor the uplink. When it routes the server's own address,
+  it moves the route to the server, so its connect and its disconnect each hold
+  an update
+  ([FR-156's Decision 16](fr/FR-156-update-never-cuts-live-work-by-surprise.md#decisions),
+  built in P2b1b); one that routes only other addresses holds none.
+- **The route to the server** (FR-156 P2b1b). Its address is the TCP peer of
+  each control socket, noted at the connect (`note_control_peer`,
+  `agents/roomlerd/src/ws_connect.rs:421`): the last one per server (a redial
+  goes where the last connect went), each address once, for at most 8 servers
+  (`CONTROL_PEERS_CAP`, `netstate.rs:526`), and never a loopback peer.
+  The control socket dials no HTTP proxy, so the peer is the server's own
+  address. netstate looks up the route toward each at every
+  sample (`sample_server_routes`, `netstate.rs:601`), with the lookup it
+  already runs toward a far address: `GetBestRoute2` in-process on Windows,
+  one `ip route get` on Linux and one `route -n get` on macOS. A move is an
+  address both samples hold whose lookup took another interface or gateway,
+  or newly fails or newly answers (`diff`, `netstate.rs:320-324`). An address
+  in one sample only (a first connect's, or a new server's) is a baseline and
+  no move: a connect to an address new to netstate pokes it, and it looks the
+  address up as a baseline (`with_baselines`, `netstate.rs:625`), never in
+  place of a route it already holds. A sample runs when netstate starts and
+  after each burst of the OS's own route and address notifications (750 ms
+  quiet, at most every 3 s in a storm), never on a timer, so the lookups add
+  no wake-up of their own.
+- **Not a Major.** P2b1's causes are each a Major too. A move of the route to
+  the server alone is not: it moves no socket the other lanes reconcile, so
+  netstate publishes it as the same immaterial wake-up that burst always was,
+  with the control path's flag set, and every other reader of netstate reads
+  it as before. A split tunnel's disconnect is a Major all the same when its
+  adapter's address is lost.
 - **Not damped.** netstate's flap cooldown demotes a second Major within 2 min
   to a Minor, to spare the lanes a Major fires. The control path's stamp
   fires nothing, and the cooldown would hide a move of the lookup behind a
   container's Major a moment before it, so every move of the control path
-  stamps (`netstate.rs:702`). The monitor writes the stamp itself,
+  stamps, a move of the route to the server that changed nothing else too
+  (`netstate.rs:936`). The monitor writes the stamp itself,
   before it tells any subscriber, so the gate cannot miss a move to a lag.
 - **The cap is unchanged.** A move still defers by 2 min, and the cap forces
   after 7 defers in a row, about 14 min.
-- **The switch.** `ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0` waits out any Major,
-  as before D6. It is set where `ROOMLERD_LIVE_WORK_PROOF` is
+- **The switches.** `ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0` waits out any Major,
+  as before D6, whatever the next switch says. `ROOMLERD_UPDATE_SERVER_ROUTE=0`
+  keeps no control socket's address and looks up no route toward the server,
+  so the control path is the lookup and the uplink alone, as before P2b1b
+  (`server_route_enabled`, `netstate.rs:519`). Each is set where
+  `ROOMLERD_LIVE_WORK_PROOF` is
   ([above](#an-update-waits-for-live-work-3429)), and a Windows service and a
-  supervised Mac's root daemon hand it on to their worker the same way
-  (`LIVE_WORK_SWITCHES`, `crates/tunnel-core/src/env.rs:317`). On
-  Windows the worker runs the update gate. A Mac's helper reads the root
-  half's move alone (`agents/roomlerd/src/helper_gate.rs:240`), so there the
-  root daemon's own value decides.
+  supervised Mac's root daemon hand both on to their worker the same way
+  (`LIVE_WORK_SWITCHES`, `crates/tunnel-core/src/env.rs:326`). On
+  Windows the worker runs the update gate and dials the control socket. A
+  Mac's helper reads the root half's move alone
+  (`agents/roomlerd/src/helper_gate.rs:240`), so there the root daemon's own
+  values decide.
 - **The log.** netstate's line says which a change was:
-  `netstate: network changed severity=Major control_path=false absorbed=0
-  sample_ms=2 delta.summary=default_moved=false …` for a container's
-  interface, and `control_path=true` for a move of the lookup.
+  `netstate: network changed severity=Major control_path=false
+  server_route=false absorbed=0 sample_ms=2 delta.summary=default_moved=false …`
+  for a container's interface, and `control_path=true` for a move of the
+  lookup. A move of the route to the server that changed nothing else logs
+  `netstate: the route to the server moved severity=Minor control_path=true
+  server_route=true …`, its summary ending `server=<address> via <interface>`,
+  so every `network changed` line stays a material change.
 
 #### An operator's push and its deadline (FR-156 P2a)
 

@@ -3,8 +3,10 @@
 **Issue:** [#4491](https://github.com/gjovanov/roomler-ai/issues/4491) · **Status:** P1, P1c and P1d built
 ([#4523](https://github.com/gjovanov/roomler-ai/pull/4523), [#4588](https://github.com/gjovanov/roomler-ai/pull/4588),
 [#4646](https://github.com/gjovanov/roomler-ai/pull/4646)); P1 and P1c field-verified on 0.4.241, P1 on Windows and
-Linux and P1c on Windows; F2, on the Mac, open; P1b done (#4457's hold kept, Decision 11); P2b1 built, in review;
-the rest of P2, and P3–P5, not built. D1, D2, D4, D5, D6 and D7 are ruled (Decisions 9, 12, 11, 10, 13 and 14), and
+Linux and P1c on Windows; F2, on the Mac, open; P1b done (#4457's hold kept, Decision 11); P2a and P2b1 merged
+([#4756](https://github.com/gjovanov/roomler-ai/pull/4756), [#4757](https://github.com/gjovanov/roomler-ai/pull/4757)),
+P2b1 not yet field-verified (F5b); P2b1b (Decision 16, the route to the server) built, in review; the rest of P2, and
+P3–P5, not built. D1, D2, D4, D5, D6 and D7 are ruled (Decisions 9, 12, 11, 10, 13 and 14), and
 the report's shape with them (Decision 15); D3 and D8–D10 are open, each with a proposal.
 **From:** the issue's design, and the operator's rulings of 2026-11-27 on
 [#3429](https://github.com/gjovanov/roomler-ai/issues/3429#issuecomment-7214879318) (the push, the notice, the rejoin)
@@ -321,6 +323,8 @@ Decision 13, ruled 2026-12-01 (anchors at `dcbfe139e`, not at the spec's own pin
   `next_major` reads a lag as a Major (`netstate.rs:425-426`): a delta lost to the lag may have been one.
 - **What it changes.** The end of a container's, a pod's or a WSL adapter's interface no longer holds an update. A
   corporate full-tunnel VPN that reroutes still does: it moves the lookup.
+- **The route to the server.** Decision 16 adds the route toward the server's own address to the control path, built
+  in P2b1b, so a split tunnel that routes that address holds an update too (F5c).
 - **At the cap.** A move at the cap defers again and rechecks in 120 s, even with live work counted. Today
   `periodic_gate` picks the hour whenever work is counted (`updater.rs:3816-3820`), so P2b changes that choice too.
   Once the move's window has passed, the cap forces over the live work, with the warning (and the notice, from P3).
@@ -490,6 +494,7 @@ sequenceDiagram
 | P1 | `ROOMLERD_LIVE_WORK_PROOF=0` | no keepalives (both configs as today), every open SSH connection counts, and no tunnel flow counts |
 | P2a | on the server, `rc.update_wait` (`ROOMLER__RC__UPDATE_WAIT`) | every push goes out with `deadline_secs: 0`, and the dashboard offers no deadline. A device that waits then installs at once over cuttable work, and still waits out a wedge |
 | P2b1 | `ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0` | the update gate waits out any material Major again, as before D6, so a container's, a pod's or a WSL adapter's interface ending holds an update too. netstate's Major and its other subscribers are the same either way |
+| P2b1b | `ROOMLERD_UPDATE_SERVER_ROUTE=0`, handed on with P2b1's | netstate keeps no control connection's address and looks up no route toward the server, so the control path is P2b1's: a split tunnel that routes the server's own address holds no update. `ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0` still waits out any material Major, whatever this switch says |
 | P2b | `ROOMLERD_UPDATE_DEADLINE=0` | on Windows and a Linux system install: a push installs at once, and the cap forces over a move, both as today, and the device advertises no `update-wait`, so the server reads `waits: false` |
 | P2b2 | `ROOMLERD_UPDATE_DEADLINE=0`, on the per-user daemon | the push wakes the root helper, and the watch restarts at idle or cuts at its 24 h ceiling, as today; no `update-wait` |
 | P2c | the same switch, read by the daemon and carried to the Mac's helper in `LiveWorkInfo` | the helper's rules as today; no `update-wait` on the Mac |
@@ -588,6 +593,21 @@ design, so the RED rule is not theirs.
 | W19 | `updater::a_push_the_device_drops_is_reported` | auto-update off: the word answers the push as dropped. A secondary org's socket: dropped and logged as today, and that row carries no word, since only the primary's does; its `update_mode` already has the server refuse the push (Decision 15) |
 | W20 | `helper_gate::a_waiting_helper_is_woken_again_while_a_push_waits` | a push that waits past the time the helper stays awake: the daemon wakes it again, by changing its wake file in place, as #4372's fix reads a wake |
 | W21 | `helper_gate::a_push_in_the_helpers_cooldown_waits_it_out` | a push inside the helper's install cooldown is waited out, not dropped |
+| W22 | tunnel-core `netstate::a_move_of_the_route_to_the_server_is_a_control_path_move_and_no_major` | the route toward the server's address alone moves: a split tunnel takes it, another gateway on the same interface, a lookup that newly fails, one that newly answers. Each is a move of the control path, immaterial and no Major, and a lagged reader's rule reads it as a control-path move and not as a Major |
+| W23 | tunnel-core `netstate::a_server_address_in_one_snapshot_only_is_a_baseline_and_no_move` | an address new to netstate, and one no longer kept, give no delta. A guard: green on the seam by design |
+| W24 | tunnel-core `netstate::an_address_lost_on_the_server_routes_interface_is_a_control_path_move` | an address lost on the interface the route to the server leaves by: a Major, as ever, and a move of the control path |
+| W25 | tunnel-core `netstate::the_route_to_the_server_changes_no_other_verdict` | a container's end, a far lookup's move, a new address and a LAN capture's onset, each with the route to the server moving and not: the severity, `material`, the far lookup's move, the address counts and the exit's own capture are what the same change gives without a server address. A guard |
+| W26 | tunnel-core `netstate::the_server_route_switch_off_looks_up_no_route` | `ROOMLERD_UPDATE_SERVER_ROUTE=0`: no lookup at all, and a split tunnel that takes the server's address moves nothing; on, one lookup per address. The switch's cell, green on the seam by design |
+| W27 | tunnel-core `netstate::the_control_peers_keep_each_servers_last_address_once_up_to_the_cap` | a server's next address replaces its own and no other's; each address once; a loopback address never; an IPv4-mapped address kept as IPv4; past 8 servers the oldest goes. The seam's plumbing |
+| W28 | tunnel-core `netstate::a_baseline_never_replaces_a_route_already_held` | a new address takes its baseline, and a route held stays as it was sampled. The seam's plumbing |
+| W29 | tunnel-core `netstate::a_new_control_address_takes_a_baseline_and_its_routes_move_is_stamped` | the monitor: a connect's new address is looked up as a baseline and nothing is published; a split tunnel then takes the server's address: a move of the control path, stamped, no Major; the snapshot published holds the new lookup; one INFO line, `netstate: the route to the server moved`, and no `network changed` line |
+| W30 | tunnel-core `netstate::the_flap_cooldown_does_not_hide_a_server_route_move_behind_a_containers_major` | the monitor: a container's veth ends (a Major, stamped, and not the control path); a second later a split tunnel takes the server's address: no Major, and the control path stamped, undamped |
+| W31 | tunnel-core `env::the_switches_handed_on_include_the_server_routes` | `LIVE_WORK_SWITCHES` names the switch by its constant |
+| W32 | tunnel-core `env::the_server_route_switch_is_handed_on_as_the_service_reads_it` | `0`, `false`, `Off` and ` no ` hand on `0`; `1` and an empty value hand on `1` |
+| W33 | tunnel-core `env::a_worker_the_server_route_switch_cannot_be_handed_to_is_warned_about` | a start that cannot hand it on is followed by the plain start, and one WARN names the switch, its value and what the worker then counts |
+| W34 | `win_service::supervisor::the_services_server_route_switch_replaces_the_persons_own` (Windows CI) | the service's `0` replaces the person's own `=1` in the worker's environment block |
+| W35 | `ws_connect::a_control_sockets_address_is_its_tcp_peer_on_both_paths` | against a loopback front, the address netstate is handed is the TCP peer, under the server's `host:port`, on the address literal's path and on the address cache's. The seam's plumbing |
+| W36 | `updater::the_gate_holds_for_a_move_of_the_route_to_the_server` | the gate holds for a move of the control path that is no Major, and with `ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0` it does not. A guard: P2b1 made the gate read the control path's stamp, and W22–W30 say what stamps it |
 | K2a | fleet: `rc.update_wait` off | every push goes out with `deadline_secs: 0`, and the dashboard offers no deadline. Green on the seam by design |
 | K2b | `updater`: `ROOMLERD_UPDATE_DEADLINE=0` | a push takes today's forced arm, the cap forces over a move, and the device advertises no `update-wait`. Green on the seam by design |
 | K2c | `helper_gate`: the switch carried in `LiveWorkInfo` | a daemon that reads it off gives the helper today's rule, and so does an older daemon's answer |
@@ -626,6 +646,7 @@ The periodic check runs at a 1-hour interval, as #3429's AC7 read set it.
 | F4 | P2b | a bulk push to two guests, one with a remote-control session open | both install at once. The busy one logs `forced update proceeding despite: 1 remote-control session(s)` and its session is cut; the result shows only `delivered` | the idle guest installs at once. The busy one's row reads waiting, for 1 remote-control session, until the deadline, and it installs within a minute of the session's end |
 | F5 | P2b | a push with "now" right after a network move on the guest | the install at once, beside the move | the row reads waiting for the move, and the install comes after its window |
 | F5b | P2b1 | D6's cell: a lab Linux guest with Docker, running a container that exits every 3 minutes; a push, then a periodic check | read first: whether the container interface's end logs a Major (`netstate: network changed` with `severity=Major`). If it does, the periodic check defers for it 120 s at a time, and installs only when the cap forces | on P2b1: the periodic check installs at its first look, with no defer for a move, and netstate logs the container interface's end with `control_path=false`. With P2b: a push and a periodic check both install, and the row never reads waiting for a move |
+| F5c | P2b1b | Decision 16's cell: on a lab Linux guest, a host route for the server's address through a second interface that also reaches it, added, and later removed, with nothing else changed; a periodic check inside the next 10 minutes of each. It runs after the release that carries P2b1b | read first: netstate logs neither change at INFO, and the periodic check goes ahead at its first look | each change logs `netstate: the route to the server moved` with `control_path=true` and `server_route=true`, and the periodic check inside the next 10 minutes defers 2 min at a time for the move (`the network moved in the last 10 min`), until its window has passed |
 | F4m | P2c | F4 on a lab Mac, read twice: with the session on the root half, then on the person's half | the helper installs at once over the session, and the session is cut | on each half, the row reads waiting, for that session, until the deadline, and the update installs within a minute of the session's end |
 | F5m | P2c | F5 on a lab Mac, with a session open on each half | the install at once, beside the move | the row reads waiting for the move; after its window the update installs over both sessions, with the warning |
 | F6 | P3 | F4 with the session held past a 5-minute deadline, beside an SSH session | no countdown; the session ends `agent_disconnect`; the SSH client is told nothing and waits on its carrier | the viewer counts down 60 s with the version; the session ends `agent_hangup` with `limit: update`, shown as an update; the SSH client prints the line, then `Received disconnect … 11:` with the reason |
@@ -645,13 +666,13 @@ candidate, and is logged under the same box; a failure there reopens it.
 
 ## Phases
 
-Ship order: P1 first, since it is #4469's fix and the input every other phase reads; then P2, in five pull requests
-(P2a, P2b1, P2b, P2b2 and P2c), then P3, P4 and P5. Each phase ships behind its switch and is field-proven before
+Ship order: P1 first, since it is #4469's fix and the input every other phase reads; then P2, in six pull requests
+(P2a, P2b1, P2b1b, P2b, P2b2 and P2c), then P3, P4 and P5. Each phase ships behind its switch and is field-proven before
 the next one starts. The rule is read per platform, as ruled on 2026-12-01: P2a and P2b start on P1's Windows and
 Linux proof (AC2, AC4), and P2c waits for the Mac's F2 (AC3) and for #4372's last read. P2a changes no device's
 behaviour until a device advertises the verb. The server's half of P2, P3 and P4 is served before the agent release
 that uses it, and P3's announcement only from the build that carries the viewer's rule. No part of P2 rides agent
-0.4.242: its first agent change rides 0.4.243 at the earliest.
+0.4.242: its first agent changes, P2a's compile-only lines, P2b1 and P2b1b, ride 0.4.243, the first release after it.
 
 | Phase | What | Kill switch, or back-out | Status |
 |---|---|---|---|
@@ -660,9 +681,10 @@ that uses it, and P3's announcement only from the build that carries the viewer'
 | P1b | D4: #4457's hold retired or kept, once F1 is GREEN on Windows and Linux | none: the hold's code is unchanged | done 2026-11-30: the hold kept (Decision 11, [the ruling](https://github.com/gjovanov/roomler-ai/issues/4491#issuecomment-7268438050)); its code unchanged, its two comments brought up to date with P1 |
 | P1c | the Windows service hands the live-work switch it reads to the worker it starts as the person, and starts it as before if that fails; P1c-1–P1c-11 | the old binary (no switch of its own) | merged 2026-11-29 ([#4588](https://github.com/gjovanov/roomler-ai/pull/4588), `edaf8a422`), field-verified on 0.4.241 (P1c's row) |
 | P1d | a one-row Mac's supervised worker, and a supervised two-row Mac's, is handed the FR-156 switches its root reads, from the one list P1c added; P1d-1–P1d-5 | the old binary (the worker reads the default) | merged 2026-11-29 ([#4646](https://github.com/gjovanov/roomler-ai/pull/4646), `62b051635`), not yet field-verified (F2, on the Mac) |
-| P2a | first, the server: `deadline_secs` and `push_id` on `rc:agent.update` and on both push routes, which resolve the deadline (900 s by default, 7 h at most, 0 with the switch off); `waits` and the target's `push_id` on the result; the verb `update-wait`; the dashboard's deadline, each device's report from its caps, and "sent, no answer yet"; the two agent edits it needs to compile, which change nothing; W11–W14, K2a. It is served on prod before any agent release that carries P2b is published | `rc.update_wait` | — |
-| P2b1 | D6's move of the control path, in a pull request of its own, ahead of the rest of P2b: netstate's second stamp (the far lookup or the uplink beneath an exit moved, or an address was lost on an interface that either of them leaves by), not damped by the flap cooldown; the update gate reads it wherever `Busy` is read (Windows, a Linux system install, the per-user daemon's restart onto a replaced binary, and a Mac's helper through `live_work`); the switch, handed on with P1's; its cells; F5b | `ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0` | built, in review; rides 0.4.243 at the earliest |
-| P2b | after P2a's merge, the daemon on Windows and on a Linux system install: the push's arm (one pending push, a look every 60 s, the gate read again after the download, the install at the deadline with the warning), the cooldown waited out, the wedge rule on every path and at the cap (a move rechecks in 120 s), D6's backstop at a day and the marker's install-only wedge (D6's move of the control path is P2b1, above), Decision 16's route lookup toward the server's own address, the report's word on the caps, and the verb on these two paths; W1–W8, W15–W19, K2b; F4 and F5. Its release is published only once P2a is served on prod | `ROOMLERD_UPDATE_DEADLINE=0` | — |
+| P2a | first, the server: `deadline_secs` and `push_id` on `rc:agent.update` and on both push routes, which resolve the deadline (900 s by default, 7 h at most, 0 with the switch off); `waits`, the target's `push_id` and its `deadline_secs` on the result; `features.update_wait` on `/api/capabilities`, which the page reads fail-closed; the verb `update-wait`; the dashboard's deadline, each device's report from its caps, and "sent, no answer yet"; the two agent edits it needs to compile, which change nothing; W11–W14, K2a. It is served on prod before any agent release that carries P2b is published | `rc.update_wait` | merged 2026-12-01 ([#4756](https://github.com/gjovanov/roomler-ai/pull/4756), `9c5f3af1c`); served on prod from the first promote after agent 0.4.242's push; its agent edits ride 0.4.243 |
+| P2b1 | D6's move of the control path, in a pull request of its own, ahead of the rest of P2b: netstate's second stamp (the far lookup or the uplink beneath an exit moved, or an address was lost on an interface that either of them leaves by), not damped by the flap cooldown; the update gate reads it wherever `Busy` is read (Windows, a Linux system install, the per-user daemon's restart onto a replaced binary, and a Mac's helper through `live_work`); the switch, handed on with P1's; its cells; F5b | `ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0` | merged 2026-12-01 ([#4757](https://github.com/gjovanov/roomler-ai/pull/4757), `f4ff64f77`); rides 0.4.243; not yet field-verified (F5b) |
+| P2b1b | Decision 16's route to the server, in a pull request of its own, ahead of P2b's arm: the address of each control socket (its TCP peer, the last one per server, at most 8 servers), a route lookup toward each at every netstate sample beside the far lookup, and a move of one (another interface or gateway, or a lookup that newly fails or newly answers) is a move of the control path and no Major; its switch, handed on with P2b1's; W22–W36; F5c | `ROOMLERD_UPDATE_SERVER_ROUTE=0` | built, in review; rides 0.4.243, the first release after 0.4.242 |
+| P2b | after P2a's merge, the daemon on Windows and on a Linux system install: the push's arm (one pending push, a look every 60 s, the gate read again after the download, the install at the deadline with the warning), the cooldown waited out, the wedge rule on every path and at the cap (a move rechecks in 120 s), D6's backstop at a day and the marker's install-only wedge (D6's move of the control path is P2b1, and Decision 16's route to the server P2b1b, above), the report's word on the caps, and the verb on these two paths; W1–W8, W15–W19, K2b; F4 and F5. It merges after P2b1b, since it ends the cap's force over a move, and its release is published only once P2a is served on prod | `ROOMLERD_UPDATE_DEADLINE=0` | — |
 | P2b2 | after P2b, the per-user Linux daemon under its root helper (D7): the pending push kept in-process and read by the replaced-binary watch, the root helper's cooldown waited out, an unsupervised daemon's report, the watch's bound and the deadline on P1's host clock, and the verb from this pull request; its own cells | `ROOMLERD_UPDATE_DEADLINE=0` | — |
 | P2c | once the Mac's F2 (AC3) and #4372's last read are done, the Mac helper's deadline rule: a recorded push is a deadline over both halves, never over the root half's move; the helper's cooldown waited out, and a waiting helper woken again; the deadline in `LiveWorkInfo` and in FR-147's child reply; the verb on the Mac; W9, W10, W20, W21, K2c, L2; F4m and F5m | the same switch, carried to the helper in `LiveWorkInfo` | — |
 | P3 | the notice and the update end: the arm, the viewer's countdown and its retry rule, the host's surfaces, SSH's line and disconnect with the Windows carry's frame, the Mac's verb, the hub's `update` limit and its announcement; N1–N8 | `ROOMLERD_UPDATE_NOTICE=0`; `rc.update_end` | — |
@@ -697,12 +719,16 @@ that uses it, and P3's announcement only from the build that carries the viewer'
   the Mac helper. With nothing live it installs at once; with live work it waits, and installs when the work ends;
   when the deadline passes it installs, with the warning (AC9 holds the notice); a wedge is waited out, even by
   "now". "Each RED on master first" holds for the cells that change behaviour. The guards W1, W10 and W6's first
-  half pin today's behaviour and pass on master by design.
-- [ ] **AC7** (P2 field): F4 and F5, F5b on Linux, and F4m and F5m on the Mac. In a bulk push to two lab guests, one
-  with a session open, the idle guest installs at once, the other waits and the admin sees it waiting, for each
-  target, and it installs when its session ends. A push with "now" waits out a network move. On a Linux guest whose
-  containers come and go, a push and a periodic check both install, and the row never reads waiting for a move
-  (F5b). On a lab Mac the same holds with a session on the root half and with one on the person's (F4m, F5m).
+  half pin today's behaviour and pass on master by design. W22–W36 cover Decision 16's route to the server (P2b1b),
+  each RED on its seam, except its guards, its switch's cell and its plumbing (W23, W25–W28, W35, W36), green there
+  by design.
+- [ ] **AC7** (P2 field): F4 and F5, F5b and F5c on Linux, and F4m and F5m on the Mac. In a bulk push to two lab
+  guests, one with a session open, the idle guest installs at once, the other waits and the admin sees it waiting,
+  for each target, and it installs when its session ends. A push with "now" waits out a network move. On a Linux
+  guest whose containers come and go, a push and a periodic check both install, and the row never reads waiting for
+  a move (F5b). A host route for the server's own address through another interface, added and then removed, is
+  each time a move that an update waits out (F5c). On a lab Mac the same holds with a session on the root half and
+  with one on the person's (F4m, F5m).
 - [ ] **AC8** (P3 field): F6. With a session open past the deadline, the viewer shows the countdown, the session ends
   as an update and is recorded and shown so, and an SSH client prints the notice, then the reason.
 - [ ] **AC9** (P3 unit cells, each RED on master first): N1–N8, with the notice on every path that cuts, the
@@ -859,7 +885,7 @@ The rulings on P2b1's review, of 2026-12-01
 the third is in the kill switches, the phases and F5b's row, and the fourth is #4755.
 
 16. **The control path is the route to the server itself.** P2b1 reads it from the far lookup and the uplink beneath
-    an exit, and P2b's later part adds the server's own route. The ruling:
+    an exit, and P2b1b adds the server's own route. The ruling:
     - **A split tunnel that routes the server's own address.** It moves neither the far lookup nor the uplink, so
       under P2b1 its connect and its disconnect hold no update. Before D6, its disconnect held one for the move's
       10-minute window. P2b1 is accepted with this gap, because the cap still forces over a move after about 14
@@ -867,6 +893,10 @@ the third is in the kill switches, the phases and F5b's row, and the fourth is #
     - **The route to the server.** P2b's later part, which ends that force, adds a route lookup toward the address
       the control connection is connected to (the proxy's address, when it runs through a proxy). A move of that
       lookup's interface or gateway is a move of the control path.
+    - **Built in P2b1b**, a pull request of its own ahead of P2b's arm and behind its own switch,
+      `ROOMLERD_UPDATE_SERVER_ROUTE` (ruled 2026-12-01, after P2b1's review). The control socket dials
+      no proxy, so the address is its TCP peer. A lookup that newly fails or newly answers is a move too; an
+      address only one sample holds is a baseline and no move; the move alone is no Major.
     - **This device's own exit, a clarification of Decision 13.** Its coming or going stays a move of the control
       path. It moves the far lookup, as it does today. A restart in that window would land inside the setup or
       teardown of the capture, so the gate keeps waiting it out.

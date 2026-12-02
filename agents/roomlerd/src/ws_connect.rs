@@ -404,6 +404,28 @@ fn upgraded(front: &str) {
     }
 }
 
+/// FR-156 P2b1b — the address a connected socket reached: its TCP peer, read
+/// off the stream itself, so the same on each of [`connect`]'s paths (the
+/// remembered address, an address literal, a name nothing knows). `None` when
+/// the OS no longer knows it (the connection has already ended).
+pub fn tcp_peer(ws: &Ws) -> Option<std::net::SocketAddr> {
+    ws.get_ref().get_ref().peer_addr().ok()
+}
+
+/// FR-156 P2b1b — a control socket to `url` is connected: netstate keeps the
+/// address it reached under its server's `host:port`, as P6 counts its
+/// upgrades, and looks up the route toward it at each sample
+/// (`netstate::note_control_peer`). The server and the address, or `None` for
+/// a URL with no host or a socket whose peer is unknown. A build with no
+/// overlay has no netstate, and the address goes nowhere.
+pub(crate) fn note_control_peer(url: &str, ws: &Ws) -> Option<(String, std::net::SocketAddr)> {
+    let server = front_of(&url.parse::<Uri>().ok()?)?;
+    let peer = tcp_peer(ws)?;
+    #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
+    tunnel_core::overlay::netstate::note_control_peer(&server, peer);
+    Some((server, peer))
+}
+
 /// #3656 — a loopback front for the dial tests. It records what each upgrade
 /// presented and answers it as the test says, so one test can stand in for a
 /// server or relay older than the header, a newer one, or one in between.
@@ -903,6 +925,39 @@ mod tests {
         assert!(
             named.has_changed().unwrap(),
             "the cache's path tells it too"
+        );
+    }
+
+    /// FR-156 P2b1b — a control socket's address is its TCP peer, read off
+    /// the connected stream, on both of `connect`'s paths: an address literal
+    /// (`connect_async`'s own) and a name only the address cache answers. It
+    /// is kept under the server's `host:port`, the key P6 counts upgrades by.
+    #[tokio::test]
+    async fn a_control_sockets_address_is_its_tcp_peer_on_both_paths() {
+        use test_front::Verdict;
+        let (base, _log) = test_front::start(|_| Verdict::Accept).await;
+        let local: std::net::SocketAddr = base.trim_start_matches("ws://").parse().unwrap();
+
+        let literal = format!("{base}/ws?role=agent&tid=t1");
+        let (ws, _) = connect(literal.clone().into_client_request().unwrap())
+            .await
+            .expect("the address literal's path upgrades");
+        assert_eq!(
+            note_control_peer(&literal, &ws),
+            Some((format!("127.0.0.1:{}", local.port()), local)),
+            "the address literal's path"
+        );
+
+        let hostport = format!("ctl-dns-p2b1b.invalid:{}", local.port());
+        tunnel_core::ctl_dns::remember(&hostport, &[local]);
+        let named = format!("ws://{hostport}/ws?role=agent&tid=t1");
+        let (ws, _) = connect(named.clone().into_client_request().unwrap())
+            .await
+            .expect("the address cache's path upgrades");
+        assert_eq!(
+            note_control_peer(&named, &ws),
+            Some((hostport, local)),
+            "the address cache's path"
         );
     }
 
