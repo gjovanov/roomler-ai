@@ -1384,13 +1384,18 @@ Before any agent rotates (P3), a daemon's first connection at its new generation
   that takes a label `rekey.json` names marks that entry `moot` after root's file is written, or is refused with
   nothing changed on the device while the entry is `requested` and the write keeps its enrollment there, and under
   `enroll` and `re-enroll` that refusal says the token is used.
-- [ ] **AC25** (P4, M20, M21, M84 to M96, F5): at root's daemon's start on a converted Mac with no `rekey.json`, once
+- [x] **AC25** (P4, M20, M21, M84 to M96, F5): at root's daemon's start on a converted Mac with no `rekey.json`, once
   the daemon has run `CLEAN_RUN_THRESHOLD_SECS`, one `pending` entry is written for each moved enrollment its root
   records name, by the first rule whose record is there, under the one-row lock and never over a `rekey.json` that
   is there; never one for root's primary, one root's kept file held, or one whose token's generation does not read.
   A file it cannot read, a `--revert` begun, a lock file it cannot use or `ROOMLERD_CREDENTIAL_ROTATION=0` records
   nothing, with a line, and the next start looks again; `ROOMLERD_ONE_ROW_REKEY_EXISTING=0` reads nothing. An undo
   that leaves the Mac one row is recorded at the gate, and one that puts root's file back is not.
+  Read 2026-12-02 on the published 0.4.242: F5 (the field log's 2026-12-02 row), on a lab Mac converted by 0.4.241.
+  Past the 300 s gate, root's daemon's start found the one-row lock held and recorded under it 5 s later, by rule 1:
+  one `pending` entry for the one moved label, none for root's primary. The second start, past its gate, found
+  `rekey.json` there and recorded nothing; the other clauses by M20, M21 and M84 to M96, green in the three lanes
+  on run [46587813278](https://github.com/gjovanov/roomler-ai/actions/runs/46587813278).
 
 ## Decisions
 
