@@ -617,7 +617,10 @@ impl Took {
     }
 }
 
-/// What the pump asks of its capture between frames, newest kept.
+/// What the pump asks of its capture between frames, newest kept. A reopen
+/// carries its rate, so the rate and the reopen keep the order they came in:
+/// a reopen spends a rate asked before it, and a rate asked after it is the
+/// one it opens at (#4782's second review, A2).
 #[derive(Default)]
 struct Commands {
     fps: Option<u32>,
@@ -760,9 +763,13 @@ impl Stage {
     }
 
     /// Open the capture again at `fps`, on the stage's thread: the old one is
-    /// dropped first. The transport flip's reopen.
+    /// dropped first. The transport flip's reopen. It carries its rate, so a
+    /// rate asked before it is spent.
     pub fn reopen_at(&self, fps: u32) {
-        self.shared.command(|c| c.reopen = Some(fps));
+        self.shared.command(|c| {
+            c.reopen = Some(fps);
+            c.fps = None;
+        });
     }
 
     /// The capture rungs (§6.9) since the last call.
@@ -884,8 +891,14 @@ impl ScreenCapture for StagedCapture {
         self.shared.command(|c| c.cap = Some(target));
     }
 
+    /// A reopen still waiting opens at this rate.
     fn set_target_fps(&mut self, fps: u32) {
-        self.shared.command(|c| c.fps = Some(fps));
+        self.shared.command(|c| {
+            c.fps = Some(fps);
+            if let Some(reopen) = c.reopen.as_mut() {
+                *reopen = fps;
+            }
+        });
     }
 
     fn backend(&self) -> &'static str {
