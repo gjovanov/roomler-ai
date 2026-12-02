@@ -213,7 +213,11 @@ struct PipelineInner {
     owner: Option<bson::oid::ObjectId>,
     /// #3918 — the owner's capture is known not to read an X server. One
     /// setter: [`Pipeline::publish_video_info`], from the arm of the capturer
-    /// that payload was made for. Two clearers, back to unknown (`false`):
+    /// that payload was made for, and its form for a payload made on a
+    /// capture stage, [`Pipeline::publish_staged_video_info`], which sets it
+    /// only if no open began since the payload's arm was read (FR-135 R4b:
+    /// the stage reopens on its own thread). Two clearers, back to unknown
+    /// (`false`):
     /// [`Pipeline::capture_opens_again`], because a reopen's new capturer can
     /// be of another arm (an explicit arm that falls through to the X server)
     /// and publishes its arm only after its first frame went out, or, after
@@ -232,7 +236,8 @@ struct PipelineInner {
     /// through to the virtual desktop's X server.
     capture_not_x: bool,
     /// FR-135 R4b — how many times the owner's capture was opened again
-    /// ([`Pipeline::capture_opens_again`]). Read only by
+    /// ([`Pipeline::capture_opens_again`], through the pipeline or the
+    /// stage's [`PipelineOpens`]). Read only by
     /// [`Pipeline::publish_staged_video_info`].
     opens_epoch: u64,
     /// Millis (process-epoch) of the owner's last loop iteration —
@@ -668,11 +673,34 @@ impl Pipeline {
 
     /// FR-135 R4b — [`Self::publish_video_info`], for a payload the FFmpeg
     /// pump built on a capture stage while the capture's opens stood at
-    /// `opens_epoch` ([`Self::opens_epoch`]).
+    /// `opens_epoch` ([`Self::opens_epoch`], read before the payload's arm).
+    ///
+    /// The stage reopens the capture on its own thread, so an open can begin
+    /// while the pump awaits its send: its clear ([`Self::capture_opens_again`])
+    /// then comes before this publish, and the payload's arm may be the old
+    /// capture's. Stored as "off X" only if no open began since, and as
+    /// unknown otherwise (fail-closed, #3918): the pump sends the new capture's
+    /// arm once the reopen lands (`capture::stage::Stage::take_reopens`).
     #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
     pub fn publish_staged_video_info(&self, payload: String, opens_epoch: u64) {
-        let _ = opens_epoch;
-        self.publish_video_info(payload);
+        let capture_not_x = names_a_capture_off_x(&payload);
+        let mut inner = self.inner.lock().unwrap();
+        inner.video_info = Some(payload.clone());
+        inner.capture_not_x = capture_not_x && inner.opens_epoch == opens_epoch;
+        let targets: Vec<_> = inner
+            .followers
+            .iter()
+            .map(|f| f.sink.control_dc.clone())
+            .collect();
+        drop(inner);
+        for cdc in targets {
+            let payload = payload.clone();
+            tokio::spawn(async move {
+                if let Some(dc) = cdc.lock().await.clone() {
+                    let _ = dc.send_text(payload).await;
+                }
+            });
+        }
     }
 
     /// #3918 — the owner's capture is about to be opened again
@@ -680,9 +708,11 @@ impl Pipeline {
     /// registered pipeline's capture, as a test reads from `peer.rs`): what
     /// it reads is unknown until the owner publishes the new capture's arm,
     /// and until then a marked owner's pipeline takes no joiner
-    /// ([`try_join`]).
+    /// ([`try_join`]). Each open is counted ([`Self::opens_epoch`]).
     pub fn capture_opens_again(&self) {
-        self.inner.lock().unwrap().capture_not_x = false;
+        let mut inner = self.inner.lock().unwrap();
+        inner.capture_not_x = false;
+        inner.opens_epoch = inner.opens_epoch.wrapping_add(1);
     }
 
     /// #3260 — the owner's capture cannot produce pixels, and `reason` says
@@ -806,7 +836,9 @@ pub struct PipelineOpens(WaitTeller);
 
 impl CaptureOpens for PipelineOpens {
     fn capture_opens_again(&self) {
-        self.0.inner.lock().unwrap().capture_not_x = false;
+        let mut inner = self.0.inner.lock().unwrap();
+        inner.capture_not_x = false;
+        inner.opens_epoch = inner.opens_epoch.wrapping_add(1);
     }
 
     fn wait_teller(&self) -> WaitTeller {
