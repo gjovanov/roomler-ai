@@ -219,11 +219,11 @@ async fn a_devices_open_to_an_exit_that_is_not_connected_is_answered_at_once_wit
         "a device's open to an exit that is not connected is answered at once: {refused}"
     );
     assert!(
-        !app.state
+        app.state
             .network()
             .tunnel_sessions_by_origin_agent
             .get(&origin_oid)
-            .is_some_and(|sessions| !sessions.is_empty()),
+            .is_none_or(|sessions| sessions.is_empty()),
         "no session of the device starts"
     );
     assert!(
