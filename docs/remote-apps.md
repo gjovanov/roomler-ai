@@ -25,7 +25,7 @@ The rest of the design follows from taking that sentence seriously.
 
 Everything is P2P over the session's existing `control` data channel — no
 server change, and the server never sees a window title. `peer.rs` routes three
-envelopes to `apps::handle_control_message` (`agents/roomlerd/src/peer.rs:11640`),
+envelopes to `apps::handle_control_message` (`agents/roomlerd/src/peer.rs:11656`),
 runs it on `spawn_blocking` because every backend shells out or calls FFI, and
 sends the returned reply back on the same channel. The request/reply shape and
 the id correlation are `rc:logs-fetch`'s.
@@ -299,7 +299,7 @@ The legacy `error` string on a focus/launch refusal keeps its shape and
 `detect()` assigns `caps.apps = apps_caps()` once, beside `caps.rpc` and
 `caps.files` (the `with_config_lists` seam), and memoizes the whole
 `AgentCaps` behind a `OnceLock`, the process's `ProbeState::first`
-(`agents/roomlerd/src/encode/caps.rs:49`, filled at `:165`); both the hello
+(`agents/roomlerd/src/encode/caps.rs:62`, filled at `:178`); both the hello
 and the FR-43 heartbeat re-announce (`agents/roomlerd/src/signaling.rs:2507`, `:3510`, through one builder, `:8875`)
 hand out that same struct. So `list` missing from the hello can mean *nobody
 had logged in yet when the daemon started*, and nothing short of a daemon
@@ -324,13 +324,13 @@ restart changes it. That is why P6 added a fourth value:
   `compute_caps` advertised `list` on a device whose owner had set
   `enabled = false` — on every release's first boot, and on every boot of a
   host with no hardware cell (a no-hardware answer is never cached,
-  `caps_cache.rs:358`). `apps` is now assigned in `detect()`, in the daemon,
-  and the child's struct carries none (`apps_caps`, `caps.rs:4497`; a test locks
+  `caps_cache.rs:365`). `apps` is now assigned in `detect()`, in the daemon,
+  and the child's struct carries none (`apps_caps`, `caps.rs:4544`; a test locks
   `compute_caps(..).apps.is_empty()`). The same move takes the
   privilege-dropped `loginctl`/`wmctrl` walk out of a process that exists to
   contain untrusted driver code. `files` followed in #1672 — its `browse`
   entry rode the same default the same way — and is assigned by the same
-  seam (`with_config_lists`, `caps.rs:3095`; `files_caps` `:4837`), which a
+  seam (`with_config_lists`, `caps.rs:3142`; `files_caps` `:4884`), which a
   test locks assignment by assignment: `detect()` itself cannot run in a
   unit test without spawning the probe child.
 - ⚠️ An agent older than P6 answers `supported: false` with nothing beside it.
@@ -510,7 +510,7 @@ label    = "Safari"
 | `window_capture` | config / `ROOMLERD_WINDOW_CAPTURE` (`config_surface.rs:1236`) | **off** | P4 — attended by construction; restart required |
 | `ROOMLERD_VIRTUAL_DESKTOP` | env | off | the daemon's own Xvfb (§2 of [`linux-capture.md`](linux-capture.md)); when set, the Daemon arm wins and no session is discovered |
 
-`roomlerd apps-probe` (`agents/roomlerd/src/app.rs:7380`) answers the whole
+`roomlerd apps-probe` (`agents/roomlerd/src/app.rs:7416`) answers the whole
 question on the host with no session and no browser, the way `capture-smoke`
 does for pixels: which config it loaded and whether apps are enabled there,
 whether a desktop was found and as whom (the display and the cookie), what the

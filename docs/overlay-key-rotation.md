@@ -179,8 +179,8 @@ the GUI worker serves those sessions, and root's registry holds none of them. P3
 mesh: with the overlay off, the entry runs no overlay runtime and makes no join
 (`agents/roomlerd/src/overlay.rs:224`). With the overlay on, on the primary, on every other daemon and with
 `ROOMLERD_CREDENTIAL_ROTATION=0`, the order runs at once, as above. The gate is P3-2's `carries_rekey`,
-`cfg!(target_os = "macos") && euid_is_root() && !supervised` (`agents/roomlerd/src/app.rs:4847`), the one-row
-sweep's, and the switch is P3-2's, read once (`:4846`, `:4859-4861`).
+`cfg!(target_os = "macos") && euid_is_root() && !supervised` (`agents/roomlerd/src/app.rs:4883`), the one-row
+sweep's, and the switch is P3-2's, read once (`:4882`, `:4895-4897`).
 
 `overlay_wg_secret_key` stays **unwritable over LocalAPI** (`config_surface.rs:13-14`,
 locked by test): rotation is an *action*, not a config write, and the P3 CLI goes
@@ -428,7 +428,7 @@ holds, and DERP is the floor that connects a node when nothing else does.
 |---|---|---|---|
 | `overlay_key_rotation` | device config (tribool), config surface, env `ROOMLERD_OVERLAY_KEY_ROTATION` (`crates/agent-core/src/config.rs:1119-1124`, `config_surface.rs:1291-1298`) | **on** | `false` ⇒ every order is answered `refused: disabled`, key unchanged. Read from the start-time snapshot — **restart required** |
 | `overlay_wg_key_epoch` | persisted next to the key, primary scalar and per `[[orgs]]` entry (`config.rs:1922`, `:2047-2049`) | `0` | bumped per rotation; presented on every join, shown in the grid |
-| `ROOMLERD_CREDENTIAL_ROTATION` (FR-155 P3) | env, read once at the daemon's start into P3-2's `credential_rotation::Settings` (`agents/roomlerd/src/credential_rotation.rs:88-96`, `agents/roomlerd/src/app.rs:4846`), and handed to each `[[orgs]]` loop's key-order handle (`:4859-4861`) | **on** | on root's daemon on a Mac, an `[[orgs]]` entry whose overlay is off keeps a key order while the host holds live work (steps 1a and 1b); `0` ⇒ every order runs at once, as above. **Restart required** |
+| `ROOMLERD_CREDENTIAL_ROTATION` (FR-155 P3) | env, read once at the daemon's start into P3-2's `credential_rotation::Settings` (`agents/roomlerd/src/credential_rotation.rs:88-96`, `agents/roomlerd/src/app.rs:4882`), and handed to each `[[orgs]]` loop's key-order handle (`:4895-4897`) | **on** | on root's daemon on a Mac, an `[[orgs]]` entry whose overlay is off keeps a key order while the host holds live work (steps 1a and 1b); `0` ⇒ every order runs at once, as above. **Restart required** |
 | server switch for the route | — | — | **none, deliberately**: the route is admin-initiated and permission-gated; a defective push is stopped by the device switch |
 | `retired_key_mode` (P2) | the org's `overlay_networks` row, `GET/PUT /api/tenant/{tid}/overlay-retired-keys` (`MANAGE_AGENTS`; `crates/modules/network/src/routes/overlay_key.rs:353`, `:383`) | **`off`** | `warn` logs what it would refuse; `enforce` refuses a retired key at join and DERP and orders a device with the verb to rotate. Read per join and DERP registration — **no restart**, no live session disturbed. A stored value a build does not know reads `off`; a typo in the `PUT` is a 400 |
 
@@ -490,7 +490,7 @@ The server cannot see the device switch, so a switched-off device is still order
 
 | piece | where |
 |---|---|
-| capability verb `key-rotate` (equality match, `ALL` entry, wire string locked) | `crates/remote_control/src/models.rs:1085`, `:1310`, `:1342`, test `:9270`; advertised by any build with an overlay surface, `agents/roomlerd/src/encode/caps.rs:4972-4976` |
+| capability verb `key-rotate` (equality match, `ALL` entry, wire string locked) | `crates/remote_control/src/models.rs:1085`, `:1310`, `:1342`, test `:9270`; advertised by any build with an overlay surface, `agents/roomlerd/src/encode/caps.rs:5019-5023` |
 | wire: `rc:agent.key_rotate` (order), `rc:agent.key_rotated` (report) | `crates/remote_control/src/signaling.rs:2914`, `:1061`; owner `network` (`:2045`, `modular-monolith.md`) |
 | models: request · outcome · report · identity · audit event · `order_is_satisfied` · `should_redeliver` | `models.rs:3582`, `:3616`, `:3641`, `:3672`, `:6176`, `:11638`, `:11653` |
 | route, `decide()`, the 409 bodies, the audit call site | `crates/modules/network/src/routes/overlay_key.rs` |
@@ -502,7 +502,7 @@ The server cannot see the device switch, so a switched-off device is still order
 | audit DAO + index plan | `crates/services/src/dao/key_rotation_audit.rs`; `crates/modules/network/src/lib.rs:903-911` |
 | device handler · re-send · ceiling · adoption on reconnect | `agents/roomlerd/src/signaling.rs:7586-7629` → `key_order()` `:4671-4881`, `:4430-4472`, `:4474-4495`, `:1875-1902` |
 | the socket's end (#4780): `end_on_key_rotation` · `close_control_socket` · its answer's bound · the cells | `agents/roomlerd/src/signaling.rs:9838-9844`, `:9873-9887`, `:9852`; `control_close_tests` `:16058` |
-| FR-155 P3-3: the wait · the look · the gate · the bind | `agents/roomlerd/src/key_order.rs` (`when` `:56-64`, `with_table_sessions` `:66-74`, `look_interval` `:76-82`, `KeyOrders::arrived` `:155-207`, `carried` `:221-230`); the look `agents/roomlerd/src/signaling.rs:3337-3375`, its interval `:2775-2777`, the bind `:1574-1576`, `OrgCtx.key_orders` `:878-883`; the gate and the switch `agents/roomlerd/src/app.rs:4846-4847`, `:4855-4861`, `:4875`, `:5753`; P3-2's two reads of the same count `agents/roomlerd/src/credential_rotation.rs:1019`, `:1045` |
+| FR-155 P3-3: the wait · the look · the gate · the bind | `agents/roomlerd/src/key_order.rs` (`when` `:56-64`, `with_table_sessions` `:66-74`, `look_interval` `:76-82`, `KeyOrders::arrived` `:155-207`, `carried` `:221-230`); the look `agents/roomlerd/src/signaling.rs:3337-3375`, its interval `:2775-2777`, the bind `:1574-1576`, `OrgCtx.key_orders` `:878-883`; the gate and the switch `agents/roomlerd/src/app.rs:4882-4883`, `:4891-4897`, `:4911`, `:5789`; P3-2's two reads of the same count `agents/roomlerd/src/credential_rotation.rs:1019`, `:1045` |
 | FR-155 P3-3 cells | `agents/roomlerd/src/key_order.rs:233-351` (M43's gate, M46's look, M49's P3-3 part); `agents/roomlerd/src/signaling.rs:15109-15884`, `key_order_tests` (M18's P3-3 part, M43 to M48); `agents/roomlerd/src/credential_rotation.rs:2080` (M49's P3-2 part); `agents/roomlerd/src/remote_config.rs:1795` (M16) |
 | mint · persist | `agents/roomlerd/src/key_rotation.rs`; `agents/roomlerd/src/remote_config.rs:791-824` |
 | kill switch · epoch | `crates/agent-core/src/config.rs:1119-1124`, `:1917-1922`, `:2047-2049`; `config_surface.rs:1291-1298` |

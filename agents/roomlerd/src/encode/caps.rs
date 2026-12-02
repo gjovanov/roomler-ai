@@ -38,6 +38,19 @@ use super::cells::{cell_denied, denied_cells, ffmpeg_444_capable};
 // FR-135 R9 — what the probe found, and the six fields the hello takes from it.
 use super::cell_table::{ProbeFindings, ProbedFields};
 
+/// FR-135 R17 — the `gpu-cross` phase: the parent's run of its child, through
+/// [`child`]'s spawn and wait, and the child's entry point.
+mod cross;
+pub use cross::smoke as gpu_cross_smoke;
+// Only the SYSTEM worker runs the child at a session (`system_context::gpu_cross`).
+#[cfg(all(
+    target_os = "windows",
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+pub(crate) use cross::{Knobs as GpuCrossKnobs, run as run_gpu_cross};
+
 /// #3548 — what the probe has answered, and who hears of it: the first answer, a
 /// later try's, the interim one, the generation and its news. The daemon has one,
 /// [`PROCESS`], and every free function here reads it. A test that asks whether
@@ -481,6 +494,9 @@ mod child {
         OnlyGpu,
         /// #3267 — only the cells that need no driver ([`run_software`]).
         Software,
+        /// FR-135 R17 — one duplicated frame through the D3D12 copies
+        /// (`super::cross`), and nothing else.
+        GpuCross,
     }
 
     pub(super) fn phase_from_env() -> Phase {
@@ -489,6 +505,7 @@ mod child {
             Ok("444") => Phase::Only444,
             Ok("gpu") => Phase::OnlyGpu,
             Ok("software") => Phase::Software,
+            Ok(crate::encode::gpu_cross::PHASE) => Phase::GpuCross,
             _ => Phase::Full,
         }
     }
@@ -1454,7 +1471,24 @@ mod child {
                 return None;
             }
         };
-        let started = std::time::Instant::now();
+        let phase = extra.iter().find(|(k, _)| *k == PHASE_ENV);
+        let phase = phase.map(|(_, v)| v.as_str());
+        #[cfg(test)]
+        SPAWNS.fetch_add(1, Ordering::SeqCst);
+        run_command(this, child_command(exe, list, extra), phase)
+    }
+
+    /// The `caps-probe` command: `extra` on top of the recursion guard, the S2
+    /// config fallbacks and `list`.
+    ///
+    /// FR-135 R17 — the knobs only the diagnostic gives a child
+    /// (`gpu_cross::DIAGNOSTIC_ONLY`) are removed unless `extra` names them, so
+    /// a service whose environment carries one plants nothing.
+    pub(super) fn child_command(
+        exe: std::path::PathBuf,
+        list: &[LearnedDeny],
+        extra: &[(&str, String)],
+    ) -> std::process::Command {
         let mut cmd = std::process::Command::new(exe);
         cmd.arg("caps-probe")
             .env(CHILD_ENV, "1")
@@ -1463,8 +1497,11 @@ mod child {
             // default (FR-19 P4c: `relay-server` was never advertised).
             .envs(tunnel_core::env::config_fallbacks_for_child())
             // #3267 — process-local too, and the deny the next run depends on.
-            .envs(cells::list_for_child(list))
-            .envs(extra.iter().map(|(k, v)| (*k, v.as_str())))
+            .envs(cells::list_for_child(list));
+        for knob in crate::encode::gpu_cross::DIAGNOSTIC_ONLY {
+            cmd.env_remove(knob);
+        }
+        cmd.envs(extra.iter().map(|(k, v)| (*k, v.as_str())))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             // Inherited on purpose: on an attended host the child's own
@@ -1478,9 +1515,18 @@ mod child {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
+        cmd
+    }
 
-        #[cfg(test)]
-        SPAWNS.fetch_add(1, Ordering::SeqCst);
+    /// Spawn `cmd` and wait for it ([`wait_for_child`]), within this probe's
+    /// [`Bounds`]. `None` = could not spawn. A caller that spawns a real
+    /// `caps-probe` counts it in [`SPAWNS`] first; a test's stand-in does not.
+    pub(super) fn run_command(
+        this: &Try,
+        mut cmd: std::process::Command,
+        phase: Option<&str>,
+    ) -> Option<Run> {
+        let started = std::time::Instant::now();
         let childp = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -1488,8 +1534,6 @@ mod child {
                 return None;
             }
         };
-        let phase = extra.iter().find(|(k, _)| *k == PHASE_ENV);
-        let phase = phase.map(|(_, v)| v.as_str());
         // #3439 — on #3439's loaded guest the first child started 5 to 8 s after
         // the cache miss. Said only when slow, so a field read can tell process
         // creation itself from what came before it.
@@ -2110,6 +2154,9 @@ mod child {
 /// be mistaken for the result.
 pub fn print_probe_result() {
     match child::phase_from_env() {
+        // FR-135 R17 — its lines are its own (`gpu_cross::Line`), printed as
+        // it goes, so a death names the step it was in.
+        child::Phase::GpuCross => cross::child_main(),
         child::Phase::OnlyGpu => {
             let names = child::names_gpu_from_env();
             let proven = probe_gpu(&names);

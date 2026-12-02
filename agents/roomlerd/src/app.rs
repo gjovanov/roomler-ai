@@ -431,6 +431,31 @@ enum Command {
     /// parser runs: see `daemon_main`.
     #[command(hide = true, name = "update-helper")]
     UpdateHelper,
+    /// FR-135 R17 — run the `gpu-cross` probe child by hand, as the daemon's
+    /// trigger would at a session: one frame through the D3D12 copies, each
+    /// compared with D3D11's, then fed to NVENC. Prints the key, the child's
+    /// lines, the fold, and the verdict file it would write. Windows, a
+    /// `system-context` build. It never writes the agent's own verdict.
+    #[command(name = "gpu-cross-smoke")]
+    GpuCrossSmoke {
+        /// `duplicate` (the panel's output, which needs the `Default`
+        /// desktop) or `stand-in` (a texture of the child's own: the pipeline,
+        /// never a verdict).
+        #[arg(long, default_value = "duplicate")]
+        source: String,
+        /// Plant a fault: the child aborts as it starts this step
+        /// (`duplicate`, `reference`, `readback`, `carry`, `encode:<cell>`).
+        #[arg(long)]
+        fault: Option<String>,
+        /// The NVENC cells to carry the frame to, comma-separated, or `none`.
+        /// Default: `av1_nvenc,h264_nvenc,hevc_nvenc`.
+        #[arg(long)]
+        cells: Option<String>,
+        /// Write the verdict file here (its directory must exist, and must not
+        /// be the agent's own). Without it nothing is written.
+        #[arg(long)]
+        write: Option<std::path::PathBuf>,
+    },
     /// Smoke-test one encoder cell: open it as a session would, encode 10
     /// synthetic frames, and pass only if what opened is what was asked for.
     ///
@@ -2130,6 +2155,17 @@ async fn daemon_main() -> Result<()> {
                 }
             }
         }
+        Command::GpuCrossSmoke {
+            source,
+            fault,
+            cells,
+            write,
+        } => roomlerd::encode::caps::gpu_cross_smoke(
+            &source,
+            fault.as_deref(),
+            cells.as_deref(),
+            write.as_deref(),
+        ),
         Command::AppsProbe => apps_probe_cmd(&config_path),
         #[cfg(feature = "recording")]
         Command::Record {

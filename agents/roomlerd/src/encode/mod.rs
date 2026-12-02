@@ -32,6 +32,10 @@ pub mod cells;
 pub mod color;
 /// FR-130 P1 — the colour description every encoder writes, in one place.
 pub mod color_desc;
+/// FR-135 R17 — the `gpu-cross` probe phase's verdict: its key, its file, and
+/// what a child's run leaves cached. Read only by that phase in PR 1.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod gpu_cross;
 /// #3439 — how busy the host and a probe child were, so a child that ran out of
 /// time can say whether it was starved or stuck.
 pub mod host_cpu;

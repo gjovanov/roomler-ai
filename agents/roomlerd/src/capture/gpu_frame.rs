@@ -360,6 +360,23 @@ fn create_texture(device: &ID3D11Device, width: u32, height: u32) -> Result<ID3D
     texture.ok_or_else(|| anyhow!("CreateTexture2D returned no texture"))
 }
 
+/// FR-135 R17 — [`read_bgra`] with a staging texture of its own: the
+/// `gpu-cross` child's reference copy of a frame, D3D11's `CopyResource` and
+/// `Map`, which each D3D12 copy is compared against.
+#[cfg(all(
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+pub(crate) fn read_texture(
+    device: &ID3D11Device,
+    texture: &ID3D11Texture2D,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    read_bgra(device, texture, width, height, None)
+}
+
 /// Copy a BGRA texture into CPU memory, tightly packed: the staging copy, the
 /// `Map` and the row copy every Windows capture backend makes today.
 ///
