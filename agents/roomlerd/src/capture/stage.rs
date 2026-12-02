@@ -154,10 +154,9 @@ fn interval_of(fps: u32) -> Duration {
 
 /// One value, the newest (§6.2). The writer never waits for the reader: a
 /// value the reader has not taken yet is replaced. The mutex is held for the
-/// swap only; a thread reader waits on the condvar, an async one on the notify.
+/// swap only, and the reader waits on the notify.
 pub struct LatestSlot<T> {
     value: Mutex<Option<T>>,
-    ready: Condvar,
     wake: tokio::sync::Notify,
     closed: AtomicBool,
 }
@@ -172,7 +171,6 @@ impl<T> LatestSlot<T> {
     pub fn new() -> Self {
         Self {
             value: Mutex::new(None),
-            ready: Condvar::new(),
             wake: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
         }
@@ -194,7 +192,6 @@ impl<T> LatestSlot<T> {
             *slot = Some(value);
             replaced
         };
-        self.ready.notify_one();
         self.wake.notify_one();
         replaced
     }
@@ -204,25 +201,7 @@ impl<T> LatestSlot<T> {
         lock(&self.value).take()
     }
 
-    /// The value, waiting for one until `deadline`: the encode side's take.
-    pub fn take_until(&self, deadline: Instant) -> Option<T> {
-        let mut slot = lock(&self.value);
-        loop {
-            if let Some(value) = slot.take() {
-                return Some(value);
-            }
-            let now = Instant::now();
-            if self.closed.load(Ordering::Acquire) || now >= deadline {
-                return None;
-            }
-            slot = match self.ready.wait_timeout(slot, deadline - now) {
-                Ok((guard, _)) => guard,
-                Err(poisoned) => poisoned.into_inner().0,
-            };
-        }
-    }
-
-    /// [`Self::take_until`] for a reader on the runtime.
+    /// The value, waiting for one until `deadline`: the pump's take.
     pub async fn take_until_async(&self, deadline: Instant) -> Option<T> {
         loop {
             let woken = self.wake.notified();
@@ -241,13 +220,10 @@ impl<T> LatestSlot<T> {
         }
     }
 
-    /// No value will come again: every reader stops waiting.
+    /// No value will come again: every reader stops waiting. A reader enables
+    /// its wake before it reads `closed`, so it either reads it set or is woken.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        // Taken and let go, so a thread reader is either before its check of
-        // `closed` or already waiting when it is woken.
-        drop(lock(&self.value));
-        self.ready.notify_all();
         self.wake.notify_waiters();
         self.wake.notify_one();
     }
@@ -1391,41 +1367,16 @@ mod tests {
         assert_eq!(slot.try_take(), None, "and only once");
     }
 
-    #[test]
-    fn take_until_keeps_its_deadline() {
-        let slot = Arc::new(LatestSlot::<u32>::new());
-        let asked = Instant::now();
-        assert_eq!(slot.take_until(asked + ms(30)), None);
-        let waited = asked.elapsed();
-        assert!(waited >= ms(30), "came back early: {waited:?}");
-        assert!(waited < ms(1000), "came back late: {waited:?}");
-
-        // A value that comes while it waits is taken at once.
-        let writer = {
-            let slot = slot.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(ms(20));
-                slot.publish(7);
-            })
-        };
-        let asked = Instant::now();
-        assert_eq!(slot.take_until(asked + ms(5000)), Some(7));
-        assert!(asked.elapsed() < ms(2000));
-        writer.join().unwrap();
-
-        // A closed slot answers at once.
-        slot.close();
-        let asked = Instant::now();
-        assert_eq!(slot.take_until(asked + ms(5000)), None);
-        assert!(asked.elapsed() < ms(1000));
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_async_take_keeps_its_deadline_and_wakes_on_a_publish() {
         let slot = Arc::new(LatestSlot::<u32>::new());
         let asked = Instant::now();
         assert_eq!(slot.take_until_async(asked + ms(30)).await, None);
-        assert!(asked.elapsed() >= ms(30));
+        let waited = asked.elapsed();
+        assert!(waited >= ms(30), "came back early: {waited:?}");
+        assert!(waited < ms(1000), "came back late: {waited:?}");
+
+        // A value that comes while it waits is taken at once.
         let writer = {
             let slot = slot.clone();
             std::thread::spawn(move || {
@@ -1437,6 +1388,22 @@ mod tests {
         assert_eq!(slot.take_until_async(asked + ms(5000)).await, Some(9));
         assert!(asked.elapsed() < ms(2000));
         writer.join().unwrap();
+
+        // A close wakes a reader that waits, and a closed slot answers at once.
+        let closer = {
+            let slot = slot.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(ms(20));
+                slot.close();
+            })
+        };
+        let asked = Instant::now();
+        assert_eq!(slot.take_until_async(asked + ms(5000)).await, None);
+        assert!(asked.elapsed() < ms(1000), "the close woke it");
+        closer.join().unwrap();
+        let asked = Instant::now();
+        assert_eq!(slot.take_until_async(asked + ms(5000)).await, None);
+        assert!(asked.elapsed() < ms(1000), "closed: at once");
     }
 
     #[test]
