@@ -265,6 +265,10 @@ pub enum Bound {
 pub struct WindowReport {
     /// Frames the budget would have held, and frames it was asked about.
     pub held: (u64, u64),
+    /// FR-148 P0 (4b-6, C6) — the same for the verdicts reached while the
+    /// open-time train's span was open, which no other count takes. `None`
+    /// in a session with no train, whose line then has no such field.
+    pub train_held: Option<(u64, u64)>,
     /// The budget and `out`, bytes, at their most.
     pub budget_max: u64,
     pub out_max: u64,
@@ -482,6 +486,8 @@ impl Spread {
 struct Window {
     offered: u64,
     held: u64,
+    /// FR-148 P0 (4b-6, C6) — inside the train's span: (held, asked).
+    train: (u64, u64),
     budget_max: u64,
     out_max: u64,
     rate_bps: u64,
@@ -500,6 +506,7 @@ impl Window {
         Self {
             offered: 0,
             held: 0,
+            train: (0, 0),
             budget_max: 0,
             out_max: 0,
             rate_bps: 0,
@@ -563,6 +570,14 @@ pub struct Budget {
     /// sized ([`Self::ramp_sized`]), by grain as `holds` keeps them. Only
     /// [`Self::over`] reads it, for [`Over::ramp`].
     ramp_holds: u64,
+    /// FR-148 P0 (4b-6, C6) — whether the step runs beside the open-time
+    /// train, and whether its span is open, as the caller last said
+    /// ([`Self::note_train`]): `None` with no train, as on master. And the
+    /// holds made inside the span, by grain as `holds` keeps them: `holds`
+    /// still takes them for the rate's law, and [`Over::held`] leaves them
+    /// out.
+    train: Option<bool>,
+    train_holds: u64,
     last_acked: Option<u64>,
     still: Option<Still>,
     /// FR-148 D46 — the stall classifier: its thresholds, the release being
@@ -691,6 +706,8 @@ impl Budget {
             holds: 0,
             hold_grain: 0,
             ramp_holds: 0,
+            train: None,
+            train_holds: 0,
             last_acked: None,
             still: None,
             classifier,
@@ -752,14 +769,23 @@ impl Budget {
         } else {
             Verdict::Hold
         };
+        // FR-148 P0 (4b-6, C6) — a verdict inside the train's span is counted
+        // as `train_held` and nowhere else: its hold stays in `holds` for the
+        // rate's law, marked as the train's so B2's held share leaves it out,
+        // and it is no ramp hold and no hold of `held_lately`'s.
+        let in_train = self.in_train();
         if verdict.holds() {
             self.age_holds(t);
             self.holds |= 1;
-            if self.ramp_sized(rate, &r.gauges) {
-                self.ramp_holds |= 1;
-            }
-            if still.is_none() {
-                self.open_hold = Some(t);
+            if in_train {
+                self.train_holds |= 1;
+            } else {
+                if self.ramp_sized(rate, &r.gauges) {
+                    self.ramp_holds |= 1;
+                }
+                if still.is_none() {
+                    self.open_hold = Some(t);
+                }
             }
         }
         self.stepped = t;
@@ -770,9 +796,14 @@ impl Budget {
                 .saturating_add(r.gauges.t3_expiries),
         );
         let w = &mut self.window;
-        w.offered += 1;
-        w.held += u64::from(verdict.holds());
-        w.still_admitted += u64::from(still.is_some() && !verdict.holds());
+        if in_train {
+            w.train.0 += u64::from(verdict.holds());
+            w.train.1 += 1;
+        } else {
+            w.offered += 1;
+            w.held += u64::from(verdict.holds());
+            w.still_admitted += u64::from(still.is_some() && !verdict.holds());
+        }
         w.budget_max = w.budget_max.max(budget);
         w.out_max = w.out_max.max(out);
         w.rate_bps = rate.unwrap_or(0);
@@ -838,6 +869,20 @@ impl Budget {
     /// and S: a hold then is a stall of the carrier, and calls no AIMD decrease.
     pub fn stalled(&self) -> bool {
         self.still_now
+    }
+
+    /// FR-148 P0 (4b-6, C6) — the caller's word before a step: the budget
+    /// runs beside the open-time train, whose span is open or not. This
+    /// module reads no train: the caller holds its state. From the first
+    /// word on, the window's report carries `train_held`.
+    pub fn note_train(&mut self, open: bool) {
+        self.train = Some(open);
+    }
+
+    /// FR-148 P0 (4b-6, C6) — the caller's last word: the train's span is
+    /// open, and a verdict now is the train's.
+    pub fn in_train(&self) -> bool {
+        self.train == Some(true)
     }
 
     /// FR-148 D46 B3 — the budget was asked about a pass it acts on.
@@ -931,8 +976,9 @@ impl Budget {
         (0..parts).all(|p| {
             let first = lo + p * n / parts;
             let last = (lo + (p + 1) * n / parts).max(first + 1);
+            // FR-148 P0 (4b-6, C6): a hold inside the train's span is not one.
             let held = (first..last)
-                .filter(|&g| self.in_mask(self.holds, g))
+                .filter(|&g| self.in_mask(self.holds & !self.train_holds, g))
                 .count();
             let held = u64::try_from(held).unwrap_or(u64::MAX);
             held > 0 && held.saturating_mul(100) >= HELD_SHARE_PERCENT * (last - first)
@@ -976,6 +1022,7 @@ impl Budget {
         self.figures.clear();
         self.holds = 0;
         self.ramp_holds = 0;
+        self.train_holds = 0;
         self.loss_before = self.loss.take().unwrap_or(self.loss_before);
         self.last_acked = None;
         self.still = None;
@@ -1083,6 +1130,7 @@ impl Budget {
         let w = std::mem::replace(&mut self.window, next);
         WindowReport {
             held: (w.held, w.offered),
+            train_held: self.train.map(|_| w.train),
             budget_max: w.budget_max,
             out_max: w.out_max,
             rate_bps: w.rate_bps,
@@ -1213,6 +1261,7 @@ impl Budget {
             let by = grain - self.hold_grain;
             self.holds = if by >= 64 { 0 } else { self.holds << by };
             self.ramp_holds = if by >= 64 { 0 } else { self.ramp_holds << by };
+            self.train_holds = if by >= 64 { 0 } else { self.train_holds << by };
             self.hold_grain = grain;
         }
     }
@@ -1805,7 +1854,9 @@ impl Shadow {
         if byte_gate {
             self.budget.note_bound(Bound::Ledger);
         }
-        if verdict.is_some() {
+        // FR-148 P0 (4b-6, C6): a verdict inside the train's span is
+        // `train_held`'s alone.
+        if verdict.is_some() && !self.budget.in_train() {
             self.budget.note_asked();
         }
         let holds = verdict.is_some_and(Verdict::holds);
@@ -1823,10 +1874,16 @@ impl Shadow {
     /// the line, apart from the send channel's skips.
     pub fn shut(&mut self, pass: &mut Pass) -> bool {
         let shut = pass.shuts();
-        if pass.held() {
+        if pass.held() && !self.budget.in_train() {
             self.budget.note_acted_hold(pass.stalled());
         }
         shut
+    }
+
+    /// FR-148 P0 (4b-6, C6) — before a step: the budget runs beside the
+    /// open-time train, whose span is open or not ([`Budget::note_train`]).
+    pub fn note_train(&mut self, open: bool) {
+        self.budget.note_train(open);
     }
 
     /// FR-148 D46 B3 — the VP9-444 watermark arm for `pass`

@@ -189,6 +189,18 @@ pub struct Pipe {
     /// and the pair memory, re-read it or bounded it, and when; the `path
     /// model` line names it ([`Self::ruled`]).
     ruled: Option<(Ruled, Instant)>,
+    /// FR-148 P0 (4b-6, C5) — the open-time train's span as the session last
+    /// read it ([`Self::note_probe`]); the windows left that its burst fences
+    /// after the span's last, `None` until a `lowered` or `skipped_busy`
+    /// reset arms them; whether the window closing now lies in the span
+    /// ([`Self::fence_window`]) and whether the burst fences it, which a
+    /// window's delivery decides as the stall gate's count does; and the
+    /// windows fenced so far ([`Self::probe_windows`]).
+    probe: Option<ProbeSpan>,
+    probe_left: Option<u8>,
+    probe_spanned: bool,
+    probe_burst: bool,
+    probe_windows: u32,
     /// The tcp_shape harness's fold of the law before FR-148 D50: no clock
     /// reaches the shadow model ([`Self::set_unclocked`]).
     #[cfg(test)]
@@ -245,6 +257,11 @@ pub enum Ruled {
     /// Rule 3 (`u90`): a window near a loss that read under 0.9 times the
     /// measured rate, its link push-back kept out.
     Hole,
+    /// FR-148 P0 (4b-6, C5): a window the open-time train's span overlapped,
+    /// or one its burst landed in ([`Pipe::note_probe`]). Never `stall`: the
+    /// stall gate reads what the in-flight budget saw of the carrier, and
+    /// this window was the train's.
+    Probe,
 }
 
 impl Ruled {
@@ -256,8 +273,17 @@ impl Ruled {
             Ruled::Ramp => "ramp",
             Ruled::Bound => "bound",
             Ruled::Hole => "hole",
+            Ruled::Probe => "probe",
         }
     }
+}
+
+/// FR-148 P0 (4b-6, C5) — the open-time train's span, as the governor is
+/// handed it: its first write, and its end, `None` while it is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProbeSpan {
+    start: Instant,
+    end: Option<Instant>,
 }
 
 /// FR-148 D48 — how a window's readings reach the shadow model and the pair
@@ -339,13 +365,24 @@ impl Pipe {
         // A window that delivered nothing is gated while a stall's count
         // stands, and uses none of it.
         self.window_gated = self.stall_windows > 0;
+        // FR-148 P0 (4b-6, C5) — the train's burst's count, after the span's
+        // last window, the same way.
+        self.probe_burst = !self.probe_spanned && self.probe_left.is_some_and(|n| n > 0);
         self.window_rule = self.close_window(bps);
         if bps == 0 {
             return false;
         }
         self.stall_windows = self.stall_windows.saturating_sub(1);
+        if self.probe_burst {
+            self.probe_left = self.probe_left.map(|n| n.saturating_sub(1));
+            self.probe_windows = self.probe_windows.saturating_add(1);
+        }
         if valid {
-            let taken = if self.window_gated {
+            // The train's fence acts first, and its word is never `stall`.
+            let taken = if self.fenced() {
+                self.note_ruled(Ruled::Probe, now);
+                None
+            } else if self.window_gated {
                 self.note_ruled(Ruled::Stall, now);
                 None
             } else {
@@ -444,7 +481,7 @@ impl Pipe {
             WindowRule::Bound(rate) => Some(bps.min(rate)),
             WindowRule::Out => None,
             WindowRule::Hole => {
-                if bps > 0 && !self.window_gated {
+                if bps > 0 && !self.window_gated && !self.fenced() {
                     self.note_ruled(Ruled::Hole, now);
                 }
                 None
@@ -471,7 +508,9 @@ impl Pipe {
         // stall the budget saw is no reading for the model or the memory.
         // FR-148 D48: nor what the window rules keep out. FR-148 D50: the
         // model reads a fall against the clock; the memory is passed none.
+        // FR-148 P0 (4b-6, C5): nor a window the train's fence holds.
         if !self.window_gated
+            && !self.fenced()
             && let Some(taken) = taken
         {
             let clock = self.clock();
@@ -542,6 +581,55 @@ impl Pipe {
     #[cfg(test)]
     pub(crate) fn set_stall_gate(&mut self, n: u8) {
         self.stall_gate = Some(n);
+    }
+
+    /// FR-148 P0 (4b-6, C5) — the open-time train's span, as the session last
+    /// read it: its first write, its end (`None` while it is open), and
+    /// whether its reset was `lowered` or `skipped_busy`, the first frame's
+    /// release meeting the train's window. The windows the span overlaps are
+    /// no reading for the shadow model or the pair memory
+    /// ([`Self::fence_window`]), nor, after such a reset, the
+    /// [`STALL_WINDOWS`] after the last of them, used as a stall's are
+    /// ([`Self::note_stall`]): a window that delivered nothing uses none.
+    /// This type's own law takes every one as before.
+    pub fn note_probe(&mut self, start: Instant, end: Option<Instant>, burst: bool) {
+        if self.probe.is_some_and(|span| span.start != start) {
+            self.probe_left = None;
+        }
+        if burst && self.probe_left.is_none() {
+            self.probe_left = Some(STALL_WINDOWS);
+        }
+        self.probe = Some(ProbeSpan { start, end });
+    }
+
+    /// FR-148 P0 (4b-6, C5) — a viewer window's close, from `from`, the last
+    /// close, to `now`, before any of its readings: whether the train's span
+    /// fences it. Any part of it inside the span does: it starts before the
+    /// span's end (an open span has none yet) and closes after the train's
+    /// first write. With no span noted it does nothing, and every window
+    /// reaches the shadow model and the pair memory as before.
+    pub fn fence_window(&mut self, from: Instant, now: Instant) {
+        let Some(span) = self.probe else {
+            return;
+        };
+        self.probe_spanned = span.end.is_none_or(|end| from < end) && now > span.start;
+        if self.probe_spanned {
+            self.probe_windows = self.probe_windows.saturating_add(1);
+        }
+    }
+
+    /// FR-148 P0 (4b-6, C5) — the window closing now is the train's: its span
+    /// overlaps it, or its burst's count holds it.
+    fn fenced(&self) -> bool {
+        self.probe_spanned || self.probe_burst
+    }
+
+    /// FR-148 P0 (4b-6, C5) — the windows the train's fence kept out of the
+    /// shadow model and the pair memory: those its span overlapped, and those
+    /// its burst used. Counted apart from the stall gate's, and on no line:
+    /// the `path model` line's rule names `probe`.
+    pub fn probe_windows(&self) -> u32 {
+        self.probe_windows
     }
 
     /// FR-148 D48, the tcp_shape harness — what the shadow model and the pair
