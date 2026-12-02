@@ -191,6 +191,94 @@ Two force-multipliers:
 Feature negotiation is version-gated (`agent_supports_quic` / `…_overlay`), so
 mixed-version fleets degrade to the transports both ends speak.
 
+### A `webrtc-dc-v1` flow is held on every channel before its request leaves (#4822)
+
+On `webrtc-dc-v1` each flow rides one DataChannel of the session's pool, and each
+channel's [`FlowDemux`](../crates/tunnel-core/src/forward.rs) hands a frame to the
+flow its 4-byte `flow_id` names. A frame for a flow the demux does not hold is
+dropped (`forward.rs:403-409`). The exit registers a flow on its channel
+(`flow_id % pool_size`, [`acceptor.rs:153`](../agents/roomlerd/src/tunnel/acceptor.rs)),
+sends `rc:tunnel.tcp.accept` over its control WebSocket (`:170`) and starts pumping
+the target's bytes over that channel at once. The accept reaches the client through
+the server, two WebSocket hops; the bytes take one data channel. Until #4822 the
+client registered the flow only once the accept arrived, so a target that speaks
+first (a greeting, a banner, a refusal line) could lose its first bytes: the app
+read a stream with its head cut off, and nothing reported it.
+
+**The rule: on `webrtc-dc-v1` the client holds a flow on every channel of the pool
+from before its `rc:tunnel.tcp.request` leaves** ([`PendingFlow::register`](../crates/tunnel-core/src/driver.rs)
+`driver.rs:1482`, called at `:1337` in `handle_local_connection`). What the target
+sends before the accept arrives waits in the flow's mailbox on the channel it rode,
+in order, and the app reads it first. The accept keeps the channel it names; every
+other channel lets the flow go.
+
+```mermaid
+sequenceDiagram
+    participant App as local app
+    participant C as client (carrier)
+    participant S as server
+    participant E as exit
+    participant T as target
+
+    App->>C: connect
+    C->>C: hold the flow on every channel of the pool (PendingFlow::register)
+    C->>S: rc:tunnel.tcp.request {flow_id}
+    S->>E: rc:tunnel.tcp.forward
+    E->>T: dial
+    E->>E: register on channel k = flow_id mod pool_size
+    E->>S: rc:tunnel.tcp.accept {dc_index: k}
+    T-->>E: first bytes (a banner)
+    E-->>C: frame on channel k, held in the flow's mailbox
+    S->>C: rc:tunnel.tcp.accept {dc_index: k}
+    C->>C: keep channel k, let the others go (PendingFlow::accept)
+    C-->>App: the first bytes, then the rest, in order
+```
+
+| How the request ends | What the held channels do | Where |
+|---|---|---|
+| accepted, `dc_index` in the pool | the named channel keeps the flow and what it holds; every other channel unregisters, and what reached it is read out | [`PendingFlow::accept`](../crates/tunnel-core/src/driver.rs) `driver.rs:1502`, called at `:1403` |
+| accepted, but bytes reached a channel the accept does not name (only a broken exit sends them) | the flow fails with a warning, and the app's connection closes with nothing delivered: the bytes' order is lost, and a stream with a hole in it is worse than none | `PendingFlow::accept` `:1502` |
+| accepted, `dc_index` out of the pool | every channel unregisters, and the flow fails, as before | `PendingFlow::accept` `:1502` |
+| refused, timed out (`FLOW_OPEN_TIMEOUT`, 10 s), its reply dropped, or the request not sent | every channel unregisters, and what they held goes with their mailboxes | `PendingFlow::release` `:1546`, called at `:1349`, `:1361`, `:1366`, `:1390` |
+| the pending flow dropped on any other path | a task unregisters every channel | `impl Drop for PendingFlow` `:1553` |
+
+What is held is bounded as any flow's mailbox is: `FLOW_INBOX_CAP` (4096) messages
+a channel (`forward.rs:87`), and the demux's `on_message` awaits a full one, so
+backpressure works as it does for a running flow. It is held only until the request
+ends, at most `FLOW_OPEN_TIMEOUT`. Today's exit fills only the channel it names.
+
+- **Every channel, not only the exit's.** The client does not depend on the exit's
+  channel rule, so an older exit gets the fix with a newer client, and an accept never
+  names a channel the flow is not held on.
+- **Never on a draining carrier.** The registration runs inside the connection's
+  carried task, which the carrier counts in flight before the task starts
+  ([`Carrier::carry`](../crates/tunnel-core/src/driver.rs) `driver.rs:613`, `InFlight`
+  at `:618`), and a connection is carried under the flow listener's slot lock, which a
+  promotion swaps under (#1816, [`offer`](../crates/tunnel-core/src/flow_listener.rs)
+  `flow_listener.rs:197`). So a carrier that is draining
+  (§"Re-upgrade: probe → promote → drain") gets no new flow, and the flows it holds
+  are counted until they end.
+- **The exit and the QUIC transports are unchanged.** `quic-v1` and `quic-derp-v1`
+  open a stream per flow. UDP over the data channel needs no hold: its target cannot
+  send before the client's first datagram, which leaves after the accept and the
+  registration.
+
+Locked by lib tests in `driver::tests` (`crates/tunnel-core/src/driver.rs`), which
+drive a real client carrier and play the exit by hand on the other end of its DC
+pool. A witness frame on the same ordered channel proves that a frame has been
+through the client's demux before the accept is sent, so the cells make the order
+without a timer. All but the two companions fail on the code before the fix:
+
+| Test | What it locks |
+|---|---|
+| `a_targets_first_bytes_reach_the_app_when_they_arrive_before_the_accept` | the issue's cell: the first line is through the client's demux before the accept, and the app reads it, then the later line, then the end |
+| `a_targets_line_and_end_reach_the_app_when_both_arrive_before_the_accept` | a line and the half-close, both before the accept: the app reads the line, then the end |
+| `a_targets_bytes_after_the_accept_reach_the_app_as_before` | companion: the accept first, then the bytes, delivered as before |
+| `a_frame_for_a_closed_flow_is_dropped_and_reaches_no_later_flow` | companion: a frame for a flow the client closed and unregistered is still dropped, and the next flow never reads it |
+| `a_targets_first_bytes_reach_the_app_on_whatever_channel_the_accept_names` | an exit that names another channel than `flow_id % pool_size`: the first bytes still reach the app |
+| `a_flow_whose_bytes_reach_a_channel_its_accept_does_not_name_fails` | bytes on a channel the accept does not name fail the flow: nothing delivered, the connection ends, no channel holds it |
+| `a_request_that_ends_without_its_accept_leaves_no_registration_and_no_bytes` | a refusal, a lost reply and a timeout each leave no channel holding the flow, and the held bytes reach nobody |
+
 ### ⚠️ A WebRTC peer MUST be `close()`d — dropping it frees NOTHING
 
 Fixed 2026-08-22. An `RTCPeerConnection`'s UDP sockets — one host candidate per
@@ -1730,7 +1818,7 @@ session id first, after the exit's (`kept_tunnels`, `signaling.rs:2552`), and ea
 | away, or claimed and not answered | waits for the answer, at most 64 a session (`MAX_WAITING_SENDS`, `client_mgr.rs:164`, as many as the server holds for an exit that is away), and past them fails at once. A waiting send fails when the session ends, and at its deadline |
 | a terminate, while away or claimed | ends the session, and is not sent. A removed flow (`kill_flow`, `client_mgr.rs:1147`) sends none for a session whose claim is not answered |
 
-**The backstop** (`request_forward`, `crates/tunnel-core/src/driver.rs:2160`). A forward request whose answer times out
+**The backstop** (`request_forward`, `crates/tunnel-core/src/driver.rs:2294`). A forward request whose answer times out
 counts toward the session's P7 backstop, which ends the session at three in a row, only when it timed out on the
 control socket it went out on: the sink's epoch (`TunnelSignalingSink::epoch`,
 `crates/tunnel-core/src/signaling_link.rs:36`) did not move between the send and the timeout. The hub's sink reads the
@@ -2708,7 +2796,7 @@ What never re-arms:
 The cells: the classifier's in `crates/tunnel-core/src/refusal.rs` (among them
 `a_text_that_holds_revoked_is_not_a_refusal` and
 `a_code_that_only_starts_with_or_holds_a_permanent_code_is_retried`), the driver's
-`the_opens_refusals_leave_the_driver_typed` (`driver.rs:3665`), the reconnect loop's
+`the_opens_refusals_leave_the_driver_typed` (`driver.rs:3799`), the reconnect loop's
 two in `forward.rs` (`:866`, `:914`), the re-arm's four beside `publish_sink`'s tests
 in `client_mgr.rs` (`:4293`, `:4333`, `:4358`, `:4388`), and a declared route's two in
 `route_reconciler.rs` (`:1789`, `:1834`).
@@ -2831,7 +2919,7 @@ its last frame, whatever is in front of the pods.
 
 Every released `roomler` stays inside the deadline while it is healthy. It reads its
 socket for the socket's whole life (the driver's dispatcher,
-`crates/tunnel-core/src/driver.rs:1455` and `:2012`, back to the oldest release), and
+`crates/tunnel-core/src/driver.rs:1589` and `:2146`, back to the oldest release), and
 tungstenite answers each Ping as it reads it; since tunnel-v0.3.0-rc.148 it also sends a
 Ping of its own every 30 s from its writer, whatever its reader is doing.
 
