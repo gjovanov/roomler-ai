@@ -1109,7 +1109,7 @@ first Ping one period in, and say why in their own two lines
 - Each overlay node keeps one `/derp` socket to a relay. The central relay pings it
   every 30 s and ends one that has delivered no frame for 90 s as a lost link, a socket
   that never sends its registration frame too (#4600, `DERP_KEEPALIVE`,
-  `DERP_SILENT_PERIODS`, `crates/modules/network/src/derp.rs:98`, `:107`;
+  `DERP_SILENT_PERIODS`, `crates/modules/network/src/derp.rs:100`, `:109`;
   [overlay-communication.md § 6](overlay-communication.md#a-socket-that-goes-silent-is-ended-4600)).
   Every daemon that dials it answers each Ping, and since agent-v0.3.0-rc.293 it also
   pings every 25 s and dials again after 80 s with no inbound frame
@@ -1775,7 +1775,7 @@ person `act` ends the idle seat open longest for one page more
 | `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1965`, `:2065`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:637`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2257`) |
 | `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:146`, `:226`) | the signed-in user | at work, as its page's seat (`admit_person`, `crates/core/src/ws/budget.rs:772`) | from its first frame |
 | `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:3231`, `:3292`) | the tunnel client | waiting (`admit`) | once its session is in the pod's table (`enter_session`, `crates/modules/network/src/tunnel/budget.rs:142`), or once the overlay admits its client's join over it (`after_join`, `crates/modules/network/src/tunnel/budget.rs:179`) |
-| `relay` | `admit` (`crates/modules/network/src/derp.rs:349`, `:472`) | the device, as a role of its own | waiting (`admit`) | once its registration frame is read and admitted, ahead of the write of its registration (`registers`, `crates/modules/network/src/derp.rs:765`) |
+| `relay` | `admit` (`crates/modules/network/src/derp.rs:364`, `:487`) | the device, as a role of its own | waiting (`admit`) | once its registration frame is read and admitted, ahead of the write of its registration (`registers`, `crates/modules/network/src/derp.rs:780`) |
 
 ```mermaid
 stateDiagram-v2
@@ -1873,14 +1873,14 @@ stateDiagram-v2
   reads a lost connection and dials again by its growing wait.
 - **A device's relay socket waits for its registration** (FR-162 P3, `crate::derp_budget`).
   Its wait for the registration frame hears the budget's end (`first_frame`, in
-  `registration_frame`, `crates/modules/network/src/derp.rs:934`), and a socket ended by then is dropped ahead of the registration's
+  `registration_frame`, `crates/modules/network/src/derp.rs:949`), and a socket ended by then is dropped ahead of the registration's
   reads. Its task asks ahead of each of its reads as well, and never cuts a read already
-  begun: ahead of the read of its node (`:610`), at its first frame, which is ahead of
-  the retired-key read (`ended_at_frame`, `:654`), and ahead of the read of the device's
-  generation (`:722`). Each gives back its permit and drops the socket with nothing
+  begun: ahead of the read of its node (`:625`), at its first frame, which is ahead of
+  the retired-key read (`ended_at_frame`, `:669`), and ahead of the read of the device's
+  generation (`:737`). Each gives back its permit and drops the socket with nothing
   written, and a registration frame read by then is counted as work that reached an
   ended socket. It turns to working once the frame is read and admitted, at one step ahead of
-  the write of its registration (`registers`, `crates/modules/network/src/derp.rs:765`). Nothing is awaited
+  the write of its registration (`registers`, `crates/modules/network/src/derp.rs:780`). Nothing is awaited
   between that step and the write, and nothing between the read of the device's
   generation and the write (FR-155). A socket the budget ended first writes no
   registration, replaces none, and is dropped with nothing written. The registration in

@@ -79,6 +79,8 @@ use tracing::{info, warn};
 // with the overlay engine that addresses them; re-exported under their old
 // names so every path in this crate reads as before.
 pub use crate::derp_types::{DerpCancelRegistry, DerpKey, DerpPubKey, DerpRegistry};
+mod drop_lines;
+use drop_lines::{DropLines, drop_log_due};
 /// Per-connection outbound queue depth. Bounded so a slow or hostile consumer
 /// can't grow the relay's memory without bound; on overflow we DROP the frame
 /// (WG/QUIC are loss-tolerant — a dropped carrier datagram just retransmits).
@@ -120,8 +122,8 @@ static DERP_FULL_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Per-(network, dst) pacing for the drop evidence lines — WG retries at
 /// handshake rate (~every 5 s per pair), so an unpaced log would emit
 /// hundreds of identical lines per dead pair per minute.
-static MISS_LOG_AT: LazyLock<DashMap<DerpKey, Instant>> = LazyLock::new(DashMap::new);
-static FULL_LOG_AT: LazyLock<DashMap<DerpKey, Instant>> = LazyLock::new(DashMap::new);
+static MISS_LOG_AT: LazyLock<DropLines> = LazyLock::new(DropLines::default);
+static FULL_LOG_AT: LazyLock<DropLines> = LazyLock::new(DropLines::default);
 /// R4 — tunnel-leg shaping. The `quic-derp-v1` tunnel flavor multiplexes
 /// QUIC over this relay, and unlike the WG floor traffic the plane was
 /// sized for, a tunnel can be an elephant flow (a git clone). Per
@@ -131,7 +133,7 @@ static FULL_LOG_AT: LazyLock<DashMap<DerpKey, Instant>> = LazyLock::new(DashMap:
 /// burst: the leg is a last resort whose job is "usable", not "fast", and
 /// a modest cap keeps the floor honest for every other tenant on the pod.
 static DERP_TUNNEL_SHAPED_TOTAL: AtomicU64 = AtomicU64::new(0);
-static TUNNEL_SHAPE_LOG_AT: LazyLock<DashMap<DerpKey, Instant>> = LazyLock::new(DashMap::new);
+static TUNNEL_SHAPE_LOG_AT: LazyLock<DropLines> = LazyLock::new(DropLines::default);
 static TUNNEL_BUCKETS: LazyLock<DashMap<DerpKey, std::sync::Mutex<(f64, Instant)>>> =
     LazyLock::new(DashMap::new);
 const TUNNEL_RATE_BYTES_PER_SEC: f64 = 375_000.0; // ~3 Mbit/s sustained
@@ -139,7 +141,12 @@ const TUNNEL_BURST_BYTES: f64 = 1_048_576.0; // 1 MiB burst
 /// FR-115 P4a — bulk frames dropped by the relay allowance (an org past its
 /// plan's monthly relay, `crate::relay_allowance`), and their paced log.
 static DERP_ALLOWANCE_SHAPED_TOTAL: AtomicU64 = AtomicU64::new(0);
-static ALLOWANCE_LOG_AT: LazyLock<DashMap<DerpKey, Instant>> = LazyLock::new(DashMap::new);
+static ALLOWANCE_LOG_AT: LazyLock<DropLines> = LazyLock::new(DropLines::default);
+/// #4805 — frames the overlay ACL denies, counted for the life of the
+/// process, and when each network and sending node last had a line
+/// ([`acl_denied`]).
+static DERP_ACL_DENIED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static ACL_LOG_AT: LazyLock<DropLines> = LazyLock::new(DropLines::default);
 /// Debit `len` bytes from the (network, src) tunnel bucket; `false` = over
 /// budget, drop the frame (QUIC retransmits under its congestion control,
 /// which converges onto the sustained rate).
@@ -283,24 +290,32 @@ pub fn spawn_derp_usage_flush(state: NetworkState) {
         }
     });
 }
-const DROP_LOG_INTERVAL: Duration = Duration::from_secs(30);
 /// First 8 hex chars of a pubkey — enough to correlate registration,
 /// forward-drop, and client-side lines without dumping whole keys.
 pub fn pk8(pk: &DerpPubKey) -> String {
     pk.iter().take(4).map(|b| format!("{b:02x}")).collect()
 }
-/// `true` once per [`DROP_LOG_INTERVAL`] per key — books the emission slot.
-fn drop_log_due(map: &DashMap<DerpKey, Instant>, key: DerpKey) -> bool {
-    // Opportunistic sweep so dead pairs don't accrete on a long-lived pod.
-    if map.len() > 4096 {
-        map.retain(|_, at| at.elapsed() < DROP_LOG_INTERVAL);
-    }
-    let due = map
-        .get(&key)
-        .map(|at| at.elapsed() >= DROP_LOG_INTERVAL)
-        .unwrap_or(true);
+/// #4805 — count a frame the overlay ACL denies in `count`, and log it when
+/// its key in `lines`, the network and the node that sent it, is due at
+/// `now`; `true` when this one was logged.
+fn acl_denied(
+    count: &AtomicU64,
+    lines: &DropLines,
+    network_id: ObjectId,
+    src: &DerpPubKey,
+    dst: &DerpPubKey,
+    now: Instant,
+) -> bool {
+    let total = count.fetch_add(1, Ordering::Relaxed) + 1;
+    let due = drop_log_due(lines, &(network_id, *src), now);
     if due {
-        map.insert(key, Instant::now());
+        info!(
+            %network_id,
+            src = %pk8(src),
+            dst = %pk8(dst),
+            derp_acl_denied_total = total,
+            "derp: dropped a frame the overlay ACL denies"
+        );
     }
     due
 }
@@ -1031,13 +1046,14 @@ fn forward_frame(
     if let Some(table) = acl.get(&network_id)
         && !table.permits(src_pubkey, &dst)
     {
-        // Rate-limited by the tenant's own churn, not per frame: a denied
-        // pair retries on the WG handshake timer (~5 s), not per packet.
-        info!(
-            %network_id,
-            src = %pk8(src_pubkey),
-            dst = %pk8(&dst),
-            "derp: dropped a frame the overlay ACL denies"
+        // #4805 — counted, and its line booked per network and sending node.
+        acl_denied(
+            &DERP_ACL_DENIED_TOTAL,
+            &ACL_LOG_AT,
+            network_id,
+            src_pubkey,
+            &dst,
+            Instant::now(),
         );
         return;
     }
@@ -1050,7 +1066,11 @@ fn forward_frame(
         && !crate::relay_allowance::permits(network_id, frame.len(), rate)
     {
         let total = DERP_ALLOWANCE_SHAPED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
-        if drop_log_due(&ALLOWANCE_LOG_AT, (network_id, *src_pubkey)) {
+        if drop_log_due(
+            &ALLOWANCE_LOG_AT,
+            &(network_id, *src_pubkey),
+            Instant::now(),
+        ) {
             info!(
                 %network_id,
                 src = %pk8(src_pubkey),
@@ -1067,7 +1087,11 @@ fn forward_frame(
         && !tunnel_budget_permits(network_id, src_pubkey, frame.len())
     {
         let total = DERP_TUNNEL_SHAPED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
-        if drop_log_due(&TUNNEL_SHAPE_LOG_AT, (network_id, *src_pubkey)) {
+        if drop_log_due(
+            &TUNNEL_SHAPE_LOG_AT,
+            &(network_id, *src_pubkey),
+            Instant::now(),
+        ) {
             info!(
                 %network_id,
                 src = %pk8(src_pubkey),
@@ -1086,7 +1110,7 @@ fn forward_frame(
             // from peer-offline at the sender, so this paced line + counter
             // is the only server-side evidence of a one-way DERP pair.
             let total = DERP_MISS_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
-            if drop_log_due(&MISS_LOG_AT, (network_id, dst)) {
+            if drop_log_due(&MISS_LOG_AT, &(network_id, dst), Instant::now()) {
                 info!(
                     %network_id,
                     src = %pk8(src_pubkey),
@@ -1105,7 +1129,7 @@ fn forward_frame(
     // Bounded, non-blocking: drop on overflow (loss-tolerant carrier).
     if sender.try_send(out).is_err() {
         let total = DERP_FULL_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
-        if drop_log_due(&FULL_LOG_AT, (network_id, dst)) {
+        if drop_log_due(&FULL_LOG_AT, &(network_id, dst), Instant::now()) {
             warn!(
                 %network_id,
                 src = %pk8(src_pubkey),
@@ -1526,6 +1550,44 @@ mod tests {
         // Under 32 bytes: no dst pubkey to parse.
         forward_frame(&reg, &no_acl(), net, &pk(0xAA), &[0u8; 10]);
         assert_eq!(billed(net), 0);
+    }
+
+    // ─── #4805: the overlay-ACL drop's count and line ──
+
+    /// #4805 — a frame the overlay ACL denies is counted, and its line is due
+    /// once per window per network and sending node: the same node's next
+    /// frame inside the window, to another destination too, is counted only,
+    /// while another node, or the same node in another network, has its own
+    /// line. The cell keeps its own count and book, which no other cell moves.
+    #[test]
+    fn an_acl_denied_frame_is_counted_and_its_line_is_due_once_per_window_per_source() {
+        let (count, lines) = (AtomicU64::new(0), DropLines::default());
+        let (net, other_net) = (ObjectId::new(), ObjectId::new());
+        let (a, b, c, d) = (pk(0xAA), pk(0xBB), pk(0xCC), pk(0xDD));
+        let t0 = Instant::now();
+        let soon = t0 + Duration::from_secs(1);
+        assert!(
+            acl_denied(&count, &lines, net, &a, &b, t0),
+            "a node's first denied frame is logged"
+        );
+        assert!(
+            !acl_denied(&count, &lines, net, &a, &c, soon),
+            "its next, inside the window and to another destination, is not"
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 2, "and both are counted");
+        assert!(
+            acl_denied(&count, &lines, net, &d, &b, soon),
+            "another node has its own line"
+        );
+        assert!(
+            acl_denied(&count, &lines, other_net, &a, &b, soon),
+            "and so does the same node in another network"
+        );
+        assert!(
+            acl_denied(&count, &lines, net, &a, &c, t0 + drop_lines::DROP_LOG_EVERY),
+            "a node's line is due again once its window has passed"
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 5);
     }
 
     // ─── #4600: the receive deadline ──
