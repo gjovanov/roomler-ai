@@ -1702,6 +1702,7 @@ mod tests {
     fn an_open_names_the_arm_it_came_up_on() {
         let Ok(capture) = SystemContextCapture::primary(30, DownscalePolicy::default(), false)
         else {
+            println!("no desktop here: proves nothing");
             return;
         };
         let rung = capture.rung();
