@@ -1277,23 +1277,28 @@ impl Hub {
     /// because a displaced handler's late teardown writing Offline over
     /// the displacing connection's Online was a live status-clobber
     /// race (the same race rc.53 fixed for the registry entry itself).
+    ///
+    /// #4773 — a removal that is not ours logs which of two it is: the hub
+    /// holds no entry for the device, because an end took it out first, or
+    /// another connection's entry holds the slot (`NotOurs`).
     pub fn unregister_agent(&self, agent_id: ObjectId, tx: Option<&ClientTx>) -> bool {
         if let Some(expected_tx) = tx {
             // Identity-gated removal. Read the current entry's tx
             // under the DashMap lock and compare; if it doesn't match
             // ours, a newer connection has already taken over this
-            // slot — leave it alone.
-            let still_ours = self
-                .inner
-                .agents
-                .get(&agent_id)
-                .map(|a| ptr_eq(&a.tx, expected_tx))
-                .unwrap_or(false);
-            if !still_ours {
-                info!(
-                    "agent {} unregister skipped (tx no longer matches; newer connection holds the slot)",
-                    agent_id
-                );
+            // slot — leave it alone. #4773 — or the hub holds no entry
+            // at all, because an end took it out first: the line says which.
+            if let Some(not_ours) = self.not_ours(agent_id, expected_tx) {
+                match not_ours {
+                    NotOurs::TakenOut => info!(
+                        "agent {} unregister skipped (entry already taken out; no connection holds the slot)",
+                        agent_id
+                    ),
+                    NotOurs::NewerHolds => info!(
+                        "agent {} unregister skipped (tx no longer matches; newer connection holds the slot)",
+                        agent_id
+                    ),
+                }
                 return false;
             }
         }
@@ -1320,6 +1325,17 @@ impl Hub {
             None => self.end_agent_sessions(agent_id),
         }
         true
+    }
+
+    /// #4773 — `None` while the device's entry is the connection whose
+    /// channel is `tx`; else why a teardown leaves it. The shard's lock is
+    /// held for the read only.
+    fn not_ours(&self, agent_id: ObjectId, tx: &ClientTx) -> Option<NotOurs> {
+        match self.inner.agents.get(&agent_id) {
+            Some(held) if ptr_eq(&held.tx, tx) => None,
+            Some(_) => Some(NotOurs::NewerHolds),
+            None => Some(NotOurs::TakenOut),
+        }
     }
 
     /// Force-close every session tied to this agent. FR-138 — an end the hub
@@ -3539,6 +3555,20 @@ impl Hub {
     pub fn live_sessions(&self) -> usize {
         self.inner.sessions.len()
     }
+}
+
+/// #4773 — why a socket's teardown leaves the device's entry in the hub
+/// ([`Hub::unregister_agent`]). Its line is chosen from it, and either way
+/// the removal is not the connection's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotOurs {
+    /// The hub holds no entry for the device. An end took it out before the
+    /// teardown, and logged its own line then: a removal's kick, a pod's
+    /// round, a rotation's end or a refused registration (or, rarely, a newer
+    /// connection that displaced this one and has gone since).
+    TakenOut,
+    /// Another connection's entry holds the slot.
+    NewerHolds,
 }
 
 fn ptr_eq(a: &ClientTx, b: &ClientTx) -> bool {
@@ -8325,6 +8355,84 @@ mod tests {
         assert!(!hub.end_refused_registration(agent_id, &tx));
         assert!(hub.is_agent_online(agent_id));
         assert!(!later.server_ended().get());
+    }
+
+    // ─── #4773: the teardown's line names what it found ──────────────────
+
+    /// Once an end took the device's entry out, the connection's teardown
+    /// finds no entry, and its line says so: no newer connection is in the
+    /// slot. A removal's kick, a pod's round, a rotation's end and a refused
+    /// registration each leave the hub that way. The removal is not the
+    /// teardown's, and the hub stays as it was.
+    #[tokio::test(start_paused = true)]
+    async fn a_teardown_after_an_end_took_its_entry_finds_it_taken_out() {
+        let hub = test_hub().await;
+        for end in ["kick", "round", "rotation", "refusal"] {
+            let (agent_id, tenant_id) = (ObjectId::new(), ObjectId::new());
+            let (tx, cancel, _rx) = hub.register_agent(
+                agent_id,
+                tenant_id,
+                ObjectId::new(),
+                OsKind::Linux,
+                3,
+                false,
+                false,
+            );
+            match end {
+                "kick" => assert_eq!(hub.kick_removed_agent(agent_id, true), KickOutcome::Told),
+                "round" => assert_eq!(
+                    hub.end_for_its_row(agent_id, &tx, CancelReason::Removed, None),
+                    KickOutcome::NotTold
+                ),
+                "rotation" => assert!(hub.end_below_generation(agent_id, tenant_id, 1)),
+                _ => assert!(hub.end_refused_registration(agent_id, &tx)),
+            }
+            assert!(!hub.is_agent_online(agent_id), "{end}: the end took it");
+            let reason = cancel.reason();
+
+            assert_eq!(
+                hub.not_ours(agent_id, &tx),
+                Some(NotOurs::TakenOut),
+                "{end}: no entry is left"
+            );
+            assert!(
+                !hub.unregister_agent(agent_id, Some(&tx)),
+                "{end}: not the teardown's removal"
+            );
+            assert!(!hub.is_agent_online(agent_id), "{end}: nothing put back");
+            assert_eq!(hub.not_ours(agent_id, &tx), Some(NotOurs::TakenOut));
+            assert_eq!(cancel.reason(), reason, "{end}: nothing fired");
+        }
+    }
+
+    /// While a newer connection of the device holds the slot, the displaced
+    /// connection's teardown finds it there and says so, as it always has.
+    /// The newer entry, its session and its cancel stay as they were.
+    #[tokio::test(start_paused = true)]
+    async fn a_teardown_while_a_newer_connection_holds_the_slot_finds_it_held() {
+        let hub = test_hub().await;
+        let agent_id = ObjectId::new();
+        let (older_tx, older, _older_rx) = connect(&hub, agent_id);
+        let (newer_tx, newer, _newer_rx) = connect(&hub, agent_id);
+        let (sid, _controller) = session_on(&hub, agent_id);
+        assert_eq!(older.reason(), Some(CancelReason::Replaced));
+
+        assert_eq!(hub.not_ours(agent_id, &older_tx), Some(NotOurs::NewerHolds));
+        assert!(
+            !hub.unregister_agent(agent_id, Some(&older_tx)),
+            "not the teardown's removal"
+        );
+        assert_eq!(
+            hub.not_ours(agent_id, &newer_tx),
+            None,
+            "the newer connection's entry stays"
+        );
+        assert!(hub.session_snapshot(sid).is_some(), "and its session");
+        assert!(!fired(&newer), "and its cancel");
+        assert_eq!(newer.reason(), None);
+        assert!(!newer.server_ended().get());
+        // Its own teardown's removal is its own.
+        assert!(hub.unregister_agent(agent_id, Some(&newer_tx)));
     }
 
     /// FR-132 P1b — the document a test pushes: a managed key at `revision`,

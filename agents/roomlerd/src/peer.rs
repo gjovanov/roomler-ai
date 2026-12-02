@@ -291,9 +291,11 @@ pub struct AgentPeer {
     _sleep_notice: crate::sleep_notice::Registration,
     /// FR-102 P9c — the carrier this session rides, recorded once after the
     /// peer reached `Connected` ([`crate::session_carrier::observe`]) and
-    /// carried on every `rc:session.stats` from then on. Set once; a later
-    /// path change is not recorded.
-    carrier: Arc<std::sync::OnceLock<crate::session_carrier::SessionCarrier>>,
+    /// carried on every `rc:session.stats` from then on. A later path change
+    /// is not recorded. FR-148 AC33: the record is reconciled with the
+    /// viewer's newest report of its own leg (`rc:decodestat`'s `relay`), and
+    /// the viewer is told it on its control channel (`rc:carrier`).
+    carrier: Arc<crate::session_carrier::CarrierRecord>,
     /// FR-43 P2b-2 — THE seam: the sender this peer was constructed with.
     /// Everything about this session leaves through it — the peer's own ICE
     /// and `Terminate`, and (FR-102 P9d) every `rc:session.stats` the
@@ -937,14 +939,15 @@ impl AgentPeer {
         // refresher task below keeps the mtime fresh); on
         // `Disconnected` / `Closed` / `Failed` we remove it so the
         // supervisor's next cycle reverts to the user-context arm.
-        // FR-102 P9c — the carrier slot, filled once after `Connected`.
-        let carrier: Arc<std::sync::OnceLock<crate::session_carrier::SessionCarrier>> =
-            Arc::new(std::sync::OnceLock::new());
+        // FR-102 P9c — the carrier slot, recorded once after `Connected`.
+        // FR-148 AC33: and reconciled with the viewer's report after that.
+        let carrier: Arc<crate::session_carrier::CarrierRecord> = Arc::default();
         {
             let tx = outbound.clone();
             let carrier_slot = carrier.clone();
             let pc_for_carrier = Arc::downgrade(&pc);
             let carrier_ready_tx = carrier_ready_tx.clone();
+            let control_for_carrier = control_dc.clone();
             pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
                 info!(session = %session_id, state = ?s, "PC state change");
                 let tx = tx.clone();
@@ -959,10 +962,18 @@ impl AgentPeer {
                     // A clone per spawn; the observation itself still holds only
                     // a WEAK peer handle.
                     let carrier_ready_tx = carrier_ready_tx.clone();
+                    let control = control_for_carrier.clone();
                     tokio::spawn(async move {
                         let Some(pc) = weak.upgrade() else { return };
-                        let observed = crate::session_carrier::observe(&pc, session_id).await;
-                        let _ = slot.set(observed);
+                        crate::session_carrier::observe(&pc, session_id, &slot).await;
+                        // FR-148 AC33 — and tell the viewer, when its control
+                        // channel is open. One that opens later reads the record
+                        // at its open (the `"control"` arm), so a record that
+                        // finds no channel here is never lost.
+                        let control = control.lock().await.clone();
+                        if let Some(dc) = control {
+                            send_carrier(&slot, &dc).await;
+                        }
                         // Best-effort: a full/closed channel just means this one
                         // session waits for the next 30 s tick, the pre-P9d
                         // behaviour. `unknown` signals too — recorded beats
@@ -1211,6 +1222,9 @@ impl AgentPeer {
         let stats_new_for_dc = media_paths.is_new(crate::media_paths::MediaPath::Stats);
         let video_bytes_dc_for_callback = video_bytes_dc.clone();
         let control_dc_for_callback = control_dc.clone();
+        // FR-148 AC33 — the carrier slot, for `rc:carrier` at the control
+        // channel's open and for the viewer's reports on it.
+        let carrier_for_callback = carrier.clone();
         let cursor_dc_for_callback = cursor_dc_stash.clone();
         let lock_state_rx_for_dc = lock_state_rx.clone();
         #[cfg(feature = "recording")]
@@ -1239,6 +1253,7 @@ impl AgentPeer {
             let video_bytes_stash = video_bytes_dc_for_callback.clone();
             let deadline_stash = deadline_for_callback.clone();
             let control_stash = control_dc_for_callback.clone();
+            let carrier_for_dc = carrier_for_callback.clone();
             let cursor_stash = cursor_dc_for_callback.clone();
             let lock_state_rx_for_input = lock_state_rx_for_dc.clone();
             #[cfg(feature = "recording")]
@@ -1280,6 +1295,18 @@ impl AgentPeer {
                         // `shared ×N` badge). Deliver both now.
                         crate::input::arbiter::global().control_ready(session_id);
                         crate::media_share::replay_video_info(session_id);
+                        // FR-148 AC33 — the session's carrier, once, now that
+                        // there is a channel for it: `null` while the record
+                        // is pending. After the stash above, so a record that
+                        // found no channel is read here; the record and each
+                        // change send it again (`send_carrier`).
+                        {
+                            let dc_init = dc.clone();
+                            let carrier = carrier_for_dc.clone();
+                            tokio::spawn(async move {
+                                send_carrier(&carrier, &dc_init).await;
+                            });
+                        }
                         // FR-92 — the current keep-busy state, once, now that
                         // there is a channel for it; later changes ride the
                         // session's emitter.
@@ -1317,6 +1344,7 @@ impl AgentPeer {
                             priority_for_dc,
                             stats_now_for_dc,
                             stats_new_for_dc,
+                            carrier_for_dc,
                         )
                     }
                     "cursor" => {
@@ -1763,7 +1791,15 @@ impl AgentPeer {
     /// would. A peer a unit test never connects has no nominated pair to read.
     #[cfg(test)]
     pub(crate) fn record_carrier_for_test(&self, carrier: crate::session_carrier::SessionCarrier) {
-        let _ = self.carrier.set(carrier);
+        self.carrier
+            .record(carrier, None, false, std::time::Instant::now());
+    }
+
+    /// Test seam — FR-148 AC33: the session's carrier slot itself, for a cell
+    /// that records a pair and feeds it the viewer's reports.
+    #[cfg(test)]
+    pub(crate) fn carrier_for_test(&self) -> &crate::session_carrier::CarrierRecord {
+        &self.carrier
     }
 
     /// FR-101 P4b-2 — what the idle limit needs from this session: the token
@@ -1834,7 +1870,8 @@ impl AgentPeer {
         out.shared_seconds = c.shared_seconds.load(Ordering::Relaxed);
         out.mixed_dial_seconds = c.mixed_dial_seconds.load(Ordering::Relaxed);
         // FR-102 P9c — the recorded carrier rides every sample once known.
-        out.carrier = self.carrier.get().copied();
+        // FR-148 AC33: as the viewer's newest report reconciled it.
+        out.carrier = self.carrier.get();
         // FR-132 P1 — the viewer's decode errors, once it counts them.
         out.decode_errors = c.decode_errors();
         // FR-132 P1d — and what the video ran on, once the pump has said.
@@ -5726,6 +5763,36 @@ fn video_info_payload(
         r#"{{"t":"rc:video-info","codec":"{codec}","encoder":"{encoder}","hardware":{hardware},"chroma":"{chroma}","transport":"{}","native_w":{native_w},"native_h":{native_h},"viewers":{viewers}{reason}{cap}{detail}{arm}{fps}}}"#,
         if constrained { "relay" } else { "direct" },
     )
+}
+
+/// FR-148 AC33 — `rc:carrier` payload: the carrier this session's record
+/// names, reconciled with the viewer's own leg
+/// ([`crate::session_carrier::CarrierRecord`]), in its wire and storage
+/// spelling, or `null` while the record is pending. A viewer that reads it
+/// names its relay or direct word from it; `rc:video-info`'s `transport`
+/// stays the pumps' constrained flag, which the clamps follow. Per peer, so
+/// each follower hears its own session's carrier, never its owner's.
+fn carrier_payload(carrier: Option<crate::session_carrier::SessionCarrier>) -> String {
+    match carrier {
+        Some(c) => format!(r#"{{"t":"rc:carrier","carrier":"{}"}}"#, c.as_str()),
+        None => r#"{"t":"rc:carrier","carrier":null}"#.to_owned(),
+    }
+}
+
+/// FR-148 AC33 — one `rc:carrier` on the session's control channel. The
+/// slot's order lock is held across the read and the write
+/// ([`crate::session_carrier::CarrierRecord::tell`]), so whichever of the
+/// three sends writes last read the newest value: the one at the channel's
+/// open, the one after the record, and the one after each change. None of
+/// them is on a pump's path.
+async fn send_carrier(carrier: &crate::session_carrier::CarrierRecord, dc: &RTCDataChannel) {
+    carrier
+        .tell(|code| async move {
+            if let Err(e) = dc.send_text(carrier_payload(code)).await {
+                debug!(error = %e, "rc:carrier: send failed");
+            }
+        })
+        .await;
 }
 
 /// FR-80 — `rc:media-unavailable`: this session will produce no pixels, and
@@ -11091,6 +11158,10 @@ fn attach_control_handler(
     // FR-135 §7.1 — `stats` is on this session's new path: keep the viewer's
     // media numbers from `rc:decodestat` (`note_viewer_decodestat`).
     stats_new: bool,
+    // FR-148 AC33 — the session's carrier, which keeps `rc:decodestat`'s
+    // `relay` under every `video_deadline` value and reconciles the record
+    // with it; a change goes back on this channel as `rc:carrier`.
+    carrier: Arc<crate::session_carrier::CarrierRecord>,
 ) {
     // A handle the on_message closure sends replies through (e.g.
     // rc:logs-fetch.reply) over the same DC. #1740 — WEAK: the closure is
@@ -11133,6 +11204,7 @@ fn attach_control_handler(
         let priority = priority.clone();
         let dc_for_reply = dc_for_reply.clone();
         let stats_now = stats_now.clone();
+        let carrier = carrier.clone();
         Box::pin(async move {
             // Trust-but-verify: a malformed message must never crash
             // the data-channel callback (it'd kill the channel for
@@ -11489,6 +11561,20 @@ fn attach_control_handler(
                     // FR-148 P4b-3b (D58) — `relay`: what carries the viewer's
                     // own relay. The newest overwrites, an absent key clears.
                     viewer_relay.note(&val);
+                    // FR-148 AC33 — and the carrier's own copy of it, kept under
+                    // every `video_deadline` value (the lane's keeps nothing
+                    // under `off`). A change of the session's carrier writes the
+                    // reconciled line; then one `rc:session.stats` (FR-102 P9d's
+                    // road), and `rc:carrier` back on this channel.
+                    if carrier.note(
+                        session_id,
+                        crate::media_deadline::ViewerRelay::of_decodestat(&val),
+                    ) {
+                        let _ = stats_now.try_send(session_id);
+                        if let Some(dc) = dc_for_reply.upgrade() {
+                            send_carrier(&carrier, &dc).await;
+                        }
+                    }
                 }
                 "rc:display-match" => {
                     // rc.191 — viewer asked the host to switch its display to
@@ -16081,6 +16167,66 @@ mod tests {
             assert_eq!(arm_of(Some(arm)), format!("{head}{tail}"));
         }
         assert_eq!(arm_of(None), format!("{head}}}"));
+    }
+
+    /// FR-148 AC33 — lock the `rc:carrier` wire shape, which the viewer's
+    /// `parseControlInbound` reads: one key beside `t`, a carrier code in its
+    /// wire and storage spelling, or `null` while the record is pending.
+    #[test]
+    fn the_carrier_message_shape() {
+        use crate::session_carrier::SessionCarrier;
+        assert_eq!(
+            super::carrier_payload(None),
+            r#"{"t":"rc:carrier","carrier":null}"#
+        );
+        assert_eq!(
+            super::carrier_payload(Some(SessionCarrier::TurnLocal)),
+            r#"{"t":"rc:carrier","carrier":"turn_local"}"#
+        );
+        for c in SessionCarrier::ALL {
+            let payload = super::carrier_payload(Some(c));
+            let v: serde_json::Value = serde_json::from_str(&payload).expect("valid JSON");
+            assert_eq!(v["t"], "rc:carrier", "{payload}");
+            assert_eq!(v["carrier"], c.as_str(), "{payload}");
+            assert_eq!(v.as_object().map(|o| o.len()), Some(2), "{payload}");
+        }
+    }
+
+    /// FR-148 AC33 — the carrier keeps the viewer's report under every
+    /// `video_deadline` value. A lane slot no pump has told to keep (as
+    /// under `off`) keeps nothing, while the carrier's own copy, fed beside
+    /// it as the `rc:decodestat` arm feeds both, reconciles the record.
+    #[test]
+    fn the_carrier_keeps_the_report_under_off() {
+        use crate::media_deadline::{ViewerRelay, ViewerRelayReport};
+        use crate::session_carrier::{
+            CandidateKind, CarrierRecord, PairView, RemoteRelay, SessionCarrier,
+        };
+        let lane = ViewerRelayReport::default();
+        let carrier = CarrierRecord::default();
+        let pair = PairView {
+            local_kind: CandidateKind::Host,
+            remote_kind: CandidateKind::Prflx,
+            local_addr: "192.168.1.9".into(),
+            remote_addr: "203.0.113.7".into(),
+            remote_relay: RemoteRelay::NotShown,
+        };
+        carrier.record(
+            SessionCarrier::Direct,
+            Some(&pair),
+            false,
+            std::time::Instant::now(),
+        );
+        let val = serde_json::json!({ "t": "rc:decodestat", "fps": 30, "relay": "udp" });
+        lane.note(&val);
+        let changed = carrier.note(bson::oid::ObjectId::new(), ViewerRelay::of_decodestat(&val));
+        assert_eq!(
+            lane.newest(),
+            None,
+            "a lane told to keep nothing keeps nothing"
+        );
+        assert!(changed, "the carrier kept the report and reconciled");
+        assert_eq!(carrier.get(), Some(SessionCarrier::Turn));
     }
 
     /// FR-119 P1 — the frame-rate answer rides `rc:video-info` as trailing
