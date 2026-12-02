@@ -3737,4 +3737,292 @@ mod tests {
             assert_eq!(refused_for_good(&err), want, "{text}");
         }
     }
+
+    // ── #4822: a flow's first bytes and its accept, in either order ──────────
+    //
+    // The exit sends `TcpForwardAccept` over the control plane (exit → server →
+    // client, two WebSockets) and starts pumping the target's bytes over the
+    // data channel at once, so a target that speaks first can put its first
+    // bytes on the client's channel before the accept reaches the client. The
+    // cells drive a real client carrier (`dc_carrier_for_test`) and play the
+    // exit by hand on the other end of its DC pool, which is what lets them put
+    // the two in either order.
+
+    /// A flow id no carrier hands out (they count up from 1): the witness that
+    /// [`through_the_clients_demux`] registers.
+    const WITNESS: u32 = u32::MAX;
+
+    /// The client carrier's demux on `channel`.
+    fn client_demux(carrier: &Carrier, channel: u8) -> FlowDemux {
+        match &carrier.plane {
+            Plane::Dc { demuxes, .. } => demuxes[usize::from(channel)].clone(),
+            Plane::Quic { .. } => panic!("a webrtc-dc-v1 carrier has a DC pool"),
+        }
+    }
+
+    /// Whether any channel of the client carrier's pool holds a mailbox for
+    /// `flow_id`.
+    async fn registered_anywhere(carrier: &Carrier, flow_id: u32) -> bool {
+        let Plane::Dc { demuxes, .. } = &carrier.plane else {
+            panic!("a webrtc-dc-v1 carrier has a DC pool");
+        };
+        for demux in demuxes.iter() {
+            if demux.is_registered(flow_id).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The exit's demuxes, one per channel, as the exit installs them once its
+    /// pool is open.
+    async fn exit_demuxes(exit: &TunnelPeer) -> Vec<FlowDemux> {
+        let mut demuxes = Vec::with_capacity(usize::from(exit.pool_size()));
+        for idx in 0..exit.pool_size() {
+            demuxes.push(FlowDemux::install(exit.dc(idx).unwrap(), None).await);
+        }
+        demuxes
+    }
+
+    /// The channel today's exit pumps a flow on (`flow_id % pool_size`).
+    fn exits_channel(exit: &TunnelPeer, flow_id: u32) -> u8 {
+        (flow_id % u32::from(exit.pool_size())) as u8
+    }
+
+    /// The exit puts one frame of `flow_id` on `channel`.
+    async fn exit_sends(exit: &TunnelPeer, channel: u8, flow_id: u32, payload: &[u8]) {
+        exit.dc(channel)
+            .unwrap()
+            .send(&bytes::Bytes::from(crate::mux::encode(flow_id, payload)))
+            .await
+            .unwrap();
+    }
+
+    /// Returns once every frame the exit sent on `channel` before this call has
+    /// been through the client's demux on it: the witness's frame follows them
+    /// on the same ordered stream, and a demux takes its channel's frames one at
+    /// a time, in order.
+    async fn through_the_clients_demux(carrier: &Carrier, exit: &TunnelPeer, channel: u8) {
+        let demux = client_demux(carrier, channel);
+        let (mut witness, _) = demux.register(WITNESS).await;
+        exit_sends(exit, channel, WITNESS, b"sync").await;
+        let got = tokio::time::timeout(Duration::from_secs(5), witness.recv())
+            .await
+            .expect("the witness frame reaches the client's demux within 5 s");
+        assert_eq!(
+            got.as_deref(),
+            Some(&b"sync"[..]),
+            "the witness's own frame"
+        );
+        demux.unregister(WITNESS).await;
+    }
+
+    /// A local app's connection, carried by `carrier`.
+    async fn carried_app(carrier: &Carrier) -> tokio::net::TcpStream {
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = tokio::net::TcpStream::connect(local.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (tcp, peer_addr) = local.accept().await.unwrap();
+        carrier.carry(tcp, peer_addr);
+        app
+    }
+
+    /// The flow id of the carrier's next `TcpForwardRequest`, past the audit
+    /// frames of flows that ended.
+    async fn forward_request(ctl: &mut TestControl) -> u32 {
+        loop {
+            match next_client_msg(&mut ctl.sink_rx, "TcpForwardRequest").await {
+                ClientMsg::TcpForwardRequest { flow_id, .. } => return flow_id,
+                ClientMsg::TcpHalfClose { .. } | ClientMsg::TcpClosed { .. } => {}
+                other => panic!("expected TcpForwardRequest, got {other:?}"),
+            }
+        }
+    }
+
+    /// The server relays the exit's accept for `flow_id`, naming `channel`.
+    async fn accept_reaches_the_client(
+        ctl: &TestControl,
+        session_id: ObjectId,
+        flow_id: u32,
+        channel: u8,
+    ) {
+        ctl.src_tx
+            .send(ServerMsg::TcpForwardAccept {
+                session_id,
+                flow_id,
+                dc_index: channel,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// The app writes one byte and the exit reads it: the client's flow runs.
+    async fn the_clients_flow_runs(
+        app: &mut tokio::net::TcpStream,
+        at_exit: &mut tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        app.write_all(b"!").await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), at_exit.recv())
+            .await
+            .expect("the app's byte reaches the exit within 5 s")
+            .expect("the exit's mailbox is open");
+        assert_eq!(&got[..], b"!", "the app's byte, at the exit");
+    }
+
+    /// What the app reads until the target's end, or until `wait` passes, and
+    /// whether the end came.
+    async fn app_reads(app: &mut tokio::net::TcpStream, wait: Duration) -> (String, bool) {
+        use tokio::io::AsyncReadExt;
+        let mut got = Vec::new();
+        let ended = tokio::time::timeout(wait, app.read_to_end(&mut got))
+            .await
+            .is_ok_and(|read| read.is_ok());
+        (String::from_utf8_lossy(&got).into_owned(), ended)
+    }
+
+    /// #4822, the issue's cell — the target speaks first: the exit's first
+    /// frame for the flow has been through the client's demux before the accept
+    /// reaches the client. The app must still read those bytes, in order,
+    /// before the later ones.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_targets_first_bytes_reach_the_app_when_they_arrive_before_the_accept() {
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+        let exit_demuxes = exit_demuxes(&exit).await;
+
+        let mut app = carried_app(&carrier).await;
+        let flow_id = forward_request(&mut ctl).await;
+        let channel = exits_channel(&exit, flow_id);
+        // As the exit does: its demux holds the flow before it accepts.
+        let (mut at_exit, _) = exit_demuxes[usize::from(channel)].register(flow_id).await;
+
+        // The first line is on the client's channel, and through its demux,
+        // before the accept reaches the client.
+        exit_sends(&exit, channel, flow_id, b"line 1\n").await;
+        through_the_clients_demux(&carrier, &exit, channel).await;
+        accept_reaches_the_client(&ctl, session_id, flow_id, channel).await;
+
+        // The rest of the target's stream once the client's flow runs, then its
+        // end.
+        the_clients_flow_runs(&mut app, &mut at_exit).await;
+        exit_sends(&exit, channel, flow_id, b"line 2\n").await;
+        exit_sends(&exit, channel, flow_id, crate::forward::HALF_CLOSE_MAGIC).await;
+
+        let (read, ended) = app_reads(&mut app, Duration::from_secs(5)).await;
+        assert_eq!(
+            read, "line 1\nline 2\n",
+            "the app must read the target's first bytes, then the later ones"
+        );
+        assert!(ended, "the app reads the target's end");
+    }
+
+    /// #4822 — a target that speaks and closes at once (a refusal banner): its
+    /// line and its end have both been through the client's demux before the
+    /// accept reaches the client. The app must read the line, then the end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_targets_line_and_end_reach_the_app_when_both_arrive_before_the_accept() {
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+        let exit_demuxes = exit_demuxes(&exit).await;
+
+        let mut app = carried_app(&carrier).await;
+        let flow_id = forward_request(&mut ctl).await;
+        let channel = exits_channel(&exit, flow_id);
+        let (_at_exit, _) = exit_demuxes[usize::from(channel)].register(flow_id).await;
+
+        exit_sends(&exit, channel, flow_id, b"554 no service here\n").await;
+        exit_sends(&exit, channel, flow_id, crate::forward::HALF_CLOSE_MAGIC).await;
+        through_the_clients_demux(&carrier, &exit, channel).await;
+        accept_reaches_the_client(&ctl, session_id, flow_id, channel).await;
+
+        let (read, ended) = app_reads(&mut app, Duration::from_secs(3)).await;
+        assert_eq!(
+            read, "554 no service here\n",
+            "the app must read the line the target sent before it closed"
+        );
+        assert!(ended, "the app reads the target's end after its line");
+    }
+
+    /// #4822's companion — the order a flow had before: the accept first, then
+    /// the target's bytes. The app reads the whole stream, then its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_targets_bytes_after_the_accept_reach_the_app_as_before() {
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+        let exit_demuxes = exit_demuxes(&exit).await;
+
+        let mut app = carried_app(&carrier).await;
+        let flow_id = forward_request(&mut ctl).await;
+        let channel = exits_channel(&exit, flow_id);
+        let (mut at_exit, _) = exit_demuxes[usize::from(channel)].register(flow_id).await;
+        accept_reaches_the_client(&ctl, session_id, flow_id, channel).await;
+        the_clients_flow_runs(&mut app, &mut at_exit).await;
+
+        exit_sends(&exit, channel, flow_id, b"line 1\n").await;
+        exit_sends(&exit, channel, flow_id, b"line 2\n").await;
+        exit_sends(&exit, channel, flow_id, crate::forward::HALF_CLOSE_MAGIC).await;
+
+        let (read, ended) = app_reads(&mut app, Duration::from_secs(5)).await;
+        assert_eq!(read, "line 1\nline 2\n", "the whole stream, in order");
+        assert!(ended, "the app reads the target's end");
+    }
+
+    /// #4822's companion — a frame for a flow the client has already closed
+    /// and unregistered is still dropped (the peer raced a close): nothing
+    /// holds it, and the flow whose request is out when it arrives never reads
+    /// it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_frame_for_a_closed_flow_is_dropped_and_reaches_no_later_flow() {
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+        let exit_demuxes = exit_demuxes(&exit).await;
+
+        // Flow A runs and ends: the target sends a line and closes, the app
+        // reads them and closes.
+        let mut app_a = carried_app(&carrier).await;
+        let flow_a = forward_request(&mut ctl).await;
+        let channel_a = exits_channel(&exit, flow_a);
+        let (mut at_exit_a, _) = exit_demuxes[usize::from(channel_a)].register(flow_a).await;
+        accept_reaches_the_client(&ctl, session_id, flow_a, channel_a).await;
+        the_clients_flow_runs(&mut app_a, &mut at_exit_a).await;
+        exit_sends(&exit, channel_a, flow_a, b"a\n").await;
+        exit_sends(&exit, channel_a, flow_a, crate::forward::HALF_CLOSE_MAGIC).await;
+        assert_eq!(
+            app_reads(&mut app_a, Duration::from_secs(5)).await,
+            ("a\n".to_string(), true)
+        );
+        drop(app_a);
+        tokio::time::timeout(Duration::from_secs(5), carrier.drained())
+            .await
+            .expect("flow A's connection ends once its app has closed");
+        assert!(
+            !registered_anywhere(&carrier, flow_a).await,
+            "a closed flow is unregistered"
+        );
+
+        // Flow B's request is out when a late frame for A arrives.
+        let mut app_b = carried_app(&carrier).await;
+        let flow_b = forward_request(&mut ctl).await;
+        exit_sends(&exit, channel_a, flow_a, b"late for a\n").await;
+        through_the_clients_demux(&carrier, &exit, channel_a).await;
+        assert!(
+            !registered_anywhere(&carrier, flow_a).await,
+            "a frame for a closed flow registers nothing"
+        );
+
+        // B runs, and reads only its own stream.
+        let channel_b = exits_channel(&exit, flow_b);
+        let (mut at_exit_b, _) = exit_demuxes[usize::from(channel_b)].register(flow_b).await;
+        accept_reaches_the_client(&ctl, session_id, flow_b, channel_b).await;
+        the_clients_flow_runs(&mut app_b, &mut at_exit_b).await;
+        exit_sends(&exit, channel_b, flow_b, b"b\n").await;
+        exit_sends(&exit, channel_b, flow_b, crate::forward::HALF_CLOSE_MAGIC).await;
+        assert_eq!(
+            app_reads(&mut app_b, Duration::from_secs(5)).await,
+            ("b\n".to_string(), true),
+            "the later flow reads its own stream and nothing of the closed one"
+        );
+    }
 }
