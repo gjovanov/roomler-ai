@@ -447,6 +447,12 @@ impl Staged {
 /// so a slow encode reads the motion a fast one does. A capture with no
 /// tracked damage is the bytes leg's, after the encode, as before. Returns
 /// whether any capture was major motion.
+///
+/// The bytes leg notes at its encode's end, which can come after the next
+/// staged frame's captures where tracked and untracked frames take turns (the
+/// SYSTEM-context capture's fall to GDI and its climb back): a capture is
+/// noted no earlier than the refine's last note, so its window stays oldest
+/// first, as its prune reads it (#4782's second review, A9).
 pub fn replay_motion(
     refine: &mut IdleRefine,
     motion: &[Motion],
@@ -458,7 +464,8 @@ pub fn replay_motion(
             && refine.area_major(area_pm)
         {
             significant = true;
-            if let Some(flip) = refine.note_real_frame_area(m.at, area_pm) {
+            let at = refine.last_real().map_or(m.at, |last| m.at.max(last));
+            if let Some(flip) = refine.note_real_frame_area(at, area_pm) {
                 on_flip(flip, area_pm);
             }
         }
