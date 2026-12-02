@@ -187,10 +187,12 @@ const ALIGN_MARGIN: Duration = Duration::from_millis(2);
 /// puts its next ask that long before it: its ask time, measured, and
 /// [`ALIGN_MARGIN`].
 ///
-/// Each due is met once, so the stage reads back one frame a take. With no
-/// ask measured yet, or an ask as long as the interval (a capture slower than
-/// the pace), the grid runs on as it was; and after a restart (the gate's
-/// release) the stage asks at once, and the due is met from the next frame on.
+/// Each due is met once and in order, so the stage reads back one frame a
+/// take, and a due heard before the stage asked for the one before it waits
+/// for that ask ([`Align::follow`]). With no ask measured yet, or an ask as
+/// long as the interval (a capture slower than the pace), the grid runs on as
+/// it was; and after a restart (the gate's release) the stage asks at once,
+/// and the due is met from the next frame on.
 #[derive(Debug, Default)]
 pub struct Align {
     /// The pump's due the cadence was put before last.
@@ -198,6 +200,8 @@ pub struct Align {
     /// How long an ask that brought a frame takes, smoothed over the last
     /// eight or so.
     ask: Option<Duration>,
+    /// The cadence was put before `to`, and the stage has not asked since.
+    pending: bool,
 }
 
 impl Align {
@@ -215,15 +219,24 @@ impl Align {
         self.ask.map(|ask| ask + ALIGN_MARGIN)
     }
 
+    /// The stage asked its capture: the due it aimed at is met.
+    pub fn asked(&mut self) {
+        self.pending = false;
+    }
+
     /// The pump's next take is due at `due`, `None` while its pace does not
     /// set the cadence's rate: a new due puts the cadence's next tick its
-    /// lead before it.
+    /// lead before it. The pump hands over its next due before its take, so
+    /// where both waits end on one timer tick the next due can come before
+    /// the stage asked for this one: it waits until the stage has asked,
+    /// or this take would find nothing.
     pub fn follow(&mut self, cadence: &mut FrameCadence, due: Option<Instant>) {
         let Some(due) = due else {
             self.to = None;
+            self.pending = false;
             return;
         };
-        if self.to == Some(due) || cadence.next_tick().is_none() {
+        if self.to == Some(due) || self.pending || cadence.next_tick().is_none() {
             return;
         }
         self.to = Some(due);
@@ -232,6 +245,7 @@ impl Align {
             && let Some(tick) = due.checked_sub(lead)
         {
             cadence.align_to(tick);
+            self.pending = true;
         }
     }
 }
@@ -1176,6 +1190,7 @@ impl Run {
                 got = capturer.next_frame() => got,
             };
             let took = asked.elapsed();
+            self.align.asked();
             self.facts.moved(&*capturer);
             self.publish_facts();
             // A capture that moved to another arm inside itself, as the
@@ -1680,18 +1695,30 @@ mod tests {
             Some(t0 + ms(110)),
             "the next due, less the ask and the margin"
         );
-        align.follow(&mut cadence, None);
+        // The pump hands over its next due before its take, so where both
+        // waits end on one timer tick the next due can come before the stage
+        // asked for this one: it waits its turn, or this take finds nothing.
+        align.follow(&mut cadence, Some(t0 + ms(170)));
         assert_eq!(
             cadence.next_tick(),
             Some(t0 + ms(110)),
+            "the due before it is met first"
+        );
+        align.asked();
+        align.follow(&mut cadence, Some(t0 + ms(170)));
+        assert_eq!(cadence.next_tick(), Some(t0 + ms(160)), "then this one");
+        align.follow(&mut cadence, None);
+        assert_eq!(
+            cadence.next_tick(),
+            Some(t0 + ms(160)),
             "no pace: the grid runs on"
         );
         let mut slow = Align::default();
         slow.note_ask(ms(49));
-        slow.follow(&mut cadence, Some(t0 + ms(170)));
+        slow.follow(&mut cadence, Some(t0 + ms(220)));
         assert_eq!(
             cadence.next_tick(),
-            Some(t0 + ms(110)),
+            Some(t0 + ms(160)),
             "an ask as long as the interval: capture-bound, the grid"
         );
         // After a restart (the gate's release) the stage asks at once: a due
@@ -1789,6 +1816,7 @@ mod tests {
             }
             if stage_at <= take_at {
                 if let Some(at) = ask_ends.take() {
+                    align.asked();
                     align.note_ask(c);
                     cadence.admit(at);
                     slot.publish_with(Staged::new(frame_moving(1), at), |new, mut old| {
@@ -1867,7 +1895,7 @@ mod tests {
         let _ = ask_until(&mut capture, ms(2000), is_frame).await;
         let newest = stage.took().expect("what it stands for").captured_at;
         tokio::time::sleep_until(tokio::time::Instant::from_std(newest + ms(25))).await;
-        let (mut ages, mut due) = (Vec::new(), None::<Instant>);
+        let (mut ages, mut due, mut passes) = (Vec::new(), None::<Instant>, 0usize);
         let from = Instant::now();
         while from.elapsed() < ms(1500) {
             if let Some(at) = due {
@@ -1876,16 +1904,24 @@ mod tests {
             let next = Instant::now() + ms(50);
             stage.due(Some(next));
             due = Some(next);
+            passes += 1;
             if let Ok(Some(_)) = capture.next_frame().await {
                 let took = stage.took().expect("what it stands for");
                 ages.push(took.captured_at.elapsed());
             }
         }
+        let empty = passes - ages.len();
         assert!(ages.len() >= 15, "{} takes in 1.5 s at 20", ages.len());
         let (mean, p50, p95) = summary(&mut ages);
         println!(
-            "A1 paced takes: {} in 1.5 s, age mean {mean:.1} p50 {p50:.1} p95 {p95:.1} ms",
-            ages.len()
+            "A1 paced takes: {} of {passes} passes in 1.5 s, age mean {mean:.1} p50 {p50:.1} p95 {p95:.1} ms",
+            passes - empty
+        );
+        // The first pass moves the stage's grid onto the pump's (its frame
+        // was taken before the loop), so its take finds nothing.
+        assert!(
+            empty <= 2,
+            "{empty} of {passes} paced takes found no frame: each due is met"
         );
         assert!(
             mean < 15.0,
