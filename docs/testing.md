@@ -120,8 +120,8 @@ other pod) · cluster · stats · relay-region · remote-control · agent
   character, so the `input` event the soft keyboard types through never fires
   and a key's second owner is invisible. `softkbd.html` mounts the real
   `MobileKeyboard.vue` and a window-level capture listener running the real
-  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:15563`,
-  `:15653`), both recording what the host would get and WHO sent it.
+  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:15678`,
+  `:15768`), both recording what the host would get and WHO sent it.
   `softkbd.spec.ts` presses hardware keys (`page.keyboard.press`), types as the
   OS keyboard does (`insertText`: an `input` event and no keydown), composes
   through the IME (CDP `Input.imeSetComposition`), pastes, and asserts one
@@ -490,7 +490,7 @@ Production builds every `OrgCtx` through `primary` or `secondary`, which write
 `Gather::AllInterfaces`, and calls `with_rc_gather` nowhere, so a daemon's sessions and tunnel
 answerers gather on every interface, as before
 (`a_daemons_session_peers_gather_on_every_interface` pins it,
-[`signaling.rs:10587`](../agents/roomlerd/src/signaling.rs#L10587)). It builds its hubs with
+[`signaling.rs:10629`](../agents/roomlerd/src/signaling.rs#L10629)). It builds its hubs with
 `TunnelClientHub::new`, which writes `Gather::AllInterfaces`, and never with `new_with`, so a
 daemon's flows gather on every interface too (`a_daemons_tunnel_flows_gather_on_every_interface`
 pins it, [`client_mgr.rs:2940`](../agents/roomlerd/src/tunnel/client_mgr.rs#L2940)). The CLI writes

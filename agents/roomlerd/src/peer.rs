@@ -11800,13 +11800,15 @@ fn attach_control_handler(
     }));
 }
 
-/// `cursor` data-channel handler. Spawns a pumper task that polls
-/// the OS cursor at 30 Hz and sends `cursor:pos` / `cursor:shape` /
-/// `cursor:hide` JSON messages over the DC. Exits when the DC closes
-/// (the `send_text` call returns an error). The tracker caches shape
-/// bitmaps by HCURSOR handle so repeated polls at the same shape only
-/// send position updates — on a static cursor the bitmap pays for
-/// itself once per shape change (arrow → I-beam → hand → etc.).
+/// `cursor` data-channel handler. Spawns a pumper task that polls the
+/// pointer every [`crate::capture::cursor::DEFAULT_POLL`] (unless
+/// `ROOMLERD_CURSOR_POLL_MS` says otherwise) and sends what changed (#4679):
+/// `cursor:shape` when the pointer changes to another image, `cursor:pos`
+/// when the viewer's copy would change and once a second while it stays the
+/// same, and one `cursor:hide` when the pointer goes
+/// ([`crate::capture::cursor::PosGate`]). It ends with the session, when the
+/// channel closes, or when a `cursor:pos` send fails, and then logs one INFO
+/// line with what it sent.
 fn attach_cursor_handler(
     dc: Arc<RTCDataChannel>,
     session_id: bson::oid::ObjectId,
@@ -11825,13 +11827,14 @@ fn attach_cursor_handler(
 ) -> JoinHandle<()> {
     // #4207: the `cursor:shape` message, its bitmap scaled to fit one
     // data-channel message, is built in `capture::cursor::shape_message`.
+    use crate::capture::cursor::PosSend;
 
     tokio::spawn(async move {
         // Wait for the DC to be open before starting the pump — a
         // just-constructed RTCDataChannel hasn't completed the SCTP
         // handshake yet.
         let mut tracker = crate::capture::cursor::CursorTracker::new();
-        // rc.38 — bumped 33 ms (30 Hz) → 8 ms (120 Hz) after the field-test host
+        // rc.38 — bumped 33 ms (30 Hz) → 8 ms (125 Hz) after the field-test host
         // field test 2026-05-17 surfaced sluggish cursor tracking even
         // when the controller's local pointermove was timely.
         // Operator perceives "where the cursor is" via:
@@ -11841,11 +11844,11 @@ fn attach_cursor_handler(
         //       polled position (this poller's cadence).
         // The browser hides (a) once (b) reports a shape, so the
         // poller's cadence dominates "feels-responsive" once the
-        // first cursor shape arrives. 120 Hz matches RustDesk and is
-        // cheap: each tick is one GetCursorInfo + JSON encode + DC
-        // send_text, well under 1 ms even on weak hosts. Idle frames
-        // dedupe via the tracker's per-shape cache so we don't burn
-        // DC bandwidth on a static cursor.
+        // first cursor shape arrives. 125 Hz, about RustDesk's 120 Hz, is
+        // cheap: each tick is one GetCursorInfo, well under 1 ms even on
+        // weak hosts. A tick sends only what changed (the tracker sends a
+        // bitmap when the image changes, `PosGate` the position, #4679),
+        // so a still pointer costs one `cursor:pos` a second.
         // FR-98 C4 — the period is a knob for the field A/B
         // (`ROOMLERD_CURSOR_POLL_MS`), read once per session; 8 ms unless set.
         let poll = crate::capture::cursor::poll_interval(node_env("CURSOR_POLL_MS").as_deref());
@@ -11857,12 +11860,17 @@ fn attach_cursor_handler(
         }
         let mut ticker = tokio::time::interval(poll);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Emit cursor:hide once when the cursor disappears so the
-        // browser can clear its overlay; don't keep re-emitting.
-        let mut last_hidden = false;
-        loop {
+        // #4679 — what the viewer's copy of the pointer is, and so what a
+        // poll sends: a change, the same `cursor:pos` a second on, or one
+        // `cursor:hide` when the pointer goes.
+        let mut gate = crate::capture::cursor::PosGate::default();
+        // What the channel carried, for the INFO line when the pump ends.
+        let started = std::time::Instant::now();
+        let (mut polls, mut pos_sent, mut pos_restated) = (0u64, 0u64, 0u64);
+        let (mut shapes_sent, mut shape_send_failed, mut hides_sent) = (0u64, 0u64, 0u64);
+        let why = loop {
             tokio::select! {
-                _ = session_end.cancelled() => return,
+                _ = session_end.cancelled() => break "session_end",
                 _ = ticker.tick() => {}
             }
             // ⚠️ `Closing` too, not only `Closed`: a channel the device
@@ -11873,7 +11881,7 @@ fn attach_cursor_handler(
             // session, for the life of the daemon.
             let state = dc.ready_state();
             if channel_gone(state) {
-                return;
+                break "channel_gone";
             }
             // Attached before the channel opens (`on_data_channel` fires
             // first): a send now would fail and end the poller for good, so
@@ -11881,9 +11889,9 @@ fn attach_cursor_handler(
             if state == webrtc::data_channel::data_channel_state::RTCDataChannelState::Connecting {
                 continue;
             }
-            match tracker.poll() {
+            polls += 1;
+            let pointer = match tracker.poll() {
                 Some(tick) => {
-                    last_hidden = false;
                     if let Some(shape) = &tick.shape {
                         // #4207: `shape_message` scales a bitmap down until the
                         // message fits what a peer takes in one message
@@ -11895,6 +11903,7 @@ fn attach_cursor_handler(
                         let s = crate::capture::cursor::shape_message(tick.shape_id, shape);
                         let bytes = s.len();
                         if let Err(e) = dc.send_text(s).await {
+                            shape_send_failed += 1;
                             warn!(
                                 %session_id,
                                 shape_id = tick.shape_id,
@@ -11904,43 +11913,63 @@ fn attach_cursor_handler(
                                 error = %e,
                                 "cursor:shape send failed; the viewer keeps its previous pointer"
                             );
+                        } else {
+                            shapes_sent += 1;
                         }
                     }
-                    // Express the native-pixel cursor position in the
-                    // encoded frame's pixel space so the browser overlay
-                    // (which divides by the decoded `mediaIntrinsicW/H`)
-                    // lands correctly when the controller downscales.
-                    // No-op (scale 1.0) at native resolution. The shape
-                    // hotspot is bitmap-local and stays unscaled — the
-                    // browser subtracts it after this multiply.
-                    let (sx, sy) = cursor_scale_from_dims(
-                        capture_native_dims.load(std::sync::atomic::Ordering::Relaxed),
-                        encoded_dims.load(std::sync::atomic::Ordering::Relaxed),
-                    );
-                    let msg = serde_json::json!({
-                        "t": "cursor:pos",
-                        "id": tick.shape_id,
-                        "x": (tick.x as f32 * sx).round() as i32,
-                        "y": (tick.y as f32 * sy).round() as i32,
-                    });
-                    if let Ok(s) = serde_json::to_string(&msg)
-                        && dc.send_text(s).await.is_err()
-                    {
+                    Some((tick.shape_id, tick.x, tick.y))
+                }
+                None => None,
+            };
+            // Express the native-pixel cursor position in the
+            // encoded frame's pixel space so the browser overlay
+            // (which divides by the decoded `mediaIntrinsicW/H`)
+            // lands correctly when the controller downscales.
+            // No-op (scale 1.0) at native resolution. The shape
+            // hotspot is bitmap-local and stays unscaled — the
+            // browser subtracts it after this multiply. The gate
+            // compares the scaled place, as it is sent (#4679).
+            let scale = cursor_scale_from_dims(
+                capture_native_dims.load(std::sync::atomic::Ordering::Relaxed),
+                encoded_dims.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            match gate.poll(pointer, scale, std::time::Instant::now()) {
+                Some(PosSend::Changed(s)) => {
+                    if dc.send_text(s).await.is_err() {
                         debug!(%session_id, "cursor DC closed — stopping pump");
-                        return;
+                        break "pos_send_failed";
                     }
+                    pos_sent += 1;
                 }
-                None => {
-                    if !last_hidden {
-                        last_hidden = true;
-                        let msg = serde_json::json!({ "t": "cursor:hide" });
-                        if let Ok(s) = serde_json::to_string(&msg) {
-                            let _ = dc.send_text(s).await;
-                        }
+                Some(PosSend::Restated(s)) => {
+                    if dc.send_text(s).await.is_err() {
+                        debug!(%session_id, "cursor DC closed — stopping pump");
+                        break "pos_send_failed";
                     }
+                    pos_restated += 1;
                 }
+                // Once when the pointer goes, the send's result ignored as
+                // before: a closed channel ends the pump at its state check.
+                Some(PosSend::Hide(s)) => {
+                    let _ = dc.send_text(s).await;
+                    hides_sent += 1;
+                }
+                None => {}
             }
-        }
+        };
+        // #4679 — one line a session: the device's side of the channel's rate.
+        info!(
+            %session_id,
+            ran_ms = started.elapsed().as_millis() as u64,
+            polls,
+            pos_sent,
+            pos_restated,
+            shapes_sent,
+            shape_send_failed,
+            hides_sent,
+            why,
+            "cursor poller: ended (#4679)"
+        );
     })
 }
 
@@ -17041,7 +17070,7 @@ mod session_end_tests {
     /// Where the tracker reports no pointer, the poller sends nothing after
     /// its one `cursor:hide`, so no failed send ends it: only the state or
     /// the session can. Red with the check reading only `Closed`: the
-    /// channel sits at `Closing` and the poller runs on at 120 Hz. (It waits
+    /// channel sits at `Closing` and the poller runs on at 125 Hz. (It waits
     /// through `Connecting` without sending, so this holds where the tracker
     /// does report a pointer too; red on Windows `mf-encoder` without that
     /// wait: its first send ends the poller before anything is closed.)

@@ -133,7 +133,7 @@ min-gap has elapsed, else arm one `setTimeout` for the remainder; latest positio
 wins. 8 ms ≈ a 125 Hz ceiling at ~60 B/message — noise even on a constrained
 relay. Where the browser supports it (Chromium), `pointerrawupdate` feeds the
 coalescer at device rate between rAF-aligned moves, so the freshest position is
-always queued (`useRemoteControl.ts:13305`). The gap is a per-browser knob,
+always queued (`useRemoteControl.ts:13310`). The gap is a per-browser knob,
 0 to 16 ms (`roomler-rc-input-gap`, `:2850` `storedInputGapMs`, from FR-98 C3); the
 same timer drives the relative-pointer path (`:7581`).
 
@@ -159,7 +159,7 @@ built **without a wire-format change**: the 13-byte video header already carried
 - **Measured at paint.** The decode worker computes
   `age = epochNow + offset − wireTs` (`rc-hop-stats.ts:220` `frameAgeMs`). The
   pill is the window average, `~${Math.round(age.avgMs)} ms`
-  (`RemoteControl.vue:4861` `statsAgeLabel`, rendered at `:289`).
+  (`RemoteControl.vue:4864` `statsAgeLabel`, rendered at `:289`).
 - **On one clock.** The probe runs on the page, so the offset maps the agent's
   clock onto the page's, and a decode worker's `epochNow` is not the page's:
   each context fixes its epoch from the wall clock when it starts, and a worker
@@ -279,7 +279,7 @@ heartbeats with a `viewer_age_ms`.
 
 So the wire carries the number the person reads. Each window's `age` goes to the
 pill and to `sendDecodeStat` from one worker `stats` message
-(`useRemoteControl.ts:8141`, `:8801`, `RemoteControl.vue:4862`). A once-a-second
+(`useRemoteControl.ts:8141`, `:8801`, `RemoteControl.vue:4865`). A once-a-second
 read can skip a window, which fits the three misses, though this read can't prove it.
 
 That is all this read shows. The session was VP9 software on a loaded host, under
@@ -296,7 +296,7 @@ day: the worker now reads the offset through a skew the page measures when it st
 the worker (`workerAgentOffsetUs`, `rc-dc-worker.ts:968`). Production runs the old
 arithmetic until a promote. The read above started each session right after loading
 its page, so it stands, and the pill and the wire still take one worker `stats`
-message (`useRemoteControl.ts:8141`, `:8801`, `RemoteControl.vue:4862`). The fleet
+message (`useRemoteControl.ts:8141`, `:8801`, `RemoteControl.vue:4865`). The fleet
 tables above carry the error, and a window whose ages all read negative sent none,
 since `HopStats` drops a negative sample (`rc-hop-stats.ts:54`). AC8 ticks once #3568
 is on production and its owed GREEN read is in.

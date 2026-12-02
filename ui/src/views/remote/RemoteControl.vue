@@ -2596,6 +2596,9 @@ import {
   displayScale,
   persistMetricToggles,
   remoteCursorCssFor,
+  remoteCursorMapping,
+  watchRemoteCursorPaint,
+  type RcCursorMapping,
   type RcScaleMode,
   type RcResolutionSetting,
   type RcPriority,
@@ -4964,10 +4967,9 @@ const remoteCursorSize = computed(() => {
 
 // Translate agent-source pixels → viewer-local pixels using the
 // same letterbox correction the pointer input uses, so the cursor
-// lands at the exact spot on the video. `agent.value` comes from
-// load step below and carries the agent's native resolution via
-// its capability payload (the displays list); we fall back to the
-// video element's intrinsic size otherwise.
+// lands at the exact spot on the video. `cursorMapping()` reads the
+// stage's measured box and the decoded frame's size, both reactive,
+// so a resize moves the drawn pointer with no new `cursor:pos`.
 const remoteCursorX = computed(() => {
   const pos = rc.cursor.value.pos
   if (!pos) return 0
@@ -4987,68 +4989,25 @@ const remoteCursorY = computed(() => {
 
 /** Map an agent-source pixel coordinate to the logical coordinate
  *  space of `.video-frame` (which the cursor canvas + synthetic
- *  badge are positioned inside). Scale-mode aware:
- *
- *  - `adaptive`: `<video>` fills the frame with `object-fit: contain`.
- *    Use the original letterbox math to find the scale factor + any
- *    letterbox padding.
- *  - `original`: video at intrinsic 1:1, anchored to the frame's
- *    top-left (flex: flex-start). Scale = 1, no offsets. If the frame
- *    is scrolled the transform stays in logical space → visually
- *    tracks the content.
- *  - `custom`: scale = `scalePercent / 100`, no offsets (same flex
- *    anchor). */
-function cursorMapping(): { sx: number; sy: number; offsetX: number; offsetY: number } {
-  const stage = stageEl.value
-  const video = videoEl.value
-  // Source dimensions: in VP9-444 / WebCodecs render modes the
-  // `<video>` is hidden + unfed (videoWidth=0), so the agent's encode
-  // resolution we cached from the worker's `first-frame` message is
-  // the only ground truth for source pixel size.
-  const useIntrinsic = rc.dcActive.value || rc.webcodecsActive.value
-  const srcW = useIntrinsic
-    ? rc.mediaIntrinsicW.value
-    : (video?.videoWidth ?? 0)
-  const srcH = useIntrinsic
-    ? rc.mediaIntrinsicH.value
-    : (video?.videoHeight ?? 0)
-  if (!stage || !srcW || !srcH) {
-    return { sx: 1, sy: 1, offsetX: 0, offsetY: 0 }
-  }
-  if (rc.scaleMode.value === 'original') {
-    return { sx: 1, sy: 1, offsetX: 0, offsetY: 0 }
-  }
-  if (rc.scaleMode.value === 'custom') {
-    const pct = rc.scaleCustomPercent.value / 100
-    return { sx: pct, sy: pct, offsetX: 0, offsetY: 0 }
-  }
-  // Adaptive: the video fills the frame with object-fit: contain,
-  // producing letterbox bars on the axis where aspect ratios disagree.
-  const fw = stage.clientWidth
-  const fh = stage.clientHeight
-  const vAR = srcW / srcH
-  const fAR = fw / fh
-  let visibleW: number
-  let visibleH: number
-  let offsetX: number
-  let offsetY: number
-  if (vAR > fAR) {
-    visibleW = fw
-    visibleH = fw / vAR
-    offsetX = 0
-    offsetY = (fh - visibleH) / 2
-  } else {
-    visibleW = fh * vAR
-    visibleH = fh
-    offsetX = (fw - visibleW) / 2
-    offsetY = 0
-  }
-  return {
-    sx: visibleW / srcW,
-    sy: visibleH / srcH,
-    offsetX,
-    offsetY,
-  }
+ *  badge are positioned inside), per scale mode
+ *  (`remoteCursorMapping`). #4679 — on every render path the sizes
+ *  are the view's reactive copies: the stage's CSS box (`stageCss`,
+ *  measured by the stage's ResizeObserver) and the decoded frame's
+ *  size (`rc.mediaIntrinsicW/H`: the worker's `first-frame` on the
+ *  data-channel and WebCodecs paths, the `<video>` element's
+ *  `loadedmetadata` / `resize` on its own path). A layout change
+ *  then re-places the drawn pointer by itself; reading the page's
+ *  sizes left it where the last `cursor:pos` put it. */
+function cursorMapping(): RcCursorMapping {
+  if (!stageEl.value) return { sx: 1, sy: 1, offsetX: 0, offsetY: 0 }
+  return remoteCursorMapping({
+    stageW: stageCss.value.w,
+    stageH: stageCss.value.h,
+    frameW: rc.mediaIntrinsicW.value,
+    frameH: rc.mediaIntrinsicH.value,
+    mode: rc.scaleMode.value,
+    customPct: rc.scaleCustomPercent.value,
+  })
 }
 
 // ── P6 — multi-user rail + ghost cursors ─────────────────────────
@@ -5091,24 +5050,11 @@ const ghostCursors = computed(() => {
 })
 
 // Paint the current cursor shape onto the canvas every time the
-// shape or pos changes. drawImage is cheap (O(cursor pixels), ≤32×32
-// for classic cursors) so we don't need an explicit RAF loop.
-watch(
-  () => {
-    const p = rc.cursor.value.pos
-    return [p?.id ?? null, cursorCanvas.value] as const
-  },
-  ([id, canvas]) => {
-    if (!canvas || id == null) return
-    const shape = rc.cursor.value.shapes.get(id)
-    if (!shape) return
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-    ctx.clearRect(0, 0, canvas.width, canvas.height)
-    ctx.drawImage(shape.bitmap, 0, 0)
-  },
-  { immediate: false },
-)
+// shape, the pos or the canvas's size changes, after the render has
+// sized the canvas (#4679, `watchRemoteCursorPaint`). drawImage is
+// cheap (O(cursor pixels), ≤32×32 for classic cursors) so we don't
+// need an explicit RAF loop.
+watchRemoteCursorPaint(rc.cursor, cursorCanvas, remoteCursorSize)
 
 let detachInput: (() => void) | null = null
 

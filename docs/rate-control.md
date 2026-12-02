@@ -6995,7 +6995,7 @@ The order in the hand-off loop is the followers' fan-out first (`pipeline.fan_ou
 withheld packet goes no further (`:10177`); then the hand-off (`:10183`). The `Full` arm reports the shed to
 the gate and asks there (`:10214`). A cell pins that order on the pump's text, since the pump compiles only
 with `ffmpeg-encoder` (`the_ffmpeg_pump_asks_the_chain_rule_after_the_fan_out_and_reports_each_shed`,
-`:15906`).
+`:15935`).
 
 **What ends the withholding** is the packet's own key flag, bit 0 of its record, the bit the viewer's
 leading-delta gate reads. Every FFmpeg backend takes it from the packet's `AV_PKT_FLAG_KEY` in one place,
