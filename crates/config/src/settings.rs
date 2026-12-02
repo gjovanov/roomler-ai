@@ -1240,6 +1240,15 @@ pub struct RcSettings {
     /// `features.update_wait`). Env: `ROOMLER__RC__UPDATE_WAIT`.
     #[serde(default = "default_true")]
     pub update_wait: bool,
+    /// #4600 — a test's period for the server's keepalive Ping on a DERP
+    /// socket (`/derp`), which then ends after three periods with no frame
+    /// from the node. `None` everywhere else: a deployment runs the network
+    /// module's own 30 s, so 90 s (`DERP_KEEPALIVE`,
+    /// `crates/modules/network/src/derp.rs`), and, as for
+    /// `tunnel_ping_every`, `serde(skip)` keeps this out of the environment
+    /// and every config file. The integration tests set it short.
+    #[serde(skip)]
+    pub derp_ping_every: Option<std::time::Duration>,
 }
 
 fn default_agent_token_ttl_secs() -> u64 {
@@ -1289,6 +1298,7 @@ impl Default for RcSettings {
             token_exp_stamp_pause: None,
             row_liveness_check: true,
             update_wait: true,
+            derp_ping_every: None,
         }
     }
 }

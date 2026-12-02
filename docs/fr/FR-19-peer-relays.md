@@ -263,10 +263,10 @@ population this FR targets* — can take the slot. A stolen bind black-holes the
 receives the counterparty's ciphertext, and injects arbitrary UDP at its WireGuard socket.
 
 ⚠️ The first draft also cited the key-equality assertion on DERP registration (then in
-`crates/api/src/ws/derp.rs`, now `crates/modules/network/src/derp.rs:634`) as the precedent to
+`crates/api/src/ws/derp.rs`, now `crates/modules/network/src/derp.rs:673`) as the precedent to
 copy — but that check works **because the WebSocket underneath it is already authenticated**
-by the agent JWT (`crates/modules/network/src/derp.rs:342` `verify_agent_token`, `:354` tenant
-match, `:401` refusal check). Copying the assertion without the channel copies
+by the agent JWT (`crates/modules/network/src/derp.rs:364` `verify_agent_token`, `:376` tenant
+match, `:423` refusal check). Copying the assertion without the channel copies
 a check whose authentication came from somewhere else.
 
 ### The design
@@ -332,7 +332,7 @@ Plus a **per-source bind-attempt limiter** modelled on `unknown_init_fresh`
   serialise identically (IPv4 vs IPv6 forms; digits sliding into the adjacent field).
 - **Constant-time comparison, using `subtle`.** ⚠️ Every MAC compare in this tree today is a
   plain slice compare — `disco.rs:225` (whose comment says *"Constant-time-ish"* and is not),
-  `wg.rs:2942`, `crates/modules/network/src/derp.rs:634`. For WireGuard's `mac1` that is
+  `wg.rs:2942`, `crates/modules/network/src/derp.rs:673`. For WireGuard's `mac1` that is
   defensible; its own doc calls it *"a ROUTER's pre-filter … not an authenticator"*. Here the
   MAC **is** the authenticator, so "model it on the existing one" would propagate the defect.
   P2a (#881) built the relay's bind check that way: `tag₁`, the cookie and `tag₂` are each
@@ -1205,7 +1205,7 @@ property to test (E2E-2, E2E-4), not to assert.
   Geneve's 8 bytes is +4 over TURN's ChannelData and costs nothing against DERP (WS over
   TCP). Re-check only if the overlay MTU is ever raised. ⚠️ And do **not** cite
   `roomler diagnose` as the path-MTU instrument — it is
-  `bail!("T3: diagnose not yet wired")` (`agents/roomler-cli/src/cli.rs:1168`); only its
+  `bail!("T3: diagnose not yet wired")` (`agents/roomler-cli/src/cli.rs:1224`); only its
   doc comment describes the probe.
 
 ---
