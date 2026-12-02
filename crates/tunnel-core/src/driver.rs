@@ -1298,6 +1298,10 @@ async fn establish_webrtc(
 /// Send `TcpForwardRequest`, await accept/reject, and on accept drive
 /// [`run_flow`] until it returns.
 ///
+/// #4822 — the flow is registered on every channel of the pool before the
+/// request leaves ([`PendingFlow`]), so the target's first bytes are held
+/// even when they reach this side before the accept does.
+///
 /// The `_dc_index_hint` is the round-robin pick from the listen loop;
 /// the server is authoritative and may return a different DC index
 /// in its Accept message (e.g. fairness/load-balancing across the
@@ -1327,15 +1331,24 @@ async fn handle_local_connection(
     // while it is live.
     cancel: FlowCancel,
 ) -> Result<()> {
+    // #4822 — the exit pumps the target's bytes the moment it accepts, and
+    // they can reach a channel here before its accept does: the flow's
+    // mailboxes exist before the request leaves.
+    let pending = PendingFlow::register(&demuxes, flow_id).await;
+
     // Send the request.
-    sink.send(ClientMsg::TcpForwardRequest {
-        session_id,
-        flow_id,
-        dst_host: dst_host.to_string(),
-        dst_port,
-    })
-    .await
-    .context("send TcpForwardRequest")?;
+    let sent = sink
+        .send(ClientMsg::TcpForwardRequest {
+            session_id,
+            flow_id,
+            dst_host: dst_host.to_string(),
+            dst_port,
+        })
+        .await;
+    if let Err(e) = sent {
+        pending.release().await;
+        return Err(e.context("send TcpForwardRequest"));
+    }
 
     // Wait for reply.
     let reply = match tokio::time::timeout(FLOW_OPEN_TIMEOUT, reply_rx).await {
@@ -1345,10 +1358,12 @@ async fn handle_local_connection(
         }
         Ok(Err(_canceled)) => {
             reply_registry.lock().await.remove(&flow_id);
+            pending.release().await;
             bail!("reply oneshot dropped — dispatcher exited?");
         }
         Err(_) => {
             reply_registry.lock().await.remove(&flow_id);
+            pending.release().await;
             if record_flow_timeout(&flow_timeout_streak) {
                 warn!(
                     flow_id,
@@ -1372,6 +1387,7 @@ async fn handle_local_connection(
             dc_index
         }
         ForwardReply::Reject { kind, reason } => {
+            pending.release().await;
             warn!(flow_id, ?kind, %reason, "rc:tunnel.tcp.reject — dropping local conn");
             if socks {
                 crate::socks5::reply(&mut tcp, crate::socks5::REP_GENERAL_FAILURE).await;
@@ -1381,16 +1397,10 @@ async fn handle_local_connection(
         }
     };
 
-    // Choose the demux for the dc_index the server picked. (Round-
+    // Keep the demux for the dc_index the server picked, with whatever the
+    // target sent before the accept, and let every other channel go. (Round-
     // robin gave us a CHOICE; server is authoritative.)
-    let Some(demux) = demuxes.get(dc_index as usize) else {
-        warn!(flow_id, dc_index, "server returned out-of-range dc_index");
-        drop(tcp);
-        bail!("server returned out-of-range dc_index {dc_index}");
-    };
-    let demux = demux.clone();
-
-    let (from_dc, stats) = demux.register(flow_id).await;
+    let (demux, (from_dc, stats)) = pending.accept(dc_index).await?;
     active_flows.lock().await.insert(flow_id, dc_index);
 
     // Half-close audit callback. The in-band sentinel in the pump
@@ -1436,6 +1446,130 @@ async fn handle_local_connection(
     active_flows.lock().await.remove(&flow_id);
     demux.unregister(flow_id).await;
     Ok(())
+}
+
+/// One channel's mailbox for a flow and the flow's counters, as
+/// [`FlowDemux::register`] hands them out.
+type FlowMailbox = (
+    tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    Arc<crate::forward::FlowStats>,
+);
+
+/// #4822 — a webrtc-dc-v1 flow while its `TcpForwardRequest` is out: the
+/// flow holds a mailbox on every channel of the carrier's pool.
+///
+/// The exit registers the flow, sends `TcpForwardAccept` over the control
+/// plane (exit → server → client, two WebSockets) and starts pumping the
+/// target's bytes over its data channel at once, so a target that speaks
+/// first can put its first bytes on a channel here before the accept
+/// arrives. A demux drops a frame for a flow it does not hold. Registered on
+/// every channel before the request leaves, the flow holds those bytes
+/// whatever channel the exit picks: no exit's channel rule matters.
+///
+/// What is held is bounded as any flow's mailbox is (`FLOW_INBOX_CAP`
+/// messages a channel, the demux awaiting a full one), and for at most
+/// [`FLOW_OPEN_TIMEOUT`]: every end of the request other than an accept
+/// releases it ([`PendingFlow::release`]), and so does a drop.
+struct PendingFlow {
+    flow_id: u32,
+    demuxes: Arc<Vec<FlowDemux>>,
+    /// One per channel, in pool order. Empty once accepted or released.
+    mailboxes: Vec<FlowMailbox>,
+}
+
+impl PendingFlow {
+    /// Register `flow_id` on every channel of the pool.
+    async fn register(demuxes: &Arc<Vec<FlowDemux>>, flow_id: u32) -> Self {
+        let mut mailboxes = Vec::with_capacity(demuxes.len());
+        for demux in demuxes.iter() {
+            mailboxes.push(demux.register(flow_id).await);
+        }
+        Self {
+            flow_id,
+            demuxes: Arc::clone(demuxes),
+            mailboxes,
+        }
+    }
+
+    /// The accept named `dc_index`: that channel keeps the flow, with what
+    /// the target sent before the accept in its mailbox, and every other
+    /// channel lets it go.
+    ///
+    /// A flow whose bytes reached a channel the accept does not name fails,
+    /// loudly: its stream cannot be put back in order, and a stream with a
+    /// hole in it is worse than none. Today's exit sends a flow's frames on
+    /// the channel it names, so only a broken exit gets here.
+    async fn accept(mut self, dc_index: u8) -> Result<(FlowDemux, FlowMailbox)> {
+        let flow_id = self.flow_id;
+        let mut mailboxes = std::mem::take(&mut self.mailboxes);
+        let named = usize::from(dc_index);
+        if named >= mailboxes.len() {
+            unregister_everywhere(&self.demuxes, flow_id).await;
+            warn!(flow_id, dc_index, "server returned out-of-range dc_index");
+            bail!("server returned out-of-range dc_index {dc_index}");
+        }
+        // (channel, bytes) that reached a channel the accept does not name.
+        let mut strays = Vec::new();
+        for (idx, (mailbox, _)) in mailboxes.iter_mut().enumerate() {
+            if idx == named {
+                continue;
+            }
+            self.demuxes[idx].unregister(flow_id).await;
+            // Nothing new reaches an unregistered mailbox, and the demux's
+            // last sender is gone once the frame it may be delivering is in:
+            // this reads all that arrived, then ends.
+            let mut held = 0usize;
+            while let Some(bytes) = mailbox.recv().await {
+                held += bytes.len();
+            }
+            if held > 0 {
+                strays.push((idx, held));
+            }
+        }
+        if !strays.is_empty() {
+            self.demuxes[named].unregister(flow_id).await;
+            warn!(
+                flow_id,
+                dc_index,
+                ?strays,
+                "the flow's bytes reached a channel its accept does not name — failing the flow"
+            );
+            bail!("flow {flow_id}: bytes reached a channel its accept does not name");
+        }
+        let mailbox = mailboxes.swap_remove(named);
+        Ok((self.demuxes[named].clone(), mailbox))
+    }
+
+    /// The request ended without an accept (a reject, a timeout, a dropped
+    /// reply, a failed send): no channel holds the flow any more, and what
+    /// its mailboxes held goes with them.
+    async fn release(mut self) {
+        let mailboxes = std::mem::take(&mut self.mailboxes);
+        unregister_everywhere(&self.demuxes, self.flow_id).await;
+        drop(mailboxes);
+    }
+}
+
+impl Drop for PendingFlow {
+    /// A pending flow dropped on any other path (a panic, the runtime's end)
+    /// is still forgotten by every channel.
+    fn drop(&mut self) {
+        if self.mailboxes.is_empty() {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let demuxes = Arc::clone(&self.demuxes);
+            let flow_id = self.flow_id;
+            runtime.spawn(async move { unregister_everywhere(&demuxes, flow_id).await });
+        }
+    }
+}
+
+/// Unregister `flow_id` from every channel of the pool.
+async fn unregister_everywhere(demuxes: &[FlowDemux], flow_id: u32) {
+    for demux in demuxes {
+        demux.unregister(flow_id).await;
+    }
 }
 
 /// WS read loop. Owns every inbound `ServerMsg` after the
@@ -4024,5 +4158,128 @@ mod tests {
             ("b\n".to_string(), true),
             "the later flow reads its own stream and nothing of the closed one"
         );
+    }
+
+    /// #4822 — an exit whose accept names another channel than today's rule
+    /// (`flow_id % pool_size`): the target's first bytes, on that channel
+    /// before the accept arrives, still reach the app, in order.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_targets_first_bytes_reach_the_app_on_whatever_channel_the_accept_names() {
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+        let exit_demuxes = exit_demuxes(&exit).await;
+
+        let mut app = carried_app(&carrier).await;
+        let flow_id = forward_request(&mut ctl).await;
+        let channel = (exits_channel(&exit, flow_id) + 3) % exit.pool_size();
+        let (mut at_exit, _) = exit_demuxes[usize::from(channel)].register(flow_id).await;
+
+        exit_sends(&exit, channel, flow_id, b"line 1\n").await;
+        through_the_clients_demux(&carrier, &exit, channel).await;
+        accept_reaches_the_client(&ctl, session_id, flow_id, channel).await;
+
+        the_clients_flow_runs(&mut app, &mut at_exit).await;
+        exit_sends(&exit, channel, flow_id, b"line 2\n").await;
+        exit_sends(&exit, channel, flow_id, crate::forward::HALF_CLOSE_MAGIC).await;
+
+        let (read, ended) = app_reads(&mut app, Duration::from_secs(5)).await;
+        assert_eq!(
+            read, "line 1\nline 2\n",
+            "the app must read the target's first bytes on the channel the accept names"
+        );
+        assert!(ended, "the app reads the target's end");
+    }
+
+    /// #4822 — a flow's bytes on a channel its accept does not name (only a
+    /// broken exit sends them): the flow fails rather than hand the app a
+    /// stream with a hole in it. The app reads nothing, its connection ends,
+    /// and no channel holds the flow.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flow_whose_bytes_reach_a_channel_its_accept_does_not_name_fails() {
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+
+        let mut app = carried_app(&carrier).await;
+        let flow_id = forward_request(&mut ctl).await;
+        let named = exits_channel(&exit, flow_id);
+        let other = (named + 1) % exit.pool_size();
+
+        exit_sends(&exit, other, flow_id, b"line 1\n").await;
+        through_the_clients_demux(&carrier, &exit, other).await;
+        exit_sends(&exit, named, flow_id, b"line 2\n").await;
+        through_the_clients_demux(&carrier, &exit, named).await;
+        accept_reaches_the_client(&ctl, session_id, flow_id, named).await;
+
+        let (read, ended) = app_reads(&mut app, Duration::from_secs(5)).await;
+        assert_eq!(
+            read, "",
+            "a flow with bytes on another channel delivers nothing"
+        );
+        assert!(ended, "its connection ends");
+        tokio::time::timeout(Duration::from_secs(5), carrier.drained())
+            .await
+            .expect("the failed flow's task ends");
+        assert!(
+            !registered_anywhere(&carrier, flow_id).await,
+            "a failed flow leaves no registration"
+        );
+    }
+
+    /// #4822 — a request that ends without its accept (refused, its reply
+    /// lost, never answered) leaves no channel holding the flow, and the
+    /// target's first bytes, held while the request was out, reach nobody.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_that_ends_without_its_accept_leaves_no_registration_and_no_bytes() {
+        let session_id = ObjectId::new();
+        let (carrier, mut ctl, _client_peer, exit) = dc_carrier_for_test(session_id).await;
+
+        // Three requests out, the target's first bytes for each already
+        // through the client's demux.
+        let mut apps = Vec::new();
+        let mut flows = Vec::new();
+        for _ in 0..3 {
+            apps.push(carried_app(&carrier).await);
+            let flow_id = forward_request(&mut ctl).await;
+            let channel = exits_channel(&exit, flow_id);
+            exit_sends(&exit, channel, flow_id, b"first bytes\n").await;
+            through_the_clients_demux(&carrier, &exit, channel).await;
+            assert!(
+                registered_anywhere(&carrier, flow_id).await,
+                "a flow is held while its request is out"
+            );
+            flows.push(flow_id);
+        }
+        let [refused, lost, unanswered] = flows[..] else {
+            unreachable!("three requests are out");
+        };
+
+        // One is refused, one's reply is lost, one is never answered.
+        ctl.src_tx
+            .send(ServerMsg::TcpForwardReject {
+                session_id,
+                flow_id: refused,
+                kind: RejectKind::DialFailed,
+                reason: "connection refused".to_string(),
+            })
+            .await
+            .unwrap();
+        drop(carrier.reply_registry.lock().await.remove(&lost));
+
+        // Each app's connection ends with nothing read: the unanswered one's
+        // once the open times out.
+        for app in &mut apps {
+            let (read, ended) = app_reads(app, FLOW_OPEN_TIMEOUT + Duration::from_secs(5)).await;
+            assert_eq!(read, "", "a flow that was never accepted delivers nothing");
+            assert!(ended, "its connection ends");
+        }
+        tokio::time::timeout(Duration::from_secs(5), carrier.drained())
+            .await
+            .expect("every request has ended");
+        for flow_id in [refused, lost, unanswered] {
+            assert!(
+                !registered_anywhere(&carrier, flow_id).await,
+                "a request that ended without its accept leaves no registration"
+            );
+        }
     }
 }
