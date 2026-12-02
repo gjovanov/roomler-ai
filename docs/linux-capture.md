@@ -637,7 +637,7 @@ sequenceDiagram
     participant X as the X server
     participant W as the capture worker<br/>(X11Cursor)
     participant S as drm_cursor::publish / latest
-    participant T as CursorTracker::poll<br/>(the cursor channel, 120 Hz)
+    participant T as CursorTracker::poll<br/>(the cursor channel, polled every 8 ms)
     participant V as the viewer
     W->>X: at open: XFixes, SelectCursorInput(root, DisplayCursor)
     loop every frame request, a skipped one too
@@ -650,7 +650,7 @@ sequenceDiagram
         W->>S: the hotspot on the captured monitor, and the shape
     end
     T->>S: latest()
-    T->>V: cursor:shape once per id, cursor:pos each tick, cursor:hide
+    T->>V: cursor:shape once per id, cursor:pos when it changes, cursor:hide
 ```
 
 | | What | Why |
@@ -1488,7 +1488,7 @@ sequenceDiagram
     participant K as the kernel<br/>(the CRTC's cursor plane)
     participant W as the DRM worker<br/>(drm_backend.rs)
     participant S as drm_cursor::publish / latest
-    participant T as CursorTracker::poll<br/>(the cursor channel, 120 Hz)
+    participant T as CursorTracker::poll<br/>(the cursor channel, polled every 8 ms)
     participant V as the viewer
     Note over W: at open: UNIVERSAL_PLANES, then ATOMIC,<br/>then CURSOR_PLANE_HOTSPOT, each plane's type
     loop every frame a session pulls
@@ -1498,7 +1498,7 @@ sequenceDiagram
         W->>S: straight alpha, cropped, an id from pixels + hotspot
     end
     T->>S: the latest, while under 2 s old
-    T->>V: cursor:shape once per id, cursor:pos each tick
+    T->>V: cursor:shape once per id, cursor:pos when it changes
 ```
 
 | | what | why |

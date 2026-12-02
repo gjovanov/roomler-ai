@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-import { ref, watch, onBeforeUnmount, computed, type Ref, type ComputedRef } from 'vue'
+import { ref, watch, onBeforeUnmount, computed, type Ref, type ComputedRef, type WatchStopHandle } from 'vue'
 import { useWsStore } from '@/stores/ws'
 import { api } from '@/api/client'
 import type { Agent } from '@/stores/agents'
@@ -10793,9 +10793,9 @@ export function useRemoteControl(
     heldDisplayMatch.clear()
     // Cursor channel: reliable + ordered because a dropped `cursor:
     // shape` message would leave the browser unable to render the
-    // current cursor. Position-only updates would also be fine
-    // unordered, but muxing both on one channel means we use the
-    // stricter policy.
+    // current cursor, and since #4679 a `cursor:pos` goes out only when
+    // the pointer changes (a still one once a second), so a lost or
+    // late one would hold the pointer at an old place until the next.
     channels.cursor = pc.createDataChannel('cursor', { ordered: true })
     channels.clipboard = pc.createDataChannel('clipboard', { ordered: true })
     // v2 — the clipboard DC carries binary PNG frames; without an
@@ -11349,9 +11349,11 @@ export function useRemoteControl(
       }
     }
 
-    // Subscribe to the cursor DC. The agent pumps `cursor:pos` /
-    // `cursor:shape` / `cursor:hide` at ~30 Hz; decode shape bitmaps
-    // eagerly so the paint loop is a zero-copy `drawImage`.
+    // Subscribe to the cursor DC. The agent polls its pointer every 8 ms and
+    // sends what changed (#4679): `cursor:shape` when the pointer changes
+    // image, `cursor:pos` when it moves, changes image or shows again (and
+    // once a second while it stays still), `cursor:hide` once. Shape bitmaps
+    // decode eagerly so the paint is a zero-copy `drawImage`.
     // FR-109 P3 — a new cursor channel knows nothing yet about a hidden cursor,
     // nor whether this host's tracker sees a pointer at all.
     hostCursorHidden.value = false
@@ -11369,7 +11371,10 @@ export function useRemoteControl(
         const x = Number(msg.x)
         const y = Number(msg.y)
         if (Number.isFinite(id) && Number.isFinite(x) && Number.isFinite(y)) {
-          cursor.value = { ...cursor.value, pos: { id, x, y } }
+          // #4679 — an identical position assigns nothing, so nothing that
+          // reads the cursor runs again for it.
+          const next = cursorAfterPos(cursor.value, { id, x, y })
+          if (next !== cursor.value) cursor.value = next
         }
         hostCursorTracked = true
         onHostCursorShown()
@@ -15265,6 +15270,116 @@ export function directVideoNormalise(
     y: clamp01(localY / videoRect.height),
     insideVideo,
   }
+}
+
+/** #4679 — the cursor state after a `cursor:pos` for `pos`: the state itself
+ *  when it already shows that image at that place, so an identical message
+ *  changes nothing (a device from before #4679 sends one on every 8 ms poll,
+ *  and a newer one re-states a still pointer once a second); otherwise a new
+ *  state at `pos`. A position while none is held (the first one, or the
+ *  first after a `cursor:hide`) is always taken. */
+export function cursorAfterPos(state: RcCursor, pos: { id: number; x: number; y: number }): RcCursor {
+  const held = state.pos
+  if (held && held.id === pos.id && held.x === pos.x && held.y === pos.y) return state
+  return { ...state, pos }
+}
+
+/** Where the remote cursor overlay puts a source pixel `(x, y)`:
+ *  `(offsetX + x * sx, offsetY + y * sy)` in `.video-frame`'s own pixels. */
+export interface RcCursorMapping {
+  sx: number
+  sy: number
+  offsetX: number
+  offsetY: number
+}
+
+/** #4679 — map an agent-source pixel to the logical coordinate space of
+ *  `.video-frame`, which the cursor canvas, the synthetic badge and the ghost
+ *  cursors are placed in, from the stage's measured CSS box and the decoded
+ *  frame's size. The view passes its reactive copies of both (`stageCss`,
+ *  `rc.mediaIntrinsicW/H`), never the page's own sizes, so a layout change
+ *  re-places a drawn pointer with no new message. Scale-mode aware:
+ *
+ *  - `adaptive`: the picture fills the frame with `object-fit: contain`, and
+ *    the letterbox math gives the scale factor and any letterbox padding.
+ *  - `original`: the picture at 1:1, anchored to the frame's top-left
+ *    (flex-start). Scale 1, no offsets. If the frame is scrolled the
+ *    transform stays in logical space, so it tracks the content.
+ *  - `custom`: scale `customPct / 100`, no offsets (the same anchor).
+ *
+ *  An unknown frame size (no decoded frame yet) maps 1:1. */
+export function remoteCursorMapping(m: {
+  stageW: number
+  stageH: number
+  frameW: number
+  frameH: number
+  mode: RcScaleMode
+  customPct: number
+}): RcCursorMapping {
+  const { stageW: fw, stageH: fh, frameW: srcW, frameH: srcH } = m
+  if (!srcW || !srcH) {
+    return { sx: 1, sy: 1, offsetX: 0, offsetY: 0 }
+  }
+  if (m.mode === 'original') {
+    return { sx: 1, sy: 1, offsetX: 0, offsetY: 0 }
+  }
+  if (m.mode === 'custom') {
+    const pct = m.customPct / 100
+    return { sx: pct, sy: pct, offsetX: 0, offsetY: 0 }
+  }
+  // Adaptive: letterbox bars on the axis where the aspect ratios disagree.
+  const vAR = srcW / srcH
+  const fAR = fw / fh
+  let visibleW: number
+  let visibleH: number
+  let offsetX: number
+  let offsetY: number
+  if (vAR > fAR) {
+    visibleW = fw
+    visibleH = fw / vAR
+    offsetX = 0
+    offsetY = (fh - visibleH) / 2
+  } else {
+    visibleW = fh * vAR
+    visibleH = fh
+    offsetX = (fw - visibleW) / 2
+    offsetY = 0
+  }
+  return {
+    sx: visibleW / srcW,
+    sy: visibleH / srcH,
+    offsetX,
+    offsetY,
+  }
+}
+
+/** #4679 — paint the drawn pointer's bitmap on its overlay canvas whenever
+ *  the cursor state, the canvas element or the canvas's size changes. It runs
+ *  after the render (`flush: 'post'`): the render patches the canvas's
+ *  `width` and `height` for an image of another size, and setting either
+ *  clears a canvas, so a paint before the patch was wiped, and only the next
+ *  message used to paint it again. Returns the watch's stop handle. */
+export function watchRemoteCursorPaint(
+  cursor: Readonly<Ref<RcCursor>>,
+  canvas: Readonly<Ref<HTMLCanvasElement | null>>,
+  size: Readonly<Ref<{ w: number; h: number }>>,
+): WatchStopHandle {
+  return watch(
+    () => {
+      const p = cursor.value.pos
+      return [p?.id ?? null, canvas.value, size.value.w, size.value.h] as const
+    },
+    ([id, el]) => {
+      if (!el || id == null) return
+      const shape = cursor.value.shapes.get(id)
+      if (!shape) return
+      const ctx = el.getContext('2d')
+      if (!ctx) return
+      ctx.clearRect(0, 0, el.width, el.height)
+      ctx.drawImage(shape.bitmap, 0, 0)
+    },
+    { flush: 'post' },
+  )
 }
 
 /**
