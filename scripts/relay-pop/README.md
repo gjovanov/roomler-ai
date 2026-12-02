@@ -282,6 +282,25 @@ sweep, at most one a window. A frame shorter than 32 bytes or longer than
 they show. Read them in the relay's log:
 `docker compose -f docker-compose.pop.yml logs derp-relay | grep 'dropped a frame'`.
 
+## A socket that goes silent (#4600)
+
+`derp-relay` pings each node's `/derp` socket every 30 s and ends one that has
+delivered no frame for 90 s as a lost link: a laptop that slept, a NAT that dropped
+its mapping. Its registration goes with it unless a newer one of the same key took
+its place, so `derp_registrations` in `GET /stats` stops counting it, and the PoP's
+nginx closes its side of the link too. A socket that sends no registration frame
+within 90 s of its upgrade is dropped as well. Each end writes one INFO line, with
+`network` and `silent_s`:
+`derp-relay: the node delivered no frame within its receive deadline; ending its socket as a lost link`
+or
+`derp-relay: no registration frame within the receive deadline; ending the socket as a lost link`.
+Every daemon that dials a PoP pings every 25 s on its own and answers each Ping, so a
+late or a lost frame never ends a healthy idle node
+([overlay-communication.md § 6](../../docs/overlay-communication.md#a-socket-that-goes-silent-is-ended-4600)).
+A PoP does this from the roll that takes this binary onto it
+([above](#the-admission-ticket-and-the-access-log-3656)), and that roll drops the
+PoP's DERP sockets once, as every new binary does; the nodes reconnect at once.
+
 ## Rollback
 
 A misbehaving region: set its spec `"enabled": false` (or drop it) and

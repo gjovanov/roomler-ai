@@ -814,10 +814,25 @@ run the keepalive at 1 s through `rc.derp_ping_every`, a `serde(skip)` field
 (`crates/config/src/settings.rs:1251`): no environment variable or file can set it, so
 a deployment always runs 30 s and 90 s.
 
-The regional relays (`crates/derp-relay`) neither ping a socket nor end a silent one:
-their write task sends data frames only, and their read loop and their wait for the
-registration frame have no deadline (`crates/derp-relay/src/main.rs:1292`,
-`:1388-1453`).
+**The regional relays.** `crates/derp-relay` runs the same keepalive and the same
+deadline on a PoP's `/derp` socket, with the same numbers, in its own code:
+
+| What | How | Where |
+|---|---|---|
+| The keepalive | a Ping every 30 s from the socket's write task, the first one period in | `DERP_KEEPALIVE` (`crates/derp-relay/src/main.rs:1283`), the write task (`:1388-1405`), its Ping (`:1398`) |
+| The deadline | 3 periods, 90 s, armed at the upgrade. Any frame resets it before it is matched, the registration frame's included | `DERP_SILENT_PERIODS` (`:1290`), `keepalive` (`:1297`), armed at `:1318-1320`; the resets at `:1339-1341` and `:1424-1426` |
+| The registration | awaited under the deadline: a frame that has arrived is read first, the deadline last. A socket with no frame by then is dropped with nothing written to it | `:1327-1337` |
+| The read loop | the write task's end and a generation floor's end (FR-155 P1e) are heard first, then the frames, and the deadline last. Its end is a lost link, and the teardown that was there runs: the registry entry goes only while it is still this socket's (`remove_if(same_channel)`), so a newer registration of the key stays, and the socket leaves the list of connections the floors read | `:1407-1453`, the teardown `:1455-1462` |
+
+Its first Ping goes one period in, not at once: a daemon dials a regional relay only
+since agent-v0.3.0-rc.302 (`spawn_regional`, `agents/roomlerd/src/derp.rs:342`), so
+every node there pings every 25 s on its own and answers each Ping, about six frames
+in each deadline. The relay's tests run the keepalive at 1 s through
+`RelayState::ping_every` (`crates/derp-relay/src/main.rs:886`), which only a test sets: `main` builds its state
+with `RelayState::new`, which sets 30 s, and no environment variable or file can set
+it, so a PoP always runs 30 s and 90 s. Each end writes one INFO line
+([real-time.md § DERP](real-time.md#derp)), and a PoP takes the change on its own roll
+([scripts/relay-pop/README.md](../scripts/relay-pop/README.md#a-socket-that-goes-silent-4600)).
 
 ### Client side
 
