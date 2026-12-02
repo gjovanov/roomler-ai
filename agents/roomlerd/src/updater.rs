@@ -9645,5 +9645,30 @@ mod tests {
         assert!(!tunnel_core::env::flag_value(Some("0"), true));
         assert!(tunnel_core::env::flag_value(None, true), "on by default");
     }
+
+    /// What netstate's two stamps read after the route to the server moved
+    /// and nothing else did (FR-156 P2b1b): a move of the control path, and
+    /// no Major.
+    const A_MOVE_OF_THE_ROUTE_TO_THE_SERVER: NetMoves = NetMoves {
+        any_major: false,
+        control_path: true,
+    };
+
+    /// FR-156 P2b1b — the gate holds for a move of the route to the server,
+    /// which netstate stamps as a move of the control path and never as a
+    /// Major (`netstate::tests` say which delta stamps which), and
+    /// `ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0` still restores any material Major
+    /// and nothing else.
+    #[test]
+    fn the_gate_holds_for_a_move_of_the_route_to_the_server() {
+        assert!(
+            gate_moved(true, A_MOVE_OF_THE_ROUTE_TO_THE_SERVER),
+            "a move of the route to the server did not hold the update"
+        );
+        assert!(
+            !gate_moved(false, A_MOVE_OF_THE_ROUTE_TO_THE_SERVER),
+            "the control-path switch off waits out a Major only"
+        );
+    }
 }
 // RETIRED-NAME-ANCHOR-END
