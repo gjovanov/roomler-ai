@@ -402,7 +402,7 @@ can name a person.
   refresher is a thread of its own (`health_words::start`,
   `health_words.rs:95`, started by `run_cmd` once enrolled,
   `agents/roomlerd/src/app.rs:5466`), and the hello and the heartbeat read only
-  its cache (`Announced::now`, `agents/roomlerd/src/signaling.rs:8825`).
+  its cache (`Announcer::now`, `agents/roomlerd/src/signaling.rs:8825`).
   `start` waits up to 2 s for the first read (`FIRST_READ_WAIT`,
   `health_words.rs:43`), before the loop connects; a hello sent before it
   landed carries neither word, and the first beat after it re-announces.

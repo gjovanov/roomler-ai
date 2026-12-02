@@ -4273,7 +4273,7 @@ The device's word for the push (`UpdateWaitWord`,
 | `installing` | the device downloads, verifies and installs it, and restarts when it is done; a session that starts during the download sends it back to `waiting` | `installing 0.4.243` |
 | `up_to_date` | the device already runs the release | `up to date (0.4.243)`, for a push this page sent |
 | `done` | the device installed it | `updated to 0.4.243`, for a push this page sent |
-| `dropped` | the device will not act on it: auto-update is off on it, its updater's queue is full, or its check, its download or its installer failed | `update dropped` |
+| `dropped` | the device will not act on it: auto-update is off on it, or the check, download or install start it asked for failed | `update dropped` |
 | any other | a newer daemon's state, such as P3's | `update: <state>`, for a push this page sent |
 
 | What | Where |

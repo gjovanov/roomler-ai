@@ -432,6 +432,7 @@ check waits out the same 600 s, and the cap never forces over them; a push and t
 day of wedge. The outage recheck stays as R3 says. FR-156's D6 rules that the marker's wedge counts an install only,
 so a stop this spec marks that is not an install must not read to these two as an install in flight: a mark told
 apart from an install's, in the file or by D2's B, or the readers narrowed when this spec is built.
+A marker dated ahead of the clock reads as fresh until the clock passes it; for these two, D6's backstop bounds that at a day.
 
 ### D3: where a marker lives across accounts
 
