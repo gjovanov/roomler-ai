@@ -922,7 +922,9 @@ socket at a network change"), which follows the code.
 - **The pace.** Through the wake a loop dials once in 10 s at most: a woken dial comes no
   sooner than 10 s after the attempt before it began. The limit is the loop's own, because the
   relay keeps no such spacing (it redials 1 s after a session it had opened ends). `/ws` is
-  outside the per-address request limiter (`crates/api/src/lib.rs:416`, `:429`).
+  outside the per-address request limiter (`crates/api/src/lib.rs:416`, `:429`). **#4802**
+  (2026-12-02): the relay redials 1 s only after a session that lived 10 s, and after a shorter
+  one it climbs its ladder, to 10 s. The loop's limit stays its own.
 
 #### Considered and not chosen
 
