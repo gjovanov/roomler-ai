@@ -1186,6 +1186,11 @@ impl Run {
         backoff: Option<&mut ReopenBackoff>,
     ) -> Option<Box<dyn ScreenCapture>> {
         let from = self.rung;
+        // #3918 — from the old capture's drop until the new one's facts are
+        // written, the pump reads no arm: a pump that publishes its video
+        // info meanwhile never names the arm the pipeline just cleared.
+        self.facts.arm = None;
+        self.publish_facts();
         drop(old);
         let stop = self.shared.stop.clone();
         if let Some(backoff) = backoff {
