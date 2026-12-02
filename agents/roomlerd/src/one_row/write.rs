@@ -596,14 +596,17 @@ mod tests {
     }
 
     /// What M41 counts: each call that writes root's config, or reads it and
-    /// may restore it ([`crate::config::load`]), and the reads that write
-    /// nothing.
-    const SITES: [&str; 6] = [
+    /// may restore it ([`crate::config::load`], and the loads of `re-enroll`
+    /// and the `org` verbs that write), and the reads that write nothing.
+    const SITES: [&str; 9] = [
         "config::save(",
         "config::save_fresh(",
         "config::load(",
         "config::load_without_writing(",
         "config::load_without_restore(",
+        "config::load_existing_as_found(",
+        "config::load_as_found(",
+        "config::load_as_found_without_writing(",
         "startup_writes.save(",
     ];
 
@@ -700,8 +703,11 @@ mod tests {
             // `org ls`'s (W22).
             ("app.rs config::save(", 7),
             ("app.rs config::save_fresh(", 2),
-            ("app.rs config::load(", 4),
-            ("app.rs config::load_without_writing(", 3),
+            ("app.rs config::load(", 2),
+            ("app.rs config::load_without_writing(", 2),
+            ("app.rs config::load_existing_as_found(", 1),
+            ("app.rs config::load_as_found(", 1),
+            ("app.rs config::load_as_found_without_writing(", 1),
             // W2-W9, each through `StartSaves`.
             ("app.rs startup_writes.save(", 8),
             // W17-W20 under a permit; the reads (W22); the stale per-user

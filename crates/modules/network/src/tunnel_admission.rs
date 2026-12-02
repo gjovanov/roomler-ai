@@ -23,8 +23,8 @@ use roomler_ai_mod_fleet::auth_agent::generation_refusal;
 use roomler_ai_remote_control::models::{AgentStatus, TunnelClient};
 
 /// Why a tunnel client's row refuses a token. [`Refusal::reason`] is what the
-/// client is told: in the 60 s check's `rc:tunnel.revoked`, in the
-/// `origin_revoked` error that refuses an open and in the HTTP routes' 401.
+/// client is told: in the `rc:tunnel.revoked` of the upgrade and the 60 s check,
+/// in the `origin_revoked` error that refuses an open and in the HTTP routes' 401.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     /// The row is deleted. Checked first, so a deleted client is told so

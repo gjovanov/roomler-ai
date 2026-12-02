@@ -789,7 +789,7 @@ to learn what its path carries.
   central relay writes its drops (the relay allowance, an unregistered destination, a full destination queue) as
   paced lines to the pod's own log (`crates/modules/network/src/derp.rs:1048-1116`), and the pods' restart on
   2026-11-21 at 07:10Z erased them for this window. The regional relay drops an unknown destination or a full
-  destination queue in silence (`crates/derp-relay/src/main.rs:1374-1413`). The receiving agent counts a full or
+  destination queue in silence (`crates/derp-relay/src/main.rs:1461-1500`). The receiving agent counts a full or
   unrouted inbound queue, but only its live overlay status shows the counts
   (`crates/tunnel-core/src/transport/derp.rs:552-578`, `crates/tunnel-core/src/overlay/runtime.rs:1985-1993`).
   Below the overlay the viewer's host counts nothing. The SACKs pass the same points the other way. D52 has each

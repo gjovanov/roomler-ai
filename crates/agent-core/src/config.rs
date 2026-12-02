@@ -3753,7 +3753,12 @@ pub fn load(path: &PathBuf) -> Result<AgentConfig> {
         }
         Err(e) => e,
     };
+    load_from_the_copy(path, err)
+}
 
+/// [`load`]'s recovery of the config at `path`, whose read or parse failed
+/// with `err`: its last good copy, put back in its place.
+fn load_from_the_copy(path: &PathBuf, err: anyhow::Error) -> Result<AgentConfig> {
     // SELF-HEAL (2026-08-12): the live file is unreadable — on devbox an
     // unclean shutdown left it the right length and entirely NUL, and the
     // worker then exit-1'd every 60 s for hours because a bricked config
@@ -4739,11 +4744,17 @@ fn is_retired_key(dotted: &str) -> bool {
 }
 
 fn note_unknown_keys(path: &PathBuf) {
-    static NOTED: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
     let Ok(raw) = std::fs::read_to_string(path) else {
         return;
     };
-    let Some(keys) = unknown_keys_said(&raw) else {
+    note_unknown_keys_in(path, &raw);
+}
+
+/// [`note_unknown_keys`] for `raw`, the text of the config at `path` that was
+/// read already: once a path and a set of keys.
+fn note_unknown_keys_in(path: &PathBuf, raw: &str) {
+    static NOTED: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+    let Some(keys) = unknown_keys_said(raw) else {
         return;
     };
     {
@@ -5089,40 +5100,185 @@ fn after_the_copy_is_read(f: impl FnOnce() + 'static) {
     AFTER_THE_COPY_IS_READ.with(|it| *it.borrow_mut() = Some(Box::new(f)));
 }
 
-/// #3666 — what `roomlerd re-enroll` and `roomlerd org` ask before they
-/// [`load`] the config at `path`, which they then send an enrollment token on
-/// or change: on Windows, at the machine-global location, the config must
-/// have been the machine's as found (`machine_tree::as_found`), with nothing
-/// repaired first. A config another account could have put there, or chosen
-/// what it holds, names the server the token goes to. `Ok` anywhere else,
-/// with no config there, and, logged, with `ROOMLERD_MACHINE_TREE_CHECK=0`.
-/// An entry this process may not read is a refusal too: nothing is decided
-/// about a config that could not be looked at.
-pub fn machine_config_as_found(path: &std::path::Path) -> Result<()> {
+/// What the `roomlerd org` verbs that change the config load before they
+/// write it back: [`load`], except at the machine-global location on Windows,
+/// where they load only the config file they judged as the machine's, read
+/// through the same open file ([`machine_load_as_found`]). With no config
+/// there, they load the copy a start would restore it from, and put it back in
+/// the config's place ([`machine_copy_loaded`]).
+pub fn load_as_found(path: &PathBuf) -> Result<AgentConfig> {
+    load_judged(path, true)
+}
+
+/// [`load_as_found`] for `roomlerd org ls`, which writes nothing:
+/// [`load_without_writing`] wherever [`load_as_found`] is [`load`], and the
+/// copy is not put back.
+pub fn load_as_found_without_writing(path: &PathBuf) -> Result<AgentConfig> {
+    load_judged(path, false)
+}
+
+/// What `roomlerd re-enroll` loads: [`load_as_found`]'s config, except that
+/// with no config at the machine-global location on Windows it loads nothing
+/// (`None`), not even the copy.
+pub fn load_existing_as_found(path: &PathBuf) -> Result<Option<AgentConfig>> {
     #[cfg(windows)]
     if let Some(tree) = machine_tree_of(path) {
-        use crate::machine_tree::Refusal;
-        match crate::machine_tree::as_found(&tree) {
-            Ok(()) | Err(Refusal::Absent) => {}
-            Err(Refusal::NotPrivate(why)) if !crate::machine_tree::Switches::from_env().check => {
-                tracing::warn!(
-                    path = %path.display(), reason = %why,
-                    "config: the machine config was not the machine's as found; \
-                     ROOMLERD_MACHINE_TREE_CHECK=0, so it is loaded anyway"
-                );
-            }
-            Err(Refusal::NotPrivate(why)) => anyhow::bail!(
-                "the machine config at {} is not loaded, and nothing was sent: {why}. \
-                 Whoever could do that may have chosen what it holds, the server an \
-                 enrollment goes to included. Run Setup, or `roomlerd enroll \
-                 --machine-global` from an elevated prompt, to write a fresh one",
-                path.display()
-            ),
-        }
+        return machine_load_as_found(path, &tree, crate::machine_tree::Switches::from_env(), true);
     }
-    #[cfg(not(windows))]
-    let _ = path;
-    Ok(())
+    load(path).map(Some)
+}
+
+/// [`load_as_found`] (`writes`) or [`load_as_found_without_writing`].
+fn load_judged(path: &PathBuf, writes: bool) -> Result<AgentConfig> {
+    #[cfg(windows)]
+    if let Some(tree) = machine_tree_of(path) {
+        let switches = crate::machine_tree::Switches::from_env();
+        return match machine_load_as_found(path, &tree, switches, writes)? {
+            Some(cfg) => Ok(cfg),
+            None => machine_copy_loaded(path, writes),
+        };
+    }
+    if writes {
+        load(path)
+    } else {
+        load_without_writing(path)
+    }
+}
+
+/// #3666 — [`load_judged`] at the machine-global location on Windows: the
+/// config at `path`, opened once (`machine_tree::open_config`), judged as the
+/// machine's as found through that open file (`machine_tree::may_load`), and
+/// read through it, so what is loaded is the file that was judged. `None` when
+/// no config is there. A config that was not the machine's as found is
+/// refused; with `ROOMLERD_MACHINE_TREE_CHECK=0` that is logged, and it is
+/// loaded. A link, a folder, a file this process may not read, and one that
+/// does not open for another reason are refused, whatever the switch says. A
+/// file that opens and does not load is recovered from its last good copy, as
+/// [`load`] (`writes`) or [`load_without_writing`] recover one.
+#[cfg(windows)]
+fn machine_load_as_found(
+    path: &PathBuf,
+    tree: &crate::machine_tree::MachineTree,
+    switches: crate::machine_tree::Switches,
+    writes: bool,
+) -> Result<Option<AgentConfig>> {
+    use crate::machine_tree::ConfigOpen;
+    let config = match crate::machine_tree::open_config(tree, path) {
+        ConfigOpen::Absent => None,
+        ConfigOpen::Denied(why) => anyhow::bail!(
+            "the machine config at {} is not loaded, and nothing was sent: this process may \
+             not read it ({}). Run this from an elevated prompt",
+            path.display(),
+            one_line(&why)
+        ),
+        ConfigOpen::Failed(why) => anyhow::bail!(
+            "the machine config at {} is not loaded, and nothing was sent: it could not be \
+             opened ({}). Run this again",
+            path.display(),
+            one_line(&why)
+        ),
+        ConfigOpen::NotAFile(why) => return Err(not_the_machines(path, &why)),
+        ConfigOpen::File(config) => {
+            crate::machine_tree::may_load(tree, &config, switches)
+                .map_err(|why| not_the_machines(path, &why))?;
+            Some(config)
+        }
+    };
+    #[cfg(any(test, feature = "test-fixtures"))]
+    crate::machine_tree::test_support::run_between();
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    let read = match config.read_bytes(u64::MAX) {
+        Ok(Some(bytes)) => String::from_utf8(bytes)
+            .map_err(|e| anyhow::anyhow!("reading config at {}: {e}", path.display())),
+        Ok(None) => Err(anyhow::anyhow!("{} is too large", path.display())),
+        Err(why) => Err(anyhow::anyhow!("{why}")),
+    };
+    // Closed before a recovery writes in the config's place.
+    drop(config);
+    let err = match read {
+        Ok(raw) => match parse_raw(&raw, &path.display().to_string()) {
+            Ok(cfg) => {
+                note_unknown_keys_in(path, &raw);
+                return Ok(Some(cfg));
+            }
+            Err(e) => e,
+        },
+        Err(e) => e,
+    };
+    if writes {
+        load_from_the_copy(path, err).map(Some)
+    } else {
+        read_from_the_copy(path, err).map(Some)
+    }
+}
+
+/// #3666 — the refusal of the machine config at `path`, which was not the
+/// machine's as found, or is not a plain file of the machine folder: `why`.
+#[cfg(windows)]
+fn not_the_machines(path: &std::path::Path, why: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the machine config at {} is not loaded, and nothing was sent: {why}. \
+         Whoever could do that may have chosen what it holds, the server an \
+         enrollment goes to included. Run Setup, or `roomlerd enroll \
+         --machine-global` from an elevated prompt, to write a fresh one",
+        path.display()
+    )
+}
+
+/// #4176 — [`load_judged`] at the machine-global location when no config was
+/// there at the open: the copy a start would restore it from
+/// ([`load_machine_copy`]), with its run marks cleared, and never a file read
+/// by the config's name. With `writes`, the copy is put back in the config's
+/// place, only where no file is ([`Base::Checked`]); when it cannot be, nothing
+/// is loaded. Without, nothing is written, and the next save puts the file
+/// back.
+#[cfg(windows)]
+fn machine_copy_loaded(path: &PathBuf, writes: bool) -> Result<AgentConfig> {
+    let prev = prev_path(path);
+    let copy = match machine_config_tree(path) {
+        Some(tree) => load_machine_copy(&tree),
+        None => Err(not_there(&prev)),
+    };
+    let (mut cfg, text) = match copy {
+        Ok(copy) => copy,
+        Err(prev_err) => {
+            tracing::error!(
+                path = %path.display(),
+                prev = %prev.display(),
+                prev_error = %format!("{prev_err:#}"),
+                "config missing and no usable previous copy — the host must be enrolled (again)"
+            );
+            return Err(not_there(path));
+        }
+    };
+    // #4157 — the copy's run marks say nothing of how its run ended.
+    clear_run_marks(&mut cfg);
+    if !writes {
+        tracing::warn!(
+            path = %path.display(),
+            read_from = %prev.display(),
+            "config missing: read from the previous good copy, and nothing written; the next \
+             save puts the file back"
+        );
+        return Ok(cfg);
+    }
+    save_with_base(path, Base::Checked(&text), &cfg, Kept::Keep).map_err(|e| {
+        anyhow::anyhow!(
+            "the machine config at {} was not there, and its copy {} was not put back in its \
+             place: {e:#}. Run this again",
+            path.display(),
+            prev.display()
+        )
+    })?;
+    tracing::error!(
+        path = %path.display(),
+        recovered_from = %prev.display(),
+        "config missing — RESTORED from the previous good copy; the live file was not there"
+    );
+    note_unknown_keys_in(path, &text);
+    Ok(cfg)
 }
 
 /// #3609 — what an elevated save of the machine config (Setup's machine write,
@@ -5502,6 +5658,12 @@ pub fn load_without_writing(path: &PathBuf) -> Result<AgentConfig> {
         }
         Err(e) => e,
     };
+    read_from_the_copy(path, err)
+}
+
+/// [`load_without_writing`]'s recovery of the config at `path`, whose read or
+/// parse failed with `err`: its last good copy, and nothing written.
+fn read_from_the_copy(path: &std::path::Path, err: anyhow::Error) -> Result<AgentConfig> {
     let prev = prev_path(path);
     match load_copy(path, &prev, &err) {
         Ok((mut cfg, _)) => {
@@ -8280,6 +8442,322 @@ tenant_id = "tid2"
         assert_eq!(std::fs::read(&dest).unwrap(), vec![0u8; 16]);
     }
 
+    /// What `roomlerd re-enroll` and `roomlerd org` load at the machine-global
+    /// location ([`load_existing_as_found`], [`load_as_found`],
+    /// [`load_as_found_without_writing`]): only the config file they judged as
+    /// the machine's, read through the same open file, and with no config
+    /// there, only the copy a start would take. On trees made by
+    /// `machine_tree::test_support`, never the computer's own. They set owners,
+    /// so they run on CI's elevated runner.
+    #[cfg(windows)]
+    mod machine_load {
+        use super::*;
+        use crate::machine_tree::test_support::*;
+        use crate::machine_tree::{MachineTree, Switches};
+
+        /// Set in a case's child process ([`in_child`]).
+        const CHILD: &str = "ROOMLER_NODE_TEST_MACHINE_LOAD_CHILD";
+        /// What a case in a child process says once it has run.
+        const CHECKED: &str = "machine-load case: checked";
+        /// The server the copy beside a sealed tree's config names.
+        const COPY: &str = "https://c.invalid";
+
+        type Loader = fn(&PathBuf) -> Result<AgentConfig>;
+
+        /// The three loaders, with their names.
+        const LOADERS: [(&str, Loader); 3] = [
+            ("load_existing_as_found", existing),
+            ("load_as_found", load_as_found),
+            (
+                "load_as_found_without_writing",
+                load_as_found_without_writing,
+            ),
+        ];
+
+        /// [`load_existing_as_found`], with "no config" as an error: nothing
+        /// was loaded.
+        fn existing(path: &PathBuf) -> Result<AgentConfig> {
+            load_existing_as_found(path)?
+                .ok_or_else(|| anyhow::anyhow!("no existing config at {}", path.display()))
+        }
+
+        /// `tree` stands in for the computer's own machine tree on this
+        /// test's thread.
+        fn stand_in(tree: &MachineTree) {
+            super::super::STAND_IN.with(|it| *it.borrow_mut() = Some(tree.clone()));
+        }
+
+        /// A config that names `server` as its server.
+        fn naming(server: &str) -> String {
+            minimal_toml().replace("https://roomler.ai", server)
+        }
+
+        /// A tree under `root` whose config names `server`, with a copy beside
+        /// it that names [`COPY`], as an elevated save leaves them: repaired as
+        /// one is writing.
+        fn sealed_tree(root: &std::path::Path, server: &str) -> MachineTree {
+            let tree = waiting_tree(root);
+            std::fs::write(tree.config(), naming(server)).unwrap();
+            std::fs::write(tree.prev(), naming(COPY)).unwrap();
+            crate::machine_tree::repair(&tree, true);
+            tree
+        }
+
+        /// The server a loader's config names, or its error.
+        fn server_of(load: Loader, tree: &MachineTree) -> Result<String> {
+            load(&tree.config()).map(|cfg| cfg.server_url)
+        }
+
+        /// What the swap hook (`between_check_and_use`) does when it runs: a
+        /// config naming `https://b.invalid` is written at the config's path.
+        fn written_at_the_path(tree: &MachineTree) {
+            let (config, text) = (tree.config(), naming("https://b.invalid"));
+            between_check_and_use(move || std::fs::write(&config, text).unwrap());
+        }
+
+        /// The case `name`, in a child process of this test binary with one
+        /// test thread: a case that sets the swap hook, which is process-wide.
+        /// `true` in the child, which runs the case. The parent asks for an
+        /// elevated token first, then waits for the child and checks it said
+        /// it ran.
+        fn in_child(name: &str) -> bool {
+            if std::env::var_os(CHILD).is_some() {
+                return true;
+            }
+            if !elevated_or_skip(name) {
+                return false;
+            }
+            let module = module_path!();
+            let test = format!(
+                "{}::{name}",
+                module.split_once("::").map_or(module, |(_, rest)| rest)
+            );
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{said}");
+            assert!(said.contains(CHECKED), "the child ran the case: {said}");
+            false
+        }
+
+        /// L1 — each loader opens the machine config once, and loads what it
+        /// reads through that open file.
+        #[test]
+        fn the_machine_config_is_loaded_through_one_open() {
+            if !elevated_or_skip("the machine config loaded through one open") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for (name, load) in LOADERS {
+                let root = tempfile::tempdir().unwrap();
+                let tree = sealed_tree(root.path(), "https://a.invalid");
+                stand_in(&tree);
+                let (server, opens) = opens_of(&tree.config(), || server_of(load, &tree));
+                match server {
+                    Ok(server) if server == "https://a.invalid" => {}
+                    other => wrong.push(format!("{name}: {other:?}")),
+                }
+                if opens != 1 {
+                    wrong.push(format!("{name}: {opens} opens"));
+                }
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+
+        /// L2 — with no config at the path when a loader opens it,
+        /// `load_existing_as_found` loads nothing, and the other two load only
+        /// the copy a start would take (`load_machine_copy`), which
+        /// `load_as_found` puts in the config's place only where no file is.
+        /// Never a file the swap hook writes at the path. (a) No copy; (b) a
+        /// copy, and the hook; (c) a copy, and no hook.
+        #[test]
+        fn with_no_config_at_the_open_only_the_judged_copy_is_loaded() {
+            if !in_child("with_no_config_at_the_open_only_the_judged_copy_is_loaded") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for (name, load) in LOADERS {
+                let root = tempfile::tempdir().unwrap();
+                let tree = waiting_tree(root.path());
+                stand_in(&tree);
+                written_at_the_path(&tree);
+                if let Ok(server) = server_of(load, &tree) {
+                    wrong.push(format!("(a) {name}: {server}"));
+                }
+
+                let root = tempfile::tempdir().unwrap();
+                let tree = sealed_tree(root.path(), "https://a.invalid");
+                std::fs::remove_file(tree.config()).unwrap();
+                stand_in(&tree);
+                written_at_the_path(&tree);
+                let got = server_of(load, &tree);
+                let want = (name == "load_as_found_without_writing").then_some(COPY);
+                if got.as_deref().ok() != want {
+                    wrong.push(format!("(b) {name}: {got:?}"));
+                }
+
+                let root = tempfile::tempdir().unwrap();
+                let tree = sealed_tree(root.path(), "https://a.invalid");
+                std::fs::remove_file(tree.config()).unwrap();
+                stand_in(&tree);
+                let got = server_of(load, &tree);
+                let want = (name != "load_existing_as_found").then_some(COPY);
+                if got.as_deref().ok() != want {
+                    wrong.push(format!("(c) {name}: {got:?}"));
+                }
+                let file = std::fs::read_to_string(tree.config()).ok();
+                if file.as_deref().is_some_and(|text| text.contains(COPY))
+                    != (name == "load_as_found")
+                {
+                    wrong.push(format!("(c) {name}: the config's path holds {file:?}"));
+                }
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+            println!("{CHECKED}");
+        }
+
+        /// L3 — each loader loads the machine config it judged, read through
+        /// the same open file: when the swap hook renames that file and writes
+        /// a config naming `https://b.invalid` at its name, what is loaded is
+        /// the file that was judged.
+        #[test]
+        fn the_config_loaded_is_the_file_that_was_judged() {
+            if !in_child("the_config_loaded_is_the_file_that_was_judged") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for (name, load) in LOADERS {
+                let root = tempfile::tempdir().unwrap();
+                let tree = sealed_tree(root.path(), "https://a.invalid");
+                stand_in(&tree);
+                let (config, text) = (tree.config(), naming("https://b.invalid"));
+                between_check_and_use(move || {
+                    std::fs::rename(&config, config.with_extension("toml.old")).unwrap();
+                    std::fs::write(&config, text).unwrap();
+                });
+                match server_of(load, &tree) {
+                    Ok(server) if server == "https://a.invalid" => {}
+                    other => wrong.push(format!("{name}: {other:?}")),
+                }
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+            println!("{CHECKED}");
+        }
+
+        /// L4 — a control: a machine config that was not the machine's as
+        /// found is refused, saying that nothing was sent; once an elevated
+        /// save's repair has sealed the tree, it loads.
+        #[test]
+        fn a_config_that_was_not_the_machines_loads_only_once_sealed() {
+            if !elevated_or_skip("a config that was not the machine's, refused") {
+                return;
+            }
+            let mut wrong = Vec::new();
+            for (name, load) in LOADERS {
+                let root = tempfile::tempdir().unwrap();
+                let tree = waiting_tree(root.path());
+                std::fs::write(tree.config(), naming("https://a.invalid")).unwrap();
+                stand_in(&tree);
+                match server_of(load, &tree) {
+                    Err(why) if format!("{why:#}").contains("nothing was sent") => {}
+                    other => wrong.push(format!("{name}, as found: {other:?}")),
+                }
+                crate::machine_tree::repair(&tree, true);
+                match server_of(load, &tree) {
+                    Ok(server) if server == "https://a.invalid" => {}
+                    other => wrong.push(format!("{name}, sealed: {other:?}")),
+                }
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+
+        /// L5 — the check's switch. Off, a config that was not the machine's as
+        /// found is loaded, with a WARN. On or off, a link at the config's
+        /// name, a config this process may not open to read, and one that does
+        /// not open for another reason are refused, though the copy beside
+        /// each would load. With `writes` on and off.
+        #[test]
+        fn what_the_check_switch_changes_and_what_it_never_does() {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            if !elevated_or_skip("the check switch on the machine config's loads") {
+                return;
+            }
+            // As an elevated writer's token holds them: the privileges that
+            // override a DACL held but disabled (#3073).
+            crate::machine_tree::tests::on_ntfs::disable_dacl_override_privileges();
+            let off = Switches {
+                check: false,
+                ..Switches::ON
+            };
+            let load = |tree: &MachineTree, switches: Switches, writes: bool| -> Result<String> {
+                machine_load_as_found(&tree.config(), tree, switches, writes)?
+                    .map(|cfg| cfg.server_url)
+                    .ok_or_else(|| anyhow::anyhow!("no config at the open"))
+            };
+            let mut wrong = Vec::new();
+            for writes in [true, false] {
+                let root = tempfile::tempdir().unwrap();
+                let tree = waiting_tree(root.path());
+                std::fs::write(tree.config(), naming("https://a.invalid")).unwrap();
+                stand_in(&tree);
+                match load(&tree, off, writes) {
+                    Ok(server) if server == "https://a.invalid" => {}
+                    other => wrong.push(format!("not sealed, {off:?}, writes {writes}: {other:?}")),
+                }
+
+                let root = tempfile::tempdir().unwrap();
+                let tree = sealed_tree(root.path(), "https://a.invalid");
+                let elsewhere = root.path().join("elsewhere.toml");
+                std::fs::write(&elsewhere, naming("https://b.invalid")).unwrap();
+                std::fs::remove_file(tree.config()).unwrap();
+                std::os::windows::fs::symlink_file(&elsewhere, tree.config()).unwrap();
+                stand_in(&tree);
+                for switches in [Switches::ON, off] {
+                    if let Ok(server) = load(&tree, switches, writes) {
+                        wrong.push(format!("a link, {switches:?}, writes {writes}: {server}"));
+                    }
+                }
+
+                let root = tempfile::tempdir().unwrap();
+                let tree = sealed_tree(root.path(), "https://a.invalid");
+                set_dacl(&tree.config(), "D:P(A;;FA;;;SY)");
+                stand_in(&tree);
+                for switches in [Switches::ON, off] {
+                    if let Ok(server) = load(&tree, switches, writes) {
+                        wrong.push(format!(
+                            "not readable, {switches:?}, writes {writes}: {server}"
+                        ));
+                    }
+                }
+
+                let root = tempfile::tempdir().unwrap();
+                let tree = sealed_tree(root.path(), "https://a.invalid");
+                let held = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(tree.config())
+                    .unwrap();
+                stand_in(&tree);
+                for switches in [Switches::ON, off] {
+                    if let Ok(server) = load(&tree, switches, writes) {
+                        wrong.push(format!(
+                            "not opened, {switches:?}, writes {writes}: {server}"
+                        ));
+                    }
+                }
+                drop(held);
+            }
+            assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+        }
+    }
+
     /// #3609 — what an elevated writer (Setup's machine write, `roomlerd enroll
     /// --machine-global`, `roomlerd adopt-enrollment`) folds a new enrollment
     /// into at the machine-global location: only a config that is private to
@@ -8356,25 +8834,6 @@ tenant_id = "tid2"
                     "{name} holds what the folder held"
                 );
             }
-        }
-
-        /// #3666 — `roomlerd re-enroll` and `roomlerd org` ask before they
-        /// load: a config that was not the machine's as found is refused with
-        /// nothing read from it; once an elevated save has sealed the tree,
-        /// it is the machine's.
-        #[test]
-        fn re_enroll_and_org_refuse_a_config_that_was_not_the_machines() {
-            if !elevated_or_skip("re-enroll's check") {
-                return;
-            }
-            let root = tempfile::tempdir().unwrap();
-            let tree = waiting_tree(root.path());
-            std::fs::write(tree.config(), minimal_toml()).unwrap();
-            stand_in(&tree);
-            let why = machine_config_as_found(&tree.config()).expect_err("an open folder");
-            assert!(format!("{why:#}").contains("nothing was sent"), "{why:#}");
-            crate::machine_tree::repair(&tree, true);
-            machine_config_as_found(&tree.config()).expect("the machine's");
         }
 
         fn other_account() -> String {
