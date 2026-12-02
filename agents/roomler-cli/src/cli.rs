@@ -2335,10 +2335,10 @@ mod tests {
         /// Set in an `enroll` cell's child: the config file it writes.
         const CONFIG: &str = "ROOMLER_CLI_TEST_CONFIG";
 
-        /// What the upgrade tells a client whose row is gone
-        /// (`crates/modules/network/src/tunnel.rs`, its goodbye).
-        const UPGRADE_REFUSAL: &str =
-            "tunnel-client row was deleted or quarantined; re-enrol to revive";
+        /// What the upgrade tells a deleted client in its goodbye, as the
+        /// 60 s check does: the server's `Refusal::reason`
+        /// (`crates/modules/network/src/tunnel_admission.rs`).
+        const UPGRADE_REFUSAL: &str = "tunnel client has been deleted";
 
         /// The token the server hands the client for its QUIC session, which
         /// the device checks.

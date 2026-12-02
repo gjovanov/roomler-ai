@@ -3673,6 +3673,17 @@ mod tests {
         let cells = [
             (
                 ServerMsg::TunnelRevoked {
+                    // What the upgrade tells a quarantined client: the server's
+                    // `Refusal::reason` (`crates/modules/network/src/tunnel_admission.rs`).
+                    reason: "tunnel client is quarantined".into(),
+                },
+                Some(Refused::Origin),
+                "tunnel revoked by server during open: tunnel client is quarantined",
+            ),
+            // What a server older than #4781 tells every client refused for its
+            // row: the same refusal, its text as sent.
+            (
+                ServerMsg::TunnelRevoked {
                     reason: "tunnel-client row was deleted or quarantined; re-enrol to revive"
                         .into(),
                 },
