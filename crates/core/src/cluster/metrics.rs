@@ -21,6 +21,9 @@ use crate::ws::sub_probe::ProbeCounters;
 pub static RC_REHOME_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Tunnel opens rejected with `agent_on_other_pod` (C-3).
 pub static TUNNEL_REHOME_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Tunnel opens answered `agent_offline` (#4821): neither this pod's hub nor
+/// another pod's presence record held the exit.
+pub static TUNNEL_EXIT_OFFLINE_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Idle-agent nudges EXECUTED (WS cycled so both ends re-hash) (C-2).
 pub static AGENT_NUDGE_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Bus RPCs that hit their deadline (owner presumed dead) (C-1).
