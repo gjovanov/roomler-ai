@@ -129,6 +129,10 @@ tauri-build = { version = "2", features = [] }
 tempfile = { workspace = true }
 # #3403 — the one way a test reads its own log lines.
 roomler-log-capture = { path = "../../crates/log-capture" }
+# `config::test_fixture` and the machine trees of `machine_tree::test_support`,
+# for the tests of which config the companion uses: the same escape roomlerd
+# and roomler-setup use. The feature reaches this crate's test builds only.
+roomler-node-core = { path = "../../crates/agent-core", features = ["test-fixtures"] }
 
 # FR-27 — the Linux companion, as its OWN Debian package.
 #
