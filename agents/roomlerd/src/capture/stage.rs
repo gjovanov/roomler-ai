@@ -60,13 +60,14 @@ pub const TAKE_WAIT: Duration = Duration::from_millis(16);
 const FIRST_FRAME_WITHIN: Duration = Duration::from_secs(2);
 
 /// How long dropping the pump's end waits for the stage to end. An ask or an
-/// open in flight finishes first, and nothing bounds one that blocks its
-/// thread: a capture's own wait is 16 ms and a paced open's seat wait 200 ms,
-/// but a Windows open (the SYSTEM-context worker's desktop and seat retries,
-/// its device) or a portal ask whose helper has exited can run past this. The
-/// drop then returns with one WARN, and the stage drops the capture on its own
-/// thread when the call comes back. The pump's own clock waited out the same
-/// open inline, on a runtime worker.
+/// open in flight is cancelled at once; one whose call holds the stage's
+/// thread finishes first, and nothing bounds that: a capture's own wait is
+/// 16 ms and a paced open's seat wait 200 ms, but a Windows open (the
+/// SYSTEM-context worker's desktop and seat retries, its device) or a portal
+/// ask whose helper has exited can run past this. The drop then returns with
+/// one WARN, and the stage drops the capture on its own thread when the call
+/// comes back. The pump's own clock waited out the same open inline, on a
+/// runtime worker.
 const STOP_WAIT: Duration = Duration::from_secs(1);
 
 /// How often the stage writes its window line.
