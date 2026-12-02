@@ -2073,8 +2073,14 @@ jobs:
       # features, as release-agent.yml builds it; its Tauri 2 tree is the
       # wizard's plus `tray-icon` and `protocol-asset`. The test binary is
       # `roomler_desktop-<hash>.exe`: no word UAC's installer detection elevates.
+      # Its machine-config cases (`commands::tests::machine_config`) build a
+      # machine tree an elevated save leaves, under a temp folder, which sets
+      # owners and takes this runner's elevated token: here a runner that is
+      # not elevated fails them instead of skipping them.
       - name: The desktop companion on Windows — clippy + unit tests (#3940)
         if: ${{ !cancelled() }}
+        env:
+          ROOMLERD_TEST_REQUIRE_ELEVATED: "1"
         run: |
           cargo clippy -p roomler-desktop --all-targets -- -D warnings
           cargo test -p roomler-desktop --bins
