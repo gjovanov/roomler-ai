@@ -63,7 +63,7 @@ eleven exist only for the watch and cost nothing when it is off.
 
 | Phase | What it times | Work? | Timed when the watch is off? | Since |
 |---|---|---|---|---|
-| `capture` | `capturer.next_frame().await` (`peer.rs:8375`) — mostly **waiting for the screen to change**. With `capture_stage` on (FR-135 R4b) it is the take from the capture stage's slot, at most 16 ms, and the capture's own wait runs on the stage's thread ([remote-control.md §5.1g](remote-control.md#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b)) | no | yes (heartbeat average) | rc.88 |
+| `capture` | `capturer.next_frame().await` (`peer.rs:8376`) — mostly **waiting for the screen to change**. With `capture_stage` on (FR-135 R4b) it is the take from the capture stage's slot, at most 16 ms, and the capture's own wait runs on the stage's thread ([remote-control.md §5.1g](remote-control.md#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b)) | no | yes (heartbeat average) | rc.88 |
 | `scale` | the downscale to the plan's box (`peer.rs:9069`) | yes | yes | P7 |
 | `encode` | the encode round trip (`peer.rs:9832`) | yes | yes | rc.88 |
 | `send` | framing and the hand-off to the send task (`peer.rs:10069`) | yes | yes | rc.88 |
