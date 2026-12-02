@@ -600,7 +600,7 @@ impl Module for FleetState {
             // past `exp`, the row checked like `AuthAgent`).
             .route("/self/renew", post(agent::self_renew))
             // FR-155 — a device trades its agent token for one of the next
-            // generation (its own admission path; off by default).
+            // generation (its own admission path; on by default since P1f).
             .route("/self/rotate", post(agent::self_rotate))
             // FR-94 — a Windows device's SYSTEM service. The anchor takes an
             // admin-issued enrollment token, and the claim and the result take
