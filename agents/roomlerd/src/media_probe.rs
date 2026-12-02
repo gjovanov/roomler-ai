@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
 
-//! FR-148 P0, steps 4b-3 to 4b-5: the open-time train's task beside a
+//! FR-148 P0, steps 4b-3 to 4b-6: the open-time train's task beside a
 //! session, every way it ends, the association's window (its snapshot at the
 //! train's start, its lowering as the flight drains, its restore before the
-//! first frame), what the train counts in a session (`Tally`), and its line,
-//! ran or skipped ([`emit_train`]). **No session calls either yet**: 4b-7 adds
-//! the switch and the wrappers' skip lines, and 4b-8 starts the task in the
-//! leader pump and writes its line (`docs/rate-control.md`, "In a session (4b)").
+//! first frame), what the train counts in a session (`Tally`), its line, ran
+//! or skipped ([`emit_train`]), and what the session's fences read of it: the
+//! span ([`ProbeState::fence`]) and whether the train met the first frame
+//! ([`ProbeState::overlapped`]). **No session calls any of it yet**: 4b-7
+//! adds the switch and the wrappers' skip lines, and 4b-8 starts the task in
+//! the leader pump, hands its state to the delivery sampler, writes its line
+//! and reads `overlapped` at the opener (`docs/rate-control.md`, "In a
+//! session (4b)").
 //!
 //! **What the task holds (R11).** The association's clock, gauges and pacer,
 //! which are atomics and keep no association alive; its [`WindowHandle`], a
@@ -70,7 +74,7 @@ use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::ice_transport::ice_candidate_pair::RTCIceCandidatePair;
 use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::sctp::association::delivery::{Delivery, DeliveryClock};
+use webrtc::sctp::association::delivery::{Acks, Delivery, DeliveryClock};
 use webrtc::sctp::association::gauges::{GaugeReader, Gauges};
 use webrtc::sctp::association::pacer::PaceSwitch;
 use webrtc::sctp::association::windows::{Lowered, RestoreRefusal, WindowHandle, Windows};
@@ -203,6 +207,9 @@ impl Lifetime {
 /// The association's acknowledgement clock and gauges, lock-free.
 pub trait Meters: Send + Sync {
     fn delivery(&self) -> Delivery;
+    /// The SACKs the association accepted and the instant of the last
+    /// (4b-5b): loads, taking nothing. A step reads them before the gauges.
+    fn acks(&self) -> Acks;
     /// The gauges, taking the least acknowledgement delay: the train is the
     /// one taker (C1).
     fn take(&self) -> Gauges;
@@ -225,6 +232,10 @@ impl SctpMeters {
 impl Meters for SctpMeters {
     fn delivery(&self) -> Delivery {
         self.clock.read()
+    }
+
+    fn acks(&self) -> Acks {
+        self.clock.acks()
     }
 
     fn take(&self) -> Gauges {
@@ -469,7 +480,7 @@ impl Link for PeerLink {
 }
 
 /// What the task and the pump share: the hand-off, the span, the outcome and
-/// the facts for the line.
+/// the facts for the line, and what the session's fences read (4b-6).
 #[derive(Default)]
 pub struct ProbeState {
     /// The hand-off's flag, for a read without the lock. It is set under the
@@ -557,6 +568,14 @@ pub struct Facts {
     pub others_bytes: Option<u64>,
     pub control_wait_max: Option<Duration>,
     pub step_gap_max: Option<Duration>,
+    /// What the acknowledgements say (4b-5b): the peer's window read with
+    /// the snapshot, `None` while no SACK had said it (`rwnd_min` takes the
+    /// same rule); the SACKs the association accepted from the train's first
+    /// write to its stop; and the longest gap between two consecutive SACKs
+    /// inside that span, read at the steps, `None` below two.
+    pub rwnd_start: Option<u32>,
+    pub acks: Option<u64>,
+    pub ack_gap_max: Option<Duration>,
 }
 
 /// The stop: the train's end, as the exit found it before its lowering.
@@ -657,6 +676,32 @@ pub enum SpanEnd {
     Bound,
     /// The session, its pump or its channel ended it.
     Cut,
+}
+
+/// FR-148 P0 (4b-6) — the span as the session's fences read it
+/// ([`ProbeState::fence`]): plain values, which the delivery sampler hands to
+/// the readers that do not import this module, the governor and the budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fence {
+    /// The train's first write: the span's start.
+    pub start: Instant,
+    /// The span's end: its drain, its cut, or its bound, [`SPAN`] from the
+    /// first write, once that has passed, closed by the task or not yet.
+    /// `None` while it is open.
+    pub end: Option<Instant>,
+    /// The reset was `lowered` or `skipped_busy` ([`Reset`]): the first
+    /// frame's release met the train's window, and its burst lands after the
+    /// span.
+    pub burst: bool,
+}
+
+impl Fence {
+    /// Whether a reader at `now` is inside the span: before its end. A `now`
+    /// read before the first write was noted is inside too, since the train
+    /// had begun writing before the reader looked.
+    pub fn inside(&self, now: Instant) -> bool {
+        self.end.is_none_or(|end| now < end)
+    }
 }
 
 #[cfg(test)]
@@ -771,6 +816,44 @@ impl ProbeState {
         self.lock().facts
     }
 
+    /// FR-148 P0 (4b-6) — the span at `now`, as the session's fences read it:
+    /// `None` until the train's first write, and for a train that never
+    /// wrote. Its bound, once passed, is its end, as [`Self::span_open`]
+    /// reads it; `burst` is read from the reset, which the task records at
+    /// its end. It never waits, and takes no lock but the state's own.
+    pub fn fence(&self, now: Instant) -> Option<Fence> {
+        let inner = self.lock();
+        let start = inner.first_write?;
+        let bound = start + SPAN;
+        let end = inner
+            .span_end
+            .map(|(at, _)| at)
+            .or_else(|| (now >= bound).then_some(bound));
+        let burst = matches!(inner.facts.reset, Some(Reset::Lowered | Reset::SkippedBusy));
+        Some(Fence { start, end, burst })
+    }
+
+    /// FR-148 P0 (D35, R18) — whether the train and the first frame met: the
+    /// train wrote, and the machine's stop in its reading is `ready` (4b-5's
+    /// yield's is too), or the end is `yield`, or the reset is `lowered` or
+    /// `skipped_busy`. The opener reads it to skip FR-35's write to the rate
+    /// memory (4b-8). False for a train that never wrote a byte
+    /// (`first_frame_first`, every skip), and for a `restored` reset after a
+    /// stop that is not `ready`. It reads what the task recorded, complete
+    /// once [`run`] has returned: until the task's end a reset not yet
+    /// written reads as none. It never waits, and takes no lock but the
+    /// state's own.
+    pub fn overlapped(&self) -> bool {
+        let inner = self.lock();
+        inner.first_write.is_some()
+            && (inner
+                .reading
+                .as_ref()
+                .is_some_and(|reading| reading.stop == Stop::Ready)
+                || inner.outcome == Some(End::Yield)
+                || matches!(inner.facts.reset, Some(Reset::Lowered | Reset::SkippedBusy)))
+    }
+
     /// Waits for the hand-off. A `Notified` hears `notify_waiters` from the
     /// moment it is made, so a hand-off between the check and the wait
     /// still wakes it.
@@ -807,13 +890,16 @@ impl ProbeState {
     }
 
     /// What the train counted (4b-5), after each step's reads, so it is the
-    /// last step's at any end.
+    /// last step's at any end; and again after the stop's read (4b-5b).
     fn note_tally(&self, tally: &Tally) {
         let mut inner = self.lock();
         inner.facts.rwnd_min = tally.rwnd_min;
         inner.facts.others_bytes = tally.others_bytes();
         inner.facts.control_wait_max = tally.control_wait_max();
         inner.facts.step_gap_max = tally.step_gap_max;
+        inner.facts.rwnd_start = tally.rwnd_start;
+        inner.facts.acks = tally.acks();
+        inner.facts.ack_gap_max = tally.ack_gap_max;
     }
 
     /// The stop, at the exit's start and before its lowering: its instant and
@@ -976,6 +1062,27 @@ impl ProbeState {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+
+    /// A span as a cell outside this module sets one (4b-6): the train's
+    /// first write, the span's end (`None` while it is open) and the reset.
+    #[cfg(test)]
+    pub(crate) fn set_span(&self, first: Instant, end: Option<Instant>, reset: Option<Reset>) {
+        let mut inner = self.lock();
+        inner.first_write = Some(first);
+        inner.span_end = end.map(|at| (at, SpanEnd::Drained));
+        inner.facts.reset = reset;
+    }
+}
+
+/// The sampler that holds the state is `Debug`: the state's atomics, with no
+/// lock taken.
+impl std::fmt::Debug for ProbeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProbeState")
+            .field("handed", &self.is_handed())
+            .field("written", &self.written())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The one exit, and the only code that makes, steers or drops the task's
@@ -1045,7 +1152,23 @@ mod one_exit {
         let mut paced = Paced(None);
         let mut probe = None;
         let mut window = None;
-        let (end, reading) = train(&link, &state, &life, &mut paced, &mut probe, &mut window).await;
+        let mut tallied = None;
+        let (end, reading) = train(
+            &link,
+            &state,
+            &life,
+            &mut paced,
+            &mut probe,
+            &mut window,
+            &mut tallied,
+        )
+        .await;
+        // 4b-5b: the acknowledgements at the stop, the end of `acks`'s span:
+        // no await from this read to the exit's read of the stop.
+        if let Some((tally, meters)) = tallied.as_mut() {
+            tally.stop(meters.acks());
+            state.note_tally(tally);
+        }
         let end = exit(&state, &life, paced, window.as_ref(), end, reading).await;
         let followed = settle(&link, &state, &life, probe.as_ref(), window.as_ref(), end).await;
         state.finish(followed);
@@ -1136,7 +1259,8 @@ mod one_exit {
 /// the window's snapshot, then a step each tick until an end. It turns the
 /// pacer on and steers it through `paced`, and never off: it answers its
 /// end, and [`run`] takes every end to the exit. The probe channel goes out through `probe` and,
-/// once the pacer is on, the snapshot and its handle through `window`.
+/// once the pacer is on, the snapshot and its handle through `window`, and
+/// the tally with the meters it reads through `tallied`, for the stop's read.
 async fn train<L: Link>(
     link: &L,
     state: &ProbeState,
@@ -1144,6 +1268,7 @@ async fn train<L: Link>(
     paced: &mut one_exit::Paced,
     probe: &mut Option<L::Writer>,
     window: &mut Option<Snapped<L::Windows>>,
+    tallied: &mut Option<(Tally, Arc<dyn Meters>)>,
 ) -> (End, Option<Reading>) {
     let asked = Instant::now();
     let Handles {
@@ -1211,7 +1336,11 @@ async fn train<L: Link>(
         },
         () = tokio::time::sleep(NO_SNAPSHOT) => return (End::NoSnapshot, None),
     };
-    state.note_snapshot(snapshot, meters.peek());
+    // 4b-5b: the acknowledgements, then the gauges, as each step reads them:
+    // the peer's window counts once a SACK has said it.
+    let acks_at_start = meters.acks();
+    let start = meters.peek();
+    state.note_snapshot(snapshot, start);
     let mut train = Train::new(meters.take().max_payload);
     state.note_train(&train);
     if !paced.on(state, &pacer, &meters) {
@@ -1229,7 +1358,8 @@ async fn train<L: Link>(
     let t0 = Instant::now();
     let deadline = t0 + DEADLINE;
     let control = link.control();
-    let mut tally = Tally::new(msg, control.is_some());
+    let tally = Tally::new(msg, control.is_some(), acks_at_start, &start);
+    let (tally, meters) = tallied.insert((tally, meters));
     let mut wrote = false;
     loop {
         if state.is_handed() && state.written() == 0 {
@@ -1262,13 +1392,16 @@ async fn train<L: Link>(
         // The hand-off, read before the gauges. One that comes after this
         // read is the next step's `ready`, and its cap holds over this step's.
         let ready = state.is_handed();
+        // 4b-5b: the acknowledgements before the gauges: a window read after
+        // a count above 0 is that SACK's or a later one's (`DeliveryClock::acks`).
+        let acks = meters.acks();
         let gauges = meters.take();
         let delivery = meters.delivery();
         let at = t0.elapsed();
         let (own, own_gauges) = own_counts(state.written(), buffered as u64, &delivery, &gauges);
-        tally.step(at, &delivery, &own, &own_gauges);
+        tally.step(at, acks, &delivery, &own, &own_gauges);
         let stuck = control_read.is_some_and(|read| tally.control(at, read));
-        state.note_tally(&tally);
+        state.note_tally(tally);
         let step = train.step(at, &own, &own_gauges, ready || stuck);
         state.note_train(&train);
         let n = match step {
@@ -1310,6 +1443,8 @@ async fn train<L: Link>(
             }
             if !wrote {
                 state.note_first_write();
+                // 4b-5b: the start of `acks`'s span.
+                tally.first_write(meters.acks());
                 wrote = true;
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1473,7 +1608,10 @@ fn own_counts(
 /// What the train counts in a session beside the machine (4b-5), a step at
 /// a time: the clock at the first step and the last, the probe's own
 /// acknowledged bytes, the least round trip, the peer's least window, the
-/// gaps between steps, and control's wait (C3).
+/// gaps between steps, and control's wait (C3). And what the
+/// acknowledgements say (4b-5b): the SACKs from the first write to the stop,
+/// the longest gap between two, and the peer's window only once a SACK has
+/// said it.
 #[derive(Debug)]
 struct Tally {
     msg: u64,
@@ -1488,16 +1626,31 @@ struct Tally {
     /// stop's reading carries the same.
     last_acked: u64,
     least: Option<Duration>,
+    /// The peer's least window over the steps, and its window at the start
+    /// (4b-5b), each from a reading whose SACK count, read just before it,
+    /// was above 0: one side of a new association holds 0 until its first
+    /// SACK says the window. A 0 a SACK said counts.
     rwnd_min: Option<u32>,
+    rwnd_start: Option<u32>,
     last_at: Option<Duration>,
     step_gap_max: Option<Duration>,
+    /// 4b-5b: the acknowledgements at the first write, at the last read (a
+    /// step's or the stop's), and at the step where the count last moved
+    /// (the first write's to begin with); and the longest gap between two
+    /// consecutive SACKs inside the span.
+    acks_first: Option<Acks>,
+    acks_last: Option<Acks>,
+    acks_moved: Option<Acks>,
+    ack_gap_max: Option<Duration>,
     /// C3's rule on control's buffered amount; `None` with no control
     /// channel.
     waits: Option<Waits>,
 }
 
 impl Tally {
-    fn new(msg: u64, control: bool) -> Self {
+    /// `acks` and `start`: the acknowledgements, then the gauges, read with
+    /// the snapshot.
+    fn new(msg: u64, control: bool, acks: Acks, start: &Gauges) -> Self {
         Self {
             msg,
             clock_first: None,
@@ -1506,15 +1659,27 @@ impl Tally {
             last_acked: 0,
             least: None,
             rwnd_min: None,
+            rwnd_start: (acks.count > 0).then_some(start.rwnd),
             last_at: None,
             step_gap_max: None,
+            acks_first: None,
+            acks_last: None,
+            acks_moved: None,
+            ack_gap_max: None,
             waits: control.then(Waits::default),
         }
     }
 
-    /// One step's reads at `at`: the clock as read, and what the adapter
-    /// gave the machine.
-    fn step(&mut self, at: Duration, clock: &Delivery, own: &Delivery, gauges: &Gauges) {
+    /// One step's reads at `at`: the acknowledgements, then the clock as
+    /// read and what the adapter gave the machine.
+    fn step(
+        &mut self,
+        at: Duration,
+        acks: Acks,
+        clock: &Delivery,
+        own: &Delivery,
+        gauges: &Gauges,
+    ) {
         self.clock_first.get_or_insert(clock.acked_bytes);
         self.clock_last = clock.acked_bytes;
         self.own_last = own.acked_bytes;
@@ -1527,15 +1692,68 @@ impl Tally {
         if step_acked > 0 {
             self.last_acked = own.acked_bytes;
         }
-        self.rwnd_min = Some(
-            self.rwnd_min
-                .map_or(gauges.rwnd, |least| least.min(gauges.rwnd)),
-        );
+        if acks.count > 0 {
+            self.rwnd_min = Some(
+                self.rwnd_min
+                    .map_or(gauges.rwnd, |least| least.min(gauges.rwnd)),
+            );
+        }
         if let Some(last) = self.last_at {
             let gap = at.saturating_sub(last);
             self.step_gap_max = Some(self.step_gap_max.map_or(gap, |most| most.max(gap)));
         }
         self.last_at = Some(at);
+        self.step_acks(acks);
+    }
+
+    /// The acknowledgements at the train's first write: the start of the
+    /// span `acks` and `ack_gap_max` count.
+    fn first_write(&mut self, acks: Acks) {
+        if self.acks_first.is_none() {
+            self.acks_first = Some(acks);
+            self.acks_last = Some(acks);
+            self.acks_moved = Some(acks);
+        }
+    }
+
+    /// A step's acknowledgements, inside the span. Where the count moved
+    /// since the step it last moved at, the gap is the last instant now less
+    /// the last instant then, counted when that one's SACK came inside the
+    /// span: exact where the count moved by one, and where it moved by more,
+    /// an upper bound on the longest gap among those SACKs, high by at most
+    /// the gap between the two steps' reads.
+    fn step_acks(&mut self, acks: Acks) {
+        let (Some(first), Some(moved)) = (self.acks_first, self.acks_moved) else {
+            return;
+        };
+        self.acks_last = Some(acks);
+        if acks.count <= moved.count {
+            return;
+        }
+        if moved.count > first.count
+            && let (Some(now), Some(then)) = (acks.last, moved.last)
+        {
+            let gap = now.saturating_duration_since(then);
+            self.ack_gap_max = Some(self.ack_gap_max.map_or(gap, |most| most.max(gap)));
+        }
+        self.acks_moved = Some(acks);
+    }
+
+    /// The acknowledgements at the stop: the end of `acks`'s span. No gap is
+    /// read here: the stop is not a step, and `step_gap_max` bounds only a
+    /// gap read at one.
+    fn stop(&mut self, acks: Acks) {
+        if self.acks_first.is_some() {
+            self.acks_last = Some(acks);
+        }
+    }
+
+    /// The SACKs counted from the first write to the last read; `None`
+    /// before the first write.
+    fn acks(&self) -> Option<u64> {
+        let first = self.acks_first?;
+        let last = self.acks_last.unwrap_or(first);
+        Some(last.count.saturating_sub(first.count))
     }
 
     /// Control's read at `at`: its buffered amount, or the bound it did not
@@ -1737,9 +1955,10 @@ pub enum Form {
 /// The ran line's fields, as the task recorded them, in the line's order.
 /// A field of the machine's reading is `None` at an end that has no stop,
 /// and a fact the task never reached stays `None`. 4b-5 fills `rwnd_min`,
-/// `others_bytes`, `control_wait_max` and `step_gap_max`. `acks` and
-/// `ack_gap_max` stay `None`: the clock has no count of its
-/// acknowledgements and no instant of one.
+/// `others_bytes`, `control_wait_max` and `step_gap_max`. 4b-5b fills `acks`
+/// and `ack_gap_max` from the clock's count of the SACKs and the instant of
+/// the last (`DeliveryClock::acks`), and reads `rwnd_start` and `rwnd_min`
+/// only once a SACK has said the peer's window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ran {
     pub end: End,
@@ -1754,7 +1973,9 @@ pub struct Ran {
     /// The snapshot's slow start threshold.
     pub ssthresh_at_start: Option<u32>,
     /// The peer's window, read with the snapshot; and its least over the
-    /// train's steps (4b-5).
+    /// train's steps (4b-5). Each takes a reading only when the SACK count
+    /// read just before it was above 0, so `None` while no SACK had said
+    /// the window (4b-5b); a 0 a SACK said counts.
     pub rwnd_start: Option<u32>,
     pub rwnd_min: Option<u32>,
     pub min_rtt: Option<Duration>,
@@ -1781,9 +2002,13 @@ pub struct Ran {
     /// (C3).
     pub others_bytes: Option<u64>,
     pub control_wait_max: Option<Duration>,
-    /// The acknowledgements the train read and the longest gap between two
-    /// (read 2), `None` until a ruling gives them a source; and 4b-5's
-    /// longest gap between two steps (C12).
+    /// The SACKs the association accepted from the train's first write to
+    /// its stop, and the longest gap between two consecutive ones inside
+    /// that span, read at the steps (4b-5b): exact where the count moved by
+    /// one between two steps, and where it moved by more an upper bound,
+    /// high by at most the gap between those steps, which `step_gap_max`
+    /// bounds; `None` below two. And 4b-5's longest gap between two steps
+    /// (C12).
     pub acks: Option<u64>,
     pub ack_gap_max: Option<Duration>,
     pub step_gap_max: Option<Duration>,
@@ -1825,7 +2050,7 @@ impl TrainLine {
             unit: reading.map(|r| r.unit),
             open_path: crate::media_delivery::OpenedBy::of(facts.start.as_ref()),
             ssthresh_at_start: facts.snapshot.map(|window| window.ssthresh),
-            rwnd_start: facts.start.map(|gauges| gauges.rwnd),
+            rwnd_start: facts.rwnd_start,
             rwnd_min: facts.rwnd_min,
             min_rtt: reading.and_then(|r| r.min_rtt),
             rounds: reading.map(|r| r.rounds),
@@ -1848,8 +2073,8 @@ impl TrainLine {
             first_frame_after: facts.first_frame_after,
             others_bytes: facts.others_bytes,
             control_wait_max: facts.control_wait_max,
-            acks: None,
-            ack_gap_max: None,
+            acks: facts.acks,
+            ack_gap_max: facts.ack_gap_max,
             step_gap_max: facts.step_gap_max,
             span: facts.span,
         };
@@ -2872,8 +3097,15 @@ mod tests {
         /// 4b-5: bytes of the session's other streams the clock counts
         /// beside the probe's (C2).
         others: AtomicU64,
-        /// 4b-5: the peer's window from the take of this number on.
+        /// 4b-5: the peer's window from the take of this number on, and
+        /// (4b-5b) before it: 1 MiB, or 0 on the side of a new association
+        /// no SACK has said the window to yet.
         rwnd_from: Option<(u32, u32)>,
+        rwnd_open: u32,
+        /// 4b-5b: the instants of the SACKs the association accepted: a read
+        /// counts those at or before its own instant. One came before the
+        /// task started, so the peer's window counts from the first step.
+        sacks: Mutex<Vec<Instant>>,
         /// 4b-5: the write of this number takes this long.
         slow_at: Option<(u32, Duration)>,
         /// 4b-5: the session's control channel (C3), and what each pair read
@@ -2963,6 +3195,8 @@ mod tests {
             step_read_hangs: false,
             others: AtomicU64::new(0),
             rwnd_from: None,
+            rwnd_open: 1 << 20,
+            sacks: Mutex::new(vec![Instant::now()]),
             slow_at: None,
             control: None,
             pairs: Mutex::default(),
@@ -3016,10 +3250,15 @@ mod tests {
             }
         }
 
+        /// A SACK now, as the association would count one.
+        fn sack(&self) {
+            self.sacks.lock().unwrap().push(Instant::now());
+        }
+
         fn gauges(&self, take: u32) -> Gauges {
             let rwnd = match self.rwnd_from {
                 Some((from, rwnd)) if take >= from => rwnd,
-                _ => 1 << 20,
+                _ => self.rwnd_open,
             };
             let open = Gauges {
                 max_payload: 1_200,
@@ -3056,6 +3295,16 @@ mod tests {
             Delivery {
                 acked_bytes: self.acked() + self.others.load(Ordering::SeqCst),
                 ..Delivery::default()
+            }
+        }
+
+        fn acks(&self) -> Acks {
+            let now = Instant::now();
+            let sacks = self.sacks.lock().unwrap();
+            let came = sacks.iter().filter(|&&at| at <= now);
+            Acks {
+                count: came.clone().count() as u64,
+                last: came.max().copied(),
             }
         }
 
@@ -4780,6 +5029,10 @@ mod tests {
                 self.meters.delivery()
             }
 
+            fn acks(&self) -> Acks {
+                self.meters.acks()
+            }
+
             fn take(&self) -> Gauges {
                 let g = self.meters.take();
                 let msg = u64::from(g.max_payload);
@@ -6231,7 +6484,7 @@ mod tests {
             assert!(waits.read(ms(5), Err(past), least));
             assert_eq!(waits.most, Some(past));
             // No control channel: no yield, and no wait.
-            let mut none = Tally::new(MSG, false);
+            let mut none = Tally::new(MSG, false, Acks::default(), &Gauges::default());
             assert!(!none.control(ms(500), Err(past)));
             assert_eq!(none.control_wait_max(), None);
         }
@@ -6401,6 +6654,44 @@ mod tests {
             assert_eq!(value(&got, "rwnd_min"), "600000");
         }
 
+        /// 4b-5b: the peer's window counts once a SACK has said it. The side
+        /// of a new association that holds 0 until its first SACK: no SACK
+        /// before the train, and the first comes inside the 5th step's take,
+        /// after that step read the count, so that step's reading, 0, taken
+        /// with the count at 0, is left out with the 0s before it; the next
+        /// step reads the count, then the window the SACK said. `rwnd_start`,
+        /// read with no SACK yet, is `none`. A step that read the gauges
+        /// before the count would keep that 0. Then a SACK's own 0 window
+        /// counts.
+        #[tokio::test(start_paused = true)]
+        async fn the_line_reads_the_peers_window_once_a_sack_said_it() {
+            let rig = start(Stand {
+                rwnd_open: 0,
+                rwnd_from: Some((7, 600_000)),
+                sacks: Mutex::default(),
+                ..stand(Path::Instant)
+            });
+            let peer = Arc::clone(&rig.stand);
+            *rig.stand.at_take.lock().unwrap() = Some((6, Box::new(move || peer.sack())));
+            let (_, state) = rig.ends(End::Stopped(Stop::Budget)).await;
+            let facts = state.facts();
+            assert_eq!((facts.rwnd_start, facts.rwnd_min), (None, Some(600_000)));
+            assert_eq!(facts.start.map(|start| start.rwnd), Some(0));
+            let got = line_of(&state);
+            assert_eq!(value(&got, "rwnd_start"), "none");
+            assert_eq!(value(&got, "rwnd_min"), "600000");
+
+            let (_, state) = start(Stand {
+                rwnd_from: Some((5, 0)),
+                ..stand(Path::Instant)
+            })
+            .ends(End::Stopped(Stop::Budget))
+            .await;
+            let facts = state.facts();
+            assert_eq!((facts.rwnd_start, facts.rwnd_min), (Some(1 << 20), Some(0)));
+            assert_eq!(value(&line_of(&state), "rwnd_min"), "0");
+        }
+
         /// The line's `others_bytes`: what the association acknowledged over
         /// the train beside the probe's own (C2), here another stream's 5,000
         /// bytes acknowledged mid-train. The machine never read them: its
@@ -6418,6 +6709,35 @@ mod tests {
                 .await;
             assert_eq!(state.reading(), alone.reading(), "the probe's own counts");
             assert_eq!(value(&line_of(&alone), "others_bytes"), "0");
+        }
+
+        /// 4b-5b: the line's `acks`, the SACKs from the train's first write to
+        /// its stop. One came before the task, one between the snapshot and
+        /// the first write (inside the take that sizes the train), and three
+        /// 1.5, 3.5 and 4.5 ms after the first write, inside the span, which
+        /// the hand-off ends 6 ms after it, on a path that acknowledges no
+        /// data: 3. A span from the snapshot would count 4, and the count
+        /// from the association's start 5.
+        #[tokio::test(start_paused = true)]
+        async fn the_line_reads_acks_inside_the_span() {
+            let at = Instant::now();
+            let half = Duration::from_micros(500);
+            let mut sacks = vec![at];
+            sacks.extend([1, 3, 4].map(|n| at + ms(n) + half));
+            let rig = start(Stand {
+                sacks: Mutex::new(sacks),
+                ..stand(Path::Silent)
+            });
+            let peer = Arc::clone(&rig.stand);
+            *rig.stand.at_take.lock().unwrap() = Some((1, Box::new(move || peer.sack())));
+            rig.until("6 ms after the first write", |_| {
+                Instant::now() >= at + ms(6)
+            })
+            .await;
+            rig.state.handoff();
+            let (_, state) = rig.ends(End::Stopped(Stop::Ready)).await;
+            assert_eq!(state.facts().acks, Some(3));
+            assert_eq!(value(&line_of(&state), "acks"), "3");
         }
 
         /// The line's `control_wait_max_ms`: a control message waiting from
@@ -6465,6 +6785,63 @@ mod tests {
             .await;
             assert_eq!(state.facts().step_gap_max, Some(ms(8)));
             assert_eq!(value(&line_of(&state), "step_gap_max_ms"), "8");
+        }
+
+        /// 4b-5b: the line's `ack_gap_max_ms`, read at the steps from the
+        /// last SACK's instant, a SACK before the task and the train, on a
+        /// path that acknowledges no data, handed over 9 ms after its first
+        /// write. SACKs 1.9, 4.1 and 6.5 ms after
+        /// it, the count moving by one a step: exactly the longest gap, 2.4
+        /// ms. SACKs 1.5, 4.2 and 4.8 ms after it, the last two between the
+        /// same two steps: 3.3 ms, an upper bound on the longest gap, 2.7 ms,
+        /// high by less than the gap between those steps. One SACK inside the
+        /// span, or none: `none`, the gap from the SACK before the task left
+        /// out.
+        #[tokio::test(start_paused = true)]
+        async fn the_line_reads_ack_gap_max_between_two_sacks_inside_the_span() {
+            // A row: its name, the SACKs' microseconds after the first write,
+            // the gap the line reads and the longest gap between two of them.
+            type Row = (&'static str, &'static [u64], Option<u64>, Option<u64>);
+            let us = Duration::from_micros;
+            let rows: [Row; 4] = [
+                (
+                    "one a step",
+                    &[1_900, 4_100, 6_500],
+                    Some(2_400),
+                    Some(2_400),
+                ),
+                (
+                    "two in a step",
+                    &[1_500, 4_200, 4_800],
+                    Some(3_300),
+                    Some(2_700),
+                ),
+                ("one", &[2_500], None, None),
+                ("none", &[], None, None),
+            ];
+            for (name, after, gap, longest) in rows {
+                let at = Instant::now();
+                let mut sacks = vec![at];
+                sacks.extend(after.iter().map(|&n| at + us(n)));
+                let (_, state) = start_handing_at(
+                    Stand {
+                        sacks: Mutex::new(sacks),
+                        ..stand(Path::Silent)
+                    },
+                    11,
+                )
+                .ends(End::Stopped(Stop::Ready))
+                .await;
+                let facts = state.facts();
+                assert_eq!(facts.ack_gap_max, gap.map(us), "{name}");
+                if let (Some(gap), Some(longest)) = (facts.ack_gap_max, longest.map(us)) {
+                    let step = facts.step_gap_max.expect("a gap between steps");
+                    assert!(gap >= longest && gap <= longest + step, "{name}: {gap:?}");
+                }
+                let want = gap.map_or("none".to_owned(), |gap| whole_ms(us(gap)).to_string());
+                assert_eq!(value(&line_of(&state), "ack_gap_max_ms"), want, "{name}");
+                assert_eq!(facts.acks, Some(after.len() as u64), "{name}");
+            }
         }
 
         /// A raw stream, as a channel the task writes or watches.
@@ -6515,6 +6892,10 @@ mod tests {
         impl Meters for Watched {
             fn delivery(&self) -> Delivery {
                 self.meters.delivery()
+            }
+
+            fn acks(&self) -> Acks {
+                self.meters.acks()
             }
 
             fn take(&self) -> Gauges {
@@ -6847,13 +7228,53 @@ mod tests {
             }
         }
 
+        /// 4b-5b, the case 4b-5 found on a real association: the agent on
+        /// path C, whose association the viewer's COOKIE ECHO established,
+        /// holds the peer's window at 0 until its first SACK, and 4b-5 read
+        /// `rwnd_min=0` there. The train hands over once a SACK has come:
+        /// `rwnd_start` is `none`, the snapshot read before any SACK, and
+        /// `rwnd_min` is the viewer's window less what is in flight, above 0;
+        /// `acks` counts the SACKs since the first write, above 0. 8 Mbit/s
+        /// at 80 ms. It takes 4a's turn: no timed cell may run beside its
+        /// peers.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_side_that_starts_at_0_reads_the_peers_window_after_a_sack() {
+            let _turn = crate::media_train::cells::TURN.lock().await;
+            timed!();
+            let pipe = shaped_link::shaped(8_000_000, ms(40), Duration::from_secs(1));
+            let live = live(pipe, Given::plain(OpenPath::CookieEcho)).await;
+            let clock = live.agent.delivery_clock();
+            live.first_write().await;
+            live.until("the first SACK", || clock.acks().count > 0)
+                .await;
+            live.state.handoff();
+            let (_, state, _) = live.end().await;
+            let facts = state.facts();
+            let line = one(&TrainLine::of(ctx(), &state).expect("an outcome"));
+            println!("{}", line.trim_end());
+            let start = facts.start.expect("the gauges at the start");
+            assert_eq!(start.rwnd, 0, "the side that holds 0 until its first SACK");
+            assert_eq!(facts.rwnd_start, None, "{line}");
+            let least = facts.rwnd_min.expect("a window a SACK said");
+            assert!(least > 0, "{line}");
+            let acks = facts.acks.expect("the SACKs in the span");
+            assert!(acks > 0, "{line}");
+            let got = fields(&line);
+            assert_eq!(value(&got, "rwnd_start"), "none");
+            assert_eq!(value(&got, "rwnd_min"), least.to_string());
+            assert_eq!(value(&got, "acks"), acks.to_string());
+        }
+
         /// C3 on a real association, measured (D44): a control message written
         /// while the viewer's acknowledgements are held (a stall on the
         /// agent's host, from 300 ms after the train's first write) waits, and
-        /// the train yields within `YIELD_AFTER`, its least round trip and a
-        /// tick: `end=yield`, `stop=ready`, a floor. 8 Mbit/s at 80 ms, path
-        /// I. The wait is read from the write, and as the train read it
-        /// (`control_wait_max`).
+        /// the train yields: `end=yield`, `stop=ready`, a floor. 8 Mbit/s at
+        /// 80 ms, path I. The steps read control's amount, so each bar takes
+        /// the longest gap between two of them, the same run's `step_gap_max`.
+        /// Timed from the cell's write, the stop comes within `YIELD_AFTER`,
+        /// the least round trip and two gaps: one until a step first reads the
+        /// message, one more until a step reads its stand past the bound. The
+        /// stand as the train read it, `control_wait_max`, takes one gap.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
         async fn a_control_message_waiting_past_the_bound_yields() {
@@ -6891,12 +7312,18 @@ mod tests {
             let facts = state.facts();
             let reading = state.reading().expect("a reading");
             let least = reading.min_rtt.expect("a least round trip");
-            let bar = YIELD_AFTER + least + TICK;
+            let step_gap_max = facts.step_gap_max.expect("a gap between steps");
+            // The stand, as the steps read it: the bound and one step's gap.
+            let bar = YIELD_AFTER + least + step_gap_max;
+            // From the cell's own write: a gap more, until a step first reads
+            // the message.
+            let stop_bar = YIELD_AFTER + least + 2 * step_gap_max;
             let took = facts.stop.expect("the stop").at.duration_since(wrote);
             let stood = facts.control_wait_max;
             println!(
                 "a_control_message_waiting_past_the_bound_yields: end {}, stop {}, floor_only {}; \
-                 least {least:?}, bar {bar:?}; from the write to the stop {took:?}; \
+                 least {least:?}, step_gap_max {step_gap_max:?}, bar {stop_bar:?} on the stop \
+                 and {bar:?} on the stand; from the write to the stop {took:?}; \
                  control_wait_max {stood:?}",
                 end.as_str(),
                 reading.stop.as_str(),
@@ -6907,8 +7334,8 @@ mod tests {
             assert_eq!(end, End::Yield);
             assert_eq!((reading.stop, reading.floor_only), (Stop::Ready, true));
             assert!(
-                took <= bar,
-                "the stop {took:?} after the write, past {bar:?}"
+                took <= stop_bar,
+                "the stop {took:?} after the write, past {stop_bar:?}"
             );
             assert!(
                 stood.is_some_and(|stood| stood <= bar),
@@ -6921,9 +7348,13 @@ mod tests {
         /// KiB window, path I, which held a cap on trial of three messages
         /// for about 900 ms, and the control stream's chunks wait behind it
         /// in the one ordered FIFO (C3). A control message every 20 ms from
-        /// the train's first write: the longest control's amount stood,
-        /// `control_wait_max`, is at most `YIELD_AFTER`, the least round trip
-        /// and a tick.
+        /// the train's first write: a cap engaged on trial (`trials` engaged
+        /// above 0), as a run with none never reached D68's state, and the
+        /// longest control's amount stood, `control_wait_max`, is at most
+        /// `YIELD_AFTER`, the least round trip and the same run's
+        /// `step_gap_max`. The stall stays in the first round: placed later,
+        /// no trial engaged before the yield ended the train, about 190 ms
+        /// after its first write (docs/rate-control.md).
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
         async fn a_cap_on_trial_never_holds_control_past_the_bound() {
@@ -6969,18 +7400,21 @@ mod tests {
             let facts = state.facts();
             let reading = state.reading().expect("a reading");
             let least = reading.min_rtt.expect("a least round trip");
-            let bar = YIELD_AFTER + least + TICK;
+            let step_gap_max = facts.step_gap_max.expect("a gap between steps");
+            let bar = YIELD_AFTER + least + step_gap_max;
             let stood = facts.control_wait_max;
             println!(
                 "a_cap_on_trial_never_holds_control_past_the_bound: end {}, stop {}, trials {:?}; \
-                 {messages} control messages; least {least:?}, bar {bar:?}; control_wait_max \
-                 {stood:?}",
+                 {messages} control messages; least {least:?}, step_gap_max {step_gap_max:?}, bar \
+                 {bar:?}; control_wait_max {stood:?}",
                 end.as_str(),
                 reading.stop.as_str(),
                 facts.trials,
             );
             let line = one(&TrainLine::of(ctx(), &state).expect("an outcome"));
             println!("{}", line.trim_end());
+            let engaged = facts.trials.map_or(0, |trials| trials.engaged);
+            assert!(engaged > 0, "no cap engaged on trial: {:?}", facts.trials);
             assert!(
                 stood.is_some_and(|stood| stood <= bar),
                 "{stood:?} past {bar:?}"
@@ -7081,6 +7515,351 @@ mod tests {
                 }
             }
             assert!(broke.is_empty(), "{broke:?}");
+        }
+    }
+
+    /// FR-148 P0 step 4b-6 — what the session's fences read of the task's
+    /// state: whether the train met the first frame (D35, R18), and a whole
+    /// session on the stand-in whose span and burst teach neither the shadow
+    /// model nor the path memory (R53, D39).
+    mod fences {
+        use webrtc::ice_transport::ice_candidate::RTCIceCandidate;
+
+        use crate::encode::governor::{GovernorFlags, RateGovernor, WindowSenderStats};
+        use crate::encode::pipe::Ruled;
+        use crate::encode::viewer_rate;
+        use crate::media_delivery::DeliverySampler;
+
+        use super::*;
+
+        /// D35, R18: `overlapped` is true where the train and the first frame
+        /// met: a `ready` stop (the yield's stop is `ready` too), the `yield`
+        /// end, or a `lowered` or `skipped_busy` reset. It is false for a
+        /// `restored` reset after any other stop, for every reset with no
+        /// hand-off, and for a train that never wrote. A `path_changed` end
+        /// reads as its stop and its reset say. One row per end and reset,
+        /// each read from a task the stand-in ran to its end.
+        #[tokio::test(start_paused = true)]
+        async fn overlapped_is_true_for_ready_and_skipped_busy() {
+            let read = |state: &ProbeState| (state.facts().reset, state.overlapped());
+            let out = |s: Stand| Stand {
+                inflight: AtomicU64::new(3 * MSG),
+                ..s
+            };
+            let busy = |s: Stand| Stand {
+                busy: AtomicU32::new(u32::MAX),
+                ..s
+            };
+            let mut got = Vec::new();
+            // The frame came at the third step's take: `ready`. The exit's
+            // lowering was written, or found the lock held to its bound.
+            let rig = start_handing_at(stand(Path::Instant), 4);
+            let (_, state) = rig.ends(End::Stopped(Stop::Ready)).await;
+            got.push(("ready, lowered", read(&state)));
+            let rig = start_handing_at(busy(stand(Path::Instant)), 4);
+            let (_, state) = rig.ends(End::Stopped(Stop::Ready)).await;
+            got.push(("ready, skipped_busy", read(&state)));
+            // Control's message stuck: `yield`, whose stop is `ready`. No
+            // frame came, and the window was restored.
+            let control = Arc::new(StandControl::default());
+            control.hangs.store(true, Ordering::SeqCst);
+            let rig = start(Stand {
+                control: Some(control),
+                ..stand(Path::Instant)
+            });
+            let (_, state) = rig.ends(End::Yield).await;
+            assert_eq!(state.reading().map(|r| r.stop), Some(Stop::Ready));
+            got.push(("yield, restored", read(&state)));
+            // A `budget` stop, and the frame after it: the restore refused
+            // while bytes were out, the window lowered or the lock held.
+            for (name, s) in [
+                ("budget, lowered", out(stand(Path::Instant))),
+                ("budget, skipped_busy", busy(stand(Path::Instant))),
+            ] {
+                let rig = start(s);
+                rig.until("ten tries", |r| r.stand.restores().len() >= 10)
+                    .await;
+                rig.state.handoff();
+                let (_, state) = rig.ends(End::Stopped(Stop::Budget)).await;
+                got.push((name, read(&state)));
+            }
+            // Restored before the frame came.
+            let rig = start(Stand {
+                drain: MSG,
+                ..out(stand(Path::Instant))
+            });
+            rig.until("the restore", |r| r.state.facts().restored_at.is_some())
+                .await;
+            rig.state.handoff();
+            let (_, state) = rig.ends(End::Stopped(Stop::Budget)).await;
+            got.push(("budget, restored", read(&state)));
+            // The machine's other stops, restored, no frame.
+            for (name, path, stop) in [
+                ("deadline, restored", Path::Silent, Stop::Deadline),
+                ("loss, restored", Path::LossAt(4), Stop::Loss),
+                ("stall, restored", Path::StallAfter(2 * MSG), Stop::Stall),
+            ] {
+                let (_, state) = start(stand(path)).ends(End::Stopped(stop)).await;
+                got.push((name, read(&state)));
+            }
+            // Bytes out to the restore's bound, and no frame.
+            let (_, state) = start(out(stand(Path::Instant)))
+                .ends(End::Stopped(Stop::Budget))
+                .await;
+            got.push(("budget, gave_up", read(&state)));
+            // A new pair at the stop: `path_changed`, whose reading keeps the
+            // machine's stop. It reads as that stop and its reset say: here a
+            // `budget` stop, restored before any frame.
+            let candidate = |port| RTCIceCandidate {
+                port,
+                ..RTCIceCandidate::default()
+            };
+            let pair = |port| {
+                Some(RTCIceCandidatePair::new(
+                    candidate(port),
+                    candidate(port + 1),
+                ))
+            };
+            let pairs = VecDeque::from([
+                PairAs::Is(Box::new(pair(5_000))),
+                PairAs::Is(Box::new(pair(6_000))),
+            ]);
+            let changed = Stand {
+                pairs: Mutex::new(pairs),
+                ..stand(Path::Instant)
+            };
+            let (_, state) = start(changed).ends(End::PathChanged).await;
+            assert_eq!(state.reading().map(|r| r.stop), Some(Stop::Budget));
+            got.push(("path_changed, restored", read(&state)));
+            // Ends that cut the span: no loop ran.
+            let rig = start(stand(Path::Silent));
+            rig.until("the first write", rig.first_write()).await;
+            rig.session_end.cancel();
+            let (_, state) = rig.ends(End::SessionEnd).await;
+            got.push(("session_end, not_tried", read(&state)));
+            let mut rig = start(stand(Path::Silent));
+            rig.until("the first write", rig.first_write()).await;
+            drop(rig.guard.take());
+            let (_, state) = rig.ends(End::PumpEnded).await;
+            got.push(("pump_ended, not_tried", read(&state)));
+            let failing = Stand {
+                fail_at: Some(3),
+                ..stand(Path::Instant)
+            };
+            let (_, state) = start(failing).ends(End::SendFailed).await;
+            got.push(("send_failed, not_tried", read(&state)));
+            // No byte written: the frame first, and a skip.
+            let rig = start_handing_at(stand(Path::Instant), 2);
+            let (_, state) = rig.ends(End::FirstFrameFirst).await;
+            assert_eq!(state.written(), 0);
+            got.push(("first_frame_first", read(&state)));
+            let refused = Stand {
+                open: OpenAs::Refused,
+                ..stand(Path::Instant)
+            };
+            let (_, state) = start(refused).ends(End::NoChannel).await;
+            got.push(("no_channel", read(&state)));
+            let want = [
+                ("ready, lowered", (Some(Reset::Lowered), true)),
+                ("ready, skipped_busy", (Some(Reset::SkippedBusy), true)),
+                ("yield, restored", (Some(Reset::Restored), true)),
+                ("budget, lowered", (Some(Reset::Lowered), true)),
+                ("budget, skipped_busy", (Some(Reset::SkippedBusy), true)),
+                ("budget, restored", (Some(Reset::Restored), false)),
+                ("deadline, restored", (Some(Reset::Restored), false)),
+                ("loss, restored", (Some(Reset::Restored), false)),
+                ("stall, restored", (Some(Reset::Restored), false)),
+                ("budget, gave_up", (Some(Reset::GaveUp), false)),
+                ("path_changed, restored", (Some(Reset::Restored), false)),
+                ("session_end, not_tried", (Some(Reset::NotTried), false)),
+                ("pump_ended, not_tried", (Some(Reset::NotTried), false)),
+                ("send_failed, not_tried", (Some(Reset::NotTried), false)),
+                ("first_frame_first", (None, false)),
+                ("no_channel", (None, false)),
+            ];
+            assert_eq!(got, want);
+        }
+
+        /// The calm delivery of the session's windows away from the train.
+        const CALM: u32 = 1_200_000;
+        /// What a window the train's span overlaps delivers, and the burst's
+        /// window after it: the train's bytes, and the first frame behind
+        /// them.
+        const SPAN_RX: u32 = 9_600_000;
+        /// The session's viewer windows, a second each.
+        const WINDOWS: u64 = 10;
+        /// A Unix second the path memory's close reads.
+        const NOW_UNIX: u64 = 1_795_000_000;
+
+        /// What the session's governor holds at its end: the shadow model's
+        /// floor, the path memory's best delivery, `Pipe`'s own floor, the
+        /// windows the fence kept out, and the rule the `path model` line
+        /// names.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Held {
+            model: Option<u32>,
+            memory: Option<u32>,
+            own: Option<u32>,
+            fenced: u32,
+            rule: Option<Ruled>,
+        }
+
+        /// One session of [`WINDOWS`] viewer windows beside the train `rig`
+        /// runs from the session's open, as 4b-8 starts it before the first
+        /// frame. The delivery sampler holds the train's state when `hold`
+        /// says so, and at a pass every 10 ms hands its span to the governor
+        /// as the pump's gate does; window `k` (from 1) delivers `rx(k)`. At
+        /// `hand_at` ms the first frame is handed over. Returns what the
+        /// governor holds, each window's bounds, and the train's state.
+        async fn session(
+            rig: Rig,
+            hold: bool,
+            hand_at: Option<u64>,
+            rx: impl Fn(u64) -> u32,
+            want: End,
+        ) -> (Held, Vec<(Instant, Instant)>, Arc<ProbeState>) {
+            let t0 = Instant::now();
+            let at = |ms: u64| t0 + Duration::from_millis(ms);
+            let flags = GovernorFlags {
+                measured_evidence: true,
+                ..GovernorFlags::default()
+            };
+            let open = t0.into_std();
+            let mut g = RateGovernor::new(30, 12, flags, 8_000_000, None, open);
+            g.pre_encode_tick(3_000_000, crate::encode::MIN_BITRATE_BPS, true, 12, open);
+            g.open_memory(None, NOW_UNIX, open);
+            let mut sampler = DeliverySampler::new(true).with_budget();
+            if hold {
+                sampler.hold_probe(Arc::clone(&rig.state));
+            }
+            let mut windows = Vec::new();
+            let mut sent = 0;
+            for k in 1..=WINDOWS {
+                for pass in 1..=100 {
+                    let ms = (k - 1) * 1_000 + pass * 10;
+                    tokio::time::sleep_until(at(ms)).await;
+                    if hand_at == Some(ms) {
+                        rig.state.handoff();
+                    }
+                    sampler.beside_train_at(&mut g, at(ms).into_std());
+                }
+                let now = at(k * 1_000).into_std();
+                let bps = rx(k);
+                sent += u64::from(bps) / 8;
+                g.note_window_sender(WindowSenderStats {
+                    inflight_bytes: 1_500,
+                    budget_bytes: 128_000,
+                    gate_skips: 0,
+                    send_wait_max_ms: 1.0,
+                    send_wait_avg_ms: Some(0.5),
+                    frames_sent: 30,
+                    stalled_passes: 0,
+                    opening: false,
+                });
+                let w = g.tick_viewer_window(
+                    now,
+                    30,
+                    || viewer_rate::pack_report(30, false),
+                    || viewer_rate::pack_age_with_arrival(28, 17, 30, 26),
+                    || viewer_rate::pack_link(bps, 0),
+                    true,
+                    |o| o,
+                    sent,
+                );
+                assert!(w.is_some(), "window {k} is due");
+                g.pre_encode_tick(3_000_000, crate::encode::MIN_BITRATE_BPS, true, 12, now);
+                windows.push((at((k - 1) * 1_000), at(k * 1_000)));
+            }
+            let (_, state) = rig.ends(want).await;
+            let end = at(WINDOWS * 1_000).into_std();
+            let view = g.path_view(end, None);
+            let held = Held {
+                model: view.model_floor.map(|f| f.bps),
+                memory: g.memory().closing(end, NOW_UNIX).best.map(|(bps, _)| bps),
+                own: g.belief_bps(end).1,
+                fenced: g.probe_windows(),
+                rule: view.model_ruled.map(|(rule, _)| rule),
+            };
+            (held, windows, state)
+        }
+
+        /// The windows any part of which lay inside the span the task
+        /// recorded: from its first write to its end.
+        fn spanned(state: &ProbeState, windows: &[(Instant, Instant)]) -> u32 {
+            let first = state.first_write().expect("the train wrote");
+            let (end, _) = state.span_end().expect("the span closed");
+            let n = windows
+                .iter()
+                .filter(|(from, to)| *from < end && *to > first)
+                .count();
+            u32::try_from(n).unwrap()
+        }
+
+        /// R53, D39: the train's bytes are the probe's provenance and never
+        /// the floor. A whole session on the stand-in: the train runs from the
+        /// open, the delivery sampler holds its state and hands its span to
+        /// the governor at every pass, and the viewer windows the span
+        /// overlaps, and the burst's after it, deliver 9.6 Mbit/s, the others
+        /// 1.2. Neither the shadow model nor the path memory takes any of
+        /// the span's, while `Pipe`'s own floor does; with no probe state the
+        /// same session teaches both. Two trains: a `ready` stop whose reset,
+        /// `lowered`, is known at the span's bound; and a `budget` stop whose
+        /// frame comes 2.5 s in, after the drain, its `lowered` known then,
+        /// the windows before it delivering nothing.
+        #[tokio::test(start_paused = true)]
+        async fn the_train_reaches_no_model_and_no_memory() {
+            let ready = || start_handing_at(stand(Path::Silent), 4);
+            let rx = |k: u64| if k <= 6 { SPAN_RX } else { CALM };
+            let (held, windows, state) =
+                session(ready(), true, None, rx, End::Stopped(Stop::Ready)).await;
+            assert_eq!(state.facts().reset, Some(Reset::Lowered));
+            let first = state.first_write().expect("the train wrote");
+            assert_eq!(state.span_end(), Some((first + SPAN, SpanEnd::Bound)));
+            let n = spanned(&state, &windows);
+            assert!((5..=6).contains(&n), "{n} windows in the span");
+            let fenced = Held {
+                model: Some(CALM),
+                memory: Some(CALM),
+                own: Some(SPAN_RX),
+                fenced: n + 1,
+                rule: Some(Ruled::Probe),
+            };
+            assert_eq!(held, fenced, "ready");
+            let (twin, _, _) = session(ready(), false, None, rx, End::Stopped(Stop::Ready)).await;
+            let taught = Held {
+                model: Some(SPAN_RX),
+                memory: Some(SPAN_RX),
+                own: Some(SPAN_RX),
+                fenced: 0,
+                rule: None,
+            };
+            assert_eq!(twin, taught, "with no probe state");
+
+            let late = start(Stand {
+                inflight: AtomicU64::new(3 * MSG),
+                ..stand(Path::Instant)
+            });
+            let rx = |k: u64| match k {
+                1 | 2 => 0,
+                3 => SPAN_RX,
+                _ => CALM,
+            };
+            let budget = End::Stopped(Stop::Budget);
+            let (held, windows, state) = session(late, true, Some(2_500), rx, budget).await;
+            assert_eq!(state.facts().reset, Some(Reset::Lowered));
+            let (end, how) = state.span_end().expect("the span closed");
+            assert_eq!(how, SpanEnd::Drained);
+            let handed = state.handed().expect("the frame came").at;
+            assert!(end < handed, "the frame came after the drain");
+            assert_eq!(spanned(&state, &windows), 1);
+            let fenced = Held {
+                model: Some(CALM),
+                memory: Some(CALM),
+                own: Some(SPAN_RX),
+                fenced: 2,
+                rule: Some(Ruled::Probe),
+            };
+            assert_eq!(held, fenced, "a late frame");
         }
     }
 }

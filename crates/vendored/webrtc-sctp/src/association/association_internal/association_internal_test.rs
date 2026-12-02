@@ -1595,3 +1595,174 @@ async fn test_windows_a_window_handle_changes_no_packet() {
         watched.len()
     );
 }
+
+// roomler (FR-148 P0, 4b-5b): the clock counts the SACKs the handler accepts
+// and finishes, with the instant of the last, after the windows each stored.
+
+use crate::association::delivery::Acks;
+
+#[tokio::test]
+async fn test_delivery_clock_counts_a_sack_it_accepts_and_its_instant() -> Result<()> {
+    let mut a = delivery_association(11);
+    a.inflight_queue.push_no_check(sent(10, 100, false));
+    let clock = a.delivery_clock();
+    assert_eq!(clock.acks(), Acks::default(), "none before the first");
+
+    let before = tokio::time::Instant::now();
+    a.handle_sack(&sack(10, &[])).await?;
+    let after = tokio::time::Instant::now();
+    let acks = clock.acks();
+    assert_eq!(acks.count, 1);
+    let last = acks.last.expect("the SACK's instant");
+    assert!(before <= last && last <= after, "{before:?} <= {last:?} <= {after:?}");
+
+    // One at the same cumulative point, acknowledging nothing new, is
+    // accepted all the same, and counts.
+    a.handle_sack(&sack(10, &[])).await?;
+    let again = clock.acks();
+    assert_eq!(again.count, 2);
+    assert!(again.last.expect("an instant") >= last);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_delivery_clock_counts_no_sack_it_drops_or_fails() -> Result<()> {
+    // Before the association is established.
+    let mut a = delivery_association(11);
+    a.set_state(AssociationState::CookieEchoed);
+    a.inflight_queue.push_no_check(sent(10, 100, false));
+    let clock = a.delivery_clock();
+    a.handle_sack(&sack(10, &[])).await?;
+    assert_eq!(clock.acks(), Acks::default(), "dropped before Established");
+
+    a.set_state(AssociationState::Established);
+    a.handle_sack(&sack(10, &[])).await?;
+    let counted = clock.acks();
+    assert_eq!(counted.count, 1);
+
+    // Older than the cumulative point.
+    a.handle_sack(&sack(9, &[])).await?;
+    assert_eq!(clock.acks(), counted, "dropped as older than the ack point");
+
+    // One whose processing fails: 11 was sent "after" this SACK, the clock
+    // gone back, and its round trip is measured.
+    a.my_next_tsn = 12;
+    let mut c = sent(11, 100, false);
+    c.since = SystemTime::now() + Duration::from_secs(3600);
+    a.inflight_queue.push_no_check(c);
+    a.min_tsn2measure_rtt = 11;
+    assert!(a.handle_sack(&sack(11, &[])).await.is_err());
+    assert_eq!(clock.acks(), counted, "its processing failed");
+
+    Ok(())
+}
+
+/// The order a reader of the count, then the windows, rests on. A reader
+/// thread reads the count and then the peer's window as fast as it can while
+/// the handler takes SACKs whose windows rise by one each: a count that
+/// includes a SACK comes with that SACK's window or a later one, never an
+/// earlier one, and with an instant.
+#[tokio::test]
+async fn test_delivery_clock_counts_a_sack_after_the_window_it_stored() -> Result<()> {
+    const SACKS: u32 = 20_000;
+    const BASE: u32 = 1 << 20;
+    let mut a = delivery_association(10);
+    let (clock, gauges) = (a.delivery_clock(), a.gauge_reader());
+    let stop = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let (stop, started) = (Arc::clone(&stop), Arc::clone(&started));
+        std::thread::spawn(move || {
+            let (mut reads, mut between, mut early) = (0u64, 0u64, None);
+            started.store(true, Ordering::SeqCst);
+            while !stop.load(Ordering::SeqCst) {
+                let acks = clock.acks();
+                let rwnd = gauges.peek().rwnd;
+                reads += 1;
+                let Ok(count) = u32::try_from(acks.count) else {
+                    continue;
+                };
+                if count > 0 && count < SACKS {
+                    between += 1;
+                }
+                let stale = count > 0 && (rwnd < BASE + count || acks.last.is_none());
+                if stale && early.is_none() {
+                    early = Some((count, rwnd, acks.last));
+                }
+            }
+            (reads, between, early)
+        })
+    };
+    while !started.load(Ordering::SeqCst) {
+        tokio::task::yield_now().await;
+    }
+    for i in 1..=SACKS {
+        let mut s = sack(9, &[]);
+        s.advertised_receiver_window_credit = BASE + i;
+        a.handle_sack(&s).await?;
+    }
+    stop.store(true, Ordering::SeqCst);
+    let (reads, between, early) = reader.join().expect("the reader");
+
+    assert_eq!(clock_count(&a), u64::from(SACKS));
+    assert!(between > 0, "the reader read while SACKs came: {reads} reads");
+    assert_eq!(
+        early, None,
+        "(count, window, instant) read with a window older than the count's SACK, of {reads} reads"
+    );
+
+    Ok(())
+}
+
+fn clock_count(a: &AssociationInternal) -> u64 {
+    a.delivery_clock().acks().count
+}
+
+/// The same order in the source: `handle_sack` counts its SACK last, after
+/// its last `store_gauges()` and after `postprocess_sack`; `on_sack` stores
+/// the instant before it adds to the count; `acks` loads the count before
+/// the instant.
+#[test]
+fn test_delivery_clock_counts_a_sack_after_its_windows_in_the_source() {
+    fn body<'a>(source: &'a str, head: &str) -> &'a str {
+        let start = source.find(head).unwrap_or_else(|| panic!("{head}"));
+        let rest = &source[start..];
+        &rest[..rest.find("\n    }\n").unwrap_or_else(|| panic!("{head}'s end"))]
+    }
+    let association = include_str!("../association_internal.rs").replace("\r\n", "\n");
+    let handler = body(&association, "async fn handle_sack(");
+    let count = "self.pending_queue.delivery().on_sack();";
+    assert_eq!(handler.matches("on_sack(").count(), 1, "counted once");
+    let at = handler.find(count).expect("the count in handle_sack");
+    let stored = handler.rfind("self.store_gauges();").expect("the windows stored");
+    let post = handler.find("self.postprocess_sack(").expect("postprocess_sack");
+    assert!(stored < at && post < at, "the count after the windows");
+    assert_eq!(
+        handler[at + count.len()..].trim(),
+        "Ok(vec![])",
+        "nothing after the count but the return"
+    );
+    assert!(
+        !body(&association, "async fn postprocess_sack(").contains("store_gauges"),
+        "postprocess_sack stores no window"
+    );
+
+    let delivery = include_str!("../delivery.rs").replace("\r\n", "\n");
+    let on_sack = body(&delivery, "pub(crate) fn on_sack(");
+    let instant = on_sack
+        .find("self.last_sack.store(")
+        .expect("the instant");
+    let added = on_sack
+        .find("self.sacks.fetch_add(1, Ordering::SeqCst)")
+        .expect("the count, SeqCst");
+    assert!(instant < added, "the instant before the count");
+    let acks = body(&delivery, "pub fn acks(");
+    let count = acks
+        .find("self.0.sacks.load(Ordering::SeqCst)")
+        .expect("the count's load");
+    let last = acks
+        .find("self.0.last_sack.load(Ordering::SeqCst)")
+        .expect("the instant's load");
+    assert!(count < last, "the count loaded first");
+}

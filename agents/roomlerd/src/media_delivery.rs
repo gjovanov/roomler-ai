@@ -77,6 +77,7 @@ use webrtc::sctp::association::gauges::{GaugeReader, Gauges};
 use crate::encode::governor::{GateSkip, RateGovernor};
 use crate::encode::pipe::{Fall, MeasuredBy, PathNumber, PathRate, PathView, PushedBy, Ruled};
 use crate::media_inflight::{Bound, Budget, Over, Pass, PumpCount, SendWait, Shadow, WindowReport};
+use crate::media_probe::{Fence, ProbeState};
 
 /// A sample closes at the first heartbeat at least this long after the last.
 pub const SAMPLE_MIN: Duration = Duration::from_millis(1500);
@@ -679,6 +680,13 @@ pub struct DeliverySampler {
     /// FR-148 P4b-3 — the deadline channel's switch as this pump read it, and
     /// its counts ([`Self::deadline`]).
     deadline: std::sync::Arc<crate::media_deadline::Counters>,
+    /// FR-148 P0 (4b-6) — the open-time train's state, from its start
+    /// ([`Self::hold_probe`]): while its span is open this sampler starts no
+    /// sample and takes nothing (C1), the governor's fence keeps the span
+    /// out of the shadow model and the path memory (C5), and the budget's
+    /// verdicts are counted apart (C6). `None`, as every session has until
+    /// 4b-8, is master's behaviour, byte for byte.
+    probe: Option<std::sync::Arc<ProbeState>>,
 }
 
 impl DeliverySampler {
@@ -724,7 +732,84 @@ impl DeliverySampler {
             deadline: std::sync::Arc::new(crate::media_deadline::Counters::new(
                 crate::media_deadline::Mode::Off,
             )),
+            probe: None,
         }
+    }
+
+    /// FR-148 P0 (4b-6) — the open-time train's state, handed over when the
+    /// train starts beside this pump (4b-8): from here on the sampler reads
+    /// its span before each sample (C1), hands it to the governor's fence at
+    /// each pass (C5), and tells the budget at each step whether it is open
+    /// (C6), whose line then carries `train_held`.
+    pub fn hold_probe(&mut self, probe: std::sync::Arc<ProbeState>) {
+        if let Some(b) = self.budget.as_mut() {
+            b.note_train(false);
+        }
+        self.probe = Some(probe);
+    }
+
+    /// FR-148 P0 (4b-6, C1) — [`Self::observe`]'s guard: whether `now` is
+    /// inside the train's span, where the train is the gauges' one taker. The
+    /// sample in progress there is dropped, not closed: its bytes and its
+    /// least would be the train's too. After the span a base taken before its
+    /// end is dropped the same way, so no sample spans the train, and the
+    /// next reading takes a new one. With no probe state, and before the
+    /// train's first write, it drops nothing and answers `false`.
+    fn spanned(&mut self, now: Instant) -> bool {
+        let Some(probe) = self.probe.as_deref() else {
+            return false;
+        };
+        let at = tokio::time::Instant::from_std(now);
+        let Some(fence) = probe.fence(at) else {
+            return false;
+        };
+        if fence.inside(at) {
+            self.base = None;
+            return true;
+        }
+        if let Some(end) = fence.end
+            && self.base.is_some_and(|(since, ..)| since < end.into_std())
+        {
+            self.base = None;
+        }
+        false
+    }
+
+    /// FR-148 P0 (4b-6, C6) — before a step of the budget at `now`: it is told
+    /// whether the step is inside the train's span, and the span is returned
+    /// for the governor. With no probe state it tells nothing, and the line
+    /// is master's.
+    fn train_at(&mut self, now: Instant) -> Option<Fence> {
+        let probe = self.probe.as_deref()?;
+        let at = tokio::time::Instant::from_std(now);
+        let fence = probe.fence(at);
+        if let Some(b) = self.budget.as_mut() {
+            b.note_train(fence.is_some_and(|f| f.inside(at)));
+        }
+        fence
+    }
+
+    /// FR-148 P0 (4b-6) — at each pass, each frame and each heartbeat: the
+    /// budget told where its step stands (C6, [`Self::train_at`]), and the
+    /// governor handed the span for its fence (C5,
+    /// [`RateGovernor::note_path_probe`]). The pass's call comes before the
+    /// window's close in the same pass, so the governor never holds an open
+    /// span older than the pass. With no probe state, nothing.
+    fn beside_train(&mut self, governor: &mut RateGovernor, now: Instant) {
+        if let Some(fence) = self.train_at(now) {
+            governor.note_path_probe(
+                fence.start.into_std(),
+                fence.end.map(tokio::time::Instant::into_std),
+                fence.burst,
+            );
+        }
+    }
+
+    /// [`Self::beside_train`] at a pass at `now`, as a cell on a paused clock
+    /// drives a session's passes.
+    #[cfg(test)]
+    pub(crate) fn beside_train_at(&mut self, governor: &mut RateGovernor, now: Instant) {
+        self.beside_train(governor, now);
     }
 
     /// A sampler with the in-flight budget in shadow, as
@@ -762,6 +847,7 @@ impl DeliverySampler {
     ) {
         if self.on {
             let now = Instant::now();
+            self.beside_train(governor, now);
             self.observe(
                 now,
                 session_id,
@@ -834,6 +920,9 @@ impl DeliverySampler {
             return None;
         }
         self.session = Some(session_id);
+        if self.spanned(now) {
+            return None;
+        }
         if let Some(fresh) = clock() {
             if !self.clock.as_ref().is_some_and(|c| c.same(&fresh)) {
                 // A first association, or a new one: no sample spans the two,
@@ -855,7 +944,10 @@ impl DeliverySampler {
         // (`on_reading_with` calls `take` there and nowhere else), beside the
         // clock reading, so a sample's least is the least of its own SACKs.
         // Every other reader looks without taking (`GaugeReader::peek`: FR-148
-        // O10's open line), and the train takes only in its tests.
+        // O10's open line). The one other taker is the open-time train, and
+        // only while its span is open (C1): then the sampler starts no sample
+        // and reads neither the clock nor the gauges (`Self::spanned`, above),
+        // and no sample spans the train.
         let reader = self.gauges.clone();
         let sample = self.on_reading_with(now, reading, || reader.as_ref().map(GaugeReader::take));
         if let Some(line) = self.take_line(now) {
@@ -1051,6 +1143,7 @@ impl DeliverySampler {
         if self.pass.acts() {
             return;
         }
+        self.beside_train(governor, Instant::now());
         let marked = self.budget.as_mut().is_some_and(|b| {
             b.on_frame(pc, governor.applied_bps(), governor.open_at_bps());
             b.take_mark()
@@ -1070,6 +1163,7 @@ impl DeliverySampler {
         if self.pass.acts() {
             return;
         }
+        self.beside_train(governor, Instant::now());
         let open = crate::media_inflight::opening(governor.applied_bps(), governor.open_at_bps());
         let marked = self.budget.as_mut().is_some_and(|b| {
             b.on_frame_with(
@@ -1155,6 +1249,7 @@ impl DeliverySampler {
         constrained: bool,
         byte_gate: bool,
     ) {
+        self.beside_train(governor, Instant::now());
         let pass = match self.budget.as_mut() {
             Some(b) => b.gate(
                 pc,
@@ -1179,6 +1274,7 @@ impl DeliverySampler {
         constrained: bool,
         byte_gate: bool,
     ) {
+        self.beside_train(governor, Instant::now());
         let open = crate::media_inflight::opening(governor.applied_bps(), governor.open_at_bps());
         let pass = match self.budget.as_mut() {
             Some(b) => b.gate_with(
@@ -1332,6 +1428,7 @@ impl DeliverySampler {
         constrained: bool,
         byte_gate: bool,
     ) -> bool {
+        self.train_at(now);
         let pass = match self.budget.as_mut() {
             Some(b) => b.gate_reading(now, acked, g, open_bps, constrained, byte_gate),
             None => Pass::today(byte_gate),
@@ -1346,6 +1443,7 @@ impl DeliverySampler {
         if self.pass.acts() {
             return;
         }
+        self.train_at(now);
         let marked = self.budget.as_mut().is_some_and(|b| {
             b.on_reading(now, acked, g, open_bps);
             b.take_mark()
@@ -1405,7 +1503,9 @@ fn say_budget_mode(session_id: ObjectId, acts: bool) {
 /// and FR-148 P4b-3's video channel closes the line when its switch is not
 /// `off`, FR-148 P4b-4's key frame asks and its rule's gap after it,
 /// FR-148 P4b-5a's key frame ledger, and FR-148 P4b-6 step 6e's layering
-/// verdict last; with both off the line is as before, to the byte.
+/// verdict last; with both off the line is as before, to the byte. FR-148 P0
+/// step 4b-6: the budget's `train_held` follows its `budget_held` only in a
+/// session that holds the open-time train's state; with none it has no field.
 pub fn emit(session_id: ObjectId, line: &LineReport) {
     // The line's fields, each group after the first in its order:
     // `path_line!([] queue(q) budget(b) deadline(d))`.
@@ -1439,6 +1539,9 @@ pub fn emit(session_id: ObjectId, line: &LineReport) {
         ([$($fields:tt)*] budget($b:ident) $($rest:tt)*) => {
             path_line!([$($fields)*
                 budget_held = ?$b.held,
+                // FR-148 P0 (4b-6, C6): only beside a train. A field with no
+                // value records nothing, so without one the line is as before.
+                train_held = $b.train_held.map(tracing::field::debug),
                 budget_max = $b.budget_max,
                 budget_out_max = $b.out_max,
                 budget_rate_bps = $b.rate_bps,
@@ -1905,7 +2008,7 @@ mod tests {
 
     /// A line as a busy session on TURN over TCP writes it: two samples
     /// queued of the five.
-    fn busy_line() -> LineReport {
+    pub(super) fn busy_line() -> LineReport {
         LineReport {
             span_ms: 10_012,
             samples: (2, 3, 0),
@@ -2024,9 +2127,10 @@ mod tests {
     }
 
     /// FR-148 D46 B1 — a window of the in-flight budget, made-up values.
-    fn budget_window() -> WindowReport {
+    pub(super) fn budget_window() -> WindowReport {
         WindowReport {
             held: (212, 300),
+            train_held: None,
             budget_max: 61_440,
             out_max: 1_048_576,
             rate_bps: 1_987_000,
@@ -12497,5 +12601,433 @@ pub(crate) mod shaped_link {
         fn as_any(&self) -> &(dyn Any + Send + Sync) {
             self
         }
+    }
+}
+
+/// FR-148 P0 step 4b-6 — the fences, as the delivery sampler holds them. With
+/// no train its lines are master's, to the byte; while the train's span is
+/// open it starts no sample and takes nothing (C1); and the in-flight budget's
+/// verdicts inside the span are counted apart, as `train_held` (C6).
+#[cfg(test)]
+mod fences {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use webrtc::sctp::association::Association;
+    use webrtc::sctp::chunk::chunk_payload_data::PayloadProtocolIdentifier;
+    use webrtc::sctp::stream::Stream;
+
+    use super::shaped_link::{OpenPath, pair_opened, shaped};
+    use super::tests::{budget_window, busy_line, logged};
+    use super::*;
+    use crate::media_deadline::DeadlineLine;
+    use crate::media_probe::Reset;
+
+    fn sid() -> ObjectId {
+        ObjectId::parse_str("65a1b2c3d4e5f60718293a4b").unwrap()
+    }
+
+    fn at(t0: Instant, ms: u64) -> Instant {
+        t0 + Duration::from_millis(ms)
+    }
+
+    /// An instant on the train's clock, which is tokio's.
+    fn on_train(t: Instant) -> tokio::time::Instant {
+        tokio::time::Instant::from_std(t)
+    }
+
+    /// A line as the log file holds it, past its timestamp.
+    fn body(out: String) -> String {
+        let (_, body) = out.split_once(" INFO ").expect("a line");
+        body.to_owned()
+    }
+
+    /// `emit` as master had it before 4b-6, kept here to hold a line with no
+    /// train to master's, byte for byte.
+    fn emit_master(session_id: ObjectId, line: &LineReport) {
+        macro_rules! path_line {
+            ([$($fields:tt)*]) => {
+                tracing::info!(
+                    %session_id,
+                    span_ms = line.span_ms,
+                    delivery_samples = ?line.samples,
+                    backlogged_bps = ?line.backlogged_bps,
+                    app_limited_bps = ?line.app_limited_bps,
+                    stalled_ms = line.stalled_ms,
+                    acked_bytes = line.acked_bytes,
+                    $($fields)*
+                    "{LINE}"
+                )
+            };
+            ([$($fields:tt)*] queue($q:ident) $($rest:tt)*) => {
+                path_line!([$($fields)*
+                    ack_ms = ?$q.ack_ms,
+                    standing_ms = ?$q.standing_ms,
+                    queued = $q.queued,
+                    inflight = ?$q.inflight,
+                    cwnd = ?$q.cwnd,
+                    ssthresh = $q.ssthresh,
+                    rwnd_low = $q.rwnd_low,
+                    pending_high = $q.pending_high,
+                    loss = ?$q.loss,
+                ] $($rest)*)
+            };
+            ([$($fields:tt)*] budget($b:ident) $($rest:tt)*) => {
+                path_line!([$($fields)*
+                    budget_held = ?$b.held,
+                    budget_max = $b.budget_max,
+                    budget_out_max = $b.out_max,
+                    budget_rate_bps = $b.rate_bps,
+                    budget_least_ms = ?$b.least_ms,
+                    budget_slack_ms = $b.slack_ms,
+                    budget_ack_over_ms = ?$b.ack_over_ms,
+                    budget_still = ?$b.still,
+                    bound_watermark = $b.bounds.0,
+                    bound_ledger = $b.bounds.1,
+                    bound_full = $b.bounds.2,
+                    budget_released = ?$b.released,
+                    budget_still_admitted = $b.still_admitted,
+                    budget_acted = ?$b.acted,
+                    budget_acted_stalled = $b.acted_stalled,
+                ] $($rest)*)
+            };
+            ([$($fields:tt)*] deadline($d:ident) $($rest:tt)*) => {
+                path_line!([$($fields)*
+                    forward_tsns = ?$d.forward_tsns,
+                    late_dropped = $d.late,
+                    kf_asks_viewer = $d.asks.viewer,
+                    kf_refused_gap = $d.asks.refused_gap,
+                    kf_refused_rule = $d.asks.refused_rule,
+                    kf_owed_granted = $d.asks.owed_granted,
+                    kf_gap_ms = ?$d.kf_gap_ms,
+                    kf_written = ?$d.kf_written,
+                    viewer_kf = %crate::media_deadline::PairOrNone($d.viewer_kf),
+                    disc_written = ?$d.disc_written,
+                    disc_stale = $d.disc_stale,
+                    layers = %crate::media_deadline::LayersOrNone($d.layers),
+                    layers_toward = %crate::media_deadline::TowardOrNone($d.layers),
+                ] $($rest)*)
+            };
+        }
+        match (&line.queue, &line.budget, &line.deadline) {
+            (None, None, None) => path_line!([]),
+            (Some(q), None, None) => path_line!([] queue(q)),
+            (None, Some(b), None) => path_line!([] budget(b)),
+            (Some(q), Some(b), None) => path_line!([] queue(q) budget(b)),
+            (None, None, Some(d)) => path_line!([] deadline(d)),
+            (Some(q), None, Some(d)) => path_line!([] queue(q) deadline(d)),
+            (None, Some(b), Some(d)) => path_line!([] budget(b) deadline(d)),
+            (Some(q), Some(b), Some(d)) => path_line!([] queue(q) budget(b) deadline(d)),
+        }
+    }
+
+    /// C6's kill switch: with no probe state every `path delivery` line is
+    /// master's, past its timestamp, to the byte, in each of the line's eight
+    /// forms (the gauges' fields, the budget's and the video channel's, each
+    /// there or not). Beside a train the budget's window carries
+    /// `train_held`, which follows `budget_held` and is the line's one change.
+    /// A sampler with a budget and no probe state reports none, and writes
+    /// master's line; one holding a probe state reports it from its first
+    /// window on, (0, 0) while no step was inside the span.
+    #[test]
+    fn with_no_train_the_sampler_and_budget_write_masters_lines() {
+        let mut forms = 0;
+        for queue in [true, false] {
+            for budget in [true, false] {
+                for deadline in [true, false] {
+                    let line = LineReport {
+                        queue: busy_line().queue.filter(|_| queue),
+                        budget: budget.then(budget_window),
+                        deadline: deadline.then(DeadlineLine::default),
+                        ..busy_line()
+                    };
+                    let master = body(logged(|| emit_master(sid(), &line)));
+                    let today = body(logged(|| emit(sid(), &line)));
+                    assert_eq!(
+                        today, master,
+                        "queue {queue}, budget {budget}, video {deadline}"
+                    );
+                    assert!(!today.contains("train_held"), "{today:?}");
+                    forms += 1;
+                    let Some(b) = line.budget else {
+                        continue;
+                    };
+                    let beside = LineReport {
+                        budget: Some(WindowReport {
+                            train_held: Some((3, 17)),
+                            ..b
+                        }),
+                        ..line.clone()
+                    };
+                    let held = "budget_held=(212, 300) ";
+                    let want = master.replacen(held, &format!("{held}train_held=(3, 17) "), 1);
+                    assert_ne!(want, master, "{master:?}");
+                    let got = body(logged(|| emit(sid(), &beside)));
+                    assert_eq!(got, want, "beside a train: queue {queue}, video {deadline}");
+                }
+            }
+        }
+        assert_eq!(forms, 8);
+        // The line a cell logs beside a train, and its twin with none.
+        let window = budget_window();
+        let beside = LineReport {
+            budget: Some(WindowReport {
+                train_held: Some((3, 17)),
+                ..window
+            }),
+            ..busy_line()
+        };
+        let twin = LineReport {
+            budget: Some(window),
+            ..busy_line()
+        };
+        println!("{}", logged(|| emit(sid(), &beside)).trim_end());
+        println!("{}", logged(|| emit(sid(), &twin)).trim_end());
+        // The sampler's own line, with its budget in shadow.
+        let t0 = Instant::now();
+        for hold in [false, true] {
+            let mut s = DeliverySampler::new(true).with_budget();
+            if hold {
+                s.hold_probe(Arc::new(ProbeState::default()));
+            }
+            for k in 0..=5_u64 {
+                let reading = Delivery {
+                    acked_bytes: k * 500_000,
+                    ..Delivery::default()
+                };
+                let _ = s.on_reading_with(at(t0, k * 2_000), reading, || None);
+            }
+            let line = s.take_line(at(t0, 10_000)).expect("the line");
+            let window = line.budget.expect("the budget's window");
+            assert_eq!(window.train_held, hold.then_some((0, 0)), "held: {hold}");
+            let out = body(logged(|| emit(sid(), &line)));
+            assert_eq!(out.contains("train_held=(0, 0)"), hold, "{out:?}");
+            if !hold {
+                assert_eq!(out, body(logged(|| emit_master(sid(), &line))));
+            }
+        }
+    }
+
+    /// 16 KiB written and acknowledged, and a SACK's delay on the gauges for
+    /// the next take.
+    async fn delivered(agent: &Association, stream: &Stream, total: &mut u64) {
+        let msg = Bytes::from(vec![0x11; 16 * 1024]);
+        stream.write(&msg).await.unwrap();
+        *total += msg.len() as u64;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while agent.delivery_clock().read().acked_bytes < *total
+            || agent.gauges().peek().ack_delay_min.is_none()
+        {
+            assert!(Instant::now() < deadline, "16 KiB not acknowledged in 10 s");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// C1: while the train's span is open the sampler starts no sample and
+    /// takes nothing. Inside it `observe` asks for neither the clock nor the
+    /// gauges, and the least the SACKs left stands. The sample in progress at
+    /// the span's open is dropped, not closed: the first reading after the
+    /// span takes a new base, and the sample after that is its own. A span
+    /// between two readings is dropped the same way, where a sampler with no
+    /// probe state closes the sample over it. On a shaped association, where
+    /// a take shows as the least's reset (the peek leaves it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_sampler_takes_nothing_while_the_span_is_open() {
+        let (a, b) = shaped(
+            8_000_000,
+            Duration::from_millis(10),
+            Duration::from_millis(200),
+        );
+        let (agent, viewer) = pair_opened(
+            Arc::new(a),
+            Arc::new(b),
+            0,
+            OpenPath::InitAck,
+            Arc::default(),
+        )
+        .await;
+        let stream = agent
+            .open_stream(1, PayloadProtocolIdentifier::Binary)
+            .await
+            .unwrap();
+        let clock = || Some(agent.delivery_clock());
+        let gauges = || Some(agent.gauges());
+        let least = || agent.gauges().peek().ack_delay_min;
+        let mut total = 0;
+        let t0 = Instant::now();
+        let probe = Arc::new(ProbeState::default());
+        let mut s = DeliverySampler::new(true);
+        s.hold_probe(Arc::clone(&probe));
+        // Before the train's first write the sampler is master's: its base
+        // takes.
+        delivered(&agent, &stream, &mut total).await;
+        assert_eq!(s.observe(t0, sid(), clock, gauges), None);
+        assert_eq!(least(), None, "the base's take");
+        // The train's first write, at 1 s, opens the span.
+        let first = on_train(at(t0, 1_000));
+        probe.set_span(first, None, None);
+        delivered(&agent, &stream, &mut total).await;
+        let left = least();
+        assert!(left.is_some(), "a SACK's delay to take");
+        for ms in [1_000, 2_500, 5_999] {
+            let read = s.observe(
+                at(t0, ms),
+                sid(),
+                || panic!("the clock, at {ms} ms inside the span"),
+                || panic!("the gauges, at {ms} ms inside the span"),
+            );
+            assert_eq!(read, None, "{ms} ms");
+        }
+        assert_eq!(least(), left, "0 takes inside the span");
+        // The span drained at 4 s: the first reading after it takes a new
+        // base, and closes no sample over the train.
+        let drained = on_train(at(t0, 4_000));
+        probe.set_span(first, Some(drained), Some(Reset::Restored));
+        assert_eq!(
+            s.observe(at(t0, 6_000), sid(), clock, gauges),
+            None,
+            "a new base"
+        );
+        assert_eq!(least(), None, "the base's take, after the span");
+        delivered(&agent, &stream, &mut total).await;
+        let after = s.observe(at(t0, 8_000), sid(), clock, gauges);
+        assert_eq!(
+            after.map(|x| x.ms),
+            Some(2_000),
+            "the sample from the new base"
+        );
+        // A span between two readings: the sample whose base came before it
+        // is dropped, where a sampler with no probe state closes it.
+        let short = Arc::new(ProbeState::default());
+        let mut s = DeliverySampler::new(true);
+        s.hold_probe(Arc::clone(&short));
+        let mut master = DeliverySampler::new(true);
+        assert_eq!(s.observe(at(t0, 10_000), sid(), clock, gauges), None);
+        assert_eq!(master.observe(at(t0, 10_000), sid(), clock, gauges), None);
+        let first = on_train(at(t0, 10_500));
+        let drained = first + Duration::from_millis(300);
+        short.set_span(first, Some(drained), Some(Reset::Restored));
+        delivered(&agent, &stream, &mut total).await;
+        let over = master.observe(at(t0, 12_000), sid(), clock, gauges);
+        assert_eq!(over.map(|x| x.ms), Some(2_000), "master's closes it");
+        let dropped = s.observe(at(t0, 12_000), sid(), clock, gauges);
+        assert_eq!(dropped, None, "dropped, and a new base");
+        let own = s.observe(at(t0, 14_000), sid(), clock, gauges);
+        assert_eq!(own.map(|x| x.ms), Some(2_000), "its own sample");
+        let _ = agent.close().await;
+        let _ = viewer.close().await;
+    }
+
+    /// C6: a verdict the in-flight budget reaches while the train's span is
+    /// open is counted in `train_held`, and nowhere else: not `held`, not
+    /// `still_admitted`, not B2's held share (`Over::held`), not
+    /// `held_lately`. Outside the span the reverse. The verdicts are the
+    /// rate law's, the same as with no train: only where they are counted
+    /// differs. Eight seconds at 30 fps of a megabyte in flight, which the
+    /// budget holds; the train's first write noted at 3 s, and its span
+    /// drained at 5 s.
+    #[test]
+    fn the_budgets_span_verdicts_are_counted_apart() {
+        let t0 = Instant::now();
+        let deep = |frame: u64| {
+            let g = Gauges {
+                max_payload: 1_200,
+                cwnd: 1_048_576,
+                ssthresh: 1_048_576,
+                rwnd: 131_072,
+                inflight_bytes: 1_000_000,
+                pending_bytes: 131_072,
+                ack_delay: Some(Duration::from_millis(60 + frame)),
+                ack_delay_min: Some(Duration::from_millis(60 + frame / 2)),
+                ..Gauges::default()
+            };
+            (frame * 250_000 / 30, g)
+        };
+        // Each window's report, and at the span's last frame and at the
+        // session's: `held_lately`, and B2's held share over the second
+        // before.
+        let run = |hold: bool| {
+            let probe = Arc::new(ProbeState::default());
+            let mut s = DeliverySampler::new(true).with_budget();
+            if hold {
+                s.hold_probe(Arc::clone(&probe));
+            }
+            let first = on_train(at(t0, 3_000));
+            let mut windows = Vec::new();
+            let mut read = Vec::new();
+            for frame in 0..240_u64 {
+                let now = at(t0, frame * 1_000 / 30);
+                if frame == 90 {
+                    probe.set_span(first, None, None);
+                }
+                if frame == 150 {
+                    let drained = on_train(at(t0, 5_000));
+                    probe.set_span(first, Some(drained), Some(Reset::Restored));
+                }
+                let (acked, g) = deep(frame);
+                s.on_frame_reading(now, acked, g, 2_000_000);
+                let shadow = s.budget_mut().expect("a budget");
+                if frame == 149 || frame == 239 {
+                    let b = shadow.budget();
+                    let from = now - Duration::from_millis(900);
+                    read.push((b.held_lately(), b.over(from, now, acked).held));
+                }
+                if frame % 30 == 29 {
+                    windows.push(shadow.take_window());
+                }
+            }
+            (windows, read)
+        };
+        let (with, with_read) = run(true);
+        let (twin, twin_read) = run(false);
+        assert_eq!(with.len(), 8);
+        for (w, (a, b)) in with.iter().zip(&twin).enumerate() {
+            let inside = (3..5).contains(&w);
+            let train = a.train_held.expect("beside a train");
+            assert_eq!(b.train_held, None, "window {w}: no train, no field");
+            assert_eq!(b.held.1, 30, "window {w}");
+            assert!(b.held.0 > 0, "window {w}: the budget held");
+            if inside {
+                assert_eq!((a.held, a.still_admitted), ((0, 0), 0), "window {w}");
+                assert_eq!(train, b.held, "window {w}: the same verdicts, the train's");
+            } else {
+                assert_eq!(train, (0, 0), "window {w}");
+                assert_eq!(a.held, b.held, "window {w}");
+                assert_eq!(a.still_admitted, b.still_admitted, "window {w}");
+            }
+        }
+        // At the span's last frame its holds are no hold of `held_lately`'s,
+        // nor of B2's share; after it, the budget's holds are again.
+        assert_eq!(twin_read, [(true, true), (true, true)]);
+        assert_eq!(with_read, [(false, false), (true, true)]);
+    }
+
+    /// C1's comment over the one take, as built, and the guard it names,
+    /// ahead of the clock's read in `observe`.
+    #[test]
+    fn the_one_take_comment_names_the_trains_span() {
+        let src = include_str!("media_delivery.rs").replace("\r\n", "\n");
+        let head = "    pub fn observe(\n";
+        let body = &src[src.find(head).expect("observe")..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        let guard = body
+            .find("if self.spanned(now) {")
+            .expect("the span's guard");
+        assert!(guard < body.find("clock()").expect("the clock's read"));
+        let comment: Vec<&str> = body
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("// "))
+            .collect();
+        let comment = comment.join(" ");
+        for want in [
+            "The sampler takes here only, where a sample starts and where it closes",
+            "The one other taker is the open-time train, and only while its span is open (C1):",
+            "then the sampler starts no sample and reads neither the clock nor the gauges",
+            "and no sample spans the train.",
+        ] {
+            assert!(comment.contains(want), "{want:?} is not in {comment:?}");
+        }
+        let old = ["the train takes", "only in its tests"].join(" ");
+        assert!(!src.contains(&old), "the comment before 4b-6 stands");
     }
 }
