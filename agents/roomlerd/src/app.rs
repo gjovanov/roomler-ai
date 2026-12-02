@@ -3405,15 +3405,11 @@ async fn re_enroll_cmd(
     enrollment_token: &str,
     org: Option<&str>,
 ) -> Result<()> {
-    if !config_path.exists() {
-        bail!(
-            "no existing config at {}; use `enroll` for first-time setup",
-            config_path.display()
-        );
-    }
-    // #3666 — a machine config is loaded, and its server sent a token, only
-    // when it was the machine's as found.
-    config::machine_config_as_found(config_path)?;
+    let no_config = format!(
+        "no existing config at {}; use `enroll` for first-time setup",
+        config_path.display()
+    );
+    anyhow::ensure!(config_path.exists(), no_config.clone());
     // FR-155 P3b — on a Mac, as root on root's file: the one-row lock before
     // the file is read and before the single-use token is spent, held to the
     // verb's end.
@@ -3424,7 +3420,11 @@ async fn re_enroll_cmd(
             .await
             .context("waiting for the one-row lock")??
     };
-    let existing = config::load(config_path).context("loading existing config")?;
+    // #3666 — at the machine-global location on Windows, only the config
+    // file judged as the machine's is loaded, read through one open.
+    let existing = config::load_existing_as_found(config_path)
+        .context("loading existing config")?
+        .context(no_config)?;
     let read = existing.clone();
     // rc.52 BLOCKER-6: preserve the EXISTING machine_id verbatim — do
     // NOT re-derive from `config_path`. `derive_machine_id` hashes the
@@ -3541,9 +3541,6 @@ async fn re_enroll_cmd(
 /// changes on its next start. Runtime org verbs over the LocalAPI land with
 /// the desktop org-management UI in a later phase.
 fn org_cmd(config_path: &PathBuf, action: OrgAction) -> Result<()> {
-    // #3666 — a machine config is loaded, and changed or its servers sent a
-    // token, only when it was the machine's as found.
-    config::machine_config_as_found(config_path)?;
     // FR-155 P3b — every verb but `ls` writes the file: on a Mac, as root on
     // root's file, it takes the one-row lock before it reads it and holds it
     // to its end. `ls` writes nothing, so it takes no lock.
@@ -3551,10 +3548,13 @@ fn org_cmd(config_path: &PathBuf, action: OrgAction) -> Result<()> {
         OrgAction::Ls => None,
         _ => Some(RootVerb::take(config_path, "org", euid_is_root())?),
     };
+    // #3666 — at the machine-global location on Windows, only the config
+    // file judged as the machine's is loaded, read through the same open
+    // file; with none there, the copy a start would restore it from.
     let loaded = if verb.is_some() {
-        config::load(config_path)
+        config::load_as_found(config_path)
     } else {
-        config::load_without_writing(config_path)
+        config::load_as_found_without_writing(config_path)
     };
     let mut cfg = loaded.with_context(|| {
         format!(
@@ -10026,5 +10026,149 @@ mod org_cmd_tests {
         assert_eq!(file.agent_id, "row-eph-a");
         assert_eq!(file.orgs.len(), 1);
         assert_eq!(file.orgs[0].agent_id, "aid-acme");
+    }
+}
+
+/// What `roomlerd re-enroll` and `roomlerd org` work on at the machine-global
+/// location: the config file they judged as the machine's, read through the
+/// same open file. Each case runs in a child process of this test binary, with
+/// a stand-in for the machine's `%ProgramData%` (`program_data_is`) and the
+/// swap hook (`between_check_and_use`), both process-wide. The machine tree's
+/// owners take an elevated token, which the parent asks for first: CI's
+/// whole-suite step on Windows runs elevated.
+#[cfg(all(test, windows))]
+mod machine_load_tests {
+    use super::*;
+    use roomler_node_core::machine_tree::MachineTree;
+    use roomler_node_core::machine_tree::test_support::{
+        between_check_and_use, elevated_or_skip, waiting_tree,
+    };
+
+    /// The folder a case's child makes its stand-ins in.
+    const ROOT: &str = "ROOMLERD_TEST_MACHINE_LOAD_ROOT";
+    /// What a case in a child process says once it has run.
+    const CHECKED: &str = "machine-load case: checked";
+
+    /// In the child: the machine tree under the stand-in `%ProgramData%`,
+    /// named before anything else names it. In the parent `None`, once the
+    /// case `name` has run in a child, which must say it ran: the parent asks
+    /// for an elevated token first, and gives the child a folder of its own.
+    fn in_child(name: &str) -> Option<MachineTree> {
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            roomler_node_core::appdirs::test_fixture::program_data_is(root.join("ProgramData"));
+            return Some(waiting_tree(&root));
+        }
+        if !elevated_or_skip(name) {
+            return None;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let module = module_path!();
+        let test = format!(
+            "{}::{name}",
+            module.split_once("::").map_or(module, |(_, rest)| rest)
+        );
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(ROOT, root.path())
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains(CHECKED), "the child ran the case: {said}");
+        None
+    }
+
+    /// The machine config of `tree`, naming `https://a.invalid`, with `orgs`,
+    /// saved as an elevated save leaves it.
+    fn saved(tree: &MachineTree, orgs: Vec<config::OrgEntry>) -> PathBuf {
+        let path = tree.config();
+        let mut cfg = config::test_fixture();
+        cfg.server_url = "https://a.invalid".into();
+        cfg.orgs = orgs;
+        config::save(&path, &cfg).unwrap();
+        path
+    }
+
+    /// What the swap hook does when it runs: the config at `path` is renamed,
+    /// and the same config naming `https://b.invalid` is written at its name.
+    fn renamed_and_written_again(path: &std::path::Path) {
+        let text = std::fs::read_to_string(path)
+            .unwrap()
+            .replace("https://a.invalid", "https://b.invalid");
+        let path = path.to_path_buf();
+        between_check_and_use(move || {
+            std::fs::rename(&path, path.with_extension("toml.old")).unwrap();
+            std::fs::write(&path, text).unwrap();
+        });
+    }
+
+    /// A1 — `roomlerd re-enroll` works on the machine config it judged, read
+    /// through the same open file, whatever the swap hook writes at its name.
+    /// Neither config's server resolves, so the command fails, naming the
+    /// server of the config it worked on.
+    #[test]
+    fn re_enroll_works_on_the_machine_config_it_judged() {
+        let Some(tree) = in_child("re_enroll_works_on_the_machine_config_it_judged") else {
+            return;
+        };
+        let path = saved(&tree, Vec::new());
+        renamed_and_written_again(&path);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = runtime
+            .block_on(re_enroll_cmd(&path, "not-a-token", None))
+            .expect_err("neither server resolves");
+        let said = format!("{err:#}");
+        assert!(
+            said.contains("a.invalid") && !said.contains("b.invalid"),
+            "{said}"
+        );
+        println!("{CHECKED}");
+    }
+
+    /// A2 — `roomlerd org disable` changes the machine config it judged, read
+    /// through the same open file, whatever the swap hook writes at its name:
+    /// the config it saves is that one, with the change.
+    #[test]
+    fn org_saves_the_machine_config_it_judged() {
+        let Some(tree) = in_child("org_saves_the_machine_config_it_judged") else {
+            return;
+        };
+        let acme = config::OrgEntry {
+            label: "acme".into(),
+            server_url: "https://acme.invalid".into(),
+            ws_url: None,
+            agent_token: "tok-acme".into(),
+            agent_id: "aid-acme".into(),
+            tenant_id: "tid-acme".into(),
+            enabled: true,
+            overlay_mode: config::OrgOverlayMode::Off,
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: None,
+        };
+        let path = saved(&tree, vec![acme]);
+        renamed_and_written_again(&path);
+        org_cmd(
+            &path,
+            OrgAction::Disable {
+                label: "acme".into(),
+            },
+        )
+        .unwrap();
+        let file = config::load(&path).unwrap();
+        assert_eq!(file.server_url, "https://a.invalid");
+        assert!(!file.orgs[0].enabled, "the change was made");
+        println!("{CHECKED}");
     }
 }
