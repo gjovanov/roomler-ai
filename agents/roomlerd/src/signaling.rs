@@ -3642,8 +3642,9 @@ async fn connect_once(
             Some(sid) = carrier_ready_rx.recv() => {
                 let _stage = watchdog::enter(ctx.pump, "carrier_ready");
                 // FR-102 P9d — the carrier observation for a LIVE session just
-                // landed (`session_carrier::observe` set the OnceLock and
-                // signalled). Send ONE `rc:session.stats` for it NOW, by the
+                // landed (`session_carrier::observe` recorded it and
+                // signalled; FR-148 AC33: or the viewer's report reconciled
+                // it). Send ONE `rc:session.stats` for it NOW, by the
                 // SAME road the 30 s tick uses: this loop's `peers` to find
                 // the peer, and the peer's OWN sender (the FR-43 seam) to
                 // carry the sample — this loop's `outbound_tx`, which the arm
@@ -10525,6 +10526,53 @@ mod tests {
             second.is_err(),
             "exactly one sample, nothing else: {second:?}"
         );
+    }
+
+    /// FR-148 AC33 — the sample carries the reconciled code. A session
+    /// recorded `direct` on a peer-reflexive remote carries `direct` until
+    /// the viewer reports its relay, and `turn` from then on, through the
+    /// helper both the 30 s tick and the early send call.
+    #[tokio::test]
+    async fn session_stats_carry_the_reconciled_code() {
+        use crate::session_carrier::{CandidateKind, PairView, RemoteRelay, SessionCarrier};
+        let sid = bson::oid::ObjectId::new();
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(8);
+        let peer = peer_with_sender(sid, tx).await;
+        let pair = PairView {
+            local_kind: CandidateKind::Host,
+            remote_kind: CandidateKind::Prflx,
+            local_addr: "192.168.1.9".into(),
+            remote_addr: "203.0.113.7".into(),
+            remote_relay: RemoteRelay::NotShown,
+        };
+        peer.carrier_for_test().record(
+            SessionCarrier::Direct,
+            Some(&pair),
+            false,
+            std::time::Instant::now(),
+        );
+        let before = send_one_session_stats(sid, &peer, "ac33-test").await;
+        let first = rx.try_recv();
+        let changed = peer
+            .carrier_for_test()
+            .note(sid, Some(crate::media_deadline::ViewerRelay::Tls));
+        let after = send_one_session_stats(sid, &peer, "ac33-test").await;
+        let second = rx.try_recv();
+        // A WebRTC peer frees nothing on drop: close it before any assertion
+        // can panic.
+        peer.close().await;
+
+        assert!(
+            before && after,
+            "both samples are queued on the peer's sender"
+        );
+        assert!(changed, "the viewer's report reconciled the record");
+        let code = |m: Result<ClientMsg, mpsc::error::TryRecvError>| match m {
+            Ok(ClientMsg::SessionStats { carrier, .. }) => carrier,
+            other => panic!("not a session stats sample: {other:?}"),
+        };
+        assert_eq!(code(first).as_deref(), Some("direct"), "the record");
+        assert_eq!(code(second).as_deref(), Some("turn"), "reconciled");
     }
 
     /// FR-102 P9d — `try_send`, never an await: a sender whose queue is full

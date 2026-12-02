@@ -1368,6 +1368,43 @@ export function resolutionCapAnnotation(
   }
 }
 
+/** FR-148 AC33 — the toolbar's relay or direct word: the session's carrier as
+ *  the agent records it, reconciled with this viewer's own leg (`rc:carrier`).
+ *
+ *  `carrier` is `undefined` until an `rc:carrier` arrives. An agent older than
+ *  AC33 never sends one, and the word is then today's, byte for byte: read
+ *  from `rc:video-info`'s `transport`, the agent's constrained flag. Once one
+ *  arrives it wins. `null` (the record is pending), `unknown` and a code this
+ *  page does not know give no word. A relay keeps FR-33 P3's reason when the
+ *  flag names it (`lan-captured`).
+ *
+ *  Pure so it unit-tests: `vi` = the last `rc:video-info`. */
+export function pathWord(
+  carrier: string | null | undefined,
+  vi: RcVideoInfo | null | undefined,
+): string {
+  const relay =
+    vi?.transport === 'relay' && vi.transport_reason === 'lan-captured'
+      ? " · relay · VPN captures the host's LAN"
+      : ' · relay'
+  if (carrier === undefined) {
+    return vi?.transport === 'relay' ? relay : vi?.transport === 'direct' ? ' · direct' : ''
+  }
+  switch (carrier) {
+    case 'direct':
+    case 'overlay_direct':
+      return ' · direct'
+    case 'turn':
+    case 'turn_local':
+    case 'overlay_turn':
+    case 'derp':
+    case 'org_relay':
+      return relay
+    default:
+      return ''
+  }
+}
+
 /** FR-70 P1 — the Resolution setting's explanation when the operator's
  *  choice is overridden by the agent: what is capping, why, and what lifts
  *  it. `''` when nothing is overridden (or the agent is older than P1). */
@@ -1616,6 +1653,11 @@ export type RcControlInbound =
   | { kind: 'clock_echo'; t0: number; agentUs: number }
   | { kind: 'desktop_changed'; name: string }
   | { kind: 'video_info'; info: RcVideoInfo }
+  /** FR-148 AC33 — the session's carrier as the agent records it, reconciled
+   *  with this viewer's own leg: one of the carrier record's codes, or `null`
+   *  while the record is pending. Any string is kept; {@link pathWord} reads
+   *  only the codes it knows. */
+  | { kind: 'carrier'; carrier: string | null }
   | { kind: 'media_plan'; plan: RcMediaPlan }
   | { kind: 'media_unavailable'; reason: RcMediaUnavailable }
   /** FR-97 P3c-1 — the session's audio track carries no sound, and why. */
@@ -1908,6 +1950,11 @@ export function parseControlInbound(data: unknown): RcControlInbound {
   // says peer to peer. No reason, no message.
   if (obj.t === 'rc:ended' && typeof obj.reason === 'string' && obj.reason.length > 0) {
     return { kind: 'ended', reason: obj.reason, limit: typeof obj.limit === 'string' ? obj.limit : null }
+  }
+  // FR-148 AC33 — `{"t":"rc:carrier","carrier":"<code>"}`, or `null` while the
+  // agent's record is pending. A carrier of any other type is no message.
+  if (obj.t === 'rc:carrier' && (obj.carrier === null || typeof obj.carrier === 'string')) {
+    return { kind: 'carrier', carrier: obj.carrier }
   }
   return null
 }
@@ -6013,6 +6060,11 @@ export function useRemoteControl(
    *  don't send it yet → badge falls back to a selection-derived
    *  label). The stats badge reads this for an honest readout. */
   const videoInfo = ref<RcVideoInfo | null>(null)
+  /** FR-148 AC33 — the session's carrier from the agent's `rc:carrier`:
+   *  `undefined` until one arrives (an older agent never sends it), `null`
+   *  while the agent's record is pending. The toolbar's word reads it through
+   *  {@link pathWord}. */
+  const sessionCarrier = ref<string | null | undefined>(undefined)
   /** FR-80 — set when the agent tells us it cannot capture; cleared on every
    *  new connect so a fixed host stops showing yesterday's reason. */
   const mediaUnavailable = ref<RcMediaUnavailable | null>(null)
@@ -10253,6 +10305,8 @@ export function useRemoteControl(
     displayMatchState.value = null
     currentDesktop.value = 'Default'
     videoInfo.value = null
+    // FR-148 AC33 — the next session's agent says its own carrier, or never.
+    sessionCarrier.value = undefined
     // FR-80 — a host whose permission was restored must not keep showing
     // yesterday's reason, and the pill must not carry the last session's
     // codec into one that has not named its own yet.
@@ -11450,6 +11504,10 @@ export function useRemoteControl(
         // honest stats badge (replaces the hardcoded "VP9 4:4:4 SW").
         videoInfo.value = parsed.info
         console.info('[rc] video-info', parsed.info)
+      } else if (parsed?.kind === 'carrier') {
+        // FR-148 AC33 — the agent's record of this session's carrier, at the
+        // channel's open, after the record and at each change.
+        sessionCarrier.value = parsed.carrier
       } else if (parsed?.kind === 'media_plan') {
         onMediaPlan(parsed.plan)
       } else if (parsed?.kind === 'media_unavailable') {
@@ -14499,6 +14557,8 @@ export function useRemoteControl(
      *  Null on the legacy track / libvpx paths (no message); the
      *  badge falls back to a selection-derived label then. */
     videoInfo,
+    /** FR-148 AC33 — the agent's `rc:carrier`, which {@link pathWord} reads. */
+    sessionCarrier,
     mediaUnavailable,
     mediaPlan,
     mediaStop,
