@@ -203,12 +203,12 @@ the WG public key, so a PoP learns no new identifier and logs no agent id.
 
 | Part | Where | What it does |
 |---|---|---|
-| The push | `POST /stats/floors`, under the prefix nginx already proxies (`floors_push`, `crates/derp-relay/src/main.rs:996`) | the API's live floors as one EdDSA JWT signed with the ticket key (audience `derp-floors`), with the set's `ttl`, three polls. `204` when merged, `401` when it does not verify, `400` when the body is not text. A refused set changes nothing |
+| The push | `POST /stats/floors`, under the prefix nginx already proxies (`floors_push`, `crates/derp-relay/src/main.rs:1000`) | the API's live floors as one EdDSA JWT signed with the ticket key (audience `derp-floors`), with the set's `ttl`, three polls. `204` when merged, `401` when it does not verify, `400` when the body is not text. A refused set changes nothing |
 | The merge | `Floors::merge` (`crates/derp-relay/src/main.rs:367`) | entry by entry, by the higher generation and the later `until`, so an older, repeated or partial set lowers no floor and ends none sooner. A floor holds while `now <= until` on the PoP's clock; the API sets `until` past every ticket below the floor |
-| The refusal | the upgrade (`crates/derp-relay/src/main.rs:1243-1253`) and the registration (`admit`, `:509`) | a ticket below its key's floor, or one without `gen` for a key with a floor, is answered `401` at the upgrade, as a ticket that does not verify is, and refused at the registration, under the key's registry entry. A refusal writes nothing, and the registration in place stays and keeps relaying |
+| The refusal | the upgrade (`crates/derp-relay/src/main.rs:1247-1257`) and the registration (`admit`, `:509`) | a ticket below its key's floor, or one without `gen` for a key with a floor, is answered `401` at the upgrade, as a ticket that does not verify is, and refused at the registration, under the key's registry entry. A refusal writes nothing, and the registration in place stays and keeps relaying |
 | The end | `end_below` (`crates/derp-relay/src/main.rs:537`) | a set that raises a floor ends each live connection below it, through the socket's own close |
 | The higher generation | `admit` (`crates/derp-relay/src/main.rs:509`) | while a set is live (one arrived within its `ttl`), a registration below the generation of the one in place for its key is refused. An equal or a higher one replaces it. With no live set, a re-registration is last-writer-wins, as before P1e |
-| A restart | `DERP_FLOORS_FILE` (`crates/derp-relay/src/main.rs:955-965`): `/var/lib/derp-relay/floors.json` in the container, `/opt/relay-pop/state/floors.json` on the host | every change is written to `floors.json.tmp` and renamed over the file, which the start reads, so a PoP holds its floors before the API's first push |
+| A restart | `DERP_FLOORS_FILE` (`crates/derp-relay/src/main.rs:959-969`): `/var/lib/derp-relay/floors.json` in the container, `/opt/relay-pop/state/floors.json` on the host | every change is written to `floors.json.tmp` and renamed over the file, which the start reads, so a PoP holds its floors before the API's first push |
 
 A PoP that hears no API keeps admitting every ticket at or above its key's floor,
 and every ticket for a key with none. With the switch off the API pushes no set,
@@ -271,8 +271,8 @@ looked for here ([every drop on the relay path](../../docs/overlay-communication
 so a line here matches the nodes' lines and the central relay's. A total counts
 every drop of its cause since the process started, logged or not; a line
 between two others says how many fell between. The two forward drops are
-counted and paced in `ForwardDrops` (`crates/derp-relay/src/main.rs:1417`,
-pacing `drop_log_due`, `:1464`); each cause keeps the last line's time for at
+counted and paced in `ForwardDrops` (`crates/derp-relay/src/main.rs:1504`,
+pacing `drop_log_due`, `:1551`); each cause keeps the last line's time for at
 most 4,096 network and destination pairs, and a pair past that waits for a
 sweep, at most one a window. A frame shorter than 32 bytes or longer than
 2,048 is still dropped without a count.
