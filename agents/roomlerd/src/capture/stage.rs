@@ -1390,6 +1390,9 @@ impl Run {
         }
         self.facts = Facts::of(&*fresh);
         self.publish_facts();
+        // Once the new facts are written: the pump sends `rc:video-info`
+        // again, with the new capture's arm (#3918).
+        self.shared.reopens.fetch_add(1, Ordering::AcqRel);
         Some(fresh)
     }
 }
