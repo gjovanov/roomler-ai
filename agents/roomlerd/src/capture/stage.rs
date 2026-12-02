@@ -847,6 +847,7 @@ pub fn start(
         return (capturer, None);
     };
     let facts = Facts::of(&*capturer);
+    let rung = capturer.rung();
     let shared = Arc::new(Shared {
         slot: LatestSlot::new(),
         stop: CancellationToken::new(),
@@ -883,6 +884,7 @@ pub fn start(
                     fps_asked: false,
                     cap: None,
                     facts,
+                    rung,
                     releases: 0,
                     released_at: None,
                     label,
@@ -941,6 +943,9 @@ struct Run {
     cap: Option<Option<(u32, u32)>>,
     /// The capture's facts as the stage read them last; the pump reads a copy.
     facts: Facts,
+    /// The capture's rung on §6.9's ladder as the stage read it last: its
+    /// backend, or the arm inside it (the SYSTEM-context capture's DXGI or GDI).
+    rung: &'static str,
     /// The gate's releases the stage has seen.
     releases: u32,
     /// When the gate last opened, until the capture says what it sees now.
@@ -960,6 +965,13 @@ impl Run {
             0 => self.fps,
             paced => paced.min(self.fps),
         }
+    }
+
+    /// One ladder step and one rung (§6.9, #3272), and the rung moves on.
+    fn step(&mut self, to: &'static str, why: &str) {
+        let from = std::mem::replace(&mut self.rung, to);
+        self.shared.rungs.fetch_add(1, Ordering::Relaxed);
+        (self.ladder)(from, to, why);
     }
 
     /// The capture says the screen is as it was: a frame withheld when the
@@ -1046,6 +1058,18 @@ impl Run {
             let took = asked.elapsed();
             self.facts.moved(&*capturer);
             self.publish_facts();
+            // A capture that moved to another arm inside itself, as the
+            // SYSTEM-context capture falls from DXGI to GDI and climbs back.
+            let rung = capturer.rung();
+            if rung != self.rung {
+                tracing::info!(
+                    session = self.label.as_str(),
+                    from = self.rung,
+                    to = rung,
+                    "FR-135 R4b: the capture moved to another arm in place"
+                );
+                self.step(rung, "in place");
+            }
             counts.asks += 1;
             counts.ask_us += took.as_micros() as u64;
             let no_frame_for = (!first_frame).then(|| opened_at.elapsed());
@@ -1161,7 +1185,7 @@ impl Run {
         why: &str,
         backoff: Option<&mut ReopenBackoff>,
     ) -> Option<Box<dyn ScreenCapture>> {
-        let from = old.backend();
+        let from = self.rung;
         drop(old);
         let stop = self.shared.stop.clone();
         if let Some(backoff) = backoff {
@@ -1199,8 +1223,7 @@ impl Run {
                 detail = reason.detail.as_str(),
                 "FR-135 R4b: the reopen found no capture — the stage stops"
             );
-            self.shared.rungs.fetch_add(1, Ordering::Relaxed);
-            (self.ladder)(from, "none", &reason.detail);
+            self.step("none", &reason.detail);
             *lock(&self.shared.stopped) = Some(StopWhy::Unavailable(reason));
             return None;
         }
@@ -1212,7 +1235,7 @@ impl Run {
         if let Some(cap) = self.cap {
             fresh.set_output_cap(cap);
         }
-        let to = fresh.backend();
+        let to = fresh.rung();
         tracing::info!(
             session = self.label.as_str(),
             from,
@@ -1221,8 +1244,7 @@ impl Run {
             "FR-135 R4b: the stage reopened the capture"
         );
         if to != from {
-            self.shared.rungs.fetch_add(1, Ordering::Relaxed);
-            (self.ladder)(from, to, why);
+            self.step(to, why);
         }
         self.facts = Facts::of(&*fresh);
         self.publish_facts();

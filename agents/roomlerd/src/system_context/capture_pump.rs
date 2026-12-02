@@ -373,7 +373,10 @@ impl ScreenCapture for SystemContextCapture {
             })
             .map_err(|_| anyhow!("system-context capture worker thread is gone"))?;
         match rx.await {
-            Ok((reply, _arm)) => reply,
+            Ok((reply, arm)) => {
+                self.rung = arm;
+                reply
+            }
             Err(_) => Err(anyhow!(
                 "system-context capture worker dropped reply oneshot"
             )),
@@ -393,6 +396,13 @@ impl ScreenCapture for SystemContextCapture {
 
     fn backend(&self) -> &'static str {
         "system-context"
+    }
+
+    /// FR-135 R4b (§6.9) — the arm the worker answered on last: `dxgi-direct`
+    /// (or its fp16 and GPU forms), `dxgi-scrap`, or `gdi`. A fall from DXGI
+    /// to GDI inside the worker and the climb back move it; `backend` stays.
+    fn rung(&self) -> &'static str {
+        self.rung
     }
 
     /// FR-119 P2b-3 — the primary display's, read once at the open, on the
