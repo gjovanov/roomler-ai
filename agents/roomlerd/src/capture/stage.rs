@@ -322,6 +322,17 @@ impl<T> LatestSlot<T> {
         renewed
     }
 
+    /// The value, if it is withheld: the writer lets go of it, freed on its
+    /// side. A value not withheld stays for the reader.
+    pub fn drain_withheld(&self) -> Option<T> {
+        let mut kept = lock(&self.value);
+        if !kept.withheld {
+            return None;
+        }
+        kept.withheld = false;
+        kept.value.take()
+    }
+
     /// The value, withheld or not: the writer's last word, so it is freed on
     /// the writer's side.
     pub fn drain(&self) -> Option<T> {
@@ -1328,6 +1339,10 @@ impl Run {
         // info meanwhile never names the arm the pipeline just cleared.
         self.facts.arm = None;
         self.publish_facts();
+        // A frame withheld at the gate is handed over on its capture's word
+        // that the screen is as it was: the new capture cannot give it.
+        self.released_at = None;
+        drop(self.shared.slot.drain_withheld());
         drop(old);
         let stop = self.shared.stop.clone();
         if let Some(backoff) = backoff {
