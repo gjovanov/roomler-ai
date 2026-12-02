@@ -283,7 +283,7 @@ its `.prev` before it writes it as the config, both the way every write of the c
 changes anything, so a `.prev` the person may not write, one another account owns among them, is replaced. Where the
 name still cannot be replaced (a folder there, a file locked by a flag, a full disk), what is there may be an older
 `.prev` that holds the enrollments this conversion takes out, and a load of the config restores it
-(`crates/agent-core/src/config.rs:3772-3819`). So `convert` stops with exit 1, after the plist went and before the
+(`crates/agent-core/src/config.rs:3777-3824`). So `convert` stops with exit 1, after the plist went and before the
 config, and the undo puts both files back (C in "Order, failure and undo"). Before #4184 a `.prev` that could not be
 written was a note on stderr, and the conversion went on.
 
@@ -333,7 +333,7 @@ result holds no enrollment root's file holds.
 **The supervisor's enrolled worker** (`run --supervised` without `--unenrolled`: a two-row Mac with
 `macos_supervise_gui_worker` on, or one row turned off by hand) never restores a config that is there and does not
 load (`config_at_start::load`, `agents/roomlerd/src/app/config_at_start.rs:121`, through
-`config::load_without_restore`, `crates/agent-core/src/config.rs:5485`), as it never restored a missing one
+`config::load_without_restore`, `crates/agent-core/src/config.rs:5641`), as it never restored a missing one
 (#4157). It ends with 78 and the line `the config at <path> does not load (<why>), and this worker does not restore
 its last good copy: …` (`ConfigDoesNotLoad`, `agents/roomlerd/src/daemon_error.rs:113`), both files as they
 were. The supervisor records no crash for it, and its give-up after exit 78 names both ends (`gave_up_reason`,
@@ -428,9 +428,9 @@ verb's own name (`"read": {…}`). It is parsed with unknown fields refused.
   group or others can write, and the package sets 644 (`postinstall:360-361`). It writes the config with its
   recorded owner bits, 0600 when none was recorded: the file holds a token and a key.
 - **Root's side.** Config bytes go through `config::parse_text(raw, origin)`, split out of `try_load`
-  (`crates/agent-core/src/config.rs:4321-4337`): the same rules, no path, unknown keys noted from the text
-  (`note_unknown_keys` reads by path, `:4741-4745`), and no `.prev` repair, which belongs to the person's own agent
-  (`:3772-3819`). A config that does not parse stops Read, as before (`find_people`, `one_row.rs:2066`). Root never parses the
+  (`crates/agent-core/src/config.rs:4326-4342`): the same rules, no path, unknown keys noted from the text
+  (`note_unknown_keys` reads by path, `:4746-4749`), and no `.prev` repair, which belongs to the person's own agent
+  (`:3777-3824`). A config that does not parse stops Read, as before (`find_people`, `one_row.rs:2066`). Root never parses the
   plist's bytes.
 - **Failure.** A non-zero exit, a death by signal, a reply that does not parse, exceeds its bound or carries another
   identity or version, or the deadline: at Read the command stops with nothing changed; during the conversion it is
@@ -819,7 +819,7 @@ recommends below; D8 stays open, with no recommendation. P1's root side (#4050) 
 - The running two-row worker saving the person's config during the conversion, as today.
 - Repairing a `~/Library/LaunchAgents` that an earlier package made (#3763).
 - The person's `config.toml.prev` after a conversion held the enrollment that moved to root, and a load of the
-  person's config (`config.rs:3772-3819`) could bring it back. #4184 fixed that for every conversion from its release
+  person's config (`config.rs:3777-3824`) could bring it back. #4184 fixed that for every conversion from its release
   on: `convert` keeps the new config as its `.prev` too ("Refusals at convert"). #4379 fixed what #4184 left, each
   named there: on a Mac converted before it, the root daemon's sweep has each person's own process replace a `.prev`
   that holds an enrollment root's file holds, console or not, beside a config that is missing too ("A `.prev` an
