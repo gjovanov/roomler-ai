@@ -1312,10 +1312,34 @@ async fn handle_socket(
     generation: Option<u32>,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
+    // #4600 — the socket's receive deadline, armed at its upgrade. The
+    // registration frame is awaited under it, and the read loop ends a node
+    // that has delivered no frame for `rx_deadline`.
+    let (ping_every, rx_deadline) = state.keepalive();
+    let silence = tokio::time::sleep(rx_deadline);
+    tokio::pin!(silence);
 
     // First frame MUST be the 32-byte registration pubkey and MUST equal the
     // ticket's `pk` — a node can only register the key its ticket names.
-    let self_pubkey: DerpPubKey = match ws_rx.next().await {
+    // #4600 — a frame that has arrived comes first, however late the wait
+    // reads it; the deadline last. A socket with no frame by then is a lost
+    // link, dropped with nothing written to it.
+    let first = tokio::select! {
+        biased;
+        first = ws_rx.next() => first,
+        () = silence.as_mut() => {
+            info!(
+                %network, silent_s = rx_deadline.as_secs(),
+                "derp-relay: no registration frame within the receive deadline; ending the socket as a lost link"
+            );
+            return;
+        }
+    };
+    // The registration frame is a frame: the deadline runs from it.
+    silence
+        .as_mut()
+        .reset(tokio::time::Instant::now() + rx_deadline);
+    let self_pubkey: DerpPubKey = match first {
         Some(Ok(Message::Binary(b))) if b.len() == 32 => {
             let mut k = [0u8; 32];
             k.copy_from_slice(&b[..]);
@@ -1356,9 +1380,24 @@ async fn handle_socket(
     }
     info!(%network, "derp-relay: node registered");
 
+    // #4600 — the write task also pings the node every `ping_every`, the first
+    // one period in, so a node that reads answers with a Pong: a frame. A
+    // write that fails ends the task, and with it the read loop. This task
+    // owns the sink, so a write stuck on a node that stopped reading holds
+    // it alone, and the read loop's deadline never waits on it.
     let mut write = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            if ws_tx.send(Message::Binary(frame.into())).await.is_err() {
+        let mut ping =
+            tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let message = tokio::select! {
+                frame = out_rx.recv() => match frame {
+                    Some(frame) => Message::Binary(frame.into()),
+                    None => break,
+                },
+                _ = ping.tick() => Message::Ping(Vec::new().into()),
+            };
+            if ws_tx.send(message).await.is_err() {
                 break;
             }
         }
@@ -1367,25 +1406,47 @@ async fn handle_socket(
 
     loop {
         tokio::select! {
-            msg = ws_rx.next() => match msg {
-                Some(Ok(Message::Binary(frame))) => {
-                    forward_frame(
-                        &state.registry,
-                        &state.network_bytes,
-                        &state.allowance,
-                        &state.drops,
-                        &network,
-                        &self_pubkey,
-                        &frame[..],
-                    );
-                }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                Some(Ok(_)) => {} // text/ping/pong — axum auto-pongs
-            },
+            // #4600 — the ends first, each heard at once: the write task's,
+            // then a floor's. Then the frames; the receive deadline last, as
+            // a frame that has arrived proves the node however late the loop
+            // reads it.
+            biased;
             _ = &mut write => break,
             // FR-155 P1e — a floor above this connection's generation arrived.
             _ = end.notified() => {
                 info!(%network, "derp-relay: a registration below its key's generation floor ends");
+                break;
+            }
+            msg = ws_rx.next() => {
+                // #4600 — every frame resets the deadline before it is
+                // matched: data, the node's own Ping, its Pong to the
+                // relay's, text, a Close.
+                silence
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + rx_deadline);
+                match msg {
+                    Some(Ok(Message::Binary(frame))) => {
+                        forward_frame(
+                            &state.registry,
+                            &state.network_bytes,
+                            &state.allowance,
+                            &state.drops,
+                            &network,
+                            &self_pubkey,
+                            &frame[..],
+                        );
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {} // text/ping/pong — axum auto-pongs
+                }
+            }
+            // #4600 — no frame within the deadline: a lost link. The teardown
+            // below lets its registration go, as after a read that failed.
+            () = silence.as_mut() => {
+                info!(
+                    %network, silent_s = rx_deadline.as_secs(),
+                    "derp-relay: the node delivered no frame within its receive deadline; ending its socket as a lost link"
+                );
                 break;
             }
         }
@@ -3374,6 +3435,11 @@ mod tests {
         assert!(
             holds_by(tokio::time::Instant::now() + SLACK, || refused() > 0).await,
             "the node's queue never filled ({sent} frames sent): its write was never stuck"
+        );
+        assert!(
+            registered(&state, quiet),
+            "the node was ended {:?} after it went silent, before its write was stuck",
+            silent_at.elapsed()
         );
         // The peer goes on sending to the node's key, every 250 ms, which
         // keeps the peer's own socket live too.
