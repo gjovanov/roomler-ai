@@ -541,6 +541,13 @@ impl std::fmt::Display for StageStopped {
 
 impl std::error::Error for StageStopped {}
 
+/// A rung's family (§6.9): the DXGI-direct arm's name moves to `-fp16` when
+/// HDR or ACM is turned on, and back, a pixel-format change in place that is
+/// no rung (#4782's second review, A7).
+fn rung_family(rung: &str) -> &str {
+    rung.strip_suffix("-fp16").unwrap_or(rung)
+}
+
 /// What a pump tells its viewers when its staged capture stopped: the stage's
 /// reason, or the error's own words.
 pub fn stopped_reason(e: &anyhow::Error) -> CaptureUnavailable {
@@ -1163,15 +1170,27 @@ impl Run {
             self.publish_facts();
             // A capture that moved to another arm inside itself, as the
             // SYSTEM-context capture falls from DXGI to GDI and climbs back.
+            // A pixel-format change in place (HDR or ACM turned on or off) is
+            // a line of its own and no rung.
             let rung = capturer.rung();
             if rung != self.rung {
-                tracing::info!(
-                    session = self.label.as_str(),
-                    from = self.rung,
-                    to = rung,
-                    "FR-135 R4b: the capture moved to another arm in place"
-                );
-                self.step(rung, "in place");
+                if rung_family(rung) == rung_family(self.rung) {
+                    tracing::info!(
+                        session = self.label.as_str(),
+                        from = self.rung,
+                        to = rung,
+                        "FR-135 R4b: the capture's pixel format changed in place"
+                    );
+                    self.rung = rung;
+                } else {
+                    tracing::info!(
+                        session = self.label.as_str(),
+                        from = self.rung,
+                        to = rung,
+                        "FR-135 R4b: the capture moved to another arm in place"
+                    );
+                    self.step(rung, "in place");
+                }
             }
             counts.asks += 1;
             counts.ask_us += took.as_micros() as u64;
@@ -1360,8 +1379,11 @@ impl Run {
             why,
             "FR-135 R4b: the stage reopened the capture"
         );
-        if to != from {
+        // The line above names both forms of a pixel-format change.
+        if rung_family(to) != rung_family(from) {
             self.step(to, why);
+        } else {
+            self.rung = to;
         }
         self.facts = Facts::of(&*fresh);
         self.publish_facts();
