@@ -662,6 +662,18 @@ pub trait ScreenCapture: Send {
         "unknown"
     }
 
+    /// FR-135 R4b (§6.9) — this capture's rung on the capture ladder: its
+    /// backend, or, for a capture that falls back inside itself, the arm it
+    /// captures on now. The SYSTEM-context capture falls from DXGI to GDI and
+    /// climbs back in its own worker while its `backend` stays
+    /// `system-context`, so it names the arm here. The capture stage reads it
+    /// after every ask and at a reopen, and a change is one ladder step.
+    /// `backend` stays what it is: the rate class, the heartbeat and the plan's
+    /// encoder line read it.
+    fn rung(&self) -> &'static str {
+        self.backend()
+    }
+
     /// FR-119 P2b-3 — the captured display's refresh rate in Hz, read once at
     /// the open (`capture::refresh`). A screen cannot produce frames faster
     /// than it refreshes, so the grant refuses a rate above it. `None` from a

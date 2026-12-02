@@ -79,11 +79,8 @@ pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths) -> bool {
 }
 
 /// [`dc_capture_wait`] for a session that is `held` back, or is not: the switch
-/// first, then the hold. (FR-135 R4b's stage stands on its answer.)
-pub(super) fn dc_capture_wait_on(
-    paths: &crate::media_paths::MediaPaths,
-    held: Option<&'static str>,
-) -> bool {
+/// first, then the hold.
+fn dc_capture_wait_on(paths: &crate::media_paths::MediaPaths, held: Option<&'static str>) -> bool {
     let asked = paths.is_new(crate::media_paths::MediaPath::CaptureWait);
     if asked && let Some(why) = held {
         tracing::info!(

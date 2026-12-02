@@ -23,7 +23,8 @@
 //!    Bound, it reads the display's refresh rate, once (FR-119 P2b-3).
 //! 4. Builds a [`DxgiDupBackend`] against the primary monitor.
 //! 5. Loops on capture commands from the async side (via
-//!    `oneshot::Sender<CaptureReply>`) until the channel is dropped.
+//!    `oneshot::Sender<Answer>`) until the channel is dropped. Each answer,
+//!    and the ready ack, names the arm that gave it (FR-135 R4b).
 //!
 //! ## BackendBail routing (matches RustDesk's
 //! `video_service.rs:851-856` trip-wire convention):
@@ -206,11 +207,17 @@ enum ActiveBackend {
 
 type CaptureReply = Result<Option<Frame>>;
 
+/// What the worker sends back for one request: the capture's reply, and
+/// (FR-135 R4b) the name of the arm it captured on ([`backend_name`]), read
+/// after the call, so a fall from DXGI to GDI inside the worker, or a climb
+/// back, reaches the capture stage's ladder (§6.9).
+type Answer = (CaptureReply, &'static str);
+
 /// One capture request. Phase B — carries the pump's current effective
 /// encode box per request (race-free vs a shared cell) so a GPU-capable
 /// backend can scale BEFORE the CPU readback; `None` = deliver native.
 struct CaptureCmd {
-    reply: oneshot::Sender<CaptureReply>,
+    reply: oneshot::Sender<Answer>,
     #[cfg_attr(not(feature = "scrap-capture"), allow(dead_code))]
     output_cap: Option<(u32, u32)>,
     /// #3272 — `None`: the pump did not ask for a pace, so this capture does
@@ -294,12 +301,15 @@ pub struct SystemContextCapture {
     /// FR-119 P2b-3 — the display's refresh rate, read by the worker at the
     /// open and carried back in its ready ack.
     refresh_hz: Option<u16>,
+    /// FR-135 R4b — the arm the worker captures on, from its ready ack and
+    /// then from each answer: [`ScreenCapture::rung`].
+    rung: &'static str,
 }
 
 /// What the worker acks once, when its backend is up or has failed to come
-/// up: the captured width and height, and (FR-119 P2b-3) the display's
-/// refresh rate.
-type WorkerReady = Result<(u32, u32, Option<u16>)>;
+/// up: the captured width and height, (FR-119 P2b-3) the display's refresh
+/// rate, and (FR-135 R4b) the arm it came up on.
+type WorkerReady = Result<(u32, u32, Option<u16>, &'static str)>;
 
 impl SystemContextCapture {
     /// Spawn the worker thread + initialise DXGI (or GDI fallback).
@@ -320,7 +330,7 @@ impl SystemContextCapture {
             })
             .map_err(|e| anyhow!("spawning system-context capture thread: {e}"))?;
 
-        let (width, height, refresh_hz) = ready_rx
+        let (width, height, refresh_hz, rung) = ready_rx
             .recv()
             .map_err(|_| anyhow!("system-context capture worker never acked"))??;
 
@@ -333,6 +343,7 @@ impl SystemContextCapture {
             paced,
             target_fps,
             refresh_hz,
+            rung,
         })
     }
 
@@ -353,7 +364,7 @@ impl SystemContextCapture {
 #[async_trait::async_trait]
 impl ScreenCapture for SystemContextCapture {
     async fn next_frame(&mut self) -> Result<Option<Frame>> {
-        let (tx, rx) = oneshot::channel::<CaptureReply>();
+        let (tx, rx) = oneshot::channel::<Answer>();
         self.cmd_tx
             .send(CaptureCmd {
                 reply: tx,
@@ -362,7 +373,7 @@ impl ScreenCapture for SystemContextCapture {
             })
             .map_err(|_| anyhow!("system-context capture worker thread is gone"))?;
         match rx.await {
-            Ok(reply) => reply,
+            Ok((reply, _arm)) => reply,
             Err(_) => Err(anyhow!(
                 "system-context capture worker dropped reply oneshot"
             )),
@@ -473,7 +484,10 @@ fn worker_main(
     };
 
     let (width, height) = backend_dimensions(&backend);
-    if ready_tx.send(Ok((width, height, refresh_hz))).is_err() {
+    if ready_tx
+        .send(Ok((width, height, refresh_hz, backend_name(&backend))))
+        .is_err()
+    {
         // Caller dropped the ready channel — async side already gave
         // up. Nothing to do but exit.
         return;
@@ -586,8 +600,9 @@ fn worker_main(
             }
         }
         // Best-effort send; if the async side dropped its rx the next
-        // recv() above will error out and we exit cleanly.
-        let _ = cmd.reply.send(reply);
+        // recv() above will error out and we exit cleanly. FR-135 R4b — with
+        // the arm the call left this worker on.
+        let _ = cmd.reply.send((reply, backend_name(&backend)));
     }
     tracing::info!("system-context capture worker thread exiting (cmd channel closed)");
 }
@@ -1614,5 +1629,72 @@ mod tests {
         // Drop immediately; the worker thread will exit when the
         // cmd_rx side hangs up.
         drop(res);
+    }
+
+    /// FR-135 R4b (§6.9) — the handle names the arm its worker answered on:
+    /// the ready ack's, then each answer's, so a fall from DXGI to GDI in place
+    /// and a climb back reach the capture stage's ladder. Its backend stays
+    /// `system-context`: the rate class, the heartbeat and the plan's encoder
+    /// line read it as before.
+    #[tokio::test]
+    async fn the_handle_names_the_arm_each_answer_came_from() {
+        let (cmd_tx, cmd_rx) = std_mpsc::channel::<CaptureCmd>();
+        let worker = thread::spawn(move || {
+            for (cmd, arm) in cmd_rx.iter().zip(["gdi", "dxgi-direct"]) {
+                let _ = cmd.reply.send((Ok(None), arm));
+            }
+        });
+        let mut capture = SystemContextCapture {
+            cmd_tx,
+            width: 1920,
+            height: 1080,
+            output_cap: None,
+            readback: Arc::default(),
+            paced: true,
+            target_fps: 30,
+            refresh_hz: Some(60),
+            rung: "dxgi-direct",
+        };
+        assert_eq!(capture.rung(), "dxgi-direct", "the ready ack's");
+        assert!(capture.next_frame().await.expect("an answer").is_none());
+        assert_eq!(capture.rung(), "gdi", "a fall in place");
+        assert_eq!(capture.backend(), "system-context", "the backend as it was");
+        assert!(capture.next_frame().await.expect("an answer").is_none());
+        assert_eq!(capture.rung(), "dxgi-direct", "a climb back");
+        drop(capture);
+        worker.join().expect("the stand-in worker");
+    }
+
+    /// FR-135 R4b — and the worker names it, in its ready ack and with every
+    /// answer: the arm as the call left it. Read from the source, as the
+    /// acquire is above: no CI lane has a live duplication.
+    #[test]
+    fn the_worker_names_its_arm_in_the_ack_and_in_every_answer() {
+        let source = include_str!("capture_pump.rs").replace("\r\n", "\n");
+        let code: String = source
+            .split("mod tests {")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        for send in [
+            ".send(Ok((width, height, refresh_hz, backend_name(&backend))))",
+            "cmd.reply.send((reply, backend_name(&backend)))",
+        ] {
+            let send: String = send.split_whitespace().collect();
+            assert_eq!(code.matches(&send).count(), 1, "{send}");
+        }
+    }
+
+    /// FR-135 R4b — a real open names the arm it came up on, never the
+    /// backend. A runner with no desktop to open proves nothing here.
+    #[test]
+    fn an_open_names_the_arm_it_came_up_on() {
+        let Ok(capture) = SystemContextCapture::primary(30, DownscalePolicy::default(), false)
+        else {
+            return;
+        };
+        let rung = capture.rung();
+        assert!(rung.starts_with("dxgi-") || rung == "gdi", "{rung}");
     }
 }

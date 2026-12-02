@@ -8253,6 +8253,11 @@ async fn media_pump_ffmpeg_dc(
             if let Some(state) = fps_state.as_mut() {
                 state.pause();
             }
+            // FR-135 R4b — nor read back by a stage: it asks nothing until the
+            // gate opens (`Stage::pace` below), and keeps its newest frame.
+            if let Some(s) = stage.as_ref() {
+                s.hold();
+            }
             // Phase B — a FULL send channel is the real DC backpressure signal.
             // Drive the multiplicative decrease HERE, before the `continue`, so
             // it runs DURING sustained congestion (the VP9 pump's rc.171
@@ -8338,6 +8343,10 @@ async fn media_pump_ffmpeg_dc(
             codec_label,
             plan_shadow.check_fps(governor.paced_fps().unwrap_or(target_fps)),
         );
+        // FR-135 R4b — a stage's cadence follows this pace, and a hold ends.
+        if let Some(s) = stage.as_ref() {
+            s.pace(governor.paced_fps());
+        }
         if let Some(paced) = governor.paced_fps() {
             let interval = Duration::from_micros(1_000_000 / paced.max(1) as u64);
             let now = std::time::Instant::now();
@@ -8407,15 +8416,8 @@ async fn media_pump_ffmpeg_dc(
                 // instant, on the stage's count (§6.2: damage is judged on the
                 // stage), so a slow encode reads the motion a fast one does.
                 if let Some(took) = stage.as_ref().and_then(|s| s.took()) {
-                    frame_captured_at = Some(took.captured_at);
-                    area_judged = arc
-                        .damage
-                        .area_permille(arc.width as u64 * arc.height as u64)
-                        .is_some();
-                    frame_significant = capture::stage::replay_motion(
-                        &mut idle_refine,
-                        &took.motion,
-                        |flip, area_pm| {
+                    (frame_captured_at, area_judged, frame_significant) =
+                        took.judge(&arc, &mut idle_refine, |flip, area_pm| {
                             info!(
                                 %session_id,
                                 codec_label,
@@ -8423,8 +8425,7 @@ async fn media_pump_ffmpeg_dc(
                                 area_pm,
                                 "idle refine: motion burst (damage area) — restoring resolution cap"
                             );
-                        },
-                    );
+                        });
                 }
                 // P8a — AREA significance leg, judged at CAPTURE time on
                 // the pre-downscale frame (native coordinate space; also

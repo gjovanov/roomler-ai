@@ -116,6 +116,13 @@ impl FrameCadence {
         self.interval = interval_of(fps);
     }
 
+    /// Start the grid again: the next frame is admitted whenever it comes, and
+    /// the ticks run on from it. After a hold the stage asks at once, so the
+    /// pump's first frame is a fresh one, and no stall rule asks twice.
+    pub fn restart(&mut self) {
+        self.next = None;
+    }
+
     pub fn interval(&self) -> Duration {
         self.interval
     }
@@ -476,6 +483,26 @@ pub struct Took {
     pub motion: Vec<Motion>,
 }
 
+impl Took {
+    /// The pump's staged branch, for the frame it took: the instant its age
+    /// starts at (N7), whether the area leg of `idle_refine` judged it (the
+    /// bytes leg skips a frame it judged), and whether any capture it stands
+    /// for was major motion. `on_flip` is the pump's line for a flip.
+    pub fn judge(
+        &self,
+        frame: &Frame,
+        refine: &mut IdleRefine,
+        on_flip: impl FnMut(RefineFlip, u32),
+    ) -> (Option<Instant>, bool, bool) {
+        let area_judged = frame
+            .damage
+            .area_permille(frame.width as u64 * frame.height as u64)
+            .is_some();
+        let significant = replay_motion(refine, &self.motion, on_flip);
+        (Some(self.captured_at), area_judged, significant)
+    }
+}
+
 /// What the pump asks of its capture between frames, newest kept.
 #[derive(Default)]
 struct Commands {
@@ -601,6 +628,19 @@ impl Stage {
     pub fn take_rungs(&self) -> u32 {
         self.shared.rungs.swap(0, Ordering::Relaxed)
     }
+
+    /// The pump passed its gate, and takes frames at `paced` (`FpsPace`'s
+    /// rate, `None` while it keeps up): the cadence asks at the lower of it and
+    /// the capture's own rate (§6.2), and a hold ends. Called on every pass;
+    /// the stage hears a change only.
+    pub fn pace(&self, paced: Option<u32>) {
+        let _ = paced;
+    }
+
+    /// The pump's gate holds (its link or a follower is congested): the stage
+    /// asks nothing until the next [`Self::pace`], and keeps its newest frame
+    /// back from the slot for then.
+    pub fn hold(&self) {}
 }
 
 impl Drop for Stage {
@@ -1257,22 +1297,13 @@ mod tests {
     }
 
     /// The frames a second a pump encodes over `secs` of a test clock, with a
-    /// capture that takes `c` and an encode that takes `e`. Serial: the pump
-    /// captures and then encodes, as on its own clock. Staged: a stage asks at
-    /// each tick of a `fps` cadence and publishes to a slot, and the pump takes
-    /// the newest frame whenever its encoder is free.
-    fn encoded_fps(c: Duration, e: Duration, fps: u32, staged: bool, secs: u64) -> f64 {
+    /// capture that takes `c` and an encode that takes `e`, on a stage: it
+    /// asks at each tick of a `fps` cadence and publishes to a slot, and the
+    /// pump takes the newest frame whenever its encoder is free.
+    fn staged_fps(c: Duration, e: Duration, fps: u32, secs: u64) -> f64 {
         let t0 = Instant::now();
         let end = t0 + Duration::from_secs(secs);
         let mut encoded = 0u32;
-        if !staged {
-            let mut t = t0;
-            while t + c + e <= end {
-                t += c + e;
-                encoded += 1;
-            }
-            return encoded as f64 / secs as f64;
-        }
         let slot = LatestSlot::new();
         let mut cadence = FrameCadence::new(fps);
         let mut present_at = t0 + c;
@@ -1298,22 +1329,26 @@ mod tests {
         encoded as f64 / secs as f64
     }
 
+    /// §3.2's model on a test clock, through the real cadence and slot (the
+    /// stage's own thread is `the_pump_encodes_at_one_over_the_slower_of_its_
+    /// capture_and_its_encode`): 1/max(c, e), where the pump's own clock gives
+    /// 1/(c + e), and the cadence's rate when it is the slowest.
     #[test]
-    fn a_staged_capture_runs_beside_the_encode_at_one_over_the_slower() {
-        let (c, e) = (Duration::from_micros(8_160), Duration::from_micros(17_230));
-        let serial = encoded_fps(c, e, 60, false, 10);
-        let staged = encoded_fps(c, e, 60, true, 10);
+    fn the_cadence_and_the_slot_give_one_over_the_slower_on_a_test_clock() {
         let near = |got: f64, want: f64| (got - want).abs() / want < 0.02;
-        assert!(near(serial, 1.0 / (c + e).as_secs_f64()), "serial {serial}");
+        let (c, e) = (Duration::from_micros(8_160), Duration::from_micros(17_230));
+        let staged = staged_fps(c, e, 60, 10);
         assert!(near(staged, 1.0 / e.as_secs_f64()), "staged {staged}");
 
         // A capture slower than the encode: the stage asks again at once, so
         // the pump gets the capture's own rate.
         let (c, e) = (ms(25), ms(10));
-        let serial = encoded_fps(c, e, 60, false, 10);
-        let staged = encoded_fps(c, e, 60, true, 10);
-        assert!(near(serial, 1.0 / (c + e).as_secs_f64()), "serial {serial}");
+        let staged = staged_fps(c, e, 60, 10);
         assert!(near(staged, 1.0 / c.as_secs_f64()), "staged {staged}");
+
+        // Both faster than the cadence: the cadence's rate, no more.
+        let staged = staged_fps(ms(5), ms(5), 30, 10);
+        assert!(near(staged, 30.0), "staged {staged}");
     }
 
     // ── The slot ────────────────────────────────────────────────────────────
@@ -1452,14 +1487,21 @@ mod tests {
             .collect();
         let counted = captures.iter().filter(|(_, a)| *a >= 400).count();
 
+        // The pump's staged branch, as the pump runs it (`Took::judge`).
+        let took = |s: &Staged| Took {
+            captured_at: s.captured_at,
+            motion: s.motion.clone(),
+        };
         let mut fast = lifted(t0);
         let mut fast_flips = Vec::new();
         let mut fast_major = 0;
         for (at, area) in &captures {
             let staged = Staged::new(frame_moving(*area), *at);
-            if replay_motion(&mut fast, &staged.motion, |flip, _| {
+            let (_, judged, major) = took(&staged).judge(&staged.frame, &mut fast, |flip, _| {
                 fast_flips.push((*at, flip))
-            }) {
+            });
+            assert!(judged, "a tracked capture is the area leg's");
+            if major {
                 fast_major += 1;
             }
         }
@@ -1479,9 +1521,11 @@ mod tests {
                     .iter()
                     .filter(|m| m.area_pm.is_some_and(|a| a >= 400))
                     .count();
-                replay_motion(&mut slow, &taken.motion, |flip, _| {
+                let (at, judged, _) = took(&taken).judge(&taken.frame, &mut slow, |flip, _| {
                     slow_flips.push((taken.captured_at, flip));
                 });
+                assert_eq!(at, Some(taken.captured_at));
+                assert!(judged, "three tracked captures are the area leg's");
             }
         }
         assert_eq!(fast_major, counted);
@@ -1492,6 +1536,44 @@ mod tests {
             slow_flips.iter().map(|(_, f)| *f).collect::<Vec<_>>()
         );
         assert_eq!(fast.refined(), slow.refined());
+    }
+
+    /// Finding 6 of #4782's review — the area leg judges each capture a staged
+    /// frame stands for, so the bytes leg skips the frame exactly when every
+    /// capture was tracked: a fold across a size change too, whose union is
+    /// unknown but whose captures each were judged. One untracked capture
+    /// leaves the frame to the bytes leg, as on the pump's own clock.
+    #[test]
+    fn a_staged_frame_is_judged_on_each_capture_it_stands_for() {
+        let t0 = Instant::now();
+        let half = |w: u32, h: u32, at| {
+            let rect = DirtyRect {
+                x: 0,
+                y: 0,
+                w,
+                h: h / 2,
+            };
+            Staged::new(frame_of(w, h, Damage::Tracked(vec![rect])), at)
+        };
+        let took = |s: &Staged| Took {
+            captured_at: s.captured_at,
+            motion: s.motion.clone(),
+        };
+        let mut newer = half(1000, 1000, t0 + ms(16));
+        newer.absorb(&mut half(800, 600, t0));
+        assert!(
+            matches!(newer.frame.damage, Damage::Unknown),
+            "a size change: no union"
+        );
+        let (at, judged, major) = took(&newer).judge(&newer.frame, &mut lifted(t0), |_, _| {});
+        assert_eq!(at, Some(t0 + ms(16)));
+        assert!(judged, "each capture was judged: the bytes leg skips it");
+        assert!(major, "half the frame, twice");
+
+        let mut newer = half(1000, 1000, t0 + ms(16));
+        newer.absorb(&mut Staged::new(frame_of(1000, 1000, Damage::Unknown), t0));
+        let (_, judged, _) = took(&newer).judge(&newer.frame, &mut lifted(t0), |_, _| {});
+        assert!(!judged, "an untracked capture is the bytes leg's");
     }
 
     // ── What an ask comes back with ─────────────────────────────────────────
@@ -1543,6 +1625,10 @@ mod tests {
         Empty,
         Fail,
         StopAtScreen,
+        /// A frame, after holding the stage's thread this long: a readback, or
+        /// a call that blocks (a Windows open's waits, a portal ask's reap).
+        Blocking(Duration),
+        Panic,
     }
 
     /// What the fakes saw, shared with the test.
@@ -1550,6 +1636,10 @@ mod tests {
     struct Seen {
         live: AtomicUsize,
         asks: AtomicUsize,
+        /// `monitor_count` calls: scrap and WGC enumerate the displays for it.
+        monitor_counts: AtomicUsize,
+        /// What every fake answers from now on, in place of its script.
+        next: Mutex<Option<Ask>>,
         /// The thread each ask ran on.
         asked_on: Mutex<Vec<String>>,
         /// The thread each fake was dropped on.
@@ -1566,6 +1656,9 @@ mod tests {
         script: VecDeque<Ask>,
         then: Ask,
         seen: Arc<Seen>,
+        /// The arm it names as its rung, when the test moves it; else its name.
+        rung: Option<Arc<Mutex<&'static str>>>,
+        arm: Option<CaptureArm>,
     }
 
     impl Fake {
@@ -1576,9 +1669,26 @@ mod tests {
                 script: script.iter().copied().collect(),
                 then,
                 seen: seen.clone(),
+                rung: None,
+                arm: None,
             })
         }
+
+        /// A fake whose rung the test holds.
+        fn on_arm(
+            name: &'static str,
+            arm: &Arc<Mutex<&'static str>>,
+            script: &[Ask],
+            then: Ask,
+            seen: &Arc<Seen>,
+        ) -> Box<Self> {
+            let mut fake = Self::new(name, script, then, seen);
+            fake.rung = Some(arm.clone());
+            fake
+        }
     }
+
+    type Opening = Pin<Box<dyn Future<Output = Box<dyn ScreenCapture>> + Send>>;
 
     fn thread_name() -> String {
         std::thread::current().name().unwrap_or("").to_string()
@@ -1594,14 +1704,21 @@ mod tests {
     #[async_trait::async_trait]
     impl ScreenCapture for Fake {
         async fn next_frame(&mut self) -> Result<Option<Frame>> {
-            self.seen.asks.fetch_add(1, Ordering::SeqCst);
+            let n = self.seen.asks.fetch_add(1, Ordering::SeqCst) + 1;
             lock(&self.seen.asked_on).push(thread_name());
-            tokio::time::sleep(ms(1)).await;
-            match self.script.pop_front().unwrap_or(self.then) {
-                Ask::Frame => {
+            let scripted = self.script.pop_front().unwrap_or(self.then);
+            let ask = (*lock(&self.seen.next)).unwrap_or(scripted);
+            match ask {
+                Ask::Blocking(held) => std::thread::sleep(held),
+                _ => tokio::time::sleep(ms(1)).await,
+            }
+            match ask {
+                Ask::Frame | Ask::Blocking(_) => {
                     let mut frame = frame_moving(10);
-                    // Which fake made it, for a test that tells two apart.
-                    frame.monotonic_us = self.name.len() as u64;
+                    // Which fake made it, and on which ask, for a test that
+                    // tells frames apart.
+                    frame.monitor = self.name.len() as u8;
+                    frame.monotonic_us = n as u64;
                     Ok(Some(frame))
                 }
                 Ask::Empty => {
@@ -1610,9 +1727,11 @@ mod tests {
                 }
                 Ask::Fail => Err(anyhow::anyhow!("the fake's device is gone")),
                 Ask::StopAtScreen => Err(StoppedAtScreen.into()),
+                Ask::Panic => panic!("the fake capture panicked"),
             }
         }
         fn monitor_count(&self) -> u8 {
+            self.seen.monitor_counts.fetch_add(1, Ordering::SeqCst);
             1
         }
         fn refresh_hz(&self) -> Option<u16> {
@@ -1620,6 +1739,16 @@ mod tests {
         }
         fn backend(&self) -> &'static str {
             self.name
+        }
+        fn rung(&self) -> &'static str {
+            self.rung.as_ref().map_or(self.name, |arm| *lock(arm))
+        }
+        fn arm(&self) -> Option<CaptureArm> {
+            self.arm
+        }
+        /// Every ask counts, so a test sees the facts that move follow it.
+        fn frames_unchanged(&self) -> u64 {
+            self.seen.asks.load(Ordering::SeqCst) as u64
         }
         fn set_target_fps(&mut self, fps: u32) {
             lock(&self.seen.fps).push(fps);
@@ -1676,6 +1805,17 @@ mod tests {
         true
     }
 
+    /// How many asks the fakes take over the next `d`.
+    async fn asks_in(seen: &Seen, d: Duration) -> usize {
+        let from = seen.asks.load(Ordering::SeqCst);
+        tokio::time::sleep(d).await;
+        seen.asks.load(Ordering::SeqCst) - from
+    }
+
+    fn is_frame(got: &Result<Option<Frame>>) -> bool {
+        matches!(got, Ok(Some(_)))
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_stage_asks_on_its_own_thread_at_the_cadence_and_hands_over_the_newest() {
         let seen = Arc::new(Seen::default());
@@ -1706,6 +1846,25 @@ mod tests {
         assert!(
             (10..=26).contains(&asked),
             "{asked} asks in 400 ms at 50 a second"
+        );
+
+        // The pump took nothing for those 400 ms: its next ask is the frame of
+        // the stage's last ask, the newest through the thread, and it stands
+        // for every capture since the frame before.
+        let asked = seen.asks.load(Ordering::SeqCst) as u64;
+        let Ok(Some(newest)) = capture.next_frame().await else {
+            panic!("a frame on the slot");
+        };
+        assert!(
+            newest.monotonic_us + 1 >= asked,
+            "the newest: ask {} of {asked}",
+            newest.monotonic_us
+        );
+        let took = stage.took().expect("what it stands for");
+        assert!(
+            took.motion.len() >= 5,
+            "it stands for {} captures",
+            took.motion.len()
         );
 
         // The pump's setters reach the capture on the stage.
@@ -1752,15 +1911,15 @@ mod tests {
             vec![0],
             "no capture was live when the open ran"
         );
-        let other = "other".len() as u64;
+        let other = "other".len() as u8;
         let got = ask_until(
             &mut capture,
             ms(2000),
-            |g| matches!(g, Ok(Some(f)) if f.monotonic_us == other),
+            |g| matches!(g, Ok(Some(f)) if f.monitor == other),
         )
         .await;
         assert!(
-            matches!(got, Ok(Some(f)) if f.monotonic_us == other),
+            matches!(got, Ok(Some(f)) if f.monitor == other),
             "frames again, from the new capture"
         );
         assert_eq!(
@@ -1914,6 +2073,402 @@ mod tests {
             "the stage ended with the aborted pump"
         );
         assert_eq!(seen.live.load(Ordering::SeqCst), 0);
+
+        // The session ends while the capture's own call holds the stage's
+        // thread past the drop's wait (a portal ask's reap, a readback): the
+        // drop waits its bound, leaves the stage to end, and returns; the
+        // stage lets go of the capture on its own thread when the call is back.
+        let seen = Arc::new(Seen::default());
+        let first = Fake::new("fake", &[Ask::Frame], Ask::Blocking(ms(1500)), &seen);
+        let (mut capture, stage) = start(
+            first,
+            60,
+            "test08",
+            opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+        assert!(
+            until(ms(2000), || seen.asks.load(Ordering::SeqCst) >= 2).await,
+            "inside the call that blocks"
+        );
+        let dropping = Instant::now();
+        drop((capture, stage));
+        let waited = dropping.elapsed();
+        assert!(
+            waited >= STOP_WAIT - ms(50) && waited < STOP_WAIT + ms(300),
+            "the drop waited its bound and returned: {waited:?}"
+        );
+        assert!(
+            until(ms(3000), || seen.live.load(Ordering::SeqCst) == 0).await,
+            "the capture went when its call came back"
+        );
+        assert_eq!(*lock(&seen.dropped_on), vec!["rc-cap-test08".to_string()]);
+
+        // The same inside a reopen's open that blocks (SystemContext's init
+        // retries on Windows run inline): the capture that open hands over
+        // after the session ended is dropped at once, on the stage's thread.
+        let seen = Arc::new(Seen::default());
+        let first = Fake::new("fake", &[Ask::Fail], Ask::Empty, &seen);
+        let late: Opener = {
+            let seen = seen.clone();
+            Box::new(move |_fps| {
+                let seen = seen.clone();
+                Box::pin(async move {
+                    // In the open's first poll, which then holds the thread.
+                    lock(&seen.live_at_open).push(seen.live.load(Ordering::SeqCst));
+                    std::thread::sleep(ms(1500));
+                    Fake::new("late", &[], Ask::Frame, &seen) as Box<dyn ScreenCapture>
+                }) as Opening
+            })
+        };
+        let (capture, stage) = start(first, 60, "test09", late, ladder(&seen));
+        assert!(
+            until(ms(3000), || !lock(&seen.live_at_open).is_empty()).await,
+            "inside the open that blocks"
+        );
+        let dropping = Instant::now();
+        drop((capture, stage));
+        let waited = dropping.elapsed();
+        assert!(
+            waited >= STOP_WAIT - ms(50) && waited < STOP_WAIT + ms(300),
+            "the drop waited its bound and returned: {waited:?}"
+        );
+        assert!(
+            until(ms(3000), || lock(&seen.dropped_on).len() == 2).await,
+            "the late capture was dropped"
+        );
+        assert_eq!(seen.live.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *lock(&seen.dropped_on),
+            vec!["rc-cap-test09".to_string(); 2]
+        );
+
+        // The capture panics: the stage ends and lets go of it on its way out,
+        // and the pump's next ask says why.
+        let seen = Arc::new(Seen::default());
+        let first = Fake::new("fake", &[Ask::Frame], Ask::Panic, &seen);
+        let (mut capture, stage) = start(
+            first,
+            60,
+            "test10",
+            opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        let got = ask_until(&mut capture, ms(5000), |g| g.is_err()).await;
+        let reason = stopped_reason(&got.err().expect("the stage ended"));
+        assert_eq!(reason.code, CaptureUnavailableCode::BackendError);
+        assert_eq!(reason.detail, "the capture stage panicked");
+        assert_eq!(seen.live.load(Ordering::SeqCst), 0);
+        assert_eq!(*lock(&seen.dropped_on), vec!["rc-cap-test10".to_string()]);
+        drop((capture, stage));
+    }
+
+    /// Finding 1 of #4782's review — the open's facts are read when it opens,
+    /// and not after every ask: scrap and WGC enumerate the displays for
+    /// `monitor_count` (an X connection, a DXGI factory), which an idle screen
+    /// would pay 60 times a second. What moves while a capture runs is read
+    /// after each ask.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_open_s_facts_are_read_once_an_open_and_what_moves_after_each_ask() {
+        let seen = Arc::new(Seen::default());
+        let mut script = vec![Ask::Frame; 12];
+        script.push(Ask::Fail);
+        let first = Fake::new("fake", &script, Ask::Frame, &seen);
+        let (capture, stage) = start(
+            first,
+            60,
+            "test11",
+            opener(&seen, |s| Fake::new("other", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        assert!(
+            until(ms(5000), || capture.backend() == "other").await,
+            "reopened"
+        );
+        let asked = asks_in(&seen, ms(500)).await;
+        assert!(asked >= 10, "it went on asking: {asked}");
+        assert_eq!(
+            seen.monitor_counts.load(Ordering::SeqCst),
+            2,
+            "once at the start and once at the reopen"
+        );
+        assert_eq!(capture.monitor_count(), 1);
+        let unchanged = capture.frames_unchanged();
+        assert!(
+            until(ms(2000), || capture.frames_unchanged() > unchanged).await,
+            "what moves follows the asks"
+        );
+        drop((capture, stage));
+    }
+
+    /// §6.2 — the cadence follows the pump's pace: a pump `FpsPace` paces
+    /// takes fewer frames, and the stage asks at that rate, so it reads back
+    /// no frame the pump would not take. The pace is the cadence's alone (the
+    /// capture's own rate and its open gate do not move), and the capture's
+    /// rate below it wins.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_cadence_follows_the_pump_s_pace_and_the_capture_keeps_its_rate() {
+        let seen = Arc::new(Seen::default());
+        let first = Fake::new("fake", &[], Ask::Frame, &seen);
+        let (mut capture, stage) = start(
+            first,
+            60,
+            "test12",
+            opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        let stage = stage.expect("a stage");
+        let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+        stage.pace(Some(20));
+        tokio::time::sleep(ms(150)).await;
+        let paced = asks_in(&seen, ms(1000)).await;
+        assert!(
+            (15..=25).contains(&paced),
+            "{paced} asks in 1 s at a pace of 20"
+        );
+        assert!(lock(&seen.fps).is_empty(), "the capture's rate never moved");
+        capture.set_target_fps(10);
+        tokio::time::sleep(ms(250)).await;
+        let slower = asks_in(&seen, ms(1000)).await;
+        assert!((6..=14).contains(&slower), "{slower} asks in 1 s at 10");
+        assert_eq!(*lock(&seen.fps), vec![10]);
+        capture.set_target_fps(60);
+        stage.pace(None);
+        tokio::time::sleep(ms(150)).await;
+        let free = asks_in(&seen, ms(500)).await;
+        assert!(free >= 20, "{free} asks in 500 ms with no pace, at 60");
+        drop((capture, stage));
+    }
+
+    /// §6.2 — while the pump's gate holds, the stage reads back nothing: no
+    /// frame the pump cannot take. It keeps its newest frame, and once the gate
+    /// opens it asks at once, so the first frame the pump takes was captured
+    /// after the gate opened, with the kept frame's motion folded in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn while_the_gate_holds_the_stage_reads_back_nothing_then_hands_over_a_fresh_frame() {
+        let seen = Arc::new(Seen::default());
+        let first = Fake::new("fake", &[], Ask::Frame, &seen);
+        let (mut capture, stage) = start(
+            first,
+            20,
+            "test13",
+            opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        let stage = stage.expect("a stage");
+        let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+        let _ = stage.took();
+        tokio::time::sleep(ms(120)).await;
+        stage.hold();
+        tokio::time::sleep(ms(100)).await;
+        let held = asks_in(&seen, ms(400)).await;
+        assert_eq!(held, 0, "{held} asks while the gate held");
+        let opened = Instant::now();
+        stage.pace(None);
+        let got = ask_until(&mut capture, ms(2000), is_frame).await;
+        assert!(is_frame(&got));
+        let took = stage.took().expect("what it stands for");
+        assert!(took.captured_at >= opened, "captured once the gate opened");
+        assert!(
+            took.captured_at.elapsed() <= interval_of(20),
+            "no older than one cadence interval when taken"
+        );
+        assert!(
+            took.motion.len() >= 2,
+            "the kept frame's motion, then the fresh one's: {}",
+            took.motion.len()
+        );
+        let asked = asks_in(&seen, ms(500)).await;
+        assert!(asked >= 6, "{asked} asks in 500 ms at 20, after the gate");
+        drop((capture, stage));
+    }
+
+    /// And when the screen did not change while the gate held, the frame the
+    /// stage kept is the screen now: the pump takes it once the gate opens,
+    /// stamped when the capture said so, so it is neither freed unseen nor
+    /// handed over as old.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frame_kept_while_the_gate_held_is_the_one_taken_when_nothing_changed() {
+        let seen = Arc::new(Seen::default());
+        let first = Fake::new("fake", &[], Ask::Frame, &seen);
+        let (mut capture, stage) = start(
+            first,
+            20,
+            "test14",
+            opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        let stage = stage.expect("a stage");
+        let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+        tokio::time::sleep(ms(120)).await;
+        stage.hold();
+        *lock(&seen.next) = Some(Ask::Empty);
+        tokio::time::sleep(ms(100)).await;
+        let last = seen.asks.load(Ordering::SeqCst) as u64;
+        let opened = Instant::now();
+        stage.pace(None);
+        let got = ask_until(&mut capture, ms(2000), is_frame).await;
+        let Ok(Some(kept)) = got else {
+            panic!("the kept frame, once the gate opened");
+        };
+        assert!(
+            kept.monotonic_us <= last,
+            "a frame from before the gate: ask {} of {last}",
+            kept.monotonic_us
+        );
+        let took = stage.took().expect("what it stands for");
+        assert!(
+            took.captured_at >= opened,
+            "stamped when the capture said nothing changed"
+        );
+        drop((capture, stage));
+    }
+
+    /// #3272 (§6.9) — a capture that falls back inside itself, as the
+    /// SYSTEM-context capture falls from DXGI to GDI, is one ladder step and
+    /// one rung, with no reopen, and so is its climb back; its backend reads
+    /// as it did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fall_in_place_and_a_climb_back_are_a_ladder_step_each() {
+        let seen = Arc::new(Seen::default());
+        let arm = Arc::new(Mutex::new("dxgi-direct"));
+        let first = Fake::on_arm("system-context", &arm, &[], Ask::Frame, &seen);
+        let (mut capture, stage) = start(
+            first,
+            60,
+            "test15",
+            opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        let stage = stage.expect("a stage");
+        let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+        assert_eq!(stage.take_rungs(), 0);
+        *lock(&arm) = "gdi";
+        assert!(
+            until(ms(2000), || !lock(&seen.ladder).is_empty()).await,
+            "a step"
+        );
+        assert_eq!(
+            *lock(&seen.ladder),
+            vec![("dxgi-direct".to_string(), "gdi".to_string())]
+        );
+        assert_eq!(stage.take_rungs(), 1);
+        assert_eq!(capture.backend(), "system-context");
+        *lock(&arm) = "dxgi-direct";
+        assert!(
+            until(ms(2000), || lock(&seen.ladder).len() == 2).await,
+            "and the climb back"
+        );
+        assert_eq!(stage.take_rungs(), 1);
+        assert!(lock(&seen.live_at_open).is_empty(), "in place: no reopen");
+        drop((capture, stage));
+    }
+
+    /// And a reopen compares the rung: a SYSTEM-context capture that reopens
+    /// on GDI is a step, though its backend reads the same before and after.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reopen_onto_another_arm_of_the_same_backend_is_one_ladder_step() {
+        let seen = Arc::new(Seen::default());
+        let dxgi = Arc::new(Mutex::new("dxgi-direct"));
+        let first = Fake::on_arm("system-context", &dxgi, &[Ask::Fail], Ask::Frame, &seen);
+        let (capture, stage) = start(
+            first,
+            60,
+            "test16",
+            opener(&seen, |s| {
+                let gdi = Arc::new(Mutex::new("gdi"));
+                Fake::on_arm("system-context", &gdi, &[], Ask::Frame, s)
+            }),
+            ladder(&seen),
+        );
+        let stage = stage.expect("a stage");
+        assert!(
+            until(ms(3000), || !lock(&seen.ladder).is_empty()).await,
+            "a step"
+        );
+        assert_eq!(
+            *lock(&seen.ladder),
+            vec![("dxgi-direct".to_string(), "gdi".to_string())]
+        );
+        assert_eq!(stage.take_rungs(), 1);
+        assert_eq!(*lock(&seen.live_at_open), vec![0], "one reopen");
+        assert_eq!(capture.backend(), "system-context");
+        drop((capture, stage));
+    }
+
+    /// #3918 — from the moment the old capture goes until the new one's facts
+    /// are written, a reopen reads no arm: the fail-closed answer, so a pump
+    /// that publishes its video info meanwhile never names the old arm after
+    /// the pipeline's clear.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reopen_reads_no_arm_until_the_new_capture_s_facts_are_written() {
+        let seen = Arc::new(Seen::default());
+        let mut first = Fake::new("drm", &[Ask::Frame, Ask::Fail], Ask::Empty, &seen);
+        first.arm = Some(CaptureArm::Drm);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let held: Opener = {
+            let (seen, gate) = (seen.clone(), gate.clone());
+            Box::new(move |_fps| {
+                let (seen, gate) = (seen.clone(), gate.clone());
+                Box::pin(async move {
+                    gate.notified().await;
+                    let mut fresh = Fake::new("scrap", &[], Ask::Frame, &seen);
+                    fresh.arm = Some(CaptureArm::X11);
+                    fresh as Box<dyn ScreenCapture>
+                }) as Opening
+            })
+        };
+        let (capture, stage) = start(first, 60, "test17", held, ladder(&seen));
+        assert_eq!(capture.arm(), Some(CaptureArm::Drm), "the open's");
+        assert!(
+            until(ms(3000), || capture.arm().is_none()).await,
+            "no arm while the reopen runs"
+        );
+        tokio::time::sleep(ms(100)).await;
+        assert_eq!(capture.arm(), None, "nor later, while the open is held");
+        assert_eq!(seen.live.load(Ordering::SeqCst), 0, "the old one is gone");
+        gate.notify_one();
+        assert!(
+            until(ms(3000), || capture.arm() == Some(CaptureArm::X11)).await,
+            "the new capture's"
+        );
+        drop((capture, stage));
+    }
+
+    /// §3.2's model on the stage's own thread: a capture that holds its thread
+    /// 20 ms and an encode that holds the pump's 30 ms run side by side, so the
+    /// pump encodes at 1/max(c, e), 33 a second, not 1/(c + e), 20, as on its
+    /// own clock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_pump_encodes_at_one_over_the_slower_of_its_capture_and_its_encode() {
+        const C: Duration = Duration::from_millis(20);
+        const E: Duration = Duration::from_millis(30);
+        let seen = Arc::new(Seen::default());
+        let first = Fake::new("fake", &[], Ask::Blocking(C), &seen);
+        let (mut capture, stage) = start(
+            first,
+            60,
+            "test18",
+            opener(&seen, |s| Fake::new("fake", &[], Ask::Blocking(C), s)),
+            ladder(&seen),
+        );
+        let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+        let (from, mut encoded) = (Instant::now(), 0u32);
+        while from.elapsed() < ms(1500) {
+            if let Ok(Some(_)) = capture.next_frame().await {
+                encoded += 1;
+                // The encode, holding the pump's thread.
+                std::thread::sleep(E);
+            }
+        }
+        let rate = f64::from(encoded) / from.elapsed().as_secs_f64();
+        assert!(
+            rate > 27.0,
+            "{rate:.1} a second: 1/max(c, e) is 33, 1/(c + e) 20"
+        );
+        assert!(rate < 36.0, "{rate:.1} a second, faster than the encode");
+        drop((capture, stage));
     }
 
     // ── The switch ──────────────────────────────────────────────────────────
@@ -1955,22 +2510,36 @@ mod tests {
         );
     }
 
-    /// §6.2 — R4b's stage runs the CPU form only. A session on GPU frames is
-    /// one R4a holds back, so it keeps its pump's own clock on the keys that
-    /// put a session on the CPU form onto the stage.
+    /// §6.2 — R4b's stage runs the CPU form only. A session whose capture
+    /// opens on GPU frames (`zero_copy` on) is one R4a holds back, read as a
+    /// pump reads it at its open (`dc_capture_wait`, then the GPU form's own
+    /// reader), so it keeps its pump's own clock on the keys that put a
+    /// session on the CPU form onto the stage. Built where a capture can hand
+    /// out GPU frames.
+    #[cfg(all(
+        target_os = "windows",
+        any(feature = "mf-encoder", feature = "wgc-capture")
+    ))]
     #[test]
     fn a_session_on_gpu_frames_never_enters_the_stage() {
+        use tunnel_core::env::test_env::{Saved, set};
+        let _knobs = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
         let both = paths(None, Some("capture_wait,capture_stage"));
-        let gpu = super::super::pace::dc_capture_wait_on(&both, Some("gpu_frames"));
+        // SAFETY: serialised by DENY_ENV_LOCK; the guard restores it.
+        unsafe { set("ZERO_COPY", "0") };
+        let cpu = super::super::pace::dc_capture_wait(&both);
+        assert!(cpu, "zero copy off: the CPU form waits in its capture");
+        assert!(dc_capture_stage(&both, cpu), "and enters the stage");
+        // SAFETY: as above.
+        unsafe { set("ZERO_COPY", "1") };
+        let gpu = super::super::pace::dc_capture_wait(&both);
         assert!(!gpu, "R4a holds a session on GPU frames back");
         assert!(
             !dc_capture_stage(&both, gpu),
             "so it never enters the stage"
-        );
-        let cpu = super::super::pace::dc_capture_wait_on(&both, None);
-        assert!(
-            dc_capture_stage(&both, cpu),
-            "the CPU form on the same keys does"
         );
     }
 
@@ -2068,12 +2637,14 @@ mod tests {
     #[test]
     fn with_the_switch_off_the_ffmpeg_pump_runs_its_own_clock_as_before() {
         let (code, mentions) = code_and_mentions(&ffmpeg_pump());
-        const FORMS: [&str; 7] = [
+        const FORMS: [&str; 9] = [
             "let mut stage = None;",
             "if capture::stage::dc_capture_stage(&media_paths, pace_capture) \
              && capturer.unavailable().is_none() {",
             "(capturer, stage) = capture::stage::start(",
             "if let Some(s) = stage.as_ref() { s.reopen_at(target_fps); } else {",
+            "if let Some(s) = stage.as_ref() { s.hold(); }",
+            "if let Some(s) = stage.as_ref() { s.pace(governor.paced_fps()); }",
             "if let Some(took) = stage.as_ref().and_then(|s| s.took()) {",
             "if stage.is_some() {",
             "if let Some(s) = stage.as_ref() && let Some(w) = media_window.as_mut() \
