@@ -149,11 +149,11 @@ The server logs each revive: `enroll: a removed device enrolled again and starts
 
 ### A connected device is told at once, and its socket ends within 5 s (#2267, #4670)
 
-A removal ends with a **kick**, run on the pod the request landed on and, through the control channel, on the pod that holds the device's socket (`kick`, `crates/modules/fleet/src/removal.rs:121`). It takes the device out of the hub and queues `rc:goodbye AgentDeleted` on its socket (`Hub::kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1362`). The daemon stops on it exactly as it does when a connection is refused: it closes its peers, raises the needs-attention sentinel, drops any exit-node routes and exits 7 (`agents/roomlerd/src/signaling.rs:1873`).
+A removal ends with a **kick**, run on the pod the request landed on and, through the control channel, on the pod that holds the device's socket (`kick`, `crates/modules/fleet/src/removal.rs:121`). It takes the device out of the hub and queues `rc:goodbye AgentDeleted` on its socket (`Hub::kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1362`). The daemon stops on it exactly as it does when a connection is refused: it closes its peers, closes its control socket with a close frame (#4774, `end_on_goodbye`, `agents/roomlerd/src/signaling.rs:9773`), raises the needs-attention sentinel, drops any exit-node routes and exits 7 (`agents/roomlerd/src/signaling.rs:1873`).
 
 Before #2267 the kick took the device out of the hub, with no goodbye.
 
-Told or not, the server ends the device's control socket within 5 s of the kick, on the pod that holds it (#4670). The kick arms that connection's own cancel to fire 5 s on (`REMOVED_CLOSE_WITHIN`, `crates/modules/fleet/src/hub.rs:431`). In that time the pump delivers what the connection had queued and then the goodbye. When the cancel fires, the read loop leaves with `cause=cancelled by=removed` ([`real-time.md`](real-time.md#how-an-agent-socket-ended-3517)) and the socket's teardown runs, as at any other end of the socket. A daemon that stops on the goodbye has closed the socket by then, and the cancel finds a connection that has already ended.
+Told or not, the server ends the device's control socket within 5 s of the kick, on the pod that holds it (#4670). The kick arms that connection's own cancel to fire 5 s on (`REMOVED_CLOSE_WITHIN`, `crates/modules/fleet/src/hub.rs:431`). In that time the pump delivers what the connection had queued and then the goodbye. When the cancel fires, the read loop leaves with `cause=cancelled by=removed` ([`real-time.md`](real-time.md#how-an-agent-socket-ended-3517)) and the socket's teardown runs, as at any other end of the socket. A daemon that stops on the goodbye has closed the socket by then, and the cancel finds a connection that has already ended. Its close frame ends the read loop first, with `cause=close_no_frame`; before #4774 its socket ended with no close frame, and the line read `cause=error kind=eof`.
 
 The teardown ends the device's tunnel sessions (network's `closing`, `crates/modules/network/src/agent_socket.rs:334`). Each session the device opened ends at once, and its exit is told to close the QUIC connection ([`tunnels.md`](tunnels.md#a-session-the-server-ends-itself-closes-its-quic-connection-at-the-exit-4542)). Each session that targets the device ends as well, and its client is told: at once, or after `rc.tunnel_grace_secs` when that is set (`terminate_sessions_targeting_agent`, `crates/modules/network/src/tunnel.rs:3145`). The kick took the hub entry out, so the teardown writes no `Offline`, releases no presence and runs no overlay leave, as for any connection whose entry another took out: the row and the overlay lease went with the removal. The timer holds that one connection's cancel, so a connection the device opens later, after a re-enrollment, is never its to end.
 
@@ -170,7 +170,9 @@ sequenceDiagram
     P->>Q: control channel: kick {agent_id, goodbye}
     Q->>Q: kick: out of the hub, the connection's end set 5 s on
     Q->>D: rc:goodbye AgentDeleted, behind what was queued before
-    D->>D: peers closed, sentinel, exit-node routes dropped, exit 7
+    D->>D: peers closed
+    D->>Q: close frame (#35;4774)
+    D->>D: sentinel, exit-node routes dropped, exit 7
     Q--xD: within 5 s of the kick, the socket ends
     Q->>Q: teardown: the device's tunnel sessions end, their other sides told
 ```
