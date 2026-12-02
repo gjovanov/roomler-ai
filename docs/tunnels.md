@@ -1818,7 +1818,7 @@ session id first, after the exit's (`kept_tunnels`, `signaling.rs:2552`), and ea
 | away, or claimed and not answered | waits for the answer, at most 64 a session (`MAX_WAITING_SENDS`, `client_mgr.rs:164`, as many as the server holds for an exit that is away), and past them fails at once. A waiting send fails when the session ends, and at its deadline |
 | a terminate, while away or claimed | ends the session, and is not sent. A removed flow (`kill_flow`, `client_mgr.rs:1147`) sends none for a session whose claim is not answered |
 
-**The backstop** (`request_forward`, `crates/tunnel-core/src/driver.rs:2160`). A forward request whose answer times out
+**The backstop** (`request_forward`, `crates/tunnel-core/src/driver.rs:2294`). A forward request whose answer times out
 counts toward the session's P7 backstop, which ends the session at three in a row, only when it timed out on the
 control socket it went out on: the sink's epoch (`TunnelSignalingSink::epoch`,
 `crates/tunnel-core/src/signaling_link.rs:36`) did not move between the send and the timeout. The hub's sink reads the
@@ -2796,7 +2796,7 @@ What never re-arms:
 The cells: the classifier's in `crates/tunnel-core/src/refusal.rs` (among them
 `a_text_that_holds_revoked_is_not_a_refusal` and
 `a_code_that_only_starts_with_or_holds_a_permanent_code_is_retried`), the driver's
-`the_opens_refusals_leave_the_driver_typed` (`driver.rs:3665`), the reconnect loop's
+`the_opens_refusals_leave_the_driver_typed` (`driver.rs:3799`), the reconnect loop's
 two in `forward.rs` (`:866`, `:914`), the re-arm's four beside `publish_sink`'s tests
 in `client_mgr.rs` (`:4293`, `:4333`, `:4358`, `:4388`), and a declared route's two in
 `route_reconciler.rs` (`:1789`, `:1834`).
@@ -2919,7 +2919,7 @@ its last frame, whatever is in front of the pods.
 
 Every released `roomler` stays inside the deadline while it is healthy. It reads its
 socket for the socket's whole life (the driver's dispatcher,
-`crates/tunnel-core/src/driver.rs:1455` and `:2012`, back to the oldest release), and
+`crates/tunnel-core/src/driver.rs:1589` and `:2146`, back to the oldest release), and
 tungstenite answers each Ping as it reads it; since tunnel-v0.3.0-rc.148 it also sends a
 Ping of its own every 30 s from its writer, whatever its reader is doing.
 
