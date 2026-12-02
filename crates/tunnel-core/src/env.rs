@@ -303,10 +303,19 @@ pub fn flag_value(value: Option<&str>, default: bool) -> bool {
 /// before. roomlerd's `updater::net_transition_recent` reads it.
 pub const UPDATE_CONTROL_PATH_MOVE: &str = "UPDATE_CONTROL_PATH_MOVE";
 
+/// FR-156 P2b1b's switch, by suffix: on (the default), netstate keeps the
+/// address each control socket reached and looks up the route toward it at
+/// each sample, and a move of that route is a move of the control path
+/// (`netstate::note_control_peer`). `ROOMLERD_UPDATE_SERVER_ROUTE=0` keeps no
+/// address and looks up no such route: the control path is then D6's, the far
+/// lookup and the uplink beneath an exit.
+pub const UPDATE_SERVER_ROUTE: &str = "UPDATE_SERVER_ROUTE";
+
 /// FR-156's device switches, by suffix: P1's [`crate::liveness::SWITCH`]
-/// (`LIVE_WORK_PROOF`), D6's [`UPDATE_CONTROL_PATH_MOVE`], and P2-P4 add theirs
-/// here. Each is a default-ON kill switch, read with [`flag`]`(suffix, true)`
-/// and turned off by `ROOMLERD_<suffix>=0`.
+/// (`LIVE_WORK_PROOF`), D6's [`UPDATE_CONTROL_PATH_MOVE`], P2b1b's
+/// [`UPDATE_SERVER_ROUTE`], and P2-P4 add theirs here. Each is a default-ON
+/// kill switch, read with [`flag`]`(suffix, true)` and turned off by
+/// `ROOMLERD_<suffix>=0`.
 ///
 /// Each process reads them from its own environment, and on Windows the worker
 /// a service starts as the person runs in the person's environment, which holds
@@ -314,7 +323,11 @@ pub const UPDATE_CONTROL_PATH_MOVE: &str = "UPDATE_CONTROL_PATH_MOVE";
 /// worker ([`worker_switches`]), and the two read the same. A Mac's root daemon
 /// does the same for the worker it supervises, which `sudo`'s `env_reset`
 /// leaves with none of the root's (FR-156 P1d, roomlerd's `worker_env_args`).
-pub const LIVE_WORK_SWITCHES: &[&str] = &[crate::liveness::SWITCH, UPDATE_CONTROL_PATH_MOVE];
+pub const LIVE_WORK_SWITCHES: &[&str] = &[
+    crate::liveness::SWITCH,
+    UPDATE_CONTROL_PATH_MOVE,
+    UPDATE_SERVER_ROUTE,
+];
 
 /// FR-156 P1c — the [`LIVE_WORK_SWITCHES`] this process reads a value for, as
 /// the variables a child it starts needs to read them the same way: each under
@@ -378,8 +391,10 @@ pub fn start_handing_on<P>(
          on port 2223 sends no keepalives while the worker counts a connection only while its \
          client is heard, so an update can cut a quiet SYSTEM session. Where it reads \
          UPDATE_CONTROL_PATH_MOVE off and the worker reads it on, the worker's update gate waits \
-         out a move of the control path only, not every network move. To make the two agree, \
-         set the switch in the machine environment too, or unset it in the service."
+         out a move of the control path only, not every network move. Where it reads \
+         UPDATE_SERVER_ROUTE off and the worker reads it on, the worker's update gate also waits \
+         out a move of the route to the server. To make the two agree, set the switch in the \
+         machine environment too, or unset it in the service."
     );
     as_before()
 }
@@ -951,6 +966,44 @@ mod tests {
         }
     }
 
+    /// FR-156 P2b1b — the switches handed on include the server route's, by
+    /// its own constant: on Windows the worker the service starts as the
+    /// person dials the control socket and runs netstate, so it has to read
+    /// the service's value.
+    #[test]
+    fn the_switches_handed_on_include_the_server_routes() {
+        assert!(LIVE_WORK_SWITCHES.contains(&UPDATE_SERVER_ROUTE));
+        assert_eq!(UPDATE_SERVER_ROUTE, "UPDATE_SERVER_ROUTE");
+    }
+
+    /// FR-156 P2b1b — the server-route switch is handed on as the service
+    /// reads it, as D6's is: off under any off word, on under any other value.
+    #[test]
+    fn the_server_route_switch_is_handed_on_as_the_service_reads_it() {
+        let named = |value: &str| {
+            (
+                "ROOMLERD_UPDATE_SERVER_ROUTE".to_string(),
+                value.to_string(),
+            )
+        };
+        let cases = [
+            ("0", "0"),
+            ("false", "0"),
+            ("Off", "0"),
+            (" no ", "0"),
+            ("1", "1"),
+            ("", "1"),
+        ];
+        let mut wrong = Vec::new();
+        for (set, want) in cases {
+            let got = worker_switches(reads(&[(UPDATE_SERVER_ROUTE, set)]));
+            if got != [named(want)] {
+                wrong.push(format!("{set:?}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     // ── FR-156 P1c: the worker starts, even when the hand-on fails ───────────
 
     /// Every line at INFO and above that THIS thread logs while the guard
@@ -1065,6 +1118,31 @@ mod tests {
         ] {
             assert!(warns[0].contains(said), "{said:?} in {:?}", warns[0]);
         }
+    }
+
+    /// FR-156 P2b1b — a start that cannot hand the server-route switch on says
+    /// what the worker then counts, in the same one WARN.
+    #[test]
+    fn a_worker_the_server_route_switch_cannot_be_handed_to_is_warned_about() {
+        let (logs, _guard) = Logs::start();
+        let handed = vec![("ROOMLERD_UPDATE_SERVER_ROUTE".into(), "0".into())];
+        let got = start_handing_on(
+            &handed,
+            || Err(anyhow::anyhow!("CreateEnvironmentBlock failed (err 8)")),
+            || Ok("as before"),
+        );
+        assert_eq!(got.unwrap(), "as before");
+        let warns = logs.warns();
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        let missing: Vec<&str> = [
+            "ROOMLERD_UPDATE_SERVER_ROUTE=0",
+            "reads UPDATE_SERVER_ROUTE off and the worker reads it on",
+            "a move of the route to the server",
+        ]
+        .into_iter()
+        .filter(|said| !warns[0].contains(said))
+        .collect();
+        assert!(missing.is_empty(), "{missing:?} not in {:?}", warns[0]);
     }
 
     /// FR-156 P1c-8 — when both starts fail, the attempt fails with the plain
