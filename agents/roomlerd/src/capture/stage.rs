@@ -1086,24 +1086,28 @@ impl Run {
                 CaptureEvent::Frame(frame) => {
                     first_frame = true;
                     let now = Instant::now();
+                    // The cadence admits the first frame at or after its tick,
+                    // and moves its grid on. The stage asks no sooner than its
+                    // tick, so no frame comes before it; one that did would go
+                    // to the slot all the same, its damage and motion with it.
                     if self.cadence.admit(now) {
                         counts.frames += 1;
-                        // A withheld frame is replaced like any other.
-                        self.released_at = None;
-                        let replaced = self.shared.slot.publish_with(
-                            Staged::new(frame, now),
-                            |new, mut old| {
-                                new.absorb(&mut old);
-                                old
-                            },
-                        );
-                        // Freed here, on the stage's thread, not the pump's.
-                        if let Some(old) = replaced {
-                            counts.replaced += 1;
-                            drop(old);
-                        }
                     } else {
                         counts.early += 1;
+                    }
+                    // A withheld frame is replaced like any other.
+                    self.released_at = None;
+                    let replaced =
+                        self.shared
+                            .slot
+                            .publish_with(Staged::new(frame, now), |new, mut old| {
+                                new.absorb(&mut old);
+                                old
+                            });
+                    // Freed here, on the stage's thread, not the pump's.
+                    if let Some(old) = replaced {
+                        counts.replaced += 1;
+                        drop(old);
                     }
                 }
                 CaptureEvent::Idle(IdleWhy::Unchanged) => {
