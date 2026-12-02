@@ -723,7 +723,7 @@ evidence that justifies it.
 ⚠️ **The precedent:** FR-18's field log records `dropped_stale` *"could NOT be evaluated —
 the counter was added without a reader"*. It has one now: the agent's `/derp` loop logs
 the count `stale_drops()` reads (`transport/derp.rs:461`) as `dropped_stale` whenever it moves
-(`agents/roomlerd/src/derp.rs:521`, through `drops()` since FR-148 D52, on the drop line).
+(`agents/roomlerd/src/derp.rs:526`, through `drops()` since FR-148 D52, on the drop line).
 
 | surface | addition |
 |---|---|

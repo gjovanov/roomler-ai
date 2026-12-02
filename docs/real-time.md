@@ -58,7 +58,7 @@ The shared rules live in `crates/remote_control/src/upgrade_auth.rs`.
 From 0.4.210 every native dial puts its credential in an `Authorization: Bearer`
 header whose value is marked sensitive: the daemon's control socket
 (`agents/roomlerd/src/signaling.rs:2376`), its central and regional DERP sockets
-(`agents/roomlerd/src/derp.rs:424`) and the CLI's tunnel-client socket. The URL
+(`agents/roomlerd/src/derp.rs:427`) and the CLI's tunnel-client socket. The URL
 names the role and the tenant only. The rule is one function in each client
 (`agents/roomlerd/src/ws_connect.rs:224`, `agents/roomler-cli/src/forward.rs:526`):
 
@@ -1027,7 +1027,7 @@ UDP-blocked:
     `agents/roomlerd/src/relay_probe.rs:176`, from the arm at
     `agents/roomlerd/src/signaling.rs:6464`). The arm that takes the reply fills the
     slot, which the regional dialer reads at each connect attempt
-    (`agents/roomlerd/src/derp.rs:366`), and schedules the ticket's renewal on the same
+    (`agents/roomlerd/src/derp.rs:367`), and schedules the ticket's renewal on the same
     connection, at about 90 % of its remaining validity
     (`agents/roomlerd/src/signaling.rs:6506`, `relay_probe.rs:193`).
     The renewal ends with its connection, so a later connection's ask never waits on
@@ -1458,9 +1458,9 @@ sequenceDiagram
 - It never counts an upgrade from before the failed attempt began: the loop reads the
   count as seen when each attempt starts.
 - Beside sockets that keep opening and dropping, the loop dials through the wake at most
-  once every 10 s (`PATH_WAKE_SPACING`). The limit is the loop's own. The relay keeps no
-  such spacing: it redials 1 s after a session it had opened ends
-  (`agents/roomlerd/src/derp.rs:426`, `:617`).
+  once every 10 s (`PATH_WAKE_SPACING`). The limit is the loop's own. The relay redials
+  1 s only after a session that lived 10 s, and after a shorter one it waits its ladder's
+  next step, up to 10 s (#4802, `agents/roomlerd/src/derp.rs:660`, `:631`).
 - A MAJOR network change still ends the wait at once, as before.
 
 **What it can add.** A dial that ran out its 30 s is one with no HTTP answer, whether it

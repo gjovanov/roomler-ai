@@ -699,7 +699,7 @@ fn ladder_after_drop(backoff: Duration, started_outage: bool, lasted: Duration) 
 /// FR-22 P6 — the soonest a path wake brings the next dial, counted from the
 /// start of the attempt that failed: beside sockets that keep opening and
 /// closing, this loop dials through the wake at most once every 10 s. The
-/// limit is the loop's own. The relay redials 1 s after a session it opened.
+/// limit is the loop's own. The relay redials 1 s only after a session that lived 10 s.
 const PATH_WAKE_SPACING: Duration = Duration::from_secs(10);
 
 /// FR-22 P6 — the wait before the next dial once a socket of this daemon has

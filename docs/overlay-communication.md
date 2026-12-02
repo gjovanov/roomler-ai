@@ -800,7 +800,7 @@ daemon's socket (`crates/tunnel-core/src/driver.rs:1710`) and dials none of its 
 
 | Daemon | What it sends on an idle link | Where |
 |---|---|---|
-| since agent-v0.3.0-rc.203, the first that dials `/derp` | its registration frame at once, then a Pong to each of the server's Pings: it reads its socket for the socket's whole life | `agents/roomlerd/src/derp.rs:438-449`, `:578-581` |
+| since agent-v0.3.0-rc.203, the first that dials `/derp` | its registration frame at once, then a Pong to each of the server's Pings: it reads its socket for the socket's whole life | `agents/roomlerd/src/derp.rs:441-454`, `:583-586` |
 | since agent-v0.3.0-rc.293 | a Ping of its own every 25 s too, and it dials again after 80 s with no inbound frame | `DERP_KEEPALIVE`, `DERP_RX_DEADLINE` (`agents/roomlerd/src/derp.rs:56`, `:61`) |
 
 30 s is the server's Ping, kept as it is: ten periods inside the 300 s idle timeout of
@@ -825,7 +825,7 @@ deadline on a PoP's `/derp` socket, with the same numbers, in its own code:
 | The read loop | the write task's end and a generation floor's end (FR-155 P1e) are heard first, then the frames, and the deadline last. Its end is a lost link, and the teardown that was there runs: the registry entry goes only while it is still this socket's (`remove_if(same_channel)`), so a newer registration of the key stays, and the socket leaves the list of connections the floors read | `:1407-1453`, the teardown `:1455-1462` |
 
 Its first Ping goes one period in, not at once: a daemon dials a regional relay only
-since agent-v0.3.0-rc.302 (`spawn_regional`, `agents/roomlerd/src/derp.rs:342`), so
+since agent-v0.3.0-rc.302 (`spawn_regional`, `agents/roomlerd/src/derp.rs:343`), so
 every node there pings every 25 s on its own and answers each Ping, about six frames
 in each deadline. The relay's tests run the keepalive at 1 s through
 `RelayState::ping_every` (`crates/derp-relay/src/main.rs:886`), which only a test sets: `main` builds its state
@@ -882,9 +882,9 @@ flowchart LR
 
 | Lever | Where | What it does |
 |---|---|---|
-| Age bound | `crates/tunnel-core/src/transport/derp.rs:72` (`queue_max_age`), checked by the WS writer at `agents/roomlerd/src/derp.rs:550` | The writer drops a frame that waited longer than `ROOMLERD_DERP_QUEUE_MAX_AGE_MS` (default 100) instead of sending it. That bounds the queue in time whatever the link rate: 512 frames are 33 ms at 160 Mbit/s and 1.8 s at 3 Mbit/s. `0` turns the check off, the behaviour before FR-18 |
-| Send-buffer cap | `cap_send_buffer` (`agents/roomlerd/src/derp.rs:77`), called once per connect (`:435`) | Asks for `SO_SNDBUF` = 256 KiB (`DERP_SNDBUF_BYTES`, `:40`), above the bandwidth-delay product of these paths (3 Mbit/s × 200 ms is about 75 KB) and far below the megabytes that autotuning grows. Without it, a frame the age check let through could still sit for seconds in the kernel. The cap has no switch of its own |
-| Counter | `DerpMux::note_stale_drop` (`crates/tunnel-core/src/transport/derp.rs:456`) | `dropped_stale` counts what the age bound shed. The keepalive tick logs it, with the mux's three other drop counts, when any of them changed (`agents/roomlerd/src/derp.rs:522`): *"overlay derp: carrier frames dropped (stale, full, backpressure, unrouted)"*, which keeps the `dropped_stale` and `since_last` of FR-18's shed line, *"overlay derp: shed stale carrier frames (queue age bound)"* ([every drop on the relay path](#every-drop-on-the-relay-path-and-where-it-reports-fr-148-d52)) |
+| Age bound | `crates/tunnel-core/src/transport/derp.rs:72` (`queue_max_age`), checked by the WS writer at `agents/roomlerd/src/derp.rs:555` | The writer drops a frame that waited longer than `ROOMLERD_DERP_QUEUE_MAX_AGE_MS` (default 100) instead of sending it. That bounds the queue in time whatever the link rate: 512 frames are 33 ms at 160 Mbit/s and 1.8 s at 3 Mbit/s. `0` turns the check off, the behaviour before FR-18 |
+| Send-buffer cap | `cap_send_buffer` (`agents/roomlerd/src/derp.rs:77`), called once per connect (`:438`) | Asks for `SO_SNDBUF` = 256 KiB (`DERP_SNDBUF_BYTES`, `:40`), above the bandwidth-delay product of these paths (3 Mbit/s × 200 ms is about 75 KB) and far below the megabytes that autotuning grows. Without it, a frame the age check let through could still sit for seconds in the kernel. The cap has no switch of its own |
+| Counter | `DerpMux::note_stale_drop` (`crates/tunnel-core/src/transport/derp.rs:456`) | `dropped_stale` counts what the age bound shed. The keepalive tick logs it, with the mux's three other drop counts, when any of them changed (`agents/roomlerd/src/derp.rs:527`): *"overlay derp: carrier frames dropped (stale, full, backpressure, unrouted)"*, which keeps the `dropped_stale` and `since_last` of FR-18's shed line, *"overlay derp: shed stale carrier frames (queue age bound)"* ([every drop on the relay path](#every-drop-on-the-relay-path-and-where-it-reports-fr-148-d52)) |
 
 ⚠️ **A successful set is not a cap.** The OS may apply less than was asked and
 still return success, so the daemon reads the size back with
@@ -917,11 +917,11 @@ buffer"* (`SndbufCap::log`, `agents/roomlerd/src/derp.rs:171`). It carries
 | no TCP socket under the WebSocket | WARN | *"… left at the OS default — unrecognised TLS wrapper"* |
 
 The verdict per OS and the line's fields are pinned by unit tests
-(`agents/roomlerd/src/derp.rs:1033`, `:1199`). Two more use a real loopback
+(`agents/roomlerd/src/derp.rs:1265`, `:1414`). Two more use a real loopback
 socket. In one, the cap reaches the socket under the WebSocket and reads back
-as the kernel under the test applies it (`agents/roomlerd/src/derp.rs:1111`).
+as the kernel under the test applies it (`agents/roomlerd/src/derp.rs:1343`).
 In the other, a socket filled until the kernel takes no more keeps the size its
-cap read back (`agents/roomlerd/src/derp.rs:1139`). CI runs them on Linux and
+cap read back (`agents/roomlerd/src/derp.rs:1371`). CI runs them on Linux and
 Windows.
 
 ⚠️ **To read the cap on a host, grep its log for `overlay derp: send buffer`.**
@@ -994,7 +994,7 @@ receiving node's line tells `backpressure` and `unrouted`.
 | Where | It drops a frame when | Counted in | Reported on |
 |---|---|---|---|
 | sending node, `DerpConn::send_to` (`crates/tunnel-core/src/transport/derp.rs:307`) | the shared outbound queue already holds 512 frames (`OUTBOUND_QUEUE`, `:55`) | `dropped_full` (`:308`), one count for every conn of the mux | the drop line |
-| sending node, the WS writer (`agents/roomlerd/src/derp.rs:550`) | the frame waited past the age bound (above) | `dropped_stale` (`DerpMux::note_stale_drop`, `crates/tunnel-core/src/transport/derp.rs:456`) | the drop line |
+| sending node, the WS writer (`agents/roomlerd/src/derp.rs:555`) | the frame waited past the age bound (above) | `dropped_stale` (`DerpMux::note_stale_drop`, `crates/tunnel-core/src/transport/derp.rs:456`) | the drop line |
 | relay, both: central `forward_frame` (`crates/modules/network/src/derp.rs:1064`), regional (`crates/derp-relay/src/main.rs:1600`) | a bulk frame of an org past its plan's monthly relay (FR-115) | `derp_allowance_shaped_total` | INFO, at most one per network and source per 30 s (central) or per network per 10 s (regional) |
 | central relay only (`crates/modules/network/src/derp.rs:1046`, `:1086`) | the overlay ACL denies the pair; a tunnel-leg frame over its rate | `derp_acl_denied_total` (#4805); `derp_tunnel_shaped_total` | INFO `derp: dropped a frame the overlay ACL denies`, and the shaper's INFO, each at most one per network and source per 30 s |
 | relay, both: central (`crates/modules/network/src/derp.rs:1106`), regional (`crates/derp-relay/src/main.rs:1611`) | no registration for (network, dst) here: the peer is offline, or registered on another pod or relay | `derp_miss_total` | INFO, at most one per network and destination per 30 s; on the central relay also its census line each minute (`crates/modules/network/src/derp.rs:327`) |
@@ -1011,7 +1011,7 @@ nothing outside `derp.rs`, so it is not on the drop line either.
 (`DerpMux::drops`, `crates/tunnel-core/src/transport/derp.rs:468`) on every
 keepalive tick, every 25 s from the connect (`DERP_KEEPALIVE`,
 `agents/roomlerd/src/derp.rs:56`), and writes one INFO line when any of them
-moved since the line before (`DropLine::due`, `:232`, called at `:522`). A
+moved since the line before (`DropLine::due`, `:232`, called at `:527`). A
 carrier that drops nothing stays silent. A node with a regional relay writes
 one line per socket, each under its own `relay`. The counts are the mux's for
 its life, so a reconnect keeps them, and a line's moves read across it.

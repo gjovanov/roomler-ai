@@ -12164,7 +12164,7 @@ pub(crate) mod shaped_link {
     /// - **The owner task** takes one frame at a time. A frame that waited
     ///   longer than the bound is dropped, `dropped_stale`; any other is
     ///   written, and the task waits for the write
-    ///   (`agents/roomlerd/src/derp.rs:550-558`). The bound defaults to 100 ms
+    ///   (`agents/roomlerd/src/derp.rs:555-563`). The bound defaults to 100 ms
     ///   and 0 turns the check off (`crates/tunnel-core/src/transport/derp.rs:72-77`),
     ///   which is `None` here.
     /// - **The socket** is the first hop of the [`ShapedConn`] behind the

@@ -1813,7 +1813,7 @@ the agent's /derp writer between SCTP and the shaped link (`RelayWriter`,
 in a channel of 512 frames that drops a frame when full
 (`crates/tunnel-core/src/transport/derp.rs:55`, `:290-318`). Its owner task drops a frame
 that waited longer than the age bound and otherwise waits for the write
-(`agents/roomlerd/src/derp.rs:550-558`): 100 ms, and 0 for off
+(`agents/roomlerd/src/derp.rs:555-563`): 100 ms, and 0 for off
 (`crates/tunnel-core/src/transport/derp.rs:72-77`). Behind it the /derp socket holds
 212,992 bytes, the 256 KiB the agent asks for as Linux clamps it
 (`agents/roomlerd/src/derp.rs:40`, `:73-76`). The carrier is TCP and loses nothing it was
