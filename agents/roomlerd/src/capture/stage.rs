@@ -156,9 +156,17 @@ fn interval_of(fps: u32) -> Duration {
 /// value the reader has not taken yet is replaced. The mutex is held for the
 /// swap only, and the reader waits on the notify.
 pub struct LatestSlot<T> {
-    value: Mutex<Option<T>>,
+    value: Mutex<Kept<T>>,
     wake: tokio::sync::Notify,
     closed: AtomicBool,
+}
+
+/// The slot's value, and whether the reader may take it.
+struct Kept<T> {
+    value: Option<T>,
+    /// Kept back from the reader ([`LatestSlot::withhold`]) until the writer
+    /// replaces it or hands it over ([`LatestSlot::refresh`]).
+    withheld: bool,
 }
 
 impl<T> Default for LatestSlot<T> {
@@ -170,7 +178,10 @@ impl<T> Default for LatestSlot<T> {
 impl<T> LatestSlot<T> {
     pub fn new() -> Self {
         Self {
-            value: Mutex::new(None),
+            value: Mutex::new(Kept {
+                value: None,
+                withheld: false,
+            }),
             wake: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
         }
@@ -184,21 +195,67 @@ impl<T> LatestSlot<T> {
 
     /// [`Self::publish`], with the replaced value folded into the new one under
     /// the same hold of the lock, so no reader takes the new value without what
-    /// the old one carried. Hands back what `fold` made of the old one.
+    /// the old one carried. Hands back what `fold` made of the old one. A
+    /// withheld value is replaced like any other, and the new one is not.
     pub fn publish_with<R>(&self, mut value: T, fold: impl FnOnce(&mut T, T) -> R) -> Option<R> {
         let replaced = {
-            let mut slot = lock(&self.value);
-            let replaced = slot.take().map(|old| fold(&mut value, old));
-            *slot = Some(value);
+            let mut kept = lock(&self.value);
+            let replaced = kept.value.take().map(|old| fold(&mut value, old));
+            *kept = Kept {
+                value: Some(value),
+                withheld: false,
+            };
             replaced
         };
         self.wake.notify_one();
         replaced
     }
 
-    /// The value, if one is waiting.
+    /// The value, if one is waiting and not withheld.
     pub fn try_take(&self) -> Option<T> {
-        lock(&self.value).take()
+        let mut kept = lock(&self.value);
+        if kept.withheld {
+            return None;
+        }
+        kept.value.take()
+    }
+
+    /// Keep the value now in the slot back from the reader, until the writer
+    /// replaces it or hands it over. Whether there was one.
+    pub fn withhold(&self) -> bool {
+        let mut kept = lock(&self.value);
+        kept.withheld = kept.value.is_some();
+        kept.withheld
+    }
+
+    /// Hand a withheld value over after all, `renew` run on it first. Whether
+    /// there was one.
+    pub fn refresh(&self, renew: impl FnOnce(&mut T)) -> bool {
+        let renewed = {
+            let mut guard = lock(&self.value);
+            let kept = &mut *guard;
+            if kept.withheld
+                && let Some(value) = kept.value.as_mut()
+            {
+                renew(value);
+                kept.withheld = false;
+                true
+            } else {
+                false
+            }
+        };
+        if renewed {
+            self.wake.notify_one();
+        }
+        renewed
+    }
+
+    /// The value, withheld or not: the writer's last word, so it is freed on
+    /// the writer's side.
+    pub fn drain(&self) -> Option<T> {
+        let mut kept = lock(&self.value);
+        kept.withheld = false;
+        kept.value.take()
     }
 
     /// The value, waiting for one until `deadline`: the pump's take.
@@ -539,6 +596,12 @@ struct Shared {
     stopped: Mutex<Option<StopWhy>>,
     took: Mutex<Option<Took>>,
     rungs: AtomicU32,
+    /// The pump's gate holds: the stage asks nothing ([`Stage::hold`]).
+    held: AtomicBool,
+    /// The pump's pace, 0 while it keeps up ([`Stage::pace`]).
+    paced: AtomicU32,
+    /// How many times the gate opened again.
+    releases: AtomicU32,
     ended: Mutex<bool>,
     ended_cv: Condvar,
 }
@@ -591,7 +654,7 @@ impl Drop for EndGuard {
                 ));
             }
         }
-        drop(shared.slot.try_take());
+        drop(shared.slot.drain());
         shared.slot.close();
         *lock(&shared.ended) = true;
         shared.ended_cv.notify_all();
@@ -626,14 +689,33 @@ impl Stage {
     /// rate, `None` while it keeps up): the cadence asks at the lower of it and
     /// the capture's own rate (§6.2), and a hold ends. Called on every pass;
     /// the stage hears a change only.
+    ///
+    /// When a hold ends, the frame the stage kept through it was captured
+    /// before the gate opened, so the pump does not take it as it is: it is
+    /// withheld here, before the pump's next take, and the stage asks at once.
+    /// Its next frame takes the kept one's damage and motion in; or, when the
+    /// capture says nothing changed, the kept frame is the screen now, and goes
+    /// to the pump stamped then.
     pub fn pace(&self, paced: Option<u32>) {
-        let _ = paced;
+        let shared = &self.shared;
+        let released = shared.held.swap(false, Ordering::AcqRel);
+        if released {
+            shared.slot.withhold();
+            shared.releases.fetch_add(1, Ordering::AcqRel);
+        }
+        let paced = paced.map_or(0, |p| p.max(1));
+        let moved = shared.paced.swap(paced, Ordering::AcqRel) != paced;
+        if released || moved {
+            shared.commanded.notify_one();
+        }
     }
 
     /// The pump's gate holds (its link or a follower is congested): the stage
-    /// asks nothing until the next [`Self::pace`], and keeps its newest frame
-    /// back from the slot for then.
-    pub fn hold(&self) {}
+    /// asks nothing until the next [`Self::pace`], so it reads back no frame
+    /// the pump would not take. An ask already in flight finishes.
+    pub fn hold(&self) {
+        self.shared.held.store(true, Ordering::Release);
+    }
 }
 
 impl Drop for Stage {
@@ -774,6 +856,9 @@ pub fn start(
         stopped: Mutex::new(None),
         took: Mutex::new(None),
         rungs: AtomicU32::new(0),
+        held: AtomicBool::new(false),
+        paced: AtomicU32::new(0),
+        releases: AtomicU32::new(0),
         ended: Mutex::new(false),
         ended_cv: Condvar::new(),
     });
@@ -798,6 +883,8 @@ pub fn start(
                     fps_asked: false,
                     cap: None,
                     facts,
+                    releases: 0,
+                    released_at: None,
                     label,
                 };
                 runtime.block_on(stage.run(capturer));
@@ -854,6 +941,10 @@ struct Run {
     cap: Option<Option<(u32, u32)>>,
     /// The capture's facts as the stage read them last; the pump reads a copy.
     facts: Facts,
+    /// The gate's releases the stage has seen.
+    releases: u32,
+    /// When the gate last opened, until the capture says what it sees now.
+    released_at: Option<Instant>,
     label: String,
 }
 
@@ -861,6 +952,22 @@ impl Run {
     /// Hand the pump the facts as they stand.
     fn publish_facts(&self) {
         *lock(&self.shared.facts) = self.facts;
+    }
+
+    /// The cadence's rate: the capture's own, or the pump's pace below it.
+    fn rate(&self) -> u32 {
+        match self.shared.paced.load(Ordering::Acquire) {
+            0 => self.fps,
+            paced => paced.min(self.fps),
+        }
+    }
+
+    /// The capture says the screen is as it was: a frame withheld when the
+    /// gate opened is the screen now, and goes to the pump stamped now.
+    fn hand_over_withheld(&mut self) {
+        self.released_at = None;
+        let now = Instant::now();
+        self.shared.slot.refresh(|staged| staged.captured_at = now);
     }
 
     async fn run(mut self, mut capturer: Box<dyn ScreenCapture>) {
@@ -892,6 +999,24 @@ impl Run {
                 (opened_at, first_frame, told_no_frame) = (Instant::now(), false, false);
             }
 
+            // The pump's gate (§6.2): while it holds the stage asks nothing,
+            // and once it opens the stage asks at once, so the first frame the
+            // pump takes was captured after it opened.
+            let releases = self.shared.releases.load(Ordering::Acquire);
+            if releases != self.releases {
+                self.releases = releases;
+                self.released_at = Some(Instant::now());
+                self.cadence.restart();
+            }
+            if self.shared.held.load(Ordering::Acquire) {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return,
+                    _ = self.shared.commanded.notified() => continue,
+                }
+            }
+            self.cadence.set_fps(self.rate());
+
             // The tick: the stage asks no sooner, so it reads back no frame the
             // cadence would not admit.
             if let Some(tick) = self.cadence.next_tick()
@@ -906,6 +1031,10 @@ impl Run {
             }
             if stop.is_cancelled() {
                 return;
+            }
+            // A hold that came while the stage waited for its tick.
+            if self.shared.held.load(Ordering::Acquire) {
+                continue;
             }
 
             let asked = Instant::now();
@@ -926,6 +1055,8 @@ impl Run {
                     let now = Instant::now();
                     if self.cadence.admit(now) {
                         counts.frames += 1;
+                        // A withheld frame is replaced like any other.
+                        self.released_at = None;
                         let replaced = self.shared.slot.publish_with(
                             Staged::new(frame, now),
                             |new, mut old| {
@@ -942,9 +1073,23 @@ impl Run {
                         counts.early += 1;
                     }
                 }
-                CaptureEvent::Idle(IdleWhy::Unchanged) => counts.idle += 1,
+                CaptureEvent::Idle(IdleWhy::Unchanged) => {
+                    counts.idle += 1;
+                    self.hand_over_withheld();
+                }
                 CaptureEvent::Waiting(why) => {
                     counts.waiting += 1;
+                    // A capture that says "unchanged" at once (scrap's acquire
+                    // of 0) never says Idle: a frame withheld at the gate is
+                    // the screen now once a cadence interval has passed with no
+                    // fresh one. A parked capture keeps it until it wakes.
+                    if why == WaitWhy::AtOnce
+                        && self
+                            .released_at
+                            .is_some_and(|at| at.elapsed() >= self.cadence.interval())
+                    {
+                        self.hand_over_withheld();
+                    }
                     if why == WaitWhy::NoFirstFrame && !told_no_frame {
                         told_no_frame = true;
                         tracing::info!(
@@ -1624,6 +1769,8 @@ mod tests {
         /// a call that blocks (a Windows open's waits, a portal ask's reap).
         Blocking(Duration),
         Panic,
+        /// Nothing new, at once: scrap's acquire of 0 on a still screen.
+        AtOnce,
     }
 
     /// What the fakes saw, shared with the test.
@@ -1705,6 +1852,7 @@ mod tests {
             let ask = (*lock(&self.seen.next)).unwrap_or(scripted);
             match ask {
                 Ask::Blocking(held) => std::thread::sleep(held),
+                Ask::AtOnce => {}
                 _ => tokio::time::sleep(ms(1)).await,
             }
             match ask {
@@ -1720,6 +1868,7 @@ mod tests {
                     tokio::time::sleep(ms(15)).await;
                     Ok(None)
                 }
+                Ask::AtOnce => Ok(None),
                 Ask::Fail => Err(anyhow::anyhow!("the fake's device is gone")),
                 Ask::StopAtScreen => Err(StoppedAtScreen.into()),
                 Ask::Panic => panic!("the fake capture panicked"),
@@ -2316,6 +2465,51 @@ mod tests {
         assert!(
             took.captured_at >= opened,
             "stamped when the capture said nothing changed"
+        );
+        drop((capture, stage));
+    }
+
+    /// A capture whose "nothing changed" comes at once, as scrap's acquire of 0
+    /// does, never says so by waiting: the frame kept through the hold goes to
+    /// the pump once a cadence interval has passed with no fresh one, and not
+    /// before, stamped then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kept_frame_goes_over_a_cadence_interval_on_when_the_capture_answers_at_once() {
+        let seen = Arc::new(Seen::default());
+        let first = Fake::new("fake", &[], Ask::Frame, &seen);
+        let (mut capture, stage) = start(
+            first,
+            20,
+            "test14b",
+            opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        let stage = stage.expect("a stage");
+        let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+        tokio::time::sleep(ms(120)).await;
+        stage.hold();
+        *lock(&seen.next) = Some(Ask::AtOnce);
+        tokio::time::sleep(ms(100)).await;
+        let last = seen.asks.load(Ordering::SeqCst) as u64;
+        let opened = Instant::now();
+        stage.pace(None);
+        assert!(
+            matches!(capture.next_frame().await, Ok(None)),
+            "nothing within the interval: the capture may still have a fresh one"
+        );
+        let got = ask_until(&mut capture, ms(2000), is_frame).await;
+        let Ok(Some(kept)) = got else {
+            panic!("the kept frame, a cadence interval on");
+        };
+        assert!(
+            kept.monotonic_us <= last,
+            "a frame from before the gate: ask {} of {last}",
+            kept.monotonic_us
+        );
+        let took = stage.took().expect("what it stands for");
+        assert!(
+            took.captured_at >= opened + interval_of(20),
+            "stamped once the interval had passed"
         );
         drop((capture, stage));
     }
