@@ -746,8 +746,8 @@ in place for its key, which stays. A refusal writes nothing. A rotation ends the
 device's registrations below its new generation on every pod: in the hook on the
 pod that commits, through the control event `end_below_generation` on every other,
 and in each pod's own check once a period of `rc.presence_sweep_secs`. An equal or
-a higher generation re-registers last-writer-wins, as above. With the rotation
-off, its default until FR-155's P1f, none of this runs. The log lines are in
+a higher generation re-registers last-writer-wins, as above. The rotation is on
+by default since FR-155's P1f; switched off, none of this runs. The log lines are in
 [real-time.md § DERP](real-time.md#derp); the design and its argument are in
 [FR-155](fr/FR-155-one-row-new-credentials.md#only-the-devices-current-generation-holds-its-derp-registration-p1d).
 
