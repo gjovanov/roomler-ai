@@ -711,7 +711,7 @@ save with every owner and entry as found, and Setup and `roomlerd enroll
 
 At the same location, `roomlerd re-enroll` and `roomlerd org` load only the
 config file they judged as the machine's, read through the same open file
-(`crates/agent-core/src/config.rs:5159`; `may_load`,
+(`crates/agent-core/src/config.rs:5214`; `may_load`,
 `crates/agent-core/src/machine_tree.rs:1608`). The as-found rule reads the
 file's owner and DACL through that handle, with no repair, and the bytes they
 load come through it too. A config that was not the machine's as found is
@@ -720,6 +720,20 @@ folder, a file this process may not read, or one that does not open for any
 other reason is refused, whatever that switch reads. With no config there,
 `roomlerd re-enroll` refuses, and the `roomlerd org` verbs load only the copy a
 start would restore it from (#4176).
+
+On the same host, the desktop companion of a machine-wide service uses the
+machine config (`active_config_in`, `agents/roomler-desktop/src/commands.rs:461`;
+`read_machine_config`, `crates/agent-core/src/config.rs:5146`) only when it
+judged that file the machine's as found, by the same rule, read through the same
+open file, with the check always on, whatever `ROOMLERD_MACHINE_TREE_CHECK` reads
+(that switch is the service's). Choosing and reading the machine config repairs
+nothing, reads no copy and writes nothing there. Otherwise the companion uses the
+person's own per-user config: with no config there, with one this process may
+not read, and, with one WARN, with one that was not the machine's as found, which
+is what the service runs on such a host (#3387). One that does not open for any
+other reason leaves no config in use, and each action says to try again. Every
+action of the companion acts on the config in use, or on the device service's own
+answer ([`desktop-companion.md`](desktop-companion.md) §3.3, #4787).
 
 The SYSTEM service's FR-94 anchor is no file: it is read only from `HKLM\SOFTWARE\Roomler\ExecService`, a key that SYSTEM or Administrators own and no other account may change, read or create, below a parent no other account may change, neither of them a registry link (#3737, [`fleet-rpc.md`](fleet-rpc.md#where-the-anchor-lives-3737)). A writer makes a key that fails that check again rather than sealing it where it stands, so a handle opened while it was loose reaches nothing.
 

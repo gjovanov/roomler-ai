@@ -264,7 +264,7 @@ impl HeldAt {
 /// config this person reads holds none: the config to look for.
 ///
 /// - **Windows**: the machine-global one, when the machine-wide service is
-///   registered (`scmService`), as [`active_config`] reads it. A
+///   registered (`scmService`), as [`active_config`] looks for it. A
 ///   per-user install with a machine copy left behind is not asked.
 /// - **Linux**: [`ROOT_CONFIG`], when the root unit is registered
 ///   (`systemDaemon`). A per-user install is not asked.
@@ -370,24 +370,50 @@ fn resolve_log_dir_string(is_scm: bool) -> String {
 /// The config the companion reads ([`active_config`]): where it is, and what
 /// it holds.
 #[derive(Debug)]
-struct ActiveConfig {
-    path: PathBuf,
+enum ActiveConfig {
+    /// The person's own per-user config, read and written by its path.
+    /// `machine_not_used`: why the machine config, which is there, is not
+    /// used.
+    PerUser {
+        path: PathBuf,
+        machine_not_used: Option<String>,
+    },
+    /// The machine config, judged the machine's as found, and what the open
+    /// that was judged held.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Machine {
+        path: PathBuf,
+        held: Result<Box<AgentConfig>, String>,
+    },
 }
 
 impl ActiveConfig {
     /// The person's own per-user config at `path`.
     fn persons(path: PathBuf) -> Self {
-        Self { path }
+        Self::PerUser {
+            path,
+            machine_not_used: None,
+        }
     }
 
     /// Where it is: what a save writes, and the folder the page shows.
     fn path(&self) -> &PathBuf {
-        &self.path
+        match self {
+            Self::PerUser { path, .. } | Self::Machine { path, .. } => path,
+        }
     }
 
-    /// What it holds. No file there is `Ok(None)` ([`load_if_there`]).
+    /// What it holds. No file there is `Ok(None)` ([`load_if_there`]). The
+    /// machine config is what its judged open held: it is not read again, and
+    /// nothing is recovered or written.
     fn load(&self) -> Result<Option<AgentConfig>, String> {
-        load_if_there(&self.path)
+        match self {
+            Self::PerUser { path, .. } => load_if_there(path),
+            Self::Machine { held, .. } => held
+                .as_ref()
+                .map(|cfg| Some(AgentConfig::clone(cfg)))
+                .map_err(|e| format!("Loading config: {e}")),
+        }
     }
 }
 
@@ -417,40 +443,68 @@ fn active_config(is_scm: bool) -> Result<ActiveConfig, String> {
 
 /// [`active_config`] with the machine config under `tree` and the person's
 /// own at `per_user`. A per-user install never looks at the machine config.
-/// Pure decision in [`choose_config_path`] so the precedence is locked by a
-/// test.
+/// A machine-wide service's companion uses the machine config only when this
+/// process judged it the machine's as found, by the rule `roomlerd re-enroll`
+/// loads it with, through the one open it reads it by
+/// ([`config::read_machine_config`]), with the check always on, whatever
+/// `ROOMLERD_MACHINE_TREE_CHECK` reads (that switch is the service's).
+/// Choosing and reading it repairs nothing, reads no copy and writes nothing.
+///
+/// With no machine config the person's own is used: the service runs on it
+/// until a machine enrollment is written (#3387). With one this process may
+/// not read, the person's own as well; where that holds no enrollment, the
+/// status takes the device service's word. With one that was not the
+/// machine's as found, the person's own too, as the service runs on such a
+/// host, and one WARN says so. One that does not open for another reason is
+/// an error that says to try again.
 #[cfg(windows)]
 fn active_config_in(
     is_scm: bool,
     tree: &roomler_node_core::machine_tree::MachineTree,
     per_user: PathBuf,
 ) -> Result<ActiveConfig, String> {
+    use config::MachineConfig;
     if !is_scm {
         return Ok(ActiveConfig::persons(per_user));
     }
-    let mg = tree.config();
-    let mg_exists = mg.exists();
-    Ok(ActiveConfig {
-        path: choose_config_path(is_scm, mg_exists, mg, per_user),
-    })
+    match config::read_machine_config(tree, roomler_node_core::machine_tree::Switches::ON) {
+        MachineConfig::TheMachines(held) => Ok(ActiveConfig::Machine {
+            path: tree.config(),
+            held,
+        }),
+        MachineConfig::Absent | MachineConfig::Denied(_) => Ok(ActiveConfig::persons(per_user)),
+        MachineConfig::NotTheMachines(why) => {
+            note_machine_config_not_used(&tree.config(), &why, &per_user);
+            Ok(ActiveConfig::PerUser {
+                path: per_user,
+                machine_not_used: Some(why),
+            })
+        }
+        MachineConfig::Failed(why) => Err(format!(
+            "The machine-wide configuration at {} could not be opened ({why}). Try again.",
+            tree.config().display()
+        )),
+    }
 }
 
-/// Machine-global only for an SCM-service flavour AND when the file exists
-/// (an SCM install with no machine enrollment runs the person's own per-user
-/// config, as that person, until one is written: #3387); per-user in every
-/// other case.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn choose_config_path(
-    is_scm: bool,
-    machine_global_exists: bool,
-    machine_global: PathBuf,
-    default: PathBuf,
-) -> PathBuf {
-    if is_scm && machine_global_exists {
-        machine_global
-    } else {
-        default
+/// The WARN of a machine config at `path` that is not used (`why`), with the
+/// person's own config at `per_user` used instead: once a path and reason per
+/// process, as the status chooses the config at every poll.
+#[cfg(windows)]
+fn note_machine_config_not_used(path: &Path, why: &str, per_user: &Path) {
+    static NOTED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = (path.to_path_buf(), why.to_string());
+    if noted.contains(&seen) {
+        return;
     }
+    noted.push(seen);
+    tracing::warn!(
+        path = %path.display(),
+        reason = %why,
+        config = %per_user.display(),
+        "machine config: not the machine's as found, so this person's own config is used"
+    );
 }
 
 /// Is `path` the machine-global config? (`machine_global_config_path` is
@@ -785,11 +839,22 @@ pub async fn cmd_re_enroll(token: String) -> Result<StatusReport, String> {
 /// The enrollment a re-enroll refreshes: the one the config in use holds.
 /// FR-43 P3a — a file with no enrollment has nothing to refresh. #3996 — nor
 /// has a file that is not there: the device service holds the enrollment.
+/// Where the machine config is there and not used (`active_config_in`), a
+/// fresh one is written by Setup, and the answer says so.
 fn re_enroll_base(active: &ActiveConfig) -> Result<AgentConfig, String> {
-    active
-        .load()?
-        .filter(AgentConfig::has_primary_enrollment)
-        .ok_or_else(enrollment_elsewhere)
+    if let Some(cfg) = active.load()?.filter(AgentConfig::has_primary_enrollment) {
+        return Ok(cfg);
+    }
+    match active {
+        ActiveConfig::PerUser {
+            machine_not_used: Some(why),
+            ..
+        } => Err(format!(
+            "This device's machine-wide configuration is not used: {why}. Run Setup, or \
+             `roomlerd enroll --machine-global` from an elevated prompt, to write a fresh one."
+        )),
+        _ => Err(enrollment_elsewhere()),
+    }
 }
 
 /// S1b — ask the RUNNING daemon to archive the stale config copy (the
@@ -5015,33 +5080,6 @@ mod tests {
                 audio: false
             })
         );
-    }
-
-    /// The split-brain lock: machine-global is read ONLY under an SCM
-    /// flavour — a stale `%PROGRAMDATA%` config from an old perMachine
-    /// install must never shadow a per-user daemon's real config, and an
-    /// SCM install falls back to per-user until the daemon self-heals the
-    /// machine-global copy into place.
-    #[test]
-    fn choose_config_prefers_machine_global_only_for_scm() {
-        let mg = PathBuf::from("mg/config.toml");
-        let user = PathBuf::from("user/config.toml");
-        assert_eq!(
-            choose_config_path(true, true, mg.clone(), user.clone()),
-            mg,
-            "SCM flavour + machine-global present must read machine-global"
-        );
-        assert_eq!(
-            choose_config_path(true, false, mg.clone(), user.clone()),
-            user,
-            "SCM flavour before self-heal falls back to per-user"
-        );
-        assert_eq!(
-            choose_config_path(false, true, mg.clone(), user.clone()),
-            user,
-            "a per-user daemon never reads a (stale) machine-global config"
-        );
-        assert_eq!(choose_config_path(false, false, mg, user.clone()), user);
     }
 
     #[test]
