@@ -817,7 +817,7 @@ async fn a_rotation_ends_the_connections_of_earlier_generations() {
 
 /// The device's overlay node row, as its join writes it: what a DERP
 /// registration resolves and checks its key against. Returns the network.
-async fn seed_node(
+pub(crate) async fn seed_node(
     app: &TestApp,
     seeded: &crate::fixtures::seed::SeededTenant,
     agent_id: &str,
@@ -866,7 +866,7 @@ async fn seed_node(
 
 /// A DERP socket of `token`, upgraded; `send_registration` sends its
 /// registration frame.
-async fn open_derp(app: &TestApp, token: &str) -> Ws {
+pub(crate) async fn open_derp(app: &TestApp, token: &str) -> Ws {
     let url = format!("ws://{}/derp?token={}", app.addr, rk::urlencode(token));
     let (ws, _) = tokio_tungstenite::connect_async(&url)
         .await
@@ -875,13 +875,13 @@ async fn open_derp(app: &TestApp, token: &str) -> Ws {
 }
 
 /// The registration frame: the node's key.
-async fn send_registration(ws: &mut Ws, key: [u8; 32]) {
+pub(crate) async fn send_registration(ws: &mut Ws, key: [u8; 32]) {
     ws.send(Message::Binary(key.to_vec().into()))
         .await
         .expect("the registration frame");
 }
 
-fn derp_registered(app: &TestApp, network: ObjectId, key: [u8; 32]) -> bool {
+pub(crate) fn derp_registered(app: &TestApp, network: ObjectId, key: [u8; 32]) -> bool {
     app.state
         .network()
         .derp_registry
@@ -889,7 +889,7 @@ fn derp_registered(app: &TestApp, network: ObjectId, key: [u8; 32]) -> bool {
 }
 
 /// Wait until `key` is registered on `app`'s pod, or until it is not.
-async fn wait_derp(app: &TestApp, network: ObjectId, key: [u8; 32], registered: bool) {
+pub(crate) async fn wait_derp(app: &TestApp, network: ObjectId, key: [u8; 32], registered: bool) {
     for _ in 0..100 {
         if derp_registered(app, network, key) == registered {
             return;
@@ -917,7 +917,12 @@ async fn derp_closes(ws: &mut Ws, wait: Duration) -> bool {
 
 /// Whether a frame that `from`, registered under `from_key`, sends to
 /// `to_key` reaches `to`, with the sender's key in front of the payload.
-async fn derp_relays(from: &mut Ws, from_key: [u8; 32], to: &mut Ws, to_key: [u8; 32]) -> bool {
+pub(crate) async fn derp_relays(
+    from: &mut Ws,
+    from_key: [u8; 32],
+    to: &mut Ws,
+    to_key: [u8; 32],
+) -> bool {
     let payload = b"fr155-p1d";
     let mut frame = to_key.to_vec();
     frame.extend_from_slice(payload);
