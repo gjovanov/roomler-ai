@@ -282,7 +282,7 @@ one dials again by itself.
 |---|---|---|
 | The page | It dials again 3 s later, each time, whatever ended the socket. Its close handler takes no event, so it reads no close code. A line sent ahead of the close reaches its message handler, which has no case for one | `socket.onclose` and `socket.onmessage`, `ui/src/stores/ws.ts` |
 | `roomler`, the tunnel client | It dials again 1 s later when its data plane had come up. In every other case its wait doubles from 1 s to 30 s. It reads the server's typed answers ahead of a close: the ones that cannot heal end the process, and every other one leaves it dialing | `reconnect`, `agents/roomler-cli/src/forward.rs`; `refused_for_good`, `crates/tunnel-core/src/refusal.rs` |
-| A daemon, on the relay | It dials again about 1 s after any socket that was accepted. Its wait grows only while dials fail, to 10 s. It reads no text on this socket | `DERP_BACKOFF_MAX` and `run`, `agents/roomlerd/src/derp.rs` |
+| A daemon, on the relay | It dials again about 1 s after any socket that was accepted. Its wait grows only while dials fail, to 10 s. A daemon that carries #4802 dials again 1 s after a socket that lived 10 s, and after one that ended sooner its wait climbs as after a failed dial. It reads no text on this socket | `DERP_BACKOFF_MAX` and `run`, `agents/roomlerd/src/derp.rs` |
 
 So a close that tells a client to stay away reaches no client that would. The rule for these roles is the one a
 device's sockets follow: the budget ends a socket that nobody is using. What that is differs for each role, and a

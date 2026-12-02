@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
 
-//! FR-148 P0, steps 4b-3 and 4b-4: the open-time train's task beside a
+//! FR-148 P0, steps 4b-3 to 4b-5: the open-time train's task beside a
 //! session, every way it ends, the association's window (its snapshot at the
 //! train's start, its lowering as the flight drains, its restore before the
-//! first frame), and the train's line, ran or skipped ([`emit_train`]). **No
-//! session calls either yet**: 4b-7 adds the switch and the wrappers' skip
-//! lines, 4b-8 starts the task in the leader pump and writes its line, and 4b-5
-//! adds what it counts (`docs/rate-control.md`, "In a session (4b)").
+//! first frame), what the train counts in a session (`Tally`), and its line,
+//! ran or skipped ([`emit_train`]). **No session calls either yet**: 4b-7 adds
+//! the switch and the wrappers' skip lines, and 4b-8 starts the task in the
+//! leader pump and writes its line (`docs/rate-control.md`, "In a session (4b)").
 //!
 //! **What the task holds (R11).** The association's clock, gauges and pacer,
 //! which are atomics and keep no association alive; its [`WindowHandle`], a
@@ -17,10 +17,12 @@
 //! transport's accessors, which never wait: one that answers `None` (no
 //! association yet, or a slot `stop()` holds) is asked again each tick,
 //! within [`NO_ASSOCIATION`]. The connection is upgraded to create
-//! `rc-probe` (R2), inside [`NO_CHANNEL`], and 4b-5 upgrades it for the two
-//! pair reads. The snapshot holds the association's state while it waits for
-//! the association's lock, inside [`NO_SNAPSHOT`]; the lowering and the
-//! restore never wait. Nothing else is strong.
+//! `rc-probe` (R2), inside [`NO_CHANNEL`], and for the two pair reads (D31),
+//! each inside [`PAIR_READ`]; the session's control channel is a `Weak`
+//! too, upgraded for one read of its buffered amount at a time (C3). The
+//! snapshot holds the association's state while it waits for the
+//! association's lock, inside [`NO_SNAPSHOT`]; the lowering and the restore
+//! never wait. Nothing else is strong.
 //!
 //! **Every end** is an [`End`], each with its bound (C8). The token is a
 //! child of the session's `session_end` that the pump's guard also cancels
@@ -66,6 +68,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+use webrtc::ice_transport::ice_candidate_pair::RTCIceCandidatePair;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::sctp::association::delivery::{Delivery, DeliveryClock};
 use webrtc::sctp::association::gauges::{GaugeReader, Gauges};
@@ -73,6 +76,7 @@ use webrtc::sctp::association::pacer::PaceSwitch;
 use webrtc::sctp::association::windows::{Lowered, RestoreRefusal, WindowHandle, Windows};
 use webrtc::sctp_transport::RTCSctpTransport;
 
+use crate::media_inflight::PairWatch;
 use crate::media_train::{DEADLINE, Pace, Pacing, Reading, Step, Stop, Train, Trials, Unit};
 
 pub use self::one_exit::run;
@@ -95,6 +99,14 @@ pub const LOWER_WAIT: Duration = Duration::from_millis(10);
 pub const RESTORE_FOR: Duration = Duration::from_secs(5);
 /// The probe channel's label (D31).
 pub const PROBE_LABEL: &str = "rc-probe";
+/// C3: how long past the least round trip control's buffered amount may
+/// stand above 0 without falling before the train yields (`yield`). A
+/// constant, not a knob (D41).
+pub const YIELD_AFTER: Duration = Duration::from_millis(100);
+/// How long one read of the selected candidate pair may take, at the
+/// train's start and at its stop (D31, C8's `path_changed`). A read past it
+/// finds no pair, which is no change.
+pub const PAIR_READ: Duration = Duration::from_millis(100);
 
 /// How the task ended: C8's table, and `first_frame_first`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,12 +303,26 @@ pub enum Unopened {
 pub trait Link: Send + Sync {
     type Writer: ProbeWriter;
     type Windows: WindowCalls;
+    /// The session's control channel, whose buffered amount the yield reads
+    /// (C3).
+    type Control: ProbeWriter;
     /// The association's handles, from accessors that never wait.
     fn handles(&self) -> Reach<Handles<Self::Windows>>;
     /// Opens `rc-probe`, ordered and reliable (D34).
     fn open_probe(&self) -> impl Future<Output = Result<Self::Writer, Unopened>> + Send;
     /// Whether the session still holds its connection.
     fn alive(&self) -> bool;
+    /// The session's control channel, as a `Weak` (R11): the task upgrades
+    /// it for one read at a time, and keeps nothing strong. `None` when the
+    /// session has none: the task then reads no yield.
+    fn control(&self) -> Option<Weak<Self::Control>> {
+        None
+    }
+    /// The selected candidate pair, read once (D31, R13): `None` when the
+    /// connection is gone or no pair is selected.
+    fn pair(&self) -> impl Future<Output = Option<RTCIceCandidatePair>> + Send {
+        async { None }
+    }
 }
 
 /// Why a write did not go.
@@ -307,8 +333,8 @@ pub enum Unsent {
 }
 
 /// A channel the task writes or watches. The train writes `rc-probe`, and
-/// reads its buffered amount for the span; 4b-5 reads control's (C3) with
-/// the same [`ProbeWriter::buffered`].
+/// reads its buffered amount at each step (C2) and for the span; it reads
+/// control's at each step (C3) with the same [`ProbeWriter::buffered`].
 pub trait ProbeWriter: Send + Sync {
     /// Writes one message, waiting at most `bound` (`send_timeout`).
     fn send_within(
@@ -354,6 +380,7 @@ impl<W: ProbeWriter> ProbeWriter for Arc<W> {
 pub struct PeerLink {
     pc: Weak<RTCPeerConnection>,
     sctp: Weak<RTCSctpTransport>,
+    control: Option<Weak<RTCDataChannel>>,
 }
 
 impl PeerLink {
@@ -361,6 +388,16 @@ impl PeerLink {
         Self {
             pc: Arc::downgrade(pc),
             sctp: Arc::downgrade(&pc.sctp()),
+            control: None,
+        }
+    }
+
+    /// The session's control channel, for the yield (C3): held as a `Weak`,
+    /// upgraded for one read of its buffered amount at a time.
+    pub fn with_control(self, control: &Arc<RTCDataChannel>) -> Self {
+        Self {
+            control: Some(Arc::downgrade(control)),
+            ..self
         }
     }
 }
@@ -368,6 +405,7 @@ impl PeerLink {
 impl Link for PeerLink {
     type Writer = Arc<RTCDataChannel>;
     type Windows = WindowHandle;
+    type Control = RTCDataChannel;
 
     fn handles(&self) -> Reach<Handles<WindowHandle>> {
         let Some(sctp) = self.sctp.upgrade() else {
@@ -390,7 +428,7 @@ impl Link for PeerLink {
 
     async fn open_probe(&self) -> Result<Arc<RTCDataChannel>, Unopened> {
         let probe = {
-            // R2: the one upgrade outside 4b-5's pair reads, for this call
+            // R2: the one upgrade outside the two pair reads, for this call
             // only, inside the open's bound.
             let Some(pc) = self.pc.upgrade() else {
                 return Err(Unopened::Gone);
@@ -416,6 +454,17 @@ impl Link for PeerLink {
 
     fn alive(&self) -> bool {
         self.pc.strong_count() > 0
+    }
+
+    fn control(&self) -> Option<Weak<RTCDataChannel>> {
+        self.control.clone()
+    }
+
+    async fn pair(&self) -> Option<RTCIceCandidatePair> {
+        // D31, R13: one of the two pair reads, the connection upgraded for
+        // it alone, as `on_pair_check` reads the pair (`media_inflight`).
+        let dtls = self.pc.upgrade()?.sctp().transport();
+        dtls.ice_transport().get_selected_candidate_pair().await
     }
 }
 
@@ -497,6 +546,17 @@ pub struct Facts {
     pub losses_after_stop: Option<(u64, u64)>,
     /// The span's end less the first write.
     pub span: Option<Duration>,
+    /// What the train counts in a session (4b-5), as its last step read
+    /// them: the least of the peer's window over the steps; the bytes the
+    /// association acknowledged over the train beside the probe's own (C2);
+    /// the longest control's buffered amount stood above 0 without falling
+    /// (C3), a read past its bound counting that bound, `None` with no
+    /// control channel or none left at any step's read; and the longest gap
+    /// between two steps (C12), `None` with one step.
+    pub rwnd_min: Option<u32>,
+    pub others_bytes: Option<u64>,
+    pub control_wait_max: Option<Duration>,
+    pub step_gap_max: Option<Duration>,
 }
 
 /// The stop: the train's end, as the exit found it before its lowering.
@@ -744,6 +804,16 @@ impl ProbeState {
         let mut inner = self.lock();
         inner.facts.message_len = Some(train.message_len());
         inner.facts.trials = Some(train.trials());
+    }
+
+    /// What the train counted (4b-5), after each step's reads, so it is the
+    /// last step's at any end.
+    fn note_tally(&self, tally: &Tally) {
+        let mut inner = self.lock();
+        inner.facts.rwnd_min = tally.rwnd_min;
+        inner.facts.others_bytes = tally.others_bytes();
+        inner.facts.control_wait_max = tally.control_wait_max();
+        inner.facts.step_gap_max = tally.step_gap_max;
     }
 
     /// The stop, at the exit's start and before its lowering: its instant and
@@ -1062,10 +1132,10 @@ mod one_exit {
     }
 }
 
-/// The train: the association's handles, `rc-probe`, the window's snapshot,
-/// then a step each tick until an end. It turns the pacer on and steers it
-/// through `paced`, and never off: it answers its end, and [`run`] takes
-/// every end to the exit. The probe channel goes out through `probe` and,
+/// The train: the association's handles, `rc-probe`, the pair at its start,
+/// the window's snapshot, then a step each tick until an end. It turns the
+/// pacer on and steers it through `paced`, and never off: it answers its
+/// end, and [`run`] takes every end to the exit. The probe channel goes out through `probe` and,
 /// once the pacer is on, the snapshot and its handle through `window`.
 async fn train<L: Link>(
     link: &L,
@@ -1116,6 +1186,17 @@ async fn train<L: Link>(
         },
         () = tokio::time::sleep(NO_CHANNEL) => return (End::NoChannel, None),
     };
+    // D31: the pair at the train's start, once `rc-probe` is open and before
+    // the snapshot, within its bound. A read past it finds none: no change.
+    let mut pairs = PairWatch::default();
+    let at_start = tokio::select! {
+        biased;
+        end = life.cancelled() => return (end, None),
+        () = state.handed_wait() => return (End::FirstFrameFirst, None),
+        pair = link.pair() => pair,
+        () = tokio::time::sleep(PAIR_READ) => None,
+    };
+    pairs.changed(at_start);
     // The window as the train finds it, once, before the pacer goes on and
     // before the train's size is read: nothing of the train's is sent yet.
     // The snapshot waits for the association's lock, so it races the token,
@@ -1147,22 +1228,78 @@ async fn train<L: Link>(
     let msg = message.len() as u64;
     let t0 = Instant::now();
     let deadline = t0 + DEADLINE;
+    let control = link.control();
+    let mut tally = Tally::new(msg, control.is_some());
     let mut wrote = false;
     loop {
         if state.is_handed() && state.written() == 0 {
             return (End::FirstFrameFirst, None);
         }
+        // C2: `rc-probe`'s buffered amount, each read bounded (R10). Its slot
+        // is held only by its close, where a write waits too and ends
+        // `send_timeout` at the same bound: what is left of D38's 2.5 s.
+        let buffered = tokio::select! {
+            biased;
+            end = life.cancelled() => return (end, None),
+            read = writer.buffered() => read,
+            () = tokio::time::sleep_until(deadline) => return (End::SendTimeout, None),
+        };
+        // C3: control's, the channel upgraded for this read alone, within
+        // the yield's own bound (C8): a read past it is a message stuck.
+        let control_read = match control.as_ref().map(Weak::upgrade) {
+            Some(Some(control)) => {
+                let bound = YIELD_AFTER + tally.least.unwrap_or_default();
+                tokio::select! {
+                    biased;
+                    end = life.cancelled() => return (end, None),
+                    read = control.buffered() => Some(Ok(read)),
+                    () = tokio::time::sleep(bound) => Some(Err(bound)),
+                }
+            }
+            // No control channel, or the session dropped it: no read.
+            _ => None,
+        };
         // The hand-off, read before the gauges. One that comes after this
         // read is the next step's `ready`, and its cap holds over this step's.
         let ready = state.is_handed();
         let gauges = meters.take();
         let delivery = meters.delivery();
-        // 4b-5: `yield` (C3) and `path_changed` (D31) are read here.
-        let step = train.step(t0.elapsed(), &delivery, &gauges, ready);
+        let at = t0.elapsed();
+        let (own, own_gauges) = own_counts(state.written(), buffered as u64, &delivery, &gauges);
+        tally.step(at, &delivery, &own, &own_gauges);
+        let stuck = control_read.is_some_and(|read| tally.control(at, read));
+        state.note_tally(&tally);
+        let step = train.step(at, &own, &own_gauges, ready || stuck);
         state.note_train(&train);
         let n = match step {
             Step::Write(n) => n,
-            Step::Stopped(reading) => return (End::Stopped(reading.stop), Some(reading)),
+            Step::Stopped(reading) => {
+                debug_assert_eq!(
+                    reading.min_rtt, tally.least,
+                    "the machine's least, mirrored"
+                );
+                // `yield` where the stuck message alone made the machine stop
+                // `ready`: a stop of its own, or the hand-off's, is the stop's.
+                let end = if stuck && !ready && reading.stop == Stop::Ready {
+                    End::Yield
+                } else {
+                    End::Stopped(reading.stop)
+                };
+                // D31: the pair at the stop, within its bound. A new one ends
+                // `path_changed`, and the reading stays on the line.
+                let at_stop = tokio::select! {
+                    biased;
+                    end = life.cancelled() => return (end, None),
+                    pair = link.pair() => pair,
+                    () = tokio::time::sleep(PAIR_READ) => None,
+                };
+                let end = if pairs.changed(at_stop) {
+                    End::PathChanged
+                } else {
+                    end
+                };
+                return (end, Some(reading));
+            }
         };
         if let Some(pace) = train.pace() {
             paced.steer(state, pace);
@@ -1308,6 +1445,176 @@ async fn follow<W: WindowCalls>(
     Followed::Restored
 }
 
+/// C2's adapter (ruling 2): what the machine reads of `rc-probe`'s own bytes,
+/// from the bytes the task wrote and the channel's buffered amount. The
+/// acknowledged bytes are `written - buffered`: SCTP lowers a stream's
+/// buffered amount by what each SACK newly acknowledged of it, gap blocks
+/// included, as the clock counts the association's. The pending bytes are
+/// the association's, at most `buffered`, since the probe's pending bytes
+/// are buffered too. Every other gauge is the association's, the path's and
+/// the cap's. With only the train writing, both equal the association's.
+fn own_counts(
+    written: u64,
+    buffered: u64,
+    delivery: &Delivery,
+    gauges: &Gauges,
+) -> (Delivery, Gauges) {
+    let own = Delivery {
+        acked_bytes: written.saturating_sub(buffered),
+        ..*delivery
+    };
+    let gauges = Gauges {
+        pending_bytes: gauges.pending_bytes.min(buffered),
+        ..*gauges
+    };
+    (own, gauges)
+}
+
+/// What the train counts in a session beside the machine (4b-5), a step at
+/// a time: the clock at the first step and the last, the probe's own
+/// acknowledged bytes, the least round trip, the peer's least window, the
+/// gaps between steps, and control's wait (C3).
+#[derive(Debug)]
+struct Tally {
+    msg: u64,
+    /// The association's acknowledged bytes at the first step, and at the
+    /// last; the probe's own at the last (0 at the first: nothing written).
+    clock_first: Option<u64>,
+    clock_last: u64,
+    own_last: u64,
+    /// The machine's sample rule (`Train::step`), on the same inputs: a step
+    /// that saw more than a message acknowledged takes the least
+    /// acknowledgement delay. The machine's least round trip, mirrored: the
+    /// stop's reading carries the same.
+    last_acked: u64,
+    least: Option<Duration>,
+    rwnd_min: Option<u32>,
+    last_at: Option<Duration>,
+    step_gap_max: Option<Duration>,
+    /// C3's rule on control's buffered amount; `None` with no control
+    /// channel.
+    waits: Option<Waits>,
+}
+
+impl Tally {
+    fn new(msg: u64, control: bool) -> Self {
+        Self {
+            msg,
+            clock_first: None,
+            clock_last: 0,
+            own_last: 0,
+            last_acked: 0,
+            least: None,
+            rwnd_min: None,
+            last_at: None,
+            step_gap_max: None,
+            waits: control.then(Waits::default),
+        }
+    }
+
+    /// One step's reads at `at`: the clock as read, and what the adapter
+    /// gave the machine.
+    fn step(&mut self, at: Duration, clock: &Delivery, own: &Delivery, gauges: &Gauges) {
+        self.clock_first.get_or_insert(clock.acked_bytes);
+        self.clock_last = clock.acked_bytes;
+        self.own_last = own.acked_bytes;
+        let step_acked = own.acked_bytes.saturating_sub(self.last_acked);
+        if step_acked > self.msg
+            && let Some(s) = gauges.ack_delay_min
+        {
+            self.least = Some(self.least.map_or(s, |least| least.min(s)));
+        }
+        if step_acked > 0 {
+            self.last_acked = own.acked_bytes;
+        }
+        self.rwnd_min = Some(
+            self.rwnd_min
+                .map_or(gauges.rwnd, |least| least.min(gauges.rwnd)),
+        );
+        if let Some(last) = self.last_at {
+            let gap = at.saturating_sub(last);
+            self.step_gap_max = Some(self.step_gap_max.map_or(gap, |most| most.max(gap)));
+        }
+        self.last_at = Some(at);
+    }
+
+    /// Control's read at `at`: its buffered amount, or the bound it did not
+    /// answer within. Whether a message is stuck.
+    fn control(&mut self, at: Duration, read: Result<usize, Duration>) -> bool {
+        let least = self.least;
+        self.waits
+            .as_mut()
+            .is_some_and(|waits| waits.read(at, read, least))
+    }
+
+    /// The bytes the association acknowledged from the first step to the
+    /// last beside the probe's own: the session's other streams' (C2). A SACK
+    /// handled between the step's two reads, the probe's buffered amount and
+    /// then the clock, can only add to it.
+    fn others_bytes(&self) -> Option<u64> {
+        let first = self.clock_first?;
+        Some(
+            self.clock_last
+                .saturating_sub(first)
+                .saturating_sub(self.own_last),
+        )
+    }
+
+    fn control_wait_max(&self) -> Option<Duration> {
+        self.waits.as_ref().and_then(|waits| waits.most)
+    }
+}
+
+/// C3's rule (ruling 3), on control's buffered amount, read at each step.
+/// An amount that stood above 0 without falling for longer than
+/// [`YIELD_AFTER`] and the least round trip is a message stuck, not one in
+/// flight: the train yields. An amount that falls at least once a round trip
+/// is a busy stream, and never yields. With no least round trip yet nothing
+/// is stuck: a first window on a long path is in flight, not stuck.
+#[derive(Debug, Default)]
+struct Waits {
+    /// The amount the last read gave.
+    last: usize,
+    /// Since when it has stood above 0 without falling: the read that saw it
+    /// rise from 0, or fall and stay above 0.
+    since: Option<Duration>,
+    /// The longest it stood, at a read: the line's `control_wait_max_ms`.
+    most: Option<Duration>,
+}
+
+impl Waits {
+    /// One read at `at`: the amount, or the bound a read did not answer
+    /// within (`Err`), which counts as a message stuck that long at least
+    /// (C8's bound for `yield`). Whether a message is stuck.
+    fn read(
+        &mut self,
+        at: Duration,
+        read: Result<usize, Duration>,
+        least: Option<Duration>,
+    ) -> bool {
+        let stood =
+            |since: Option<Duration>| since.map_or(Duration::ZERO, |s| at.saturating_sub(s));
+        let (stood, stuck) = match read {
+            Ok(amount) => {
+                self.since = match self.since {
+                    _ if amount == 0 => None,
+                    Some(since) if amount >= self.last => Some(since),
+                    _ => Some(at),
+                };
+                self.last = amount;
+                let stood = stood(self.since);
+                (
+                    stood,
+                    least.is_some_and(|least| stood > YIELD_AFTER + least),
+                )
+            }
+            Err(bound) => (stood(self.since).max(bound), true),
+        };
+        self.most = Some(self.most.map_or(stood, |most| most.max(stood)));
+        stuck
+    }
+}
+
 /// The train's line (FR-148 P0 4b-4; C11, as the rulings amend it): once a
 /// session under `open`, at INFO, ran or skipped, the names and their order
 /// pinned by a test. 4b-8 writes it when the task has ended; nothing writes it
@@ -1428,10 +1735,11 @@ pub enum Form {
 }
 
 /// The ran line's fields, as the task recorded them, in the line's order.
-/// A field of the machine's reading is `None` at an end that is not its stop,
+/// A field of the machine's reading is `None` at an end that has no stop,
 /// and a fact the task never reached stays `None`. 4b-5 fills `rwnd_min`,
-/// `others_bytes`, `control_wait_max`, `acks`, `ack_gap_max` and
-/// `step_gap_max`; until then they are `None`.
+/// `others_bytes`, `control_wait_max` and `step_gap_max`. `acks` and
+/// `ack_gap_max` stay `None`: the clock has no count of its
+/// acknowledgements and no instant of one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ran {
     pub end: End,
@@ -1445,8 +1753,8 @@ pub struct Ran {
     pub open_path: crate::media_delivery::OpenedBy,
     /// The snapshot's slow start threshold.
     pub ssthresh_at_start: Option<u32>,
-    /// The peer's window, read with the snapshot; and 4b-5's least, read at
-    /// each step.
+    /// The peer's window, read with the snapshot; and its least over the
+    /// train's steps (4b-5).
     pub rwnd_start: Option<u32>,
     pub rwnd_min: Option<u32>,
     pub min_rtt: Option<Duration>,
@@ -1468,12 +1776,14 @@ pub struct Ran {
     pub reset: Option<Reset>,
     pub reset_refusal: Option<RestoreRefusal>,
     pub first_frame_after: Option<Offset>,
-    /// 4b-5's: what the session's other streams wrote beside the train (C2),
-    /// and the longest a control message waited (C3).
+    /// 4b-5's: what the association acknowledged of the session's other
+    /// streams over the train (C2), and the longest a control message waited
+    /// (C3).
     pub others_bytes: Option<u64>,
     pub control_wait_max: Option<Duration>,
-    /// 4b-5's: the acknowledgements the train read, the longest gap between
-    /// two, and the longest between two steps (C12).
+    /// The acknowledgements the train read and the longest gap between two
+    /// (read 2), `None` until a ruling gives them a source; and 4b-5's
+    /// longest gap between two steps (C12).
     pub acks: Option<u64>,
     pub ack_gap_max: Option<Duration>,
     pub step_gap_max: Option<Duration>,
@@ -1516,7 +1826,7 @@ impl TrainLine {
             open_path: crate::media_delivery::OpenedBy::of(facts.start.as_ref()),
             ssthresh_at_start: facts.snapshot.map(|window| window.ssthresh),
             rwnd_start: facts.start.map(|gauges| gauges.rwnd),
-            rwnd_min: None,
+            rwnd_min: facts.rwnd_min,
             min_rtt: reading.and_then(|r| r.min_rtt),
             rounds: reading.map(|r| r.rounds),
             duration: reading.map(|r| r.duration),
@@ -1536,11 +1846,11 @@ impl TrainLine {
             reset: facts.reset,
             reset_refusal: facts.reset_refusal,
             first_frame_after: facts.first_frame_after,
-            others_bytes: None,
-            control_wait_max: None,
+            others_bytes: facts.others_bytes,
+            control_wait_max: facts.control_wait_max,
             acks: None,
             ack_gap_max: None,
-            step_gap_max: None,
+            step_gap_max: facts.step_gap_max,
             span: facts.span,
         };
         Some(Self {
@@ -2418,7 +2728,8 @@ mod line_tests {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicU32;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
 
     use tokio::sync::{mpsc, watch};
     use webrtc::data_channel::data_channel_state::RTCDataChannelState;
@@ -2554,6 +2865,59 @@ mod tests {
         /// Called inside the take of this number: after the step read the
         /// hand-off, before it steers.
         at_take: Mutex<Option<AtTake>>,
+        /// 4b-5: the steps' reads of the probe's buffered amount, counted
+        /// apart from the span's, and whether they never answer.
+        step_reads: AtomicU32,
+        step_read_hangs: bool,
+        /// 4b-5: bytes of the session's other streams the clock counts
+        /// beside the probe's (C2).
+        others: AtomicU64,
+        /// 4b-5: the peer's window from the take of this number on.
+        rwnd_from: Option<(u32, u32)>,
+        /// 4b-5: the write of this number takes this long.
+        slow_at: Option<(u32, Duration)>,
+        /// 4b-5: the session's control channel (C3), and what each pair read
+        /// answers, in order: no pair once the script runs out (D31).
+        control: Option<Arc<StandControl>>,
+        pairs: Mutex<VecDeque<PairAs>>,
+        pair_reads: AtomicU32,
+    }
+
+    /// The stand-in's control channel (C3): its buffered amount is the
+    /// cell's to set, and its reads are counted.
+    #[derive(Default)]
+    struct StandControl {
+        amount: AtomicUsize,
+        reads: AtomicU32,
+        hangs: AtomicBool,
+    }
+
+    impl StandControl {
+        fn set(&self, amount: usize) {
+            self.amount.store(amount, Ordering::SeqCst);
+        }
+    }
+
+    impl ProbeWriter for StandControl {
+        async fn send_within(&self, _: &Bytes, _: Duration) -> Result<(), Unsent> {
+            Ok(())
+        }
+
+        async fn buffered(&self) -> usize {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.hangs.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.amount.load(Ordering::SeqCst)
+        }
+    }
+
+    /// What one read of the selected pair answers.
+    #[derive(Debug, Clone)]
+    enum PairAs {
+        Is(Box<Option<RTCIceCandidatePair>>),
+        /// It never answers.
+        Never,
     }
 
     /// A take's number, and what the stand-in calls inside it.
@@ -2595,6 +2959,14 @@ mod tests {
             takes_unpaced: AtomicU32::new(0),
             bounds: Mutex::default(),
             at_take: Mutex::default(),
+            step_reads: AtomicU32::new(0),
+            step_read_hangs: false,
+            others: AtomicU64::new(0),
+            rwnd_from: None,
+            slow_at: None,
+            control: None,
+            pairs: Mutex::default(),
+            pair_reads: AtomicU32::new(0),
         }
     }
 
@@ -2645,11 +3017,15 @@ mod tests {
         }
 
         fn gauges(&self, take: u32) -> Gauges {
+            let rwnd = match self.rwnd_from {
+                Some((from, rwnd)) if take >= from => rwnd,
+                _ => 1 << 20,
+            };
             let open = Gauges {
                 max_payload: 1_200,
                 cwnd: 4_380,
                 ssthresh: 1 << 20,
-                rwnd: 1 << 20,
+                rwnd,
                 ..Gauges::default()
             };
             let sampled = Gauges {
@@ -2678,7 +3054,7 @@ mod tests {
     impl Meters for Stand {
         fn delivery(&self) -> Delivery {
             Delivery {
-                acked_bytes: self.acked(),
+                acked_bytes: self.acked() + self.others.load(Ordering::SeqCst),
                 ..Delivery::default()
             }
         }
@@ -2798,6 +3174,7 @@ mod tests {
     impl Link for StandLink {
         type Writer = StandWriter;
         type Windows = StandWindows;
+        type Control = StandControl;
 
         fn handles(&self) -> Reach<Handles<StandWindows>> {
             self.0.asks.fetch_add(1, Ordering::SeqCst);
@@ -2825,6 +3202,20 @@ mod tests {
         fn alive(&self) -> bool {
             self.0.alive.load(Ordering::SeqCst)
         }
+
+        fn control(&self) -> Option<Weak<StandControl>> {
+            self.0.control.as_ref().map(Arc::downgrade)
+        }
+
+        async fn pair(&self) -> Option<RTCIceCandidatePair> {
+            self.0.pair_reads.fetch_add(1, Ordering::SeqCst);
+            let next = self.0.pairs.lock().unwrap().pop_front();
+            match next {
+                Some(PairAs::Is(pair)) => *pair,
+                Some(PairAs::Never) => std::future::pending().await,
+                None => None,
+            }
+        }
     }
 
     impl ProbeWriter for StandWriter {
@@ -2834,6 +3225,11 @@ mod tests {
             s.bounds.lock().unwrap().push(bound);
             if s.fail_at == Some(n) {
                 return Err(Unsent::Failed);
+            }
+            if let Some((at, slow)) = s.slow_at
+                && at == n
+            {
+                tokio::time::sleep(slow).await;
             }
             if s.block_at == Some(n) {
                 // What SCTP's flow control does on a dead path: the write
@@ -2850,8 +3246,15 @@ mod tests {
 
         async fn buffered(&self) -> usize {
             let s = &self.0;
-            s.buffered_reads.fetch_add(1, Ordering::SeqCst);
-            if s.buffered_hangs {
+            // A step reads it with the pacer on, and the span with it off:
+            // each is counted, and hangs, apart.
+            let (reads, hangs) = if s.pacer.is_on() {
+                (&s.step_reads, s.step_read_hangs)
+            } else {
+                (&s.buffered_reads, s.buffered_hangs)
+            };
+            reads.fetch_add(1, Ordering::SeqCst);
+            if hangs {
                 std::future::pending::<()>().await;
             }
             usize::try_from(s.sent() - s.acked()).unwrap_or(usize::MAX)
@@ -2939,8 +3342,8 @@ mod tests {
 
     /// Every end 4b-3 reaches leaves the pacer off and exactly one outcome,
     /// through the one exit, and a panic leaves it off with none. `yield` and
-    /// `path_changed` have their ends and no detection yet: their cells are
-    /// 4b-5's. `every_end_lowers_before_the_pacer_goes_off` reads the
+    /// `path_changed` are read from 4b-5 on, and their cells are 4b-5's
+    /// (`counts`). `every_end_lowers_before_the_pacer_goes_off` reads the
     /// window's lowering at the same ends.
     #[tokio::test(start_paused = true)]
     async fn every_end_turns_the_pacer_off() {
@@ -4055,6 +4458,7 @@ mod tests {
     impl Link for Gated {
         type Writer = GatedWriter;
         type Windows = WindowHandle;
+        type Control = RTCDataChannel;
 
         fn handles(&self) -> Reach<Handles<WindowHandle>> {
             self.link.handles()
@@ -4071,6 +4475,14 @@ mod tests {
 
         fn alive(&self) -> bool {
             self.link.alive()
+        }
+
+        fn control(&self) -> Option<Weak<RTCDataChannel>> {
+            self.link.control()
+        }
+
+        async fn pair(&self) -> Option<RTCIceCandidatePair> {
+            self.link.pair().await
         }
     }
 
@@ -4408,6 +4820,7 @@ mod tests {
         impl Link for Shaped {
             type Writer = ShapedProbe;
             type Windows = WindowHandle;
+            type Control = RTCDataChannel;
 
             fn handles(&self) -> Reach<Handles<WindowHandle>> {
                 Reach::Ready(Handles {
@@ -5211,6 +5624,7 @@ mod tests {
         impl Link for ArmLink {
             type Writer = RawProbe;
             type Windows = ArmWindows;
+            type Control = RTCDataChannel;
 
             fn handles(&self) -> Reach<Handles<ArmWindows>> {
                 Reach::Ready(Handles {
@@ -5657,6 +6071,1016 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// FR-148 P0 step 4b-5: what the train counts in a session. The adapter
+    /// and the yield's rule, pure; the pair, each read's bound and each field
+    /// the line now fills, on the stand-in; another stream's bytes and the
+    /// open path on a real association, short; and three measurements (D44).
+    /// docs/rate-control.md, "What the train counts in a session".
+    mod counts {
+        use webrtc::ice_transport::ice_candidate::RTCIceCandidate;
+        use webrtc::sctp::association::Association;
+        use webrtc::sctp::chunk::chunk_payload_data::PayloadProtocolIdentifier;
+        use webrtc::sctp::stream::Stream;
+
+        use super::*;
+        use crate::media_delivery::OpenedBy;
+        use crate::media_delivery::shaped_link::{
+            self, HostStall, OpenPath, ShapedConn, StallSlot,
+        };
+        use crate::media_probe::line_tests::{ctx, fields, one};
+
+        /// The line the task's state gives, as its `name=value` fields.
+        fn line_of(state: &ProbeState) -> Vec<(String, String)> {
+            fields(&one(&TrainLine::of(ctx(), state).expect("an outcome")))
+        }
+
+        fn value(got: &[(String, String)], name: &str) -> String {
+            let field = got.iter().find(|(n, _)| n == name);
+            field
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("no {name}"))
+        }
+
+        /// A pair of candidates told apart by their ports.
+        fn pair(port: u16) -> RTCIceCandidatePair {
+            let candidate = |port| RTCIceCandidate {
+                port,
+                ..RTCIceCandidate::default()
+            };
+            RTCIceCandidatePair::new(candidate(port), candidate(port + 1))
+        }
+
+        /// C2, ruling 2: with the train the only writer, the adapter hands
+        /// the machine the association's own readings, step for step, and a
+        /// machine fed either answers alike, so 4a's cells read what they
+        /// read. The association is a model the cell drives: its window lets
+        /// out what is pending, and each step it acknowledges a share of what
+        /// is in flight; one model loses a packet.
+        #[test]
+        fn own_counts_equal_the_associations_when_only_the_train_writes() {
+            const CWND: u32 = 24 * 1_200;
+            // What a step acknowledges, in messages, and the step from which
+            // the gauges count a fast retransmission.
+            for (name, acks, loss_from) in [
+                ("everything", u64::MAX, None),
+                ("two a step", 2, None),
+                ("one a step", 1, None),
+                ("nothing", 0, None),
+                ("a loss", 3, Some(40)),
+            ] {
+                let (mut raw, mut own) = (Train::new(1_200), Train::new(1_200));
+                let msg = raw.message_len() as u64;
+                let (mut written, mut sent, mut acked) = (0u64, 0u64, 0u64);
+                let mut stopped = false;
+                for step in 0..3_000u64 {
+                    let delivery = Delivery {
+                        acked_bytes: acked,
+                        ..Delivery::default()
+                    };
+                    let gauges = Gauges {
+                        max_payload: 1_200,
+                        cwnd: CWND,
+                        ssthresh: 1 << 20,
+                        rwnd: 1 << 20,
+                        inflight_bytes: sent - acked,
+                        pending_bytes: written - sent,
+                        ack_delay_min: Some(ms(20)),
+                        fast_retransmits: u64::from(loss_from.is_some_and(|n| step >= n)),
+                        ..Gauges::default()
+                    };
+                    // The probe's buffered amount, with no other writer: what
+                    // it wrote less what came back.
+                    let adapted = own_counts(written, written - acked, &delivery, &gauges);
+                    assert_eq!(adapted, (delivery, gauges), "{name}, step {step}");
+                    let at = ms(step);
+                    let read = raw.step(at, &delivery, &gauges, false);
+                    let fed = own.step(at, &adapted.0, &adapted.1, false);
+                    assert_eq!(fed, read, "{name}, step {step}");
+                    match read {
+                        Step::Write(n) => written += n,
+                        Step::Stopped(_) => {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    sent = written.min(acked + u64::from(CWND));
+                    acked = sent.min(acked.saturating_add(acks.saturating_mul(msg)));
+                }
+                assert!(stopped, "{name}: the train stopped");
+            }
+        }
+
+        /// C3, ruling 3: the yield's rule on control's buffered amount, read
+        /// each step. An amount that stands above 0 without falling for
+        /// longer than `YIELD_AFTER` and the least round trip is a message
+        /// stuck: it yields at the first read past that, and the messages
+        /// written behind it do not restart its wait. One that falls once a
+        /// round trip is a busy stream, however much it holds, and never
+        /// yields; one that empties starts over. With no least round trip yet
+        /// nothing yields. A read that does not answer within its bound is a
+        /// message stuck that long at least. The longest stand is
+        /// `control_wait_max`, and a session with no control channel has none.
+        #[test]
+        fn the_yield_rule_reads_a_stuck_message_not_a_busy_stream() {
+            let least = Some(ms(80));
+            let past = YIELD_AFTER + ms(80);
+            // Stuck: a message from 10 ms, two more behind it at 50 and 90 ms,
+            // none acknowledged: 10 ms and 180 ms, and the read after it.
+            let mut waits = Waits::default();
+            let mut yielded = None;
+            for t in 0..1_000u64 {
+                let amount =
+                    64 * (usize::from(t >= 10) + usize::from(t >= 50) + usize::from(t >= 90));
+                if waits.read(ms(t), Ok(amount), least) {
+                    yielded = Some(t);
+                    break;
+                }
+            }
+            assert_eq!(yielded, Some(191), "the first read past the bound");
+            assert_eq!(waits.most, Some(past + ms(1)));
+            // Busy: never empty, and falling once each round trip.
+            let mut waits = Waits::default();
+            for t in 0..10_000u64 {
+                let amount = 1_000 + usize::try_from(t % 80).unwrap() * 10;
+                assert!(
+                    !waits.read(ms(t), Ok(amount), least),
+                    "a busy stream yielded at {t} ms"
+                );
+            }
+            assert_eq!(waits.most, Some(ms(79)));
+            // Emptied at 170 ms: the wait starts over at the next message.
+            let mut waits = Waits::default();
+            for t in 0..300u64 {
+                let amount = if t == 170 { 0 } else { 64 };
+                assert!(!waits.read(ms(t), Ok(amount), least), "{t} ms");
+            }
+            assert_eq!(waits.most, Some(ms(169)));
+            // No least round trip yet: a first window on a long path is in
+            // flight, not stuck.
+            let mut waits = Waits::default();
+            for t in 0..1_000u64 {
+                assert!(!waits.read(ms(t), Ok(64), None), "{t} ms");
+            }
+            assert_eq!(waits.most, Some(ms(999)));
+            // A read that never answered: stuck, its bound the stand.
+            let mut waits = Waits::default();
+            assert!(!waits.read(ms(0), Ok(64), least));
+            assert!(waits.read(ms(5), Err(past), least));
+            assert_eq!(waits.most, Some(past));
+            // No control channel: no yield, and no wait.
+            let mut none = Tally::new(MSG, false);
+            assert!(!none.control(ms(500), Err(past)));
+            assert_eq!(none.control_wait_max(), None);
+        }
+
+        /// D31, R13: the selected pair, read at the train's start and at its
+        /// stop. A new pair at the stop ends `path_changed`, and the reading
+        /// is kept: the line prints the machine's stop and its numbers beside
+        /// the end. The same pair, a first pair at the stop, and no pair at
+        /// the stop are no change: the line prints the stop's own end.
+        #[tokio::test(start_paused = true)]
+        async fn a_new_pair_at_the_end_is_path_changed() {
+            let (old, new) = (Some(pair(5_000)), Some(pair(6_000)));
+            let budget = End::Stopped(Stop::Budget);
+            for (name, first, last, want) in [
+                ("a new pair", &old, &new, End::PathChanged),
+                ("the same pair", &old, &old, budget),
+                ("no pair at the start", &None, &new, budget),
+                ("no pair at the stop", &old, &None, budget),
+            ] {
+                let reads = VecDeque::from([
+                    PairAs::Is(Box::new(first.clone())),
+                    PairAs::Is(Box::new(last.clone())),
+                ]);
+                let s = Stand {
+                    pairs: Mutex::new(reads),
+                    ..stand(Path::Instant)
+                };
+                let (s, state) = start(s).ends(want).await;
+                assert_eq!(s.pair_reads.load(Ordering::SeqCst), 2, "{name}: two reads");
+                let reading = state.reading().expect("the reading is kept");
+                assert_eq!(reading.stop, Stop::Budget, "{name}");
+                let got = line_of(&state);
+                assert_eq!(value(&got, "end"), want.as_str(), "{name}");
+                assert_eq!(value(&got, "stop"), "budget", "{name}");
+                assert_eq!(value(&got, "low_bps"), reading.low_bps.to_string());
+            }
+        }
+
+        /// R10 and C8: each read 4b-5 adds has its bound. `rc-probe`'s
+        /// buffered amount at a step waits as a write does, until what is
+        /// left of D38's 2.5 s: `send_timeout`. Control's waits `YIELD_AFTER`
+        /// and the least round trip, past which its message is stuck:
+        /// `yield`. A pair read waits [`PAIR_READ`] and then finds no pair,
+        /// which is no change, at the start and at the stop.
+        #[tokio::test(start_paused = true)]
+        async fn each_count_read_ends_at_its_bound() {
+            let from = Instant::now();
+            let rig = start(Stand {
+                step_read_hangs: true,
+                ..stand(Path::Instant)
+            });
+            let (s, state) = rig.ends(End::SendTimeout).await;
+            let took = from.elapsed();
+            assert!((DEADLINE..=DEADLINE + TICK).contains(&took), "{took:?}");
+            assert_eq!(s.step_reads.load(Ordering::SeqCst), 1);
+            assert_eq!((s.sends.load(Ordering::SeqCst), state.written()), (0, 0));
+
+            let control = Arc::new(StandControl::default());
+            control.hangs.store(true, Ordering::SeqCst);
+            let rig = start(Stand {
+                control: Some(Arc::clone(&control)),
+                ..stand(Path::Instant)
+            });
+            let (_, state) = rig.ends(End::Yield).await;
+            assert_eq!(control.reads.load(Ordering::SeqCst), 2, "a read a step");
+            assert_eq!(state.facts().control_wait_max, Some(YIELD_AFTER));
+            let reading = state.reading().expect("the reading");
+            assert_eq!((reading.stop, reading.floor_only), (Stop::Ready, true));
+
+            for (name, reads, waited) in [
+                (
+                    "at the start",
+                    [PairAs::Never, PairAs::Is(Box::new(Some(pair(5_000))))],
+                    0,
+                ),
+                (
+                    "at the stop",
+                    [PairAs::Is(Box::new(Some(pair(5_000)))), PairAs::Never],
+                    1,
+                ),
+            ] {
+                let from = Instant::now();
+                let rig = start(Stand {
+                    pairs: Mutex::new(VecDeque::from(reads)),
+                    ..stand(Path::Instant)
+                });
+                let (s, state) = rig.ends(End::Stopped(Stop::Budget)).await;
+                assert_eq!(s.pair_reads.load(Ordering::SeqCst), 2, "{name}");
+                let snapshot = s.calls()[0];
+                assert_eq!(snapshot.asked, Asked::Snapshot, "{name}");
+                let to_snapshot = snapshot.at.duration_since(from);
+                let reading = state.reading().expect("the reading");
+                let paced = state.paced_at().expect("paced");
+                let stop = state.facts().stop.expect("the stop").at;
+                let to_exit = stop.duration_since(paced + reading.duration);
+                let bound = [PAIR_READ * (1 - waited), PAIR_READ * waited];
+                assert_eq!([to_snapshot, to_exit], bound, "{name}");
+            }
+        }
+
+        /// Cancelled at each read 4b-5 adds, by the session's end, the task
+        /// returns within a tick: `rc-probe`'s buffered amount at a step,
+        /// control's, and the pair at the train's start and at its stop.
+        #[tokio::test(start_paused = true)]
+        async fn a_cancel_at_any_count_read_returns_within_a_tick() {
+            for wait in [
+                "the probe's read",
+                "control's read",
+                "the pair at the start",
+                "the pair at the stop",
+            ] {
+                let control = Arc::new(StandControl::default());
+                control.hangs.store(true, Ordering::SeqCst);
+                let s = match wait {
+                    "the probe's read" => Stand {
+                        step_read_hangs: true,
+                        ..stand(Path::Instant)
+                    },
+                    "control's read" => Stand {
+                        control: Some(Arc::clone(&control)),
+                        ..stand(Path::Instant)
+                    },
+                    "the pair at the start" => Stand {
+                        pairs: Mutex::new(VecDeque::from([PairAs::Never])),
+                        ..stand(Path::Instant)
+                    },
+                    _ => Stand {
+                        pairs: Mutex::new(VecDeque::from([
+                            PairAs::Is(Box::new(None)),
+                            PairAs::Never,
+                        ])),
+                        ..stand(Path::Instant)
+                    },
+                };
+                let rig = start(s);
+                rig.until(wait, |r| match wait {
+                    "the probe's read" => r.stand.step_reads.load(Ordering::SeqCst) >= 1,
+                    "control's read" => control.reads.load(Ordering::SeqCst) >= 1,
+                    "the pair at the start" => r.stand.pair_reads.load(Ordering::SeqCst) >= 1,
+                    _ => r.stand.pair_reads.load(Ordering::SeqCst) >= 2,
+                })
+                .await;
+                let at = Instant::now();
+                rig.session_end.cancel();
+                rig.ends(End::SessionEnd).await;
+                let took = at.elapsed();
+                assert!(
+                    took <= TICK + ms(10),
+                    "cancelled at {wait}: returned after {took:?}"
+                );
+            }
+        }
+
+        /// The line's `rwnd_min`: the least of the peer's window over the
+        /// steps, beside `rwnd_start`, the snapshot's read.
+        #[tokio::test(start_paused = true)]
+        async fn the_line_reads_rwnd_min_as_the_least_over_the_steps() {
+            let (_, state) = start(Stand {
+                rwnd_from: Some((6, 600_000)),
+                ..stand(Path::Instant)
+            })
+            .ends(End::Stopped(Stop::Budget))
+            .await;
+            assert_eq!(state.facts().rwnd_min, Some(600_000));
+            let got = line_of(&state);
+            assert_eq!(value(&got, "rwnd_start"), (1u32 << 20).to_string());
+            assert_eq!(value(&got, "rwnd_min"), "600000");
+        }
+
+        /// The line's `others_bytes`: what the association acknowledged over
+        /// the train beside the probe's own (C2), here another stream's 5,000
+        /// bytes acknowledged mid-train. The machine never read them: its
+        /// reading is the reading of the same train with no other writer.
+        #[tokio::test(start_paused = true)]
+        async fn the_line_reads_others_bytes_beside_the_probes_own() {
+            let rig = start(stand(Path::Instant));
+            rig.until("the first write", rig.first_write()).await;
+            rig.stand.others.store(5_000, Ordering::SeqCst);
+            let (_, state) = rig.ends(End::Stopped(Stop::Budget)).await;
+            assert_eq!(state.facts().others_bytes, Some(5_000));
+            assert_eq!(value(&line_of(&state), "others_bytes"), "5000");
+            let (_, alone) = start(stand(Path::Instant))
+                .ends(End::Stopped(Stop::Budget))
+                .await;
+            assert_eq!(state.reading(), alone.reading(), "the probe's own counts");
+            assert_eq!(value(&line_of(&alone), "others_bytes"), "0");
+        }
+
+        /// The line's `control_wait_max_ms`: a control message waiting from
+        /// the train's first write, never acknowledged, yields at the first
+        /// step its stand passes `YIELD_AFTER` and the least round trip (20
+        /// ms here): `end=yield`, `stop=ready`, a floor, and the stand. A
+        /// session with no control channel prints `none`.
+        #[tokio::test(start_paused = true)]
+        async fn the_line_reads_control_wait_max_as_the_longest_stand() {
+            let control = Arc::new(StandControl::default());
+            let rig = start(Stand {
+                control: Some(Arc::clone(&control)),
+                ..stand(Path::StallAfter(2 * MSG))
+            });
+            rig.until("the first write", rig.first_write()).await;
+            control.set(64);
+            let (_, state) = rig.ends(End::Yield).await;
+            let reading = state.reading().expect("the reading");
+            assert_eq!((reading.stop, reading.floor_only), (Stop::Ready, true));
+            let past = YIELD_AFTER + reading.min_rtt.expect("a least round trip");
+            let stood = state.facts().control_wait_max.expect("a stand");
+            assert!(stood > past && stood <= past + TICK, "{stood:?}");
+            let got = line_of(&state);
+            assert_eq!(value(&got, "end"), "yield");
+            assert_eq!(
+                value(&got, "control_wait_max_ms"),
+                whole_ms(stood).to_string()
+            );
+            let (_, state) = start(stand(Path::Instant))
+                .ends(End::Stopped(Stop::Budget))
+                .await;
+            assert_eq!(value(&line_of(&state), "control_wait_max_ms"), "none");
+        }
+
+        /// The line's `step_gap_max_ms`: the longest gap between two steps
+        /// (C12), here a write that took 7 ms in a step's writes: 8 ms with
+        /// the tick.
+        #[tokio::test(start_paused = true)]
+        async fn the_line_reads_step_gap_max_as_the_longest_gap() {
+            let (_, state) = start(Stand {
+                slow_at: Some((5, ms(7))),
+                ..stand(Path::Instant)
+            })
+            .ends(End::Stopped(Stop::Budget))
+            .await;
+            assert_eq!(state.facts().step_gap_max, Some(ms(8)));
+            assert_eq!(value(&line_of(&state), "step_gap_max_ms"), "8");
+        }
+
+        /// A raw stream, as a channel the task writes or watches.
+        impl ProbeWriter for Stream {
+            async fn send_within(&self, message: &Bytes, bound: Duration) -> Result<(), Unsent> {
+                match tokio::time::timeout(bound, self.write(message)).await {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(_)) => Err(Unsent::Failed),
+                    Err(_) => Err(Unsent::Timeout),
+                }
+            }
+
+            async fn buffered(&self) -> usize {
+                self.buffered_amount()
+            }
+        }
+
+        /// What a real-association cell watches: the order of the gauges'
+        /// first peek and the probe's first write, one counter numbering
+        /// both, and the instant of each read of the probe's buffered amount.
+        #[derive(Default)]
+        struct Watch {
+            next: AtomicU64,
+            first_peek: Mutex<Option<(u64, Gauges)>>,
+            first_send: Mutex<Option<u64>>,
+            reads: Mutex<Vec<std::time::Instant>>,
+        }
+
+        impl Watch {
+            fn number(&self) -> u64 {
+                self.next.fetch_add(1, Ordering::SeqCst)
+            }
+
+            /// The last read of the probe's buffered amount at or before
+            /// `by`: the last step's, for `by` the stop.
+            fn read_by(&self, by: std::time::Instant) -> Option<std::time::Instant> {
+                let reads = self.reads.lock().unwrap();
+                reads.iter().rev().find(|&&read| read <= by).copied()
+            }
+        }
+
+        /// The association's clock and gauges, the first peek numbered.
+        struct Watched {
+            meters: SctpMeters,
+            watch: Arc<Watch>,
+        }
+
+        impl Meters for Watched {
+            fn delivery(&self) -> Delivery {
+                self.meters.delivery()
+            }
+
+            fn take(&self) -> Gauges {
+                self.meters.take()
+            }
+
+            fn peek(&self) -> Gauges {
+                let gauges = self.meters.peek();
+                let mut first = self.watch.first_peek.lock().unwrap();
+                if first.is_none() {
+                    *first = Some((self.watch.number(), gauges));
+                }
+                gauges
+            }
+        }
+
+        /// `shaped_link`'s raw association as a session's link: `rc-probe`
+        /// is its stream 1, which arms the cell's stall at its first write
+        /// where the cell gives one, and the session's control channel,
+        /// where the cell gives one, a stream the cell holds, here a `Weak`
+        /// (R11).
+        struct Raw {
+            agent: Arc<Association>,
+            meters: Arc<Watched>,
+            watch: Arc<Watch>,
+            stall: Option<Arc<StallSlot>>,
+            control: Option<Weak<Stream>>,
+        }
+
+        struct WatchedProbe {
+            stream: Arc<Stream>,
+            watch: Arc<Watch>,
+            stall: Option<Arc<StallSlot>>,
+        }
+
+        impl Link for Raw {
+            type Writer = WatchedProbe;
+            type Windows = WindowHandle;
+            type Control = Stream;
+
+            fn handles(&self) -> Reach<Handles<WindowHandle>> {
+                Reach::Ready(Handles {
+                    meters: Arc::clone(&self.meters) as Arc<dyn Meters>,
+                    pacer: self.agent.pacer(),
+                    windows: self.agent.windows(),
+                })
+            }
+
+            async fn open_probe(&self) -> Result<WatchedProbe, Unopened> {
+                let stream = self
+                    .agent
+                    .open_stream(1, PayloadProtocolIdentifier::Binary)
+                    .await
+                    .map_err(|_| Unopened::Refused)?;
+                Ok(WatchedProbe {
+                    stream,
+                    watch: Arc::clone(&self.watch),
+                    stall: self.stall.clone(),
+                })
+            }
+
+            fn alive(&self) -> bool {
+                true
+            }
+
+            fn control(&self) -> Option<Weak<Stream>> {
+                self.control.clone()
+            }
+        }
+
+        impl ProbeWriter for WatchedProbe {
+            async fn send_within(&self, message: &Bytes, bound: Duration) -> Result<(), Unsent> {
+                let first = {
+                    let mut first = self.watch.first_send.lock().unwrap();
+                    let none = first.is_none();
+                    if none {
+                        *first = Some(self.watch.number());
+                    }
+                    none
+                };
+                if first && let Some(slot) = &self.stall {
+                    slot.arm(HostStall {
+                        from: std::time::Instant::now(),
+                        len: Duration::from_millis(crate::media_train::cells::STALL),
+                    });
+                }
+                self.stream.send_within(message, bound).await
+            }
+
+            async fn buffered(&self) -> usize {
+                self.watch
+                    .reads
+                    .lock()
+                    .unwrap()
+                    .push(std::time::Instant::now());
+                self.stream.buffered_amount()
+            }
+        }
+
+        /// The task on `shaped_link`'s association, with the session's other
+        /// streams opened before it, as a session's channels open before its
+        /// video: control on stream 0, a frame's on stream 2.
+        struct Live {
+            conn: Arc<ShapedConn>,
+            agent: Arc<Association>,
+            viewer: Arc<Association>,
+            taken: Arc<AtomicU64>,
+            control: Arc<Stream>,
+            other: Arc<Stream>,
+            watch: Arc<Watch>,
+            state: Arc<ProbeState>,
+            _guard: DropGuard,
+            task: tokio::task::JoinHandle<End>,
+        }
+
+        /// What a cell gives the task beside `rc-probe`.
+        struct Given {
+            /// The viewer's window (0: the vendored default, 1 MiB).
+            rwnd: u32,
+            path: OpenPath,
+            /// Whether the task reads control's buffered amount.
+            control: bool,
+            /// The stall `rc-probe`'s first write arms.
+            stall: Option<Arc<StallSlot>>,
+        }
+
+        impl Given {
+            fn plain(path: OpenPath) -> Self {
+                Self {
+                    rwnd: 0,
+                    path,
+                    control: false,
+                    stall: None,
+                }
+            }
+        }
+
+        /// Takes 4a's turn first: no timed cell may run beside its peers.
+        async fn live((a, b): (ShapedConn, ShapedConn), given: Given) -> Live {
+            let conn = Arc::new(a);
+            let taken = Arc::new(AtomicU64::new(0));
+            let (agent, viewer) = shaped_link::pair_opened(
+                conn.clone(),
+                Arc::new(b),
+                given.rwnd,
+                given.path,
+                Arc::clone(&taken),
+            )
+            .await;
+            let agent = Arc::new(agent);
+            let open = |id| agent.open_stream(id, PayloadProtocolIdentifier::Binary);
+            let control = open(0).await.expect("control's stream");
+            let other = open(2).await.expect("the other stream");
+            let watch = Arc::new(Watch::default());
+            let link = Raw {
+                agent: Arc::clone(&agent),
+                meters: Arc::new(Watched {
+                    meters: SctpMeters::new(agent.delivery_clock(), agent.gauges()),
+                    watch: Arc::clone(&watch),
+                }),
+                watch: Arc::clone(&watch),
+                stall: given.stall,
+                control: given.control.then(|| Arc::downgrade(&control)),
+            };
+            let state = Arc::new(ProbeState::default());
+            let session_end = CancellationToken::new();
+            let (life, guard) = Lifetime::new(&session_end);
+            let task = tokio::spawn(run(link, Arc::clone(&state), life));
+            Live {
+                conn,
+                agent,
+                viewer,
+                taken,
+                control,
+                other,
+                watch,
+                state,
+                _guard: guard,
+                task,
+            }
+        }
+
+        impl Live {
+            /// Waits, a tick at a time, until `done` holds.
+            async fn until(&self, what: &str, done: impl Fn() -> bool) {
+                let by = Instant::now() + Duration::from_secs(60);
+                while !done() {
+                    assert!(Instant::now() < by, "never: {what}");
+                    tokio::time::sleep(TICK).await;
+                }
+            }
+
+            async fn first_write(&self) -> Instant {
+                self.until("the first write", || self.state.first_write().is_some())
+                    .await;
+                self.state.first_write().expect("the first write")
+            }
+
+            /// The task's end, its state and the cell's watch, both ends
+            /// closed.
+            async fn end(self) -> (End, Arc<ProbeState>, Arc<Watch>) {
+                let end = tokio::time::timeout(Duration::from_secs(60), self.task)
+                    .await
+                    .expect("the task ended")
+                    .expect("the task did not panic");
+                let _ = self.agent.close().await;
+                let _ = self.viewer.close().await;
+                (end, self.state, self.watch)
+            }
+        }
+
+        /// Windows takes the timer out of power throttling's hands for the
+        /// timed cells, as 4a's do.
+        macro_rules! timed {
+            () => {
+                #[cfg(target_os = "windows")]
+                crate::media_train::cells::keep_timer_resolution();
+                #[cfg(target_os = "windows")]
+                let _timer = crate::win_timer::TimerResolutionGuard::request_1ms();
+            };
+        }
+
+        /// C2 on a real association, short: 10,000 bytes written on another
+        /// stream while the train runs, and acknowledged, give
+        /// `others_bytes=10000`. 8 Mbit/s at 80 ms, path I. Once they are
+        /// acknowledged the viewer's acknowledgements are held (a stall on the
+        /// agent's host) and the first frame is handed over 30 ms later, so
+        /// the train's last step reads `rc-probe`'s buffered amount and then
+        /// the clock with no SACK handled between the two: the link's record
+        /// (`ShapedConn::parked_since`) shows the agent's reader waiting from
+        /// before that step's read to after the task's exit. A run whose
+        /// record does not show it, or whose train stopped before the
+        /// hand-off, says why and the cell runs again, three runs at most.
+        /// It takes 4a's turn: no timed cell may run beside its peers.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn others_bytes_counts_another_streams_bytes_exactly() {
+            const OTHERS: usize = 10_000;
+            const QUIET: Duration = Duration::from_millis(30);
+            let _turn = crate::media_train::cells::TURN.lock().await;
+            timed!();
+            for attempt in 1..=3 {
+                let slot = Arc::new(StallSlot::default());
+                let pipe = shaped_link::shaped_stalled(
+                    8_000_000,
+                    ms(40),
+                    Duration::from_secs(1),
+                    Arc::clone(&slot),
+                );
+                let live = live(pipe, Given::plain(OpenPath::InitAck)).await;
+                live.first_write().await;
+                let others = Bytes::from(vec![0x33; OTHERS]);
+                live.other.write(&others).await.expect("written");
+                live.until("the other stream's acknowledgement", || {
+                    live.other.buffered_amount() == 0
+                })
+                .await;
+                slot.arm(HostStall {
+                    from: std::time::Instant::now(),
+                    len: ms(500),
+                });
+                tokio::time::sleep(QUIET).await;
+                live.state.handoff();
+                live.until("the exit", || live.state.outcome().is_some())
+                    .await;
+                let parked = live.conn.parked_since();
+                let (end, state, watch) = live.end().await;
+                let facts = state.facts();
+                let stop = facts.stop.expect("the stop").at.into_std();
+                let why = match (end, parked, watch.read_by(stop)) {
+                    (End::Stopped(Stop::Ready), Some(since), Some(read)) if since < read => None,
+                    (End::Stopped(Stop::Ready), Some(since), _) => Some(format!(
+                        "the agent's reader waited only from {} us before the stop",
+                        stop.saturating_duration_since(since).as_micros()
+                    )),
+                    (End::Stopped(Stop::Ready), None, _) => {
+                        Some("the agent's reader was handling a packet".to_owned())
+                    }
+                    (end, ..) => Some(format!(
+                        "the train ended {} ({}) before the hand-off's step",
+                        end.as_str(),
+                        state.reading().map_or("-", |reading| reading.stop.as_str()),
+                    )),
+                };
+                if let Some(why) = why {
+                    println!(
+                        "others_bytes_counts_another_streams_bytes_exactly, run {attempt}: {why}"
+                    );
+                    continue;
+                }
+                let line = one(&TrainLine::of(ctx(), &state).expect("an outcome"));
+                println!("{}", line.trim_end());
+                assert_eq!(facts.others_bytes, Some(OTHERS as u64), "{line}");
+                assert_eq!(value(&fields(&line), "others_bytes"), OTHERS.to_string());
+                return;
+            }
+            panic!("no run of three held the agent's reader across the last step");
+        }
+
+        /// O10's open path is read before the train's first write, on a real
+        /// association (`shaped_link`'s `OpenPath`, 8 Mbit/s at 80 ms, as
+        /// O10's cells): the gauges the line's `open_path` reads
+        /// (`Facts::start`) are the first peek's, taken before the probe's
+        /// first write began, with nothing of the train's in flight or
+        /// pending, and they read `cookie_echo` on path C and `init_ack` on
+        /// path I. It takes 4a's turn: no timed cell may run beside its peers.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_open_path_is_read_before_the_first_write() {
+            let _turn = crate::media_train::cells::TURN.lock().await;
+            timed!();
+            for (path, word) in [
+                (OpenPath::CookieEcho, "cookie_echo"),
+                (OpenPath::InitAck, "init_ack"),
+            ] {
+                let pipe = shaped_link::shaped(8_000_000, ms(40), Duration::from_secs(1));
+                let live = live(pipe, Given::plain(path)).await;
+                live.first_write().await;
+                live.state.handoff();
+                let (_, state, watch) = live.end().await;
+                let start = state.facts().start.expect("the gauges at the start");
+                let (peeked, gauges) = (*watch.first_peek.lock().unwrap()).expect("a peek");
+                let sent = (*watch.first_send.lock().unwrap()).expect("a write");
+                assert!(peeked < sent, "{word}: read after the first write began");
+                assert_eq!(start, gauges, "{word}: the line reads the first peek");
+                let out = (start.inflight_bytes, start.pending_bytes);
+                assert_eq!(out, (0, 0), "{word}: nothing of the train's out");
+                assert_eq!(OpenedBy::of(Some(&start)).word(), word);
+                let line = one(&TrainLine::of(ctx(), &state).expect("an outcome"));
+                println!("{}", line.trim_end());
+                assert_eq!(value(&fields(&line), "open_path"), word);
+            }
+        }
+
+        /// C3 on a real association, measured (D44): a control message written
+        /// while the viewer's acknowledgements are held (a stall on the
+        /// agent's host, from 300 ms after the train's first write) waits, and
+        /// the train yields within `YIELD_AFTER`, its least round trip and a
+        /// tick: `end=yield`, `stop=ready`, a floor. 8 Mbit/s at 80 ms, path
+        /// I. The wait is read from the write, and as the train read it
+        /// (`control_wait_max`).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+        async fn a_control_message_waiting_past_the_bound_yields() {
+            const AFTER: Duration = Duration::from_millis(300);
+            let _turn = crate::media_train::cells::TURN.lock().await;
+            timed!();
+            let slot = Arc::new(StallSlot::default());
+            let pipe = shaped_link::shaped_stalled(
+                8_000_000,
+                ms(40),
+                Duration::from_secs(1),
+                Arc::clone(&slot),
+            );
+            let live = live(
+                pipe,
+                Given {
+                    control: true,
+                    ..Given::plain(OpenPath::InitAck)
+                },
+            )
+            .await;
+            let first = live.first_write().await;
+            tokio::time::sleep_until(first + AFTER).await;
+            slot.arm(HostStall {
+                from: std::time::Instant::now(),
+                len: Duration::from_secs(1),
+            });
+            let wrote = Instant::now();
+            let message = Bytes::from_static(&[0x63; 64]);
+            live.control.write(&message).await.expect("written");
+            live.until("the exit", || live.state.outcome().is_some())
+                .await;
+            live.state.handoff();
+            let (end, state, _) = live.end().await;
+            let facts = state.facts();
+            let reading = state.reading().expect("a reading");
+            let least = reading.min_rtt.expect("a least round trip");
+            let bar = YIELD_AFTER + least + TICK;
+            let took = facts.stop.expect("the stop").at.duration_since(wrote);
+            let stood = facts.control_wait_max;
+            println!(
+                "a_control_message_waiting_past_the_bound_yields: end {}, stop {}, floor_only {}; \
+                 least {least:?}, bar {bar:?}; from the write to the stop {took:?}; \
+                 control_wait_max {stood:?}",
+                end.as_str(),
+                reading.stop.as_str(),
+                reading.floor_only,
+            );
+            let line = one(&TrainLine::of(ctx(), &state).expect("an outcome"));
+            println!("{}", line.trim_end());
+            assert_eq!(end, End::Yield);
+            assert_eq!((reading.stop, reading.floor_only), (Stop::Ready, true));
+            assert!(
+                took <= bar,
+                "the stop {took:?} after the write, past {bar:?}"
+            );
+            assert!(
+                stood.is_some_and(|stood| stood <= bar),
+                "{stood:?} past {bar:?}"
+            );
+        }
+
+        /// D68's case with the session's control stream, measured (D44): a
+        /// first-round stall at 50 Mbit/s and 80 ms, behind the viewer's 64
+        /// KiB window, path I, which held a cap on trial of three messages
+        /// for about 900 ms, and the control stream's chunks wait behind it
+        /// in the one ordered FIFO (C3). A control message every 20 ms from
+        /// the train's first write: the longest control's amount stood,
+        /// `control_wait_max`, is at most `YIELD_AFTER`, the least round trip
+        /// and a tick.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+        async fn a_cap_on_trial_never_holds_control_past_the_bound() {
+            const EVERY: Duration = Duration::from_millis(20);
+            let _turn = crate::media_train::cells::TURN.lock().await;
+            timed!();
+            let slot = Arc::new(StallSlot::default());
+            let pipe = shaped_link::shaped_stalled(
+                50_000_000,
+                ms(40),
+                Duration::from_secs(1),
+                Arc::clone(&slot),
+            );
+            let live = live(
+                pipe,
+                Given {
+                    rwnd: 64 * 1024,
+                    control: true,
+                    stall: Some(slot),
+                    ..Given::plain(OpenPath::InitAck)
+                },
+            )
+            .await;
+            live.first_write().await;
+            let writer = {
+                let (control, state) = (Arc::clone(&live.control), Arc::clone(&live.state));
+                tokio::spawn(async move {
+                    let message = Bytes::from_static(&[0x63; 64]);
+                    let mut n = 0u32;
+                    while state.outcome().is_none() {
+                        control.write(&message).await.expect("written");
+                        n += 1;
+                        tokio::time::sleep(EVERY).await;
+                    }
+                    n
+                })
+            };
+            live.until("the exit", || live.state.outcome().is_some())
+                .await;
+            let messages = writer.await.expect("the writer");
+            live.state.handoff();
+            let (end, state, _) = live.end().await;
+            let facts = state.facts();
+            let reading = state.reading().expect("a reading");
+            let least = reading.min_rtt.expect("a least round trip");
+            let bar = YIELD_AFTER + least + TICK;
+            let stood = facts.control_wait_max;
+            println!(
+                "a_cap_on_trial_never_holds_control_past_the_bound: end {}, stop {}, trials {:?}; \
+                 {messages} control messages; least {least:?}, bar {bar:?}; control_wait_max \
+                 {stood:?}",
+                end.as_str(),
+                reading.stop.as_str(),
+                facts.trials,
+            );
+            let line = one(&TrainLine::of(ctx(), &state).expect("an outcome"));
+            println!("{}", line.trim_end());
+            assert!(
+                stood.is_some_and(|stood| stood <= bar),
+                "{stood:?} past {bar:?}"
+            );
+        }
+
+        /// R61, measured (D44): over a TCP leg SCTP sees no loss, so only the
+        /// train's other stops bound it. On a deep queue that drops nothing
+        /// (60 s, at a 60 ms round trip, as `shaped_link::tcp_shape`'s cells
+        /// use it), at 0.4, 2 and 8 Mbit/s, path I: no `loss` stop, the stop
+        /// within D38's budget (512 KiB, 2.5 s), and (ruling 21) the first
+        /// frame, handed at the stop and written at the release in the pump's
+        /// 16 KiB messages on its own stream, reaches the viewer by the
+        /// train's own stop bound, 2.5 s from its first write, and one drain:
+        /// the time the link takes to carry what was out at the stop and the
+        /// frame, and a round trip.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
+        async fn a_train_on_a_deep_lossless_queue_stops_within_its_budget() {
+            const RTT: Duration = Duration::from_millis(60);
+            const DEEP: Duration = Duration::from_secs(60);
+            const MESSAGE: usize = 16 * 1024;
+            const FRAME: usize = 4 * MESSAGE;
+            let _turn = crate::media_train::cells::TURN.lock().await;
+            timed!();
+            let mut broke = Vec::new();
+            for bps in [400_000u64, 2_000_000, 8_000_000] {
+                let pipe = shaped_link::shaped(bps, RTT / 2, DEEP);
+                let live = live(pipe, Given::plain(OpenPath::InitAck)).await;
+                let first = live.first_write().await;
+                live.until("the stop", || live.state.facts().stop.is_some())
+                    .await;
+                live.state.handoff();
+                live.until("the release", || live.state.facts().unpaced_at.is_some())
+                    .await;
+                let released = Instant::now();
+                let message = Bytes::from(vec![0x46; MESSAGE]);
+                for _ in 0..FRAME / MESSAGE {
+                    live.other.write(&message).await.expect("the frame");
+                }
+                let written = live.state.written();
+                let read = written + FRAME as u64;
+                live.until("the frame read", || {
+                    live.taken.load(Ordering::SeqCst) >= read
+                })
+                .await;
+                let arrived = Instant::now();
+                live.until("the frame acknowledged", || {
+                    live.other.buffered_amount() == 0
+                })
+                .await;
+                let acked = Instant::now();
+                let (end, state, _) = live.end().await;
+                let facts = state.facts();
+                let reading = state.reading().expect("a reading");
+                let at_stop = facts
+                    .stop
+                    .and_then(|stop| stop.gauges)
+                    .expect("the stop's gauges");
+                let out = at_stop.inflight_bytes + at_stop.pending_bytes;
+                // The link serialises packets: 1,228 bytes for 1,200 of payload.
+                let wire = |bytes: u64| {
+                    Duration::from_nanos(bytes * 1_228 / 1_200 * 8 * 1_000_000_000 / bps)
+                };
+                let drain = wire(out + FRAME as u64) + RTT;
+                let bound = first + DEADLINE + drain;
+                let stop = facts.stop.expect("the stop").at;
+                println!(
+                    "a_train_on_a_deep_lossless_queue_stops_within_its_budget {} kbit/s: end {}, \
+                     stop {}, written {} B, duration {:?}, fast_retransmits {}, t3_expiries {}; \
+                     out at the stop {out} B, drain {drain:?}; the frame read {:?} after the \
+                     stop ({:?} after the release), acknowledged {:?} after the stop; bound {:?} \
+                     after the stop",
+                    bps / 1_000,
+                    end.as_str(),
+                    reading.stop.as_str(),
+                    reading.written_bytes,
+                    reading.duration,
+                    reading.fast_retransmits,
+                    reading.t3_expiries,
+                    arrived.duration_since(stop),
+                    arrived.duration_since(released),
+                    acked.duration_since(stop),
+                    bound.saturating_duration_since(stop),
+                );
+                let line = one(&TrainLine::of(ctx(), &state).expect("an outcome"));
+                println!("{}", line.trim_end());
+                if reading.stop == Stop::Loss {
+                    broke.push(format!("{bps}: a loss stop"));
+                }
+                if reading.written_bytes > BUDGET || reading.duration > DEADLINE {
+                    broke.push(format!("{bps}: past D38's budget"));
+                }
+                if arrived > bound {
+                    broke.push(format!(
+                        "{bps}: the frame past the stop bound and one drain"
+                    ));
+                }
+            }
+            assert!(broke.is_empty(), "{broke:?}");
         }
     }
 }
