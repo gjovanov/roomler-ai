@@ -137,6 +137,12 @@ impl FrameCadence {
         self.next
     }
 
+    /// The next tick is at `tick`, and the grid runs on from it: a paced
+    /// pump's take, met ([`Align`]).
+    pub fn align_to(&mut self, tick: Instant) {
+        self.next = Some(tick);
+    }
+
     /// Whether a frame that came at `now` is admitted: the first frame at or
     /// after the tick is, and moves the grid on by one interval.
     pub fn admit(&mut self, now: Instant) -> bool {
@@ -164,9 +170,15 @@ const ALIGN_MARGIN: Duration = Duration::from_millis(2);
 /// A paced pump's take, met (#4782's second review, A1). The pump paces its
 /// takes on a grid of its own, from its last take (`pace_due`). The stage's
 /// grid runs from its own frames, so the two drift apart, and a frame waits in
-/// the slot for up to a paced interval. While the pump is paced it hands the
-/// stage its next take's due time, and the stage puts its next ask that long
-/// before it: its ask time, measured, and [`ALIGN_MARGIN`].
+/// the slot for up to a paced interval. While the pump's pace sets the
+/// cadence's rate it hands the stage its next take's due time, and the stage
+/// puts its next ask that long before it: its ask time, measured, and
+/// [`ALIGN_MARGIN`].
+///
+/// Each due is met once, so the stage reads back one frame a take. With no
+/// ask measured yet, or an ask as long as the interval (a capture slower than
+/// the pace), the grid runs on as it was; and after a restart (the gate's
+/// release) the stage asks at once, and the due is met from the next frame on.
 #[derive(Debug, Default)]
 pub struct Align {
     /// The pump's due the cadence was put before last.
@@ -191,9 +203,24 @@ impl Align {
         self.ask.map(|ask| ask + ALIGN_MARGIN)
     }
 
-    /// The pump's next take is due at `due`, `None` while it is not paced.
+    /// The pump's next take is due at `due`, `None` while its pace does not
+    /// set the cadence's rate: a new due puts the cadence's next tick its
+    /// lead before it.
     pub fn follow(&mut self, cadence: &mut FrameCadence, due: Option<Instant>) {
-        let _ = (cadence, due, self.to);
+        let Some(due) = due else {
+            self.to = None;
+            return;
+        };
+        if self.to == Some(due) || cadence.next_tick().is_none() {
+            return;
+        }
+        self.to = Some(due);
+        if let Some(lead) = self.lead()
+            && lead < cadence.interval()
+            && let Some(tick) = due.checked_sub(lead)
+        {
+            cadence.align_to(tick);
+        }
     }
 }
 
@@ -750,9 +777,14 @@ impl Stage {
     }
 
     /// The paced pump's next take is due at `due` (its `pace_due`, `None`
-    /// while it is not paced), handed over once its pace has slept.
+    /// while it keeps up), handed over once its pace has slept: while the pace
+    /// sets the cadence's rate, the stage asks just before it ([`Align`]).
+    /// The stage hears a change only.
     pub fn due(&self, due: Option<Instant>) {
-        *lock(&self.shared.due) = due;
+        let moved = std::mem::replace(&mut *lock(&self.shared.due), due) != due;
+        if moved {
+            self.shared.commanded.notify_one();
+        }
     }
 
     /// The pump passed its gate, and takes frames at `paced` (`FpsPace`'s
@@ -1042,6 +1074,16 @@ impl Run {
         }
     }
 
+    /// The paced pump's next take, while its pace sets the cadence's rate: a
+    /// pace above the capture's own rate leaves the grid to the capture.
+    fn paced_due(&self) -> Option<Instant> {
+        match self.shared.paced.load(Ordering::Acquire) {
+            0 => None,
+            paced if paced > self.fps => None,
+            _ => *lock(&self.shared.due),
+        }
+    }
+
     /// One ladder step and one rung (§6.9, #3272), and the rung moves on.
     fn step(&mut self, to: &'static str, why: &str) {
         let from = std::mem::replace(&mut self.rung, to);
@@ -1103,7 +1145,7 @@ impl Run {
                 }
             }
             self.cadence.set_fps(self.rate());
-            let due = *lock(&self.shared.due);
+            let due = self.paced_due();
             self.align.follow(&mut self.cadence, due);
 
             // The tick: the stage asks no sooner, so it reads back no frame the
@@ -1622,6 +1664,14 @@ mod tests {
             Some(t0 + ms(110)),
             "an ask as long as the interval: capture-bound, the grid"
         );
+        // After a restart (the gate's release) the stage asks at once: a due
+        // heard then is met from the next frame on.
+        cadence.restart();
+        align.follow(&mut cadence, Some(t0 + ms(220)));
+        assert_eq!(cadence.next_tick(), None, "after a release: at once");
+        assert!(cadence.admit(t0 + ms(150)));
+        align.follow(&mut cadence, Some(t0 + ms(220)));
+        assert_eq!(cadence.next_tick(), Some(t0 + ms(210)), "then the due, met");
     }
 
     /// The frames a second a pump encodes over `secs` of a test clock, with a
@@ -1803,6 +1853,10 @@ mod tests {
         }
         assert!(ages.len() >= 15, "{} takes in 1.5 s at 20", ages.len());
         let (mean, p50, p95) = summary(&mut ages);
+        println!(
+            "A1 paced takes: {} in 1.5 s, age mean {mean:.1} p50 {p50:.1} p95 {p95:.1} ms",
+            ages.len()
+        );
         assert!(
             mean < 15.0,
             "a mean age of {mean:.1} ms (p50 {p50:.1}, p95 {p95:.1}) at a pace of 20"
