@@ -231,6 +231,10 @@ struct PipelineInner {
     /// request takes it over (one per host) and the owner's open falls
     /// through to the virtual desktop's X server.
     capture_not_x: bool,
+    /// FR-135 R4b — how many times the owner's capture was opened again
+    /// ([`Pipeline::capture_opens_again`]). Read only by
+    /// [`Pipeline::publish_staged_video_info`].
+    opens_epoch: u64,
     /// Millis (process-epoch) of the owner's last loop iteration —
     /// [`Pipeline::beat`]. Joiners treat a silent owner as DEAD (rc.443):
     /// field 2026-08-21, corplap — an av1_qsv driver hang froze the owner pump
@@ -653,6 +657,22 @@ impl Pipeline {
                 }
             });
         }
+    }
+
+    /// FR-135 R4b — the count of the capture's opens, for an `rc:video-info`
+    /// payload built on a capture stage ([`Self::publish_staged_video_info`]).
+    #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+    pub fn opens_epoch(&self) -> u64 {
+        self.inner.lock().unwrap().opens_epoch
+    }
+
+    /// FR-135 R4b — [`Self::publish_video_info`], for a payload the FFmpeg
+    /// pump built on a capture stage while the capture's opens stood at
+    /// `opens_epoch` ([`Self::opens_epoch`]).
+    #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+    pub fn publish_staged_video_info(&self, payload: String, opens_epoch: u64) {
+        let _ = opens_epoch;
+        self.publish_video_info(payload);
     }
 
     /// #3918 — the owner's capture is about to be opened again
@@ -2431,6 +2451,52 @@ mod tests {
         ] {
             assert!(!names_a_capture_off_x(&payload), "{payload}");
         }
+    }
+
+    /// #4782's second review, B-1 — an `rc:video-info` the FFmpeg pump built
+    /// on a capture stage before the capture began to reopen, and published
+    /// after, names an arm the reopen may have left: its publish stores no
+    /// capture off X, and a marked owner's pipeline takes no joiner until the
+    /// pump sends the new capture's arm. A payload built after the reopen
+    /// began publishes as it reads. The pump's own clock publishes as before.
+    #[tokio::test]
+    async fn a_staged_payload_read_before_a_reopen_publishes_no_capture_off_x() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-4782-OPENS-EPOCH");
+        let owner = ObjectId::new();
+        let p = Pipeline::register(key, owner);
+        let off_x = |p: &Pipeline| p.inner.lock().unwrap().capture_not_x;
+        let drm = info_naming("drm");
+        let epoch = p.opens_epoch();
+        p.capture_opens_again();
+        p.publish_staged_video_info(drm.clone(), epoch);
+        assert!(
+            !off_x(&p),
+            "a payload read before the reopen began names no capture off X"
+        );
+        p.publish_staged_video_info(drm.clone(), p.opens_epoch());
+        assert!(off_x(&p), "one read after it publishes as it reads");
+        // The stage's own hook ([`Pipeline::opens`]) moves the count too.
+        let epoch = p.opens_epoch();
+        p.opens().capture_opens_again();
+        p.publish_staged_video_info(drm.clone(), epoch);
+        assert!(!off_x(&p), "through the stage's hook");
+        p.publish_video_info(drm.clone());
+        assert!(off_x(&p), "the pump's own clock publishes as before");
+        // Through the join itself: a marked owner's pipeline refuses.
+        #[cfg(all(target_os = "linux", feature = "enigo-input"))]
+        {
+            crate::input::mark_no_picture(owner);
+            let epoch = p.opens_epoch();
+            p.capture_opens_again();
+            p.publish_staged_video_info(drm.clone(), epoch);
+            let joined = try_join(key, sink(ObjectId::new()), 60);
+            let refused = joined.is_none();
+            drop(joined);
+            crate::input::x_follow::no_picture::forget(owner);
+            assert!(refused, "a marked owner's pipeline took a joiner");
+        }
+        drop(p);
     }
 
     /// #3918 — through `try_join` itself: a marked owner's

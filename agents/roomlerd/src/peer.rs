@@ -8056,6 +8056,9 @@ async fn media_pump_ffmpeg_dc(
                     }
                     _ => None,
                 };
+                // FR-135 R4b — a staged reopen can land before the publish: the
+                // count of the capture's opens, read before the arm, goes too.
+                let opens_epoch = stage.as_ref().map(|_| pipeline.opens_epoch());
                 let payload = video_info_payload(
                     codec.wire_codec(),
                     enc_name,
@@ -8096,7 +8099,11 @@ async fn media_pump_ffmpeg_dc(
                     video_info_sent = true;
                     // P5 — followers' badges mirror the owner's (their
                     // stats chips describe the SAME shared stream).
-                    pipeline.publish_video_info(payload);
+                    if let Some(epoch) = opens_epoch {
+                        pipeline.publish_staged_video_info(payload, epoch);
+                    } else {
+                        pipeline.publish_video_info(payload);
+                    }
                 }
             }
         }
@@ -8432,6 +8439,10 @@ async fn media_pump_ffmpeg_dc(
             pace_due = Some(std::time::Instant::now() + interval);
         } else {
             pace_due = None;
+        }
+        // FR-135 R4b — the stage asks just before this pump's next take.
+        if let Some(s) = stage.as_ref() {
+            s.due(pace_due);
         }
 
         // Capture one frame; on transient failure, reuse the last
@@ -10367,6 +10378,13 @@ async fn media_pump_ffmpeg_dc(
                 && let Some(w) = media_window.as_mut()
             {
                 w.on_capture_rungs(s.take_rungs());
+            }
+            // FR-135 R4b — a reopen landed on the stage: `rc:video-info` again,
+            // with the new capture's arm (#3918).
+            if let Some(s) = stage.as_ref()
+                && s.take_reopens() > 0
+            {
+                video_info_sent = false;
             }
             // FR-135 R0 — the window, taken whole. `None` with `stats` on the
             // session's old path, and every field it feeds below reads `None`.

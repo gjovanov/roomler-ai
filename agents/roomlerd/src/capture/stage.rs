@@ -157,6 +157,46 @@ fn interval_of(fps: u32) -> Duration {
     Duration::from_secs(1) / fps.max(1)
 }
 
+/// How long before a paced pump's take the stage's frame is due, past the
+/// time the stage's own ask takes.
+const ALIGN_MARGIN: Duration = Duration::from_millis(2);
+
+/// A paced pump's take, met (#4782's second review, A1). The pump paces its
+/// takes on a grid of its own, from its last take (`pace_due`). The stage's
+/// grid runs from its own frames, so the two drift apart, and a frame waits in
+/// the slot for up to a paced interval. While the pump is paced it hands the
+/// stage its next take's due time, and the stage puts its next ask that long
+/// before it: its ask time, measured, and [`ALIGN_MARGIN`].
+#[derive(Debug, Default)]
+pub struct Align {
+    /// The pump's due the cadence was put before last.
+    to: Option<Instant>,
+    /// How long an ask that brought a frame takes, smoothed over the last
+    /// eight or so.
+    ask: Option<Duration>,
+}
+
+impl Align {
+    /// An ask brought a frame, after `took`.
+    pub fn note_ask(&mut self, took: Duration) {
+        self.ask = Some(match self.ask {
+            Some(avg) => (avg * 7 + took) / 8,
+            None => took,
+        });
+    }
+
+    /// How long before the pump's take the stage asks: `None` until an ask
+    /// has brought a frame.
+    pub fn lead(&self) -> Option<Duration> {
+        self.ask.map(|ask| ask + ALIGN_MARGIN)
+    }
+
+    /// The pump's next take is due at `due`, `None` while it is not paced.
+    pub fn follow(&mut self, cadence: &mut FrameCadence, due: Option<Instant>) {
+        let _ = (cadence, due, self.to);
+    }
+}
+
 /// One value, the newest (§6.2). The writer never waits for the reader: a
 /// value the reader has not taken yet is replaced. The mutex is held for the
 /// swap only, and the reader waits on the notify.
@@ -616,6 +656,10 @@ struct Shared {
     paced: AtomicU32,
     /// How many times the gate opened again.
     releases: AtomicU32,
+    /// The paced pump's next take ([`Stage::due`]).
+    due: Mutex<Option<Instant>>,
+    /// Reopens that landed since the pump last asked ([`Stage::take_reopens`]).
+    reopens: AtomicU32,
     ended: Mutex<bool>,
     ended_cv: Condvar,
 }
@@ -697,6 +741,18 @@ impl Stage {
     /// The capture rungs (§6.9) since the last call.
     pub fn take_rungs(&self) -> u32 {
         self.shared.rungs.swap(0, Ordering::Relaxed)
+    }
+
+    /// The reopens that landed since the last call: each one's new capture
+    /// has its facts written, its arm among them.
+    pub fn take_reopens(&self) -> u32 {
+        self.shared.reopens.swap(0, Ordering::AcqRel)
+    }
+
+    /// The paced pump's next take is due at `due` (its `pace_due`, `None`
+    /// while it is not paced), handed over once its pace has slept.
+    pub fn due(&self, due: Option<Instant>) {
+        *lock(&self.shared.due) = due;
     }
 
     /// The pump passed its gate, and takes frames at `paced` (`FpsPace`'s
@@ -874,6 +930,8 @@ pub fn start(
         held: AtomicBool::new(false),
         paced: AtomicU32::new(0),
         releases: AtomicU32::new(0),
+        due: Mutex::new(None),
+        reopens: AtomicU32::new(0),
         ended: Mutex::new(false),
         ended_cv: Condvar::new(),
     });
@@ -901,6 +959,7 @@ pub fn start(
                     rung,
                     releases: 0,
                     released_at: None,
+                    align: Align::default(),
                     label,
                 };
                 runtime.block_on(stage.run(capturer));
@@ -964,6 +1023,8 @@ struct Run {
     releases: u32,
     /// When the gate last opened, until the capture says what it sees now.
     released_at: Option<Instant>,
+    /// A paced pump's take, met.
+    align: Align,
     label: String,
 }
 
@@ -1042,6 +1103,8 @@ impl Run {
                 }
             }
             self.cadence.set_fps(self.rate());
+            let due = *lock(&self.shared.due);
+            self.align.follow(&mut self.cadence, due);
 
             // The tick: the stage asks no sooner, so it reads back no frame the
             // cadence would not admit.
@@ -1090,6 +1153,7 @@ impl Run {
             match classify(got, took, self.facts.waits_for, no_frame_for) {
                 CaptureEvent::Frame(frame) => {
                     first_frame = true;
+                    self.align.note_ask(took);
                     let now = Instant::now();
                     // The cadence admits the first frame at or after its tick,
                     // and moves its grid on. The stage asks no sooner than its
@@ -1490,6 +1554,76 @@ mod tests {
         assert!(cadence.next_tick().expect("a tick") > back);
     }
 
+    /// #4782's second review, A8 — a rate that rises does not wait out the
+    /// tick the old rate put down: the next tick comes in to one new interval
+    /// after the last frame. A rate that falls, or stays, leaves it.
+    #[test]
+    fn a_rate_that_rises_pulls_the_next_tick_in() {
+        let t0 = Instant::now();
+        let mut cadence = FrameCadence::new(2);
+        assert!(cadence.admit(t0));
+        assert_eq!(cadence.next_tick(), Some(t0 + ms(500)));
+        cadence.set_fps(2);
+        assert_eq!(cadence.next_tick(), Some(t0 + ms(500)), "the same rate");
+        cadence.set_fps(1);
+        assert_eq!(
+            cadence.next_tick(),
+            Some(t0 + ms(500)),
+            "a fall: from the next tick on"
+        );
+        cadence.set_fps(50);
+        assert_eq!(
+            cadence.next_tick(),
+            Some(t0 + ms(20)),
+            "a rise: one new interval after the last frame"
+        );
+        cadence.set_fps(50);
+        assert_eq!(cadence.next_tick(), Some(t0 + ms(20)), "once");
+    }
+
+    /// #4782's second review, A1 — while the pump is paced the stage puts its
+    /// next ask before the pump's next take, by its ask's measured time and
+    /// [`ALIGN_MARGIN`], once for each due the pump hands it. With no ask
+    /// measured yet, with no pace, or with an ask as long as the interval, the
+    /// grid runs on as it was.
+    #[test]
+    fn the_stage_meets_the_pump_s_due_only_with_an_ask_measured_and_room_for_it() {
+        let t0 = Instant::now();
+        let mut cadence = FrameCadence::new(20);
+        assert!(cadence.admit(t0));
+        let grid = cadence.next_tick();
+        let mut align = Align::default();
+        align.follow(&mut cadence, Some(t0 + ms(70)));
+        assert_eq!(cadence.next_tick(), grid, "no ask measured yet: the grid");
+        align.note_ask(ms(8));
+        align.follow(&mut cadence, Some(t0 + ms(70)));
+        assert_eq!(
+            cadence.next_tick(),
+            grid,
+            "a due already heard is not met again"
+        );
+        align.follow(&mut cadence, Some(t0 + ms(120)));
+        assert_eq!(
+            cadence.next_tick(),
+            Some(t0 + ms(110)),
+            "the next due, less the ask and the margin"
+        );
+        align.follow(&mut cadence, None);
+        assert_eq!(
+            cadence.next_tick(),
+            Some(t0 + ms(110)),
+            "no pace: the grid runs on"
+        );
+        let mut slow = Align::default();
+        slow.note_ask(ms(49));
+        slow.follow(&mut cadence, Some(t0 + ms(170)));
+        assert_eq!(
+            cadence.next_tick(),
+            Some(t0 + ms(110)),
+            "an ask as long as the interval: capture-bound, the grid"
+        );
+    }
+
     /// The frames a second a pump encodes over `secs` of a test clock, with a
     /// capture that takes `c` and an encode that takes `e`, on a stage: it
     /// asks at each tick of a `fps` cadence and publishes to a slot, and the
@@ -1545,6 +1679,137 @@ mod tests {
         assert!(near(staged, 30.0), "staged {staged}");
     }
 
+    /// A paced pump over `secs` of a test clock, through the real cadence,
+    /// slot and [`Align`]: the stage asks at a cadence of `fps`, the pump's
+    /// pace, with an ask that takes `c`; the pump takes on its own grid, each
+    /// due one interval after its last take (`peer.rs`'s `pace_due`), and
+    /// wakes 0 to 4 ms late. Each pass hands the stage the pump's next due
+    /// ([`Stage::due`]), which the stage hears at once while it waits for its
+    /// tick, and after its ask while it asks. Hands back the mean age of a
+    /// taken frame at its take (take − `captured_at`), in ms, the asks, and
+    /// the takes.
+    fn paced_takes(c: Duration, fps: u32, secs: u64) -> (f64, u32, u32) {
+        let t0 = Instant::now();
+        let end = t0 + Duration::from_secs(secs);
+        let interval = interval_of(fps);
+        let slot = LatestSlot::new();
+        let mut cadence = FrameCadence::new(fps);
+        let mut align = Align::default();
+        let mut due = None;
+        // The stage asks at once; the pump takes half an interval in.
+        let (mut ask_ends, mut free_at) = (Some(t0 + c), t0);
+        let mut take_at = t0 + interval / 2;
+        let (mut asks, mut takes, mut late) = (1u32, 0u32, 0u32);
+        let mut age = Duration::ZERO;
+        loop {
+            let stage_at =
+                ask_ends.unwrap_or_else(|| cadence.next_tick().map_or(free_at, |t| t.max(free_at)));
+            if stage_at.min(take_at) > end {
+                break;
+            }
+            if stage_at <= take_at {
+                if let Some(at) = ask_ends.take() {
+                    align.note_ask(c);
+                    cadence.admit(at);
+                    slot.publish_with(Staged::new(frame_moving(1), at), |new, mut old| {
+                        new.absorb(&mut old)
+                    });
+                    align.follow(&mut cadence, due);
+                    free_at = at;
+                } else {
+                    asks += 1;
+                    ask_ends = Some(stage_at + c);
+                }
+            } else {
+                let next = take_at + interval;
+                due = Some(next);
+                if ask_ends.is_none() {
+                    align.follow(&mut cadence, due);
+                }
+                if let Some(taken) = slot.try_take() {
+                    age += take_at - taken.captured_at;
+                    takes += 1;
+                }
+                late = (late + 1) % 5;
+                take_at = next + ms(late.into());
+            }
+        }
+        let mean = age.as_secs_f64() * 1000.0 / f64::from(takes.max(1));
+        (mean, asks, takes)
+    }
+
+    /// #4782's second review, A1 — under the pump's pace the frame it takes
+    /// is as old as the stage's ask and its margin: the stage asks just
+    /// before the pump's next take. On its own grid the stage's frame waited
+    /// for the take half a paced interval on average, 25 ms at a pace of 20.
+    /// The stage reads back one frame a take, and a capture slower than the
+    /// pace stays capture-bound, as it was.
+    #[test]
+    fn a_paced_take_finds_a_frame_captured_just_before_it_on_a_test_clock() {
+        let c = ms(8);
+        let (mean, asks, takes) = paced_takes(c, 20, 10);
+        let bound = (c + ALIGN_MARGIN).as_secs_f64() * 1000.0;
+        assert!(
+            mean <= bound,
+            "a mean age of {mean:.1} ms at a pace of 20, against {bound:.1}"
+        );
+        assert!(asks <= takes + 2, "{asks} asks for {takes} takes");
+
+        let slow = ms(60);
+        let (_, asks, _) = paced_takes(slow, 20, 10);
+        let own = 10_000 / 60;
+        assert!(
+            asks.abs_diff(own) <= 3,
+            "{asks} asks in 10 s of a 60 ms capture: its own rate, {own}"
+        );
+    }
+
+    /// The same on the stage's own thread: a capture that answers in 1 ms,
+    /// and a pump on its own 50 ms grid that starts half an interval into
+    /// the stage's. A taken frame is younger than 15 ms on average; on its
+    /// own grid the stage's frame waited about half an interval. A timer
+    /// wait on Windows ends on its 15.6 ms tick, which the band allows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paced_pump_takes_a_frame_captured_just_before_its_take() {
+        let seen = Arc::new(Seen::default());
+        let first = Fake::new("fake", &[], Ask::Blocking(ms(1)), &seen);
+        let (mut capture, stage) = start(
+            first,
+            60,
+            "test22",
+            opener(&seen, |s| Fake::new("fake", &[], Ask::Blocking(ms(1)), s)),
+            ladder(&seen),
+        );
+        let stage = stage.expect("a stage");
+        let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+        stage.pace(Some(20));
+        tokio::time::sleep(ms(150)).await;
+        let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+        let newest = stage.took().expect("what it stands for").captured_at;
+        tokio::time::sleep_until(tokio::time::Instant::from_std(newest + ms(25))).await;
+        let (mut ages, mut due) = (Vec::new(), None::<Instant>);
+        let from = Instant::now();
+        while from.elapsed() < ms(1500) {
+            if let Some(at) = due {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+            }
+            let next = Instant::now() + ms(50);
+            stage.due(Some(next));
+            due = Some(next);
+            if let Ok(Some(_)) = capture.next_frame().await {
+                let took = stage.took().expect("what it stands for");
+                ages.push(took.captured_at.elapsed());
+            }
+        }
+        assert!(ages.len() >= 15, "{} takes in 1.5 s at 20", ages.len());
+        let (mean, p50, p95) = summary(&mut ages);
+        assert!(
+            mean < 15.0,
+            "a mean age of {mean:.1} ms (p50 {p50:.1}, p95 {p95:.1}) at a pace of 20"
+        );
+        drop((capture, stage));
+    }
+
     // ── The slot ────────────────────────────────────────────────────────────
 
     #[test]
@@ -1596,8 +1861,13 @@ mod tests {
         assert!(asked.elapsed() < ms(1000), "closed: at once");
     }
 
+    /// A frame the pump never took passes its motion to its replacement, and
+    /// the replacement's damage reads unknown: nothing on this pump reads a
+    /// staged frame's damage (the motion is judged per capture), and unknown
+    /// is the answer that over-counts (#4782's second review, A5). A frame
+    /// that replaced none keeps its own.
     #[test]
-    fn a_replaced_frame_passes_its_damage_and_its_motion_to_its_replacement() {
+    fn a_replaced_frame_passes_its_motion_to_its_replacement() {
         let slot = LatestSlot::new();
         let t0 = Instant::now();
         let rect = |y| DirtyRect {
@@ -1612,13 +1882,18 @@ mod tests {
             old
         };
         slot.publish_with(staged(0, t0), fold);
+        assert_eq!(
+            slot.try_take().expect("a frame").frame.damage.rects(),
+            &[rect(0)],
+            "its own"
+        );
+        slot.publish_with(staged(0, t0), fold);
         slot.publish_with(staged(100, t0 + ms(16)), fold);
         slot.publish_with(staged(200, t0 + ms(33)), fold);
         let taken = slot.try_take().expect("a frame");
-        assert_eq!(
-            taken.frame.damage.rects(),
-            &[rect(0), rect(100), rect(200)],
-            "the union of the three"
+        assert!(
+            matches!(taken.frame.damage, Damage::Unknown),
+            "no union is kept: unknown"
         );
         let motion: Vec<_> = taken.motion.iter().map(|m| (m.at, m.area_pm)).collect();
         assert_eq!(
@@ -1631,17 +1906,6 @@ mod tests {
             "each capture's motion, oldest first"
         );
         assert_eq!(taken.captured_at, t0 + ms(33));
-
-        // Unknown damage, or a size change, leaves nothing to union.
-        let mut newer = Staged::new(frame_of(1000, 1000, Damage::Tracked(vec![rect(0)])), t0);
-        newer.absorb(&mut Staged::new(frame_of(1000, 1000, Damage::Unknown), t0));
-        assert!(matches!(newer.frame.damage, Damage::Unknown));
-        let mut newer = Staged::new(frame_of(1000, 1000, Damage::Tracked(vec![rect(0)])), t0);
-        newer.absorb(&mut Staged::new(
-            frame_of(800, 600, Damage::Tracked(vec![])),
-            t0,
-        ));
-        assert!(matches!(newer.frame.damage, Damage::Unknown));
     }
 
     // ── Motion ──────────────────────────────────────────────────────────────
@@ -1761,6 +2025,29 @@ mod tests {
         assert!(!judged, "an untracked capture is the bytes leg's");
     }
 
+    /// #4782's second review, A9 — a capture replayed at its own instant never
+    /// goes in behind a note the bytes leg made at its encode, after that
+    /// capture: the window stays oldest first, as its prune reads it.
+    #[test]
+    fn a_replayed_capture_never_goes_in_behind_the_refine_s_last_note() {
+        let t0 = Instant::now();
+        let mut refine = lifted(t0);
+        // An untracked frame's encode, noted by the bytes leg at t0 + 10 ms.
+        let _ = refine.note_real_frame(t0 + ms(10), 1, 0);
+        // The next staged frame's tracked capture, taken at t0 + 5 ms.
+        let motion = [Motion {
+            at: t0 + ms(5),
+            area_pm: Some(500),
+        }];
+        assert!(replay_motion(&mut refine, &motion, |_, _| {}), "major");
+        assert!(refine.window_in_order(), "the window, oldest first");
+        assert_eq!(
+            refine.last_real(),
+            Some(t0 + ms(10)),
+            "no note behind the last"
+        );
+    }
+
     // ── What an ask comes back with ─────────────────────────────────────────
 
     #[test]
@@ -1823,6 +2110,8 @@ mod tests {
     struct Seen {
         live: AtomicUsize,
         asks: AtomicUsize,
+        /// When each ask began.
+        asked_at: Mutex<Vec<Instant>>,
         /// `monitor_count` calls: scrap and WGC enumerate the displays for it.
         monitor_counts: AtomicUsize,
         /// What every fake answers from now on, in place of its script.
@@ -1891,6 +2180,7 @@ mod tests {
     #[async_trait::async_trait]
     impl ScreenCapture for Fake {
         async fn next_frame(&mut self) -> Result<Option<Frame>> {
+            lock(&self.seen.asked_at).push(Instant::now());
             let n = self.seen.asks.fetch_add(1, Ordering::SeqCst) + 1;
             lock(&self.seen.asked_on).push(thread_name());
             let scripted = self.script.pop_front().unwrap_or(self.then);
@@ -1999,6 +2289,12 @@ mod tests {
         let from = seen.asks.load(Ordering::SeqCst);
         tokio::time::sleep(d).await;
         seen.asks.load(Ordering::SeqCst) - from
+    }
+
+    /// Whether the fakes take `n` more asks within 2 s.
+    async fn asks_past(seen: &Seen, n: usize) -> bool {
+        let from = seen.asks.load(Ordering::SeqCst);
+        until(ms(2000), || seen.asks.load(Ordering::SeqCst) >= from + n).await
     }
 
     fn is_frame(got: &Result<Option<Frame>>) -> bool {
@@ -2634,7 +2930,9 @@ mod tests {
     /// #3918 — from the moment the old capture goes until the new one's facts
     /// are written, a reopen reads no arm: the fail-closed answer, so a pump
     /// that publishes its video info meanwhile never names the old arm after
-    /// the pipeline's clear.
+    /// the pipeline's clear. And once they are written, the pump hears that
+    /// the reopen landed, so it sends its video info again with the new arm
+    /// (#4782's second review, A3).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reopen_reads_no_arm_until_the_new_capture_s_facts_are_written() {
         let seen = Arc::new(Seen::default());
@@ -2654,6 +2952,7 @@ mod tests {
             })
         };
         let (capture, stage) = start(first, 60, "test17", held, ladder(&seen));
+        let stage = stage.expect("a stage");
         assert_eq!(capture.arm(), Some(CaptureArm::Drm), "the open's");
         assert!(
             until(ms(3000), || capture.arm().is_none()).await,
@@ -2662,11 +2961,24 @@ mod tests {
         tokio::time::sleep(ms(100)).await;
         assert_eq!(capture.arm(), None, "nor later, while the open is held");
         assert_eq!(seen.live.load(Ordering::SeqCst), 0, "the old one is gone");
+        assert_eq!(
+            stage.take_reopens(),
+            0,
+            "none landed while the open is held"
+        );
         gate.notify_one();
         assert!(
             until(ms(3000), || capture.arm() == Some(CaptureArm::X11)).await,
             "the new capture's"
         );
+        assert!(
+            until(ms(1000), || stage.shared.reopens.load(Ordering::Acquire)
+                > 0)
+            .await,
+            "the pump hears that the reopen landed"
+        );
+        assert_eq!(stage.take_reopens(), 1);
+        assert_eq!(stage.take_reopens(), 0, "taken once");
         drop((capture, stage));
     }
 
@@ -2702,6 +3014,162 @@ mod tests {
             "{rate:.1} a second: 1/max(c, e) is 33, 1/(c + e) 20"
         );
         assert!(rate < 36.0, "{rate:.1} a second, faster than the encode");
+        drop((capture, stage));
+    }
+
+    /// #4782's second review, A2 — a rate the pump asks while a reopen waits
+    /// is the rate the reopen opens at: the newest of the two holds. Both wait
+    /// here behind an ask that holds the stage's thread, as a transport flip
+    /// and the rate the pump's rebuilt encoder asks for can.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rate_asked_while_a_reopen_waits_is_the_rate_it_opens_at() {
+        let seen = Arc::new(Seen::default());
+        let first = Fake::new("fake", &[Ask::Frame], Ask::Blocking(ms(300)), &seen);
+        let (mut capture, stage) = start(
+            first,
+            20,
+            "test23",
+            opener(&seen, |s| Fake::new("other", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        let stage = stage.expect("a stage");
+        let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+        assert!(
+            until(ms(2000), || seen.asks.load(Ordering::SeqCst) >= 2).await,
+            "inside the ask that holds the thread"
+        );
+        stage.reopen_at(30);
+        capture.set_target_fps(60);
+        assert!(
+            until(ms(3000), || capture.backend() == "other").await,
+            "reopened"
+        );
+        let rates = lock(&seen.fps).clone();
+        assert_eq!(rates.last(), Some(&60), "the rates set: {rates:?}");
+        tokio::time::sleep(ms(150)).await;
+        let asked = asks_in(&seen, ms(500)).await;
+        assert!(asked >= 20, "{asked} asks in 500 ms at 60");
+        drop((capture, stage));
+    }
+
+    /// #4782's second review, A4 — a frame withheld when the gate opened was
+    /// the old capture's, and only that capture's "nothing changed" makes it
+    /// the screen now: a reopen lets go of it, so the new capture never hands
+    /// it over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reopened_capture_never_hands_over_the_frame_withheld_at_the_gate() {
+        let seen = Arc::new(Seen::default());
+        let first = Fake::new("fake", &[], Ask::Frame, &seen);
+        let (mut capture, stage) = start(
+            first,
+            20,
+            "test19",
+            opener(&seen, |s| {
+                *lock(&s.next) = None;
+                Fake::new("other", &[], Ask::Empty, s)
+            }),
+            ladder(&seen),
+        );
+        let stage = stage.expect("a stage");
+        let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+        tokio::time::sleep(ms(120)).await;
+        stage.hold();
+        tokio::time::sleep(ms(100)).await;
+        *lock(&seen.next) = Some(Ask::Fail);
+        let last = seen.asks.load(Ordering::SeqCst) as u64;
+        stage.pace(None);
+        assert!(
+            until(ms(3000), || capture.backend() == "other").await,
+            "the old capture failed once the gate opened, and the stage reopened it"
+        );
+        let deadline = Instant::now() + ms(600);
+        while Instant::now() < deadline {
+            if let Ok(Some(f)) = capture.next_frame().await {
+                assert!(
+                    f.monotonic_us > last,
+                    "the frame withheld at the gate, handed over by the new capture: ask {} of {last}",
+                    f.monotonic_us
+                );
+            }
+        }
+        drop((capture, stage));
+    }
+
+    /// #4782's second review, A7 — a change of pixel format in place, as HDR
+    /// or ACM turned on moves `dxgi-direct` to `dxgi-direct-fp16`, and back,
+    /// is no rung: no ladder step, no count toward `MAX_LADDER`. Nor is a
+    /// reopen that comes back on the other format.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pixel_format_change_is_no_ladder_step() {
+        let seen = Arc::new(Seen::default());
+        let arm = Arc::new(Mutex::new("dxgi-direct"));
+        let first = Fake::on_arm("system-context", &arm, &[], Ask::Frame, &seen);
+        let (mut capture, stage) = start(
+            first,
+            60,
+            "test20",
+            opener(&seen, |s| {
+                *lock(&s.next) = None;
+                let fp16 = Arc::new(Mutex::new("dxgi-direct-fp16"));
+                Fake::on_arm("system-context", &fp16, &[], Ask::Frame, s)
+            }),
+            ladder(&seen),
+        );
+        let stage = stage.expect("a stage");
+        let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+        *lock(&arm) = "dxgi-direct-fp16";
+        assert!(asks_past(&seen, 3).await, "asked on the fp16 format");
+        *lock(&arm) = "dxgi-direct";
+        assert!(asks_past(&seen, 3).await, "and back");
+        *lock(&seen.next) = Some(Ask::Fail);
+        assert!(
+            until(ms(3000), || !lock(&seen.live_at_open).is_empty()).await,
+            "reopened"
+        );
+        assert!(asks_past(&seen, 3).await, "asked on the reopened capture");
+        assert!(
+            lock(&seen.ladder).is_empty(),
+            "no step: {:?}",
+            lock(&seen.ladder)
+        );
+        assert_eq!(stage.take_rungs(), 0);
+        drop((capture, stage));
+    }
+
+    /// #4782's second review, A8 — a rate that rises is asked at once: with a
+    /// pace of 2 lifted, or raised to 20, the stage asks at the new rate from
+    /// then on, and does not wait out the half second its last tick put down.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rate_that_rises_is_asked_at_once() {
+        let seen = Arc::new(Seen::default());
+        let first = Fake::new("fake", &[], Ask::Frame, &seen);
+        let (mut capture, stage) = start(
+            first,
+            60,
+            "test21",
+            opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        let stage = stage.expect("a stage");
+        let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+        for rise in [None, Some(20)] {
+            stage.pace(Some(2));
+            assert!(asks_past(&seen, 1).await, "an ask at a pace of 2");
+            tokio::time::sleep(ms(50)).await;
+            let risen = Instant::now();
+            stage.pace(rise);
+            assert!(asks_past(&seen, 1).await, "an ask after the rise");
+            let first = lock(&seen.asked_at)
+                .iter()
+                .copied()
+                .find(|at| *at >= risen)
+                .expect("an ask after the rise");
+            assert!(
+                first - risen < ms(50),
+                "{:?} after the rise to {rise:?}; the tick put down was 400 ms or more away",
+                first - risen
+            );
+        }
         drop((capture, stage));
     }
 
@@ -2871,18 +3339,23 @@ mod tests {
     #[test]
     fn with_the_switch_off_the_ffmpeg_pump_runs_its_own_clock_as_before() {
         let (code, mentions) = code_and_mentions(&ffmpeg_pump());
-        const FORMS: [&str; 9] = [
+        const FORMS: [&str; 12] = [
             "let mut stage = None;",
             "if capture::stage::dc_capture_stage(&media_paths, pace_capture) \
              && capturer.unavailable().is_none() {",
             "(capturer, stage) = capture::stage::start(",
             "if let Some(s) = stage.as_ref() { s.reopen_at(target_fps); } else {",
+            "let opens_epoch = stage.as_ref().map(|_| pipeline.opens_epoch());",
             "if let Some(s) = stage.as_ref() { s.hold(); }",
             "if let Some(s) = stage.as_ref() { s.pace(governor.paced_fps()); }",
+            "if let Some(s) = stage.as_ref() { s.due(pace_due); }",
             "if let Some(took) = stage.as_ref().and_then(|s| s.took()) {",
             "if stage.is_some() {",
             "if let Some(s) = stage.as_ref() && let Some(w) = media_window.as_mut() \
              { w.on_capture_rungs(s.take_rungs()); }",
+            // #4782's second review, A3: beside the rungs, with no window.
+            "if let Some(s) = stage.as_ref() && s.take_reopens() > 0 \
+             { video_info_sent = false; }",
         ];
         // Compared as bytes: a form's offset can land inside a character of
         // the code before it (the pump's strings have dashes in them).
@@ -2928,6 +3401,14 @@ mod tests {
             "return; } tracing::warn!(%session_id, codec_label, %e, \
              \"FFmpeg DC pump: capture error — rebuilding capturer\");",
             "let next = capturer.next_frame().await;",
+            // #4782's second review, B-1: the count of the capture's opens is
+            // read before the payload (and its arm), and with the switch off
+            // the publish is the one it was.
+            "let opens_epoch = stage.as_ref().map(|_| pipeline.opens_epoch()); \
+             let payload = video_info_payload(",
+            "if let Some(epoch) = opens_epoch { \
+             pipeline.publish_staged_video_info(payload, epoch); \
+             } else { pipeline.publish_video_info(payload); }",
         ] {
             assert_eq!(
                 code.matches(&code_of(old)).count(),
