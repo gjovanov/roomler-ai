@@ -9199,7 +9199,7 @@ which has no API (`boot_id.rs`). Measured on a Win11 guest: the registry's
 copy and KUSER both read 7 before three restarts and 10 after.
 
 ⚠️ **The bookkeeping runs after preflight**
-([`agents/roomlerd/src/app.rs:4542`](../agents/roomlerd/src/app.rs#L4542),
+([`agents/roomlerd/src/app.rs:4581`](../agents/roomlerd/src/app.rs#L4581),
 a 15 s budget). A daemon that dies before it is not counted, and marks
 nothing. This is the one crash loop the ladder cannot see.
 
