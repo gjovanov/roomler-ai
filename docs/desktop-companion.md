@@ -75,8 +75,8 @@ while the prompt window asks a question:
 | Poller | Where | Interval | Connections per tick |
 |---|---|---|---|
 | service status | `src/front/app.js:192` | 10 s | 0 (reads config, `stat`s the service's own (§3.2), runs `roomlerd service status`) |
-| device view (`Status` + `Peers`) | `src/front/app.js:194` → `cmd_device_view`, `src/commands.rs:505` | 2 s | 1 |
-| Routes (`RouteList` + `Flows`) | `src/front/tunnels.js:550` → `cmd_tunnels_view`, `src/commands.rs:3139` | 2 s, visible only | 1 |
+| device view (`Status` + `Peers`) | `src/front/app.js:194` → `cmd_device_view`, `src/commands.rs:619` | 2 s | 1 |
+| Routes (`RouteList` + `Flows`) | `src/front/tunnels.js:550` → `cmd_tunnels_view`, `src/commands.rs:3308` | 2 s, visible only | 1 |
 | consent (in-window) | `src/front/consent.js:200` | 1.5 s | 1 |
 | consent watcher (Rust; a failed read keeps the screen, §10.9.2) | `src/main.rs:324` | 750 ms, each poll 5 s at most | 1 |
 | consent (the prompt window, §10.9) | `src/front/panel-consent.js:210` | 750 ms | 1 |
@@ -132,7 +132,7 @@ A route can now be **edited** in place: `RouteUpdate` replaces the descriptor in
 under the config write lock and restarts its flow; an invalid replacement is refused and the
 old route keeps running (`agents/roomlerd/src/tunnel/route_reconciler.rs:838`). A daemon
 that predates the verb answers "bad request", which the companion shows as *"The device
-service predates route editing"* (`explain_route_edit_error`, `src/commands.rs:3203`), never as a blank page.
+service predates route editing"* (`explain_route_edit_error`, `src/commands.rs:3357`), never as a blank page.
 
 On a one-row Mac, root's daemon takes the one-row lock before each route verb's change, an
 edit included, and waits for it 10 s at most. While a `roomlerd one-row` run or its
@@ -140,7 +140,7 @@ edit included, and waits for it 10 s at most. While a `roomlerd one-row` run or 
 refused with a line that names the lock and those three, and nothing changes, in memory or
 on disk (FR-155 P3b, `agents/roomlerd/src/tunnel/route_reconciler.rs:1007-1016`). The
 companion's own write to the root half, a `ConfigSet`, waits 20 s for its answer
-(`ROOT_HALF_WRITE`, `src/commands.rs:929`), so a refusal of that kind reaches the person.
+(`ROOT_HALF_WRITE`, `src/commands.rs:1045`), so a refusal of that kind reaches the person.
 
 ⚠️ A route whose edit keeps the **same local port** moves onto its new flow in one
 reconcile pass (#1035). The pass stops the old flow, waits up to 2 s for that flow to let
@@ -173,12 +173,12 @@ Permission denied …", where they mean **Offline** and "The device service is n
 (`src/front/overview.js:396-402`, `:596-603`).
 
 Every connect of the companion whose error is read now goes through `connect_service`
-(`src/commands.rs:3076`), the proof §10.9.2 made for the prompt, the banner and the tray's red:
+(`src/commands.rs:3230`), the proof §10.9.2 made for the prompt, the banner and the tray's red:
 a connect that failed while this person's own endpoint is gone is `NotFound`, no service.
 
 | | Through `connect_service` | Plain: nothing reads the error |
 |---|---|---|
-| the pages' reads | the device view (`cmd_device_view`, `src/commands.rs:519`), the encoders card (`cmd_encoder_caps`, `:1547`), the files card (`cmd_files_dir_view`, `:1683`), and the Routes, Recordings and Devices pages (`cmd_tunnels_view`, `cmd_recordings_view`, `cmd_devices`, `cmd_mesh`) | `daemon_node_status` (the files' word stands: not enrolled, or not known, §3.2), `cmd_tail_log` (the log file, read directly), the start folder of `cmd_pick_files_dir` (the picker opens without one) |
+| the pages' reads | the device view (`cmd_device_view`, `src/commands.rs:619`), the encoders card (`cmd_encoder_caps`, `:1688`), the files card (`cmd_files_dir_view`, `:1824`), and the Routes, Recordings and Devices pages (`cmd_tunnels_view`, `cmd_recordings_view`, `cmd_devices`, `cmd_mesh`) | `daemon_node_status` (the files' word stands: not enrolled, or not known, §3.2), `cmd_tail_log` (the log file, read directly), the start folder of `cmd_pick_files_dir` (the picker opens without one) |
 | actions | Ping, the files card's buttons, Restart, the route and recording verbs, the Edit view's folder (`editor.rs`), the banner's Disconnect, the stale-config cleanup, and the tray's keep-busy and recording toggles. An error shown as text keeps its words, and a stopped service now reads as not running in it | `cmd_config_entries` and `cmd_config_set` (the root half on a Mac, else the config file), `cmd_set_device_name` (the config file, written directly) |
 | the tray and a start | the recording watch (since #3998) | the keep-busy item's watch (the item reads off), and `first_run.rs`'s two asks at a start (the tour shows as always; the login-start switch counts as on) |
 
@@ -222,7 +222,7 @@ Which config, and when (`enrollment_held_at`, `:280`):
 |---|---|---|---|
 | Linux | `/etc/roomler/config.toml` | the root unit is registered (`systemDaemon`) | there: `Ok`, a `0600` file in a `0755` folder, as `roomlerd enroll` and `install.sh` make them; not there: `NotFound`; a folder closed to the person (`0700`): `PermissionDenied` either way |
 | macOS | `/etc/roomler/config.toml`, the root half's | the person's own file is there and holds no enrollment: the one-row layout | as on Linux |
-| Windows | the machine-global `config.toml` | the machine-wide service is registered (`scmService`), as `active_config_path` reads it | there: `PermissionDenied`, since its folder is SYSTEM's and the Administrators'; not there: `NotFound` (measured with a basic-user token in such a folder) |
+| Windows | the machine-global `config.toml` | the machine-wide service is registered (`scmService`), as `active_config` looks for it (§3.3) | there: `PermissionDenied`, since its folder is SYSTEM's and the Administrators'; not there: `NotFound` (measured with a basic-user token in such a folder) |
 
 `PermissionDenied` counts as there, because each path that closes `/etc/roomler` comes with a
 config: the legacy-config migration makes it `0700` as it moves one in, and a restrictive umask
@@ -277,6 +277,67 @@ flowchart TD
   person socket cut for 5 s shows no "Not enrolled yet". A fresh system install before its
   enroll still reads "Not enrolled".
 
+### 3.3 Which config the companion uses on Windows (#4787)
+
+The companion runs on no config: the device service does. It uses one for the status, the
+configuration page, `config set`, the device name, Enroll, Re-enroll, Open Roomler and View
+screen, and every one of them acts on the config in use (`active_config`,
+`agents/roomler-desktop/src/commands.rs:427`), or on the device service's own answer
+(`daemon_node_status`).
+
+On Windows, when the device service is registered machine-wide (`scmService`), the companion
+uses the machine config only when this process judged it the machine's as found, by the rule
+`roomlerd re-enroll` and `roomlerd org` load it with (#3666,
+[`security-baseline.md`](security-baseline.md)), through the one open it reads it by
+(`config::read_machine_config`, `crates/agent-core/src/config.rs:5152`; `active_config_in`,
+`agents/roomler-desktop/src/commands.rs:461`), with the check always on, whatever
+`ROOMLERD_MACHINE_TREE_CHECK` reads (that switch is the service's). Choosing and reading the
+machine config repairs nothing, reads no copy and writes nothing in the machine folder. A
+per-user install never looks at the machine config, and on macOS and Linux the companion uses
+the person's own file, as before.
+
+| The machine config | The config in use | What the person sees |
+|---|---|---|
+| not there | the person's own | as before; a copy beside it is not read |
+| there, and this process may not open it to read (the companion not elevated, on a machine-enrolled host) | the person's own | as before (§3.2) |
+| the machine's as found | the machine config, as the open that judged it read it | as before |
+| the machine's as found, and it does not load | the machine config | the status takes the device service's word; an action that reads it answers why ("Loading config: …"; Open Roomler says the device is not enrolled, as before); nothing is recovered from the copy, and the read writes nothing |
+| there, and not the machine's as found, or a link or a folder | the person's own: what the service runs on such a host (#3387) | one WARN `machine config: not the machine's as found, so this person's own config is used`, once a path and reason (`note_machine_config_not_used`, `agents/roomler-desktop/src/commands.rs:494`); with no enrollment of the person's own, Re-enroll answers that the machine-wide configuration is not used, and to run Setup or `roomlerd enroll --machine-global` from an elevated prompt |
+| does not open for another reason | none | each action answers that it could not be opened, and to try again; the status takes the device service's word |
+
+```mermaid
+flowchart TD
+    S["the device service is<br/>registered machine-wide?"] -->|no| P["the person's own config"]
+    S -->|yes| C["the machine config"]
+    C -->|"not there, or this process<br/>may not read it"| P
+    C -->|"not the machine's as found,<br/>a link, or a folder"| W["the person's own config,<br/>one WARN"]
+    C -->|"the machine's as found"| M["the machine config,<br/>as that open file holds it"]
+    C -->|"does not open otherwise"| F["no config in use:<br/>each action says to try again"]
+```
+
+Open Roomler and View screen take their server from the config in use, or from the device
+service's own answer when it holds no enrollment (`server_origin_from`,
+`agents/roomler-desktop/src/commands.rs:2230`; `view_screen_target`, `:2306`), and Re-enroll
+refreshes the enrollment the config in use holds (`re_enroll_base`, `:844`).
+
+- **Tested** in "The desktop companion on Windows — clippy + unit tests (#3940)", which runs
+  elevated with `ROOMLERD_TEST_REQUIRE_ELEVATED=1`, by `commands::tests::machine_config`, each
+  tree made below a temp folder:
+  - `the_persons_own_config_is_used_beside_a_machine_config_that_was_not_the_machines`: no
+    machine config, one that was not the machine's as found (read twice, one WARN), and a
+    per-user install;
+  - `reading_a_machine_config_that_was_not_the_machines_writes_nothing`: one that does not
+    load, beside a copy that does, read by every reader;
+  - `open_roomler_and_view_screen_take_their_server_from_the_config_in_use` and
+    `re_enroll_starts_from_the_config_in_use`;
+  - `a_machine_config_this_process_may_not_read_leaves_the_persons_own_config_in_use`;
+  - elevated: `the_machines_config_as_found_is_used_and_reading_it_writes_nothing`,
+    `the_companion_writes_nothing_where_the_machines_config_does_not_load` and
+    `a_missing_machine_config_is_not_restored_by_the_companion`.
+- **Field cell:** a machine-enrolled Windows host, its companion not elevated and then
+  elevated: the status and every page read as before, and the companion's log holds no
+  `machine config:` line.
+
 ## 4. Polling rules every page follows
 
 - **Poll only while visible.** A page's own timer runs only while its view is the current
@@ -327,24 +388,24 @@ compile.
   | **session** — the per-user half, which serves the remote-desktop session | Remote desktop · Capture & input · Video encoding · Video rate · Files | the worker's row, edited on the worker as before | `rc_clipboard`, `privacy_mode_allowed`, `lock_on_end`, `display_match`, `peer_auth`, `keep_busy_enabled`, `record_*`, `files_dir`, `encoder_preference` |
   | **machine** — the root half, the device `roomler ssh` / `roomler exec` reach | Access & consent · Private network · Carriers · Routing · Tunnels · Roomler SSH · Device & service | the root half's row, over its person socket: editable where that socket sets the key (`external_*`), otherwise read-only with the administrator's command | `exec_enabled`, `ssh_enabled`, `remote_config_enabled`, `overlay_enabled`, `auto_grant_session`, `auto_update`, `external_access_enabled` |
 
-  `merge_two_halves` (`agents/roomler-desktop/src/commands.rs:883`) builds the rows —
+  `merge_two_halves` (`agents/roomler-desktop/src/commands.rs:999`) builds the rows —
   machine-side keys from the root half's listing, in the worker's order — and
-  `cmd_config_set` (`:1078`) sends a machine-side key to the root half
-  (`root_half_config_set_beside`, `:1003`), whose answer is final: the worker's copy of
+  `cmd_config_set` (`:1194`) sends a machine-side key to the root half
+  (`root_half_config_set_beside`, `:1119`), whose answer is final: the worker's copy of
   such a key is a file the Mac's device never reads, so it is not written. The worker's
   own copies of machine keys stay reachable with `roomler config …` in a terminal, and
   the CLI's note says so. ⚠️ Two caveats the split cannot express, both P3's to dissolve:
   the root half forwards its own value of a few session knobs to the worker as a floor
   (FR-43's `WORKER_ENV_FORWARD`), and a delegated session's policies are judged by both
   halves' configs, so the worker's copy — the one this edits — can only tighten the
-  root's. The banner (`cmd_config_target`, `agents/roomler-desktop/src/commands.rs:1437`;
-  `two_halves_note`, `:1257`) names both
+  root's. The banner (`cmd_config_target`, `agents/roomler-desktop/src/commands.rs:1554`;
+  `two_halves_note`, `:1374`) names both
   halves' files and says which rows change here. It is shown only when the reached daemon
   says it runs unprivileged AND a root daemon of another identity answers `Status` over the
-  person socket (`two_halves`, `agents/roomler-desktop/src/commands.rs:1240`) — one daemon behind both sockets, a root daemon's
+  person socket (`two_halves`, `agents/roomler-desktop/src/commands.rs:1357`) — one daemon behind both sockets, a root daemon's
   legacy per-user bind, is not two halves. A root half older than design A still refuses
   the listing; the rows are then the worker's alone and the banner carries the #2879 words
-  (`two_halves_legacy_note`, `agents/roomler-desktop/src/commands.rs:1278`): the root half's switches are
+  (`two_halves_legacy_note`, `agents/roomler-desktop/src/commands.rs:1395`): the root half's switches are
   `sudo roomler config set <key> <value>`.
 - **A Linux system install, and a Mac with a root half alone (#2891, #2871).** There the
   daemon the page reaches runs as root and this app does not: `connect()`'s first candidate
@@ -356,17 +417,17 @@ compile.
   written, a file no daemon reads (#2871's failure, on Linux). #2891 made a root daemon's
   refusal final for `cmd_config_entries`, `cmd_config_set` and `cmd_set_device_name`: none
   falls back to the file (`refused_by_root_daemon`,
-  `agents/roomler-desktop/src/commands.rs:1392`). Since design A the same socket serves the
-  listing, marked: `cmd_config_target` (`:1437`) reports `root_only` (`root_daemon_only`,
-  `:1303`, pure: the reached daemon says it runs as root, this process does not, and the OS
+  `agents/roomler-desktop/src/commands.rs:1509`). Since design A the same socket serves the
+  listing, marked: `cmd_config_target` (`:1554`) reports `root_only` (`root_daemon_only`,
+  `:1420`, pure: the reached daemon says it runs as root, this process does not, and the OS
   is not Windows, whose pipe admits interactive users to those verbs), the person's own keys
   are editable, and the rest — the device-owned gates, the network, SSH, the updater, the
   recordings folder — show the root daemon's value with "administrator's" and
   `sudo roomler config set <key> <value>`
-  (`settings.js`, the `read_only` row; `root_only_note`, `:1330`). From a daemon older than
+  (`settings.js`, the `read_only` row; `root_only_note`, `:1447`). From a daemon older than
   design A the card still shows the daemon, its file (`Status.config_path`:
   `/etc/roomler/config.toml`) and the administrator's commands in place of rows
-  (`root_only_legacy_note`, `:1352`).
+  (`root_only_legacy_note`, `:1469`).
 - **The Service line on Linux and macOS (#2871).** `probe_service_state` reads the root
   daemon's own `--as-service` answer — `com.roomler.daemon: running, enabled`,
   `roomlerd.service: active, enabled` (`system_answer`, `:3959`) — as
@@ -379,7 +440,7 @@ compile.
   `KeyMeta` entry, the `current_value` / `apply` arms, and a set/echo test.
 - **No config file is a normal state for the companion (#3996).** The companion never runs on
   a config; the device service does. So every read it makes of one goes through
-  `load_if_there` (`agents/roomler-desktop/src/commands.rs:3873`): no file is no config, with
+  `load_if_there` (`agents/roomler-desktop/src/commands.rs:4002`): no file is no config, with
   nothing logged. A file that is there goes through `config::load`, so a broken one is always
   logged at ERROR (`config::read_if_present` would hide it, FR-66). If its `.prev` loads, the
   read returns that copy and puts it back as the live file:
@@ -392,11 +453,11 @@ compile.
 
   | Read | With no file | Where |
   |---|---|---|
-  | the configuration listing, when no service answers it; the Welcome reads it as it opens | "There is no configuration file at … yet, and the device service did not answer." | `entries_from_file`, `agents/roomler-desktop/src/commands.rs:843` |
+  | the configuration listing, when no service answers it; the Welcome reads it as it opens | "There is no configuration file at … yet, and the device service did not answer." | `entries_from_file`, `agents/roomler-desktop/src/commands.rs:957` |
   | a setting's or the device name's direct write, when no service takes it | the same words, and nothing is written | `config_set_blocking`, `set_device_name_blocking` |
-  | Open Roomler and View screen | no enrollment: the daemon's server and tenant, as for a one-row Mac's file (FR-43 P3a) | `server_origin_from`, `agents/roomler-desktop/src/commands.rs:2114`; `cmd_open_remote` |
-  | a re-enroll | the device service holds the enrollment, and the administrator's command | `enrollment_elsewhere`, `agents/roomler-desktop/src/commands.rs:669` |
-  | the Overview's status | not enrolled by the file, so the daemon is asked (#1701), as before; with no answer that names the device and the service's own config there, the enrollment is not known (§3.2) | `load_optional_config`, `agents/roomler-desktop/src/commands.rs:3854`; `status_report_from`, `:113` |
+  | Open Roomler and View screen | no enrollment: the daemon's server and tenant, as for a one-row Mac's file (FR-43 P3a) | `server_origin_from`, `agents/roomler-desktop/src/commands.rs:2230`; `cmd_open_remote` |
+  | a re-enroll | the device service holds the enrollment, and the administrator's command | `enrollment_elsewhere`, `agents/roomler-desktop/src/commands.rs:766` |
+  | the Overview's status | not enrolled by the file, so the daemon is asked (#1701), as before; with no answer that names the device and the service's own config there, the enrollment is not known (§3.2) | `load_optional_config`, `agents/roomler-desktop/src/commands.rs:3984`; `status_report_from`, `:113` |
 
   Until #3996 most of these went straight to `config::load`. A start with no service
   answering logged that ERROR about a healthy one-row Mac: each start of its script install,
@@ -681,7 +742,7 @@ sequenceDiagram
   ago (`RESTART_MIN_INTERVAL`, persisted next to the config, so it also bounds a loop across
   processes), and on the macOS supervisor a worker younger than 30 s.
 - **"Back" means a new process.** The companion waits for a different pid **and** start time
-  (`cmd_restart_wait`, `src/commands.rs:2528`) — the leaving process keeps answering for a
+  (`cmd_restart_wait`, `src/commands.rs:2697`) — the leaving process keeps answering for a
   moment, and Windows can hand the relaunched daemon the old pid.
 - ⚠️ **This is local only.** Remote configuration never restarts a daemon: a server push is
   persisted and reported as *applied-pending-restart*, and there is no server message that
@@ -733,8 +794,8 @@ struck through, and how long the probe took.
   to this device's administrator." (`root_only`). Only an *answer* that refuses reads that way,
   and only from a root daemon that this unprivileged app reached, which one `Status` on the
   same connection confirms (`refused_by_root_daemon`,
-  `agents/roomler-desktop/src/commands.rs:1392`, the test the config verbs use, #2891; the
-  decision is `encoder_caps_view`, `:1608`). No answer at all (a failed write or read, a closed
+  `agents/roomler-desktop/src/commands.rs:1509`, the test the config verbs use, #2891; the
+  decision is `encoder_caps_view`, `:1725`). No answer at all (a failed write or read, a closed
   connection) stays **Error**, with its stage. Windows serves the verb to every interactive
   user (the pipe's `IU` ace), and a Mac's companion asks its per-user half, which answers from
   its own probe.
@@ -2829,10 +2890,10 @@ sequenceDiagram
 
 | Piece | Where | What |
 |---|---|---|
-| the click, in the log | `answer_click`, [`agents/roomler-desktop/src/commands.rs:2918`](../agents/roomler-desktop/src/commands.rs#L2918) | `consent: a click arrived` with the verb and the question's id, then `consent: the device service took the answer`, or a WARN with the reason: `consent: the answer was not taken` (the daemon's own words, `connect: …`, or no such question any more) or `consent: no answer from the device service in time`. A click with no question on the page is logged, and nothing is sent (the commands take `Option<String>`). Since #3987 a click whose question came to the front under 1 s ago is logged as one WARN, `consent: a click arrived too soon after the question came to the front; nothing was sent`, and nothing is sent (§10.9.1) |
-| the bound | `CONSENT_ANSWER_WITHIN`, [`commands.rs:2882`](../agents/roomler-desktop/src/commands.rs#L2882): 10 s | the connect and the daemon's reply. Above the daemon's own bounds on an answer: who is at the seat (1.5 s, #3796) and a Mac's relay (5 s, §10.8, §10.8.1) |
+| the click, in the log | `answer_click`, [`agents/roomler-desktop/src/commands.rs:3048`](../agents/roomler-desktop/src/commands.rs#L3048) | `consent: a click arrived` with the verb and the question's id, then `consent: the device service took the answer`, or a WARN with the reason: `consent: the answer was not taken` (the daemon's own words, `connect: …`, or no such question any more) or `consent: no answer from the device service in time`. A click with no question on the page is logged, and nothing is sent (the commands take `Option<String>`). Since #3987 a click whose question came to the front under 1 s ago is logged as one WARN, `consent: a click arrived too soon after the question came to the front; nothing was sent`, and nothing is sent (§10.9.1) |
+| the bound | `CONSENT_ANSWER_WITHIN`, [`commands.rs:3012`](../agents/roomler-desktop/src/commands.rs#L3012): 10 s | the connect and the daemon's reply. Above the daemon's own bounds on an answer: who is at the seat (1.5 s, #3796) and a Mac's relay (5 s, §10.8, §10.8.1) |
 | the page | `decide`, [`panel-consent.js:138`](../agents/roomler-desktop/src/front/panel-consent.js#L138); `paintButtons`, [`:71`](../agents/roomler-desktop/src/front/panel-consent.js#L71); `PAGE_LIMIT_MS`, [`:54`](../agents/roomler-desktop/src/front/panel-consent.js#L54); the status line, `panel-consent.html:103` | the click is sent before anything else can stop it, with how long its question has been shown (`shown`, #3987). The buttons are off only while no question is shown, an answer is on its way, or this window answered the question, and the status line says which. It is an element of its own (`p-status`), so the countdown never overwrites it, and its words stay until the next click or question. The page's own 15 s limit fires only when the app never replies, and the buttons then come back. Escape acts as the Deny button does |
-| the read | `cmd_get_pending_consents` and `pending_answer`, [`commands.rs:3015`](../agents/roomler-desktop/src/commands.rs#L3015) | a failed read is an error, not an empty list. The page keeps the question it shows and clears it only on an empty list. The failure is in the log through the refresh ledger (`refresh failed surface="consent_pending"`, once a streak; §3); a daemon that is not running is quiet |
+| the read | `cmd_get_pending_consents` and `pending_answer`, [`commands.rs:3145`](../agents/roomler-desktop/src/commands.rs#L3145) | a failed read is an error, not an empty list. The page keeps the question it shows and clears it only on an empty list. The failure is in the log through the refresh ledger (`refresh failed surface="consent_pending"`, once a streak; §3); a daemon that is not running is quiet |
 | the fallback modal | `decide`, [`consent.js:70`](../agents/roomler-desktop/src/front/consent.js#L70) | the same: the click is sent first, the buttons are off while an answer is on its way, the same 15 s limit, and an answered question is not shown again |
 
 - **The WARN at every start** (`refresh failed surface="encoder_caps" … person-at-the-device
@@ -3038,10 +3099,10 @@ flowchart TD
 |---|---|---|
 | the watch | one poll at a time, each list its own answer, and a list that failed keeps the last answer's | `SessionWatch::poll`, [`main.rs:463`](../agents/roomler-desktop/src/main.rs#L463) |
 | the poll's bound | 5 s for the connect and both lists (`WATCH_READ_WITHIN`, `main.rs:365`). A poll past it is a failed one. Until #3998 nothing bounded it, and a read that never ended stopped the watch with whatever it showed | `read_within`, [`main.rs:381`](../agents/roomler-desktop/src/main.rs#L381) |
-| the proof | a connect that failed while the own endpoint is gone comes back as `NotFound`, which the tray reads as no service (`tray::no_service`, unchanged). Since #4020 every connect of the app whose error is read goes through it (§3.1) | `connect_service` and `proven`, [`commands.rs:3100`](../agents/roomler-desktop/src/commands.rs#L3100), [`:3114`](../agents/roomler-desktop/src/commands.rs#L3114) |
+| the proof | a connect that failed while the own endpoint is gone comes back as `NotFound`, which the tray reads as no service (`tray::no_service`, unchanged). Since #4020 every connect of the app whose error is read goes through it (§3.1) | `connect_service` and `proven`, [`commands.rs:3230`](../agents/roomler-desktop/src/commands.rs#L3230), [`:3244`](../agents/roomler-desktop/src/commands.rs#L3244) |
 | the tray's red | the same answer as the banner (`tray_answer`, `main.rs:400`). The recording watch connects through the same proof, so the red comes down with a stopped daemon on every host | `spawn_recording_watch`, `tray.rs:438` |
-| the banner's page | `cmd_rc_sessions` answers an error for a failed read, and the page keeps its words | `sessions_answer`, [`commands.rs:3079`](../agents/roomler-desktop/src/commands.rs#L3079); `poll`, `panel-viewing.js:68` |
-| a click with no service | "Could not reach the device service: it is not running." on the prompt's status line, and `device service not running` in the log | `answer_click`, [`commands.rs:2973`](../agents/roomler-desktop/src/commands.rs#L2973) |
+| the banner's page | `cmd_rc_sessions` answers an error for a failed read, and the page keeps its words | `sessions_answer`, [`commands.rs:3209`](../agents/roomler-desktop/src/commands.rs#L3209); `poll`, `panel-viewing.js:68` |
+| a click with no service | "Could not reach the device service: it is not running." on the prompt's status line, and `device service not running` in the log | `answer_click`, [`commands.rs:3103`](../agents/roomler-desktop/src/commands.rs#L3103) |
 
 - **Logs.** A run of failed reads with something on the screen is logged once, at INFO:
   `session watch: a read of the device service failed; the screen keeps what its last answer said`,
@@ -3588,7 +3649,7 @@ Who calls them, and how each is read:
 
 | Caller | Runs | Taken as |
 |---|---|---|
-| the tray's Approve and Deny (`cmd_consent_approve`, `agents/roomler-desktop/src/commands.rs:2833`) and the banner's Disconnect (`cmd_rc_disconnect`, `:3129`) | as the person, in their session | the screen's session |
+| the tray's Approve and Deny (`cmd_consent_approve`, `agents/roomler-desktop/src/commands.rs:2963`) and the banner's Disconnect (`cmd_rc_disconnect`, `:3259`) | as the person, in their session | the screen's session |
 | `roomlerd consent --session <id> --approve` and `roomler rc --disconnect <id>` (`consent_cmd`, `agents/roomlerd/src/app.rs:2597`; `rc_cmd`, `:2494`) from the person's own shell | the same | the screen's session, and from an elevated prompt as an elevated administrator too |
 | the native consent panel and the Windows badge's Disconnect | in the daemon | never on the pipe |
 
@@ -3882,7 +3943,7 @@ sequenceDiagram
 | a check you can see | `MIN_CHECKING_MS`, `src/front/overview.js:188` | "Checking for updates…" stays up at least 0.7 s, and the answer carries the time it was asked ("Checked at 21:45:25."). On 0.4.177 an answer that came back at once read as no check at all (field, a Mac, 2026-10-26) |
 | into view | `scrollToUpdates`, `src/front/overview.js:229`; `revealUpdates`, `:249` | the Updates card is the last one on Overview, and `#content` is what scrolls. The scroll is INSTANT and repeated: once the page is visible, and when the answer lands. On 0.4.177 a smooth scroll never happened on a Mac: it is driven by animation frames, and the tray runs it while the window is still coming up |
 | the ring | `flashUpdates`, `src/front/overview.js:235`; `.card.flash` in `styles.css` | draws the eye to the card. A static outline instead when the OS asks for reduced motion |
-| off the main thread | `cmd_check_update`, `agents/roomler-desktop/src/commands.rs:2367` | a synchronous Tauri command runs on the app's main thread, and this one waits for a spawned `roomlerd` and a network round-trip |
+| off the main thread | `cmd_check_update`, `agents/roomler-desktop/src/commands.rs:2497` | a synchronous Tauri command runs on the app's main thread, and this one waits for a spawned `roomlerd` and a network round-trip |
 
 ⚠️ **Installing stays a separate click.** The menu item says "Check for Updates", and on macOS
 **Install update** queues the root update helper (FR-27). Since FR-151 that click is also the
@@ -4187,15 +4248,15 @@ INFO desktop companion is not started again after a refresh stopped it: nobody i
 
 ## 14. Opening links: View screen and Open Roomler (#2713)
 
-**View screen** on the Devices page (`cmd_open_remote`, `src/commands.rs:2124`), **Open Roomler**
+**View screen** on the Devices page (`cmd_open_remote`, `src/commands.rs:2279`), **Open Roomler**
 on the Overview page and the tray all open a link through one function, `open_web_or_browser`
-(`src/commands.rs:1899`):
+(`src/commands.rs:2055`):
 
 | OS | Where the link opens | When nothing can open it |
 |---|---|---|
 | Windows | the in-app WebView2 window (Chromium: the full viewer works), else the default browser | the browser fallback's error |
 | macOS | the default browser (`open`) | the shell's error |
-| Linux | **the app registered for the link's scheme**, through GIO, with an activation token that brings a running browser forward (`open_in_browser`, `src/commands.rs:1949`; §14.2) | a dialog and the button's error as its tooltip: *No web browser is set up on this computer…*, until the next success puts the button's own back (`src/front/devices.js:261`, #2729) |
+| Linux | **the app registered for the link's scheme**, through GIO, with an activation token that brings a running browser forward (`open_in_browser`, `src/commands.rs:2105`; §14.2) | a dialog and the button's error as its tooltip: *No web browser is set up on this computer…*, until the next success puts the button's own back (`src/front/devices.js:261`, #2729) |
 
 ⚠️ **Linux never uses `xdg-open` for this.** When no app claims a link's scheme, xdg-open (GNOME:
 `gio open`) falls back to the link's **content** type: it fetches the page, sees `text/html` and
@@ -4341,8 +4402,8 @@ With the browser already open behind the companion, a launch without a token ope
 left the window where it was. GNOME's focus-stealing prevention does not raise a window for a
 request that names no user action, so to the person View screen did nothing. The companion now
 asks GDK for an **activation token** tied to the click and hands it to the browser
-(`launch_default_handler`, `src/commands.rs:1988`; the token, `activation_token`,
-`src/commands.rs:2007`):
+(`launch_default_handler`, `src/commands.rs:2144`; the token, `activation_token`,
+`src/commands.rs:2163`):
 
 ```mermaid
 sequenceDiagram
@@ -4380,7 +4441,7 @@ sequenceDiagram
   plain one `None`.
 - ⚠️ **GTK main thread only.** The token comes from GDK, while View screen and Open Roomler are
   async commands on Tauri's runtime, so the launch hops to the main thread and waits for the
-  answer (`on_main_thread`, `src/commands.rs:2021`). The tray's Open Roomler is already there,
+  answer (`on_main_thread`, `src/commands.rs:2177`). The tray's Open Roomler is already there,
   and Tauri runs a main-thread task in place for a caller on the main thread, so the wait cannot
   deadlock.
 - Best-effort: with no GDK display, or off its thread, there is no token and the link opens as
