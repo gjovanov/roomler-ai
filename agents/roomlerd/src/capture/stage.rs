@@ -521,16 +521,25 @@ impl Took {
     /// starts at (N7), whether the area leg of `idle_refine` judged it (the
     /// bytes leg skips a frame it judged), and whether any capture it stands
     /// for was major motion. `on_flip` is the pump's line for a flip.
+    ///
+    /// The area leg judged it when it judged every capture it stands for: each
+    /// one tracked its damage. The frame's own damage can read unknown though
+    /// each did, after a size change, and the bytes leg would then count the
+    /// same captures again.
     pub fn judge(
         &self,
         frame: &Frame,
         refine: &mut IdleRefine,
         on_flip: impl FnMut(RefineFlip, u32),
     ) -> (Option<Instant>, bool, bool) {
-        let area_judged = frame
-            .damage
-            .area_permille(frame.width as u64 * frame.height as u64)
-            .is_some();
+        let area_judged = if self.motion.is_empty() {
+            frame
+                .damage
+                .area_permille(frame.width as u64 * frame.height as u64)
+                .is_some()
+        } else {
+            self.motion.iter().all(|m| m.area_pm.is_some())
+        };
         let significant = replay_motion(refine, &self.motion, on_flip);
         (Some(self.captured_at), area_judged, significant)
     }
