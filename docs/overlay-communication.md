@@ -814,10 +814,25 @@ run the keepalive at 1 s through `rc.derp_ping_every`, a `serde(skip)` field
 (`crates/config/src/settings.rs:1251`): no environment variable or file can set it, so
 a deployment always runs 30 s and 90 s.
 
-The regional relays (`crates/derp-relay`) neither ping a socket nor end a silent one:
-their write task sends data frames only, and their read loop and their wait for the
-registration frame have no deadline (`crates/derp-relay/src/main.rs:1292`,
-`:1333-1366`).
+**The regional relays.** `crates/derp-relay` runs the same keepalive and the same
+deadline on a PoP's `/derp` socket, with the same numbers, in its own code:
+
+| What | How | Where |
+|---|---|---|
+| The keepalive | a Ping every 30 s from the socket's write task, the first one period in | `DERP_KEEPALIVE` (`crates/derp-relay/src/main.rs:1283`), the write task (`:1388-1405`), its Ping (`:1398`) |
+| The deadline | 3 periods, 90 s, armed at the upgrade. Any frame resets it before it is matched, the registration frame's included | `DERP_SILENT_PERIODS` (`:1290`), `keepalive` (`:1297`), armed at `:1318-1320`; the resets at `:1339-1341` and `:1424-1426` |
+| The registration | awaited under the deadline: a frame that has arrived is read first, the deadline last. A socket with no frame by then is dropped with nothing written to it | `:1327-1337` |
+| The read loop | the write task's end and a generation floor's end (FR-155 P1e) are heard first, then the frames, and the deadline last. Its end is a lost link, and the teardown that was there runs: the registry entry goes only while it is still this socket's (`remove_if(same_channel)`), so a newer registration of the key stays, and the socket leaves the list of connections the floors read | `:1407-1453`, the teardown `:1455-1462` |
+
+Its first Ping goes one period in, not at once: a daemon dials a regional relay only
+since agent-v0.3.0-rc.302 (`spawn_regional`, `agents/roomlerd/src/derp.rs:342`), so
+every node there pings every 25 s on its own and answers each Ping, about six frames
+in each deadline. The relay's tests run the keepalive at 1 s through
+`RelayState::ping_every` (`crates/derp-relay/src/main.rs:886`), which only a test sets: `main` builds its state
+with `RelayState::new`, which sets 30 s, and no environment variable or file can set
+it, so a PoP always runs 30 s and 90 s. Each end writes one INFO line
+([real-time.md § DERP](real-time.md#derp)), and a PoP takes the change on its own roll
+([scripts/relay-pop/README.md](../scripts/relay-pop/README.md#a-socket-that-goes-silent-4600)).
 
 ### Client side
 
@@ -980,10 +995,10 @@ receiving node's line tells `backpressure` and `unrouted`.
 |---|---|---|---|
 | sending node, `DerpConn::send_to` (`crates/tunnel-core/src/transport/derp.rs:307`) | the shared outbound queue already holds 512 frames (`OUTBOUND_QUEUE`, `:55`) | `dropped_full` (`:308`), one count for every conn of the mux | the drop line |
 | sending node, the WS writer (`agents/roomlerd/src/derp.rs:550`) | the frame waited past the age bound (above) | `dropped_stale` (`DerpMux::note_stale_drop`, `crates/tunnel-core/src/transport/derp.rs:456`) | the drop line |
-| relay, both: central `forward_frame` (`crates/modules/network/src/derp.rs:1048`), regional (`crates/derp-relay/src/main.rs:1513`) | a bulk frame of an org past its plan's monthly relay (FR-115) | `derp_allowance_shaped_total` | INFO, at most one per network and source per 30 s (central) or per network per 10 s (regional) |
+| relay, both: central `forward_frame` (`crates/modules/network/src/derp.rs:1048`), regional (`crates/derp-relay/src/main.rs:1600`) | a bulk frame of an org past its plan's monthly relay (FR-115) | `derp_allowance_shaped_total` | INFO, at most one per network and source per 30 s (central) or per network per 10 s (regional) |
 | central relay only (`crates/modules/network/src/derp.rs:1031`, `:1066`) | the overlay ACL denies the pair; a tunnel-leg frame over its rate | the ACL drop is not counted; `derp_tunnel_shaped_total` | INFO `derp: dropped a frame the overlay ACL denies`; the shaper's INFO at most one per network and source per 30 s |
-| relay, both: central (`crates/modules/network/src/derp.rs:1082`), regional (`crates/derp-relay/src/main.rs:1524`) | no registration for (network, dst) here: the peer is offline, or registered on another pod or relay | `derp_miss_total` | INFO, at most one per network and destination per 30 s; on the central relay also its census line each minute (`crates/modules/network/src/derp.rs:312`) |
-| relay, both: central (`crates/modules/network/src/derp.rs:1106`), regional (`crates/derp-relay/src/main.rs:1547`) | the destination's send queue refused it: full (a slow or half-open consumer), or closed by a socket on its way out | `derp_full_total` | WARN, at most one per network and destination per 30 s; the central relay's census line |
+| relay, both: central (`crates/modules/network/src/derp.rs:1082`), regional (`crates/derp-relay/src/main.rs:1611`) | no registration for (network, dst) here: the peer is offline, or registered on another pod or relay | `derp_miss_total` | INFO, at most one per network and destination per 30 s; on the central relay also its census line each minute (`crates/modules/network/src/derp.rs:312`) |
+| relay, both: central (`crates/modules/network/src/derp.rs:1106`), regional (`crates/derp-relay/src/main.rs:1634`) | the destination's send queue refused it: full (a slow or half-open consumer), or closed by a socket on its way out | `derp_full_total` | WARN, at most one per network and destination per 30 s; the central relay's census line |
 | receiving node, `DerpMux::deliver` (`crates/tunnel-core/src/transport/derp.rs:622`) | the mux holds no route for the frame's source | `dropped_unrouted` (`:623`), and `DERP_INBOUND_UNROUTED`; the runtime is told to follow that peer onto DERP | the drop line; `NodeStatus.derp_inbound_drops`, which `roomler status` prints |
 | receiving node, `DerpMux::deliver` (`crates/tunnel-core/src/transport/derp.rs:603`, `:611`) | a routed consumer's queue (256 frames, `INBOUND_QUEUE`, `:80`) is full, or closed since a better tier replaced the carrier | `dropped_backpressure` (`:604`, `:617`), and `DERP_INBOUND_BACKPRESSURE` | the drop line; `NodeStatus.derp_inbound_drops` |
 
@@ -1028,7 +1043,7 @@ another pod/relay)"* and *"derp: dropped a frame on a full destination queue
 (slow or half-open consumer)"*, each with `network_id`, `src` and `dst` (each
 key as its first 8 hex characters) and the running total. A regional relay writes
 the same two as *"derp-relay: dropped a frame …"*, with `network`, `src`, `dst`
-and its own totals (`ForwardDrops`, `crates/derp-relay/src/main.rs:1417`). It has
+and its own totals (`ForwardDrops`, `crates/derp-relay/src/main.rs:1504`). It has
 no periodic census line, so its totals are on these lines alone
 ([the regional relay's doc](../scripts/relay-pop/README.md#the-drop-lines-fr-148-d52)).
 A drop on a relay is in no node's line: a T3 that no node's count explains

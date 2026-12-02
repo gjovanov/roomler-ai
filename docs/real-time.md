@@ -1064,7 +1064,14 @@ Each end says why in one INFO line:
 | `derp: no registration frame within the receive deadline; ending the socket as a lost link` | `agent_id`, `node`, `silent_s` | no frame within 90 s of the upgrade. Nothing was registered, so no line follows it |
 | `derp: the node delivered no frame within its receive deadline; ending its socket as a lost link` | `agent_id`, `network_id`, `node`, `pk`, `silent_s` | a registered node sent nothing for 90 s. The usual `derp: node disconnected` follows |
 
-The regional relays (`crates/derp-relay`) neither ping a socket nor end a silent one.
+The regional relays (`crates/derp-relay`) do the same with the same numbers, their
+first Ping one period in, and say why in their own two lines
+([overlay-communication.md § 6](overlay-communication.md#a-socket-that-goes-silent-is-ended-4600)):
+
+| Line | Fields | What ended the socket |
+|---|---|---|
+| `derp-relay: no registration frame within the receive deadline; ending the socket as a lost link` | `network`, `silent_s` | no frame within 90 s of the upgrade. Nothing was registered, so no line follows it |
+| `derp-relay: the node delivered no frame within its receive deadline; ending its socket as a lost link` | `network`, `silent_s` | a registered node sent nothing for 90 s. The usual `derp-relay: node disconnected` follows |
 
 ## Connection hygiene
 
@@ -1106,10 +1113,11 @@ The regional relays (`crates/derp-relay`) neither ping a socket nor end a silent
   [overlay-communication.md § 6](overlay-communication.md#a-socket-that-goes-silent-is-ended-4600)).
   Every daemon that dials it answers each Ping, and since agent-v0.3.0-rc.293 it also
   pings every 25 s and dials again after 80 s with no inbound frame
-  (`agents/roomlerd/src/derp.rs:56`, `:61`). The regional relays neither ping a socket
-  nor end a silent one: the node's own deadline ends a dead link on its side, and the
-  relay keeps that socket's registration until a write to it fails, the node registers
-  again, or the PoP's proxy closes the idle link after 24 h.
+  (`agents/roomlerd/src/derp.rs:56`, `:61`). A regional relay does the same, with the
+  same numbers and its first Ping one period in (`DERP_KEEPALIVE`,
+  `DERP_SILENT_PERIODS`, `crates/derp-relay/src/main.rs:1283`, `:1290`;
+  [scripts/relay-pop/README.md](../scripts/relay-pop/README.md#a-socket-that-goes-silent-4600)):
+  every daemon that dials one, since agent-v0.3.0-rc.302, pings every 25 s on its own.
 - Each agent's control socket (`/ws?role=agent`) has its own writer on the server, with
   a bounded queue in front of it (#4675, core's writer with no Ping period,
   `crates/modules/fleet/src/socket.rs:292-295`, started once the Hub admits the
