@@ -9,12 +9,12 @@
 //!
 //! | Step | What | A failure |
 //! |---|---|---|
-//! | (before) | binds `WinSta0` and the input desktop, which must be `Default`; reads the pair | could not try |
+//! | (before) | binds `WinSta0` and the input desktop, which must be `Default`; reads the pair | could not try: `desktop`, a wait, when the desktop is not `Default`; `bind` when binding failed |
 //! | `duplicate` | a D3D11 device on the panel's adapter, `DuplicateOutput`, one frame within 5 s | could not try |
-//! | `reference` | D3D11's `CopyResource` and `Map` of that frame | could not try |
-//! | `readback` | `copy_readback`: the panel adapter's COPY queue copies the frame to a READBACK buffer, after the D3D11 context's signal, and the bytes are compared | `copy_readback` refused, naming the D3D12 step |
+//! | `reference` | D3D11's `CopyResource` and `Map` of that frame, which must hold two colours: a frame of one tells no copy from none | could not try |
+//! | `readback` | `copy_readback`: the panel adapter's COPY queue copies the frame to a READBACK buffer, after the D3D11 context's signal, and the bytes are compared | `copy_readback` refused, naming the D3D12 step. At `fence` or `fence_late` the copy may still run: no `carry`, every cell takes that refusal, and what the copy uses is kept until the child exits |
 //! | `carry` | with a second, NVIDIA adapter and NVENC cells to prove: the panel's COPY queue copies the frame into a buffer in a cross-adapter heap; the frame goes back once the CPU sees that fence; the NVIDIA adapter's COPY queue copies the buffer into a landing texture; the bytes are compared | every cell's `cross_adapter` refused, naming the step |
-//! | `encode:<cell>` | that cell, opened on the landing texture's device, takes landed frames as its GPU input and encodes two | that cell's `cross_adapter` refused |
+//! | `encode:<cell>` | that cell, opened at even sides on the landing texture's device, takes landed frames as its GPU input and encodes two | that cell's `cross_adapter` refused |
 //!
 //! The frame stays in this process's memory, is compared there, and is never
 //! stored or sent. A fault inside any step ends this process, which is the
@@ -22,7 +22,7 @@
 //!
 //! A `could_not_try` names its step and, where Windows returned one, the
 //! HRESULT: `could_not_try:duplicate:0x887A0022 (DuplicateOutput)`. The steps
-//! before `duplicate` are `desktop` (a wait, never counted) and `pair`.
+//! before `duplicate` are `desktop` (a wait, never counted), `bind` and `pair`.
 //!
 //! The session's trigger ([`at_session_start`]) and the host it runs on
 //! ([`Worker`]) are here too: the rules are `encode::gpu_cross::trigger`'s.
@@ -169,7 +169,10 @@ pub(crate) fn prove(out: &Out, cells: &[String], source: Source) {
 
 fn prove_on(out: &Out, cells: &[String], source: Source) -> Result<(), NotTried> {
     if source == Source::Duplicate {
-        on_default_desktop().map_err(|why| NotTried::at(verdict::DESKTOP_STEP, why))?;
+        bind_to_default().map_err(|unbound| {
+            let (step, why) = unbound.could_not_try(is_system());
+            NotTried::at(step, why)
+        })?;
     }
     let adapters = adapters().map_err(|why| NotTried::at("pair", why))?;
     let (panel_at, encoder_at) = verdict::pair_at(&adapters.seen)
@@ -182,7 +185,7 @@ fn prove_on(out: &Out, cells: &[String], source: Source) -> Result<(), NotTried>
 
     out.step("duplicate");
     // SAFETY: a live adapter from the enumeration above.
-    let (device11, _context) = unsafe { super::dxgi_direct::create_device_on(panel_adapter) }
+    let (device11, context) = unsafe { super::dxgi_direct::create_device_on(panel_adapter) }
         .map_err(|e| NotTried::call("duplicate", "D3D11CreateDevice", &e))?;
     let mut held = match source {
         Source::Duplicate => Held::duplicate(
@@ -201,6 +204,7 @@ fn prove_on(out: &Out, cells: &[String], source: Source) -> Result<(), NotTried>
     let reference =
         crate::capture::gpu_frame::read_texture(&device11, &held.texture, width, height)
             .map_err(|e| NotTried::any("reference", "D3D11's readback", &e))?;
+    can_tell(&reference)?;
     out.step_done();
 
     out.step("readback");
@@ -210,6 +214,8 @@ fn prove_on(out: &Out, cells: &[String], source: Source) -> Result<(), NotTried>
         .as_ref()
         .map_err(Clone::clone)
         .and_then(|p| p.readback(&reference, width, height));
+    let mut in_flight = readback.as_ref().is_err_and(Refusal::in_flight);
+    let for_carry = carry_after(&readback).and_then(|()| panel.as_ref().map_err(Clone::clone));
     out.line(&Line::Form {
         form: Form::CopyReadback,
         verdict: verdict_of(readback),
@@ -218,22 +224,29 @@ fn prove_on(out: &Out, cells: &[String], source: Source) -> Result<(), NotTried>
     out.step_done();
 
     if let (Some(encoder_at), false) = (encoder_at, cells.is_empty()) {
-        out.step("carry");
-        let started = Instant::now();
-        let landed = panel.and_then(|p| {
-            carry(
-                &p,
-                &adapters.list[encoder_at],
-                &mut held,
-                &reference,
-                width,
-                height,
-            )
-        });
-        let carry_ms = ms(started);
-        out.step_done();
+        let (landed, carry_ms) = match for_carry {
+            Ok(panel) => {
+                out.step("carry");
+                let started = Instant::now();
+                let landed = carry(
+                    panel,
+                    &adapters.list[encoder_at],
+                    &mut held,
+                    &reference,
+                    width,
+                    height,
+                );
+                let carry_ms = ms(started);
+                out.step_done();
+                (landed, carry_ms)
+            }
+            // The readback's copy may still run, or the panel never opened:
+            // no carry on that device (N1).
+            Err(refusal) => (Err(refusal), 0),
+        };
         match landed {
             Err(refusal) => {
+                in_flight |= refusal.in_flight();
                 for cell in cells {
                     out.line(&Line::Form {
                         form: Form::CrossAdapter(cell.clone()),
@@ -243,10 +256,12 @@ fn prove_on(out: &Out, cells: &[String], source: Source) -> Result<(), NotTried>
                 }
             }
             Ok(landed) => {
+                // As a session's pump feeds a cell: even sides (N3).
+                let (fed_width, fed_height) = verdict::even_dims(width, height);
                 for cell in cells {
                     out.step(&format!("encode:{cell}"));
                     let started = Instant::now();
-                    let fed = feed(cell, &landed, width, height);
+                    let fed = feed(cell, &landed, fed_width, fed_height);
                     out.line(&Line::Form {
                         form: Form::CrossAdapter(cell.clone()),
                         verdict: match fed {
@@ -260,12 +275,50 @@ fn prove_on(out: &Out, cells: &[String], source: Source) -> Result<(), NotTried>
             }
         }
     }
-    drop(held);
+    if in_flight {
+        // A copy may still read the frame or write what the panel's device
+        // opened: all of it goes with the process (N1).
+        keep_until_exit((panel, held, context, device11));
+    } else {
+        drop(held);
+    }
     Ok(())
 }
 
 fn ms(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// F2: a frame that cannot tell a copy from no copy proves nothing, so no
+/// form is decided on it. `could_not_try:reference:...` is counted, as every
+/// try is.
+fn can_tell(reference: &[u8]) -> Result<(), NotTried> {
+    if verdict::tells_a_copy(reference) {
+        Ok(())
+    } else {
+        Err(NotTried::at(verdict::UNIFORM.0, verdict::UNIFORM.1))
+    }
+}
+
+/// N1: `carry` is skipped only while the readback's copy may still run on the
+/// panel's device ([`Refusal::in_flight`]); every cell then takes that
+/// refusal, and nothing more goes on that device. A refusal before anything
+/// was submitted leaves the device idle, and `bytes` read what a finished copy
+/// wrote: `carry` runs, and each cell gets `carry`'s own verdict.
+fn carry_after(readback: &Result<(), Refusal>) -> Result<(), Refusal> {
+    match readback {
+        Err(refusal) if refusal.in_flight() => Err(refusal.clone()),
+        _ => Ok(()),
+    }
+}
+
+/// Keep `objects` until this process exits (N1). After a fence refused or late
+/// ([`Refusal::in_flight`]) a copy may still read or write them, and D3D12
+/// leaves their lifetimes to us: freed under the copy, they can fault the GPU,
+/// an engine reset beside the live session. The child prints its verdicts and
+/// exits right after, so the leak lasts that long.
+fn keep_until_exit<T>(objects: T) {
+    std::mem::forget(objects);
 }
 
 fn verdict_of(result: Result<(), Refusal>) -> verdict::Verdict {
@@ -276,24 +329,44 @@ fn verdict_of(result: Result<(), Refusal>) -> verdict::Verdict {
 }
 
 /// Bind this thread to the input desktop, as the SYSTEM capture's own thread
-/// does, and go on only if it is `Default` (`verdict::desktop_allows`). The
-/// child is one thread here, so its window station is its own to set.
-fn on_default_desktop() -> Result<(), String> {
-    super::desktop_rebind::attach_to_winsta0().map_err(|e| format!("WinSta0: {e}"))?;
-    super::desktop_rebind::try_change_desktop().map_err(|e| format!("the input desktop: {e}"))?;
+/// does (`WinSta0`, then `OpenInputDesktop` with the rights it asks), and go
+/// on only if it is `Default`. Which failure is a wait and which a try is
+/// [`verdict::Unbound::could_not_try`]'s (F1). The child is one thread here,
+/// so its window station is its own to set.
+fn bind_to_default() -> Result<(), verdict::Unbound> {
+    use verdict::Unbound::{Denied, Failed};
+    super::desktop_rebind::attach_to_winsta0().map_err(|e| Failed(format!("WinSta0: {e}")))?;
+    let desktop = crate::win_service::desktop::open_input_desktop_for_injection()
+        .map_err(|e| Failed(format!("the input desktop: {e}")))?
+        .ok_or(Denied)?;
+    super::desktop_rebind::set_thread_desktop(&desktop)
+        .map_err(|e| Failed(format!("the input desktop: {e}")))?;
+    // A handle a thread is bound to cannot close (`ERROR_BUSY`): it goes with
+    // the process.
+    std::mem::forget(desktop);
     let name = crate::win_service::desktop::current_thread_desktop_name()
-        .map_err(|e| format!("the input desktop's name: {e}"))?;
-    verdict::desktop_allows(&name)
+        .map_err(|e| Failed(format!("the input desktop's name: {e}")))?;
+    verdict::bound_to(&name)
 }
 
-/// The host's one child (D19: one child at a time per host).
+/// Whether this process runs as SYSTEM. Unknown reads as SYSTEM: only a
+/// process known not to be one may take a refusal as a wait.
+fn is_system() -> bool {
+    !matches!(
+        super::worker_role::probe_self(),
+        Ok(super::worker_role::WorkerRole::User)
+    )
+}
+
+/// This worker process's one child (D19: one child at a time per worker
+/// process; two workers that overlap at a session switch can each run one).
 static ONE_CHILD: AtomicBool = AtomicBool::new(false);
 
 /// The SYSTEM worker, as the trigger sees it.
 pub(crate) struct Worker;
 
 impl Host for Worker {
-    fn on_default(&self) -> bool {
+    fn on_default(&self) -> Result<(), String> {
         console_on_default()
     }
 
@@ -302,7 +375,7 @@ impl Host for Worker {
     }
 
     fn cells(&self) -> Vec<String> {
-        proven_nvenc()
+        verdict::cells_to_prove(proven_nvenc(), &crate::encode::cells::learned())
     }
 
     fn load(&self) -> Option<CrossFile> {
@@ -346,39 +419,27 @@ fn proven_nvenc() -> Vec<String> {
     Vec::new()
 }
 
-/// Whether the console's input desktop is `Default` now, read without binding
-/// anything (A3 item 2): `OpenInputDesktop`, its name, `CloseDesktop`.
+/// Whether the console's input desktop is `Default` now, and why not, read
+/// without binding anything (A3 item 2): `OpenInputDesktop` as the
+/// field-proven read opens it (`win_service::desktop::open_input_desktop`,
+/// `GENERIC_READ`), its name, and the handle closed.
 ///
 /// Until the session's capture or input thread attaches this process to
 /// `WinSta0`, the worker sits on the service's window station, whose own
 /// `Default` that read returns whatever the console shows (`lock_state.rs`,
 /// FR-34 P3b). So a lock WTS reports, which holds from any station, also
 /// reads as a wait. The child reads its own desktop again before it tries.
-fn console_on_default() -> bool {
+fn console_on_default() -> Result<(), String> {
     if crate::lock_state::probe_lock_state_service() == Some(crate::lock_state::LockState::Locked) {
-        return false;
+        return Err("the console is locked".into());
     }
-    input_desktop_name().is_ok_and(|name| verdict::desktop_allows(&name).is_ok())
-}
-
-fn input_desktop_name() -> Result<String, String> {
-    use windows_sys::Win32::System::StationsAndDesktops::{
-        CloseDesktop, DESKTOP_READOBJECTS, OpenInputDesktop,
-    };
-    // SAFETY: no flags, no inheritance, read access only; the handle is
-    // checked, and closed below.
-    let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
-    if desktop.is_null() {
-        return Err(format!(
-            "OpenInputDesktop: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let name = crate::win_service::desktop::desktop_name_of(desktop).map_err(|e| e.to_string());
-    // SAFETY: the handle opened above. No thread is bound to it, so the close
-    // cannot fail with ERROR_BUSY.
-    unsafe { CloseDesktop(desktop) };
-    name
+    // No thread is bound to this handle, so it closes when it drops.
+    let desktop = crate::win_service::desktop::open_input_desktop()
+        .map_err(|e| format!("the input desktop: {e}"))?
+        .ok_or_else(|| "the input desktop: OpenInputDesktop refused".to_string())?;
+    let name = crate::win_service::desktop::desktop_name_of(desktop.raw())
+        .map_err(|e| format!("the input desktop's name: {e}"))?;
+    verdict::desktop_allows(&name)
 }
 
 /// D19 = C: at a consented session's start (`peer.rs`, right after its
@@ -478,14 +539,7 @@ impl Held {
     /// surface is, holding a pattern no two rows of which are alike.
     fn stand_in(device: &ID3D11Device) -> Result<Self, NotTried> {
         let (width, height) = STAND_IN;
-        let bytes: Vec<u8> = (0..height)
-            .flat_map(|y| {
-                (0..width).flat_map(move |x| {
-                    let v = (x ^ y.wrapping_mul(7)) as u8;
-                    [v, y as u8, (x >> 3) as u8, 0xff]
-                })
-            })
-            .collect();
+        let bytes = verdict::stand_in_pattern(width, height);
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
@@ -571,12 +625,19 @@ impl Panel {
         let readback = Readback::new(&self.device, layout)?;
         let queue = CopyQueue::new(&self.device)?;
         let done = Fence::new(&self.device, D3D12_FENCE_FLAG_NONE)?;
-        queue.run(
-            Some((self.ready.fence(), READY)),
-            |list| readback.record(list, &self.surface),
-            (done.fence(), 1),
-        )?;
-        done.wait(1, FENCE_WAIT)?;
+        let copied = queue
+            .run(
+                Some((self.ready.fence(), READY)),
+                |list| readback.record(list, &self.surface),
+                (done.fence(), 1),
+            )
+            .and_then(|()| done.wait(1, FENCE_WAIT));
+        if let Err(refusal) = copied {
+            if refusal.in_flight() {
+                keep_until_exit((readback, queue, done));
+            }
+            return Err(refusal);
+        }
         same_rows(
             readback.bytes(),
             layout.pitch(),
@@ -628,20 +689,40 @@ fn carry(
     let panel_queue = CopyQueue::new(&panel.device)?;
     let encoder_queue = CopyQueue::new(&encoder)?;
     let landed = Fence::new(&encoder, D3D12_FENCE_FLAG_NONE)?;
-    panel_queue.run(
-        Some((panel.ready.fence(), READY)),
-        |list| buffer.record_in(list, &panel.surface),
-        (crossed.fence(), 1),
-    )?;
-    crossed.wait(1, FENCE_WAIT)?;
-    // The CPU has seen the panel's copy: the frame can go back now.
-    held.release();
-    encoder_queue.run(
-        Some((crossed_there.fence(), 1)),
-        |list| buffer.record_out(list, &landing),
-        (landed.fence(), 1),
-    )?;
-    landed.wait(1, FENCE_WAIT)?;
+    let copied = panel_queue
+        .run(
+            Some((panel.ready.fence(), READY)),
+            |list| buffer.record_in(list, &panel.surface),
+            (crossed.fence(), 1),
+        )
+        .and_then(|()| crossed.wait(1, FENCE_WAIT))
+        .and_then(|()| {
+            // The CPU has seen the panel's copy: the frame can go back now.
+            held.release();
+            encoder_queue.run(
+                Some((crossed_there.fence(), 1)),
+                |list| buffer.record_out(list, &landing),
+                (landed.fence(), 1),
+            )
+        })
+        .and_then(|()| landed.wait(1, FENCE_WAIT));
+    if let Err(refusal) = copied {
+        if refusal.in_flight() {
+            keep_until_exit((
+                encoder,
+                buffer,
+                crossed,
+                crossed_there,
+                landing,
+                panel_queue,
+                encoder_queue,
+                landed,
+                device,
+                pool,
+            ));
+        }
+        return Err(refusal);
+    }
     let bytes = crate::capture::gpu_frame::read_texture(&device, landing.texture(), width, height)
         .map_err(|e| Refusal::new(Step::Bytes, format!("the landed frame's readback: {e}")))?;
     same_rows(
@@ -731,4 +812,82 @@ fn feed(cell: &str, landed: &Landed, width: u32, height: u32) -> anyhow::Result<
 #[cfg(not(feature = "ffmpeg-encoder"))]
 fn feed(_cell: &str, _landed: &Landed, _width: u32, _height: u32) -> anyhow::Result<()> {
     anyhow::bail!("this build has no FFmpeg encoders")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A readback's refusals, by class (N1): those after which its copy may
+    /// still run, and those that leave the panel's device idle.
+    const IN_FLIGHT: [Step; 2] = [Step::FenceLate, Step::Fence];
+    const IDLE: [Step; 9] = [
+        Step::Runtime,
+        Step::PanelDevice,
+        Step::EncoderDevice,
+        Step::Queue,
+        Step::SurfaceOpen,
+        Step::ReadbackBuffer,
+        Step::Heap,
+        Step::Landing,
+        Step::Bytes,
+    ];
+
+    fn refused(step: Step) -> Refusal {
+        Refusal::new(step, "at 0, waiting for 1, after 1000 ms")
+    }
+
+    /// N1, red first: `carry` is skipped only while the readback's copy may
+    /// still run on the panel's device, a fence refused or late, and every
+    /// cell takes that refusal. A refusal before anything was submitted, and
+    /// `bytes`, which read what a finished copy wrote, leave the device idle:
+    /// `carry` runs, and each form is decided on its own.
+    #[test]
+    fn carry_is_skipped_only_while_the_readback_may_still_run() {
+        assert_eq!(
+            IN_FLIGHT.len() + IDLE.len(),
+            Step::ALL.len(),
+            "every step has a class"
+        );
+        for step in IN_FLIGHT {
+            assert_eq!(
+                carry_after(&Err(refused(step))),
+                Err(refused(step)),
+                "{}",
+                step.wire()
+            );
+        }
+        assert_eq!(carry_after(&Ok(())), Ok(()), "proven");
+        for step in IDLE {
+            assert_eq!(carry_after(&Err(refused(step))), Ok(()), "{}", step.wire());
+        }
+    }
+
+    /// N1, red first: what a copy uses is kept until the child exits only
+    /// after a fence refused or late, the readback's and `carry`'s alike
+    /// (`keep_until_exit`); on every other refusal nothing is in flight.
+    #[test]
+    fn only_a_fence_refused_or_late_keeps_what_the_copy_uses() {
+        for step in IN_FLIGHT {
+            assert!(refused(step).in_flight(), "{}", step.wire());
+        }
+        for step in IDLE {
+            assert!(!refused(step).in_flight(), "{}", step.wire());
+        }
+    }
+
+    /// F2, red first: a uniform reference proves nothing, before any copy:
+    /// `could_not_try:reference:a uniform frame proves nothing`, which the
+    /// fold counts. The stand-in's pattern goes on.
+    #[test]
+    fn a_uniform_reference_could_not_try_at_reference() {
+        for uniform in [vec![0u8; 1280 * 4], [0x30, 0x20, 0x10, 0xff].repeat(1280)] {
+            let not = can_tell(&uniform).expect_err("a uniform frame proves nothing");
+            assert_eq!(
+                (not.step, not.why.as_str()),
+                ("reference", "a uniform frame proves nothing")
+            );
+        }
+        assert!(can_tell(&verdict::stand_in_pattern(STAND_IN.0, STAND_IN.1)).is_ok());
+    }
 }

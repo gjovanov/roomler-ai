@@ -171,6 +171,13 @@ impl Refusal {
             detail: detail.to_string(),
         }
     }
+
+    /// Whether a copy may still run after this refusal: a fence refused (its
+    /// signal or wait, or a removed device) or late. What the copy reads and
+    /// writes must then outlive it.
+    pub(crate) fn in_flight(&self) -> bool {
+        matches!(self.step, Step::Fence | Step::FenceLate)
+    }
 }
 
 impl std::fmt::Display for Refusal {

@@ -1984,7 +1984,7 @@ that reports the same input form costs nothing.
 | `stopped` | the pump, on its way out | `no_encoder` or `encoder_fault`, and the backend's own words, one line of at most 160 characters |
 | `legacy` | session start | FR-135 §7.1 — the media paths this session runs on their OLD code because `rc_media_legacy` says so, listed or implied by a path they stand on. Absent when no key sent one back |
 | `refused` | session start | FR-135 §7.1 — `rc_media_canary` entries this session did not honour, as `path:why` (`legacy`, `not_built`, `requires:<path>`). Absent when none |
-| `gpu_cross` | the `gpu-cross` proof's thread, in a SYSTEM worker | FR-135 R17 — where this host's proof of the cross-adapter copy stands: `running`; what the run left: `proven`, `refused:<form>:<why>`, `could_not_try:<step>:<why>`, `killed`, or `stopped` when the session ended first; or, with no run, what the cache holds: `cached:proven`, `cached:refused:…`, `cached:could_not_try:…`. Absent unless the session's `cross_adapter` or `copy_readback` is on and the session runs in the SYSTEM worker ([below](#the-cross-adapter-proof-fr-135-r17)) |
+| `gpu_cross` | the `gpu-cross` proof's thread, in a SYSTEM worker | FR-135 R17 — where this host's proof of the cross-adapter copy stands: before its child, `waiting:<step>:<why>`, once a reason (`desktop` until the console shows `Default`, `pair` while the adapters do not read, `child` while another session's child runs), or `could_not_try:pair:<why>` when ten reads found no pair and no child ran; `running`; what the run left: `proven`, `refused:<form>:<why>`, `could_not_try:<step>:<why>`, `killed`, or `stopped` when the session ended first; or, with no run, what the cache holds: `cached:proven`, `cached:refused:…`, `cached:could_not_try:…`. Absent unless the session's `cross_adapter` or `copy_readback` is on and the session runs in the SYSTEM worker ([below](#the-cross-adapter-proof-fr-135-r17)) |
 
 ⚠️ **Three of those arrows are written by one pump.** The FFmpeg data-channel pump is
 the only one instrumented. An RTP or VP9 session carries the plan's start and nothing
@@ -2101,7 +2101,7 @@ under the same names. Whatever either key says, no frame a session sends changes
 
 - `rc_media_canary` naming either one lets a consented session in the SYSTEM worker
   run the `gpu-cross` probe child: on a thread of its own that the session never waits
-  for, on the console's `Default` desktop only, one child per host at a time, and only
+  for, on the console's `Default` desktop only, one child at a time per worker process, and only
   while the cache has no answer for this host's adapter pair, drivers, agent build and
   Windows build.
 - A pushed `rc_media_legacy` naming either one stops it, whatever the canary says:

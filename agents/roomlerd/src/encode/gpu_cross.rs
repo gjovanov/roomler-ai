@@ -37,15 +37,33 @@
 //! |---|---|
 //! | ran to its end | every form it printed; a form it left out is refused |
 //! | died of a fault (`caps::child::is_fault`), or ran out of time | the forms it printed; every other form refused, naming the step it was in |
-//! | could not try (`could_not_try:<step>:<why>`): no hardware adapter owns the panel, no duplication, no frame, a desktop that is not BGRA8, or it saw another pair than the key's | a count under the key: the third caches `could_not_try:<step>:<why>` until the key changes |
+//! | could not try (`could_not_try:<step>:<why>`): a desktop it could not bind (`bind`), no hardware adapter owns the panel or another pair than the key's, no duplication, no frame, a desktop that is not BGRA8, or a frame of one colour | a count under the key: the third caches `could_not_try:<step>:<why>` until the key changes |
 //! | could not try because the input desktop is not `Default` | nothing, and no count: waiting is not a try |
 //! | was stopped because its session ended first | nothing, and no count |
 //! | died any other way (a security product's kill, an OOM kill) | a count under the key: the third such death caches every form it left `refused: killed` |
 //! | never started | nothing, and no count |
 //!
+//! No child runs when the worker itself finds no pair: its session shows
+//! `could_not_try:pair:<why>`, and nothing is counted ([`trigger`]).
+//!
 //! The two counts are kept apart, and a decided verdict sets both back to 0.
 //! Without them, a host whose duplication never opens, or whose security
 //! product kills the child, would start a child at every consented session.
+
+// Read only by the phase, which only a build with the SYSTEM-context arm runs:
+// the lint is off in every other build but a test's.
+#![cfg_attr(
+    not(any(
+        test,
+        all(
+            target_os = "windows",
+            feature = "system-context",
+            feature = "mf-encoder",
+            feature = "scrap-capture"
+        )
+    )),
+    allow(dead_code)
+)]
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -82,9 +100,17 @@ pub(crate) const KILLS_BEFORE_REFUSED: u32 = 3;
 /// The `could_not_try`s under one key that cache `could_not_try:<step>:<why>`
 /// until the key changes, for the same reason.
 pub(crate) const COULD_NOT_TRY_BEFORE_CACHED: u32 = 3;
-/// The step a `could_not_try` names when the input desktop is not `Default`.
-/// It is a wait, not a try, and counts toward nothing.
+/// The step a `could_not_try` names when the input desktop is not `Default`
+/// ([`Unbound::could_not_try`]). It is a wait, not a try, and counts toward
+/// nothing.
 pub(crate) const DESKTOP_STEP: &str = "desktop";
+/// The step a `could_not_try` names when the child's thread could not be bound
+/// to the input desktop for any other reason ([`Unbound::could_not_try`]). It
+/// is counted, as every step but the desktop's wait is.
+pub(crate) const BIND_STEP: &str = "bind";
+/// The `could_not_try` of a frame whose every pixel is the same: it cannot
+/// tell a copy from no copy ([`tells_a_copy`]).
+pub(crate) const UNIFORM: (&str, &str) = ("reference", "a uniform frame proves nothing");
 /// The steps the child announces, in order, as its `PROGRESS` lines and the
 /// planted fault name them. `encode:<cell>` is one step per NVENC cell.
 pub(crate) const STEPS: [&str; 5] = [
@@ -222,9 +248,105 @@ impl CrossKey {
 pub(crate) fn desktop_allows(name: &str) -> Result<(), String> {
     if name.eq_ignore_ascii_case("Default") {
         Ok(())
+    } else if name.is_empty() {
+        Err("the input desktop's name read empty".into())
     } else {
         Err(format!("the input desktop is {name}, not Default"))
     }
+}
+
+/// Why the child's thread is not bound to `Default`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unbound {
+    /// Bound, to an input desktop that is not `Default`: [`desktop_allows`]'s
+    /// why.
+    NotDefault(String),
+    /// `OpenInputDesktop` refused this process.
+    Denied,
+    /// Any other error: attaching to `WinSta0`, opening the input desktop,
+    /// binding the thread to it, or reading its name.
+    Failed(String),
+}
+
+impl Unbound {
+    /// The `could_not_try` this names, `(step, why)`. Only a desktop that is
+    /// not `Default` is a wait ([`DESKTOP_STEP`]): bound and named so, or
+    /// refused to a process that is not SYSTEM, as an administrator's
+    /// diagnostic is on the secure desktop. SYSTEM is refused no input
+    /// desktop, so its refusal, like every other error, is a try
+    /// ([`BIND_STEP`]): counted, or a child that can never bind would run at
+    /// every consented session.
+    pub(crate) fn could_not_try(&self, system: bool) -> (&'static str, String) {
+        match self {
+            Unbound::NotDefault(why) => (DESKTOP_STEP, why.clone()),
+            Unbound::Denied if system => (BIND_STEP, "OpenInputDesktop refused SYSTEM".into()),
+            Unbound::Denied => (
+                DESKTOP_STEP,
+                "OpenInputDesktop refused this process, which is not SYSTEM: a secure desktop"
+                    .into(),
+            ),
+            Unbound::Failed(why) => (BIND_STEP, why.clone()),
+        }
+    }
+}
+
+/// Where the name of the desktop the child's thread is bound to leaves it:
+/// `Default` goes on, another name is a wait, and an empty name is a read
+/// that failed.
+pub(crate) fn bound_to(name: &str) -> Result<(), Unbound> {
+    match desktop_allows(name) {
+        Ok(()) => Ok(()),
+        Err(why) if name.is_empty() => Err(Unbound::Failed(why)),
+        Err(why) => Err(Unbound::NotDefault(why)),
+    }
+}
+
+/// Whether `reference`, D3D11's copy of the frame (BGRA rows, packed), can
+/// tell a copy from no copy. Every destination starts zeroed, so a copy that
+/// wrote nothing matches a frame of zeros, and one that read the wrong rows
+/// matches a frame of any one colour. Two pixels that differ are the least a
+/// byte-for-byte proof needs.
+pub(crate) fn tells_a_copy(reference: &[u8]) -> bool {
+    let mut pixels = reference.chunks_exact(4);
+    pixels
+        .next()
+        .is_some_and(|first| pixels.any(|pixel| pixel != first))
+}
+
+/// The stand-in texture's bytes: BGRA rows of `width` pixels, no two rows alike.
+pub(crate) fn stand_in_pattern(width: u32, height: u32) -> Vec<u8> {
+    (0..height)
+        .flat_map(|y| {
+            (0..width).flat_map(move |x| {
+                let v = (x ^ y.wrapping_mul(7)) as u8;
+                [v, y as u8, (x >> 3) as u8, 0xff]
+            })
+        })
+        .collect()
+}
+
+/// The NVENC cells a run carries the frame to: those the `gpu` phase proved,
+/// less any the denylist now refuses in 4:2:0, the form the child opens: the
+/// operator's list, and what this process `learned` (#3267). A cell learned
+/// while a session was live is still in the proven list. The child opens
+/// whatever it is handed, so the process that hands it the cells reads the
+/// list (`encoder-cells` §3).
+pub(crate) fn cells_to_prove(
+    proven: Vec<String>,
+    learned: &[super::cells::LearnedDeny],
+) -> Vec<String> {
+    use roomler_ai_remote_control::models::ChromaFormat;
+    let deny = super::cells::denied_with(learned);
+    proven
+        .into_iter()
+        .filter(|cell| !super::cells::cell_denied(&deny, cell, ChromaFormat::Yuv420))
+        .collect()
+}
+
+/// The size a cell is opened at and fed: even sides, as a session's pump
+/// masks them (`& !1`), so an odd panel does not refuse a cell for its size.
+pub(crate) fn even_dims(width: u32, height: u32) -> (u32, u32) {
+    (width & !1, height & !1)
 }
 
 /// Where the child's frame comes from.
@@ -293,9 +415,10 @@ pub(crate) enum Line {
         verdict: Verdict,
         ms: u64,
     },
-    /// Nothing could be tried, at `step` (one of [`STEPS`], `pair`, or
-    /// [`DESKTOP_STEP`]), for `why`: an HRESULT as `0x887A0022 (<call>)`, or
-    /// words. Counted under the key ([`COULD_NOT_TRY_BEFORE_CACHED`]).
+    /// Nothing could be tried, at `step` (one of [`STEPS`], `pair`, [`BIND_STEP`]
+    /// or [`DESKTOP_STEP`]), for `why`: an HRESULT as `0x887A0022 (<call>)`, or
+    /// words. Counted under the key ([`COULD_NOT_TRY_BEFORE_CACHED`]), the
+    /// desktop's wait left out.
     CouldNotTry { step: String, why: String },
     /// Last: the child got to its end.
     Done,
@@ -525,8 +648,10 @@ pub(crate) fn fold(
         Ended::Killed(_) => "killed".to_string(),
     };
     let said = parse(&run.stdout);
-    // What the last file under this key holds, carried into the next one: a
-    // count never takes a verdict away.
+    // What the last file under this key holds, carried into the next one. A
+    // count keeps the verdict on disk as it is. A run that decides replaces it
+    // with what it printed, and refuses every form it did not print, one the
+    // last verdict proved included: an early death refuses, the safe way.
     let carried = CrossFile {
         version: FORMAT_VERSION,
         key: key.clone(),
@@ -1255,5 +1380,183 @@ pub(crate) mod tests {
         assert_eq!(cached_state(&file), "cached:proven");
         std::fs::write(&path, b"{ not json").unwrap();
         assert_eq!(load(&path), None, "an unreadable file reads as none");
+    }
+
+    /// F1, red first: only a desktop that is not `Default` is a wait: bound and
+    /// named so, or refused to a process that is not SYSTEM, which is what an
+    /// administrator's diagnostic meets on the secure desktop. Every other error
+    /// while binding is `bind`, a try that counts.
+    #[test]
+    fn only_a_desktop_that_is_not_default_waits() {
+        assert_eq!(bound_to("Default"), Ok(()));
+        let winlogon = bound_to("Winlogon").unwrap_err();
+        assert_eq!(
+            winlogon,
+            Unbound::NotDefault("the input desktop is Winlogon, not Default".into())
+        );
+        for system in [true, false] {
+            assert_eq!(
+                winlogon.could_not_try(system).0,
+                DESKTOP_STEP,
+                "system={system}"
+            );
+        }
+        assert_eq!(
+            Unbound::Denied.could_not_try(false).0,
+            DESKTOP_STEP,
+            "a diagnostic refused the secure desktop waits"
+        );
+        assert_eq!(
+            Unbound::Denied.could_not_try(true),
+            (BIND_STEP, "OpenInputDesktop refused SYSTEM".to_string()),
+            "SYSTEM is refused no desktop"
+        );
+        for failed in [
+            "WinSta0: OpenWindowStationW(\"WinSta0\") failed: win32 error 5",
+            "the input desktop: SetThreadDesktop failed (err 170)",
+            "the input desktop's name: GetThreadDesktop failed (err 6)",
+        ] {
+            for system in [true, false] {
+                assert_eq!(
+                    Unbound::Failed(failed.into()).could_not_try(system),
+                    (BIND_STEP, failed.to_string()),
+                    "system={system}"
+                );
+            }
+        }
+        assert_eq!(
+            bound_to("").unwrap_err().could_not_try(true),
+            (BIND_STEP, "the input desktop's name read empty".to_string()),
+            "an empty name is a read that failed"
+        );
+    }
+
+    /// F1, red first: a desktop the child could not bind is a try. Three under
+    /// one key cache it until the key changes, as every other `could_not_try`.
+    #[test]
+    fn the_third_child_that_could_not_bind_caches_it() {
+        let why = "the input desktop: SetThreadDesktop failed (err 170)";
+        let (step, why) = Unbound::Failed(why.into()).could_not_try(true);
+        let out = lines(&[Line::could_not_try(step, why), Line::Done]);
+        let state = "could_not_try:bind:the input desktop: SetThreadDesktop failed (err 170)";
+        let mut previous: Option<CrossFile> = None;
+        for count in 1..=COULD_NOT_TRY_BEFORE_CACHED {
+            let folded = fold(
+                &run(Ended::Clean, &out, None),
+                &key(),
+                &cells(),
+                7,
+                previous.as_ref(),
+            );
+            assert!(
+                folded.store.is_some(),
+                "run {count} stored nothing: {}",
+                folded.state
+            );
+            assert_eq!(folded.state, state);
+            let file = stored(folded);
+            assert_eq!(file.could_not_try, count);
+            previous = Some(file);
+        }
+        let third = previous.expect("three runs");
+        assert_eq!(cached_state(&third), format!("cached:{state}"));
+        assert!(
+            !needs_run(Some(&third), &key(), &cells()),
+            "no child again under this key"
+        );
+    }
+
+    /// F2, red first: a frame whose every pixel is the same cannot tell a copy
+    /// from no copy, since every destination starts zeroed.
+    #[test]
+    fn only_a_frame_of_two_colours_can_tell_a_copy_from_none() {
+        assert!(
+            !tells_a_copy(&[0u8; 64 * 4]),
+            "all zero, as every destination starts"
+        );
+        assert!(
+            !tells_a_copy(&[0x10, 0x20, 0x30, 0xff].repeat(64)),
+            "one colour"
+        );
+        assert!(!tells_a_copy(&[]), "no pixel at all");
+        assert!(
+            tells_a_copy(&stand_in_pattern(1280, 720)),
+            "the stand-in's pattern"
+        );
+        let mut last_alpha = [0u8; 64 * 4];
+        last_alpha[64 * 4 - 1] = 0xff;
+        assert!(tells_a_copy(&last_alpha), "one byte of the last pixel");
+    }
+
+    /// N2, red first: a cell the learned list denies is never handed to the
+    /// child, which opens whatever it is handed (#3267: a process that opens
+    /// encoders reads the same list). A 4:4:4 deny names a form it never opens.
+    #[test]
+    fn a_learned_denied_cell_is_not_handed_to_the_child() {
+        use crate::encode::cells::LearnedDeny;
+        use tunnel_core::env::test_env::Saved;
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _deny = Saved::cleared("ENCODER_CELLS_DENY");
+        let _learned = Saved::cleared("ENCODER_CELLS_LEARNED");
+        let learned = |cell: &str| LearnedDeny {
+            cell: cell.into(),
+            why: "fault (exit code: 0xc0000005)".into(),
+            confirmed: true,
+            timed_out: false,
+        };
+        assert_eq!(cells_to_prove(cells(), &[]), cells(), "nothing denied");
+        assert_eq!(
+            cells_to_prove(cells(), &[learned("h264_nvenc:yuv420")]),
+            vec!["av1_nvenc".to_string(), "hevc_nvenc".to_string()]
+        );
+        assert_eq!(
+            cells_to_prove(cells(), &[learned("h264_nvenc:yuv444")]),
+            cells(),
+            "a 4:4:4 deny"
+        );
+    }
+
+    /// N3, red first: a cell opens and is fed at even sides, as a session's
+    /// pump masks them, so an odd panel does not refuse a cell for its size.
+    #[test]
+    fn an_odd_panel_is_fed_at_even_dims() {
+        assert_eq!(even_dims(1365, 767), (1364, 766));
+        assert_eq!(even_dims(2560, 1600), (2560, 1600), "even sides stay");
+    }
+
+    /// F2: the child's `could_not_try` for a frame of one colour is counted as
+    /// any other is, and it proves and refuses no form: the verdict on disk
+    /// under the key stays as it was.
+    #[test]
+    fn a_uniform_frame_is_counted_and_keeps_the_verdict_on_disk() {
+        let before = stored(fold(
+            &run(Ended::Clean, &all_proven(&pair(), &cells()), None),
+            &key(),
+            &cells(),
+            7,
+            None,
+        ));
+        let (step, why) = UNIFORM;
+        let out = lines(&[
+            Line::Pair(pair()),
+            Line::could_not_try(step, why),
+            Line::Done,
+        ]);
+        let folded = fold(
+            &run(Ended::Clean, &out, None),
+            &key(),
+            &cells(),
+            8,
+            Some(&before),
+        );
+        assert_eq!(
+            folded.state,
+            "could_not_try:reference:a uniform frame proves nothing"
+        );
+        let after = stored(folded);
+        assert_eq!(after.could_not_try, 1, "counted");
+        assert_eq!(after.verdict, before.verdict, "no form proven or refused");
     }
 }

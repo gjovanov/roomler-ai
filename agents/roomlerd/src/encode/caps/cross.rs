@@ -8,10 +8,11 @@
 //! process's token, with the bounds, the job tie and the kill. A fault or a
 //! hang in the child's driver calls ends the child and costs the `gpu-cross`
 //! forms ([`verdict::fold`]), never this process. Unlike a first probe's, a
-//! stuck child takes nothing from Media Foundation: it runs beside a live
-//! session, and `stuck_reaches_the_daemon` is a first probe's rule. The
-//! process-wide count of stuck children still counts it, and no child starts
-//! while one is stuck.
+//! stuck child takes nothing from Media Foundation at its hang: it runs beside
+//! a live session, and `stuck_reaches_the_daemon` is a first probe's rule. The
+//! process-wide count of stuck children still counts it: no child starts while
+//! one is stuck, and a #3280 ladder that is climbing reads it as any stuck
+//! child, so once no session is live it holds Media Foundation back.
 
 use super::child::{self, Bounds, Ending, Try};
 use crate::encode::gpu_cross::{self as verdict, ChildRun, Ended, Out, Source};
@@ -49,7 +50,7 @@ pub(crate) fn run(cells: &[String], knobs: &Knobs, stop: &dyn Fn() -> bool) -> C
         Ok(exe) => exe,
         Err(e) => return not_spawned(format!("cannot resolve our own path: {e}")),
     };
-    let command = child::child_command(exe, &[], &extra(cells, knobs));
+    let command = child::child_command(exe, &crate::encode::cells::learned(), &extra(cells, knobs));
     #[cfg(test)]
     child::SPAWNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     from_run(
@@ -75,8 +76,9 @@ fn extra(cells: &[String], knobs: &Knobs) -> Vec<(&'static str, String)> {
 }
 
 /// The bounds a first probe's child gets. The session never waits for this
-/// one, and it is not a first probe, so a stuck child costs Media Foundation
-/// nothing.
+/// one, and it is not a first probe, so a stuck child takes nothing from Media
+/// Foundation at its hang. Through a #3280 ladder that is climbing it can, once
+/// no session is live (the module doc).
 fn try_for(stop: &dyn Fn() -> bool) -> Try<'_> {
     Try {
         bounds: Bounds::FIRST,

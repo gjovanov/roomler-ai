@@ -14,9 +14,16 @@
 //! 2. On a thread of its own ([`start`]). The session never waits for it.
 //! 3. Only on `Default`: it reads the input desktop once a second and waits
 //!    while it is anything else. A wait is not a try, and if the session ends
-//!    first, nothing happens.
-//! 4. One child at a time per host. A session that starts while another's
-//!    child runs waits for it, then reads the verdict it left.
+//!    first, nothing happens. While it waits the plan shows
+//!    `waiting:desktop:<why>`, once, and again when the reason changes. There
+//!    it reads the key, up to [`KEY_TRIES`] times a second apart
+//!    (`waiting:pair:<why>`), before it claims the child, so a session that
+//!    retries holds no other back; after the last try,
+//!    `could_not_try:pair:<why>`, and no child.
+//! 4. One child at a time per worker process. A session that starts while
+//!    another's child runs waits for it (`waiting:child:<why>`), then reads
+//!    the verdict it left. Two workers that overlap at a session switch can
+//!    each run one, and the file's atomic write keeps it whole.
 //! 5. Only when the verdict on disk does not hold for this boot's key
 //!    ([`super::needs_run`]). One child at most per session.
 //! 6. A session that ends while its child runs ends the child, and nothing is
@@ -46,8 +53,8 @@ pub(crate) fn wanted(paths: &MediaPaths) -> bool {
 /// What the trigger needs from the host: the SYSTEM worker's in a session, a
 /// stand-in in the tests.
 pub(crate) trait Host: Send + Sync {
-    /// Whether the input desktop is `Default` now.
-    fn on_default(&self) -> bool;
+    /// `Ok` when the input desktop is `Default` now, else why not.
+    fn on_default(&self) -> Result<(), String>;
     /// This boot's key, or why there is none.
     fn key(&self) -> Result<CrossKey, String>;
     /// The NVENC cells whose GPU-input form the `gpu` phase proved.
@@ -59,13 +66,22 @@ pub(crate) trait Host: Send + Sync {
     /// One child, ended when `stop` says so.
     fn run(&self, cells: &[String], stop: &dyn Fn() -> bool) -> ChildRun;
     fn now_unix(&self) -> u64;
-    /// Held while this host's one child runs.
+    /// Held while this worker process's one child runs.
     fn one_child(&self) -> &AtomicBool;
     /// How long a wait's poll sleeps: a second in a session.
     fn tick(&self) -> Duration;
 }
 
-/// The claim on the host's one child, given back when dropped.
+/// How many times a session reads the key before it gives up (Q1). The worker
+/// reads it before anything may have attached it to `WinSta0` (the session's
+/// capture or input thread does), and nobody has proven that DXGI finds the
+/// panel's output from the service's window station.
+pub(crate) const KEY_TRIES: u32 = 10;
+
+/// Why a session waits while another session's child runs.
+const ANOTHER_CHILD: &str = "another session's child is running";
+
+/// The claim on the process's one child, given back when dropped.
 struct Claim<'a>(&'a AtomicBool);
 
 impl<'a> Claim<'a> {
@@ -113,25 +129,58 @@ pub(crate) fn start(
 
 /// One session's proof, on the calling thread.
 pub(crate) fn run(host: &dyn Host, ended: &dyn Fn() -> bool, show: &dyn Fn(&str)) {
-    // Wait for `Default`, then for the host's one child, once a tick.
-    let _claim = loop {
+    // A wait names its step, as every state does, and shows once, and again
+    // only when its reason changes (N5).
+    let mut shown = String::new();
+    let mut wait = |step: &str, why: &str| {
+        let state = format!("waiting:{step}:{why}");
+        if state != shown {
+            show(&state);
+            shown = state;
+        }
+    };
+    // Each tick: wait for `Default`; there, read the key until it reads, up to
+    // `KEY_TRIES` times; then wait for this process's one child.
+    let mut tries = 0;
+    let mut found = None;
+    let (_claim, key) = loop {
         if ended() {
             return;
         }
-        if host.on_default()
-            && let Some(claim) = Claim::take(host.one_child())
-        {
-            break claim;
+        match (host.on_default(), found.take()) {
+            (Err(why), read) => {
+                found = read;
+                wait("desktop", &why);
+            }
+            (Ok(()), None) => {
+                tries += 1;
+                match host.key() {
+                    Ok(key) => {
+                        // Q1's field read: which try found the panel.
+                        tracing::info!(tries, "gpu-cross: the key read");
+                        found = Some(key);
+                        continue;
+                    }
+                    // No pair, so no key to count under, and no child: nothing
+                    // to cache.
+                    Err(why) if tries >= KEY_TRIES => {
+                        let state = format!("could_not_try:pair:{why}");
+                        tracing::info!(tries, %why, "gpu-cross: no key; this session runs no child");
+                        show(&state);
+                        return;
+                    }
+                    Err(why) => wait("pair", &why),
+                }
+            }
+            (Ok(()), Some(key)) => match Claim::take(host.one_child()) {
+                Some(claim) => break (claim, key),
+                None => {
+                    found = Some(key);
+                    wait("child", ANOTHER_CHILD);
+                }
+            },
         }
         std::thread::sleep(host.tick());
-    };
-    let key = match host.key() {
-        Ok(key) => key,
-        // No pair, so no key to count under, and no child: nothing to cache.
-        Err(why) => {
-            show(&format!("could_not_try:pair:{why}"));
-            return;
-        }
     };
     let cells = host.cells();
     let previous = host.load();
@@ -179,23 +228,52 @@ mod tests {
 
     struct Fake {
         /// `on_default`'s answers in turn; the last one repeats.
-        desktop: Mutex<Vec<bool>>,
+        desktop: Mutex<Vec<Result<(), String>>>,
+        /// How many times `on_default` was asked.
+        polls: AtomicUsize,
+        /// What each child does in turn; the last one repeats.
+        children: Mutex<Vec<Child>>,
+        /// How many reads of the key fail before one reads it.
+        key_fails: AtomicUsize,
+        key_reads: AtomicUsize,
+        /// Whether a read of the key ever came while the claim was held.
+        read_under_claim: AtomicBool,
         file: Mutex<Option<CrossFile>>,
         runs: AtomicUsize,
         stores: AtomicUsize,
         one: AtomicBool,
-        child: Child,
+    }
+
+    /// The next answer of a script whose last answer repeats.
+    fn next<T: Clone>(script: &Mutex<Vec<T>>) -> T {
+        let mut answers = script.lock().unwrap();
+        if answers.len() > 1 {
+            answers.remove(0)
+        } else {
+            answers[0].clone()
+        }
+    }
+
+    /// What `Worker::key` says on a boot where DXGI finds no panel.
+    const NO_PAIR: &str = "no hardware adapter owns the panel";
+
+    fn winlogon() -> Result<(), String> {
+        Err("the input desktop is Winlogon, not Default".into())
     }
 
     impl Fake {
         fn new(child: Child) -> Arc<Self> {
             Arc::new(Self {
-                desktop: Mutex::new(vec![true]),
+                desktop: Mutex::new(vec![Ok(())]),
+                polls: AtomicUsize::new(0),
+                children: Mutex::new(vec![child]),
+                key_fails: AtomicUsize::new(0),
+                key_reads: AtomicUsize::new(0),
+                read_under_claim: AtomicBool::new(false),
                 file: Mutex::new(None),
                 runs: AtomicUsize::new(0),
                 stores: AtomicUsize::new(0),
                 one: AtomicBool::new(false),
-                child,
             })
         }
 
@@ -205,16 +283,20 @@ mod tests {
     }
 
     impl Host for Fake {
-        fn on_default(&self) -> bool {
-            let mut answers = self.desktop.lock().unwrap();
-            if answers.len() > 1 {
-                answers.remove(0)
-            } else {
-                answers[0]
-            }
+        fn on_default(&self) -> Result<(), String> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            next(&self.desktop)
         }
         fn key(&self) -> Result<CrossKey, String> {
-            Ok(key())
+            if self.one.load(Ordering::SeqCst) {
+                self.read_under_claim.store(true, Ordering::SeqCst);
+            }
+            let read = self.key_reads.fetch_add(1, Ordering::SeqCst);
+            if read < self.key_fails.load(Ordering::SeqCst) {
+                Err(NO_PAIR.into())
+            } else {
+                Ok(key())
+            }
         }
         fn cells(&self) -> Vec<String> {
             cells()
@@ -230,7 +312,7 @@ mod tests {
         fn run(&self, cells: &[String], stop: &dyn Fn() -> bool) -> ChildRun {
             self.runs.fetch_add(1, Ordering::SeqCst);
             let started = Instant::now();
-            let ended = match self.child {
+            let ended = match next(&self.children) {
                 Child::Proves { ms } => {
                     std::thread::sleep(Duration::from_millis(ms));
                     Ended::Clean
@@ -353,7 +435,7 @@ mod tests {
     }
 
     /// D19 item 5, red first: two sessions at once, one child. The second
-    /// waits for the first's and reads the verdict it left.
+    /// waits for the first's, says so (N5), and reads the verdict it left.
     #[test]
     fn two_sessions_at_once_run_one_child() {
         let fake = Fake::new(Child::Proves { ms: 300 });
@@ -382,7 +464,13 @@ mod tests {
         b.join().unwrap();
         assert_eq!(fake.runs(), 1);
         assert_eq!(*first.lock().unwrap(), vec!["running", "proven"]);
-        assert_eq!(*second.lock().unwrap(), vec!["cached:proven"]);
+        assert_eq!(
+            *second.lock().unwrap(),
+            vec![
+                "waiting:child:another session's child is running",
+                "cached:proven"
+            ]
+        );
     }
 
     /// D19 item 5 and A3 item 4, red first: a session that ends while its
@@ -411,23 +499,151 @@ mod tests {
 
     /// D19 item 3: a session that starts on `Winlogon` waits there, and tries
     /// once when the desktop becomes `Default`; one that ends while it waits
-    /// runs nothing and says nothing.
+    /// runs nothing and says only that it waits (N5).
     #[test]
     fn a_session_on_winlogon_waits_and_one_that_ends_there_runs_nothing() {
         let fake = Fake::new(Child::Proves { ms: 0 });
-        *fake.desktop.lock().unwrap() = vec![false, false, false, true];
+        *fake.desktop.lock().unwrap() = vec![winlogon(), winlogon(), winlogon(), Ok(())];
         let shown = states();
         run(fake.as_ref(), &never(), &show_into(&shown));
         assert_eq!(fake.runs(), 1);
-        assert_eq!(*shown.lock().unwrap(), vec!["running", "proven"]);
+        assert_eq!(
+            *shown.lock().unwrap(),
+            vec![
+                "waiting:desktop:the input desktop is Winlogon, not Default",
+                "running",
+                "proven"
+            ]
+        );
 
         let locked = Fake::new(Child::Proves { ms: 0 });
-        *locked.desktop.lock().unwrap() = vec![false];
+        *locked.desktop.lock().unwrap() = vec![winlogon()];
         let started = Instant::now();
         let ended = move || started.elapsed() > Duration::from_millis(100);
         let shown = states();
         run(locked.as_ref(), &ended, &show_into(&shown));
         assert_eq!(locked.runs(), 0);
-        assert!(shown.lock().unwrap().is_empty());
+        assert_eq!(
+            *shown.lock().unwrap(),
+            vec!["waiting:desktop:the input desktop is Winlogon, not Default"]
+        );
+    }
+
+    /// N5, red first: a session whose poll never reads `Default` says that it
+    /// waits and why: once, and again only when the reason changes. Before,
+    /// its plan looked like that of a session that never asked.
+    #[test]
+    fn a_wait_shows_once_a_reason() {
+        let locked = || Err::<(), String>("the console is locked".into());
+        let fake = Fake::new(Child::Proves { ms: 0 });
+        *fake.desktop.lock().unwrap() = vec![locked(), locked(), winlogon(), winlogon(), locked()];
+        // It ends once the script and two more polls are read.
+        let polled = fake.clone();
+        let ended = move || polled.polls.load(Ordering::SeqCst) >= 7;
+        let shown = states();
+        run(fake.as_ref(), &ended, &show_into(&shown));
+        assert_eq!(fake.runs(), 0);
+        assert_eq!(
+            *shown.lock().unwrap(),
+            vec![
+                "waiting:desktop:the console is locked",
+                "waiting:desktop:the input desktop is Winlogon, not Default",
+                "waiting:desktop:the console is locked",
+            ]
+        );
+    }
+
+    /// Q1, red first: a key that reads only on the third try still runs the
+    /// child, and while it retries the plan says why, once. No read of the key
+    /// holds the claim, so a retrying session holds no other back.
+    #[test]
+    fn a_key_that_reads_on_the_third_try_runs_the_child() {
+        let fake = Fake::new(Child::Proves { ms: 0 });
+        fake.key_fails.store(2, Ordering::SeqCst);
+        let shown = states();
+        run(fake.as_ref(), &never(), &show_into(&shown));
+        assert_eq!(fake.key_reads.load(Ordering::SeqCst), 3);
+        assert_eq!(fake.runs(), 1);
+        assert_eq!(
+            *shown.lock().unwrap(),
+            vec![
+                "waiting:pair:no hardware adapter owns the panel",
+                "running",
+                "proven"
+            ]
+        );
+        assert!(
+            !fake.read_under_claim.load(Ordering::SeqCst),
+            "the key is read before the claim"
+        );
+    }
+
+    /// Q1, red first: a key that never reads is tried 10 times, then the
+    /// session gives up as before: `could_not_try:pair`, no child, nothing
+    /// stored, and no count.
+    #[test]
+    fn a_key_that_never_reads_gives_up_after_ten_tries() {
+        let fake = Fake::new(Child::Proves { ms: 0 });
+        fake.key_fails.store(usize::MAX, Ordering::SeqCst);
+        let shown = states();
+        run(fake.as_ref(), &never(), &show_into(&shown));
+        assert_eq!(fake.key_reads.load(Ordering::SeqCst), 10);
+        assert_eq!(fake.runs(), 0);
+        assert_eq!(fake.stores.load(Ordering::SeqCst), 0);
+        assert!(fake.file.lock().unwrap().is_none());
+        assert_eq!(
+            *shown.lock().unwrap(),
+            vec![
+                "waiting:pair:no hardware adapter owns the panel",
+                "could_not_try:pair:no hardware adapter owns the panel"
+            ]
+        );
+        assert!(!fake.one.load(Ordering::SeqCst), "no claim is left held");
+    }
+
+    /// N7: a first child that ends `stopped` decides nothing, so the session
+    /// that waited for the claim runs a child of its own (D19 item 3: the
+    /// next consented session asks again).
+    #[test]
+    fn a_first_child_that_stopped_leaves_the_waiting_session_its_own() {
+        let fake = Fake::new(Child::UntilStopped);
+        *fake.children.lock().unwrap() = vec![Child::UntilStopped, Child::Proves { ms: 0 }];
+        let (first, second) = (states(), states());
+        let started = Instant::now();
+        let a = start(
+            &canary("cross_adapter"),
+            fake.clone(),
+            move || started.elapsed() > Duration::from_millis(300),
+            show_into(&first),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fake.runs() == 0 {
+            assert!(Instant::now() < deadline, "the first child never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Bounded, so a claim never given back fails the test, not the run.
+        let b_started = Instant::now();
+        let b = start(
+            &canary("cross_adapter"),
+            fake.clone(),
+            move || b_started.elapsed() > Duration::from_secs(5),
+            show_into(&second),
+        )
+        .unwrap();
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(fake.runs(), 2, "the waiting session ran its own child");
+        assert_eq!(*first.lock().unwrap(), vec!["running", "stopped"]);
+        let second: Vec<String> = second
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| !s.starts_with("waiting:"))
+            .cloned()
+            .collect();
+        assert_eq!(second, vec!["running", "proven"]);
+        assert_eq!(fake.stores.load(Ordering::SeqCst), 1, "only the second's");
+        assert!(!fake.one.load(Ordering::SeqCst), "the claim is given back");
     }
 }

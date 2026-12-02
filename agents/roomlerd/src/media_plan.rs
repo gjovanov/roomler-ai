@@ -137,11 +137,11 @@ pub struct Plan {
     /// `path:why` (`legacy`, `not_built`, `requires:<path>`). Absent when none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<String>,
-    /// FR-135 R17 — the `gpu-cross` proof's state in this session: `running`,
-    /// `proven`, `refused:<form>:<why>`, `could_not_try:<step>:<why>`, `killed`
-    /// or `stopped` for a child it ran, and `cached:<...>` for a verdict it read
-    /// instead. Absent when the session asked for no proof
-    /// (`encode::gpu_cross::trigger`).
+    /// FR-135 R17 — the `gpu-cross` proof's state in this session: before a child,
+    /// `waiting:<step>:<why>` (`desktop`, `pair` or `child`); then `running`, `proven`,
+    /// `refused:<form>:<why>`, `could_not_try:<step>:<why>` (`pair` with no child),
+    /// `killed` or `stopped`; or `cached:<...>`, a verdict read instead. Absent when
+    /// the session asked for no proof (`encode::gpu_cross::trigger`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_cross: Option<String>,
 }
