@@ -4925,13 +4925,19 @@ fn save_with_base(path: &PathBuf, base: Base<'_>, cfg: &AgentConfig, kept: Kept)
     // replaced W4(c)'s four `icacls` steps (#3073, #3291): it runs in-process,
     // and on a chain already as it should be it changes nothing.
     #[cfg(windows)]
-    let machine = machine_tree_for_a_save(path, kept == Kept::Drop).map_err(anyhow::Error::msg)?;
-    #[cfg(windows)]
-    if let Some((tree, closed)) = &machine
-        && crate::machine_tree::Switches::from_env().repair
-    {
-        crate::machine_tree::log_repairs(&crate::machine_tree::repair_under(tree, true, closed));
-    }
+    let machine = machine_tree_for_a_save(path, kept == Kept::Drop)
+        .map_err(anyhow::Error::msg)?
+        .map(|(tree, closed)| {
+            if crate::machine_tree::Switches::from_env().repair {
+                crate::machine_tree::log_repairs(&crate::machine_tree::repair_under(
+                    &tree, true, &closed,
+                ));
+            }
+            // Each folder held for the save that the repair did not set is
+            // written back here, as it was found.
+            drop(closed);
+            tree
+        });
     // #3666 — a fresh machine save keeps nothing the folder held. The old
     // `.prev` goes now, in a folder the repair has just sealed, so no other
     // account can put one back before the new config takes its name.
@@ -5318,7 +5324,7 @@ pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, 
 /// take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`.
 #[cfg(windows)]
 pub fn take_machine_parent(path: &std::path::Path) -> std::result::Result<bool, Untaken> {
-    let Some((tree, closed)) = machine_tree_for_a_save(path, false).map_err(Untaken::Failed)?
+    let Some((tree, closed)) = machine_tree_for_a_save(path, false).map_err(Untaken::Stopped)?
     else {
         return Ok(false);
     };
@@ -5345,7 +5351,10 @@ pub fn seal_machine_parent(path: &std::path::Path) -> std::result::Result<(), Un
     })?;
     std::fs::create_dir_all(parent)
         .map_err(|e| Untaken::Failed(format!("create {}: {e}", parent.display())))?;
-    let closed = crate::machine_tree::Closed::nothing();
+    let closed = match machine_tree_for_a_save(path, false).map_err(Untaken::Stopped)? {
+        Some((tree, closed)) if tree.parent() == parent => closed,
+        _ => crate::machine_tree::Closed::nothing(),
+    };
     crate::machine_tree::seal_machine_parent_under(parent, &closed).map_err(Untaken::Failed)
 }
 
@@ -5762,11 +5771,11 @@ fn copy_beside_the_config(
 }
 
 /// #4453 — [`machine_tree_of`] for an elevated save at `path` ([`save_with_base`],
-/// [`take_machine_folder`], [`take_machine_parent`]), which also keeps aside
-/// what the machine folder holds that was not the machine's as found
-/// (`machine_tree::keep_aside_what_was_not_the_machines`): the copy, the key
-/// files, and the config at `path` when the save keeps nothing of it
-/// (`fresh`). As every change the machine tree makes, it is off with
+/// [`take_machine_folder`], [`take_machine_parent`], [`seal_machine_parent`]),
+/// which also keeps aside what the machine folder holds that was not the
+/// machine's as found (`machine_tree::keep_aside_what_was_not_the_machines`):
+/// the copy, the key files, and the config at `path` when the save keeps
+/// nothing of it (`fresh`). As every change the machine tree makes, it is off with
 /// `ROOMLERD_MACHINE_TREE_REPAIR=0`. `Err` names the file and what to do when
 /// something cannot be kept aside.
 ///
@@ -5805,8 +5814,9 @@ fn machine_tree_for_a_save(
 #[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Untaken {
-    /// What the machine folder holds could not be kept aside (the text names
-    /// it and what to do): the writer stops before it spends anything.
+    /// What the machine folder holds could not be kept aside, or a folder
+    /// could not be closed while the save judges what it holds (the text
+    /// names it and what to do): the writer stops before it spends anything.
     Stopped(String),
     /// Anything else, for this reason: the writer says it and goes on.
     Failed(String),
@@ -9877,6 +9887,179 @@ tenant_id = "tid2"
                 lines_naming(&text, LEFT_WITH_THE_CHECK_OFF, &tree.config()),
             ];
             assert_eq!(lines, [1, 1, 1], "one line names each:\n{text}");
+        }
+
+        /// The take of a tree Guests own, where `%ProgramData%` gives the
+        /// creator of what is made in it full control: after the take, the
+        /// machine folder holds no entry for the account that made it where
+        /// the take held it, and one for Guests after the two takes alone;
+        /// nothing else differs, and a save then leaves the two trees alike.
+        #[test]
+        fn taking_a_tree_another_owner_made_under_a_creator_owner_entry_ends_as_the_takes_alone_leave_it()
+         {
+            if !elevated_or_skip("a take under a creator owner entry, beside the takes alone") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (a, entries_a) = waiting_with_staging(root_a.path());
+            let (b, entries_b) = waiting_with_staging(root_b.path());
+            for (root, tree) in [(root_a.path(), &a), (root_b.path(), &b)] {
+                set_dacl(
+                    &root.join("ProgramData"),
+                    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;FA;;;CO)(A;OICI;0x1200a9;;;BU)\
+                     (A;CI;0x116;;;BU)",
+                );
+                for dir in [tree.parent(), tree.folder()] {
+                    assert!(icacls(dir, &["/setowner", &format!("*{GUESTS}")]));
+                }
+            }
+            stand_in(&a);
+            assert_eq!(take_machine_folder(&a.config()), Ok(true));
+            assert_eq!(crate::machine_tree::adopt_machine_parent(&b), Ok(true));
+            assert_eq!(crate::machine_tree::adopt_machine_folder(&b), Ok(true));
+            let taken = sddls("M-b3co-take", &entries_a);
+            let takes = sddls("M-b3co-takes", &entries_b);
+            assert!(
+                !taken[1].contains(";;;BG)") && !taken[1].contains("(A;ID;FA;;;"),
+                "no entry for Guests and no creator's entry where the take held it: {}",
+                taken[1]
+            );
+            assert!(takes[1].contains("(A;ID;FA;;;BG)"), "{}", takes[1]);
+            assert_eq!(
+                taken[1],
+                takes[1].replacen("(A;ID;FA;;;BG)", "", 1),
+                "the folder differs by Guests' creator entry alone"
+            );
+            assert_eq!(taken[0], takes[0], "the parent");
+            assert_eq!(taken[2..], takes[2..], "what the folder holds");
+            for tree in [&a, &b] {
+                stand_in(tree);
+                save_fresh(&tree.config(), &test_fixture()).unwrap();
+            }
+            assert_eq!(
+                sddls("M-b3co-save", &entries_a),
+                sddls("M-b3co-save-takes", &entries_b)
+            );
+        }
+
+        /// A tree a fresh save left, under a stand-in `%ProgramData%` that
+        /// then lets Users change what it holds, as the parent below it takes
+        /// over.
+        fn under_an_open_program_data(root: &std::path::Path) -> MachineTree {
+            let tree = waiting_tree(root);
+            stand_in(&tree);
+            save_fresh(&tree.config(), &test_fixture()).unwrap();
+            set_dacl(
+                &root.join("ProgramData"),
+                "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x116;;;BU)\
+                 (A;OICI;0x1301bf;;;BU)",
+            );
+            tree
+        }
+
+        /// The parent, the machine folder and the config.
+        fn parent_folder_config(tree: &MachineTree) -> Vec<PathBuf> {
+            vec![
+                tree.parent().to_path_buf(),
+                tree.folder().to_path_buf(),
+                tree.config(),
+            ]
+        }
+
+        /// With the check switched off, a fold under a parent that
+        /// `%ProgramData%` opens says each of its three lines once, in order,
+        /// the last with the check's own reason, and leaves the tree as the
+        /// repair alone leaves a twin.
+        #[test]
+        fn with_the_check_off_a_fold_under_a_parent_program_data_opens_says_each_line_once() {
+            if !elevated_or_skip("a fold under an open %ProgramData%, with the check off") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let a = under_an_open_program_data(root_a.path());
+            let b = under_an_open_program_data(root_b.path());
+            stand_in(&a);
+            let (said, guard) = captured();
+            let got = machine_merge_base(
+                &a.config(),
+                &a,
+                Switches {
+                    check: false,
+                    ..Switches::ON
+                },
+            );
+            drop(guard);
+            assert!(matches!(got, MergeBase::Loaded(_)), "it folds");
+            crate::machine_tree::repair(&b, true);
+            let why = crate::machine_tree::check(&b)
+                .expect_err("the check refuses the twin")
+                .replace(
+                    &b.parent().display().to_string(),
+                    &a.parent().display().to_string(),
+                );
+            let text = said.text();
+            let at = |words: &str| -> Vec<usize> {
+                text.lines()
+                    .enumerate()
+                    .filter(|(_, line)| line.contains(words))
+                    .map(|(n, _)| n)
+                    .collect()
+            };
+            let left = at("ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is");
+            let as_found = at("the machine config was not the machine's as found; \
+                 ROOMLERD_MACHINE_TREE_CHECK=0, so an enrollment is folded into it anyway");
+            let checked = at("the machine config is not private; \
+                 ROOMLERD_MACHINE_TREE_CHECK=0, so an enrollment is folded into it anyway");
+            assert_eq!(
+                (left.len(), as_found.len(), checked.len()),
+                (1, 1, 1),
+                "each line once:\n{text}"
+            );
+            assert!(
+                left[0] < as_found[0] && as_found[0] < checked[0],
+                "in order:\n{text}"
+            );
+            let line = text.lines().nth(checked[0]).unwrap_or_default();
+            assert!(
+                line.contains(&format!("reason={why}")),
+                "the check's own reason ({why}):\n{line}"
+            );
+            assert_eq!(
+                sddls("M-f-fold", &parent_folder_config(&a)),
+                sddls("M-f-repair", &parent_folder_config(&b))
+            );
+        }
+
+        /// A save that keeps the outgoing config, under a parent that
+        /// `%ProgramData%` opens, keeps it as `.prev`, says nothing of it, and
+        /// leaves the parent and the machine folder as the repair alone leaves
+        /// a twin.
+        #[test]
+        fn a_save_under_a_parent_program_data_opens_ends_as_the_repair_alone_leaves_it() {
+            if !elevated_or_skip("a save under an open %ProgramData%, beside the repair alone") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let a = under_an_open_program_data(root_a.path());
+            let b = under_an_open_program_data(root_b.path());
+            stand_in(&a);
+            let (said, guard) = captured();
+            save(&a.config(), &test_fixture()).unwrap();
+            drop(guard);
+            crate::machine_tree::repair(&b, true);
+            assert!(a.prev().exists(), "the outgoing config is kept as .prev");
+            let text = said.text();
+            assert!(
+                !text.contains("the outgoing config was not kept as .prev"),
+                "{text}"
+            );
+            let prev = sddls("M-f-save-prev", &[a.prev()]).remove(0);
+            assert!(sealed(&prev, false), "{prev}");
+            let entries = |tree: &MachineTree| parent_folder_config(tree)[..2].to_vec();
+            assert_eq!(
+                sddls("M-f-save", &entries(&a)),
+                sddls("M-f-save-repair", &entries(&b))
+            );
         }
     }
 

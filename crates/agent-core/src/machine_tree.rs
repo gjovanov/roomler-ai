@@ -1033,13 +1033,10 @@ fn repair_entry_as(
             .map(|(aces, protected)| (aces.as_slice(), *protected)),
     ) {
         Ok(()) => {
-            if let Some((closed, which)) = held {
-                if dacl.is_some() {
-                    closed.wrote(which);
-                }
-                if take {
-                    closed.took(which);
-                }
+            if let Some((closed, which)) = held
+                && dacl.is_some()
+            {
+                closed.wrote(which);
             }
             out.changed.push(format!("{}: {what}", path.display()));
         }
@@ -1119,7 +1116,6 @@ pub(crate) fn adopt_machine_folder_under(
     }
     win::set_sd(&entry.file, true, None)
         .map_err(|e| format!("{}: taking it for Administrators: {e}", folder.display()))?;
-    closed.took(Closes::Folder);
     Ok(true)
 }
 
@@ -1172,7 +1168,6 @@ pub(crate) fn adopt_machine_parent_under(
         |e: std::io::Error| format!("{}: taking it for Administrators: {e}", parent.display());
     // The owner first: what is inherited is then derived for Administrators.
     win::set_sd(&entry.file, true, None).map_err(taking)?;
-    closed.took(Closes::Parent);
     if !sd.protected {
         let own: Vec<Ace> = sd
             .dacl
@@ -1236,7 +1231,6 @@ pub(crate) fn seal_machine_parent_under(parent: &Path, closed: &Closed) -> Resul
     }
     let sealing = |e: std::io::Error| format!("{}: sealing it: {e}", parent.display());
     win::set_sd(&entry.file, true, None).map_err(sealing)?;
-    closed.took(Closes::Parent);
     win::set_sd(&entry.file, false, Some((&dacl, true))).map_err(sealing)?;
     closed.wrote(Closes::Parent);
     Ok(())
@@ -1628,6 +1622,7 @@ pub fn may_fold(
     if switches.repair {
         log_repairs(&repair_under(tree, true, &closed));
     }
+    drop(closed);
     fold_on(config_checked(tree, config), switches.check, Stage::Checked)
         .map_err(NotFolded::Refused)
 }
@@ -1648,6 +1643,7 @@ pub fn may_recover(tree: &MachineTree, path: &Path, switches: Switches) -> Resul
     if switches.repair {
         log_repairs(&repair_under(tree, true, &closed));
     }
+    drop(closed);
     fold_on(path_checked(tree, path), switches.check, Stage::Checked).map_err(NotFolded::Refused)
 }
 
@@ -2106,16 +2102,18 @@ mod win {
         POLICY_ACCOUNT_DOMAIN_INFO, POLICY_VIEW_LOCAL_INFORMATION, PolicyAccountDomainInformation,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SE_OBJECT_TYPE,
-        SetSecurityInfo,
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SE_OBJECT_TYPE, SetSecurityInfo,
     };
     use windows_sys::Win32::Security::{
         ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
         GetAce, GetAclInformation, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
         GetSecurityDescriptorOwner, LookupAccountNameW, LookupAccountSidW,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, SE_DACL_PROTECTED, SID_NAME_USE, SidTypeUser, UNPROTECTED_DACL_SECURITY_INFORMATION,
+        PSID, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SID_NAME_USE,
+        SetKernelObjectSecurity, SetSecurityDescriptorControl, SidTypeUser,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -2394,6 +2392,51 @@ mod win {
     /// `object` names its kind (a file's, or #3737's registry key's,
     /// `SE_REGISTRY_KEY`). The handle must carry `READ_CONTROL`.
     pub(super) fn read_sd_of(handle: HANDLE, object: SE_OBJECT_TYPE) -> std::io::Result<Sd> {
+        read_sd_with(handle, object, |_| Ok(())).map(|(sd, ())| sd)
+    }
+
+    /// [`read_sd`], with the DACL in SDDL as the system gives it (each
+    /// inherited entry marked, and its protection), from the same read: what
+    /// [`set_own`] writes back.
+    pub(super) fn read_found(file: &std::fs::File) -> std::io::Result<(Sd, String)> {
+        read_sd_with(file.as_raw_handle() as HANDLE, SE_FILE_OBJECT, |sd| {
+            sddl_of(sd, DACL_SECURITY_INFORMATION)
+        })
+    }
+
+    /// `info` of the descriptor `sd`, in SDDL.
+    fn sddl_of(sd: PSECURITY_DESCRIPTOR, info: u32) -> std::io::Result<String> {
+        let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+        // SAFETY: a valid descriptor; `text` receives a LocalAlloc'd string,
+        // freed below; the length out-param is optional.
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                info,
+                &mut text,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the NUL-terminated string the call above wrote.
+        let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+        // SAFETY: `len` units were just read from `text`.
+        let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+        // SAFETY: LocalAlloc'd by the call above, freed once.
+        unsafe { LocalFree(text as _) };
+        Ok(s)
+    }
+
+    /// [`read_sd_of`], and what `also` makes of the same descriptor before it
+    /// is freed.
+    fn read_sd_with<T>(
+        handle: HANDLE,
+        object: SE_OBJECT_TYPE,
+        also: impl FnOnce(PSECURITY_DESCRIPTOR) -> std::io::Result<T>,
+    ) -> std::io::Result<(Sd, T)> {
         let mut owner: PSID = std::ptr::null_mut();
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -2484,7 +2527,8 @@ mod win {
                 protected,
                 dacl: Some(aces),
             })
-        })();
+        })()
+        .and_then(|read| also(sd).map(|more| (read, more)));
         // SAFETY: the descriptor GetSecurityInfo allocated, freed once.
         unsafe { LocalFree(sd as _) };
         read
@@ -2638,6 +2682,51 @@ mod win {
         };
         if rc != 0 {
             return Err(std::io::Error::from_raw_os_error(rc as i32));
+        }
+        Ok(())
+    }
+
+    /// Set the DACL in `dacl` (SDDL, `D:…`; `protected` or inheriting) on the
+    /// entry behind `file`, through its handle and on that entry alone
+    /// (`SetKernelObjectSecurity`): every entry is kept as given, inherited
+    /// marks included, and so is a DACL's mark that it is auto-inherited
+    /// (`AI`); nothing below it changes. The owner is never written. A DACL
+    /// that is not protected is set exactly as given on an entry whose DACL is
+    /// still the protected one this save set.
+    pub(super) fn set_own(
+        file: &std::fs::File,
+        dacl: &str,
+        protected: bool,
+    ) -> std::io::Result<()> {
+        let sd = Descriptor::from_sddl(dacl)?;
+        // The `AI` mark is kept only when the write asks for it.
+        let (mut control, mut revision) = (0u16, 0u32);
+        // SAFETY: a valid descriptor; both out-params are live.
+        if unsafe { GetSecurityDescriptorControl(sd.0, &mut control, &mut revision) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if control & SE_DACL_AUTO_INHERITED != 0
+            // SAFETY: a valid descriptor this function owns.
+            && unsafe {
+                SetSecurityDescriptorControl(
+                    sd.0,
+                    SE_DACL_AUTO_INHERIT_REQ,
+                    SE_DACL_AUTO_INHERIT_REQ,
+                )
+            } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let info = DACL_SECURITY_INFORMATION
+            | if protected {
+                PROTECTED_DACL_SECURITY_INFORMATION
+            } else {
+                UNPROTECTED_DACL_SECURITY_INFORMATION
+            };
+        // SAFETY: a live handle opened with WRITE_DAC; `sd` is a valid
+        // descriptor, alive across the call.
+        if unsafe { SetKernelObjectSecurity(file.as_raw_handle() as HANDLE, info, sd.0) } == 0 {
+            return Err(std::io::Error::last_os_error());
         }
         Ok(())
     }
@@ -3787,41 +3876,246 @@ pub(crate) enum Closes {
     Keys,
 }
 
+#[cfg(windows)]
+impl Closes {
+    /// From the top down.
+    const ALL: [Self; 3] = [Self::Parent, Self::Folder, Self::Keys];
+
+    fn at(self) -> usize {
+        match self {
+            Self::Parent => 0,
+            Self::Folder => 1,
+            Self::Keys => 2,
+        }
+    }
+}
+
+/// The DACL a folder is closed with while a save judges what it holds:
+/// SYSTEM and Administrators alone, written on that folder only.
+#[cfg(windows)]
+const CLOSED: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// [`CLOSED`] for a folder whose owner is not an administrator: an `OWNER
+/// RIGHTS` entry of [`SYNCHRONIZE`] alone withholds what an owner may do to
+/// a DACL, so the owner stays as it was found and still cannot change it.
+#[cfg(windows)]
+const CLOSED_TO_ITS_OWNER: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x100000;;;OW)";
+
+/// [`CLOSED_TO_ITS_OWNER`]'s `OWNER RIGHTS` entry, as the system gives it
+/// back.
+#[cfg(windows)]
+const OWNER_ENTRY: &str = "(A;;0x100000;;;OW)";
+
+/// [`OWNER_ENTRY`] as a take of the folder's owner leaves it: inherit-only,
+/// with nothing else in the DACL changed.
+#[cfg(windows)]
+const OWNER_ENTRY_TAKEN: &str = "(A;IO;0x100000;;;OW)";
+
 /// What [`close_and_keep_aside`] holds for the writes that follow it in the
 /// same save ([`repair_under`], [`adopt_machine_parent_under`],
 /// [`adopt_machine_folder_under`], [`seal_machine_parent_under`]): each folder
-/// it holds, with its owner and DACL as found, which those writes plan from.
-/// It holds none yet.
+/// it closed, through the handle that closed it, with its owner and DACL as
+/// found, which those writes plan from. Dropped, it writes back each one whose
+/// DACL no write set.
 #[cfg(windows)]
 #[must_use]
-pub(crate) struct Closed {}
+pub(crate) struct Closed {
+    held: Vec<Held>,
+    /// For the parent, the folder and `peer-auth\`: whether its DACL was
+    /// found inheriting (not protected).
+    inherits: [bool; 3],
+    /// For each of them: whether a write that follows set its DACL, held or
+    /// not.
+    wrote: std::cell::Cell<[bool; 3]>,
+}
+
+/// One folder [`Closed`] holds.
+#[cfg(windows)]
+struct Held {
+    which: Closes,
+    path: PathBuf,
+    entry: win::Entry,
+    /// Its owner and DACL as found.
+    found: Sd,
+    /// Its DACL as found, in SDDL as the system gives it.
+    found_dacl: String,
+    /// Its DACL as the close left it, read back through the same handle, in
+    /// SDDL as the system gives it; `None` when that read failed.
+    closed_dacl: Option<String>,
+    /// Whether the close wrote [`CLOSED_TO_ITS_OWNER`].
+    to_its_owner: bool,
+}
+
+#[cfg(windows)]
+impl Held {
+    /// Whether `now`, its DACL read again, is still the one the close left
+    /// (`closed`): that string, or, after a close that wrote
+    /// [`CLOSED_TO_ITS_OWNER`], that string with [`OWNER_ENTRY`] read as
+    /// [`OWNER_ENTRY_TAKEN`] and nothing else different.
+    fn still_closed(&self, closed: &str, now: &str) -> bool {
+        now == closed
+            || (self.to_its_owner
+                && closed
+                    .split_once(OWNER_ENTRY)
+                    .is_some_and(|(head, tail)| now == format!("{head}{OWNER_ENTRY_TAKEN}{tail}")))
+    }
+}
 
 #[cfg(windows)]
 impl Closed {
     /// Nothing held: each write plans from what it reads.
     pub(crate) fn nothing() -> Self {
-        Self {}
+        Self {
+            held: Vec::new(),
+            inherits: [false; 3],
+            wrote: std::cell::Cell::new([false; 3]),
+        }
     }
 
     /// The owner and DACL `which` had as found, when this holds it.
     fn found(&self, which: Closes) -> Option<&Sd> {
-        let _ = which;
-        None
+        self.held
+            .iter()
+            .find(|held| held.which == which)
+            .map(|held| &held.found)
     }
 
     /// A write that follows set `which`'s DACL.
     fn wrote(&self, which: Closes) {
-        let _ = which;
+        let mut wrote = self.wrote.get();
+        wrote[which.at()] = true;
+        self.wrote.set(wrote);
     }
 
-    /// A write that follows took `which` for Administrators.
-    fn took(&self, which: Closes) {
-        let _ = which;
+    /// Close `entry` (`which`, at `path`), found as `found` (its owner and
+    /// DACL, and that DACL in SDDL), through its handle.
+    fn close(
+        &mut self,
+        which: Closes,
+        path: &Path,
+        entry: win::Entry,
+        (found, found_dacl): (Sd, String),
+    ) -> Result<(), String> {
+        let not_closed = |why: String| {
+            format!(
+                "{} could not be closed while the save judges what it holds ({why}). \
+                 The save stops: run it again as SYSTEM or from an elevated prompt",
+                path.display()
+            )
+        };
+        if !entry.writable {
+            return Err(not_closed(
+                "this process may not change its DACL".to_string(),
+            ));
+        }
+        let to_its_owner = !win::is_administrator(&found.owner);
+        let dacl = if to_its_owner {
+            CLOSED_TO_ITS_OWNER
+        } else {
+            CLOSED
+        };
+        win::set_own(&entry.file, dacl, true).map_err(|e| not_closed(e.to_string()))?;
+        tracing::debug!(
+            path = %path.display(),
+            "machine tree: closed to every other account while the save judges what it holds"
+        );
+        let closed_dacl = win::read_found(&entry.file).ok().map(|(_, dacl)| dacl);
+        self.held.push(Held {
+            which,
+            path: path.to_path_buf(),
+            entry,
+            found,
+            found_dacl,
+            closed_dacl,
+            to_its_owner,
+        });
+        Ok(())
+    }
+}
+
+/// Written back as it was found, through the same handle, when no write
+/// follows; from the parent down. A folder found inheriting is set as the
+/// system sets one, with its own entries as found, when a write above it set
+/// a DACL while it was held: what that write would have changed in it, and
+/// below it, is then changed as it would have been. A folder whose DACL no
+/// longer reads as the close left it was set by a write this guard was not
+/// told of: it is left as that write set it, as with nothing held, and counts
+/// as a write for the folders below it. A take of its owner is no such write
+/// ([`Held::still_closed`]). A write-back that fails leaves the folder closed,
+/// and says so.
+#[cfg(windows)]
+impl Drop for Closed {
+    fn drop(&mut self) {
+        let wrote = self.wrote.get();
+        // Whether a DACL set above reaches this level, as it would have with
+        // nothing held.
+        let mut reaching = false;
+        for which in Closes::ALL {
+            if wrote[which.at()] {
+                reaching = true;
+                continue;
+            }
+            let Some(held) = self.held.iter().find(|held| held.which == which) else {
+                reaching = reaching && self.inherits[which.at()];
+                continue;
+            };
+            // Written back only while it reads as the close left it. A read
+            // that fails at either end leaves it to the write-back.
+            let now = win::read_found(&held.entry.file).ok().map(|(_, dacl)| dacl);
+            if let (Some(closed), Some(now)) = (&held.closed_dacl, &now)
+                && !held.still_closed(closed, now)
+            {
+                tracing::debug!(
+                    path = %held.path.display(),
+                    "machine tree: left as a write set it while the save held it"
+                );
+                reaching = true;
+                continue;
+            }
+            let derive = reaching && !held.found.protected;
+            let written = if derive {
+                let own: Vec<Ace> = held
+                    .found
+                    .dacl
+                    .iter()
+                    .flatten()
+                    .filter(|ace| ace.flags & INHERITED == 0)
+                    .cloned()
+                    .collect();
+                win::set_sd(&held.entry.file, false, Some((&own, false)))
+            } else {
+                win::set_own(&held.entry.file, &held.found_dacl, held.found.protected)
+            };
+            reaching = derive && written.is_ok();
+            match written {
+                Ok(()) => tracing::debug!(
+                    path = %held.path.display(),
+                    "machine tree: written back as it was found"
+                ),
+                Err(e) => tracing::warn!(
+                    path = %held.path.display(), %e,
+                    "machine tree: a folder closed while the save judged what it holds could not \
+                     be written back as it was found; it stays closed to every account but SYSTEM \
+                     and Administrators"
+                ),
+            }
+        }
     }
 }
 
 /// [`keep_aside_what_was_not_the_machines`], answering what it holds for the
 /// writes that follow ([`Closed`]).
+///
+/// The parent, the machine folder and `peer-auth\` (an administrator's) are
+/// read once each, through their handles, and each one that was not closed as
+/// found ([`closed_as_found`]: the parent to [`REPLACE`], the others to
+/// [`PLANT`]) is closed to every other account ([`Closed::close`]) before
+/// anything they hold is judged. The judgments read those three as found. The
+/// save stops, with every one closed before it written back, where the parent
+/// or `peer-auth\` must be closed and this process may not change its DACL, or
+/// where the write that closes any of the three fails. Where this process may
+/// not change the machine folder's owner and DACL, nothing is closed and
+/// nothing is kept aside.
 #[cfg(windows)]
 pub(crate) fn close_and_keep_aside(
     tree: &MachineTree,
@@ -3831,7 +4125,7 @@ pub(crate) fn close_and_keep_aside(
     if !switches.repair {
         return Ok(Closed::nothing());
     }
-    let Ok(Some(parent)) = win::open(tree.parent(), win::Kind::Dir, false, false) else {
+    let Ok(Some(parent)) = win::open(tree.parent(), win::Kind::Dir, false, true) else {
         return Ok(Closed::nothing());
     };
     let Ok(Some(folder)) = win::open(tree.folder(), win::Kind::Dir, false, true) else {
@@ -3840,7 +4134,76 @@ pub(crate) fn close_and_keep_aside(
     if !folder.writable {
         return Ok(Closed::nothing());
     }
-    let found = not_the_machines(tree, &parent, &folder, outgoing, switches.check);
+    let keys_path = tree.keys();
+    let read = |path: &Path, entry: &win::Entry| {
+        win::read_found(&entry.file)
+            .map_err(|e| format!("{}: reading its security: {e}", path.display()))
+    };
+    let parent_found = read(tree.parent(), &parent);
+    let folder_found = read(tree.folder(), &folder);
+    let (keys_found, keys) = match win::open(&keys_path, win::Kind::Dir, false, true) {
+        Ok(None) => (KeysFound::Absent, None),
+        Err(why) => (KeysFound::Refused(why), None),
+        Ok(Some(entry)) => (KeysFound::Found(read(&keys_path, &entry)), Some(entry)),
+    };
+    let sd_of = |found: &Result<(Sd, String), String>| -> Result<Sd, String> {
+        found
+            .as_ref()
+            .map(|(sd, _)| sd.clone())
+            .map_err(Clone::clone)
+    };
+    let (parent_sd, folder_sd) = (sd_of(&parent_found), sd_of(&folder_found));
+    let keys_sd = match &keys_found {
+        KeysFound::Found(found) => Some(sd_of(found)),
+        KeysFound::Absent | KeysFound::Refused(_) => None,
+    };
+    let mut closed = Closed::nothing();
+    let inherits = |sd: Option<&Sd>| sd.is_some_and(|sd| !sd.protected);
+    closed.inherits = [
+        inherits(parent_sd.as_ref().ok()),
+        inherits(folder_sd.as_ref().ok()),
+        inherits(keys_sd.as_ref().and_then(|sd| sd.as_ref().ok())),
+    ];
+    // An entry whose security could not be read is not closed: the judgment
+    // below refuses it, and what it holds is kept aside.
+    let open_as_found = |found: &Result<(Sd, String), String>, path: &Path, counts: u32| {
+        found.as_ref().is_ok_and(|(sd, _)| {
+            closed_as_found(
+                sd,
+                counts,
+                &path.display().to_string(),
+                win::is_administrator,
+            )
+            .is_err()
+        })
+    };
+    if open_as_found(&parent_found, tree.parent(), REPLACE)
+        && let Ok(found) = parent_found
+    {
+        closed.close(Closes::Parent, tree.parent(), parent, found)?;
+    }
+    if open_as_found(&folder_found, tree.folder(), PLANT)
+        && let Ok(found) = folder_found
+    {
+        closed.close(Closes::Folder, tree.folder(), folder, found)?;
+    }
+    // `peer-auth\` owned by an account that is not an administrator is kept
+    // aside whole below, never closed.
+    if let (Some(entry), KeysFound::Found(found)) = (keys, &keys_found)
+        && open_as_found(found, &keys_path, PLANT)
+        && let Ok((sd, dacl)) = found
+        && win::is_administrator(&sd.owner)
+    {
+        closed.close(Closes::Keys, &keys_path, entry, (sd.clone(), dacl.clone()))?;
+    }
+    let found = not_the_machines(
+        tree,
+        &parent_sd,
+        &folder_sd,
+        &keys_found,
+        outgoing,
+        switches.check,
+    );
     let check = switches.check;
     if let Some((path, why)) = &found.config {
         if check {
@@ -3882,7 +4245,20 @@ pub(crate) fn close_and_keep_aside(
             );
         }
     }
-    Ok(Closed::nothing())
+    Ok(closed)
+}
+
+/// `peer-auth\` as [`close_and_keep_aside`] found it.
+#[cfg(windows)]
+enum KeysFound {
+    /// It is not there.
+    Absent,
+    /// It did not open (a link, an entry of the other kind, or a failed open):
+    /// why.
+    Refused(String),
+    /// Its owner and DACL as found, and that DACL in SDDL; or why they could
+    /// not be read.
+    Found(Result<(Sd, String), String>),
 }
 
 /// What [`keep_aside_what_was_not_the_machines`] found was not the machine's
@@ -3900,27 +4276,27 @@ struct NotTheMachines {
 }
 
 /// [`keep_aside_what_was_not_the_machines`]'s judgments, all of them: the
-/// parent and the machine folder read once, through the handles it opened
-/// (`parent`, `folder`), and each file opened by path, never through a link.
+/// parent, the machine folder and `peer-auth\` as [`close_and_keep_aside`]
+/// read them, once each through its handle, before it closed any (`parent`,
+/// `folder`, `keys`), and each file opened by path, never through a link.
 #[cfg(windows)]
 fn not_the_machines(
     tree: &MachineTree,
-    parent: &win::Entry,
-    folder: &win::Entry,
+    parent: &Result<Sd, String>,
+    folder: &Result<Sd, String>,
+    keys_found: &KeysFound,
     outgoing: Outgoing<'_>,
     check: bool,
 ) -> NotTheMachines {
-    let closed = |path: &Path, entry: &win::Entry, counts: u32| {
-        win::read_sd(&entry.file)
-            .map_err(|e| format!("{}: reading its security: {e}", path.display()))
-            .and_then(|sd| {
-                closed_as_found(
-                    &sd,
-                    counts,
-                    &path.display().to_string(),
-                    win::is_administrator,
-                )
-            })
+    let closed = |path: &Path, sd: &Result<Sd, String>, counts: u32| {
+        sd.clone().and_then(|sd| {
+            closed_as_found(
+                &sd,
+                counts,
+                &path.display().to_string(),
+                win::is_administrator,
+            )
+        })
     };
     let chain =
         closed(tree.parent(), parent, REPLACE).and_then(|()| closed(tree.folder(), folder, PLANT));
@@ -3941,28 +4317,27 @@ fn not_the_machines(
     };
     let (mut keys, mut files) = (None, Vec::new());
     let path = tree.keys();
-    match win::open(&path, win::Kind::Dir, false, false) {
-        Ok(None) => {}
-        Err(why) => keys = Some(why),
-        Ok(Some(entry)) => match win::read_sd(&entry.file) {
-            Err(e) => keys = Some(format!("{}: reading its security: {e}", path.display())),
-            Ok(sd) if !win::is_administrator(&sd.owner) => {
-                keys = closed_as_found(
-                    &sd,
-                    PLANT,
-                    &path.display().to_string(),
-                    win::is_administrator,
-                )
-                .err();
-            }
-            Ok(_) => {
-                let chain = chain.clone().and_then(|()| closed(&path, &entry, PLANT));
-                files = key_files(&path)
-                    .into_iter()
-                    .filter_map(|key| judged_file(&key, &chain).map(|(why, _)| (key, why)))
-                    .collect();
-            }
-        },
+    match keys_found {
+        KeysFound::Absent => {}
+        KeysFound::Refused(why) | KeysFound::Found(Err(why)) => keys = Some(why.clone()),
+        KeysFound::Found(Ok((sd, _))) if !win::is_administrator(&sd.owner) => {
+            keys = closed_as_found(
+                sd,
+                PLANT,
+                &path.display().to_string(),
+                win::is_administrator,
+            )
+            .err();
+        }
+        KeysFound::Found(Ok((sd, _))) => {
+            let chain = chain
+                .clone()
+                .and_then(|()| closed(&path, &Ok(sd.clone()), PLANT));
+            files = key_files(&path)
+                .into_iter()
+                .filter_map(|key| judged_file(&key, &chain).map(|(why, _)| (key, why)))
+                .collect();
+        }
     }
     NotTheMachines {
         config,
@@ -5210,6 +5585,272 @@ pub(crate) mod tests {
             assert_eq!(held[2..], found[2..], "what it holds is unchanged");
             drop(closed);
             assert_eq!(sddls("K5-after", &entries), found);
+        }
+
+        /// A DACL written through a folder's handle is kept as given, its
+        /// inherited entries and its protection included, and nothing the
+        /// folder holds changes.
+        #[test]
+        fn a_dacl_written_through_a_folders_handle_is_kept_as_given_and_unprotected() {
+            if !elevated_or_skip("a DACL written through a folder's handle") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let (tree, entries) = waiting_tree_holding_files(root.path());
+            let found = sddls("M-d-before", &entries);
+            let folder = win::open(tree.folder(), win::Kind::Dir, false, true)
+                .unwrap()
+                .unwrap();
+            let (_, as_found) = win::read_found(&folder.file).unwrap();
+            println!("SDDL M-d-dacl {} {as_found}", tree.folder().display());
+            assert!(as_found.starts_with("D:AI("), "{as_found}");
+            win::set_own(&folder.file, CLOSED, true).unwrap();
+            let closed = sddls("M-d-closed", &entries);
+            assert!(sealed(&closed[1], true), "{}", closed[1]);
+            assert_eq!(closed[2..], found[2..], "nothing the folder holds changes");
+            win::set_own(&folder.file, &as_found, false).unwrap();
+            assert_eq!(sddls("M-d-after", &entries), found);
+        }
+
+        /// Whether the account `sid` may read and change the DACL of the entry
+        /// at `path` (`READ_CONTROL | WRITE_DAC`), and all it may do there,
+        /// as the system's own access check answers for that SID alone, with
+        /// no logon: what its ownership and the entries naming it give it.
+        fn may_change_dacl(path: &Path, sid: &str) -> (bool, u32) {
+            use windows_sys::Win32::Foundation::{LUID, LocalFree};
+            use windows_sys::Win32::Security::Authorization::{
+                AUTHZ_ACCESS_REPLY, AUTHZ_ACCESS_REQUEST, AUTHZ_RM_FLAG_NO_AUDIT,
+                AUTHZ_SKIP_TOKEN_GROUPS, AuthzAccessCheck, AuthzFreeContext,
+                AuthzFreeResourceManager, AuthzInitializeContextFromSid,
+                AuthzInitializeResourceManager,
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+                SDDL_REVISION_1,
+            };
+            use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, PSID};
+            const READ_CONTROL: u32 = 0x2_0000;
+            const WRITE_DAC: u32 = 0x4_0000;
+            const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+            let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            // SAFETY: a NUL-terminated string; `sd` is LocalAlloc'd, freed below.
+            let made = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide(&sddl(path)).as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(made, 0, "{}'s descriptor", path.display());
+            let mut who: PSID = std::ptr::null_mut();
+            // SAFETY: a NUL-terminated string; `who` is LocalAlloc'd, freed below.
+            assert_ne!(
+                unsafe { ConvertStringSidToSidW(wide(sid).as_ptr(), &mut who) },
+                0,
+                "{sid}"
+            );
+            let mut rm = std::ptr::null_mut();
+            // SAFETY: no callbacks and no name; `rm` is freed below.
+            let ok = unsafe {
+                AuthzInitializeResourceManager(
+                    AUTHZ_RM_FLAG_NO_AUDIT,
+                    None,
+                    None,
+                    None,
+                    std::ptr::null(),
+                    &mut rm,
+                )
+            };
+            assert_ne!(ok, 0, "a resource manager");
+            let mut context = std::ptr::null_mut();
+            // SAFETY: `who` is a valid SID and `rm` a live resource manager;
+            // `context` is freed below.
+            let ok = unsafe {
+                AuthzInitializeContextFromSid(
+                    AUTHZ_SKIP_TOKEN_GROUPS,
+                    who,
+                    rm,
+                    std::ptr::null(),
+                    LUID {
+                        LowPart: 0,
+                        HighPart: 0,
+                    },
+                    std::ptr::null(),
+                    &mut context,
+                )
+            };
+            assert_ne!(ok, 0, "a context for {sid}");
+            let check = |desired: u32| -> (u32, u32) {
+                let request = AUTHZ_ACCESS_REQUEST {
+                    DesiredAccess: desired,
+                    PrincipalSelfSid: std::ptr::null_mut(),
+                    ObjectTypeList: std::ptr::null_mut(),
+                    ObjectTypeListLength: 0,
+                    OptionalArguments: std::ptr::null_mut(),
+                };
+                let (mut granted, mut error) = (0u32, 0u32);
+                let mut reply = AUTHZ_ACCESS_REPLY {
+                    ResultListLength: 1,
+                    GrantedAccessMask: &mut granted,
+                    SaclEvaluationResults: std::ptr::null_mut(),
+                    Error: &mut error,
+                };
+                // SAFETY: a live context, a request and a reply for one
+                // result, and the descriptor made above.
+                let ok = unsafe {
+                    AuthzAccessCheck(
+                        0,
+                        context,
+                        &request,
+                        std::ptr::null_mut(),
+                        sd,
+                        std::ptr::null(),
+                        0,
+                        &mut reply,
+                        std::ptr::null_mut(),
+                    )
+                };
+                assert_ne!(ok, 0, "the access check on {}", path.display());
+                (error, granted)
+            };
+            let (error, _) = check(READ_CONTROL | WRITE_DAC);
+            let (_, all) = check(MAXIMUM_ALLOWED);
+            // SAFETY: each was made above and is freed once.
+            unsafe {
+                AuthzFreeContext(context);
+                AuthzFreeResourceManager(rm);
+                LocalFree(who as _);
+                LocalFree(sd as _);
+            }
+            (error == 0, all)
+        }
+
+        /// A machine folder whose owner is not an administrator keeps that
+        /// owner while a save holds it, and the owner may not change its DACL
+        /// then; once the save lets go, the owner may again. Held with SYSTEM
+        /// and Administrators alone instead, the owner may.
+        #[test]
+        fn the_close_withholds_the_owners_rights_until_the_write_back() {
+            if !elevated_or_skip("the owner's rights on a folder a save holds") {
+                return;
+            }
+            let Some(guest) = local_guest() else {
+                assert!(
+                    std::env::var_os("ROOMLERD_TEST_REQUIRE_ELEVATED").is_none(),
+                    "this lane must run as an account of this computer"
+                );
+                eprintln!(
+                    "SKIPPED the owner's rights on a folder a save holds: this process does not \
+                     run as an account of this computer, so this test proved nothing here"
+                );
+                return;
+            };
+            let root = tempfile::tempdir().unwrap();
+            let tree = waiting_tree(root.path());
+            assert!(icacls(tree.folder(), &["/setowner", &format!("*{guest}")]));
+            let found = sddls("M-e-before", &[tree.folder().to_path_buf()]).remove(0);
+            let as_found = may_change_dacl(tree.folder(), &guest);
+            let closed = close_and_keep_aside(&tree, Outgoing::Kept, Switches::ON).unwrap();
+            let held = sddls("M-e-held", &[tree.folder().to_path_buf()]).remove(0);
+            let while_held = may_change_dacl(tree.folder(), &guest);
+            drop(closed);
+            let after = may_change_dacl(tree.folder(), &guest);
+            let written_back = sddls("M-e-after", &[tree.folder().to_path_buf()]).remove(0);
+            set_dacl(tree.folder(), CLOSED);
+            let without = may_change_dacl(tree.folder(), &guest);
+            println!(
+                "AUTHZ M-e as-found={as_found:?} held={while_held:?} after={after:?} \
+                 held-without-owner-rights={without:?}"
+            );
+            assert_eq!(written_back, found, "written back as it was found");
+            assert_eq!(owner(&held), owner(&found), "the owner is kept: {held}");
+            assert!(as_found.0, "as found, the owner may change the DACL");
+            assert!(
+                !while_held.0,
+                "held, the owner may not change the DACL: {held}"
+            );
+            assert!(after.0, "written back, the owner may again");
+            assert!(
+                without.0,
+                "held with SYSTEM and Administrators alone, the owner may"
+            );
+        }
+
+        /// A waiting host's tree whose parent has entries of its own that let
+        /// Guests change and delete what it holds, with a file and a folder
+        /// holding a file beside the machine folder, and a file in the machine
+        /// folder. The tree, and those entries with the folder and the parent.
+        fn open_parent_tree_holding_files(root: &Path) -> (MachineTree, Vec<PathBuf>) {
+            let tree = waiting_tree(root);
+            set_own_entries(tree.parent(), "D:(A;;0x40;;;BG)(A;OICI;0x1301bf;;;BG)");
+            let beside = tree.parent().join("beside");
+            std::fs::create_dir(&beside).unwrap();
+            std::fs::write(beside.join("kept.txt"), b"k").unwrap();
+            std::fs::write(tree.parent().join("other.txt"), b"o").unwrap();
+            std::fs::write(tree.folder().join("notes.txt"), b"n").unwrap();
+            let entries = vec![
+                tree.parent().to_path_buf(),
+                tree.folder().to_path_buf(),
+                beside.clone(),
+                beside.join("kept.txt"),
+                tree.parent().join("other.txt"),
+                tree.folder().join("notes.txt"),
+            ];
+            (tree, entries)
+        }
+
+        /// Set the DACL of the folder at `path` as R sets one ([`win::set_sd`]),
+        /// through a handle of this call's own, telling no [`Closed`] of it.
+        fn set_through_its_own_handle(path: &Path, aces: &[Ace], protected: bool) {
+            let entry = win::open(path, win::Kind::Dir, false, true)
+                .unwrap()
+                .unwrap();
+            win::set_sd(&entry.file, false, Some((aces, protected))).unwrap();
+        }
+
+        /// A write that sets the DACL of the parent a save holds and then
+        /// fails, so the save is not told of it, leaves the parent and every
+        /// entry below it as the same write leaves a tree nothing holds.
+        #[test]
+        fn a_write_that_then_fails_leaves_a_held_parent_as_it_leaves_one_not_held() {
+            if !elevated_or_skip("a write to a held parent that then fails") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (a, entries_a) = open_parent_tree_holding_files(root_a.path());
+            let (b, entries_b) = open_parent_tree_holding_files(root_b.path());
+            let cut = |tree: &MachineTree| {
+                parent_cut(&read(tree.parent(), win::Kind::Dir), |_| false).expect("a cut")
+            };
+            let (cut_a, cut_b) = (cut(&a), cut(&b));
+            let closed = close_and_keep_aside(&a, Outgoing::Kept, Switches::ON).unwrap();
+            let held = sddls("W-p-held", &entries_a);
+            assert!(sealed(&held[0], true), "the parent is held: {}", held[0]);
+            set_through_its_own_handle(a.parent(), &cut_a, false);
+            drop(closed);
+            set_through_its_own_handle(b.parent(), &cut_b, false);
+            assert_eq!(sddls("W-p-a", &entries_a), sddls("W-p-b", &entries_b));
+        }
+
+        /// A write that seals the machine folder a save holds and then fails,
+        /// so the save is not told of it, leaves the folder and what it holds
+        /// as the same write leaves a tree nothing holds.
+        #[test]
+        fn a_write_that_then_fails_leaves_a_held_folder_as_it_leaves_one_not_held() {
+            if !elevated_or_skip("a write to a held folder that then fails") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (a, entries_a) = waiting_tree_holding_files(root_a.path());
+            let (b, entries_b) = waiting_tree_holding_files(root_b.path());
+            let seal = sealed_aces(OBJECT_INHERIT | CONTAINER_INHERIT);
+            let closed = close_and_keep_aside(&a, Outgoing::Kept, Switches::ON).unwrap();
+            let held = sddls("W-f-held", &entries_a);
+            assert!(sealed(&held[1], true), "the folder is held: {}", held[1]);
+            set_through_its_own_handle(a.folder(), &seal, true);
+            drop(closed);
+            set_through_its_own_handle(b.folder(), &seal, true);
+            assert_eq!(sddls("W-f-a", &entries_a), sddls("W-f-b", &entries_b));
         }
 
         /// An entry's owner and DACL, read as R and the check read them.

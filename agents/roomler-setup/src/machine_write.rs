@@ -387,20 +387,31 @@ impl ConfigWriter {
                 config_path,
                 is_system_context,
                 existing,
-            } => match write(
-                config_path,
-                existing.take().map(|cfg| *cfg),
-                issued,
-                advanced,
-                *is_system_context,
-                flavour,
-            ) {
-                Ok(written) => Ok(written),
-                Err(Stopped::Failed(failure)) => Err(failure),
-                Err(Stopped::Refused(e)) => Err(Failure::enrollment(
-                    &roomlerd::enrollment::remove_refused_row(e).await,
-                )),
-            },
+            } => {
+                // An elevated wizard writing the machine's config does not
+                // close until the write returns (`main.rs`'s close guard): it
+                // runs to its end once begun, and waits on nothing remote.
+                #[cfg(target_os = "windows")]
+                let running =
+                    (*is_system_context).then(crate::unix_daemon::PrivilegedRunning::begin);
+                let written = write(
+                    config_path,
+                    existing.take().map(|cfg| *cfg),
+                    issued,
+                    advanced,
+                    *is_system_context,
+                    flavour,
+                );
+                #[cfg(target_os = "windows")]
+                drop(running);
+                match written {
+                    Ok(written) => Ok(written),
+                    Err(Stopped::Failed(failure)) => Err(failure),
+                    Err(Stopped::Refused(e)) => Err(Failure::enrollment(
+                        &roomlerd::enrollment::remove_refused_row(e).await,
+                    )),
+                }
+            }
             #[cfg(target_os = "windows")]
             Self::Step(link) => {
                 let _ = flavour;
@@ -452,7 +463,8 @@ async fn exchange(link: &mut StepLink, request: &Request) -> std::io::Result<Ans
 /// holds an explicit entry that is neither an allow nor a deny, is not sealed:
 /// it and all it holds keep their permissions. The warnings, for the person.
 ///
-/// `Err` when what the machine folder holds could not be kept aside
+/// `Err` when what the machine folder holds could not be kept aside, or a
+/// folder could not be closed while the save judges what it holds
 /// (`config::Untaken::Stopped`): the install stops there, before the enroll
 /// spends the token, saying so.
 #[cfg(target_os = "windows")]
@@ -564,9 +576,10 @@ pub enum Served {
 
 /// The step's side, once the installer has run and `Answer::Msi` is sent: the
 /// wizard's two requests, in order, for the config at `config_path`, which is
-/// the machine's (`hand_over`) and never one the wizard names. The write runs
-/// under `gate`, which the step's watchdog takes before it ends the process,
-/// so the process never ends in the middle of one.
+/// the machine's (`hand_over`) and never one the wizard names. The read as
+/// found, the parent's seal and the write each run under `gate`, which the
+/// step's watchdog takes before it ends the process, so the process never ends
+/// in the middle of one.
 pub fn serve<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -580,7 +593,13 @@ pub fn serve<R: BufRead, W: Write>(
         }
         Err(end) => return end,
     }
-    let found = match prepare(config_path) {
+    // Under `gate` too: the read as found holds the machine's folders closed
+    // until it writes them back.
+    let found = {
+        let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+        prepare(config_path)
+    };
+    let found = match found {
         Ok(found) => found,
         Err(failure) => {
             let _ = send(writer, &Answer::Failed(failure));
@@ -595,7 +614,11 @@ pub fn serve<R: BufRead, W: Write>(
     // read as the machine's, and a sealed folder moved into it would be folded.
     #[cfg(target_os = "windows")]
     if config_path == roomlerd::config::machine_global_config_path().as_path() {
-        match seal_parent(config_path) {
+        let sealed = {
+            let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+            seal_parent(config_path)
+        };
+        match sealed {
             Ok(warnings) => {
                 prepared.warnings.splice(0..0, warnings);
             }

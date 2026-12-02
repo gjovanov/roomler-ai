@@ -913,7 +913,9 @@ static PRIVILEGED_RUNNING: AtomicBool = AtomicBool::new(false);
 /// The privileged half (or the terminal step that stands in for it) is
 /// running. The window refuses to close meanwhile: the wizard's exit would
 /// remove the scratch directory — the script a terminal step has yet to run,
-/// the config a root half has yet to place — from under it.
+/// the config a root half has yet to place — from under it. On Windows it
+/// marks an elevated wizard writing this computer's configuration
+/// (`orchestrator_agent`), which runs to its end once begun.
 pub fn privileged_running() -> bool {
     PRIVILEGED_RUNNING.load(Ordering::SeqCst)
 }
