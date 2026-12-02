@@ -334,17 +334,6 @@ impl<T> LatestSlot<T> {
         renewed
     }
 
-    /// The value, if it is withheld: the writer lets go of it, freed on its
-    /// side. A value not withheld stays for the reader.
-    pub fn drain_withheld(&self) -> Option<T> {
-        let mut kept = lock(&self.value);
-        if !kept.withheld {
-            return None;
-        }
-        kept.withheld = false;
-        kept.value.take()
-    }
-
     /// The value, withheld or not: the writer's last word, so it is freed on
     /// the writer's side.
     pub fn drain(&self) -> Option<T> {
@@ -1339,10 +1328,17 @@ impl Run {
         // info meanwhile never names the arm the pipeline just cleared.
         self.facts.arm = None;
         self.publish_facts();
-        // A frame withheld at the gate is handed over on its capture's word
-        // that the screen is as it was: the new capture cannot give it.
+        // From here on nothing the old capture produced reaches the pump: the
+        // slot is drained, a frame withheld at the gate or not, as the pump's
+        // own clock, whose reopen is inline, leaves no older frame to take. A
+        // withheld frame is handed over only on its own capture's word that
+        // the screen is as it was, which the new capture cannot give. The
+        // stage's thread runs an ask and a reopen one after the other, so no
+        // ask of the old capture publishes after this, and every route into a
+        // reopen comes here: a lost capture, again after a reopen too, and
+        // the transport flip's `reopen_at`.
         self.released_at = None;
-        drop(self.shared.slot.drain_withheld());
+        drop(self.shared.slot.drain());
         drop(old);
         let stop = self.shared.stop.clone();
         if let Some(backoff) = backoff {
@@ -3140,6 +3136,48 @@ mod tests {
         drop((capture, stage));
     }
 
+    /// The set-up the two cells below share: a stage at 20 whose capture has
+    /// put frames the pump has not taken into the slot, then held by the
+    /// pump's gate. A reopen opens "other", which says nothing changed to
+    /// every ask.
+    async fn held_with_a_frame_waiting(
+        label: &str,
+        seen: &Arc<Seen>,
+    ) -> (Box<dyn ScreenCapture>, Stage) {
+        let first = Fake::new("fake", &[], Ask::Frame, seen);
+        let (mut capture, stage) = start(
+            first,
+            20,
+            label,
+            opener(seen, |s| {
+                *lock(&s.next) = None;
+                Fake::new("other", &[], Ask::Empty, s)
+            }),
+            ladder(seen),
+        );
+        let stage = stage.expect("a stage");
+        let _ = ask_until(&mut capture, ms(2000), is_frame).await;
+        tokio::time::sleep(ms(120)).await;
+        stage.hold();
+        tokio::time::sleep(ms(100)).await;
+        (capture, stage)
+    }
+
+    /// For 600 ms, no frame the old capture made reaches the pump: each one
+    /// is numbered by its ask, and `last` is the old capture's last ask.
+    async fn nothing_from_before_the_reopen(capture: &mut Box<dyn ScreenCapture>, last: u64) {
+        let deadline = Instant::now() + ms(600);
+        while Instant::now() < deadline {
+            if let Ok(Some(f)) = capture.next_frame().await {
+                assert!(
+                    f.monotonic_us > last,
+                    "a frame of the old capture, handed over by the new one: ask {} of {last}",
+                    f.monotonic_us
+                );
+            }
+        }
+    }
+
     /// #4782's second review, A4 — a frame withheld when the gate opened was
     /// the old capture's, and only that capture's "nothing changed" makes it
     /// the screen now: a reopen lets go of it, so the new capture never hands
@@ -3147,22 +3185,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reopened_capture_never_hands_over_the_frame_withheld_at_the_gate() {
         let seen = Arc::new(Seen::default());
-        let first = Fake::new("fake", &[], Ask::Frame, &seen);
-        let (mut capture, stage) = start(
-            first,
-            20,
-            "test19",
-            opener(&seen, |s| {
-                *lock(&s.next) = None;
-                Fake::new("other", &[], Ask::Empty, s)
-            }),
-            ladder(&seen),
-        );
-        let stage = stage.expect("a stage");
-        let _ = ask_until(&mut capture, ms(2000), is_frame).await;
-        tokio::time::sleep(ms(120)).await;
-        stage.hold();
-        tokio::time::sleep(ms(100)).await;
+        let (mut capture, stage) = held_with_a_frame_waiting("test19", &seen).await;
         *lock(&seen.next) = Some(Ask::Fail);
         let last = seen.asks.load(Ordering::SeqCst) as u64;
         stage.pace(None);
@@ -3170,16 +3193,28 @@ mod tests {
             until(ms(3000), || capture.backend() == "other").await,
             "the old capture failed once the gate opened, and the stage reopened it"
         );
-        let deadline = Instant::now() + ms(600);
-        while Instant::now() < deadline {
-            if let Ok(Some(f)) = capture.next_frame().await {
-                assert!(
-                    f.monotonic_us > last,
-                    "the frame withheld at the gate, handed over by the new capture: ask {} of {last}",
-                    f.monotonic_us
-                );
-            }
-        }
+        nothing_from_before_the_reopen(&mut capture, last).await;
+        drop((capture, stage));
+    }
+
+    /// The order A4 left (#4782's second review, A4; 35's answer to FIX3's
+    /// Q1): a reopen while the gate holds, then the release. Nothing is
+    /// withheld at the reopen, but the old capture's frame waits in the slot,
+    /// and the release would withhold it for the new capture's "nothing
+    /// changed" to hand over. From the moment a reopen clears the arm, nothing
+    /// the old capture produced reaches the pump.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reopen_while_the_gate_holds_lets_no_frame_of_the_old_capture_through() {
+        let seen = Arc::new(Seen::default());
+        let (mut capture, stage) = held_with_a_frame_waiting("test24", &seen).await;
+        let last = seen.asks.load(Ordering::SeqCst) as u64;
+        stage.reopen_at(20);
+        assert!(
+            until(ms(3000), || capture.backend() == "other").await,
+            "the stage reopened while the gate held"
+        );
+        stage.pace(None);
+        nothing_from_before_the_reopen(&mut capture, last).await;
         drop((capture, stage));
     }
 
