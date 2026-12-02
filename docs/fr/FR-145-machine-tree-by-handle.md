@@ -273,7 +273,7 @@ the service host, the SYSTEM worker, `netd`, the per-Machine package's steps), a
 | the encoder caps cache (`agents/roomlerd/src/encode/caps_cache.rs:337-354`, its path `:183-187`) | `create_dir_all`, `fs::write(tmp)`, `fs::rename` | `write_file(FILE_NAME, ..)`; its readers read with `read_file` |
 | the install outcome (`agents/roomlerd/src/post_install.rs:206-208`, `:254-313`) | `create_dir_all`, `fs::write` | `write_file("last-install.json", ..)` |
 | the wedged MSI log (`post_install.rs:1000-1017`) | `fs::rename` to `.prev`, `fs::copy` | `rename_file("msi-wedged.log", held, "msi-wedged.prev.log", true)`, then `write_file` of the copy, read from SYSTEM's own staging |
-| the update-attempt marker (`agents/roomlerd/src/updater.rs:230-232`, `:242-268`) | `create_dir_all`, `fs::write` | `write_file("update-attempt", ..)` |
+| the update-attempt marker (`agents/roomlerd/src/updater.rs:249-251`, `:261-287`) | `create_dir_all`, `fs::write` | `write_file("update-attempt", ..)` |
 
 The uploader's verdicts ledger (`crash-verdicts.txt`) is a `service-logs` writer too, and P1's since the review
 (see P1: crash records).
@@ -484,7 +484,7 @@ Each takes its default (2026-11-12); the operator may overturn any of them.
 - File-transfer staging (`files.rs:1694-1696` and its pipeline): its own design pass (D5).
 - The person's own daemon's files in their profile, which stay as they are.
 - macOS and Linux.
-- Folders SYSTEM makes for itself outside the machine folder, such as the updater's staging (`updater.rs:1191`).
+- Folders SYSTEM makes for itself outside the machine folder, such as the updater's staging (`updater.rs:1210`).
 - Uninstall: the MSIs remove no tree of the machine folder (`agents/roomlerd/wix/main.wxs:355` removes only the
   Start-menu subfolder, and `agents/roomlerd/wix-perMachine/main.wxs` removes none).
 - The clean-up's removal of the SCM service and of the Scheduled Tasks.

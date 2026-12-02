@@ -582,14 +582,14 @@ design, so the RED rule is not theirs.
 | W13 | `remote_control`: `update_now_round_trips_its_deadline` | and its `push_id`; today's shape still parses it |
 | W14 | UI: the bulk result lists each target's wait | `AgentsSection`; a row reads "sent, no answer yet" until a word names its push |
 | W15 | `updater::a_push_reads_the_gate_again_after_its_download` | a session that starts during the download is waited for |
-| W16 | `caps::update_wait_is_advertised_only_where_the_daemon_installs_itself` | in P2b, Windows and a Linux system daemon yes; a Mac, a per-user Linux daemon under its helper, and the switch off, no. P2b2 and P2c each change their own path to yes |
+| W16 | `updater::update_wait_is_advertised_only_where_the_daemon_installs_itself` | in P2b, Windows and a Linux system daemon yes; a Mac, a per-user Linux daemon under its helper, and the switch off, no. P2b2 and P2c each change their own path to yes |
 | W17 | `signaling::the_update_wait_word_rides_every_announcement` | the word is stamped at every announcement, as `update_mode` and `last_install` are, and only on the primary enrollment's caps |
 | W18 | `updater::a_push_deadline_runs_on_the_host_clock` | a host that slept past its deadline reads it as passed (C1's clock) |
 | W19 | `updater::a_push_the_device_drops_is_reported` | auto-update off: the word answers the push as dropped. A secondary org's socket: dropped and logged as today, and that row carries no word, since only the primary's does; its `update_mode` already has the server refuse the push (Decision 15) |
 | W20 | `helper_gate::a_waiting_helper_is_woken_again_while_a_push_waits` | a push that waits past the time the helper stays awake: the daemon wakes it again, by changing its wake file in place, as #4372's fix reads a wake |
 | W21 | `helper_gate::a_push_in_the_helpers_cooldown_waits_it_out` | a push inside the helper's install cooldown is waited out, not dropped |
 | K2a | fleet: `rc.update_wait` off | every push goes out with `deadline_secs: 0`, and the dashboard offers no deadline. Green on the seam by design |
-| K2b | `updater`: `ROOMLERD_UPDATE_DEADLINE=0` | a push takes today's forced arm, the cap forces over a move, and the device advertises no `update-wait`. Green on the seam by design |
+| K2b | `updater::the_deadline_switch_off_keeps_todays_push_and_cap`: `ROOMLERD_UPDATE_DEADLINE=0` | a push takes today's forced arm, and inside the cooldown it is dropped as today; the cap forces over a move, an install in flight is no input to the periodic gate, and the device advertises no `update-wait`. Green on the seam by design |
 | K2c | `helper_gate`: the switch carried in `LiveWorkInfo` | a daemon that reads it off gives the helper today's rule, and so does an older daemon's answer |
 | L2 | `crates/localapi`: `LiveWorkInfo` with the push's deadline | an older answer parses with no deadline, and the new field round-trips; FR-147's child reply carries it, bounded as its other fields are |
 | N1 | `updater::every_cut_is_noticed_60_s_ahead` | the push's deadline, the cap and the replaced-binary ceiling: the notice, then the cut; a restart that cuts nothing: no notice |

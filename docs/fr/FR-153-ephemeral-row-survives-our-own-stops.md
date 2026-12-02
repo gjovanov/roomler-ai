@@ -425,6 +425,14 @@ marker is fresh by its file time alone, and no reader removes it. With anchors a
 | R7 | FR-150's backstop test | `agents/roomlerd/src/service.rs:3277-3301`; the one-shots at `agents/roomlerd/src/service.rs:1439` | It pins the window at 600 s: `UPDATE_STOP_WINDOW` may not outlast the task's last one-shot start, 600 s after the task is registered, or a daemon that R6 sent away stays down until the next sign-in. |
 | R8 | The per-user data-folder move | `crates/agent-core/src/appdirs.rs:2930`, `:2988`, `:3001` (its tests) | It carries `logs/update-attempt` across by a rename, which keeps the file time. |
 
+**FR-156 P2b came first** ([FR-156](FR-156-update-never-cuts-live-work-by-surprise.md), D6). From it, two readers
+change on Windows and on a Linux system install. R3: an operator's push is no longer dropped within 300 s. It waits, and R5's install in flight is a
+wedge it waits out, so a fresh marker holds a push for the rest of its 600 s and then lets it run. R5: the periodic
+check waits out the same 600 s, and the cap never forces over them; a push and the cap install over them only after a
+day of wedge. The outage recheck stays as R3 says. FR-156's D6 rules that the marker's wedge counts an install only,
+so a stop this spec marks that is not an install must not read to these two as an install in flight: a mark told
+apart from an install's, in the file or by D2's B, or the readers narrowed when this spec is built.
+
 ### D3: where a marker lives across accounts
 
 Linux has no case: every path is one account. Windows and macOS have one each.
