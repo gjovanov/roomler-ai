@@ -291,9 +291,11 @@ pub struct AgentPeer {
     _sleep_notice: crate::sleep_notice::Registration,
     /// FR-102 P9c — the carrier this session rides, recorded once after the
     /// peer reached `Connected` ([`crate::session_carrier::observe`]) and
-    /// carried on every `rc:session.stats` from then on. Set once; a later
-    /// path change is not recorded.
-    carrier: Arc<std::sync::OnceLock<crate::session_carrier::SessionCarrier>>,
+    /// carried on every `rc:session.stats` from then on. A later path change
+    /// is not recorded. FR-148 AC33: the record is reconciled with the
+    /// viewer's newest report of its own leg (`rc:decodestat`'s `relay`), and
+    /// the viewer is told it on its control channel (`rc:carrier`).
+    carrier: Arc<crate::session_carrier::CarrierRecord>,
     /// FR-43 P2b-2 — THE seam: the sender this peer was constructed with.
     /// Everything about this session leaves through it — the peer's own ICE
     /// and `Terminate`, and (FR-102 P9d) every `rc:session.stats` the
@@ -937,14 +939,15 @@ impl AgentPeer {
         // refresher task below keeps the mtime fresh); on
         // `Disconnected` / `Closed` / `Failed` we remove it so the
         // supervisor's next cycle reverts to the user-context arm.
-        // FR-102 P9c — the carrier slot, filled once after `Connected`.
-        let carrier: Arc<std::sync::OnceLock<crate::session_carrier::SessionCarrier>> =
-            Arc::new(std::sync::OnceLock::new());
+        // FR-102 P9c — the carrier slot, recorded once after `Connected`.
+        // FR-148 AC33: and reconciled with the viewer's report after that.
+        let carrier: Arc<crate::session_carrier::CarrierRecord> = Arc::default();
         {
             let tx = outbound.clone();
             let carrier_slot = carrier.clone();
             let pc_for_carrier = Arc::downgrade(&pc);
             let carrier_ready_tx = carrier_ready_tx.clone();
+            let control_for_carrier = control_dc.clone();
             pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
                 info!(session = %session_id, state = ?s, "PC state change");
                 let tx = tx.clone();
@@ -959,10 +962,18 @@ impl AgentPeer {
                     // A clone per spawn; the observation itself still holds only
                     // a WEAK peer handle.
                     let carrier_ready_tx = carrier_ready_tx.clone();
+                    let control = control_for_carrier.clone();
                     tokio::spawn(async move {
                         let Some(pc) = weak.upgrade() else { return };
-                        let observed = crate::session_carrier::observe(&pc, session_id).await;
-                        let _ = slot.set(observed);
+                        crate::session_carrier::observe(&pc, session_id, &slot).await;
+                        // FR-148 AC33 — and tell the viewer, when its control
+                        // channel is open. One that opens later reads the record
+                        // at its open (the `"control"` arm), so a record that
+                        // finds no channel here is never lost.
+                        let control = control.lock().await.clone();
+                        if let Some(dc) = control {
+                            send_carrier(&slot, &dc).await;
+                        }
                         // Best-effort: a full/closed channel just means this one
                         // session waits for the next 30 s tick, the pre-P9d
                         // behaviour. `unknown` signals too — recorded beats
@@ -1211,6 +1222,9 @@ impl AgentPeer {
         let stats_new_for_dc = media_paths.is_new(crate::media_paths::MediaPath::Stats);
         let video_bytes_dc_for_callback = video_bytes_dc.clone();
         let control_dc_for_callback = control_dc.clone();
+        // FR-148 AC33 — the carrier slot, for `rc:carrier` at the control
+        // channel's open and for the viewer's reports on it.
+        let carrier_for_callback = carrier.clone();
         let cursor_dc_for_callback = cursor_dc_stash.clone();
         let lock_state_rx_for_dc = lock_state_rx.clone();
         #[cfg(feature = "recording")]
@@ -1239,6 +1253,7 @@ impl AgentPeer {
             let video_bytes_stash = video_bytes_dc_for_callback.clone();
             let deadline_stash = deadline_for_callback.clone();
             let control_stash = control_dc_for_callback.clone();
+            let carrier_for_dc = carrier_for_callback.clone();
             let cursor_stash = cursor_dc_for_callback.clone();
             let lock_state_rx_for_input = lock_state_rx_for_dc.clone();
             #[cfg(feature = "recording")]
@@ -1280,6 +1295,18 @@ impl AgentPeer {
                         // `shared ×N` badge). Deliver both now.
                         crate::input::arbiter::global().control_ready(session_id);
                         crate::media_share::replay_video_info(session_id);
+                        // FR-148 AC33 — the session's carrier, once, now that
+                        // there is a channel for it: `null` while the record
+                        // is pending. After the stash above, so a record that
+                        // found no channel is read here; the record and each
+                        // change send it again (`send_carrier`).
+                        {
+                            let dc_init = dc.clone();
+                            let carrier = carrier_for_dc.clone();
+                            tokio::spawn(async move {
+                                send_carrier(&carrier, &dc_init).await;
+                            });
+                        }
                         // FR-92 — the current keep-busy state, once, now that
                         // there is a channel for it; later changes ride the
                         // session's emitter.
@@ -1317,6 +1344,7 @@ impl AgentPeer {
                             priority_for_dc,
                             stats_now_for_dc,
                             stats_new_for_dc,
+                            carrier_for_dc,
                         )
                     }
                     "cursor" => {
@@ -1763,7 +1791,15 @@ impl AgentPeer {
     /// would. A peer a unit test never connects has no nominated pair to read.
     #[cfg(test)]
     pub(crate) fn record_carrier_for_test(&self, carrier: crate::session_carrier::SessionCarrier) {
-        let _ = self.carrier.set(carrier);
+        self.carrier
+            .record(carrier, None, false, std::time::Instant::now());
+    }
+
+    /// Test seam — FR-148 AC33: the session's carrier slot itself, for a cell
+    /// that records a pair and feeds it the viewer's reports.
+    #[cfg(test)]
+    pub(crate) fn carrier_for_test(&self) -> &crate::session_carrier::CarrierRecord {
+        &self.carrier
     }
 
     /// FR-101 P4b-2 — what the idle limit needs from this session: the token
@@ -1834,7 +1870,8 @@ impl AgentPeer {
         out.shared_seconds = c.shared_seconds.load(Ordering::Relaxed);
         out.mixed_dial_seconds = c.mixed_dial_seconds.load(Ordering::Relaxed);
         // FR-102 P9c — the recorded carrier rides every sample once known.
-        out.carrier = self.carrier.get().copied();
+        // FR-148 AC33: as the viewer's newest report reconciled it.
+        out.carrier = self.carrier.get();
         // FR-132 P1 — the viewer's decode errors, once it counts them.
         out.decode_errors = c.decode_errors();
         // FR-132 P1d — and what the video ran on, once the pump has said.
@@ -5726,6 +5763,36 @@ fn video_info_payload(
         r#"{{"t":"rc:video-info","codec":"{codec}","encoder":"{encoder}","hardware":{hardware},"chroma":"{chroma}","transport":"{}","native_w":{native_w},"native_h":{native_h},"viewers":{viewers}{reason}{cap}{detail}{arm}{fps}}}"#,
         if constrained { "relay" } else { "direct" },
     )
+}
+
+/// FR-148 AC33 — `rc:carrier` payload: the carrier this session's record
+/// names, reconciled with the viewer's own leg
+/// ([`crate::session_carrier::CarrierRecord`]), in its wire and storage
+/// spelling, or `null` while the record is pending. A viewer that reads it
+/// names its relay or direct word from it; `rc:video-info`'s `transport`
+/// stays the pumps' constrained flag, which the clamps follow. Per peer, so
+/// each follower hears its own session's carrier, never its owner's.
+fn carrier_payload(carrier: Option<crate::session_carrier::SessionCarrier>) -> String {
+    match carrier {
+        Some(c) => format!(r#"{{"t":"rc:carrier","carrier":"{}"}}"#, c.as_str()),
+        None => r#"{"t":"rc:carrier","carrier":null}"#.to_owned(),
+    }
+}
+
+/// FR-148 AC33 — one `rc:carrier` on the session's control channel. The
+/// slot's order lock is held across the read and the write
+/// ([`crate::session_carrier::CarrierRecord::tell`]), so whichever of the
+/// three sends writes last read the newest value: the one at the channel's
+/// open, the one after the record, and the one after each change. None of
+/// them is on a pump's path.
+async fn send_carrier(carrier: &crate::session_carrier::CarrierRecord, dc: &RTCDataChannel) {
+    carrier
+        .tell(|code| async move {
+            if let Err(e) = dc.send_text(carrier_payload(code)).await {
+                debug!(error = %e, "rc:carrier: send failed");
+            }
+        })
+        .await;
 }
 
 /// FR-80 — `rc:media-unavailable`: this session will produce no pixels, and
@@ -11005,6 +11072,10 @@ fn attach_control_handler(
     // FR-135 §7.1 — `stats` is on this session's new path: keep the viewer's
     // media numbers from `rc:decodestat` (`note_viewer_decodestat`).
     stats_new: bool,
+    // FR-148 AC33 — the session's carrier, which keeps `rc:decodestat`'s
+    // `relay` under every `video_deadline` value and reconciles the record
+    // with it; a change goes back on this channel as `rc:carrier`.
+    carrier: Arc<crate::session_carrier::CarrierRecord>,
 ) {
     // A handle the on_message closure sends replies through (e.g.
     // rc:logs-fetch.reply) over the same DC. #1740 — WEAK: the closure is
@@ -11047,6 +11118,7 @@ fn attach_control_handler(
         let priority = priority.clone();
         let dc_for_reply = dc_for_reply.clone();
         let stats_now = stats_now.clone();
+        let carrier = carrier.clone();
         Box::pin(async move {
             // Trust-but-verify: a malformed message must never crash
             // the data-channel callback (it'd kill the channel for
@@ -11403,6 +11475,20 @@ fn attach_control_handler(
                     // FR-148 P4b-3b (D58) — `relay`: what carries the viewer's
                     // own relay. The newest overwrites, an absent key clears.
                     viewer_relay.note(&val);
+                    // FR-148 AC33 — and the carrier's own copy of it, kept under
+                    // every `video_deadline` value (the lane's keeps nothing
+                    // under `off`). A change of the session's carrier writes the
+                    // reconciled line; then one `rc:session.stats` (FR-102 P9d's
+                    // road), and `rc:carrier` back on this channel.
+                    if carrier.note(
+                        session_id,
+                        crate::media_deadline::ViewerRelay::of_decodestat(&val),
+                    ) {
+                        let _ = stats_now.try_send(session_id);
+                        if let Some(dc) = dc_for_reply.upgrade() {
+                            send_carrier(&carrier, &dc).await;
+                        }
+                    }
                 }
                 "rc:display-match" => {
                     // rc.191 — viewer asked the host to switch its display to
@@ -11610,13 +11696,15 @@ fn attach_control_handler(
     }));
 }
 
-/// `cursor` data-channel handler. Spawns a pumper task that polls
-/// the OS cursor at 30 Hz and sends `cursor:pos` / `cursor:shape` /
-/// `cursor:hide` JSON messages over the DC. Exits when the DC closes
-/// (the `send_text` call returns an error). The tracker caches shape
-/// bitmaps by HCURSOR handle so repeated polls at the same shape only
-/// send position updates — on a static cursor the bitmap pays for
-/// itself once per shape change (arrow → I-beam → hand → etc.).
+/// `cursor` data-channel handler. Spawns a pumper task that polls the
+/// pointer every [`crate::capture::cursor::DEFAULT_POLL`] (unless
+/// `ROOMLERD_CURSOR_POLL_MS` says otherwise) and sends what changed (#4679):
+/// `cursor:shape` when the pointer changes to another image, `cursor:pos`
+/// when the viewer's copy would change and once a second while it stays the
+/// same, and one `cursor:hide` when the pointer goes
+/// ([`crate::capture::cursor::PosGate`]). It ends with the session, when the
+/// channel closes, or when a `cursor:pos` send fails, and then logs one INFO
+/// line with what it sent.
 fn attach_cursor_handler(
     dc: Arc<RTCDataChannel>,
     session_id: bson::oid::ObjectId,
@@ -11635,13 +11723,14 @@ fn attach_cursor_handler(
 ) -> JoinHandle<()> {
     // #4207: the `cursor:shape` message, its bitmap scaled to fit one
     // data-channel message, is built in `capture::cursor::shape_message`.
+    use crate::capture::cursor::PosSend;
 
     tokio::spawn(async move {
         // Wait for the DC to be open before starting the pump — a
         // just-constructed RTCDataChannel hasn't completed the SCTP
         // handshake yet.
         let mut tracker = crate::capture::cursor::CursorTracker::new();
-        // rc.38 — bumped 33 ms (30 Hz) → 8 ms (120 Hz) after the field-test host
+        // rc.38 — bumped 33 ms (30 Hz) → 8 ms (125 Hz) after the field-test host
         // field test 2026-05-17 surfaced sluggish cursor tracking even
         // when the controller's local pointermove was timely.
         // Operator perceives "where the cursor is" via:
@@ -11651,11 +11740,11 @@ fn attach_cursor_handler(
         //       polled position (this poller's cadence).
         // The browser hides (a) once (b) reports a shape, so the
         // poller's cadence dominates "feels-responsive" once the
-        // first cursor shape arrives. 120 Hz matches RustDesk and is
-        // cheap: each tick is one GetCursorInfo + JSON encode + DC
-        // send_text, well under 1 ms even on weak hosts. Idle frames
-        // dedupe via the tracker's per-shape cache so we don't burn
-        // DC bandwidth on a static cursor.
+        // first cursor shape arrives. 125 Hz, about RustDesk's 120 Hz, is
+        // cheap: each tick is one GetCursorInfo, well under 1 ms even on
+        // weak hosts. A tick sends only what changed (the tracker sends a
+        // bitmap when the image changes, `PosGate` the position, #4679),
+        // so a still pointer costs one `cursor:pos` a second.
         // FR-98 C4 — the period is a knob for the field A/B
         // (`ROOMLERD_CURSOR_POLL_MS`), read once per session; 8 ms unless set.
         let poll = crate::capture::cursor::poll_interval(node_env("CURSOR_POLL_MS").as_deref());
@@ -11667,12 +11756,17 @@ fn attach_cursor_handler(
         }
         let mut ticker = tokio::time::interval(poll);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Emit cursor:hide once when the cursor disappears so the
-        // browser can clear its overlay; don't keep re-emitting.
-        let mut last_hidden = false;
-        loop {
+        // #4679 — what the viewer's copy of the pointer is, and so what a
+        // poll sends: a change, the same `cursor:pos` a second on, or one
+        // `cursor:hide` when the pointer goes.
+        let mut gate = crate::capture::cursor::PosGate::default();
+        // What the channel carried, for the INFO line when the pump ends.
+        let started = std::time::Instant::now();
+        let (mut polls, mut pos_sent, mut pos_restated) = (0u64, 0u64, 0u64);
+        let (mut shapes_sent, mut shape_send_failed, mut hides_sent) = (0u64, 0u64, 0u64);
+        let why = loop {
             tokio::select! {
-                _ = session_end.cancelled() => return,
+                _ = session_end.cancelled() => break "session_end",
                 _ = ticker.tick() => {}
             }
             // ⚠️ `Closing` too, not only `Closed`: a channel the device
@@ -11683,7 +11777,7 @@ fn attach_cursor_handler(
             // session, for the life of the daemon.
             let state = dc.ready_state();
             if channel_gone(state) {
-                return;
+                break "channel_gone";
             }
             // Attached before the channel opens (`on_data_channel` fires
             // first): a send now would fail and end the poller for good, so
@@ -11691,9 +11785,9 @@ fn attach_cursor_handler(
             if state == webrtc::data_channel::data_channel_state::RTCDataChannelState::Connecting {
                 continue;
             }
-            match tracker.poll() {
+            polls += 1;
+            let pointer = match tracker.poll() {
                 Some(tick) => {
-                    last_hidden = false;
                     if let Some(shape) = &tick.shape {
                         // #4207: `shape_message` scales a bitmap down until the
                         // message fits what a peer takes in one message
@@ -11705,6 +11799,7 @@ fn attach_cursor_handler(
                         let s = crate::capture::cursor::shape_message(tick.shape_id, shape);
                         let bytes = s.len();
                         if let Err(e) = dc.send_text(s).await {
+                            shape_send_failed += 1;
                             warn!(
                                 %session_id,
                                 shape_id = tick.shape_id,
@@ -11714,43 +11809,63 @@ fn attach_cursor_handler(
                                 error = %e,
                                 "cursor:shape send failed; the viewer keeps its previous pointer"
                             );
+                        } else {
+                            shapes_sent += 1;
                         }
                     }
-                    // Express the native-pixel cursor position in the
-                    // encoded frame's pixel space so the browser overlay
-                    // (which divides by the decoded `mediaIntrinsicW/H`)
-                    // lands correctly when the controller downscales.
-                    // No-op (scale 1.0) at native resolution. The shape
-                    // hotspot is bitmap-local and stays unscaled — the
-                    // browser subtracts it after this multiply.
-                    let (sx, sy) = cursor_scale_from_dims(
-                        capture_native_dims.load(std::sync::atomic::Ordering::Relaxed),
-                        encoded_dims.load(std::sync::atomic::Ordering::Relaxed),
-                    );
-                    let msg = serde_json::json!({
-                        "t": "cursor:pos",
-                        "id": tick.shape_id,
-                        "x": (tick.x as f32 * sx).round() as i32,
-                        "y": (tick.y as f32 * sy).round() as i32,
-                    });
-                    if let Ok(s) = serde_json::to_string(&msg)
-                        && dc.send_text(s).await.is_err()
-                    {
+                    Some((tick.shape_id, tick.x, tick.y))
+                }
+                None => None,
+            };
+            // Express the native-pixel cursor position in the
+            // encoded frame's pixel space so the browser overlay
+            // (which divides by the decoded `mediaIntrinsicW/H`)
+            // lands correctly when the controller downscales.
+            // No-op (scale 1.0) at native resolution. The shape
+            // hotspot is bitmap-local and stays unscaled — the
+            // browser subtracts it after this multiply. The gate
+            // compares the scaled place, as it is sent (#4679).
+            let scale = cursor_scale_from_dims(
+                capture_native_dims.load(std::sync::atomic::Ordering::Relaxed),
+                encoded_dims.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            match gate.poll(pointer, scale, std::time::Instant::now()) {
+                Some(PosSend::Changed(s)) => {
+                    if dc.send_text(s).await.is_err() {
                         debug!(%session_id, "cursor DC closed — stopping pump");
-                        return;
+                        break "pos_send_failed";
                     }
+                    pos_sent += 1;
                 }
-                None => {
-                    if !last_hidden {
-                        last_hidden = true;
-                        let msg = serde_json::json!({ "t": "cursor:hide" });
-                        if let Ok(s) = serde_json::to_string(&msg) {
-                            let _ = dc.send_text(s).await;
-                        }
+                Some(PosSend::Restated(s)) => {
+                    if dc.send_text(s).await.is_err() {
+                        debug!(%session_id, "cursor DC closed — stopping pump");
+                        break "pos_send_failed";
                     }
+                    pos_restated += 1;
                 }
+                // Once when the pointer goes, the send's result ignored as
+                // before: a closed channel ends the pump at its state check.
+                Some(PosSend::Hide(s)) => {
+                    let _ = dc.send_text(s).await;
+                    hides_sent += 1;
+                }
+                None => {}
             }
-        }
+        };
+        // #4679 — one line a session: the device's side of the channel's rate.
+        info!(
+            %session_id,
+            ran_ms = started.elapsed().as_millis() as u64,
+            polls,
+            pos_sent,
+            pos_restated,
+            shapes_sent,
+            shape_send_failed,
+            hides_sent,
+            why,
+            "cursor poller: ended (#4679)"
+        );
     })
 }
 
@@ -15997,6 +16112,66 @@ mod tests {
         assert_eq!(arm_of(None), format!("{head}}}"));
     }
 
+    /// FR-148 AC33 — lock the `rc:carrier` wire shape, which the viewer's
+    /// `parseControlInbound` reads: one key beside `t`, a carrier code in its
+    /// wire and storage spelling, or `null` while the record is pending.
+    #[test]
+    fn the_carrier_message_shape() {
+        use crate::session_carrier::SessionCarrier;
+        assert_eq!(
+            super::carrier_payload(None),
+            r#"{"t":"rc:carrier","carrier":null}"#
+        );
+        assert_eq!(
+            super::carrier_payload(Some(SessionCarrier::TurnLocal)),
+            r#"{"t":"rc:carrier","carrier":"turn_local"}"#
+        );
+        for c in SessionCarrier::ALL {
+            let payload = super::carrier_payload(Some(c));
+            let v: serde_json::Value = serde_json::from_str(&payload).expect("valid JSON");
+            assert_eq!(v["t"], "rc:carrier", "{payload}");
+            assert_eq!(v["carrier"], c.as_str(), "{payload}");
+            assert_eq!(v.as_object().map(|o| o.len()), Some(2), "{payload}");
+        }
+    }
+
+    /// FR-148 AC33 — the carrier keeps the viewer's report under every
+    /// `video_deadline` value. A lane slot no pump has told to keep (as
+    /// under `off`) keeps nothing, while the carrier's own copy, fed beside
+    /// it as the `rc:decodestat` arm feeds both, reconciles the record.
+    #[test]
+    fn the_carrier_keeps_the_report_under_off() {
+        use crate::media_deadline::{ViewerRelay, ViewerRelayReport};
+        use crate::session_carrier::{
+            CandidateKind, CarrierRecord, PairView, RemoteRelay, SessionCarrier,
+        };
+        let lane = ViewerRelayReport::default();
+        let carrier = CarrierRecord::default();
+        let pair = PairView {
+            local_kind: CandidateKind::Host,
+            remote_kind: CandidateKind::Prflx,
+            local_addr: "192.168.1.9".into(),
+            remote_addr: "203.0.113.7".into(),
+            remote_relay: RemoteRelay::NotShown,
+        };
+        carrier.record(
+            SessionCarrier::Direct,
+            Some(&pair),
+            false,
+            std::time::Instant::now(),
+        );
+        let val = serde_json::json!({ "t": "rc:decodestat", "fps": 30, "relay": "udp" });
+        lane.note(&val);
+        let changed = carrier.note(bson::oid::ObjectId::new(), ViewerRelay::of_decodestat(&val));
+        assert_eq!(
+            lane.newest(),
+            None,
+            "a lane told to keep nothing keeps nothing"
+        );
+        assert!(changed, "the carrier kept the report and reconciled");
+        assert_eq!(carrier.get(), Some(SessionCarrier::Turn));
+    }
+
     /// FR-119 P1 — the frame-rate answer rides `rc:video-info` as trailing
     /// optional keys, only when `fps-high` is on: with it off the pump passes
     /// `None`, so every payload above stays byte-identical.
@@ -16791,7 +16966,7 @@ mod session_end_tests {
     /// Where the tracker reports no pointer, the poller sends nothing after
     /// its one `cursor:hide`, so no failed send ends it: only the state or
     /// the session can. Red with the check reading only `Closed`: the
-    /// channel sits at `Closing` and the poller runs on at 120 Hz. (It waits
+    /// channel sits at `Closing` and the poller runs on at 125 Hz. (It waits
     /// through `Connecting` without sending, so this holds where the tracker
     /// does report a pointer too; red on Windows `mf-encoder` without that
     /// wait: its first send ends the poller before anything is closed.)

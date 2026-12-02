@@ -881,6 +881,9 @@ struct RelayState {
     floors: Arc<Floors>,
     conns: Conns,
     next_conn: Arc<AtomicU64>,
+    /// #4600 — the period of the keepalive Ping on each `/derp` socket:
+    /// `DERP_KEEPALIVE` from [`RelayState::new`], another only in a test.
+    ping_every: Duration,
 }
 
 impl RelayState {
@@ -904,6 +907,7 @@ impl RelayState {
             floors: Arc::new(Floors::open(floors_file)),
             conns: Arc::new(DashMap::new()),
             next_conn: Arc::new(AtomicU64::new(0)),
+            ping_every: DERP_KEEPALIVE,
         }
     }
 }
@@ -1273,6 +1277,28 @@ fn refused_ticket(presented: bool) -> Response {
     resp
 }
 
+/// #4600 — the period of the relay's keepalive Ping on each `/derp` socket,
+/// sent from the socket's write task, the first one period in: 30 s, as the
+/// central relay's (`DERP_KEEPALIVE`, `crates/modules/network/src/derp.rs`).
+const DERP_KEEPALIVE: Duration = Duration::from_secs(30);
+/// #4600 — how many keepalive periods with no frame from the node end its
+/// socket, as a lost link: 90 s, as on the central relay. Every daemon that
+/// dials a regional relay (since agent-v0.3.0-rc.302) pings every 25 s on its
+/// own and answers each Ping while it reads, so a healthy idle node delivers
+/// a frame several times in each deadline, and a late or a lost one never
+/// ends it.
+const DERP_SILENT_PERIODS: u32 = 3;
+
+impl RelayState {
+    /// #4600 — the keepalive period and the receive deadline a `/derp`
+    /// socket runs: [`DERP_KEEPALIVE`] and [`DERP_SILENT_PERIODS`] of it, or
+    /// a test's period. The relay's configuration is its environment, and no
+    /// variable sets this.
+    fn keepalive(&self) -> (Duration, Duration) {
+        (self.ping_every, self.ping_every * DERP_SILENT_PERIODS)
+    }
+}
+
 /// Drive one connection: validate the registration frame against the ticket's
 /// pubkey, register, pump frames until close. Mirrors the central relay's
 /// loop (identity-gated deregistration; re-registration by [`admit`], which
@@ -1286,10 +1312,34 @@ async fn handle_socket(
     generation: Option<u32>,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
+    // #4600 — the socket's receive deadline, armed at its upgrade. The
+    // registration frame is awaited under it, and the read loop ends a node
+    // that has delivered no frame for `rx_deadline`.
+    let (ping_every, rx_deadline) = state.keepalive();
+    let silence = tokio::time::sleep(rx_deadline);
+    tokio::pin!(silence);
 
     // First frame MUST be the 32-byte registration pubkey and MUST equal the
     // ticket's `pk` — a node can only register the key its ticket names.
-    let self_pubkey: DerpPubKey = match ws_rx.next().await {
+    // #4600 — a frame that has arrived comes first, however late the wait
+    // reads it; the deadline last. A socket with no frame by then is a lost
+    // link, dropped with nothing written to it.
+    let first = tokio::select! {
+        biased;
+        first = ws_rx.next() => first,
+        () = silence.as_mut() => {
+            info!(
+                %network, silent_s = rx_deadline.as_secs(),
+                "derp-relay: no registration frame within the receive deadline; ending the socket as a lost link"
+            );
+            return;
+        }
+    };
+    // The registration frame is a frame: the deadline runs from it.
+    silence
+        .as_mut()
+        .reset(tokio::time::Instant::now() + rx_deadline);
+    let self_pubkey: DerpPubKey = match first {
         Some(Ok(Message::Binary(b))) if b.len() == 32 => {
             let mut k = [0u8; 32];
             k.copy_from_slice(&b[..]);
@@ -1330,9 +1380,24 @@ async fn handle_socket(
     }
     info!(%network, "derp-relay: node registered");
 
+    // #4600 — the write task also pings the node every `ping_every`, the first
+    // one period in, so a node that reads answers with a Pong: a frame. A
+    // write that fails ends the task, and with it the read loop. This task
+    // owns the sink, so a write stuck on a node that stopped reading holds
+    // it alone, and the read loop's deadline never waits on it.
     let mut write = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
-            if ws_tx.send(Message::Binary(frame.into())).await.is_err() {
+        let mut ping =
+            tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let message = tokio::select! {
+                frame = out_rx.recv() => match frame {
+                    Some(frame) => Message::Binary(frame.into()),
+                    None => break,
+                },
+                _ = ping.tick() => Message::Ping(Vec::new().into()),
+            };
+            if ws_tx.send(message).await.is_err() {
                 break;
             }
         }
@@ -1341,25 +1406,47 @@ async fn handle_socket(
 
     loop {
         tokio::select! {
-            msg = ws_rx.next() => match msg {
-                Some(Ok(Message::Binary(frame))) => {
-                    forward_frame(
-                        &state.registry,
-                        &state.network_bytes,
-                        &state.allowance,
-                        &state.drops,
-                        &network,
-                        &self_pubkey,
-                        &frame[..],
-                    );
-                }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                Some(Ok(_)) => {} // text/ping/pong — axum auto-pongs
-            },
+            // #4600 — the ends first, each heard at once: the write task's,
+            // then a floor's. Then the frames; the receive deadline last, as
+            // a frame that has arrived proves the node however late the loop
+            // reads it.
+            biased;
             _ = &mut write => break,
             // FR-155 P1e — a floor above this connection's generation arrived.
             _ = end.notified() => {
                 info!(%network, "derp-relay: a registration below its key's generation floor ends");
+                break;
+            }
+            msg = ws_rx.next() => {
+                // #4600 — every frame resets the deadline before it is
+                // matched: data, the node's own Ping, its Pong to the
+                // relay's, text, a Close.
+                silence
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + rx_deadline);
+                match msg {
+                    Some(Ok(Message::Binary(frame))) => {
+                        forward_frame(
+                            &state.registry,
+                            &state.network_bytes,
+                            &state.allowance,
+                            &state.drops,
+                            &network,
+                            &self_pubkey,
+                            &frame[..],
+                        );
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {} // text/ping/pong — axum auto-pongs
+                }
+            }
+            // #4600 — no frame within the deadline: a lost link. The teardown
+            // below lets its registration go, as after a read that failed.
+            () = silence.as_mut() => {
+                info!(
+                    %network, silent_s = rx_deadline.as_secs(),
+                    "derp-relay: the node delivered no frame within its receive deadline; ending its socket as a lost link"
+                );
                 break;
             }
         }
@@ -1375,9 +1462,9 @@ async fn handle_socket(
     info!(%network, "derp-relay: node disconnected");
 }
 
-/// FR-148 D52 — one drop line per network and destination per this long, as
-/// the central relay paces its own (`DROP_LOG_INTERVAL` in
-/// `modules/network/src/derp.rs`).
+/// FR-148 D52 — one drop line per network and destination per this long. The
+/// central relay keeps this rule and these constants in its own copy (#4805,
+/// `crates/modules/network/src/derp/drop_lines.rs`).
 const DROP_LOG_EVERY: Duration = Duration::from_secs(30);
 /// FR-148 D52 — the most (network, destination) pairs one cause's line book
 /// holds (a race can add one more per thread in flight). Past it the counts
@@ -3127,5 +3214,575 @@ mod tests {
             "and admits a ticket at the floor"
         );
         let _ = std::fs::remove_file(&file);
+    }
+
+    // ── #4600 — a socket that goes silent is ended ──────────────────────
+
+    /// The period the cells below run the relay's keepalive at, in place of
+    /// its 30 s ([`RelayState::ping_every`]).
+    const PING_EVERY: Duration = Duration::from_secs(1);
+    /// [`DERP_SILENT_PERIODS`] periods with no frame from the node end its
+    /// socket.
+    const DEADLINE: Duration =
+        Duration::from_secs(PING_EVERY.as_secs() * DERP_SILENT_PERIODS as u64);
+    /// What a loaded runner may add to a deadline before a cell reads the
+    /// end: the timer's wake, the teardown, and the look that finds it. No
+    /// cell's verdict rests on two timers closer than a second.
+    const SLACK: Duration = Duration::from_secs(2);
+
+    /// A relay for region `us-east` whose sockets run the keepalive at
+    /// [`PING_EVERY`], so the receive deadline at [`DEADLINE`], set in this
+    /// process as only a test sets it; and its state, to read its registry
+    /// and its list of connections.
+    async fn serve_keepalive(key: DecodingKey) -> (std::net::SocketAddr, RelayState) {
+        let mut state = RelayState::new(key, "us-east".into(), None, NetworkScope::new(None), None);
+        state.ping_every = PING_EVERY;
+        let app = router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (addr, state)
+    }
+
+    /// Whether the relay holds a registration of `key` in `net1`.
+    fn registered(state: &RelayState, key: DerpPubKey) -> bool {
+        state.registry.contains_key(&("net1".to_string(), key))
+    }
+
+    /// How many live connections of `key` in `net1` the relay lists: FR-155
+    /// P1e's list, which holds every admitted socket until it ends.
+    fn connections(state: &RelayState, key: DerpPubKey) -> usize {
+        let key = ("net1".to_string(), key);
+        state.conns.iter().filter(|c| c.value().key == key).count()
+    }
+
+    /// Whether `holds` is true by `by`, looked at every 50 ms. The clock is
+    /// read before each look, so a look that finds it false was made at the
+    /// time read or later.
+    async fn holds_by(by: tokio::time::Instant, mut holds: impl FnMut() -> bool) -> bool {
+        loop {
+            let now = tokio::time::Instant::now();
+            if holds() {
+                return true;
+            }
+            if now >= by {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// What a node's reading came to.
+    struct Reading {
+        ws: Ws,
+        /// The relay's Pings it read. tungstenite answers each one on the
+        /// read after.
+        pings: usize,
+        /// The socket ended while the node read it.
+        ended: bool,
+    }
+
+    /// Read `ws` as a daemon reads its `/derp` socket, so that each of the
+    /// relay's Pings is answered, until `stop` fires or the socket ends; then
+    /// hand it back, read no more. The node sends nothing of its own.
+    async fn read_until(mut ws: Ws, mut stop: tokio::sync::oneshot::Receiver<()>) -> Reading {
+        let mut pings = 0;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => return Reading { ws, pings, ended: false },
+                frame = ws.next() => match frame {
+                    Some(Ok(WsMsg::Ping(_))) => pings += 1,
+                    Some(Ok(WsMsg::Close(_))) | Some(Err(_)) | None => {
+                        return Reading { ws, pings, ended: true };
+                    }
+                    Some(Ok(_)) => {}
+                },
+            }
+        }
+    }
+
+    /// Send `message` every `every`, the first at once, and read nothing,
+    /// until `stop` fires; then hand the socket back. `false` once one could
+    /// not be written.
+    async fn send_every(
+        mut ws: Ws,
+        message: WsMsg,
+        every: Duration,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+    ) -> (Ws, bool) {
+        let mut tick = tokio::time::interval(every);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => return (ws, true),
+                _ = tick.tick() => {
+                    if ws.send(message.clone()).await.is_err() {
+                        return (ws, false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A node's socket, read by a task that answers the relay's Pings.
+    struct Node {
+        stop: tokio::sync::oneshot::Sender<()>,
+        reader: tokio::task::JoinHandle<Reading>,
+    }
+
+    impl Node {
+        /// Read `ws` from now on.
+        fn reading(ws: Ws) -> Self {
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            Self {
+                stop,
+                reader: tokio::spawn(read_until(ws, stopped)),
+            }
+        }
+
+        /// Upgrade a socket with `ticket`, send its registration frame for
+        /// `key`, and read it from then on.
+        async fn register(addr: std::net::SocketAddr, ticket: &str, key: DerpPubKey) -> Self {
+            Self::reading(connect(addr, ticket, key).await)
+        }
+
+        /// The node stops reading, so it answers nothing, and sends nothing,
+        /// without closing: as a laptop that slept or a NAT that dropped its
+        /// mapping leaves its socket. The socket comes back, read until now.
+        async fn stop_reading(self) -> Reading {
+            let _ = self.stop.send(());
+            self.reader.await.unwrap()
+        }
+    }
+
+    /// #4600 — a deployment pings every 30 s and ends a socket silent for
+    /// 90 s: three periods. `main` builds its state with `RelayState::new`,
+    /// and only a test sets another period; the deadline stays three of its
+    /// periods.
+    #[test]
+    fn a_deployment_pings_every_30_s_and_ends_a_socket_silent_for_90_s() {
+        let (_, key) = test_signer();
+        let mut state = RelayState::new(key, "us-east".into(), None, NetworkScope::new(None), None);
+        assert_eq!(
+            state.keepalive(),
+            (Duration::from_secs(30), Duration::from_secs(90))
+        );
+        state.ping_every = Duration::from_millis(400);
+        assert_eq!(
+            state.keepalive(),
+            (Duration::from_millis(400), Duration::from_millis(1200))
+        );
+    }
+
+    /// #4600 — a node that stops reading and sends nothing, without closing.
+    /// While it read, it answered the relay's Pings and stayed past a
+    /// deadline. Once it is silent, a peer's frames to it fill its queue, so
+    /// the relay's write to it is stuck; its socket is ended within the
+    /// deadline all the same, as a lost link. Its registration leaves the
+    /// registry and its connection the list, the peer's next frames to its
+    /// key are dropped as frames for a key with no registration, the peer's
+    /// own registration stays, and the silent node's socket is closed.
+    #[tokio::test]
+    async fn a_node_gone_silent_is_ended_within_the_deadline_though_the_write_to_it_is_stuck() {
+        let (signer, key) = test_signer();
+        let (addr, state) = serve_keepalive(key).await;
+        let (quiet, peer) = (pk(0xC1), pk(0xC2));
+        let node = Node::register(addr, &mint(&signer, "net1", quiet), quiet).await;
+        assert!(
+            holds_by(tokio::time::Instant::now() + SLACK, || registered(
+                &state, quiet
+            ))
+            .await,
+            "the node's registration never landed"
+        );
+        // While it reads, it answers the relay's Pings: past a deadline from
+        // its registration, it is registered still.
+        tokio::time::sleep(DEADLINE + PING_EVERY).await;
+        assert!(
+            registered(&state, quiet),
+            "the relay ended a node that answered its Pings"
+        );
+        let read = node.stop_reading().await;
+        let silent_at = tokio::time::Instant::now();
+        assert!(!read.ended, "the socket ended while the node still read it");
+        let mut quiet_ws = read.ws;
+
+        // A peer sends to the silent node until the node's queue refuses a
+        // frame: from then on the relay's write to it is stuck, as the node
+        // reads nothing.
+        let mut sender = connect(addr, &mint(&signer, "net1", peer), peer).await;
+        assert!(
+            holds_by(tokio::time::Instant::now() + SLACK, || registered(
+                &state, peer
+            ))
+            .await,
+            "the peer's registration never landed"
+        );
+        let mut frame = quiet.to_vec();
+        frame.resize(DERP_MAX_FRAME, 0x5A);
+        let refused = || state.drops.full_total.load(Ordering::Relaxed);
+        let mut sent = 0;
+        while refused() == 0 && sent < 16_384 {
+            sender
+                .send(WsMsg::Binary(frame.clone().into()))
+                .await
+                .unwrap();
+            sent += 1;
+        }
+        assert!(
+            holds_by(tokio::time::Instant::now() + SLACK, || refused() > 0).await,
+            "the node's queue never filled ({sent} frames sent): its write was never stuck"
+        );
+        assert!(
+            registered(&state, quiet),
+            "the node was ended {:?} after it went silent, before its write was stuck",
+            silent_at.elapsed()
+        );
+        // The peer goes on sending to the node's key, every 250 ms, which
+        // keeps the peer's own socket live too.
+        let (stop_sending, stopped) = tokio::sync::oneshot::channel();
+        let sending = tokio::spawn(send_every(
+            sender,
+            WsMsg::Binary(frame.into()),
+            Duration::from_millis(250),
+            stopped,
+        ));
+
+        let ended = holds_by(silent_at + DEADLINE + SLACK, || !registered(&state, quiet)).await;
+        assert!(
+            ended,
+            "the node was registered still {:?} after it went silent, its write stuck",
+            DEADLINE + SLACK
+        );
+        assert_eq!(
+            connections(&state, quiet),
+            0,
+            "its connection stayed in the list"
+        );
+        let missed = || state.drops.miss_total.load(Ordering::Relaxed);
+        assert!(
+            holds_by(tokio::time::Instant::now() + SLACK, || missed() > 0).await,
+            "a frame to its key was not dropped as one for a key with no registration"
+        );
+        assert!(
+            closes(&mut quiet_ws, Duration::from_secs(10)).await,
+            "the relay let the registration go and left the socket open"
+        );
+        let _ = stop_sending.send(());
+        let (_, wrote) = sending.await.unwrap();
+        assert!(wrote, "the relay ended the peer, which sent all along");
+        assert!(
+            registered(&state, peer),
+            "the peer's registration went with the silent node's"
+        );
+    }
+
+    /// #4600 — a healthy node is never ended by the deadline, though it sends
+    /// no data: one that reads, so it answers the relay's Pings, and one that
+    /// reads nothing and sends a Ping of its own each period, as a daemon's
+    /// keepalive does. Both stay registered and listed past three deadlines,
+    /// the one that reads was pinged all along, and each relays to the other
+    /// after.
+    #[tokio::test]
+    async fn a_node_that_answers_or_pings_stays_registered_and_relays_past_three_deadlines() {
+        let (signer, key) = test_signer();
+        let (addr, state) = serve_keepalive(key).await;
+        let (answers, pings) = (pk(0xD1), pk(0xD2));
+        let answering = Node::register(addr, &mint(&signer, "net1", answers), answers).await;
+        let ws = connect(addr, &mint(&signer, "net1", pings), pings).await;
+        let (stop_pinging, stopped) = tokio::sync::oneshot::channel();
+        let pinger = tokio::spawn(send_every(
+            ws,
+            WsMsg::Ping(Vec::new().into()),
+            PING_EVERY,
+            stopped,
+        ));
+        let nodes = [
+            (answers, "the node that answers"),
+            (pings, "the node that pings"),
+        ];
+        assert!(
+            holds_by(tokio::time::Instant::now() + SLACK, || nodes
+                .iter()
+                .all(|(key, _)| registered(&state, *key)))
+            .await,
+            "the registrations never landed"
+        );
+
+        let start = tokio::time::Instant::now();
+        while start.elapsed() < 3 * DEADLINE + PING_EVERY {
+            for (key, what) in nodes {
+                assert!(
+                    registered(&state, key) && connections(&state, key) == 1,
+                    "{what} lost its registration {:?} in",
+                    start.elapsed()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        let read = answering.stop_reading().await;
+        let _ = stop_pinging.send(());
+        let (mut pinging, wrote) = pinger.await.unwrap();
+        assert!(
+            !read.ended,
+            "the relay ended a node that answered its Pings"
+        );
+        assert!(wrote, "the relay ended a node that sent its own Pings");
+        assert!(
+            read.pings >= 3,
+            "the relay sent {} Pings in {:?}",
+            read.pings,
+            start.elapsed()
+        );
+        let mut answering = read.ws;
+        assert!(
+            relays(&mut answering, answers, &mut pinging, pings).await,
+            "a frame from the node that answers did not reach the node that pings"
+        );
+        assert!(
+            relays(&mut pinging, pings, &mut answering, answers).await,
+            "a frame from the node that pings did not reach the node that answers"
+        );
+    }
+
+    /// #4600 — each kind of frame resets the deadline on its own. Four nodes
+    /// that read nothing are each sent one kind every half deadline for three
+    /// deadlines: data, the node's own Ping, a Pong nobody asked for, and
+    /// text. All stay registered. Once the frames stop, each is ended a
+    /// deadline after its last, and not a second sooner, and its socket is
+    /// closed. A Close is a frame too, and the node's own end: sent right
+    /// after a frame, it ends its socket at once, two seconds ahead of a
+    /// deadline.
+    #[tokio::test]
+    async fn each_kind_of_frame_resets_the_deadline_and_a_close_ends_the_socket_at_once() {
+        let (signer, key) = test_signer();
+        let (addr, state) = serve_keepalive(key).await;
+        // Data to a key nobody registers: a frame from the node all the same.
+        let mut data = pk(0x99).to_vec();
+        data.extend_from_slice(&[7; 8]);
+        let kinds = [
+            ("data", WsMsg::Binary(data.into())),
+            ("the node's own Ping", WsMsg::Ping(Vec::new().into())),
+            ("a Pong nobody asked for", WsMsg::Pong(Vec::new().into())),
+            ("text", WsMsg::Text("{}".into())),
+        ];
+        let keys = [pk(0xA0), pk(0xA1), pk(0xA2), pk(0xA3)];
+        let closing = pk(0xAF);
+        let mut nodes = Vec::new();
+        for key in keys {
+            nodes.push(connect(addr, &mint(&signer, "net1", key), key).await);
+        }
+        let mut closer = connect(addr, &mint(&signer, "net1", closing), closing).await;
+        assert!(
+            holds_by(tokio::time::Instant::now() + SLACK, || keys
+                .iter()
+                .chain([&closing])
+                .all(|key| registered(&state, *key)))
+            .await,
+            "the registrations never landed"
+        );
+
+        let started = tokio::time::Instant::now();
+        let mut last = started;
+        while started.elapsed() < 3 * DEADLINE {
+            // Read before the frames go: each node's last frame is later still.
+            last = tokio::time::Instant::now();
+            for ((_, frame), ws) in kinds.iter().zip(nodes.iter_mut()) {
+                ws.send(frame.clone()).await.unwrap();
+            }
+            closer.send(WsMsg::Text("{}".into())).await.unwrap();
+            tokio::time::sleep(DEADLINE / 2).await;
+        }
+        for ((what, _), key) in kinds.iter().zip(keys) {
+            assert!(
+                registered(&state, key),
+                "a node sent {what} every half deadline was ended"
+            );
+        }
+        // A second short of the deadline from the last frames, every node is
+        // registered still.
+        tokio::time::sleep_until(last + DEADLINE - Duration::from_secs(1)).await;
+        for ((what, _), key) in kinds.iter().zip(keys) {
+            assert!(
+                registered(&state, key),
+                "{what}: the node was ended {:?} after its last frame, before its deadline",
+                last.elapsed()
+            );
+        }
+
+        // The closer sends a frame and then its Close: the frame would hold
+        // its socket a deadline more, and the Close ends it at once.
+        let closed_at = tokio::time::Instant::now();
+        closer.send(WsMsg::Text("{}".into())).await.unwrap();
+        closer.send(WsMsg::Close(None)).await.unwrap();
+        assert!(
+            holds_by(closed_at + Duration::from_secs(1), || !registered(
+                &state, closing
+            ))
+            .await,
+            "a Close did not end its socket at once"
+        );
+
+        for ((what, _), key) in kinds.iter().zip(keys) {
+            assert!(
+                holds_by(last + DEADLINE + SLACK, || !registered(&state, key)).await,
+                "{what}: the node was registered still {:?} after its last frame",
+                last.elapsed()
+            );
+            assert_eq!(connections(&state, key), 0, "{what}: its connection");
+        }
+        for ((what, _), ws) in kinds.iter().zip(nodes.iter_mut()) {
+            assert!(
+                closes(ws, SLACK).await,
+                "{what}: the registration went and the socket stayed open"
+            );
+        }
+    }
+
+    /// #4600 — the registration frame is awaited under the deadline armed at
+    /// the upgrade. A socket that never sends it is dropped within the
+    /// deadline, with nothing written to it, and nothing registered or listed
+    /// for it. One that sends it a second before that deadline is admitted,
+    /// and the frame resets the deadline: it is registered a second past the
+    /// deadline armed at its upgrade, and ended a deadline after its
+    /// registration.
+    #[tokio::test]
+    async fn a_socket_that_never_registers_is_dropped_and_a_late_registration_resets_the_deadline()
+    {
+        let (signer, key) = test_signer();
+        let (addr, state) = serve_keepalive(key).await;
+        let (mute, late) = (pk(0xB1), pk(0xB2));
+        let mut mute_ws = dial(addr, Some(&mint(&signer, "net1", mute)), None)
+            .await
+            .expect("the upgrade of the socket that never registers");
+        let mut late_ws = dial(addr, Some(&mint(&signer, "net1", late)), None)
+            .await
+            .expect("the upgrade of the socket that registers late");
+        let opened = tokio::time::Instant::now();
+
+        tokio::time::sleep_until(opened + DEADLINE - Duration::from_secs(1)).await;
+        late_ws
+            .send(WsMsg::Binary(late.to_vec().into()))
+            .await
+            .unwrap();
+        let registered_at = tokio::time::Instant::now();
+
+        let end = tokio::time::timeout_at(opened + DEADLINE + SLACK, mute_ws.next()).await;
+        let took = opened.elapsed();
+        let Ok(end) = end else {
+            panic!(
+                "the socket was open still {:?} after its upgrade",
+                DEADLINE + SLACK
+            );
+        };
+        assert!(
+            matches!(end, Some(Err(_)) | None),
+            "the relay wrote to a socket that never registered: {end:?}"
+        );
+        // The end was read at `took` or earlier: a second short of the
+        // deadline is a deadline that did not hold.
+        assert!(
+            took >= DEADLINE - Duration::from_secs(1),
+            "the socket was dropped {took:?} after its upgrade, before its deadline"
+        );
+        assert!(
+            !registered(&state, mute) && connections(&state, mute) == 0,
+            "the socket that never registered left a registration or a connection"
+        );
+
+        tokio::time::sleep_until(opened + DEADLINE + Duration::from_secs(1)).await;
+        assert!(
+            registered(&state, late),
+            "the late registration was ended by the deadline armed at its upgrade"
+        );
+        assert!(
+            holds_by(registered_at + DEADLINE + SLACK, || !registered(
+                &state, late
+            ))
+            .await,
+            "the late registration was registered still {:?} after it",
+            DEADLINE + SLACK
+        );
+        assert_eq!(connections(&state, late), 0);
+    }
+
+    /// #4600 — the end of a socket whose key a newer registration took
+    /// leaves that registration in place. A node registers its key on one
+    /// socket, then again on a second, as a reconnect does (last writer
+    /// wins), and the first goes silent without closing: it is ended within
+    /// the deadline and its socket closed, and the second keeps the key's
+    /// registration and relays.
+    #[tokio::test]
+    async fn the_end_of_a_silent_socket_leaves_a_newer_registration_of_its_key_in_place() {
+        let (signer, key) = test_signer();
+        let (addr, state) = serve_keepalive(key).await;
+        let (node, peer) = (pk(0xE1), pk(0xE2));
+        let ticket = mint(&signer, "net1", node);
+        let older = Node::register(addr, &ticket, node).await;
+        let mut peer_ws = connect(addr, &mint(&signer, "net1", peer), peer).await;
+        assert!(
+            holds_by(tokio::time::Instant::now() + SLACK, || registered(
+                &state, node
+            ) && registered(
+                &state, peer
+            ))
+            .await,
+            "the registrations never landed"
+        );
+        let mut newer_ws = connect(addr, &ticket, node).await;
+        assert!(
+            holds_by(tokio::time::Instant::now() + SLACK, || connections(
+                &state, node
+            ) == 2)
+            .await,
+            "the newer socket was never listed beside the older"
+        );
+        assert!(
+            relays(&mut peer_ws, peer, &mut newer_ws, node).await,
+            "the newer socket did not take the key's registration"
+        );
+        let (peer_node, newer) = (Node::reading(peer_ws), Node::reading(newer_ws));
+
+        let read = older.stop_reading().await;
+        let silent_at = tokio::time::Instant::now();
+        assert!(
+            !read.ended,
+            "the older socket ended while the node still read it"
+        );
+        let mut older_ws = read.ws;
+        assert!(
+            holds_by(silent_at + DEADLINE + SLACK, || connections(&state, node)
+                == 1)
+            .await,
+            "the older socket was open still {:?} after it went silent",
+            DEADLINE + SLACK
+        );
+        assert!(
+            closes(&mut older_ws, SLACK).await,
+            "the older socket's connection is gone and its socket open"
+        );
+        assert!(
+            registered(&state, node),
+            "the older socket's end took the newer registration"
+        );
+
+        let (peer_read, newer_read) = (peer_node.stop_reading().await, newer.stop_reading().await);
+        assert!(
+            !peer_read.ended && !newer_read.ended,
+            "the relay ended a socket that read all along"
+        );
+        let (mut peer_ws, mut newer_ws) = (peer_read.ws, newer_read.ws);
+        assert!(
+            relays(&mut peer_ws, peer, &mut newer_ws, node).await,
+            "a frame to the key did not reach the newer socket after the older one's end"
+        );
+        assert!(
+            relays(&mut newer_ws, node, &mut peer_ws, peer).await,
+            "a frame from the newer socket did not reach the peer after the older one's end"
+        );
     }
 }

@@ -699,7 +699,7 @@ fn ladder_after_drop(backoff: Duration, started_outage: bool, lasted: Duration) 
 /// FR-22 P6 — the soonest a path wake brings the next dial, counted from the
 /// start of the attempt that failed: beside sockets that keep opening and
 /// closing, this loop dials through the wake at most once every 10 s. The
-/// limit is the loop's own. The relay redials 1 s after a session it opened.
+/// limit is the loop's own. The relay redials 1 s only after a session that lived 10 s.
 const PATH_WAKE_SPACING: Duration = Duration::from_secs(10);
 
 /// FR-22 P6 — the wait before the next dial once a socket of this daemon has
@@ -2859,7 +2859,7 @@ async fn connect_once(
                     // Terminal: a daemon shutdown must tear peers down, never
                     // stash them (the process is going away).
                     close_all_tunnel_quic_peers(tunnel_quic_peers).await;
-                    let _ = send_frame(&mut ws, Message::Close(None)).await;
+                    close_control_socket(&mut ws).await;
                     return Ok(());
                 }
             }
@@ -2899,7 +2899,7 @@ async fn connect_once(
                     ConnExit::Sleep,
                 )
                 .await;
-                let _ = send_frame(&mut ws, Message::Close(None)).await;
+                close_control_socket(&mut ws).await;
                 return Ok(());
             }
             due = keepalive.tick() => {
@@ -3445,7 +3445,7 @@ async fn connect_once(
                         ConnExit::Rekey,
                     )
                     .await;
-                    let _ = send_frame(&mut ws, Message::Close(None)).await;
+                    close_control_socket(&mut ws).await;
                     return Err(ConnectError::Rekey);
                 }
                 rekey_poll
@@ -3642,8 +3642,9 @@ async fn connect_once(
             Some(sid) = carrier_ready_rx.recv() => {
                 let _stage = watchdog::enter(ctx.pump, "carrier_ready");
                 // FR-102 P9d — the carrier observation for a LIVE session just
-                // landed (`session_carrier::observe` set the OnceLock and
-                // signalled). Send ONE `rc:session.stats` for it NOW, by the
+                // landed (`session_carrier::observe` recorded it and
+                // signalled; FR-148 AC33: or the viewer's report reconciled
+                // it). Send ONE `rc:session.stats` for it NOW, by the
                 // SAME road the 30 s tick uses: this loop's `peers` to find
                 // the peer, and the peer's OWN sender (the FR-43 seam) to
                 // carry the sample — this loop's `outbound_tx`, which the arm
@@ -6399,14 +6400,14 @@ async fn handle_server_msg(
             if !matches!(reason, AgentCloseReason::ReplacedByNewerConnection) {
                 setups.clear();
             }
-            return match reason {
-                AgentCloseReason::AgentDeleted | AgentCloseReason::PolicyRejected => {
-                    Err(ConnectError::FatalGoodbye { reason, message })
-                }
-                AgentCloseReason::ReplacedByNewerConnection => {
-                    Err(ConnectError::ReplacedByNewer { message })
-                }
-            };
+            // #4774 — then the socket ends with a close frame before the loop
+            // leaves, as at a shutdown or a sleep, within `WS_SEND_TIMEOUT`.
+            // The error says what comes next, whatever the close did: a
+            // removed or refused device stops (exit 7 on the primary), and a
+            // connection a newer one replaced backs off. Before, the loop left
+            // without one, and the pod read the socket's end as a failed read
+            // (`cause=error kind=eof`).
+            return Err(end_on_goodbye(ws, reason, message).await);
         }
 
         // Controller-oriented messages shouldn't reach us.
@@ -6897,17 +6898,27 @@ async fn handle_server_msg(
             );
         }
 
-        // S1a — operator-triggered forced self-update from the web UI.
-        // Hand the request to the updater loop's trigger channel; the
-        // actual check/download/install runs there (same gates as the
-        // periodic path: 5-min install-storm cooldown; the live-work gate
-        // is bypassed with a warn naming it: the operator asked NOW).
-        ServerMsg::UpdateNow { pin, .. } => {
+        // S1a — an operator's self-update from the web UI. Hand the request
+        // to the updater loop's trigger channel; the check/download/install
+        // runs there. FR-156 P2b: the push waits for live work until its
+        // deadline and waits out the install-storm cooldown; with the switch
+        // off it is dropped in the cooldown and skips the live-work gate (#3429).
+        ServerMsg::UpdateNow {
+            pin,
+            deadline_secs,
+            push_id,
+        } => {
+            // FR-156 P2b — the push as the updater keeps it: its deadline (900 s
+            // from a server older than P2a, Decision 12) and the id its report
+            // answers.
+            let push = crate::updater::Push::from_frame(pin, deadline_secs, push_id);
+            let pin = push.pin.clone();
             // Multi-org P1: the self-updater is machine-wide, so only the
             // PRIMARY enrollment may drive it — a secondary org's admin
             // must not force-update a binary shared with every other org.
             // The ignore is surfaced (log + LocalAPI OrgStatus counter)
-            // rather than silently swallowed.
+            // rather than silently swallowed. FR-156 P2b: its caps carry no
+            // report word, since only the primary's do (W19).
             if !ctx.is_primary {
                 let total = ctx
                     .updates_ignored
@@ -6922,8 +6933,14 @@ async fn handle_server_msg(
                 );
                 return Ok(());
             }
-            info!(?pin, "rc:agent.update — operator-triggered self-update");
-            if !crate::updater::request_update_now(pin) {
+            info!(
+                ?pin,
+                deadline_secs = push.deadline.as_secs(),
+                push_id = push.push_id.as_deref().unwrap_or("-"),
+                "rc:agent.update — operator-triggered self-update"
+            );
+            let taken = crate::updater::request_update_now(push.clone());
+            if !taken {
                 // Name the config key as well as the env var: the field case
                 // (#1689) was `auto_update = false` in config.toml, and an
                 // operator greps for the key they set.
@@ -6932,6 +6949,11 @@ async fn handle_server_msg(
                      (auto_update = false / ROOMLERD_AUTO_UPDATE=0), or 4 triggers \
                      are already queued"
                 );
+            }
+            // FR-156 P2b — a push the updater did not take is answered as
+            // dropped (W19).
+            if let Some(word) = crate::updater::arrival_report(ctx.is_primary, taken, &push) {
+                crate::updater::report(word);
             }
         }
 
@@ -7600,10 +7622,10 @@ async fn handle_server_msg(
             // offer under the new key, since the device's standing goes on.
             // A GUI worker's delegated sessions keep theirs while its side
             // holds their peers.
-            return Err(ConnectError::KeyRotated {
-                secret_base64,
-                key_epoch,
-            });
+            // #4780 — then the socket ends with a close frame, read to the
+            // server's answer, as at every end the daemon chooses, and the
+            // loop joins under the new key.
+            return Err(end_on_key_rotation(ws, secret_base64, key_epoch).await);
         }
 
         // Multi-org — "Add to another organization" from the admin UI: enroll
@@ -8744,6 +8766,11 @@ struct Announced {
     /// promotion clearing a count is news on the next beat. Host-wide, so
     /// every org's connection says the same.
     crash_health: Option<roomler_ai_remote_control::models::CrashHealth>,
+    /// FR-156 P2b — the report's word for the push the updater answers
+    /// ([`crate::updater::update_wait_word`]), on the primary enrollment's
+    /// connection only: a secondary never acts on a push (Decision 15). A new
+    /// state is news on the next beat.
+    update_wait: Option<roomler_ai_remote_control::models::UpdateWaitWord>,
 }
 
 /// #3992 — what a connection's announcements are built from and that stays the
@@ -8831,6 +8858,11 @@ impl Announcer<'_> {
             }),
             last_install: health.last_install,
             crash_health: health.crash_health,
+            update_wait: if self.is_primary {
+                crate::updater::update_wait_word()
+            } else {
+                None
+            },
         }
     }
 
@@ -8960,6 +8992,13 @@ fn stub_caps(multi_org_tun: bool, is_primary: bool, words: &Announced) -> AgentC
     // re-announce REPLACES the stored caps, so a hello-only word would be gone
     // at the first login.
     caps.update_mode = Some(crate::updater::update_mode(is_primary).to_string());
+    // FR-156 P2b — `update-wait`, stamped beside `update_mode` and never in the
+    // memoized probe answer: it depends on auto-update, the enrollment, the
+    // switch and who installs, none of which the probe's answer knows (W16).
+    crate::updater::apply_update_wait_verb(
+        &mut caps.rpc,
+        crate::updater::advertises_update_wait(is_primary),
+    );
     // FR-67 P5 / #3332 — the last install's verdict and the crash ladder's
     // state, stamped here for the same reason: a beat's caps replace the row's,
     // so a word written only into the hello would be gone at the first beat
@@ -8967,6 +9006,10 @@ fn stub_caps(multi_org_tun: bool, is_primary: bool, words: &Announced) -> AgentC
     // `Announcer::now`, never from disk on this loop.
     caps.last_install = words.last_install.clone();
     caps.crash_health = words.crash_health.clone();
+    // FR-156 P2b — the report's word for the operator's push (Decision 15),
+    // read for the primary enrollment only (`Announcer::now`), so a beat that
+    // carries caps keeps it (W17).
+    caps.update_wait = words.update_wait.clone();
     // `detect()` is memoized and config-blind, so the one capability that
     // depends on the host's config gets appended here: `tun` says "this
     // daemon's TUN is already muxed — a second org can join the mesh
@@ -9759,6 +9802,90 @@ pub(crate) fn exec_refusal(decision: crate::consent::Decision, shown: Shown) -> 
     }
 }
 
+/// #4774 — how a connection that the server's `rc:goodbye` ended leaves, once
+/// the goodbye arm (`handle_server_msg`) has ended its peers: the socket ends
+/// with a close frame, as at a shutdown or a sleep, and the loop gets the error
+/// that says what comes next. `AgentDeleted` and `PolicyRejected` end the loop
+/// for good: the primary org's `run` writes the sentinel and exits 7, and a
+/// secondary org's loop ends alone. A connection that a newer one replaced
+/// (`ReplacedByNewerConnection`) backs off and dials again.
+///
+/// The close goes through [`close_control_socket`] (#4780), which reads to
+/// the server's answer, so a link that takes no write holds it for
+/// [`WS_SEND_TIMEOUT`] at most. A close that fails or runs out changes nothing
+/// else: the error is the same. Before #4774 the loop left without one, and
+/// the pod read its end as a failed read (`cause=error kind=eof`).
+///
+/// At the end of the file's code, so no anchor above moves.
+async fn end_on_goodbye(ws: &mut Ws, reason: AgentCloseReason, message: String) -> ConnectError {
+    close_control_socket(ws).await;
+    match reason {
+        AgentCloseReason::AgentDeleted | AgentCloseReason::PolicyRejected => {
+            ConnectError::FatalGoodbye { reason, message }
+        }
+        AgentCloseReason::ReplacedByNewerConnection => ConnectError::ReplacedByNewer { message },
+    }
+}
+
+/// #4780 — how a connection that the server's key-rotation order ended
+/// leaves, once the rotation's arm (`handle_server_msg`) has saved the new key
+/// and ended its peers: the socket ends as at every end the daemon chooses
+/// ([`close_control_socket`]), and the loop gets the error that carries the
+/// new key, on which `run` adopts it and joins under it at once. A close that
+/// fails or runs out changes nothing else: the error is the same. Without a
+/// close, the socket is dropped with the connection, and the pod reads its end
+/// as a failed read (`cause=error kind=eof`).
+async fn end_on_key_rotation(ws: &mut Ws, secret_base64: String, key_epoch: u32) -> ConnectError {
+    close_control_socket(ws).await;
+    ConnectError::KeyRotated {
+        secret_base64,
+        key_epoch,
+    }
+}
+
+/// #4780 — how long a close the daemon sends waits for the server's answer:
+/// the server's own close, or the socket's end once the server's teardown has
+/// let the socket go. Two seconds hold a slow path's round trip, the far
+/// side's delayed acknowledgement and a retransmission, and stay well inside
+/// [`WS_SEND_TIMEOUT`], which bounds the send and this wait together. A
+/// server that never answers holds an end this long.
+const CLOSE_ANSWER_WITHIN: Duration = Duration::from_secs(2);
+
+/// #4780 — how the control socket ends at every end the daemon chooses: a
+/// shutdown, a sleep, the polled re-key, a goodbye and a key rotation. A close
+/// frame goes through [`send_frame`], and then the socket is read, and what it
+/// reads is dropped, until the server's answer: its own close, the socket's
+/// end or an error, for [`CLOSE_ANSWER_WITHIN`] at most and never past
+/// [`WS_SEND_TIMEOUT`] from the start. A send that fails or runs out reads
+/// nothing, so a link that takes no write holds the end for `WS_SEND_TIMEOUT`
+/// at most.
+///
+/// The read is what lets the close arrive. A socket dropped with input it has
+/// not read is reset at once (on Linux and on Windows), and the reset discards
+/// what the kernel still holds to send: a close that waits behind bytes the
+/// far end has not acknowledged (Nagle's wait for their acknowledgement, a
+/// closed window, a retransmission) is lost with them, and the pod reads the
+/// socket's end as a failed read (`cause=error kind=eof`). Read to the
+/// server's answer, the socket has nothing left unread when the loop's return
+/// drops it, so the drop's FIN follows the close; and the answer came back
+/// through every hop on the way (a proxy, a TLS-inspecting middlebox), so
+/// none of them saw the daemon's leg end before it relayed the close.
+async fn close_control_socket(ws: &mut Ws) {
+    let start = tokio::time::Instant::now();
+    if send_frame(ws, Message::Close(None)).await.is_err() {
+        return;
+    }
+    let left = WS_SEND_TIMEOUT.saturating_sub(start.elapsed());
+    let _ = tokio::time::timeout(CLOSE_ANSWER_WITHIN.min(left), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if frame.is_close() {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9959,7 +10086,7 @@ mod tests {
             (
                 "a goodbye that removes the device",
                 "peers.end_connection(ConnExit::Goodbye).await;",
-                "returnmatchreason{",
+                "returnErr(end_on_goodbye(ws,reason,message).await);",
             ),
         ];
         for (exit, teardown, until) in clears {
@@ -9993,7 +10120,7 @@ mod tests {
             !window(
                 "the key rotation",
                 "peers.end_connection(ConnExit::KeyRotated).await;",
-                "returnErr(ConnectError::KeyRotated{",
+                "returnErr(end_on_key_rotation(ws,secret_base64,key_epoch).await);",
             )
             .contains("setups.clear();"),
             "the key rotation sweeps"
@@ -10441,6 +10568,53 @@ mod tests {
             second.is_err(),
             "exactly one sample, nothing else: {second:?}"
         );
+    }
+
+    /// FR-148 AC33 — the sample carries the reconciled code. A session
+    /// recorded `direct` on a peer-reflexive remote carries `direct` until
+    /// the viewer reports its relay, and `turn` from then on, through the
+    /// helper both the 30 s tick and the early send call.
+    #[tokio::test]
+    async fn session_stats_carry_the_reconciled_code() {
+        use crate::session_carrier::{CandidateKind, PairView, RemoteRelay, SessionCarrier};
+        let sid = bson::oid::ObjectId::new();
+        let (tx, mut rx) = mpsc::channel::<ClientMsg>(8);
+        let peer = peer_with_sender(sid, tx).await;
+        let pair = PairView {
+            local_kind: CandidateKind::Host,
+            remote_kind: CandidateKind::Prflx,
+            local_addr: "192.168.1.9".into(),
+            remote_addr: "203.0.113.7".into(),
+            remote_relay: RemoteRelay::NotShown,
+        };
+        peer.carrier_for_test().record(
+            SessionCarrier::Direct,
+            Some(&pair),
+            false,
+            std::time::Instant::now(),
+        );
+        let before = send_one_session_stats(sid, &peer, "ac33-test").await;
+        let first = rx.try_recv();
+        let changed = peer
+            .carrier_for_test()
+            .note(sid, Some(crate::media_deadline::ViewerRelay::Tls));
+        let after = send_one_session_stats(sid, &peer, "ac33-test").await;
+        let second = rx.try_recv();
+        // A WebRTC peer frees nothing on drop: close it before any assertion
+        // can panic.
+        peer.close().await;
+
+        assert!(
+            before && after,
+            "both samples are queued on the peer's sender"
+        );
+        assert!(changed, "the viewer's report reconciled the record");
+        let code = |m: Result<ClientMsg, mpsc::error::TryRecvError>| match m {
+            Ok(ClientMsg::SessionStats { carrier, .. }) => carrier,
+            other => panic!("not a session stats sample: {other:?}"),
+        };
+        assert_eq!(code(first).as_deref(), Some("direct"), "the record");
+        assert_eq!(code(second).as_deref(), Some("turn"), "reconciled");
     }
 
     /// FR-102 P9d — `try_send`, never an await: a sender whose queue is full
@@ -13157,12 +13331,12 @@ mod tests {
                 (
                     "a goodbye",
                     "peers.end_connection(ConnExit::Goodbye).await;",
-                    "returnmatchreason{",
+                    "returnErr(end_on_goodbye(ws,reason,message).await);",
                 ),
                 (
                     "a key rotation",
                     "peers.end_connection(ConnExit::KeyRotated).await;",
-                    "returnErr(ConnectError::KeyRotated{",
+                    "returnErr(end_on_key_rotation(ws,secret_base64,key_epoch).await);",
                 ),
             ] {
                 let arm = code
@@ -14573,6 +14747,48 @@ mod announce_tests {
         assert!(announcer.beat(&mut hello.last, None).is_none(), "once");
     }
 
+    /// FR-156 W17 — the report's word for a push rides the hello and every
+    /// beat, as `update_mode` and `last_install` do, and only on the primary
+    /// enrollment's caps. A new state is news on the next beat, once.
+    #[test]
+    fn the_update_wait_word_rides_every_announcement() {
+        use roomler_ai_remote_control::models::UpdateWaitWord;
+        let _probe = crate::encode::caps::loop_fixture();
+        let waiting = UpdateWaitWord {
+            push_id: "65f0c2d4e1b3a79f00a1b2c3".into(),
+            state: UpdateWaitWord::WAITING.into(),
+            waits_for: vec!["1 remote-control session(s)".into()],
+            until_unix: Some(1_795_000_900),
+            version: Some("0.4.243".into()),
+        };
+        let _waits = crate::updater::word_here_for_test(Some(waiting.clone()));
+        let announcer = primary();
+        let mut hello = announcer.hello(None);
+        assert_eq!(hello.caps.update_wait.as_ref(), Some(&waiting), "the hello");
+        assert!(
+            announcer.beat(&mut hello.last, None).is_none(),
+            "no change, no caps"
+        );
+        let secondary = Announcer {
+            is_primary: false,
+            ..primary()
+        };
+        assert_eq!(secondary.hello(None).caps.update_wait, None, "a secondary");
+
+        let installing = UpdateWaitWord {
+            state: UpdateWaitWord::INSTALLING.into(),
+            waits_for: Vec::new(),
+            until_unix: None,
+            ..waiting
+        };
+        let _installs = crate::updater::word_here_for_test(Some(installing.clone()));
+        let beat = announcer
+            .beat(&mut hello.last, None)
+            .expect("a new state is news");
+        assert_eq!(beat.update_wait.as_ref(), Some(&installing));
+        assert!(announcer.beat(&mut hello.last, None).is_none(), "once");
+    }
+
     /// FR-158 P3a — the hello says `tunnel-resume` exactly while the
     /// connection's tunnel switch is on, once, and the word stays its own:
     /// FR-138's switch says only `rc-resume`.
@@ -15664,5 +15880,560 @@ mod one_row_write_tests {
             0,
             "let go"
         );
+    }
+}
+
+/// #4774 — a connection that the server's `rc:goodbye` ended closes its socket
+/// with a close frame before the loop leaves, whatever the reason, and the loop
+/// leaves with the error it always did.
+#[cfg(test)]
+mod goodbye_close_tests {
+    use super::{
+        AgentCloseReason, ConnectError, Duration, Message, WS_SEND_TIMEOUT, Ws, end_on_goodbye,
+    };
+    use futures::StreamExt;
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    /// Every reason a goodbye carries.
+    const REASONS: [AgentCloseReason; 3] = [
+        AgentCloseReason::AgentDeleted,
+        AgentCloseReason::PolicyRejected,
+        AgentCloseReason::ReplacedByNewerConnection,
+    ];
+
+    /// The goodbye's text, as the server sent it.
+    const WORDS: &str = "the server's words";
+
+    /// A connected pair on loopback: the daemon's end, then the far end.
+    pub(super) async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (near, far) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        (near.unwrap(), far.unwrap().0)
+    }
+
+    /// The daemon's control socket over `near`.
+    pub(super) async fn control(near: TcpStream) -> Ws {
+        WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(near), Role::Client, None).await
+    }
+
+    /// Writes to `near` until the kernel takes no more, for good: a write
+    /// right after 250 ms of quiet takes nothing. The far end never reads, so
+    /// both buffers fill and its window closes. What was still in flight is
+    /// acked in the quiet, and the room an ack freed is taken by the next
+    /// write; a socket can free room too small to say it is writable. A set
+    /// send buffer is not autotuned, so it stays where it was set. The writes
+    /// are the socket's own, each a system call: a `try_write` after a
+    /// refusal is refused by tokio without one.
+    pub(super) async fn fill(near: &TcpStream) {
+        let sock = socket2::SockRef::from(near);
+        sock.set_send_buffer_size(64 * 1024).unwrap();
+        let chunk = vec![0u8; 64 * 1024];
+        let mut sent = 0usize;
+        loop {
+            let before = sent;
+            loop {
+                match sock.send(&chunk) {
+                    Ok(n) => sent += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("write failed after {sent} bytes: {e}"),
+                }
+                assert!(sent < 1 << 30, "the socket never filled");
+            }
+            if sent == before && sent > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Whether the loop left with the error a goodbye of `reason` always gave.
+    fn left_as_before(reason: AgentCloseReason, ended: &ConnectError) -> bool {
+        match reason {
+            AgentCloseReason::AgentDeleted | AgentCloseReason::PolicyRejected => matches!(
+                ended,
+                ConnectError::FatalGoodbye { reason: said, message }
+                    if *said == reason && message == WORDS
+            ),
+            AgentCloseReason::ReplacedByNewerConnection => {
+                matches!(ended, ConnectError::ReplacedByNewer { message } if message == WORDS)
+            }
+        }
+    }
+
+    /// Whatever the reason, the far end reads a close frame and then the
+    /// socket's end, and the loop leaves with the error it always did. Before
+    /// #4774 the far end read the end alone, which a pod logs as `kind=eof`.
+    #[tokio::test]
+    async fn a_goodbye_closes_the_socket_with_a_close_frame_for_every_reason() {
+        for reason in REASONS {
+            let (near, far) = tcp_pair().await;
+            let mut far = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+            let mut ws = control(near).await;
+            let ended = end_on_goodbye(&mut ws, reason, WORDS.to_string()).await;
+            // The loop's return drops the socket.
+            drop(ws);
+            let heard = tokio::time::timeout(Duration::from_secs(10), far.next())
+                .await
+                .unwrap_or_else(|_| panic!("{reason:?}: the far end heard nothing"));
+            assert!(
+                matches!(heard, Some(Ok(Message::Close(None)))),
+                "{reason:?}: the far end read {heard:?}, not a close frame"
+            );
+            assert!(left_as_before(reason, &ended), "{reason:?}: {ended:?}");
+        }
+    }
+
+    /// A link that takes no write holds a goodbye's end for `WS_SEND_TIMEOUT`
+    /// at most, as it holds a shutdown's, and the loop leaves with the same
+    /// error. The far end never reads, so the buffers are full before the
+    /// goodbye and the close cannot go out.
+    #[tokio::test]
+    async fn a_goodbye_on_a_socket_that_takes_no_write_ends_within_the_send_bound() {
+        for reason in REASONS {
+            let (near, far) = tcp_pair().await;
+            fill(&near).await;
+            let mut ws = control(near).await;
+            // The clock moves only while the send waits, so what it reads
+            // is the send's hold, to the bound.
+            tokio::time::pause();
+            let start = tokio::time::Instant::now();
+            let ended = end_on_goodbye(&mut ws, reason, WORDS.to_string()).await;
+            let held = start.elapsed();
+            tokio::time::resume();
+            assert!(
+                held >= WS_SEND_TIMEOUT,
+                "{reason:?}: the end took {held:?}, so no close waited on the full socket"
+            );
+            assert!(
+                held < WS_SEND_TIMEOUT + Duration::from_secs(1),
+                "{reason:?}: held for {held:?}, past the bound"
+            );
+            assert!(left_as_before(reason, &ended), "{reason:?}: {ended:?}");
+            drop(far);
+        }
+    }
+
+    /// The goodbye arm (`handle_server_msg`) ends the session peers, the
+    /// tunnel peers and, for a removal, the setups, in the order it always
+    /// did, and then leaves through `end_on_goodbye`.
+    #[test]
+    fn the_goodbye_arm_ends_its_peers_then_leaves_through_end_on_goodbye() {
+        let code: String = include_str!("signaling.rs")
+            .split("\nmod tests {")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        let start = "ServerMsg::Goodbye{reason,message}=>{";
+        assert_eq!(code.matches(start).count(), 1, "one goodbye arm");
+        let (_, arm) = code.split_once(start).unwrap();
+        let (arm, _) = arm
+            .split_once("returnErr(end_on_goodbye(ws,reason,message).await);")
+            .expect("the arm leaves through end_on_goodbye");
+        let mut at = 0;
+        for step in [
+            "peers.end_connection(ConnExit::Goodbye).await;",
+            "close_all_tunnel_peers(tunnel_peers,ConnExit::Goodbye).await;",
+            "kept_quic_peers.end_all(tunnel_quic_peers,ConnExit::Goodbye);",
+            "close_all_tunnel_quic_peers(tunnel_quic_peers).await;",
+            "if!matches!(reason,AgentCloseReason::ReplacedByNewerConnection){setups.clear();}",
+        ] {
+            let found = arm[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("{step} is not after the step before it"));
+            at += found + step.len();
+        }
+    }
+}
+
+/// #4780 — every end the daemon chooses closes the control socket through
+/// `close_control_socket`, a key rotation's among them. The close reaches the
+/// far end ahead of the socket's end, behind bytes the far end has not
+/// acknowledged and with input the daemon has not read, and the loop leaves
+/// with the error it always did.
+#[cfg(test)]
+mod control_close_tests {
+    use super::goodbye_close_tests::{control, fill, tcp_pair};
+    use super::{
+        AgentCloseReason, CLOSE_ANSWER_WITHIN, ConnectError, Duration, Message, WS_SEND_TIMEOUT,
+        Ws, close_control_socket, end_on_goodbye, end_on_key_rotation, send_frame,
+    };
+    use futures::{SinkExt, StreamExt};
+    use std::task::Poll;
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    /// The new key and its epoch, as the rotation's arm hands them on.
+    const SECRET: &str = "the new key";
+    const EPOCH: u32 = 7;
+
+    /// The goodbye's text, as the server sent it.
+    const WORDS: &str = "the server's words";
+
+    /// The data frames the daemon writes before its end, and the size of
+    /// each: many times what the far end's window takes, and far less than
+    /// what the daemon's send buffer holds.
+    const FRAMES: usize = 4;
+    const FRAME: usize = 16 * 1024;
+
+    /// An end that sends a close.
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        /// A shutdown, a sleep and the polled re-key: the close, as their arms
+        /// write it.
+        Close,
+        /// A goodbye, for this reason.
+        Goodbye(AgentCloseReason),
+        /// A key rotation.
+        KeyRotation,
+    }
+
+    /// Every end that sends a close, each goodbye's reason among them.
+    const ENDS: [End; 5] = [
+        End::Close,
+        End::Goodbye(AgentCloseReason::AgentDeleted),
+        End::Goodbye(AgentCloseReason::PolicyRejected),
+        End::Goodbye(AgentCloseReason::ReplacedByNewerConnection),
+        End::KeyRotation,
+    ];
+
+    impl End {
+        /// The end, as the loop runs it, and the error it leaves with.
+        async fn run(self, ws: &mut Ws) -> Option<ConnectError> {
+            match self {
+                End::Close => {
+                    close_control_socket(ws).await;
+                    None
+                }
+                End::Goodbye(reason) => Some(end_on_goodbye(ws, reason, WORDS.to_string()).await),
+                End::KeyRotation => Some(end_on_key_rotation(ws, SECRET.to_string(), EPOCH).await),
+            }
+        }
+
+        /// Whether the loop left with the error this end always gave.
+        fn left_as_before(self, ended: &Option<ConnectError>) -> bool {
+            match (self, ended) {
+                (End::Close, None) => true,
+                (End::Goodbye(reason), Some(ended)) => match reason {
+                    AgentCloseReason::AgentDeleted | AgentCloseReason::PolicyRejected => matches!(
+                        ended,
+                        ConnectError::FatalGoodbye { reason: said, message }
+                            if *said == reason && message == WORDS
+                    ),
+                    AgentCloseReason::ReplacedByNewerConnection => {
+                        matches!(ended, ConnectError::ReplacedByNewer { message } if message == WORDS)
+                    }
+                },
+                (End::KeyRotation, Some(ended)) => rotated(ended),
+                _ => false,
+            }
+        }
+    }
+
+    /// Whether the loop left with the error that carries the new key.
+    fn rotated(ended: &ConnectError) -> bool {
+        matches!(
+            ended,
+            ConnectError::KeyRotated { secret_base64, key_epoch }
+                if secret_base64 == SECRET && *key_epoch == EPOCH
+        )
+    }
+
+    /// The far end as a server that reads: every frame it reads, in order,
+    /// to the socket's end, and the error that ended it, if one did.
+    async fn read_to_the_end(mut far: WebSocketStream<TcpStream>) -> Vec<Result<Message, String>> {
+        let mut heard = Vec::new();
+        while let Some(frame) = far.next().await {
+            let failed = frame.is_err();
+            heard.push(frame.map_err(|e| e.to_string()));
+            if failed {
+                break;
+            }
+        }
+        heard
+    }
+
+    /// A connected pair on loopback whose far end takes a few KiB before its
+    /// window closes, and whose daemon's end holds every frame a cell writes:
+    /// the daemon's end, then the far end. An accepted socket takes its
+    /// receive buffer from the listener, set before the handshake, so its
+    /// window is small from the first segment; a set buffer is not autotuned.
+    async fn a_pair_with_a_small_window() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        socket2::SockRef::from(&listener)
+            .set_recv_buffer_size(4 * 1024)
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (near, far) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let near = near.unwrap();
+        socket2::SockRef::from(&near)
+            .set_send_buffer_size(256 * 1024)
+            .unwrap();
+        (near, far.unwrap().0)
+    }
+
+    /// A key rotation's end: the far end, a server that reads, reads a close
+    /// frame and then the socket's end, and the loop leaves with the error
+    /// that carries the new key. Without the close the far end reads the end
+    /// alone, which a pod logs as `kind=eof`.
+    #[tokio::test]
+    async fn a_key_rotation_closes_the_socket_with_a_close_frame() {
+        let (near, far) = tcp_pair().await;
+        let far = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+        let reader = tokio::spawn(read_to_the_end(far));
+        let mut ws = control(near).await;
+        let ended = end_on_key_rotation(&mut ws, SECRET.to_string(), EPOCH).await;
+        // The loop's return drops the socket.
+        drop(ws);
+        let heard = tokio::time::timeout(Duration::from_secs(10), reader)
+            .await
+            .expect("the far end reached the socket's end")
+            .unwrap();
+        assert!(
+            matches!(heard.as_slice(), [Ok(Message::Close(None))]),
+            "the far end read {heard:?}, not a close frame and then the socket's end"
+        );
+        assert!(rotated(&ended), "{ended:?}");
+    }
+
+    /// A link that takes no write holds a key rotation's end for
+    /// `WS_SEND_TIMEOUT` at most, as it holds every other end, and the loop
+    /// leaves with the same error. The far end never reads, so the buffers are
+    /// full before the end and the close cannot go out.
+    #[tokio::test]
+    async fn a_key_rotation_on_a_socket_that_takes_no_write_ends_within_the_send_bound() {
+        let (near, far) = tcp_pair().await;
+        fill(&near).await;
+        let mut ws = control(near).await;
+        // The clock moves only while the end waits, so what it reads is the
+        // end's hold, to the bound.
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let ended = end_on_key_rotation(&mut ws, SECRET.to_string(), EPOCH).await;
+        let held = start.elapsed();
+        tokio::time::resume();
+        assert!(
+            held >= WS_SEND_TIMEOUT,
+            "the end took {held:?}, so no close waited on the full socket"
+        );
+        assert!(
+            held < WS_SEND_TIMEOUT + Duration::from_secs(1),
+            "held for {held:?}, past the bound"
+        );
+        assert!(rotated(&ended), "{ended:?}");
+        drop(far);
+    }
+
+    /// The issue's second criterion, for every end that sends a close. The far
+    /// end reads nothing until the daemon's end has written its close: its
+    /// window closes on the first few KiB, so the close waits in the daemon's
+    /// kernel behind bytes the far end has not acknowledged, and a frame of
+    /// the far end's waits unread in the daemon's. A socket dropped so is
+    /// reset (on Linux and on Windows), and the reset discards the close with
+    /// the bytes ahead of it. Read to the server's answer, the far end reads
+    /// every byte ahead of the close, then the close, and the loop leaves with
+    /// the error it always did. A Mac's kernel closes such a socket without a
+    /// reset, so there the close arrives either way.
+    #[tokio::test]
+    async fn a_close_behind_unacknowledged_bytes_reaches_the_far_end_with_input_unread() {
+        for end in ENDS {
+            let (near, far) = a_pair_with_a_small_window().await;
+            let mut far = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+            // What the daemon has not read when its end comes, in its kernel
+            // before the end.
+            far.send(Message::text("unread")).await.unwrap();
+            near.readable().await.unwrap();
+            let mut ws = control(near).await;
+            for _ in 0..FRAMES {
+                send_frame(&mut ws, Message::binary(vec![7u8; FRAME]))
+                    .await
+                    .unwrap();
+            }
+            let (go, told) = tokio::sync::oneshot::channel::<()>();
+            let reader = tokio::spawn(async move {
+                let _ = told.await;
+                read_to_the_end(far).await
+            });
+            let mut go = Some(go);
+            let ended = {
+                let mut ending = std::pin::pin!(end.run(&mut ws));
+                match futures::poll!(ending.as_mut()) {
+                    Poll::Ready(ended) => ended,
+                    // The close is written and the end waits: the far end
+                    // reads now.
+                    Poll::Pending => {
+                        if let Some(go) = go.take() {
+                            let _ = go.send(());
+                        }
+                        ending.await
+                    }
+                }
+            };
+            // The loop's return drops the socket; an end that did not wait
+            // has the far end read after it.
+            drop(ws);
+            if let Some(go) = go.take() {
+                let _ = go.send(());
+            }
+            let heard = tokio::time::timeout(Duration::from_secs(10), reader)
+                .await
+                .unwrap_or_else(|_| panic!("{end:?}: the far end never reached the socket's end"))
+                .unwrap();
+            let ahead = heard
+                .iter()
+                .take_while(|frame| matches!(frame, Ok(Message::Binary(_))))
+                .count();
+            assert_eq!(
+                ahead,
+                FRAMES,
+                "{end:?}: the far end read {ahead} of the {FRAMES} frames ahead of the close, then {:?}",
+                heard.get(ahead)
+            );
+            assert!(
+                matches!(heard.get(FRAMES), Some(Ok(Message::Close(None)))),
+                "{end:?}: after the frames ahead of it, the far end read {:?}, not the close",
+                heard.get(FRAMES)
+            );
+            assert!(end.left_as_before(&ended), "{end:?}: {ended:?}");
+        }
+    }
+
+    /// A server that never answers holds an end for `CLOSE_ANSWER_WITHIN`
+    /// once its close is written, and not past it, and the close is still the
+    /// far end's to read once the socket is dropped: nothing was left unread,
+    /// so the drop ends the socket after it.
+    #[tokio::test]
+    async fn an_end_the_server_never_answers_waits_for_the_answer_bound_at_most() {
+        for end in ENDS {
+            let (near, far) = tcp_pair().await;
+            let mut far = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+            let mut ws = control(near).await;
+            // The clock moves only while the end waits.
+            tokio::time::pause();
+            let start = tokio::time::Instant::now();
+            let ended = end.run(&mut ws).await;
+            let held = start.elapsed();
+            tokio::time::resume();
+            assert!(
+                held >= CLOSE_ANSWER_WITHIN,
+                "{end:?}: the end took {held:?}, so it did not wait for an answer"
+            );
+            assert!(
+                held < CLOSE_ANSWER_WITHIN + Duration::from_secs(1),
+                "{end:?}: held for {held:?}, past the answer's bound"
+            );
+            assert!(end.left_as_before(&ended), "{end:?}: {ended:?}");
+            // The loop's return drops the socket.
+            drop(ws);
+            let heard = tokio::time::timeout(Duration::from_secs(10), far.next())
+                .await
+                .unwrap_or_else(|_| panic!("{end:?}: the far end heard nothing"));
+            assert!(
+                matches!(heard, Some(Ok(Message::Close(None)))),
+                "{end:?}: the far end read {heard:?}, not a close frame"
+            );
+        }
+    }
+
+    /// The rotation's arm (`handle_server_msg`) gives its report 300 ms, ends
+    /// the session peers, the tunnel peers, the kept QUIC sessions and the
+    /// QUIC map, in the order it always did, and then leaves through
+    /// `end_on_key_rotation`. There is one such arm.
+    #[test]
+    fn the_key_rotation_arm_ends_its_peers_then_leaves_through_end_on_key_rotation() {
+        let code = code();
+        let start = "ServerMsg::KeyRotate{request_id}=>{";
+        assert_eq!(code.matches(start).count(), 1, "one key-rotation arm");
+        let (_, arm) = code.split_once(start).unwrap();
+        let (arm, _) = arm
+            .split_once("returnErr(end_on_key_rotation(ws,secret_base64,key_epoch).await);")
+            .expect("the arm leaves through end_on_key_rotation");
+        let mut at = 0;
+        for step in [
+            "tokio::time::sleep(Duration::from_millis(300)).await;",
+            "peers.end_connection(ConnExit::KeyRotated).await;",
+            "close_all_tunnel_peers(tunnel_peers,ConnExit::KeyRotated).await;",
+            "kept_quic_peers.end_all(tunnel_quic_peers,ConnExit::KeyRotated);",
+            "close_all_tunnel_quic_peers(tunnel_quic_peers).await;",
+        ] {
+            let found = arm[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("{step} is not after the step before it"));
+            at += found + step.len();
+        }
+    }
+
+    /// Every end that sends a close sends it through `close_control_socket`:
+    /// the shutdown, sleep and polled re-key arms as their last step before
+    /// they return, and `end_on_goodbye` and `end_on_key_rotation` as their
+    /// first. The file's code writes no other close frame, and the helper
+    /// writes it before it reads.
+    #[test]
+    fn every_end_that_sends_a_close_sends_it_through_close_control_socket() {
+        let code = code();
+        assert_eq!(
+            code.matches("Message::Close(None)").count(),
+            1,
+            "one close frame is written, by close_control_socket"
+        );
+        assert!(
+            code.contains(
+                "asyncfnclose_control_socket(ws:&mutWs){letstart=tokio::time::Instant::now();\
+                 ifsend_frame(ws,Message::Close(None)).await.is_err(){return;}"
+            ),
+            "close_control_socket writes the close first"
+        );
+        for (end, teardown, until) in [
+            (
+                "a shutdown",
+                "peers.end_connection(ConnExit::Shutdown).await;",
+                "returnOk(());",
+            ),
+            (
+                "a sleep",
+                "peers.end_connection(ConnExit::Sleep).await;",
+                "returnOk(());",
+            ),
+            (
+                "the polled re-key",
+                "peers.end_connection(ConnExit::Rekey).await;",
+                "returnErr(ConnectError::Rekey);",
+            ),
+        ] {
+            let arm = code
+                .split(teardown)
+                .nth(1)
+                .unwrap_or_else(|| panic!("{end}: its teardown"))
+                .split(until)
+                .next()
+                .unwrap();
+            assert!(
+                arm.ends_with("close_control_socket(&mutws).await;"),
+                "{end}: the close is its last step before it returns"
+            );
+        }
+        for end in [
+            "asyncfnend_on_goodbye(ws:&mutWs,reason:AgentCloseReason,message:String)\
+             ->ConnectError{close_control_socket(ws).await;",
+            "asyncfnend_on_key_rotation(ws:&mutWs,secret_base64:String,key_epoch:u32)\
+             ->ConnectError{close_control_socket(ws).await;",
+        ] {
+            assert_eq!(code.matches(end).count(), 1, "{end}");
+        }
+    }
+
+    /// The file's code without its tests, with every blank taken out, so a
+    /// check reads the same however rustfmt wraps a line.
+    fn code() -> String {
+        include_str!("signaling.rs")
+            .split("\nmod tests {")
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect()
     }
 }

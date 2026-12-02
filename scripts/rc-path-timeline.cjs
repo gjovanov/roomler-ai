@@ -15,6 +15,8 @@
 //   |------------|--------------------------------------------------------------------------|
 //   | carrier    | `session carrier recorded (FR-102 P9c)` (session_carrier.rs), with its   |
 //   |            | `relay_transport` (FR-148 P0: what carries the agent's TURN allocation), |
+//   |            | and `session carrier reconciled (FR-148 P4)` (FR-148 AC33: the record,   |
+//   |            | reconciled with the viewer's report of its own relay; no path change),   |
 //   |            | `per-session ICE path detected (adaptive bitrate)` (carrier_rank.rs),    |
 //   |            | `rc ICE: overlay …` (peer.rs, rc_overlay.rs),                            |
 //   |            | `rc ICE: carrier rank (FR-148 P4)` and `…, the mesh link 10 s on …`      |
@@ -338,6 +340,8 @@ const KINDS = [
   { k: 'target', re: /^(VP9-444 set_bitrate \(AIMD\)|VP9-444 AIMD decrease \(DC buffer over high watermark\)|FFmpeg DC pump set_bitrate \(AIMD\))/, src: ['peer.rs', 'VP9-444 set_bitrate (AIMD)', 'VP9-444 AIMD decrease (DC buffer over high watermark)', 'FFmpeg DC pump set_bitrate (AIMD)'] },
   { k: 'landed', re: /^FFmpeg DC pump: deferred bitrate (scheduled|applied at quiet)/, src: ['peer.rs', 'FFmpeg DC pump: deferred bitrate scheduled (background rebuild)', 'FFmpeg DC pump: deferred bitrate applied at quiet'] },
   { k: 'carrier', re: /^session carrier recorded/, src: ['session_carrier.rs', 'session carrier recorded (FR-102 P9c)'] },
+  // FR-148 AC33: the record reconciled with the viewer's own leg; the same pair, no path change.
+  { k: 'reconciled', re: /^session carrier reconciled/, src: ['session_carrier.rs', 'session carrier reconciled (FR-148 P4)'] },
   { k: 'ice', re: /^per-session ICE path detected/, src: ['carrier_rank.rs', 'per-session ICE path detected (adaptive bitrate)'] },
   { k: 'rank', re: /^rc ICE: carrier rank/, src: ['rc_overlay.rs', 'rc ICE: carrier rank (FR-148 P4)', 'rc ICE: carrier rank, the mesh link 10 s on (FR-148 P4)'] },
   { k: 'overlay', re: /^rc ICE: overlay /, src: ['peer.rs', 'rc ICE: overlay {}'] },
@@ -446,8 +450,10 @@ const FIELDS = {
     // capture timing (system_context/capture_pump.rs)
     capTiming: ['worker_avg_capture_ms', 'calls'],
   },
-  // carrier + ICE (session_carrier.rs, carrier_rank.rs)
-  carrier: ['carrier', 'relay_transport', 'local_typ', 'remote_typ'],
+  // carrier + ICE (session_carrier.rs, carrier_rank.rs); FR-148 AC33: the
+  // viewer report the record used, and the reconciled line (never its address)
+  carrier: ['carrier', 'relay_transport', 'local_typ', 'remote_typ', 'viewer_relay'],
+  reconciled: ['from', 'to', 'viewer_relay', 'remote_typ'],
   ice: ['relay', 'local_typ', 'local_proto', 'remote_typ', 'remote_proto', 'waited_ms', 'opening'],
   // carrier rank + overlay (rc_overlay.rs, peer.rs); `viewers` a number only (NUMBER_ONLY)
   rank: ['carrier_rank', 'link', 'link_at_offer', 'upgrading', 'stalled', 'viewers', 'viewers_from', 'ranked_last'],
@@ -481,7 +487,7 @@ const FIELDS = {
   // order DROP_CAUSES names them and the agent writes them
   shed: ['dropped_stale', 'since_last'],
   drops: ['dropped_stale', 'since_last', 'dropped_full', 'full_since_last', 'dropped_backpressure', 'backpressure_since_last', 'dropped_unrouted', 'unrouted_since_last'],
-  derp: ['napped_s', 'silent_s', 'paused_s', 'wait_ms', 'left'],
+  derp: ['napped_s', 'silent_s', 'paused_s', 'lived_ms', 'wait_ms', 'left'],
 };
 
 /** The rows a kind's line prints as, where they are not one row of its name. */
@@ -1003,6 +1009,14 @@ function finishSession(s, windowEnd, nodes) {
         if (carrierAt === null) carrierAt = r.t - s.first;
         push(r.t, 'carrier', kv(f, FIELDS.carrier));
         break;
+      case 'reconciled': {
+        // FR-148 AC33: the record reconciled with the viewer's own leg names
+        // the carrier from here on, AC22's count included. The same pair.
+        const to = text(f.to);
+        if (to !== null) carrier = to;
+        push(r.t, 'carrier', `reconciled ${kv(f, FIELDS.reconciled)}`);
+        break;
+      }
       case 'ice':
         push(r.t, 'ice', kv(f, FIELDS.ice));
         break;
@@ -2008,6 +2022,9 @@ function selfTest() {
     for (const k of FIELDS.model.filter((k) => k !== 'model_fell')) check(`source: model line field ${k}`, md.includes(`${k} = %`));
     const sc = fs.readFileSync(path.join(src, 'session_carrier.rs'), 'utf8');
     check('source: carrier line field relay_transport', /\brelay_transport = relay\.as_str\(\),/.test(sc));
+    // FR-148 AC33: the record line's viewer report, and the reconciled line's fields.
+    check('source: carrier line field viewer_relay', /\bviewer_relay = viewer_relay_word\(viewer\),/.test(sc));
+    for (const k of FIELDS.reconciled) check(`source: reconciled line field ${k}`, new RegExp(`\\b${k} = `).test(sc));
     // FR-148 AC4: the constants the T3 rows stand on, from the code.
     check(`source: the mesh relay's carrier word is ${MESH_RELAY}`, sc.includes(`SessionCarrier::Derp => "${MESH_RELAY}",`));
     const every = /pub const LINE_EVERY: Duration = Duration::from_secs\((\d+)\);/.exec(md);
@@ -2280,6 +2297,28 @@ function selfTest() {
   );
   const sqOut = render(sq);
   check('relay_transport: the carrier line prints it after the carrier', /^  07:00:10\.000  carrier  carrier=turn relay_transport=tcp local_typ=Relay remote_typ=Relay$/m.test(sqOut), (sqOut.match(/^.*  carrier  .*$/m) || [''])[0]);
+  // FR-148 AC33: a reconciled line names the session's carrier from there on
+  // (AC22's count reads it), and prints as a carrier row without its address.
+  const rcl = fold(
+    [
+      { t: at(10), m: 'rc ICE: carrier rank (FR-148 P4)', f: { session: oid('ac33'), carrier_rank: 'prio', link: 'direct' } },
+      { t: at(12), m: 'session carrier recorded (FR-102 P9c)', f: { session_id: oid('ac33'), carrier: 'direct', relay_transport: 'none', local_typ: 'Host', remote_typ: 'Prflx', viewer_relay: 'none' } },
+      { t: at(14), m: 'session carrier reconciled (FR-148 P4)', f: { session_id: oid('ac33'), from: 'direct', to: 'turn', viewer_relay: 'udp', remote_typ: 'Prflx', remote_addr: '203.0.113.7' } },
+    ],
+    { to: at(600) },
+  );
+  const rclOut = render(rcl);
+  const rclS = rcl.sessions[0].summary;
+  check('reconciled: the session reads the reconciled carrier, recorded at the record line', rclS.carrier === 'turn' && rclS.carrierAt === 2000, JSON.stringify([rclS.carrier, rclS.carrierAt]));
+  check(
+    'reconciled: the record line prints its viewer report, and the reconciled line is a carrier row with neither address',
+    /^  07:00:12\.000  carrier  carrier=direct relay_transport=none local_typ=Host remote_typ=Prflx viewer_relay=none$/m.test(rclOut) &&
+      /^  07:00:14\.000  carrier  reconciled from=direct to=turn viewer_relay=udp remote_typ=Prflx$/m.test(rclOut) &&
+      !rclOut.includes('203.0.113.7'),
+    (rclOut.match(/^.*reconciled.*$/m) || [''])[0],
+  );
+  check('reconciled: AC22 counts the session on turn', /^\| carrier rank on, rode carrier="turn" \(AC22\) \| 1 of 1 \|$/m.test(rclOut));
+  check('reconciled: the read projects its four fields and never its address', JSON.stringify(Object.keys(projectionOf('reconciled'))) === JSON.stringify(IDS.concat(FIELDS.reconciled)));
   check(
     'queue: a delivery line with a queued sample is a queue row, every field, the one it does not carry (ack_ms) as -',
     /^  07:00:20\.000  queue    queued=2 standing_ms=\(40, 610\) inflight=\(327500, 540000\) cwnd=\(332780, 544380\) rwnd_low=508576 ack_ms=-$/m.test(sqOut),
@@ -2863,7 +2902,7 @@ function selfTest() {
   check('KEPT: no /derp kind projects relay or e, and no kind e', Object.keys(KEPT).every((k) => KEPT[k].every((x) => !(x in thenOf(k)))) && projecting('e') === '');
   check(
     'the /derp lines leave their counts, as numbers only',
-    FIELDS.shed.concat(FIELDS.drops, FIELDS.derp).length === 15 && DERP_KINDS.every((k) => FIELDS[k].every((x) => asNumber(k, x))) && DERP_KINDS.every((k) => NUMBER_KINDS.includes(k)),
+    FIELDS.shed.concat(FIELDS.drops, FIELDS.derp).length === 16 && DERP_KINDS.every((k) => FIELDS[k].every((x) => asNumber(k, x))) && DERP_KINDS.every((k) => NUMBER_KINDS.includes(k)),
   );
   check(
     'the /derp patterns read the drop line, the shed line and the lifecycle lines, and none of the other "overlay derp:" lines',

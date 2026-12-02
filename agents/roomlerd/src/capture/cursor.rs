@@ -19,6 +19,14 @@
 //! { "t": "cursor:hide" }
 //! ```
 //!
+//! The pump in `peer.rs` polls every [`DEFAULT_POLL`] and sends what changed
+//! (#4679). `cursor:shape` goes out when the pointer changes to another image,
+//! before its position. `cursor:pos` goes out when the viewer's copy would
+//! change: a new image id, a new place in the encoded picture's pixels, or the
+//! pointer showing again. While it stays the same, the shown `cursor:pos` goes
+//! out again every [`POS_RESTATE`]. `cursor:hide` goes out once when the
+//! pointer goes ([`PosGate`]).
+//!
 //! `id` is the hash of the cursor HCURSOR handle — constant for the
 //! duration of a shape, changes on I-beam / resize / link click etc.
 //! The browser maps `id` → `ImageBitmap` cache so it only decodes each
@@ -30,7 +38,7 @@
 //! its hotspot, since neither has a handle that names a shape.
 
 use crate::capture::CursorInfo;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// FR-98 C4 — the cursor poller's period unless `ROOMLERD_CURSOR_POLL_MS`
 /// says otherwise: 8 ms, 125 Hz (rc.38).
@@ -106,9 +114,9 @@ impl CursorTracker {
         }
     }
 
-    /// Non-blocking poll. Called at the capture cadence (30 Hz today).
-    /// Cheap — the Windows implementation is two user32 syscalls per
-    /// frame plus a GetDIBits when the shape changes.
+    /// Non-blocking poll, once a tick of the cursor channel's pump (every
+    /// [`DEFAULT_POLL`] unless set). Cheap — the Windows implementation is two
+    /// user32 syscalls per poll plus a GetDIBits when the shape changes.
     pub fn poll(&mut self) -> Option<CursorTick> {
         #[cfg(all(target_os = "windows", feature = "mf-encoder"))]
         {
@@ -953,6 +961,111 @@ fn shape_message_as_is(shape_id: u64, shape: &CursorInfo) -> String {
     .to_string()
 }
 
+/// #4679 — how long a still pointer's `cursor:pos` waits to go out again.
+/// While the pointer shows and the viewer's copy stays the same, the shown
+/// `cursor:pos` goes out again once this long has passed since the last
+/// `cursor:pos` sent, a change or a re-statement alike. It is for viewers
+/// from before #4679, which place a drawn pointer from page sizes that only a
+/// new message makes them read again: such a viewer re-places its pointer
+/// within this long of a window resize. A newer viewer drops the identical
+/// message. Not a knob.
+pub const POS_RESTATE: Duration = Duration::from_secs(1);
+
+/// #4679 — what one poll sends after the shape, as [`PosGate::poll`] decides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PosSend {
+    /// `cursor:pos` for a change of the viewer's copy: a new image id, a new
+    /// place in the encoded picture's pixels, or the pointer showing for the
+    /// first time or again after a `cursor:hide`.
+    Changed(String),
+    /// The shown `cursor:pos` again, unchanged for [`POS_RESTATE`]: the same
+    /// bytes as the change that showed it.
+    Restated(String),
+    /// `cursor:hide`: the pointer went.
+    Hide(String),
+}
+
+/// What the viewer's copy of the pointer is, as this channel last told it.
+#[derive(Debug, Clone, Copy, Default)]
+enum ViewerCopy {
+    /// Nothing sent yet.
+    #[default]
+    Unsent,
+    Hidden,
+    /// Shown at this image id and place in the encoded picture's pixels, by
+    /// the `cursor:pos` sent at `sent`.
+    Shown {
+        pos: (u64, i32, i32),
+        sent: Instant,
+    },
+}
+
+/// #4679 — the cursor channel's send gate. The pump polls the pointer every
+/// [`DEFAULT_POLL`], so a move still leaves within one poll, and this decides
+/// what each poll sends after the shape: `cursor:pos` when the viewer's copy
+/// would change, the shown one again every [`POS_RESTATE`] while it does not,
+/// and one `cursor:hide` when the pointer goes. Before it, every poll that saw
+/// a pointer sent its `cursor:pos`, moved or not: 125 messages a second on a
+/// still desktop.
+///
+/// The channel is reliable and ordered, and the viewer keeps its copy until
+/// the session is torn down, so no change is lost in between. The poll's time
+/// comes in as an argument, so the cells run on a made-up clock.
+#[derive(Debug, Default)]
+pub struct PosGate {
+    copy: ViewerCopy,
+}
+
+impl PosGate {
+    /// One poll. `pointer` is the tracker's tick as (image id, x, y) in the
+    /// capture's native pixels, or `None` when it sees no pointer; `scale` is
+    /// the encoded picture's size over the native one; `now` is the poll's
+    /// time. The place compared and sent is in the encoded picture's pixels,
+    /// rounded as the viewer gets it, so a new encoded size moves a still
+    /// pointer, and two native places that round to one encoded pixel send
+    /// one message.
+    pub fn poll(
+        &mut self,
+        pointer: Option<(u64, i32, i32)>,
+        scale: (f32, f32),
+        now: Instant,
+    ) -> Option<PosSend> {
+        let Some((id, x, y)) = pointer else {
+            if matches!(self.copy, ViewerCopy::Hidden) {
+                return None;
+            }
+            self.copy = ViewerCopy::Hidden;
+            return Some(PosSend::Hide(hide_message()));
+        };
+        let pos = (
+            id,
+            (x as f32 * scale.0).round() as i32,
+            (y as f32 * scale.1).round() as i32,
+        );
+        let send = match self.copy {
+            ViewerCopy::Shown { pos: shown, sent } if shown == pos => {
+                if now.saturating_duration_since(sent) < POS_RESTATE {
+                    return None;
+                }
+                PosSend::Restated
+            }
+            _ => PosSend::Changed,
+        };
+        self.copy = ViewerCopy::Shown { pos, sent: now };
+        Some(send(pos_message(pos)))
+    }
+}
+
+/// `cursor:pos`, built as the pump built it before #4679: the same bytes.
+fn pos_message((id, x, y): (u64, i32, i32)) -> String {
+    serde_json::json!({ "t": "cursor:pos", "id": id, "x": x, "y": y }).to_string()
+}
+
+/// `cursor:hide`, built as the pump built it before #4679: the same bytes.
+fn hide_message() -> String {
+    serde_json::json!({ "t": "cursor:hide" }).to_string()
+}
+
 #[cfg(test)]
 mod shape_message_tests {
     use super::*;
@@ -1157,5 +1270,258 @@ mod shape_message_tests {
         let (_, bgra) = sent(&shape, "256x256 with 100 000 bytes");
         assert!(bgra.chunks_exact(4).any(|px| px[3] == 255));
         assert!(bgra.chunks_exact(4).any(|px| px[3] == 0));
+    }
+}
+
+/// #4679 — the send gate's cells. Pure: no channel and no tracker. A poll is
+/// run as the pump runs it: the shape first when the tick carries one, then
+/// what the gate decides. The tick carries a shape as `CursorTracker::poll`
+/// does: on a tick whose image id is not the last one it advertised.
+#[cfg(test)]
+mod pos_gate_tests {
+    use super::*;
+
+    /// One message the pump sends, in order.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Sent {
+        Shape(u64),
+        Pos(u64, i32, i32),
+        Restated(u64, i32, i32),
+        Hide,
+    }
+    use Sent::{Hide, Pos, Restated, Shape};
+
+    const ONE: (f32, f32) = (1.0, 1.0);
+
+    /// The pump's order over polls on a made-up clock: the shape as the
+    /// tracker carries it, then the gate's message.
+    struct Pump {
+        gate: PosGate,
+        advertised: Option<u64>,
+        t0: Instant,
+    }
+
+    impl Pump {
+        fn new() -> Self {
+            Self {
+                gate: PosGate::default(),
+                advertised: None,
+                t0: Instant::now(),
+            }
+        }
+
+        /// The poll at `at_ms` on the clock, with the pointer as (image id,
+        /// native x, native y) or `None`, at `scale`.
+        fn poll(
+            &mut self,
+            at_ms: u64,
+            pointer: Option<(u64, i32, i32)>,
+            scale: (f32, f32),
+        ) -> Vec<Sent> {
+            let mut out = Vec::new();
+            if let Some((id, _, _)) = pointer
+                && self.advertised != Some(id)
+            {
+                self.advertised = Some(id);
+                out.push(Shape(id));
+            }
+            let now = self.t0 + Duration::from_millis(at_ms);
+            match self.gate.poll(pointer, scale, now) {
+                Some(PosSend::Changed(s)) => out.push(pos(&s, Pos)),
+                Some(PosSend::Restated(s)) => out.push(pos(&s, Restated)),
+                Some(PosSend::Hide(s)) => {
+                    assert_eq!(s, r#"{"t":"cursor:hide"}"#);
+                    out.push(Hide);
+                }
+                None => {}
+            }
+            out
+        }
+
+        /// The same pointer polled every 8 ms (the default period) from
+        /// `from_ms`, `n` times.
+        fn still(&mut self, from_ms: u64, n: u64, pointer: Option<(u64, i32, i32)>) -> Vec<Sent> {
+            (0..n)
+                .flat_map(|i| self.poll(from_ms + i * 8, pointer, ONE))
+                .collect()
+        }
+    }
+
+    /// A `cursor:pos` as the viewer reads it.
+    fn pos(text: &str, kind: fn(u64, i32, i32) -> Sent) -> Sent {
+        let v: serde_json::Value = serde_json::from_str(text).expect("JSON");
+        assert_eq!(v["t"], "cursor:pos", "{text}");
+        let at = |k: &str| i32::try_from(v[k].as_i64().expect(k)).expect(k);
+        kind(v["id"].as_u64().expect("id"), at("x"), at("y"))
+    }
+
+    #[test]
+    fn a_still_pointer_polled_1000_times_sends_a_shape_a_position_and_a_restatement_a_second() {
+        // 1,000 polls at 8 ms span 7.992 s: seven whole seconds after the first.
+        let mut pump = Pump::new();
+        let sent = pump.still(0, 1_000, Some((7, 300, 200)));
+        let mut want = vec![Shape(7), Pos(7, 300, 200)];
+        want.extend([Restated(7, 300, 200); 7]);
+        assert_eq!(sent, want);
+    }
+
+    #[test]
+    fn moves_send_one_position_per_new_place_and_repeats_send_none() {
+        let mut pump = Pump::new();
+        let mut sent = Vec::new();
+        for (at, x, y) in [
+            (0, 10, 10),
+            (8, 10, 10),
+            (16, 11, 10),
+            (24, 11, 10),
+            (32, 11, 10),
+            (40, 11, 12),
+            (48, 10, 10),
+            (56, 10, 10),
+        ] {
+            sent.extend(pump.poll(at, Some((1, x, y)), ONE));
+        }
+        assert_eq!(
+            sent,
+            [
+                Shape(1),
+                Pos(1, 10, 10),
+                Pos(1, 11, 10),
+                Pos(1, 11, 12),
+                Pos(1, 10, 10)
+            ]
+        );
+    }
+
+    #[test]
+    fn two_native_places_that_round_to_one_encoded_pixel_send_one_message() {
+        // At half scale, x 101 and x 102 are both pixel 51 in the encoded
+        // picture (50.5 rounds away from zero), and x 103 is pixel 52.
+        let half = (0.5, 0.5);
+        let mut pump = Pump::new();
+        let mut sent = pump.poll(0, Some((1, 101, 40)), half);
+        sent.extend(pump.poll(8, Some((1, 102, 40)), half));
+        sent.extend(pump.poll(16, Some((1, 103, 40)), half));
+        assert_eq!(sent, [Shape(1), Pos(1, 51, 20), Pos(1, 52, 20)]);
+    }
+
+    #[test]
+    fn a_new_scale_at_the_same_native_place_sends_one_position_at_the_new_pixels() {
+        // The encode drops from 1920x1080 to 1280x720 while the pointer
+        // stands at the native picture's bottom-right corner.
+        let down = (1280.0 / 1920.0, 720.0 / 1080.0);
+        let mut pump = Pump::new();
+        let corner = Some((3, 1920, 1080));
+        let mut sent = pump.poll(0, corner, ONE);
+        sent.extend(pump.poll(8, corner, down));
+        sent.extend(pump.poll(16, corner, down));
+        sent.extend(pump.poll(24, corner, down));
+        assert_eq!(sent, [Shape(3), Pos(3, 1920, 1080), Pos(3, 1280, 720)]);
+    }
+
+    #[test]
+    fn a_new_image_at_the_same_place_sends_its_position_after_its_shape() {
+        let mut pump = Pump::new();
+        let mut sent = pump.poll(0, Some((1, 50, 60)), ONE);
+        sent.extend(pump.poll(8, Some((2, 50, 60)), ONE));
+        sent.extend(pump.poll(16, Some((2, 50, 60)), ONE));
+        // Back to the first image: the tracker carries its shape again (it
+        // advertised the second one last), and the viewer keeps its cache.
+        sent.extend(pump.poll(24, Some((1, 50, 60)), ONE));
+        assert_eq!(
+            sent,
+            [
+                Shape(1),
+                Pos(1, 50, 60),
+                Shape(2),
+                Pos(2, 50, 60),
+                Shape(1),
+                Pos(1, 50, 60)
+            ]
+        );
+    }
+
+    #[test]
+    fn shown_then_hidden_twice_then_shown_at_the_same_place_sends_pos_one_hide_pos() {
+        let at = Some((4, 640, 360));
+        let mut pump = Pump::new();
+        let mut sent = pump.poll(0, at, ONE);
+        sent.extend(pump.poll(8, None, ONE));
+        sent.extend(pump.poll(16, None, ONE));
+        sent.extend(pump.poll(24, at, ONE));
+        assert_eq!(sent, [Shape(4), Pos(4, 640, 360), Hide, Pos(4, 640, 360)]);
+    }
+
+    #[test]
+    fn a_pointer_never_seen_sends_exactly_one_hide() {
+        // macOS, Linux portal and mutter capture: the tracker never sees one.
+        let mut pump = Pump::new();
+        assert_eq!(pump.still(0, 1_000, None), [Hide]);
+    }
+
+    #[test]
+    fn a_still_pointer_restates_at_1_s_not_before_a_change_restarts_the_second_a_hide_stops_it() {
+        let a = Some((5, 100, 100));
+        let b = Some((5, 101, 100));
+        let mut pump = Pump::new();
+        assert_eq!(pump.poll(0, a, ONE), [Shape(5), Pos(5, 100, 100)]);
+        // Re-stated at 1 s and not before.
+        assert_eq!(pump.poll(992, a, ONE), []);
+        assert_eq!(pump.poll(999, a, ONE), []);
+        assert_eq!(pump.poll(1_000, a, ONE), [Restated(5, 100, 100)]);
+        // The second counts from the last `cursor:pos` sent, a re-statement too.
+        assert_eq!(pump.poll(1_999, a, ONE), []);
+        assert_eq!(pump.poll(2_000, a, ONE), [Restated(5, 100, 100)]);
+        // A change starts the second again: 1 s after the re-statement is
+        // only 0.4 s after the move.
+        assert_eq!(pump.poll(2_600, b, ONE), [Pos(5, 101, 100)]);
+        assert_eq!(pump.poll(3_000, b, ONE), []);
+        assert_eq!(pump.poll(3_599, b, ONE), []);
+        assert_eq!(pump.poll(3_600, b, ONE), [Restated(5, 101, 100)]);
+        // A hide is sent once and never re-stated, nor is the pointer it hid.
+        assert_eq!(pump.poll(3_700, None, ONE), [Hide]);
+        assert_eq!(pump.still(3_708, 1_000, None), []);
+        // Shown again: a change, and the second starts from it.
+        assert_eq!(pump.poll(12_000, b, ONE), [Pos(5, 101, 100)]);
+        assert_eq!(pump.poll(12_999, b, ONE), []);
+        assert_eq!(pump.poll(13_000, b, ONE), [Restated(5, 101, 100)]);
+    }
+
+    #[test]
+    fn the_messages_are_the_bytes_the_pump_built_before() {
+        // The pump's own build before #4679 (`peer.rs` on 9a253a47b), at a
+        // scale that rounds.
+        let (shape_id, x, y, sx, sy) = (42u64, 1001, 333, 0.5f32, 0.75f32);
+        let before = serde_json::to_string(&serde_json::json!({
+            "t": "cursor:pos",
+            "id": shape_id,
+            "x": (x as f32 * sx).round() as i32,
+            "y": (y as f32 * sy).round() as i32,
+        }))
+        .unwrap();
+        let hide_before =
+            serde_json::to_string(&serde_json::json!({ "t": "cursor:hide" })).unwrap();
+        let t0 = Instant::now();
+        let mut gate = PosGate::default();
+        let Some(PosSend::Changed(change)) = gate.poll(Some((shape_id, x, y)), (sx, sy), t0) else {
+            panic!("the first sight of a pointer is a change");
+        };
+        // Byte for byte as the pump built it, the keys in the order written
+        // (`bson` turns on serde_json's `preserve_order` in this crate).
+        assert_eq!(change, before);
+        assert_eq!(change, r#"{"t":"cursor:pos","id":42,"x":501,"y":250}"#);
+        // A re-statement is the change's bytes.
+        let Some(PosSend::Restated(again)) =
+            gate.poll(Some((shape_id, x, y)), (sx, sy), t0 + POS_RESTATE)
+        else {
+            panic!("a still pointer is re-stated after POS_RESTATE");
+        };
+        assert_eq!(again, change);
+        assert_eq!(
+            gate.poll(None, (sx, sy), t0 + POS_RESTATE),
+            Some(PosSend::Hide(hide_before.clone()))
+        );
+        assert_eq!(hide_before, r#"{"t":"cursor:hide"}"#);
+        assert_eq!(POS_RESTATE, Duration::from_secs(1));
     }
 }

@@ -48,7 +48,8 @@
 //! direct. The pair is read once more [`SETTLE`] after the first nomination,
 //! and that is what is recorded — once per session; a later path change is
 //! not recorded (the bitrate clamp follows it live, this does not; under
-//! `route` a line names it, below).
+//! `route` a line names it, below). Only the viewer's report of its own leg
+//! moves the record after that (FR-148 AC33, below).
 //!
 //! The spellings are a wire and storage vocabulary: the server stores what
 //! it is sent, the growth freeze groups by it. Never rename one.
@@ -73,15 +74,29 @@
 //! selection change after the opening writes one line, `session carrier
 //! moved` ([`follow_moves`]): the carrier before and after, in this
 //! vocabulary, the new pair's `route` as the path line names it
-//! ([`crate::carrier_rank::path_route`]), and the new pair. The recorded value
-//! stays the one read after the settle, and no wire carries the line. The
+//! ([`crate::carrier_rank::path_route`]), and the new pair. A move leaves the
+//! recorded value as it is, and no wire carries the line. The
 //! bitrate clamp is the pumps' own: they re-read the pair every 5 s
 //! (relay-escape), with the opening's predicate. Under every other value
 //! nothing follows the selection.
+//!
+//! FR-148 AC33 (P4 step 4) reconciles the record with the viewer's own leg
+//! ([`reconciled`], kept in a [`CarrierRecord`]). The agent reads its own end
+//! of the pair, and the viewer reports its end on each `rc:decodestat`
+//! (`relay`, the transport of its own TURN relay, D58). Off the mesh, a
+//! `direct` record on a `prflx` remote reads `turn` (`turn_local` at a
+//! loopback or overlay address) while the viewer's newest report names a
+//! relay. The record line uses a report that arrived after the settle began,
+//! and names it last (`viewer_relay`). Each later report that changes the
+//! value writes one `session carrier reconciled (FR-148 P4)` line, sends one
+//! more `rc:session.stats`, and sends `rc:carrier` to the viewer, which a
+//! viewer that reads it shows as its relay or direct word. No decision reads
+//! the record: the lane's class and the path memory's key read [`carrier_on`]
+//! and [`carrier_of`] themselves, and the clamps read the constrained flag.
 
 use std::future::Future;
-use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::sync::{Arc, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use bson::oid::ObjectId;
 use tracing::{debug, info};
@@ -93,6 +108,7 @@ use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 
 use crate::carrier_rank::PathRoute;
+use crate::media_deadline::ViewerRelay;
 
 /// How long to wait for the first nomination after `Connected` (ICE has
 /// usually nominated by then; the DC pumps wait the same 3 s).
@@ -422,6 +438,196 @@ pub fn carrier_on(
     SessionCarrier::Direct
 }
 
+/// FR-148 AC33 (P4 step 4, D21) — the session's carrier once the viewer's
+/// report of its own leg is in: `rc:decodestat`'s `relay`, the transport of
+/// the viewer's own TURN relay when the pair the browser selected starts at
+/// one ([`ViewerRelay`]). The agent reads only its own end of the pair, and
+/// there the viewer's relay is never a `host` or `srflx` remote: it reads as
+/// a `relay` remote, or as a `prflx` one learnt from a check. A `relay`
+/// remote, or a `prflx` one at a relay candidate the far end signalled,
+/// reads `turn` already ([`carrier_on`], #3259). Any other `prflx` remote
+/// reads `direct` there, and only the viewer's report can show its leg to be
+/// relayed.
+///
+/// | `own` | The pair | The viewer's newest report | Reconciled |
+/// |---|---|---|---|
+/// | `direct` | off the mesh, a `prflx` remote | a relay: `udp`, `tcp` or `tls` | `turn`, or `turn_local` at a loopback or overlay address, by [`carrier_on`]'s address rule |
+/// | `direct` | a `host` or `srflx` remote | any | `direct` |
+/// | any | on the mesh | any | `own`: the overlay names the carrier there, and the viewer's leg is not the mesh's (D58) |
+/// | any other value | any | any | `own` |
+/// | any | any | none | `own` |
+///
+/// It only ever raises `direct`, so `turn` keeps its meaning and no other
+/// value moves. [`carrier_on`] and [`carrier_of`] stay what the lane's class
+/// and the path memory's key read.
+pub fn reconciled(
+    own: SessionCarrier,
+    pair: &PairView,
+    rides_the_overlay: bool,
+    viewer: Option<ViewerRelay>,
+) -> SessionCarrier {
+    if rides_the_overlay
+        || own != SessionCarrier::Direct
+        || pair.remote_kind != CandidateKind::Prflx
+        || viewer.is_none()
+    {
+        return own;
+    }
+    if crate::encode::relay_addr_is_fast_local(&pair.remote_addr) {
+        SessionCarrier::TurnLocal
+    } else {
+        SessionCarrier::Turn
+    }
+}
+
+/// A viewer report's word on the carrier lines, `none` without one.
+fn viewer_relay_word(viewer: Option<ViewerRelay>) -> &'static str {
+    viewer.map_or("none", ViewerRelay::word)
+}
+
+/// FR-148 AC33 — the session's carrier: the record read after the settle
+/// ([`observe`]), reconciled with the viewer's newest report of its own leg
+/// ([`reconciled`]). It holds the record's facts (the agent's own carrier,
+/// the pair, whether it rides the overlay), the viewer's newest report with
+/// the instant it arrived, and the value.
+///
+/// - **Before the record** the value is `None`, pending, and a report is only
+///   kept.
+/// - **At the record** a report is used only if it arrived at or after the
+///   settle's start: one from before, which can name a relay the browser
+///   leaves within the settle, never reaches the record line. A later stale
+///   one is undone by the next report, with a reconciled line each way.
+/// - **After the record** each report recomputes the value, and the newest
+///   wins: a report without `relay` clears the last one. A change writes one
+///   `session carrier reconciled (FR-148 P4)` line ([`emit_reconciled`]),
+///   and the caller sends one `rc:session.stats` and one `rc:carrier`.
+///
+/// The record's facts are set once, by the first observation to finish, as
+/// the set-once slot this replaced kept its first value. The report is kept
+/// here under every `video_deadline` value: the deadline lane's own copy
+/// ([`crate::media_deadline::ViewerRelayReport`]) keeps nothing under `off`.
+/// Nothing decides by the value: the pumps' clamps read their constrained
+/// flag, and the path memory's key reads [`carrier_of`] at its open.
+#[derive(Debug, Default)]
+pub struct CarrierRecord {
+    state: std::sync::Mutex<RecordState>,
+    /// Held across each `rc:carrier` send's read of the value and its write
+    /// ([`Self::tell`]).
+    wire: tokio::sync::Mutex<()>,
+}
+
+#[derive(Debug, Default)]
+struct RecordState {
+    /// The record's facts, set once.
+    facts: Option<RecordFacts>,
+    /// The viewer's newest report and when it arrived; `None` when the newest
+    /// `rc:decodestat` named no relay, or before one came.
+    viewer: Option<(ViewerRelay, Instant)>,
+    /// The session's carrier; `None` until the record.
+    value: Option<SessionCarrier>,
+}
+
+#[derive(Debug)]
+struct RecordFacts {
+    own: SessionCarrier,
+    /// The pair the record read; `None` when none was nominated in time.
+    pair: Option<PairView>,
+    rides_the_overlay: bool,
+}
+
+impl RecordFacts {
+    fn reconciled(&self, viewer: Option<ViewerRelay>) -> SessionCarrier {
+        match &self.pair {
+            Some(pair) => reconciled(self.own, pair, self.rides_the_overlay, viewer),
+            None => self.own,
+        }
+    }
+}
+
+impl CarrierRecord {
+    fn lock(&self) -> std::sync::MutexGuard<'_, RecordState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The session's carrier; `None` until the record.
+    pub fn get(&self) -> Option<SessionCarrier> {
+        self.lock().value
+    }
+
+    /// The record: the agent's own carrier for the pair it read after the
+    /// settle, that pair (`None` when none was nominated in time), whether it
+    /// rides the overlay, and when the settle began. Returns the carrier the
+    /// record line names and the viewer's report it took (the newest, if it
+    /// arrived at or after the settle's start). Only the first record is
+    /// kept; a later one is returned for its own line.
+    pub fn record(
+        &self,
+        own: SessionCarrier,
+        pair: Option<&PairView>,
+        rides_the_overlay: bool,
+        settle_began: Instant,
+    ) -> (SessionCarrier, Option<ViewerRelay>) {
+        let mut state = self.lock();
+        let viewer = state
+            .viewer
+            .filter(|(_, at)| *at >= settle_began)
+            .map(|(report, _)| report);
+        let facts = RecordFacts {
+            own,
+            pair: pair.cloned(),
+            rides_the_overlay,
+        };
+        let carrier = facts.reconciled(viewer);
+        if state.facts.is_none() {
+            state.facts = Some(facts);
+            state.value = Some(carrier);
+        }
+        (carrier, viewer)
+    }
+
+    /// One `rc:decodestat`'s report of the viewer's own relay
+    /// ([`ViewerRelay::of_decodestat`]), kept as the newest. After the
+    /// record it recomputes the value; a change writes the reconciled line
+    /// and returns `true`.
+    pub fn note(&self, session_id: ObjectId, report: Option<ViewerRelay>) -> bool {
+        self.note_at(session_id, report, Instant::now())
+    }
+
+    fn note_at(&self, session_id: ObjectId, report: Option<ViewerRelay>, at: Instant) -> bool {
+        let (from, to, pair) = {
+            let mut state = self.lock();
+            state.viewer = report.map(|r| (r, at));
+            let Some(facts) = &state.facts else {
+                return false;
+            };
+            let to = facts.reconciled(report);
+            let Some(pair) = facts.pair.clone() else {
+                return false;
+            };
+            let Some(from) = state.value.filter(|from| *from != to) else {
+                return false;
+            };
+            state.value = Some(to);
+            (from, to, pair)
+        };
+        emit_reconciled(session_id, from, to, report, &pair);
+        true
+    }
+
+    /// Hands the value to `send` with the order lock held across the read and
+    /// the write, so the sends write in the order they read: the newest
+    /// `rc:carrier` the viewer holds is the newest value, and a duplicate is
+    /// harmless.
+    pub async fn tell<F, Fut>(&self, send: F)
+    where
+        F: FnOnce(Option<SessionCarrier>) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let _order = self.wire.lock().await;
+        send(self.get()).await;
+    }
+}
+
 /// FR-148 P0 — what carries the agent's own TURN allocation for the
 /// nominated pair, which the carrier line names beside the carrier
 /// (`relay_transport`). A relay candidate names its relayed address, which
@@ -440,9 +646,9 @@ pub fn carrier_on(
 /// | host · srflx · prflx: no allocation of the agent's carries the pair, though the far end's relay may | `none` |
 /// | a relay without a stamp, a URL pair the fork does not gather (TURN over DTLS), or a type webrtc-rs could not name | `unknown`, never a guess |
 ///
-/// The browser's own transport to its TURN server never reaches the agent:
-/// a pair whose relay is the browser's reads `none`. The spellings are a
-/// field read's vocabulary: never rename one.
+/// The browser's own transport to its TURN server is the viewer's report
+/// (`viewer_relay`), never this field: a pair whose relay is the browser's
+/// reads `none`. The spellings are a field read's vocabulary: never rename one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RelayTransport {
     /// TURN over UDP.
@@ -675,23 +881,28 @@ pub(crate) async fn overlay_path(remote_addr: &str) -> Option<OverlayPath> {
 
 /// Observe the carrier of a session that just reached `Connected`: wait for
 /// the nomination, settle, read the pair once more, ask the overlay when the
-/// remote is one of its addresses, and record what the rule says. Logged at
-/// `info` with the pair, so a field read can check the recorded value
-/// against the addresses.
+/// remote is one of its addresses, and record what the rule says in
+/// `record`. Logged at `info` with the pair, so a field read can check the
+/// recorded value against the addresses. FR-148 AC33: the value recorded is
+/// reconciled with a viewer report that arrived after the settle began
+/// ([`CarrierRecord::record`]), and the line names that report last.
 ///
 /// FR-148 P4 step 2, phase B of D49: under `route` (the agent reads a route
 /// for the first pair) it also starts [`follow`] from that pair.
 pub async fn observe(
     pc: &Arc<RTCPeerConnection>,
     session_id: bson::oid::ObjectId,
-) -> SessionCarrier {
+    record: &CarrierRecord,
+) {
     let Some(first) = nominated(pc, NOMINATION_WAIT, REMOTE_READ_BUDGET).await else {
         debug!(%session_id, "session carrier: no nominated pair within the wait — unknown");
-        return SessionCarrier::Unknown;
+        record.record(SessionCarrier::Unknown, None, false, Instant::now());
+        return;
     };
     if first.rides.is_some() {
         tokio::spawn(follow(Arc::downgrade(pc), session_id, first.clone()));
     }
+    let settle_began = Instant::now();
     tokio::time::sleep(SETTLE).await;
     let (pair, relay, rides) = nominated_pair(pc, Duration::from_millis(500), REMOTE_READ_BUDGET)
         .await
@@ -705,19 +916,22 @@ pub async fn observe(
     } else {
         None
     };
-    let carrier = carrier_on(&pair, rides_the_overlay, overlay.as_ref());
-    emit(session_id, carrier, &pair, relay, overlay.as_ref());
-    carrier
+    let own = carrier_on(&pair, rides_the_overlay, overlay.as_ref());
+    let (carrier, viewer) = record.record(own, Some(&pair), rides_the_overlay, settle_began);
+    emit(session_id, carrier, &pair, relay, overlay.as_ref(), viewer);
 }
 
 /// The carrier line. Its field names and their order are pinned by a test,
-/// since a field read greps for them.
+/// since a field read greps for them. FR-148 AC33: `viewer_relay`, last, is
+/// the viewer's report the record took, the newest if it arrived after the
+/// settle began (`udp`, `tcp`, `tls`), and `none` otherwise.
 fn emit(
     session_id: bson::oid::ObjectId,
     carrier: SessionCarrier,
     pair: &PairView,
     relay: RelayTransport,
     overlay: Option<&OverlayPath>,
+    viewer: Option<ViewerRelay>,
 ) {
     info!(
         %session_id,
@@ -729,7 +943,31 @@ fn emit(
         remote_addr = %pair.remote_addr,
         overlay = ?overlay,
         remote_relay = pair.remote_relay.as_str(),
+        viewer_relay = viewer_relay_word(viewer),
         "session carrier recorded (FR-102 P9c)"
+    );
+}
+
+/// FR-148 AC33 — the reconciled line: the session's carrier before and after
+/// a viewer report changed it, that report (`none` when it names no relay),
+/// and the remote of the pair the record read. Not a path change: the pair is
+/// the record's. Its field names and their order are pinned by a test, since
+/// a field read greps for them.
+fn emit_reconciled(
+    session_id: ObjectId,
+    from: SessionCarrier,
+    to: SessionCarrier,
+    viewer: Option<ViewerRelay>,
+    pair: &PairView,
+) {
+    info!(
+        %session_id,
+        from = from.as_str(),
+        to = to.as_str(),
+        viewer_relay = viewer_relay_word(viewer),
+        remote_typ = ?pair.remote_kind,
+        remote_addr = %pair.remote_addr,
+        "session carrier reconciled (FR-148 P4)"
     );
 }
 
@@ -1164,6 +1402,355 @@ mod tests {
         assert_eq!(carrier_of(&mesh, None), SessionCarrier::Unknown);
     }
 
+    /// FR-148 AC33, #3732's first shape: a direct pair, host to
+    /// peer-reflexive, reads direct. A prflx remote nothing shows to be a
+    /// relay (a direct session behind a symmetric NAT learns its peer so)
+    /// stays `direct` with no report, at the record and after it, and so
+    /// does one whose viewer reports no relay.
+    #[test]
+    fn a_direct_pair_host_to_prflx_reads_direct() {
+        use CandidateKind::{Host, Prflx};
+        let sid = ObjectId::new();
+        let p = pair(Host, "192.168.1.9", Prflx, "203.0.113.7");
+        let own = carrier_of(&p, None);
+        assert_eq!(own, SessionCarrier::Direct);
+        assert_eq!(reconciled(own, &p, false, None), SessionCarrier::Direct);
+        let record = CarrierRecord::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            record.record(own, Some(&p), false, t0),
+            (SessionCarrier::Direct, None)
+        );
+        assert_eq!(record.get(), Some(SessionCarrier::Direct));
+        // A viewer on no relay reports none: nothing changes.
+        assert!(!record.note_at(sid, None, t0 + Duration::from_secs(1)));
+        assert_eq!(record.get(), Some(SessionCarrier::Direct));
+    }
+
+    /// FR-148 AC33, #3732's second shape: a relay learnt as peer-reflexive
+    /// reads relay. One the far end signalled reads `turn` already (#3259),
+    /// with or without the viewer's report. One that no signalled relay
+    /// candidate is at reads `turn` once the viewer reports its relay over
+    /// UDP, TCP or TLS, and `turn_local` at a fast-local address, by the
+    /// address rule a signalled relay remote takes.
+    #[test]
+    fn a_relay_learnt_as_prflx_reads_relay() {
+        use CandidateKind::{Host, Prflx};
+        use RemoteRelay::{NotShown, Signalled};
+        let relays = [ViewerRelay::Udp, ViewerRelay::Tcp, ViewerRelay::Tls];
+        let signalled = pair_with(Host, "192.168.1.9", Prflx, "203.0.113.7", Signalled);
+        let own = carrier_of(&signalled, None);
+        assert_eq!(own, SessionCarrier::Turn);
+        for viewer in std::iter::once(None).chain(relays.map(Some)) {
+            assert_eq!(
+                reconciled(own, &signalled, false, viewer),
+                SessionCarrier::Turn,
+                "signalled, {viewer:?}"
+            );
+        }
+        for (addr, want) in [
+            ("203.0.113.7", SessionCarrier::Turn),
+            ("2001:db8::7", SessionCarrier::Turn),
+            ("127.0.0.1", SessionCarrier::TurnLocal),
+            ("::1", SessionCarrier::TurnLocal),
+        ] {
+            let unsignalled = pair_with(Host, "192.168.1.9", Prflx, addr, NotShown);
+            let own = carrier_of(&unsignalled, None);
+            assert_eq!(own, SessionCarrier::Direct, "{addr}: today's record");
+            for viewer in relays {
+                assert_eq!(
+                    reconciled(own, &unsignalled, false, Some(viewer)),
+                    want,
+                    "unsignalled at {addr}, {viewer:?}"
+                );
+            }
+        }
+    }
+
+    /// The three relay transports a viewer can report.
+    const VIEWER_RELAYS: [ViewerRelay; 3] = [ViewerRelay::Udp, ViewerRelay::Tcp, ViewerRelay::Tls];
+
+    /// FR-148 AC33 — on the mesh the overlay names the carrier, and the
+    /// viewer's report is ignored (D58: the viewer's leg is not the mesh's).
+    /// The guard is the pair's `rides`, not its range: a pair the agent reads
+    /// as riding the mesh is never raised, whatever its addresses.
+    #[test]
+    fn on_the_mesh_the_viewer_report_is_ignored() {
+        use CandidateKind::{Host, Prflx};
+        let mesh = pair(Host, "100.64.0.9", Prflx, "100.64.0.7");
+        for overlay in [
+            Some(OverlayPath::Direct),
+            Some(OverlayPath::Relay(Some("turn".into()))),
+            Some(OverlayPath::Relay(Some("derp".into()))),
+            Some(OverlayPath::Relay(Some("org".into()))),
+            Some(OverlayPath::Other("tunnel".into())),
+            None,
+        ] {
+            let own = carrier_on(&mesh, true, overlay.as_ref());
+            for viewer in VIEWER_RELAYS {
+                assert_eq!(
+                    reconciled(own, &mesh, true, Some(viewer)),
+                    own,
+                    "{overlay:?}, {viewer:?}"
+                );
+            }
+        }
+        let routed = pair(Host, "192.168.1.9", Prflx, "203.0.113.7");
+        assert_eq!(
+            reconciled(
+                SessionCarrier::Direct,
+                &routed,
+                true,
+                Some(ViewerRelay::Udp)
+            ),
+            SessionCarrier::Direct
+        );
+        // And through the record: a report after it changes nothing.
+        let record = CarrierRecord::default();
+        let t0 = Instant::now();
+        record.record(SessionCarrier::OverlayDirect, Some(&mesh), true, t0);
+        assert!(!record.note_at(ObjectId::new(), Some(ViewerRelay::Udp), t0));
+        assert_eq!(record.get(), Some(SessionCarrier::OverlayDirect));
+    }
+
+    /// FR-148 AC33 — the report only ever raises `direct`, and only on a
+    /// `prflx` remote: a `host` or `srflx` remote stays `direct` (a viewer's
+    /// relay never shows as either), and `turn`, `turn_local`, the mesh's
+    /// values and `unknown` keep their meaning.
+    #[test]
+    fn the_report_only_raises_direct_on_a_prflx_remote() {
+        use CandidateKind::{Host, Prflx, Relay, Srflx, Unspecified};
+        for remote in [Host, Srflx, Relay, Unspecified] {
+            let p = pair(Host, "192.168.1.9", remote, "203.0.113.7");
+            for viewer in VIEWER_RELAYS {
+                assert_eq!(
+                    reconciled(SessionCarrier::Direct, &p, false, Some(viewer)),
+                    SessionCarrier::Direct,
+                    "{remote:?}, {viewer:?}"
+                );
+            }
+        }
+        let prflx = pair(Host, "192.168.1.9", Prflx, "203.0.113.7");
+        for own in SessionCarrier::ALL {
+            if own == SessionCarrier::Direct {
+                continue;
+            }
+            for viewer in VIEWER_RELAYS {
+                assert_eq!(
+                    reconciled(own, &prflx, false, Some(viewer)),
+                    own,
+                    "{own:?}, {viewer:?}"
+                );
+            }
+        }
+    }
+
+    /// FR-148 AC33 — with no report the record is today's: for every pair of
+    /// candidate types, at every address the cells above use, each
+    /// remote-relay read, on the mesh and off it, `reconciled` gives the
+    /// rule's carrier back, and so does the record.
+    #[test]
+    fn no_report_is_todays_record() {
+        use CandidateKind::{Host, Prflx, Relay, Srflx, Unspecified};
+        let kinds = [Host, Srflx, Prflx, Relay, Unspecified];
+        let addrs = [
+            "192.168.1.9",
+            "198.51.100.4",
+            "203.0.113.7",
+            "2001:db8::7",
+            "127.0.0.1",
+            "::1",
+            "100.64.0.7",
+            "fd72:6f6f:6d6c::7",
+        ];
+        let overlays = [
+            None,
+            Some(OverlayPath::Direct),
+            Some(OverlayPath::Relay(Some("turn".into()))),
+            Some(OverlayPath::Relay(Some("derp".into()))),
+            Some(OverlayPath::Relay(Some("org".into()))),
+            Some(OverlayPath::Relay(None)),
+            Some(OverlayPath::Other("tunnel".into())),
+        ];
+        let t0 = Instant::now();
+        for local in kinds {
+            for remote in kinds {
+                for local_addr in addrs {
+                    for remote_addr in addrs {
+                        for remote_relay in RemoteRelay::ALL {
+                            let p = pair_with(local, local_addr, remote, remote_addr, remote_relay);
+                            for (rides, overlay) in std::iter::once((false, None))
+                                .chain(overlays.iter().map(|o| (true, o.as_ref())))
+                            {
+                                let own = carrier_on(&p, rides, overlay);
+                                assert_eq!(reconciled(own, &p, rides, None), own, "{p:?}");
+                                let record = CarrierRecord::default();
+                                assert_eq!(record.record(own, Some(&p), rides, t0), (own, None));
+                                assert_eq!(record.get(), Some(own), "{p:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// FR-148 AC33 — the record line uses a report only if it arrived at or
+    /// after the settle's start: one from before (the browser's first
+    /// selection can name a relay it leaves within the settle) never reaches
+    /// the line, and the next report after the record recomputes the value.
+    /// Only the first record is kept.
+    #[test]
+    fn the_record_line_uses_a_report_from_after_the_settle_only() {
+        use CandidateKind::{Host, Prflx};
+        let p = pair(Host, "192.168.1.9", Prflx, "203.0.113.7");
+        let sid = ObjectId::new();
+        let t0 = Instant::now();
+        let settle = t0 + Duration::from_millis(500);
+        // Before the settle: kept, not used.
+        let before = CarrierRecord::default();
+        assert!(!before.note_at(sid, Some(ViewerRelay::Udp), t0));
+        assert_eq!(before.get(), None, "pending until the record");
+        assert_eq!(
+            before.record(SessionCarrier::Direct, Some(&p), false, settle),
+            (SessionCarrier::Direct, None)
+        );
+        // At and after the settle's start: used, and named.
+        for at in [settle, settle + Duration::from_millis(900)] {
+            let after = CarrierRecord::default();
+            assert!(!after.note_at(sid, Some(ViewerRelay::Tls), at));
+            assert_eq!(
+                after.record(SessionCarrier::Direct, Some(&p), false, settle),
+                (SessionCarrier::Turn, Some(ViewerRelay::Tls))
+            );
+            assert_eq!(after.get(), Some(SessionCarrier::Turn));
+        }
+        // A newer report without the key clears an older one.
+        let cleared = CarrierRecord::default();
+        cleared.note_at(sid, Some(ViewerRelay::Udp), settle);
+        cleared.note_at(sid, None, settle + Duration::from_millis(100));
+        assert_eq!(
+            cleared.record(SessionCarrier::Direct, Some(&p), false, settle),
+            (SessionCarrier::Direct, None)
+        );
+        // The report from before the settle was not used; the next one, after
+        // the record, recomputes the value.
+        assert!(before.note_at(sid, Some(ViewerRelay::Udp), settle + Duration::from_secs(1)));
+        assert_eq!(before.get(), Some(SessionCarrier::Turn));
+        // A second observation's record is its own line's, and kept nowhere.
+        assert_eq!(
+            before
+                .record(SessionCarrier::Unknown, None, false, settle)
+                .0,
+            SessionCarrier::Unknown
+        );
+        assert_eq!(before.get(), Some(SessionCarrier::Turn));
+    }
+
+    /// FR-148 AC33 — after the record each report recomputes the value, and
+    /// the newest wins: a relay report raises `direct` once, with one
+    /// reconciled line; a repeat, or another relay transport, changes
+    /// nothing; a report without `relay` gives `direct` back, with one more.
+    #[test]
+    fn a_report_after_the_record_reconciles_once_and_follows_the_newest() {
+        use CandidateKind::{Host, Prflx};
+        let sid = ObjectId::new();
+        let p = pair(Host, "192.168.1.9", Prflx, "203.0.113.7");
+        let record = CarrierRecord::default();
+        let t0 = Instant::now();
+        record.record(SessionCarrier::Direct, Some(&p), false, t0);
+        let mut seen = Vec::new();
+        let out = logged(|| {
+            for report in [
+                Some(ViewerRelay::Udp),
+                Some(ViewerRelay::Udp),
+                Some(ViewerRelay::Tcp),
+                None,
+                None,
+            ] {
+                seen.push((record.note_at(sid, report, t0), record.get()));
+            }
+        });
+        let (turn, direct) = (Some(SessionCarrier::Turn), Some(SessionCarrier::Direct));
+        assert_eq!(
+            seen,
+            [
+                (true, turn),
+                (false, turn),
+                (false, turn),
+                (true, direct),
+                (false, direct)
+            ]
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out:?}");
+        for (line, (from, to, relay)) in lines.iter().zip([
+            ("\"direct\"", "\"turn\"", "\"udp\""),
+            ("\"turn\"", "\"direct\"", "\"none\""),
+        ]) {
+            assert!(
+                line.contains("session carrier reconciled (FR-148 P4)"),
+                "{line}"
+            );
+            assert!(line.contains(&format!("from={from}")), "{line}");
+            assert!(line.contains(&format!("to={to}")), "{line}");
+            assert!(line.contains(&format!("viewer_relay={relay}")), "{line}");
+        }
+    }
+
+    /// FR-148 AC33 — the `rc:carrier` sends write in the order they read the
+    /// value: a send that read before a change writes before the send that
+    /// read after it, so the viewer's newest message is the newest value.
+    #[tokio::test]
+    async fn the_carrier_sends_write_in_the_order_they_read() {
+        use CandidateKind::{Host, Prflx};
+        let record = Arc::new(CarrierRecord::default());
+        let p = pair(Host, "192.168.1.9", Prflx, "203.0.113.7");
+        record.record(SessionCarrier::Direct, Some(&p), false, Instant::now());
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel::<()>();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let first = tokio::spawn({
+            let (record, written) = (record.clone(), written.clone());
+            async move {
+                record
+                    .tell(move |code| async move {
+                        let _ = read_tx.send(());
+                        let _ = go_rx.await;
+                        written.lock().unwrap().push(code);
+                    })
+                    .await;
+            }
+        });
+        read_rx.await.unwrap();
+        // The value changes while the first send holds what it read.
+        assert!(record.note(ObjectId::new(), Some(ViewerRelay::Udp)));
+        let second = tokio::spawn({
+            let (record, written) = (record.clone(), written.clone());
+            async move {
+                record
+                    .tell(move |code| async move {
+                        written.lock().unwrap().push(code);
+                    })
+                    .await;
+            }
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            written.lock().unwrap().is_empty(),
+            "the second send waits for the first"
+        );
+        go_tx.send(()).unwrap();
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(
+            *written.lock().unwrap(),
+            [Some(SessionCarrier::Direct), Some(SessionCarrier::Turn)]
+        );
+    }
+
     /// #3259 — the remote relay's rule: a relay remote is the far end's
     /// relay by construction; a prflx remote is one only at the exact
     /// address, port and transport of a relay candidate the far end
@@ -1376,7 +1963,8 @@ mod tests {
 
     /// FR-148 P0 — the carrier line's field names and their order, which a
     /// field read greps for (`scripts/rc-path-report.cjs`): the relay
-    /// transport follows the carrier, and #3259's remote relay comes last.
+    /// transport follows the carrier, then #3259's remote relay, and FR-148
+    /// AC33's viewer relay comes last.
     #[test]
     fn the_carrier_line_names_its_fields() {
         let sid = bson::oid::ObjectId::parse_str("65a1b2c3d4e5f60718293a4b").unwrap();
@@ -1386,7 +1974,16 @@ mod tests {
             CandidateKind::Srflx,
             "198.51.100.5",
         );
-        let out = logged(|| emit(sid, SessionCarrier::Turn, &p, RelayTransport::Tls, None));
+        let out = logged(|| {
+            emit(
+                sid,
+                SessionCarrier::Turn,
+                &p,
+                RelayTransport::Tls,
+                None,
+                None,
+            )
+        });
         let mut rest = out.as_str();
         for want in [
             " INFO ",
@@ -1400,6 +1997,7 @@ mod tests {
             "remote_addr=198.51.100.5",
             "overlay=None",
             "remote_relay=\"none\"",
+            "viewer_relay=\"none\"",
         ] {
             let at = rest
                 .find(want)
@@ -1416,7 +2014,16 @@ mod tests {
             "198.51.100.5",
             RemoteRelay::Signalled,
         );
-        let out = logged(|| emit(sid, carrier_of(&p, None), &p, RelayTransport::NoRelay, None));
+        let out = logged(|| {
+            emit(
+                sid,
+                carrier_of(&p, None),
+                &p,
+                RelayTransport::NoRelay,
+                None,
+                Some(ViewerRelay::Udp),
+            )
+        });
         let mut rest = out.as_str();
         for want in [
             "carrier=\"turn\"",
@@ -1425,12 +2032,57 @@ mod tests {
             "remote_typ=Prflx",
             "remote_addr=198.51.100.5",
             "remote_relay=\"signalled\"",
+            "viewer_relay=\"udp\"",
         ] {
             let at = rest
                 .find(want)
                 .unwrap_or_else(|| panic!("{want:?} is not in order in {out:?}"));
             rest = &rest[at + want.len()..];
         }
+    }
+
+    /// FR-148 AC33 — the reconciled line's field names and their order, which
+    /// the path scripts read by its message (`scripts/rc-path-report.cjs`,
+    /// `scripts/rc-path-timeline.cjs`): the carrier before and after, the
+    /// viewer's report, and the record's remote. One line.
+    #[test]
+    fn the_reconciled_line_names_its_fields() {
+        let sid = bson::oid::ObjectId::parse_str("65a1b2c3d4e5f60718293a4b").unwrap();
+        let p = pair(
+            CandidateKind::Host,
+            "192.0.2.10",
+            CandidateKind::Prflx,
+            "198.51.100.5",
+        );
+        let out = logged(|| {
+            emit_reconciled(
+                sid,
+                SessionCarrier::Direct,
+                SessionCarrier::Turn,
+                Some(ViewerRelay::Tcp),
+                &p,
+            )
+        });
+        let mut rest = out.as_str();
+        for want in [
+            " INFO ",
+            "session carrier reconciled (FR-148 P4)",
+            "session_id=65a1b2c3d4e5f60718293a4b",
+            "from=\"direct\"",
+            "to=\"turn\"",
+            "viewer_relay=\"tcp\"",
+            "remote_typ=Prflx",
+            "remote_addr=198.51.100.5",
+        ] {
+            let at = rest
+                .find(want)
+                .unwrap_or_else(|| panic!("{want:?} is not in order in {out:?}"));
+            rest = &rest[at + want.len()..];
+        }
+        assert_eq!(out.lines().count(), 1, "{out:?}");
+        let out =
+            logged(|| emit_reconciled(sid, SessionCarrier::Turn, SessionCarrier::Direct, None, &p));
+        assert!(out.contains("viewer_relay=\"none\""), "{out:?}");
     }
 
     /// The credentials the loopback TURN server takes.
