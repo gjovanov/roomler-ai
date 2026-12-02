@@ -81,10 +81,12 @@ impl Busy {
     pub fn unforceable(&self) -> bool {
         self.net_transition || self.install_in_flight
     }
-}
 
-impl std::fmt::Display for Busy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    /// FR-156 P2b — what is live, one word per part, as `Display` joins
+    /// them: the `waits_for` of the report's word while a push waits
+    /// (`UpdateWaitWord`). Counts and states only, never a peer, a user or a
+    /// path. Empty when nothing is.
+    pub fn words(&self) -> Vec<String> {
         let mut parts: Vec<String> = Vec::new();
         if self.rc_sessions > 0 {
             parts.push(format!("{} remote-control session(s)", self.rc_sessions));
@@ -107,6 +109,13 @@ impl std::fmt::Display for Busy {
         if self.install_in_flight {
             parts.push("an install of this daemon's own is in flight".into());
         }
+        parts
+    }
+}
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let parts = self.words();
         if parts.is_empty() {
             f.write_str("nothing")
         } else {

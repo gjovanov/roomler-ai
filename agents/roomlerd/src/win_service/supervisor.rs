@@ -4267,6 +4267,26 @@ mod tests {
         assert_eq!(named, ["ROOMLERD_LIVE_WORK_PROOF=0"]);
     }
 
+    /// FR-156 P2b — the push deadline's switch the service hands on replaces
+    /// the person's own of that name, as D6's does: the worker runs the
+    /// updater's loop and says the verb, and reads the service's value.
+    #[test]
+    fn the_services_push_deadline_switch_replaces_the_persons_own() {
+        let env = worker_env(|suffix| {
+            (suffix == tunnel_core::env::UPDATE_DEADLINE).then(|| "0".to_string())
+        });
+        let base = vec![wide(r"Path=C:\Windows"), wide("roomlerd_update_deadline=1")];
+        let block = merge_env_block(base, &env).unwrap();
+        let named: Vec<String> = entries_of(&block)
+            .into_iter()
+            .filter(|e| {
+                e.to_ascii_uppercase()
+                    .starts_with("ROOMLERD_UPDATE_DEADLINE=")
+            })
+            .collect();
+        assert_eq!(named, ["ROOMLERD_UPDATE_DEADLINE=0"]);
+    }
+
     /// FR-156 D6 — the control-path switch the service hands on replaces the
     /// person's own of that name, as P1c-5's does: the worker runs the update
     /// gate, and reads the service's value.
