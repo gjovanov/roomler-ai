@@ -1995,7 +1995,7 @@ flowchart LR
 | A reopen that finds no capture | the pump waits on it for an hour, and nobody is told | the stage stops. The pump sends FR-80's notice to its viewer and the followers, the plan's `stopped` reads `no_capture` with the code and the backend's words, and the pump ends |
 | The transport flip's reopen | the pump reopens, in its `recapture` timer | the pump asks the stage, which reopens on its own thread |
 | The pipeline's liveness beat | an open holds the pump's loop, so 10 s into one the pipeline reads stale (rc.443) | a reopen holds nothing: the loop beats through it |
-| The session's end, or an aborted pump | the capture drops with the pump | the pump's end stops the stage and waits up to 1 s (`STOP_WAIT`) for it to let go of its capture, on its own thread. A stage still inside a capture's call ends when the call comes back, with one WARN |
+| The session's end, or an aborted pump | the capture drops with the pump | the pump's end stops the stage and waits up to 1 s (`STOP_WAIT`) for it to let go of its capture, on its own thread. An ask or an open in flight finishes first, and nothing bounds one that blocks: a Windows open (the SYSTEM-context worker's desktop and seat retries, its device) or a portal ask whose helper has exited can run past 1 s. The drop then returns with one WARN, and the stage drops the capture on its own thread when the call comes back. The pump's own clock waited out the same open inline |
 
 **What an ask came back with.** A capture's `Ok(None)` had six meanings, and the
 pump could not tell them apart (FR-135 §2.4). On the stage each ask is named
