@@ -2292,7 +2292,7 @@ is theirs.
 
 | id | what it is | who sends it |
 |---|---|---|
-| `machine_id` | a hash of the client's name, the `HOSTNAME` variable (`COMPUTERNAME` on Windows, `unknown` when it is not set), the OS and the architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1410`) | every client; every server keys by it |
+| `machine_id` | a hash of the client's name, the `HOSTNAME` variable (`COMPUTERNAME` on Windows, `unknown` when it is not set), the OS and the architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1466`) | every client; every server keys by it |
 | `instance_id` | 32 lowercase hex characters the install made at random and keeps on its machine ([FR-159](fr/FR-159-tunnel-client-identity.md) D1) | an FR-159 client, beside `machine_id` (D2). No released client sends it yet: that is FR-159's P2 |
 
 The `machine_id` is a guess at the machine. Where `HOSTNAME` is not set, two machines
@@ -2612,12 +2612,34 @@ after that, and the one write of `quarantined` (`quarantine`, `:478`) has no cal
 the integration tests. Only a write to the database sets or lifts them, as with a
 device's quarantine ([device-credentials.md](device-credentials.md#a-revived-device-starts-from-a-new-devices-settings-3627)).
 
-On Unix, `forward` and `socks5` without `--daemon` keep SIGPIPE ignored while they run
-(`Command::on_broken_pipe`, `agents/roomler-cli/src/cli.rs:904`). A write to a socket
-the server has closed returns an error, so the command still ends with the status and
-the line above, never by the signal (exit 141 through the `roomler` shim, #4639), and
-a log line whose reader has gone is dropped. Every other command, the `--daemon` forms
-included, ends quietly on a closed pipe, as a Unix tool does.
+On Unix, the four commands that talk to the server from their own process keep SIGPIPE
+ignored while they run (`Command::on_broken_pipe`, `agents/roomler-cli/src/cli.rs:921`):
+`forward` and `socks5` without `--daemon`, `enroll` and `self-update`. On Linux a write
+to a socket the server has closed then returns an error, never the signal (exit 141
+through the `roomler` shim). The write that raises it is `writev(2)`, which takes no
+`MSG_NOSIGNAL`: rustls writes every TLS record with it, as on the tunnel's `wss://`
+socket (#4639), and hyper writes a plaintext request with it (#4707): an enrollment's
+or a self-update's to a loopback server, or a self-update's under
+`allow_plaintext_server`. `enroll` and `self-update` speak TLS through native-tls
+today, which writes with `send(.., MSG_NOSIGNAL)`, so their HTTPS requests never
+raised it; reqwest 0.13 defaults to rustls. On macOS every socket std and mio make
+carries `SO_NOSIGPIPE`, so no socket write raises it there.
+
+| Command | A write meets a socket the server has closed | Nothing reads its stdout |
+|---|---|---|
+| `forward`, `socks5` | the session ends, and a refusal that cannot heal still ends the command with the status and the line above | a log line is dropped (`LogStdout`, `cli.rs:1003`), and it serves on |
+| `enroll` (`enroll_cmd`, `cli.rs:1414`) | it says what failed and exits 1, and no config is written | its line is dropped: 0 once the config is written, 1 when the enrollment fails |
+| `self-update` (`self_update`, `agents/roomler-cli/src/update.rs:131`) | it says what failed and exits 1, and nothing is installed | its lines are dropped: 0 once it has checked or installed, 1 when it fails |
+
+`enroll` and `self-update` say their lines with `say!` (`print_line`, `cli.rs:1042`) on
+every OS, which drops a line whose reader has gone (`unless_epipe`, `cli.rs:1026`).
+`println!` panics on such a line once the signal is ignored, and on Windows, which has
+no SIGPIPE, it panicked already (exit 101). Where its stdout or stderr is not a
+terminal, `self-update`'s `.deb` install gives dpkg a pipe in its place and says dpkg's
+lines through the same writer (`run_to_its_end`, `agents/roomler-cli/src/update.rs:610`;
+`write_line`, `cli.rs:1054`), so dpkg runs to its end when that reader has gone. Every
+other command, the `--daemon` forms included, ends quietly on a closed pipe, as a Unix
+tool does.
 
 The mesh (`roomler socks5` without `--agent`) runs one proxy per device it is asked
 for. A refusal of the client itself ends the process the same way; a refused device,
@@ -3001,7 +3023,7 @@ client; a second use answers 401 `This enrollment token has already been used`, 
 a retryable 503 means the server could not check, with the token still good. The
 client's `machine_id` is a hash of `--name`, the `HOSTNAME` environment variable
 (`COMPUTERNAME` on Windows, `unknown` where it is not set), the OS and the
-architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1410`), so running
+architecture (`derive_machine_id`, `agents/roomler-cli/src/cli.rs:1466`), so running
 `enroll` again with the same name, in the same environment, re-enrolls the same client.
 The variable is often not set on Linux and macOS, and two machines enrolled there under
 one name then send one id, so the server takes the second for the first (#4479);
