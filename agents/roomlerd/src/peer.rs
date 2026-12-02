@@ -8495,7 +8495,7 @@ async fn media_pump_ffmpeg_dc(
                 // stage), so a slow encode reads the motion a fast one does.
                 if let Some(took) = stage.as_ref().and_then(|s| s.took()) {
                     (frame_captured_at, area_judged, frame_significant) =
-                        took.judge(&arc, &mut idle_refine, |flip, area_pm| {
+                        took.judge(&mut idle_refine, |flip, area_pm| {
                             info!(
                                 %session_id,
                                 codec_label,

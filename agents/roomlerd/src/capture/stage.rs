@@ -12,7 +12,8 @@
 //!   and admits the first frame at or after it, so it reads back no frame the
 //!   cadence would drop.
 //! - [`LatestSlot`] holds one frame. A frame the pump has not taken yet is
-//!   replaced, and its damage and its motion pass on to its replacement.
+//!   replaced, and its motion passes on to its replacement, whose damage then
+//!   reads unknown: nothing on the pump reads a staged frame's damage.
 //! - [`CaptureEvent`] names what an ask came back with: the pump read one
 //!   `Ok(None)` six ways (§2.4).
 //! - A lost capture is reopened on the stage: the old one is dropped first, then
@@ -43,8 +44,8 @@ use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    CaptureArm, CaptureUnavailable, CaptureUnavailableCode, Damage, DirtyRect, Frame,
-    ReopenBackoff, ScreenCapture, WaitFor,
+    CaptureArm, CaptureUnavailable, CaptureUnavailableCode, Damage, Frame, ReopenBackoff,
+    ScreenCapture, WaitFor,
 };
 use crate::encode::rate_profile::{IdleRefine, RefineFlip};
 use crate::media_paths::{MediaPath, MediaPaths};
@@ -75,10 +76,6 @@ const LINE_EVERY: Duration = Duration::from_secs(30);
 /// takes nothing for four seconds at 60 frames a second. `idle_refine` keeps no
 /// more than that in its window either.
 const MAX_MOTION: usize = 240;
-
-/// The most damage rects a union keeps before it becomes their bounding box,
-/// which over-counts: the safe direction for motion.
-const MAX_RECTS: usize = 256;
 
 /// FR-135 R4b — does this session's FFmpeg DataChannel pump run its capture on
 /// a stage? Read once, where the capture opens, from the session's media paths
@@ -413,50 +410,19 @@ impl Staged {
         }
     }
 
-    /// Take on what `older`, a frame the pump never took, stood for: its damage
-    /// into this frame's, and its motion before this frame's own.
+    /// Take on what `older`, a frame the pump never took, stood for: its motion
+    /// before this frame's own. This frame's damage then reads unknown, the
+    /// answer that over-counts: it no longer says all that changed since the
+    /// frame the pump took last. Nothing on the pump reads it: the staged
+    /// branch judges the motion ([`Took::judge`]), and the encoders read none.
     pub fn absorb(&mut self, older: &mut Staged) {
-        self.frame.damage = union_damage(&older.frame, &self.frame);
+        self.frame.damage = Damage::Unknown;
         let mut motion = std::mem::take(&mut older.motion);
         motion.append(&mut self.motion);
         if motion.len() > MAX_MOTION {
             motion.drain(..motion.len() - MAX_MOTION);
         }
         self.motion = motion;
-    }
-}
-
-/// What changed since the frame before `older`, as `newer` carries it once
-/// `older` is never encoded: both frames' rects. Unknown when either is, or
-/// when the two differ in size (an encoder rebuilds at a size change anyway).
-pub fn union_damage(older: &Frame, newer: &Frame) -> Damage {
-    if (older.width, older.height) != (newer.width, newer.height) {
-        return Damage::Unknown;
-    }
-    match (&older.damage, &newer.damage) {
-        (Damage::Tracked(a), Damage::Tracked(b)) => {
-            let mut rects = Vec::with_capacity(a.len() + b.len());
-            rects.extend_from_slice(a);
-            rects.extend_from_slice(b);
-            if rects.len() > MAX_RECTS {
-                rects = vec![bounding_box(&rects)];
-            }
-            Damage::Tracked(rects)
-        }
-        _ => Damage::Unknown,
-    }
-}
-
-fn bounding_box(rects: &[DirtyRect]) -> DirtyRect {
-    let x = rects.iter().map(|r| r.x).min().unwrap_or(0);
-    let y = rects.iter().map(|r| r.y).min().unwrap_or(0);
-    let right = rects.iter().map(|r| r.x + r.w).max().unwrap_or(0);
-    let bottom = rects.iter().map(|r| r.y + r.h).max().unwrap_or(0);
-    DirtyRect {
-        x,
-        y,
-        w: right - x,
-        h: bottom - y,
     }
 }
 
@@ -606,23 +572,16 @@ impl Took {
     /// for was major motion. `on_flip` is the pump's line for a flip.
     ///
     /// The area leg judged it when it judged every capture it stands for: each
-    /// one tracked its damage. The frame's own damage can read unknown though
-    /// each did, after a size change, and the bytes leg would then count the
-    /// same captures again.
+    /// one tracked its damage. A staged frame stands for one capture or more
+    /// ([`Staged::new`]), so its motion is never empty, and its own damage,
+    /// unknown once it replaced a frame, is not read: the bytes leg would then
+    /// count the same captures again.
     pub fn judge(
         &self,
-        frame: &Frame,
         refine: &mut IdleRefine,
         on_flip: impl FnMut(RefineFlip, u32),
     ) -> (Option<Instant>, bool, bool) {
-        let area_judged = if self.motion.is_empty() {
-            frame
-                .damage
-                .area_permille(frame.width as u64 * frame.height as u64)
-                .is_some()
-        } else {
-            self.motion.iter().all(|m| m.area_pm.is_some())
-        };
+        let area_judged = self.motion.iter().all(|m| m.area_pm.is_some());
         let significant = replay_motion(refine, &self.motion, on_flip);
         (Some(self.captured_at), area_judged, significant)
     }
@@ -813,9 +772,9 @@ impl Stage {
     /// When a hold ends, the frame the stage kept through it was captured
     /// before the gate opened, so the pump does not take it as it is: it is
     /// withheld here, before the pump's next take, and the stage asks at once.
-    /// Its next frame takes the kept one's damage and motion in; or, when the
-    /// capture says nothing changed, the kept frame is the screen now, and goes
-    /// to the pump stamped then.
+    /// Its next frame takes the kept one's motion in; or, when the capture
+    /// says nothing changed, the kept frame is the screen now, and goes to the
+    /// pump stamped then.
     pub fn pace(&self, paced: Option<u32>) {
         let shared = &self.shared;
         let released = shared.held.swap(false, Ordering::AcqRel);
@@ -1224,7 +1183,7 @@ impl Run {
                     // The cadence admits the first frame at or after its tick,
                     // and moves its grid on. The stage asks no sooner than its
                     // tick, so no frame comes before it; one that did would go
-                    // to the slot all the same, its damage and motion with it.
+                    // to the slot all the same, its motion with it.
                     if self.cadence.admit(now) {
                         counts.frames += 1;
                     } else {
@@ -1415,7 +1374,7 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::{FrameData, NoopCapture, PixelFormat, StoppedAtScreen};
+    use crate::capture::{DirtyRect, FrameData, NoopCapture, PixelFormat, StoppedAtScreen};
     use crate::media_paths::{parse, resolve};
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
@@ -2031,9 +1990,8 @@ mod tests {
         let mut fast_major = 0;
         for (at, area) in &captures {
             let staged = Staged::new(frame_moving(*area), *at);
-            let (_, judged, major) = took(&staged).judge(&staged.frame, &mut fast, |flip, _| {
-                fast_flips.push((*at, flip))
-            });
+            let (_, judged, major) =
+                took(&staged).judge(&mut fast, |flip, _| fast_flips.push((*at, flip)));
             assert!(judged, "a tracked capture is the area leg's");
             if major {
                 fast_major += 1;
@@ -2055,7 +2013,7 @@ mod tests {
                     .iter()
                     .filter(|m| m.area_pm.is_some_and(|a| a >= 400))
                     .count();
-                let (at, judged, _) = took(&taken).judge(&taken.frame, &mut slow, |flip, _| {
+                let (at, judged, _) = took(&taken).judge(&mut slow, |flip, _| {
                     slow_flips.push((taken.captured_at, flip));
                 });
                 assert_eq!(at, Some(taken.captured_at));
@@ -2074,9 +2032,10 @@ mod tests {
 
     /// Finding 6 of #4782's review — the area leg judges each capture a staged
     /// frame stands for, so the bytes leg skips the frame exactly when every
-    /// capture was tracked: a fold across a size change too, whose union is
-    /// unknown but whose captures each were judged. One untracked capture
-    /// leaves the frame to the bytes leg, as on the pump's own clock.
+    /// capture was tracked: a replacement too, across a size change here,
+    /// whose own damage reads unknown but whose captures each were judged. One
+    /// untracked capture leaves the frame to the bytes leg, as on the pump's
+    /// own clock.
     #[test]
     fn a_staged_frame_is_judged_on_each_capture_it_stands_for() {
         let t0 = Instant::now();
@@ -2097,16 +2056,16 @@ mod tests {
         newer.absorb(&mut half(800, 600, t0));
         assert!(
             matches!(newer.frame.damage, Damage::Unknown),
-            "a size change: no union"
+            "a replacement's damage: unknown"
         );
-        let (at, judged, major) = took(&newer).judge(&newer.frame, &mut lifted(t0), |_, _| {});
+        let (at, judged, major) = took(&newer).judge(&mut lifted(t0), |_, _| {});
         assert_eq!(at, Some(t0 + ms(16)));
         assert!(judged, "each capture was judged: the bytes leg skips it");
         assert!(major, "half the frame, twice");
 
         let mut newer = half(1000, 1000, t0 + ms(16));
         newer.absorb(&mut Staged::new(frame_of(1000, 1000, Damage::Unknown), t0));
-        let (_, judged, _) = took(&newer).judge(&newer.frame, &mut lifted(t0), |_, _| {});
+        let (_, judged, _) = took(&newer).judge(&mut lifted(t0), |_, _| {});
         assert!(!judged, "an untracked capture is the bytes leg's");
     }
 
