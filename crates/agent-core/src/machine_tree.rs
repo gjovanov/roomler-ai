@@ -722,6 +722,15 @@ fn is_exactly(sd: &Sd, want: &[Ace]) -> bool {
 /// it is read ([`read_checked`]).
 #[cfg(windows)]
 pub fn repair(tree: &MachineTree, writing: bool) -> Repairs {
+    repair_under(tree, writing, &Closed::nothing())
+}
+
+/// [`repair`] in a save that holds the parent, the machine folder or
+/// `peer-auth\` ([`close_and_keep_aside`]): what it plans for each one it holds
+/// comes from its owner and DACL as found (`closed`), and it writes as
+/// [`repair`] writes.
+#[cfg(windows)]
+pub(crate) fn repair_under(tree: &MachineTree, writing: bool, closed: &Closed) -> Repairs {
     let mut out = Repairs::default();
     let parent = match win::open(tree.parent(), win::Kind::Dir, false, true) {
         Ok(Some(entry)) => entry,
@@ -763,13 +772,15 @@ pub fn repair(tree: &MachineTree, writing: bool) -> Repairs {
                             }
                         }
                         if writing || closed_entry(&tree.keys(), &keys, &mut out) {
-                            repair_entry(&tree.keys(), &keys, Role::PrivateDir, &mut out);
+                            let held = Some((closed, Closes::Keys));
+                            repair_entry_as(&tree.keys(), &keys, Role::PrivateDir, held, &mut out);
                         }
                     }
                     Ok(None) => {}
                     Err(why) => out.left.push(why),
                 }
-                repair_entry(tree.folder(), &folder, Role::Folder, &mut out);
+                let held = Some((closed, Closes::Folder));
+                repair_entry_as(tree.folder(), &folder, Role::Folder, held, &mut out);
             }
         }
         Ok(None) => {}
@@ -777,7 +788,14 @@ pub fn repair(tree: &MachineTree, writing: bool) -> Repairs {
     }
     repair_path(&tree.record(), win::Kind::File, Role::Record, &mut out);
     let spare = !writing && holds_a_file;
-    repair_entry(tree.parent(), &parent, Role::Parent { spare }, &mut out);
+    let held = Some((closed, Closes::Parent));
+    repair_entry_as(
+        tree.parent(),
+        &parent,
+        Role::Parent { spare },
+        held,
+        &mut out,
+    );
     out
 }
 
@@ -931,7 +949,24 @@ fn repair_path(path: &Path, kind: win::Kind, role: Role, out: &mut Repairs) {
 
 #[cfg(windows)]
 fn repair_entry(path: &Path, entry: &win::Entry, role: Role, out: &mut Repairs) {
-    let sd = match win::read_sd(&entry.file) {
+    repair_entry_as(path, entry, role, None, out);
+}
+
+/// [`repair_entry`] for an entry a save may hold (`held`, [`Closed`]): the plan
+/// comes from its owner and DACL as found when the save holds it, and what is
+/// written is told to `held`.
+#[cfg(windows)]
+fn repair_entry_as(
+    path: &Path,
+    entry: &win::Entry,
+    role: Role,
+    held: Option<(&Closed, Closes)>,
+    out: &mut Repairs,
+) {
+    let found = held
+        .and_then(|(closed, which)| closed.found(which))
+        .cloned();
+    let sd = match found.map_or_else(|| win::read_sd(&entry.file), Ok) {
         Ok(sd) => sd,
         Err(e) => {
             out.left
@@ -997,7 +1032,17 @@ fn repair_entry(path: &Path, entry: &win::Entry, role: Role, out: &mut Repairs) 
         dacl.as_ref()
             .map(|(aces, protected)| (aces.as_slice(), *protected)),
     ) {
-        Ok(()) => out.changed.push(format!("{}: {what}", path.display())),
+        Ok(()) => {
+            if let Some((closed, which)) = held {
+                if dacl.is_some() {
+                    closed.wrote(which);
+                }
+                if take {
+                    closed.took(which);
+                }
+            }
+            out.changed.push(format!("{}: {what}", path.display()));
+        }
         Err(e) => out
             .left
             .push(format!("{}: the repair failed: {e}", path.display())),
@@ -1044,12 +1089,25 @@ fn key_files(keys: &Path) -> Vec<PathBuf> {
 /// this: its own saves and repairs take nothing over.
 #[cfg(windows)]
 pub fn adopt_machine_folder(tree: &MachineTree) -> Result<bool, String> {
+    adopt_machine_folder_under(tree, &Closed::nothing())
+}
+
+/// [`adopt_machine_folder`] in a save that may hold the folder ([`Closed`]):
+/// whether it is taken is decided on its owner as found.
+#[cfg(windows)]
+pub(crate) fn adopt_machine_folder_under(
+    tree: &MachineTree,
+    closed: &Closed,
+) -> Result<bool, String> {
     let folder = tree.folder();
     let Some(entry) = win::open(folder, win::Kind::Dir, false, true)? else {
         return Ok(false);
     };
-    let sd = win::read_sd(&entry.file)
-        .map_err(|e| format!("{}: reading its security: {e}", folder.display()))?;
+    let sd = match closed.found(Closes::Folder) {
+        Some(sd) => sd.clone(),
+        None => win::read_sd(&entry.file)
+            .map_err(|e| format!("{}: reading its security: {e}", folder.display()))?,
+    };
     if trusted(&sd.owner) {
         return Ok(false);
     }
@@ -1061,6 +1119,7 @@ pub fn adopt_machine_folder(tree: &MachineTree) -> Result<bool, String> {
     }
     win::set_sd(&entry.file, true, None)
         .map_err(|e| format!("{}: taking it for Administrators: {e}", folder.display()))?;
+    closed.took(Closes::Folder);
     Ok(true)
 }
 
@@ -1080,12 +1139,26 @@ pub fn adopt_machine_folder(tree: &MachineTree) -> Result<bool, String> {
 /// Administrators own it. The daemon never calls this.
 #[cfg(windows)]
 pub fn adopt_machine_parent(tree: &MachineTree) -> Result<bool, String> {
+    adopt_machine_parent_under(tree, &Closed::nothing())
+}
+
+/// [`adopt_machine_parent`] in a save that may hold the parent ([`Closed`]):
+/// whether it is taken, and what is derived again, is decided on its owner and
+/// DACL as found.
+#[cfg(windows)]
+pub(crate) fn adopt_machine_parent_under(
+    tree: &MachineTree,
+    closed: &Closed,
+) -> Result<bool, String> {
     let parent = tree.parent();
     let Some(entry) = win::open(parent, win::Kind::Dir, false, true)? else {
         return Ok(false);
     };
-    let sd = win::read_sd(&entry.file)
-        .map_err(|e| format!("{}: reading its security: {e}", parent.display()))?;
+    let sd = match closed.found(Closes::Parent) {
+        Some(sd) => sd.clone(),
+        None => win::read_sd(&entry.file)
+            .map_err(|e| format!("{}: reading its security: {e}", parent.display()))?,
+    };
     if trusted(&sd.owner) {
         return Ok(false);
     }
@@ -1099,6 +1172,7 @@ pub fn adopt_machine_parent(tree: &MachineTree) -> Result<bool, String> {
         |e: std::io::Error| format!("{}: taking it for Administrators: {e}", parent.display());
     // The owner first: what is inherited is then derived for Administrators.
     win::set_sd(&entry.file, true, None).map_err(taking)?;
+    closed.took(Closes::Parent);
     if !sd.protected {
         let own: Vec<Ace> = sd
             .dacl
@@ -1108,6 +1182,7 @@ pub fn adopt_machine_parent(tree: &MachineTree) -> Result<bool, String> {
             .cloned()
             .collect();
         win::set_sd(&entry.file, false, Some((&own, false))).map_err(taking)?;
+        closed.wrote(Closes::Parent);
     }
     Ok(true)
 }
@@ -1130,11 +1205,21 @@ pub fn adopt_machine_parent(tree: &MachineTree) -> Result<bool, String> {
 /// it). The daemon never calls this.
 #[cfg(windows)]
 pub fn seal_machine_parent(parent: &Path) -> Result<(), String> {
+    seal_machine_parent_under(parent, &Closed::nothing())
+}
+
+/// [`seal_machine_parent`] in a save that may hold the parent ([`Closed`]):
+/// the seal is planned from its DACL as found.
+#[cfg(windows)]
+pub(crate) fn seal_machine_parent_under(parent: &Path, closed: &Closed) -> Result<(), String> {
     let Some(entry) = win::open(parent, win::Kind::Dir, false, true)? else {
         return Err(format!("{} is not there", parent.display()));
     };
-    let sd = win::read_sd(&entry.file)
-        .map_err(|e| format!("{}: reading its security: {e}", parent.display()))?;
+    let sd = match closed.found(Closes::Parent) {
+        Some(sd) => sd.clone(),
+        None => win::read_sd(&entry.file)
+            .map_err(|e| format!("{}: reading its security: {e}", parent.display()))?,
+    };
     let dacl = parent_seal(&sd)
         .map_err(|why| format!("{} {why}, so it keeps its permissions", parent.display()))?;
     win::can_write(&dacl, true).map_err(|e| {
@@ -1151,7 +1236,10 @@ pub fn seal_machine_parent(parent: &Path) -> Result<(), String> {
     }
     let sealing = |e: std::io::Error| format!("{}: sealing it: {e}", parent.display());
     win::set_sd(&entry.file, true, None).map_err(sealing)?;
-    win::set_sd(&entry.file, false, Some((&dacl, true))).map_err(sealing)
+    closed.took(Closes::Parent);
+    win::set_sd(&entry.file, false, Some((&dacl, true))).map_err(sealing)?;
+    closed.wrote(Closes::Parent);
+    Ok(())
 }
 
 /// W for the attempt record: [`seal_new_file`] with [`record_aces`], so Users
@@ -1535,10 +1623,10 @@ pub fn may_fold(
     switches: Switches,
 ) -> Result<(), NotFolded> {
     let as_found = config_as_found(tree, config);
-    keep_aside_beside(tree, &config.path, &as_found, switches)?;
+    let closed = keep_aside_beside(tree, &config.path, &as_found, switches)?;
     fold_on(as_found, switches.check, Stage::AsFound).map_err(NotFolded::Refused)?;
     if switches.repair {
-        log_repairs(&repair(tree, true));
+        log_repairs(&repair_under(tree, true, &closed));
     }
     fold_on(config_checked(tree, config), switches.check, Stage::Checked)
         .map_err(NotFolded::Refused)
@@ -1555,10 +1643,10 @@ pub fn may_fold(
 #[cfg(windows)]
 pub fn may_recover(tree: &MachineTree, path: &Path, switches: Switches) -> Result<(), NotFolded> {
     let as_found = found_as_the_machines(tree, path);
-    keep_aside_beside(tree, path, &as_found, switches)?;
+    let closed = keep_aside_beside(tree, path, &as_found, switches)?;
     fold_on(as_found, switches.check, Stage::AsFound).map_err(NotFolded::Refused)?;
     if switches.repair {
-        log_repairs(&repair(tree, true));
+        log_repairs(&repair_under(tree, true, &closed));
     }
     fold_on(path_checked(tree, path), switches.check, Stage::Checked).map_err(NotFolded::Refused)
 }
@@ -1586,13 +1674,13 @@ fn keep_aside_beside(
     path: &Path,
     as_found: &Result<(), Refusal>,
     switches: Switches,
-) -> Result<(), NotFolded> {
+) -> Result<Closed, NotFolded> {
     let outgoing = match as_found {
         Ok(()) => Outgoing::Kept,
         Err(Refusal::NotPrivate(why)) => Outgoing::Refused(path, why),
         Err(Refusal::Absent) => Outgoing::Refused(path, "it could not be judged as the machine's"),
     };
-    keep_aside_what_was_not_the_machines(tree, outgoing, switches).map_err(NotFolded::Stopped)
+    close_and_keep_aside(tree, outgoing, switches).map_err(NotFolded::Stopped)
 }
 
 /// May `roomlerd re-enroll` or `roomlerd org` load `config`, the file
@@ -3683,17 +3771,74 @@ pub(crate) fn keep_aside_what_was_not_the_machines(
     outgoing: Outgoing<'_>,
     switches: Switches,
 ) -> Result<(), String> {
+    close_and_keep_aside(tree, outgoing, switches).map(drop)
+}
+
+/// The three folders an elevated save of the machine config holds while it
+/// judges what they hold ([`close_and_keep_aside`]).
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Closes {
+    /// `%ProgramData%\roomler`.
+    Parent,
+    /// The machine folder.
+    Folder,
+    /// `peer-auth\`.
+    Keys,
+}
+
+/// What [`close_and_keep_aside`] holds for the writes that follow it in the
+/// same save ([`repair_under`], [`adopt_machine_parent_under`],
+/// [`adopt_machine_folder_under`], [`seal_machine_parent_under`]): each folder
+/// it holds, with its owner and DACL as found, which those writes plan from.
+/// It holds none yet.
+#[cfg(windows)]
+#[must_use]
+pub(crate) struct Closed {}
+
+#[cfg(windows)]
+impl Closed {
+    /// Nothing held: each write plans from what it reads.
+    pub(crate) fn nothing() -> Self {
+        Self {}
+    }
+
+    /// The owner and DACL `which` had as found, when this holds it.
+    fn found(&self, which: Closes) -> Option<&Sd> {
+        let _ = which;
+        None
+    }
+
+    /// A write that follows set `which`'s DACL.
+    fn wrote(&self, which: Closes) {
+        let _ = which;
+    }
+
+    /// A write that follows took `which` for Administrators.
+    fn took(&self, which: Closes) {
+        let _ = which;
+    }
+}
+
+/// [`keep_aside_what_was_not_the_machines`], answering what it holds for the
+/// writes that follow ([`Closed`]).
+#[cfg(windows)]
+pub(crate) fn close_and_keep_aside(
+    tree: &MachineTree,
+    outgoing: Outgoing<'_>,
+    switches: Switches,
+) -> Result<Closed, String> {
     if !switches.repair {
-        return Ok(());
+        return Ok(Closed::nothing());
     }
     let Ok(Some(parent)) = win::open(tree.parent(), win::Kind::Dir, false, false) else {
-        return Ok(());
+        return Ok(Closed::nothing());
     };
     let Ok(Some(folder)) = win::open(tree.folder(), win::Kind::Dir, false, true) else {
-        return Ok(());
+        return Ok(Closed::nothing());
     };
     if !folder.writable {
-        return Ok(());
+        return Ok(Closed::nothing());
     }
     let found = not_the_machines(tree, &parent, &folder, outgoing, switches.check);
     let check = switches.check;
@@ -3737,7 +3882,7 @@ pub(crate) fn keep_aside_what_was_not_the_machines(
             );
         }
     }
-    Ok(())
+    Ok(Closed::nothing())
 }
 
 /// What [`keep_aside_what_was_not_the_machines`] found was not the machine's
@@ -4856,6 +5001,216 @@ pub(crate) mod tests {
     pub(crate) mod on_ntfs {
         use super::super::test_support::*;
         use super::super::*;
+
+        /// A waiting host's tree holding what no reader loads: a file in the
+        /// machine folder and `staging\` with a file in it, each made by this
+        /// process. The tree, and those entries with the folder and the parent.
+        fn waiting_tree_holding_files(root: &Path) -> (MachineTree, Vec<PathBuf>) {
+            let tree = waiting_tree(root);
+            let staging = tree.folder().join("staging");
+            std::fs::create_dir(&staging).unwrap();
+            std::fs::write(staging.join("received.bin"), b"r").unwrap();
+            std::fs::write(tree.folder().join("notes.txt"), b"n").unwrap();
+            let entries = vec![
+                tree.parent().to_path_buf(),
+                tree.folder().to_path_buf(),
+                staging.clone(),
+                staging.join("received.bin"),
+                tree.folder().join("notes.txt"),
+            ];
+            (tree, entries)
+        }
+
+        /// Each entry's owner and DACL in SDDL, printed for the measurements.
+        fn sddls(cell: &str, entries: &[PathBuf]) -> Vec<String> {
+            entries
+                .iter()
+                .map(|entry| {
+                    let got = sddl(entry);
+                    println!("SDDL {cell} {} {got}", entry.display());
+                    got
+                })
+                .collect()
+        }
+
+        /// A save that must close `%ProgramData%\roomler` or `peer-auth\`, and
+        /// may not change that folder's DACL, stops with that folder's path
+        /// and the reason, keeps nothing aside and leaves every entry as
+        /// found. Once that folder is given to Administrators and its DACL is
+        /// reset (`takeown /a`, then `icacls /reset`, as the smoke doc says),
+        /// the same save goes through.
+        #[test]
+        fn a_save_that_cannot_close_the_parent_or_peer_auth_stops_with_every_entry_as_found() {
+            if !elevated_or_skip("a save that cannot close a folder it must") {
+                return;
+            }
+            let Some(guest) = local_guest() else {
+                assert!(
+                    std::env::var_os("ROOMLERD_TEST_REQUIRE_ELEVATED").is_none(),
+                    "this lane must run as an account of this computer"
+                );
+                eprintln!(
+                    "SKIPPED a save that cannot close a folder it must: this process does not \
+                     run as an account of this computer, so this test proved nothing here"
+                );
+                return;
+            };
+            // Only what each entry's owner and DACL grant: never a privilege.
+            disable_dacl_override_privileges();
+            // The remedy the smoke doc gives, from an elevated shell: the
+            // folder to Administrators (`takeown /a`), then `icacls /reset`.
+            fn remedy(path: &Path) -> bool {
+                let taken =
+                    std::process::Command::new(crate::appdirs::system32_tool("takeown.exe"))
+                        .arg("/f")
+                        .arg(path)
+                        .arg("/a")
+                        .output()
+                        .is_ok_and(|o| o.status.success());
+                taken && icacls(path, &["/reset"])
+            }
+            // The same, as the cleanup when an assertion fails first.
+            struct Reset(PathBuf);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    remedy(&self.0);
+                }
+            }
+            let stops = |tree: &MachineTree, refused: &Path, cell: &str| {
+                let key = tree.keys().join("66f0c0ffee00000000000a01.json");
+                let entries = vec![
+                    tree.parent().to_path_buf(),
+                    tree.folder().to_path_buf(),
+                    tree.keys(),
+                    key.clone(),
+                    tree.prev(),
+                ];
+                let found = sddls(&format!("{cell}-before"), &entries);
+                let why = keep_aside_what_was_not_the_machines(tree, Outgoing::Kept, Switches::ON)
+                    .expect_err("the save stops");
+                assert!(
+                    why.contains(&refused.display().to_string())
+                        && why.contains(
+                            "could not be closed while the save judges what it holds \
+                             (this process may not change its DACL)"
+                        ),
+                    "{why}"
+                );
+                assert_eq!(sddls(&format!("{cell}-after"), &entries), found, "as found");
+                let aside: Vec<_> = std::fs::read_dir(tree.folder())
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.ends_with(".set-aside"))
+                    .collect();
+                assert!(aside.is_empty(), "nothing kept aside: {aside:?}");
+                assert_eq!(std::fs::read(&key).unwrap(), b"k");
+                assert_eq!(std::fs::read(tree.prev()).unwrap(), b"c");
+                assert!(
+                    remedy(refused),
+                    "{} is given to Administrators and reset",
+                    refused.display()
+                );
+                assert_eq!(
+                    keep_aside_what_was_not_the_machines(tree, Outgoing::Kept, Switches::ON),
+                    Ok(()),
+                    "the same save, once {} is given to Administrators and reset",
+                    refused.display()
+                );
+            };
+            let holding_a_key_and_a_copy = |root: &Path| {
+                let tree = waiting_tree(root);
+                std::fs::create_dir(tree.keys()).unwrap();
+                std::fs::write(tree.keys().join("66f0c0ffee00000000000a01.json"), b"k").unwrap();
+                std::fs::write(tree.prev(), b"c").unwrap();
+                tree
+            };
+
+            // `%ProgramData%\roomler`, the first to close: the local Guest owns
+            // it, and it gives this process no right to change its DACL. The
+            // folder keeps its entries as they are, so that its own open stays
+            // as it was.
+            let root = tempfile::tempdir().unwrap();
+            let tree = holding_a_key_and_a_copy(root.path());
+            assert!(icacls(tree.folder(), &["/inheritance:d"]));
+            let _reset = Reset(tree.parent().to_path_buf());
+            assert!(icacls(tree.parent(), &["/setowner", &format!("*{guest}")]));
+            assert!(icacls(
+                tree.parent(),
+                &[
+                    "/inheritance:r",
+                    "/grant:r",
+                    "*S-1-5-18:(RX)",
+                    "*S-1-5-32-544:(RX)",
+                    "*S-1-5-32-545:(RX)",
+                ],
+            ));
+            stops(&tree, tree.parent(), "S-p");
+
+            // `peer-auth\`, the last to close, once the parent and the folder
+            // are held: Administrators own it, its owner may only read its
+            // DACL, and Users may add to it.
+            let root = tempfile::tempdir().unwrap();
+            let tree = holding_a_key_and_a_copy(root.path());
+            set_own_entries(tree.parent(), "D:(A;;0x40;;;BG)");
+            let _reset = Reset(tree.keys());
+            assert!(icacls(&tree.keys(), &["/reset"]));
+            assert!(icacls(&tree.keys(), &["/setowner", "*S-1-5-32-544"]));
+            assert!(icacls(
+                &tree.keys(),
+                &[
+                    "/inheritance:r",
+                    "/grant:r",
+                    "*S-1-3-4:(RC)",
+                    "*S-1-5-32-545:(OI)(CI)(M)",
+                ],
+            ));
+            stops(&tree, &tree.keys(), "S-k");
+        }
+
+        /// What a save's keep-aside pass holds of the machine folder changes
+        /// nothing in it, and the folder and its parent end as they were.
+        #[test]
+        fn closing_the_machine_folder_for_a_save_changes_nothing_it_holds() {
+            if !elevated_or_skip("the machine folder held for a save") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let (tree, entries) = waiting_tree_holding_files(root.path());
+            let found = sddls("K4-before", &entries);
+            assert_eq!(
+                keep_aside_what_was_not_the_machines(&tree, Outgoing::Kept, Switches::ON),
+                Ok(())
+            );
+            assert_eq!(sddls("K4-after", &entries), found);
+        }
+
+        /// While a save holds the machine folder, it is SYSTEM's and
+        /// Administrators' alone, and nothing it holds changes; once the save
+        /// lets go, the folder is as it was.
+        #[test]
+        fn the_machine_folder_is_closed_while_a_save_holds_it() {
+            if !elevated_or_skip("the machine folder while a save holds it") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let (tree, entries) = waiting_tree_holding_files(root.path());
+            let found = sddls("K5-before", &entries);
+            let closed = close_and_keep_aside(&tree, Outgoing::Kept, Switches::ON).unwrap();
+            let held = sddls("K5-held", &entries);
+            assert!(
+                sealed(&held[1], true),
+                "the folder is closed while a save holds it: {}",
+                held[1]
+            );
+            assert_eq!(
+                held[0], found[0],
+                "the parent, closed as found, is as it was"
+            );
+            assert_eq!(held[2..], found[2..], "what it holds is unchanged");
+            drop(closed);
+            assert_eq!(sddls("K5-after", &entries), found);
+        }
 
         /// An entry's owner and DACL, read as R and the check read them.
         fn read(path: &Path, kind: win::Kind) -> Sd {

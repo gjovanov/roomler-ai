@@ -673,10 +673,14 @@ async fn run_install_inner(
     // that judged it a plain folder. #3666: only once the config was read
     // as found (`writer.prepare`): sealed first, a parent another account made
     // would read as the machine's, and a sealed folder moved into it would be
-    // folded. Best-effort: a failure is said, and the install goes on.
+    // folded. Best-effort: a failure is said, and the install goes on, unless
+    // what the machine folder holds could not be kept aside: then it stops
+    // here, before the enroll spends the token.
     #[cfg(target_os = "windows")]
     if is_system_context && writer.is_local() {
-        for message in crate::machine_write::seal_parent(&config_path) {
+        let warnings = crate::machine_write::seal_parent(&config_path)
+            .map_err(crate::machine_write::Failure::fail)?;
+        for message in warnings {
             emit(on_event, ProgressEvent::PreflightWarning { message });
         }
     }

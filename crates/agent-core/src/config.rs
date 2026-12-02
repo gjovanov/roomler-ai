@@ -4927,10 +4927,10 @@ fn save_with_base(path: &PathBuf, base: Base<'_>, cfg: &AgentConfig, kept: Kept)
     #[cfg(windows)]
     let machine = machine_tree_for_a_save(path, kept == Kept::Drop).map_err(anyhow::Error::msg)?;
     #[cfg(windows)]
-    if let Some(tree) = &machine
+    if let Some((tree, closed)) = &machine
         && crate::machine_tree::Switches::from_env().repair
     {
-        crate::machine_tree::log_repairs(&crate::machine_tree::repair(tree, true));
+        crate::machine_tree::log_repairs(&crate::machine_tree::repair_under(tree, true, closed));
     }
     // #3666 — a fresh machine save keeps nothing the folder held. The old
     // `.prev` goes now, in a folder the repair has just sealed, so no other
@@ -5293,7 +5293,7 @@ fn machine_copy_loaded(path: &PathBuf, writes: bool) -> Result<AgentConfig> {
 /// there was nothing to take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`.
 #[cfg(windows)]
 pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, String> {
-    let Some(tree) = machine_tree_for_a_save(path, false)? else {
+    let Some((tree, closed)) = machine_tree_for_a_save(path, false)? else {
         return Ok(false);
     };
     if !crate::machine_tree::Switches::from_env().repair {
@@ -5301,8 +5301,8 @@ pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, 
     }
     std::fs::create_dir_all(tree.folder())
         .map_err(|e| format!("creating {}: {e}", tree.folder().display()))?;
-    let parent = crate::machine_tree::adopt_machine_parent(&tree);
-    let folder = crate::machine_tree::adopt_machine_folder(&tree);
+    let parent = crate::machine_tree::adopt_machine_parent_under(&tree, &closed);
+    let folder = crate::machine_tree::adopt_machine_folder_under(&tree, &closed);
     match (parent, folder) {
         (Ok(parent), Ok(folder)) => Ok(parent || folder),
         (Err(e), Ok(_)) | (Ok(_), Err(e)) => Err(e),
@@ -5317,14 +5317,15 @@ pub fn take_machine_folder(path: &std::path::Path) -> std::result::Result<bool, 
 /// not a plain folder. `Ok(false)` at any other path, when there was nothing to
 /// take, or with `ROOMLERD_MACHINE_TREE_REPAIR=0`.
 #[cfg(windows)]
-pub fn take_machine_parent(path: &std::path::Path) -> std::result::Result<bool, String> {
-    let Some(tree) = machine_tree_for_a_save(path, false)? else {
+pub fn take_machine_parent(path: &std::path::Path) -> std::result::Result<bool, Untaken> {
+    let Some((tree, closed)) = machine_tree_for_a_save(path, false).map_err(Untaken::Failed)?
+    else {
         return Ok(false);
     };
     if !crate::machine_tree::Switches::from_env().repair {
         return Ok(false);
     }
-    crate::machine_tree::adopt_machine_parent(&tree)
+    crate::machine_tree::adopt_machine_parent_under(&tree, &closed).map_err(Untaken::Failed)
 }
 
 /// rc.52, #4488 — Setup's seal of `%ProgramData%\roomler`, the folder two
@@ -5335,15 +5336,17 @@ pub fn take_machine_parent(path: &std::path::Path) -> std::result::Result<bool, 
 /// `ROOMLERD_MACHINE_TREE_REPAIR` says, as the seal always has. Never the
 /// daemon's.
 #[cfg(windows)]
-pub fn seal_machine_parent(path: &std::path::Path) -> std::result::Result<(), String> {
+pub fn seal_machine_parent(path: &std::path::Path) -> std::result::Result<(), Untaken> {
     let parent = path.parent().and_then(|p| p.parent()).ok_or_else(|| {
-        format!(
+        Untaken::Failed(format!(
             "machine-global config path {} has no grandparent dir to harden",
             path.display()
-        )
+        ))
     })?;
-    std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    crate::machine_tree::seal_machine_parent(parent)
+    std::fs::create_dir_all(parent)
+        .map_err(|e| Untaken::Failed(format!("create {}: {e}", parent.display())))?;
+    let closed = crate::machine_tree::Closed::nothing();
+    crate::machine_tree::seal_machine_parent_under(parent, &closed).map_err(Untaken::Failed)
 }
 
 /// #3609 — keep the outgoing config at `path` as its `.prev`, through a new
@@ -5766,26 +5769,56 @@ fn copy_beside_the_config(
 /// (`fresh`). As every change the machine tree makes, it is off with
 /// `ROOMLERD_MACHINE_TREE_REPAIR=0`. `Err` names the file and what to do when
 /// something cannot be kept aside.
+///
+/// It answers the tree with what the save holds for the writes that follow
+/// (`machine_tree::Closed`), which the caller keeps until they are done.
 #[cfg(windows)]
 fn machine_tree_for_a_save(
     path: &std::path::Path,
     fresh: bool,
-) -> std::result::Result<Option<crate::machine_tree::MachineTree>, String> {
+) -> std::result::Result<
+    Option<(
+        crate::machine_tree::MachineTree,
+        crate::machine_tree::Closed,
+    )>,
+    String,
+> {
     use crate::machine_tree::Outgoing;
-    let tree = machine_tree_of(path);
-    if let Some(tree) = &tree {
-        let outgoing = if fresh && path.parent() == Some(tree.folder()) {
-            Outgoing::Fresh(path)
-        } else {
-            Outgoing::Kept
-        };
-        crate::machine_tree::keep_aside_what_was_not_the_machines(
-            tree,
-            outgoing,
-            crate::machine_tree::Switches::from_env(),
-        )?;
+    let Some(tree) = machine_tree_of(path) else {
+        return Ok(None);
+    };
+    let outgoing = if fresh && path.parent() == Some(tree.folder()) {
+        Outgoing::Fresh(path)
+    } else {
+        Outgoing::Kept
+    };
+    let closed = crate::machine_tree::close_and_keep_aside(
+        &tree,
+        outgoing,
+        crate::machine_tree::Switches::from_env(),
+    )?;
+    Ok(Some((tree, closed)))
+}
+
+/// Why an elevated writer's take or seal of the machine folder's parent
+/// ([`take_machine_parent`], [`seal_machine_parent`]) did not finish.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Untaken {
+    /// What the machine folder holds could not be kept aside (the text names
+    /// it and what to do): the writer stops before it spends anything.
+    Stopped(String),
+    /// Anything else, for this reason: the writer says it and goes on.
+    Failed(String),
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for Untaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stopped(why) | Self::Failed(why) => f.write_str(why),
+        }
     }
-    Ok(tree)
 }
 
 fn derive_ws_url(http_url: &str) -> String {
@@ -9611,6 +9644,20 @@ tenant_id = "tid2"
             }
             let root = tempfile::tempdir().unwrap();
             let tree = config_present(root.path(), ConfigPresent::Sealed);
+            let staging = tree.folder().join("staging");
+            std::fs::create_dir(&staging).unwrap();
+            std::fs::write(staging.join("received.bin"), b"r").unwrap();
+            let entries = [
+                tree.parent().to_path_buf(),
+                tree.folder().to_path_buf(),
+                tree.keys(),
+                tree.config(),
+                tree.prev(),
+                tree.keys().join(KEY),
+                staging.clone(),
+                staging.join("received.bin"),
+            ];
+            let found = sddls("K1-before", &entries);
             match base(&tree) {
                 MergeBase::Loaded(cfg) => assert_eq!(cfg.machine_name, "host"),
                 other => panic!("{other:?}"),
@@ -9620,6 +9667,149 @@ tenant_id = "tid2"
             assert_eq!(
                 std::fs::read_to_string(tree.keys().join(KEY)).unwrap(),
                 KEY_TEXT
+            );
+            assert_eq!(
+                sddls("K1-after", &entries),
+                found,
+                "every owner and entry as it was"
+            );
+        }
+
+        /// Each entry's owner and DACL in SDDL, printed for the measurements.
+        fn sddls(cell: &str, entries: &[PathBuf]) -> Vec<String> {
+            entries
+                .iter()
+                .map(|entry| {
+                    let got = sddl(entry);
+                    println!("SDDL {cell} {} {got}", entry.display());
+                    got
+                })
+                .collect()
+        }
+
+        /// A waiting host's tree under `root` with `staging\` holding a file,
+        /// made by this process: the tree, and the parent, the folder,
+        /// `staging\` and the file.
+        fn waiting_with_staging(root: &std::path::Path) -> (MachineTree, Vec<PathBuf>) {
+            let tree = waiting_tree(root);
+            let staging = tree.folder().join("staging");
+            std::fs::create_dir(&staging).unwrap();
+            std::fs::write(staging.join("received.bin"), b"r").unwrap();
+            let entries = vec![
+                tree.parent().to_path_buf(),
+                tree.folder().to_path_buf(),
+                staging.clone(),
+                staging.join("received.bin"),
+            ];
+            (tree, entries)
+        }
+
+        /// A fresh save on a waiting host's tree leaves the parent, the folder
+        /// and what the folder holds as the repair alone leaves a twin tree.
+        #[test]
+        fn a_fresh_save_on_a_waiting_tree_ends_as_the_repair_alone_leaves_it() {
+            if !elevated_or_skip("a fresh save on a waiting tree, beside the repair alone") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (a, entries_a) = waiting_with_staging(root_a.path());
+            let (b, entries_b) = waiting_with_staging(root_b.path());
+            stand_in(&a);
+            save_fresh(&a.config(), &test_fixture()).unwrap();
+            crate::machine_tree::repair(&b, true);
+            assert_eq!(
+                sddls("M-b1-save", &entries_a),
+                sddls("M-b1-repair", &entries_b)
+            );
+            assert_eq!(crate::machine_tree::check(&a), Ok(()));
+        }
+
+        /// The same under a parent with an entry of its own that lets Guests
+        /// change it: the save cuts that entry as the repair alone does.
+        #[test]
+        fn a_fresh_save_under_an_open_parent_ends_as_the_repair_alone_leaves_it() {
+            if !elevated_or_skip("a fresh save under an open parent, beside the repair alone") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (a, entries_a) = waiting_with_staging(root_a.path());
+            let (b, entries_b) = waiting_with_staging(root_b.path());
+            for tree in [&a, &b] {
+                set_own_entries(tree.parent(), "D:(A;OICI;0x1301bf;;;BG)");
+            }
+            stand_in(&a);
+            save_fresh(&a.config(), &test_fixture()).unwrap();
+            crate::machine_tree::repair(&b, true);
+            assert_eq!(
+                sddls("M-b2-save", &entries_a),
+                sddls("M-b2-repair", &entries_b)
+            );
+        }
+
+        /// An elevated writer's take of a parent and a machine folder that
+        /// Guests own leaves them, and what the folder holds, as the two takes
+        /// alone leave a twin tree.
+        #[test]
+        fn taking_a_tree_another_owner_made_ends_as_the_takes_alone_leave_it() {
+            if !elevated_or_skip("a take of a tree Guests own, beside the takes alone") {
+                return;
+            }
+            let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (a, entries_a) = waiting_with_staging(root_a.path());
+            let (b, entries_b) = waiting_with_staging(root_b.path());
+            for tree in [&a, &b] {
+                for dir in [tree.parent(), tree.folder()] {
+                    assert!(icacls(dir, &["/setowner", &format!("*{GUESTS}")]));
+                }
+            }
+            stand_in(&a);
+            assert_eq!(take_machine_folder(&a.config()), Ok(true));
+            assert_eq!(crate::machine_tree::adopt_machine_parent(&b), Ok(true));
+            assert_eq!(crate::machine_tree::adopt_machine_folder(&b), Ok(true));
+            assert_eq!(
+                sddls("M-b3-take", &entries_a),
+                sddls("M-b3-takes", &entries_b)
+            );
+        }
+
+        /// A save that stops, under a parent with an entry of its own that lets
+        /// Guests delete what it holds, leaves the parent, the folder and the
+        /// copy with exactly the owners and entries they had.
+        #[test]
+        fn a_save_that_stops_writes_back_an_open_parent_and_its_folder_as_found() {
+            if !elevated_or_skip("a save that stops under an open parent") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = missing_config(root.path(), MissingConfig::CopyInAnOpenFolder);
+            set_own_entries(tree.parent(), "D:(A;;0x40;;;BG)");
+            for n in 0..10 {
+                let name = match n {
+                    0 => SET_ASIDE.to_string(),
+                    n => format!("{SET_ASIDE}-{n}"),
+                };
+                std::fs::write(tree.folder().join(name), "in use").unwrap();
+            }
+            let entries = [
+                tree.parent().to_path_buf(),
+                tree.folder().to_path_buf(),
+                tree.prev(),
+            ];
+            let found = sddls("M-c-before", &entries);
+            stand_in(&tree);
+            let why = save_fresh(&tree.config(), &test_fixture()).expect_err("the save stops");
+            assert!(
+                format!("{why:#}").contains(&tree.prev().display().to_string()),
+                "it names the copy: {why:#}"
+            );
+            assert_eq!(
+                sddls("M-c-after", &entries),
+                found,
+                "the owners and entries as found"
+            );
+            assert!(
+                tree.config().symlink_metadata().is_err(),
+                "no config is written"
             );
         }
 
