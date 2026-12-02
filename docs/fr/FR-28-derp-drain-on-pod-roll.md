@@ -259,6 +259,9 @@ flowchart TD
 | A connection that lived 30 s | Restarts at 1 s | Back to 30 |
 | A major network change (only the control socket listens for one) | Restarts at 1 s | Back to 30 |
 
+**#4802** (2026-12-02) changes the `/derp` cell of "Accepted, then dropped inside 30 s": a `/derp` session that
+ends inside 10 s climbs, and one that lived 10 s restarts the ladder at 1 s.
+
 The code: `FlatRedial` (`agents/roomlerd/src/ws_connect.rs:75`) with its allowance and wait (`:48`, `:53`), the
 control loop's decision and refill (`agents/roomlerd/src/signaling.rs:1573`, `:1290`), and `/derp`'s
 (`agents/roomlerd/src/derp.rs:604`, `:598`). Regional relays keep their ladder
@@ -301,7 +304,9 @@ this size it is a number to measure first. The flip is a staged rollout and the 
 - `/derp`'s ladder restarts on any accepted upgrade (`agents/roomlerd/src/derp.rs:426`), so a server that accepts
   and drops gets one dial a second for good. #2221 fixed only the control socket. It stays as it is with the
   switch on too: climbing there would slow the floor on any path whose middlebox kills young sockets, on exactly
-  the hosts with no other carrier. That change needs its own read.
+  the hosts with no other carrier. That change needs its own read. **#4802** (2026-12-02) makes it, with the
+  relay ladder's own ceiling, 10 s, as the bar: a session that lived 10 s is redialled 1 s after it ends, and a
+  shorter one climbs the ladder. A path whose middlebox ends sockets after 10 s keeps the 1 s redial.
 - A clean close on the control socket redials with no wait at all (the `Ok(())` arm,
   `agents/roomlerd/src/signaling.rs:1294`). A roll does not take that arm: 22 of 22 hosts on the 12:43Z roll below
   read `Connection reset without closing handshake`.

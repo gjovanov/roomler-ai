@@ -274,8 +274,10 @@ between two others says how many fell between. The two forward drops are
 counted and paced in `ForwardDrops` (`crates/derp-relay/src/main.rs:1504`,
 pacing `drop_log_due`, `:1551`); each cause keeps the last line's time for at
 most 4,096 network and destination pairs, and a pair past that waits for a
-sweep, at most one a window. A frame shorter than 32 bytes or longer than
-2,048 is still dropped without a count.
+sweep, at most one a window. The central relay keeps the lines of its own drop
+causes by the same rule and constants, in a copy of its own (`drop_log_due`,
+`crates/modules/network/src/derp/drop_lines.rs:43`, #4805). A frame shorter
+than 32 bytes or longer than 2,048 is still dropped without a count.
 
 ⚠️ **There is no census line.** `derp-relay` writes no periodic line, and
 `GET /stats` does not carry these totals, so the drop lines are the only place

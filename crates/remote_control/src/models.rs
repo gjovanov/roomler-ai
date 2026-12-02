@@ -2354,7 +2354,7 @@ impl UpdateWaitWord {
     pub const UP_TO_DATE: &'static str = "up_to_date";
     /// The device installed the release the push named.
     pub const DONE: &'static str = "done";
-    /// The device will not act on the push (auto-update off on it).
+    /// The device will not act on the push: auto-update is off on it, or the check, download or install start the push asked for failed.
     pub const DROPPED: &'static str = "dropped";
     /// Every state a daemon may send, in wire spelling.
     pub const STATES: [&'static str; 5] = [

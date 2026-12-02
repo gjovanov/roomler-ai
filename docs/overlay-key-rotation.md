@@ -37,7 +37,9 @@ sequenceDiagram
     S-->>D: rc:agent.key_rotate {request_id}  (only to a live socket, else queued)
     D->>D: kill switch? own 60 s ceiling? → mint WgKeypair → config::save (lock, fsync, .prev)
     D-->>S: rc:agent.key_rotated {request_id, rotated, old_pub, new_pub, key_epoch}
-    D->>D: close every session on this org · reconnect under the new key
+    D->>D: close every session on this org
+    D->>S: close frame, then a read to the server's answer (#35;4780) · S logs cause=close_no_frame
+    D->>D: reconnect under the new key
     D->>S: rc:overlay.join (new pubkey, key_epoch)
     S->>S: agents.overlay_identity = {public_key, key_epoch, joined_at}  ← the proof
     S-->>P: rc:overlay.netmap_delta {upserts: [the device]}
@@ -127,7 +129,7 @@ suspect first.
 ## On the device
 
 The handler sits in the WS loop that received the order, next to `ConfigPush`: the arm
-(`agents/roomlerd/src/signaling.rs:7565-7608`) hands the order to `key_order()` (`:4671-4881`). Every branch
+(`agents/roomlerd/src/signaling.rs:7586-7629`) hands the order to `key_order()` (`:4671-4881`). Every branch
 **reports**, refusals included, except FR-155's two waits (P3-3's step 1b, P3b's step 1c) — the operator is looking at
 a security action and each refusal has a different fix:
 
@@ -140,8 +142,8 @@ a security action and each refusal has a different fix:
 | 2 | the device's **own** 60 s ceiling, per org — "a bound that exists only on the ordering side is not a bound" | `refused: rate_limited` | `agents/roomlerd/src/signaling.rs:4474-4495`, `:4768-4785` |
 | 3 | mint `WgKeypair::generate()` — the enrollment mint; `None` in a build with no overlay surface | `refused: unsupported` | `agents/roomlerd/src/key_rotation.rs:19-30` |
 | 4 | **persist first**: under the daemon-wide write lock, `config::load` → set the secret on the primary scalar or on the `[[orgs]]` entry whose `tenant_id` is this loop's → bump `overlay_wg_key_epoch` → atomic `config::save` (tmp + fsync + 0600/ACL + `.prev` + rename) | on error: `failed` + detail, **identity unchanged** | `agents/roomlerd/src/remote_config.rs:791-824` |
-| 5 | queue the same report for the *next* session, then send `rc:agent.key_rotated { rotated, old_pub, new_pub, key_epoch }` on this one; a P3-3 loop notes what it sent, for step 1a; then the arm gives the pump 300 ms | `rotated` | `agents/roomlerd/src/signaling.rs:4847-4876`, `:7588` |
-| 6 | close every peer, tunnel peer and QUIC peer this org loop carries (the `Goodbye` teardown), return `ConnectError::KeyRotated { secret, epoch }` | — | `agents/roomlerd/src/signaling.rs:7592-7607`, `:2246` |
+| 5 | queue the same report for the *next* session, then send `rc:agent.key_rotated { rotated, old_pub, new_pub, key_epoch }` on this one; a P3-3 loop notes what it sent, for step 1a; then the arm gives the pump 300 ms | `rotated` | `agents/roomlerd/src/signaling.rs:4847-4876`, `:7609` |
+| 6 | close every peer, tunnel peer and QUIC peer this org loop carries (the `Goodbye` teardown), end the control socket with a close frame and read to the server's answer (#4780, [below](#how-a-rotations-end-reads-on-the-pod-4780)), return `ConnectError::KeyRotated { secret, epoch }` | — | `agents/roomlerd/src/signaling.rs:7613-7628`, `:9838-9844`, `:2246` |
 | 7 | the loop adopts the key + epoch into its one config snapshot and re-enters `connect_once` **immediately** — one device re-joining, not a fleet event, so no stagger | — | `agents/roomlerd/src/signaling.rs:1875-1902` |
 | 8 | `overlay::maybe_start` sees the fingerprint change (it includes the public key), rebuilds the runtime; the join carries the new key and epoch | — | `agents/roomlerd/src/overlay.rs:416` |
 
@@ -183,6 +185,33 @@ sweep's, and the switch is P3-2's, read once (`:4846`, `:4859-4861`).
 `overlay_wg_secret_key` stays **unwritable over LocalAPI** (`config_surface.rs:13-14`,
 locked by test): rotation is an *action*, not a config write, and the P3 CLI goes
 through the same action.
+
+### How a rotation's end reads on the pod (#4780)
+
+After step 6's teardown the loop ends the control socket as it does at every end it
+chooses (a shutdown, a sleep, the polled re-key, the server's goodbye): a close frame
+with no status code, through the bounded send, and then a read until the pod answers
+(`close_control_socket`, `agents/roomlerd/src/signaling.rs:9873-9887`). The pod's read
+loop leaves on the close, and the line its teardown writes reads
+
+```
+INFO roomler_ai_mod_fleet::socket: remote-control agent WS disconnected agent_id=… cause=close_no_frame
+```
+
+([`real-time.md`](real-time.md#how-an-agent-socket-ended-3517)). The pod answers by
+ending the socket once that line is written, and the device joins under the new key
+(step 7). Before #4780 the socket was dropped with the connection, with no close, and
+the same end read `cause=error kind=eof`, the line a lost link gives.
+
+| the link | how the end goes | what the pod reads |
+|---|---|---|
+| healthy | the close, then the pod's end of the socket, one teardown later | `cause=close_no_frame` |
+| the close waits behind bytes the far end has not acknowledged | the read keeps the socket open while the kernel sends them, and leaves nothing unread, so the drop ends the socket after the close. A socket dropped with input it has not read is reset on Linux and on Windows, and the reset would discard the close | `cause=close_no_frame` |
+| the pod does not answer | the read ends after 2 s (`CLOSE_ANSWER_WITHIN`, `agents/roomlerd/src/signaling.rs:9852`) | `cause=close_no_frame` once the close arrives, else what a lost link reads |
+| the link takes no write | the send ends after `WS_SEND_TIMEOUT` (15 s), and nothing is read | what a lost link reads (`cause=error kind=eof` or `kind=reset`, or `liveness_deadline`) |
+
+The error is the same in every row, so step 7 is too: the loop adopts the key and joins
+at once. The cells are `control_close_tests` (`agents/roomlerd/src/signaling.rs:16058`).
 
 ## The join is the proof — three records, three trust levels
 
@@ -378,8 +407,8 @@ re-joins on a refusal.
 **DERP** still requires a registration's key to equal the row's. A mismatch that is a
 retired key is logged as `key_retired` rather than "stale row or rotation race"; a row
 whose **own** key is retired — admitted under `off` or `warn`, not re-joined since — is
-refused under `enforce` and logged under `warn` (`crates/modules/network/src/derp.rs:673-709`).
-The mode read fails **open** to `off` (`derp.rs:490`): the join enforces on the key the row
+refused under `enforce` and logged under `warn` (`crates/modules/network/src/derp.rs:688-724`).
+The mode read fails **open** to `off` (`derp.rs:505`): the join enforces on the key the row
 holds, and DERP is the floor that connects a node when nothing else does.
 
 ⚠️ Known limits, by design:
@@ -471,9 +500,10 @@ The server cannot see the device switch, so a switched-off device is still order
 | the conditional report write | `crates/services/src/dao/agent.rs:1246-1276` |
 | state resolver + grid view | `crates/modules/fleet/src/agent.rs:1581-1742`, `:2996-3004` |
 | audit DAO + index plan | `crates/services/src/dao/key_rotation_audit.rs`; `crates/modules/network/src/lib.rs:903-911` |
-| device handler · re-send · ceiling · adoption on reconnect | `agents/roomlerd/src/signaling.rs:7565-7608` → `key_order()` `:4671-4881`, `:4430-4472`, `:4474-4495`, `:1875-1902` |
+| device handler · re-send · ceiling · adoption on reconnect | `agents/roomlerd/src/signaling.rs:7586-7629` → `key_order()` `:4671-4881`, `:4430-4472`, `:4474-4495`, `:1875-1902` |
+| the socket's end (#4780): `end_on_key_rotation` · `close_control_socket` · its answer's bound · the cells | `agents/roomlerd/src/signaling.rs:9838-9844`, `:9873-9887`, `:9852`; `control_close_tests` `:16058` |
 | FR-155 P3-3: the wait · the look · the gate · the bind | `agents/roomlerd/src/key_order.rs` (`when` `:56-64`, `with_table_sessions` `:66-74`, `look_interval` `:76-82`, `KeyOrders::arrived` `:155-207`, `carried` `:221-230`); the look `agents/roomlerd/src/signaling.rs:3337-3375`, its interval `:2775-2777`, the bind `:1574-1576`, `OrgCtx.key_orders` `:878-883`; the gate and the switch `agents/roomlerd/src/app.rs:4846-4847`, `:4855-4861`, `:4875`, `:5753`; P3-2's two reads of the same count `agents/roomlerd/src/credential_rotation.rs:1019`, `:1045` |
-| FR-155 P3-3 cells | `agents/roomlerd/src/key_order.rs:233-351` (M43's gate, M46's look, M49's P3-3 part); `agents/roomlerd/src/signaling.rs:14966-15741`, `key_order_tests` (M18's P3-3 part, M43 to M48); `agents/roomlerd/src/credential_rotation.rs:2080` (M49's P3-2 part); `agents/roomlerd/src/remote_config.rs:1795` (M16) |
+| FR-155 P3-3 cells | `agents/roomlerd/src/key_order.rs:233-351` (M43's gate, M46's look, M49's P3-3 part); `agents/roomlerd/src/signaling.rs:15109-15884`, `key_order_tests` (M18's P3-3 part, M43 to M48); `agents/roomlerd/src/credential_rotation.rs:2080` (M49's P3-2 part); `agents/roomlerd/src/remote_config.rs:1795` (M16) |
 | mint · persist | `agents/roomlerd/src/key_rotation.rs`; `agents/roomlerd/src/remote_config.rs:791-824` |
 | kill switch · epoch | `crates/agent-core/src/config.rs:1119-1124`, `:1917-1922`, `:2047-2049`; `config_surface.rs:1291-1298` |
 | UI: action, dialog, chip, store | `ui/src/components/admin/AgentsSection.vue:197`, `:1465-1492`, `:2335-2404`; `ui/src/stores/agents.ts:1381-1395` |
@@ -481,7 +511,7 @@ The server cannot see the device switch, so a switched-off device is still order
 | P2 wire: `key_retired` | `crates/remote_control/src/signaling.rs:496`, `:511`, test `:7601` |
 | P2 join: the check · the refusal · the ledger write · detail · reason · the self-heal | `crates/modules/network/src/overlay.rs:399-441`, `:472-503`, `:854`, `:875`, `:924` |
 | P2 order path: `OrderedBy` · `place_order` · the switch route | `crates/modules/network/src/routes/overlay_key.rs:114`, `:156`, `:353`, `:383`; nest `crates/modules/network/src/lib.rs:592`, `:650` |
-| P2 DERP | `crates/modules/network/src/derp.rs:490`, `:673-709` |
+| P2 DERP | `crates/modules/network/src/derp.rs:505`, `:688-724` |
 | P2 DAO: the check · the CAS write · the switch | `crates/services/src/dao/overlay_node.rs:170`, `:391-420`; `crates/services/src/dao/overlay_network.rs:326` |
 | P2 indexes | `crates/modules/network/src/lib.rs:850-854` |
 | P2 integration tests | `crates/tests/src/retired_key_tests.rs` |

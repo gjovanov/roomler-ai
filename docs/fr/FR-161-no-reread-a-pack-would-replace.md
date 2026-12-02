@@ -4,8 +4,9 @@
 operator's word of that morning, which also decided D1. D2 and D3 are taken as recommended. Installed on 2026-11-28:
 P1 and P2 (Cache Keeper 0.5.0, then 0.5.1), P7, P8's parts in acct-sync and hub-handoff, and P10's waits rule.
 Installed on 2026-11-30 at 18:40Z, after FR-152 closed: hub-guard 0.7.0 (P3, P4) and the hub skill (the hub's halves
-of P8 and P10). AC2 and AC4 are field-verified, and P6's docs are written (AC9). The other criteria wait for their
-field cases and for the ledger's weeks.
+of P8 and P10). AC2 and AC5 are field-verified, and P6's docs are written (AC9). AC4 was verified on Cache Keeper
+0.5.1 and is reopened since 2026-12-02, after one clear of a warm context on 0.5.2 (field log). The other criteria wait
+for their field cases and for the ledger's weeks.
 
 Builds on:
 - [FR-152](FR-152-cold-hub-continues-from-handoff.md): the cold rotation of a hub, the one path covered today;
@@ -347,7 +348,7 @@ The tools follow the design above except in nine places: eight found while P6 wa
   message was replayed into the fresh context 59 s after it arrived, and the fresh context acted on it. Its first
   request wrote 59k, beside the shared prefix read from the cache. The old session made no request after the clear.
 - [ ] **AC3** The same in a hub worker: the hub rotates it, and the mail reaches the new generation.
-- [x] **AC4** A Pack & Clear armed while a prompt nobody typed waits never loses to it, and a context that is warm
+- [ ] **AC4** A Pack & Clear armed while a prompt nobody typed waits never loses to it, and a context that is warm
   under the current login is never cleared without a person's word. **Verified** on Cache Keeper 0.5.1, read from its
   journal for 2026-11-28 13:17Z to 11-30 18:58Z.
   - *All 24 prompts the gate held or kept were replayed into the fresh context, in order. None was lost.*
@@ -362,6 +363,11 @@ The tools follow the design above except in nine places: eight found while P6 wa
     - *the 13 clears the gate started were all on contexts cold by the clock;*
     - *the other 38 were a person's: 28 by the button and 10 by a typed command;*
     - *one typed Pack & Clear on a context warm and under an hour old was called off (M3).*
+  - **Reopened on 2026-12-02.** *On Cache Keeper 0.5.2, at 2026-12-01 21:41Z, the gate held a task notification,
+    then packed and cleared a 320k context that was warm: its last request, 8.6 minutes earlier, had read 99.8 % from
+    the 1-hour cache. The gate took the clock from a status-line snapshot that had stopped at 20:53Z (#4794). It is 1
+    of the gate's 30 clears from 2026-11-28 to 12-02 06:37Z. The fix: when the snapshot is older than the session's
+    last turn, the gate takes the clock from the transcript's last served request.*
 - [x] **AC5** The idle handoff never starts on a cold cache. **Verified** on hub-guard 0.7.0, read from its journal and
   the transcripts for 2026-11-30 18:40Z to 12-01 20:33Z.
   - *All 39 idle handoffs that ran started on the 1-hour tier, 45 minutes after their session's last request. Of the
@@ -447,6 +453,7 @@ FR-154 and `docs/README.md`'s row for `agent-hub.md` link the section.
 | 2026-12-01 | The dev box slept from 16:13Z to 20:11Z, so every open context was cold at the wake | In normal sessions Cache Keeper's gate held a prompt nobody typed in each of three sessions (183k to 217k), packed each, and replayed all 5 prompts it kept into the fresh contexts. Five idle checks skipped their handoffs (AC5). A hub worker's task notification went in at 196k, as the known limit for a worker's other prompts says. A hub's tick went into its coordinator's 270k context, cold for 3 hours, and hub-guard wrote no line for it: neither a rotation nor the let-through line that AC8 asks for. The network was still down after the wake, so both prompts' requests failed and nothing was re-read: the ledger has no cold re-read of 150k or more after the wake. The silent tick's cause and its fix are in the last row of the day |
 | 2026-12-01 | P4: hub-guard 0.7.1 installed at 20:58Z, the fix for AC6's field failure | Its reader counts only answers the API served. Tests: 233, where 0.7.0 had 232, and 15 reader checks, where it had 8; 5 of the new checks fail on 0.7.0. On copies of the two agents' transcripts cut at each message, 0.7.0 reads 0 tokens and a last use 4 minutes old, the last failed retry, so the message goes. 0.7.1 reads 226,209 and 221,645 tokens and a last use 7.5 minutes old, the last served request, on the 5-minute tier, so both messages are refused. The installed copy gives the same answers. At +10 minutes, 22 of the 25 running sessions had reloaded it, with no failure: of the other 3, two were inside a turn and one had been cleared into a fresh context |
 | 2026-12-01 | P3: the silent tick's cause, and hub-guard 0.7.2 installed at 21:59Z | The gate knew a coordinator only by the hubs its context had run a tick or resume of, and with none it returned before any read or line. This coordinator's context was a new process that crestore had started from a pack at 15:44Z. Its first tick was due at 16:16Z, after the sleep began, so the tick at the wake was its first. Every context continued from a pack was blind the same way until its first tick. 0.7.2 also counts the hub that the prompt itself ticks or resumes. A let-through whose input it cannot read, or that an error caused, writes its `cold: let through (…)` line and a `cold-gate` journal line. Tests: 242, where 0.7.1 had 233; 7 of the new ones fail on 0.7.1, the field case among them. The install writes `plugin.json` last, as 0.7.1's did: every reload notice in the transcripts since 11-20 names `plugin.json` or `hooks.json`, never a module file. At +10 minutes, 16 of the 28 running sessions had reloaded it, both hubs' coordinators among them, with no failure. 7 of the other 12 had reloaded 0.7.1 at 20:58 and been idle since: the second change of `plugin.json` had not reached them. Four were inside a turn, and one had been cleared. Since 0.7.0's install, Cache Keeper let 2 cold prompts of 150k or more through to a coordinator: hub-guard rotated one (07:51Z) and wrote nothing for the other (this one) |
+| 2026-12-02 | FR-154's day-7 read, then the gate's 30 clears from 2026-11-28 to 12-02 06:37Z, each read against its transcript's last served request (AC4) | 29 met contexts cold by the clock, 64 minutes to 31 hours after their last request. One did not: on 12-01 at 21:41Z the gate (Cache Keeper 0.5.2) held a task notification, then packed and cleared a 320k context whose last request, 8.6 minutes earlier, had read 99.8 % from the 1-hour cache. Its clock came from a status-line snapshot that had stopped at 20:53Z (#4794), so the gate judged the context cold by the clock. The notification was replayed into the fresh context at 21:50Z. AC4 is reopened. The fix, being built: when the snapshot is older than the session's last turn, the gate takes the clock from the transcript |
 
 ## Related
 
