@@ -484,7 +484,7 @@ Then it installs by host:
 
 dpkg asks nothing during that install, not even in your terminal: a configuration file you
 edited stays as it is, with the package's version beside it as `<file>.dpkg-dist`
-(`dpkg_install_args`, `agents/roomler-cli/src/update.rs:592`, #3932). The CLI's package ships
+(`dpkg_install_args`, `agents/roomler-cli/src/update.rs:698`, #3932). The CLI's package ships
 no such file today. The option is there because every package install of ours takes it
 ([linux-self-update.md](linux-self-update.md#every-package-install-keeps-an-edited-configuration-file-and-asks-nothing-3932)).
 
