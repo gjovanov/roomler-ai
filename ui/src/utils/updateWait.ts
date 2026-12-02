@@ -232,7 +232,7 @@ export function pushChip(
       return {
         text: 'update dropped',
         color: 'warning',
-        tooltip: 'The device will not act on this update, as when auto-update is off on it.',
+        tooltip: 'The device will not act on this update: auto-update is off on it, or the check or download it asked for failed. Push again when the device can reach the update feed.',
       }
     case 'up_to_date':
       return answers

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 //! FR-151 — the gate of the Mac's root update helper (`com.roomler.update`):
 //! an automatic update waits for live work on a Mac as it does on Windows and
-//! Linux (#3429, [`crate::updater::periodic_gate`]).
+//! Linux (#3429, [`crate::updater::periodic_gate_with`]).
 //! docs/fr/FR-151-mac-update-waits-for-live-work.md
 //!
 //! The helper installs a package whose postinstall restarts both halves of the
@@ -255,12 +255,18 @@ pub fn helper_arm(root: &Reading, person: &Reading, budget: Budget, now: u64) ->
     }
     // #3429's rule, on what both halves serve: `periodic_gate` reads only
     // the cut count and the transition, so the unread halves join the count.
+    // FR-156 P2b — the rule before P2b, whose cap forces over the root half's
+    // move: the helper has no backstop of its own until P2c brings its rule.
     let gate = Busy {
         rc_sessions: active,
         net_transition: transition,
         ..Busy::IDLE
     };
-    match crate::updater::periodic_gate(&gate, budget.defers) {
+    match crate::updater::periodic_gate_with(
+        &gate,
+        budget.defers,
+        crate::updater::GateRules::AS_BEFORE,
+    ) {
         (DeferDecision::Proceed, _) => HelperArm::Install {
             warning: None,
             forced: false,

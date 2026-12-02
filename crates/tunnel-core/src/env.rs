@@ -297,6 +297,13 @@ pub fn flag_value(value: Option<&str>, default: bool) -> bool {
     }
 }
 
+/// FR-156 P2b's switch, by suffix: on (the default), an operator's push waits
+/// for live work until its deadline and waits out a wedge, the periodic cap
+/// never forces over a wedge, and the daemon advertises `update-wait`.
+/// `ROOMLERD_UPDATE_DEADLINE=0` installs a push at once and lets the cap force
+/// over a move, as before. roomlerd's `updater::push_waits` reads it.
+pub const UPDATE_DEADLINE: &str = "UPDATE_DEADLINE";
+
 /// FR-156 D6's switch, by suffix: on (the default), the update gate waits out a
 /// move of the control path only (`netstate::last_control_path_move_within`);
 /// `ROOMLERD_UPDATE_CONTROL_PATH_MOVE=0` waits out any material Major, as
@@ -327,6 +334,7 @@ pub const LIVE_WORK_SWITCHES: &[&str] = &[
     crate::liveness::SWITCH,
     UPDATE_CONTROL_PATH_MOVE,
     UPDATE_SERVER_ROUTE,
+    UPDATE_DEADLINE,
 ];
 
 /// FR-156 P1c — the [`LIVE_WORK_SWITCHES`] this process reads a value for, as
@@ -387,6 +395,9 @@ pub fn start_handing_on<P>(
         switches = %switches.join(" "),
         "FR-156 P1c: the worker could not be started with these switches handed on, so it is \
          started as before, without them, and reads its own environment's instead. Where this \
+         service reads UPDATE_DEADLINE off and the worker reads it on, a pushed update still \
+         waits for live work, and at the cap the worker's update gate still waits out a network \
+         move. Where this \
          service reads LIVE_WORK_PROOF off and the worker reads it on, this service's SSH server \
          on port 2223 sends no keepalives while the worker counts a connection only while its \
          client is heard, so an update can cut a quiet SYSTEM session. Where it reads \
@@ -941,6 +952,42 @@ mod tests {
         assert_eq!(UPDATE_CONTROL_PATH_MOVE, "UPDATE_CONTROL_PATH_MOVE");
     }
 
+    /// FR-156 P2b — the switches handed on include the push deadline's, by its
+    /// own constant: on Windows the worker the service starts as the person
+    /// runs the updater's loop and says the verb, so it has to read the
+    /// service's value.
+    #[test]
+    fn the_switches_handed_on_include_the_push_deadlines() {
+        assert!(
+            LIVE_WORK_SWITCHES.contains(&UPDATE_DEADLINE),
+            "UPDATE_DEADLINE is not handed on: {LIVE_WORK_SWITCHES:?}"
+        );
+        assert_eq!(UPDATE_DEADLINE, "UPDATE_DEADLINE");
+    }
+
+    /// FR-156 P2b — the push deadline's switch is handed on as the service
+    /// reads it, as D6's is: off under any off word, on under any other value.
+    #[test]
+    fn the_push_deadline_switch_is_handed_on_as_the_service_reads_it() {
+        let named = |value: &str| ("ROOMLERD_UPDATE_DEADLINE".to_string(), value.to_string());
+        let cases = [
+            ("0", "0"),
+            ("false", "0"),
+            ("Off", "0"),
+            (" no ", "0"),
+            ("1", "1"),
+            ("", "1"),
+        ];
+        let mut wrong = Vec::new();
+        for (set, want) in cases {
+            let got = worker_switches(reads(&[(UPDATE_DEADLINE, set)]));
+            if got != [named(want)] {
+                wrong.push(format!("{set:?}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// FR-156 D6 — the control-path switch is handed on as the service reads
     /// it, as P1c-1 and P1c-4 hand P1's on: off under any off word, on under
     /// any other value.
@@ -1095,6 +1142,31 @@ mod tests {
         ] {
             assert!(warns[0].contains(said), "{said:?} in {:?}", warns[0]);
         }
+    }
+
+    /// FR-156 P2b — a start that cannot hand the push deadline's switch on
+    /// says what the worker then does with a push, in the same one WARN.
+    #[test]
+    fn a_worker_the_push_deadline_switch_cannot_be_handed_to_is_warned_about() {
+        let (logs, _guard) = Logs::start();
+        let handed = vec![("ROOMLERD_UPDATE_DEADLINE".into(), "0".into())];
+        let got = start_handing_on(
+            &handed,
+            || Err(anyhow::anyhow!("CreateEnvironmentBlock failed (err 8)")),
+            || Ok("as before"),
+        );
+        assert_eq!(got.unwrap(), "as before");
+        let warns = logs.warns();
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        let missing: Vec<&str> = [
+            "ROOMLERD_UPDATE_DEADLINE=0",
+            "reads UPDATE_DEADLINE off and the worker reads it on",
+            "a pushed update still waits for live work",
+        ]
+        .into_iter()
+        .filter(|said| !warns[0].contains(said))
+        .collect();
+        assert!(missing.is_empty(), "{missing:?} not in {:?}", warns[0]);
     }
 
     /// FR-156 D6 — a start that cannot hand the control-path switch on says
