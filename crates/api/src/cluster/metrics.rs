@@ -54,6 +54,7 @@ pub async fn snapshot(state: &crate::state::AppState) -> serde_json::Value {
         "counters": {
             "rc_rehome_total": RC_REHOME_TOTAL.load(Ordering::Relaxed),
             "tunnel_rehome_total": TUNNEL_REHOME_TOTAL.load(Ordering::Relaxed),
+            "tunnel_exit_offline_total": TUNNEL_EXIT_OFFLINE_TOTAL.load(Ordering::Relaxed),
             "agent_nudge_total": AGENT_NUDGE_TOTAL.load(Ordering::Relaxed),
             "bus_deadline_total": BUS_DEADLINE_TOTAL.load(Ordering::Relaxed),
             "media_fold_total": MEDIA_FOLD_TOTAL.load(Ordering::Relaxed),

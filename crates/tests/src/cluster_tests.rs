@@ -1670,6 +1670,7 @@ async fn cluster_status_reports_pod_counters_and_gauges() {
     for counter in [
         "rc_rehome_total",
         "tunnel_rehome_total",
+        "tunnel_exit_offline_total",
         "agent_nudge_total",
         "bus_deadline_total",
         "media_fold_total",
