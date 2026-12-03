@@ -12,9 +12,11 @@
 //! | `copy_readback` | the panel adapter's COPY queue reads the frame back to the CPU unchanged |
 //! | `cross_adapter`, one per NVENC cell | the frame crosses the heap to a landing texture on the NVIDIA adapter unchanged, and that cell takes landed frames as its GPU input and encodes them |
 //!
-//! In this build no session reads a verdict to choose its form. The forms' own
-//! PRs do, behind the same switches (R17 PR 2 and PR 3). A session runs the
-//! child when its switches ask for the proof ([`trigger`]).
+//! The SYSTEM-context DXGI arm reads `copy_readback`'s verdict to choose its CPU
+//! readback (`system_context::copy_readback`, R17 PR 2): at its open, and again when this
+//! process stores a verdict ([`stored`]). `cross_adapter`'s is read by PR 3's
+//! route. A session runs the child when its switches ask for the proof
+//! ([`trigger`]).
 //!
 //! ## The key
 //!
@@ -68,6 +70,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// D19 = C: when a session runs the child.
 pub(crate) mod trigger;
@@ -790,7 +793,44 @@ pub(crate) fn load(path: &Path) -> Option<CrossFile> {
 /// Write `file` over the last verdict, atomically.
 pub(crate) fn store(path: &Path, file: &CrossFile) -> std::io::Result<()> {
     let json = serde_json::to_vec_pretty(file).map_err(std::io::Error::other)?;
-    super::caps_cache::write_atomic(path, &json)
+    super::caps_cache::write_atomic(path, &json)?;
+    STORED.fetch_add(1, Ordering::AcqRel);
+    Ok(())
+}
+
+/// How many verdicts this process has written ([`store`]).
+static STORED: AtomicU64 = AtomicU64::new(0);
+
+/// How many verdicts this process has written. A capture on `Map` with
+/// `copy_readback` on reads this once a frame, and reads the file again only
+/// when it moves: D19's C1 move, with no reopen. The child's verdict is written
+/// by its session's trigger in the same SYSTEM worker process as the capture.
+pub(crate) fn stored() -> u64 {
+    STORED.load(Ordering::Acquire)
+}
+
+/// Whether `file` proves `copy_readback` under `key`: `Ok` when it does, else
+/// why not, in the words a capture's line and its session's ladder use:
+/// `no_verdict` (no file, another format, a stand-in's, or only counts),
+/// `stale_key`, `refused:<why>` or `could_not_try:<step>:<why>`.
+pub(crate) fn copy_readback_proven(file: Option<&CrossFile>, key: &CrossKey) -> Result<(), String> {
+    let Some(file) = file else {
+        return Err("no_verdict".into());
+    };
+    if file.version != FORMAT_VERSION || file.source != Source::Duplicate {
+        return Err("no_verdict".into());
+    }
+    if file.key != *key {
+        return Err("stale_key".into());
+    }
+    match (&file.verdict, &file.could_not_try_cached) {
+        (Some(v), _) => match &v.copy_readback {
+            Verdict::Proven => Ok(()),
+            Verdict::Refused(why) => Err(format!("refused:{why}")),
+        },
+        (None, Some(why)) => Err(format!("could_not_try:{why}")),
+        (None, None) => Err("no_verdict".into()),
+    }
 }
 
 /// Shared with the parent's tests (`caps::cross`) and the trigger's.
@@ -1558,5 +1598,98 @@ pub(crate) mod tests {
         let after = stored(folded);
         assert_eq!(after.could_not_try, 1, "counted");
         assert_eq!(after.verdict, before.verdict, "no form proven or refused");
+    }
+
+    /// A file with `copy_readback`'s verdict, under [`key`], from a duplicated
+    /// frame.
+    fn proof_file(copy_readback: Verdict) -> CrossFile {
+        CrossFile {
+            version: FORMAT_VERSION,
+            key: key(),
+            source: Source::Duplicate,
+            decided_at_unix: 7,
+            child_ms: 90,
+            killed: 0,
+            could_not_try: 0,
+            could_not_try_cached: None,
+            verdict: Some(Verdicts {
+                copy_readback,
+                cross_adapter: BTreeMap::new(),
+            }),
+        }
+    }
+
+    /// R17 PR 2, the capture's gate: only a verdict of this format, from a
+    /// duplicated frame, under this very key, with `copy_readback` proven, lets
+    /// the COPY queue read a session's frames. Anything else says why not, in
+    /// the words the capture's line and the session's ladder carry.
+    #[test]
+    fn only_a_proof_under_this_key_opens_the_copy_queue() {
+        let proven = proof_file(Verdict::Proven);
+        assert_eq!(copy_readback_proven(Some(&proven), &key()), Ok(()));
+        let no = |file: &CrossFile| copy_readback_proven(Some(file), &key()).unwrap_err();
+        assert_eq!(
+            copy_readback_proven(None, &key()).unwrap_err(),
+            "no_verdict"
+        );
+        let updated = CrossKey {
+            os: "26300.2".into(),
+            ..key()
+        };
+        assert_eq!(
+            copy_readback_proven(Some(&proven), &updated).unwrap_err(),
+            "stale_key"
+        );
+        let refused = proof_file(Verdict::Refused("fence_late: at 0, waiting for 1".into()));
+        assert_eq!(no(&refused), "refused:fence_late: at 0, waiting for 1");
+        let stand_in = CrossFile {
+            source: Source::StandIn,
+            ..proven.clone()
+        };
+        assert_eq!(no(&stand_in), "no_verdict", "a stand-in proves no host");
+        let other_format = CrossFile {
+            version: FORMAT_VERSION + 1,
+            ..proven.clone()
+        };
+        assert_eq!(no(&other_format), "no_verdict");
+        let counted = CrossFile {
+            verdict: None,
+            could_not_try: 2,
+            ..proven.clone()
+        };
+        assert_eq!(no(&counted), "no_verdict");
+        let could_not = CrossFile {
+            verdict: None,
+            could_not_try: 3,
+            could_not_try_cached: Some("duplicate:0x887A0022 (DuplicateOutput)".into()),
+            ..proven.clone()
+        };
+        assert_eq!(
+            no(&could_not),
+            "could_not_try:duplicate:0x887A0022 (DuplicateOutput)"
+        );
+        // A cell's route refused leaves the readback's own verdict standing.
+        let mut one_cell = proven.clone();
+        if let Some(v) = one_cell.verdict.as_mut() {
+            v.cross_adapter
+                .insert("h264_nvenc".into(), Verdict::Refused("landing".into()));
+        }
+        assert_eq!(copy_readback_proven(Some(&one_cell), &key()), Ok(()));
+    }
+
+    /// R17 PR 2, D19's C1 move: every verdict this process writes moves the
+    /// count a capture on `Map` reads once a frame.
+    #[test]
+    fn a_written_verdict_moves_the_count_a_capture_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let before = super::stored();
+        store(&path, &proof_file(Verdict::Proven)).unwrap();
+        assert!(super::stored() > before);
+        assert_eq!(
+            copy_readback_proven(load(&path).as_ref(), &key()),
+            Ok(()),
+            "what a capture reads after the move"
+        );
     }
 }
