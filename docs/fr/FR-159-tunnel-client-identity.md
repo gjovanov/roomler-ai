@@ -458,7 +458,8 @@ The move's tests run on every OS, each in a test's own folders: no test reads th
 green on the seam and after: `cli::tests::the_legacy_machine_id_is_masters_byte_for_byte`, which pins the legacy hash
 to values computed from master's derivation (the claim depends on it), and every existing test. In
 `roomler-node-core`, `a_windows_machine_names_itself_from_the_os` reads the Windows facts' shapes, never their values,
-and `a_windows_machine_tells_a_missing_guid_from_an_unread_one` maps the `MachineGuid` read's statuses.
+and `a_windows_machine_tells_a_missing_guid_from_an_unread_one` maps the `MachineGuid` read's statuses; both run in
+CI's Windows recorder job, whose filter names them (`.github/workflows/ci.yml:2350`).
 In the wizard's mechanics crate, `the_request_carries_the_instance_id_only_when_there_is_one` and
 `keyed_by_is_read_when_the_answer_has_it`; in the wizard, `the_id_binds_the_computer_name_this_wizard_prefills`
 (Windows).
