@@ -13,8 +13,9 @@ removal advances)
 environment, fixed in #4480), [FR-129](FR-129-guided-cross-platform-installer.md) B2 (the macOS root half's machine id,
 from the hardware)
 
-**Anchors:** read on master `21f0923b0` (2026-11-27), in the tree. P2 re-read the anchors of the sections it built
-(the facts, D6, One function, the kill switches and P2's tests) in its own tree, 2026-12-03.
+**Anchors:** read on master `21f0923b0` (2026-11-27), in the tree. The ones P2 moved or added were read again on its
+pull request, [#4838](https://github.com/gjovanov/roomler-ai/pull/4838), on 2026-12-03: the facts, D6, One function,
+the kill switches and P2's tests.
 
 ## Goal
 
@@ -505,7 +506,7 @@ the agent, tunnel and setup lanes, then P3 and P4. Each code PR carries its own 
 |---|---|---|---|
 | P0 | the RED reads of F1 and F2 on the current release and server, F4's pair left enrolled; the coordinator's R0–R3 | none: it reads and changes nothing | done: R0–R3 (AC1), F2 and F1 (AC2) read on 2026-11-27 (the field log); F1's pair is kept for F4 |
 | P1 | the server: `instance_id` on the request and the row, the order of the lookups, the claim, the index, `keyed_by`, the 400, the 409 sentence for an instance match; the baseline re-recorded | `ROOMLER__RC__TUNNEL_INSTANCE_ID`, default on | done: built in #4522 (AC3, AC4, AC6), live in production since 2026-11-27 (the field log); AC5's client half is P2's |
-| P2 | the clients: the identity function in `roomler-cli`, the id file and its binding, `roomler enroll` and the wizard on that one function, the wizard's copy gone | `ROOMLER_TUNNEL_INSTANCE_ID=0`, and fail-open | not started |
+| P2 | the clients: the identity function in `roomler-cli`, the id file and its binding, `roomler enroll` and the wizard on that one function, the wizard's copy gone; D6: on Windows the config and the id in the local app-data folder, a config in the old place moved there once, and an uninstall that keeps them | `ROOMLER_TUNNEL_INSTANCE_ID=0`, and fail-open (a config that cannot be moved is used where it is) | built in [#4838](https://github.com/gjovanov/roomler-ai/pull/4838), in review: CI green on 2026-12-03 (run 47132891670), with AC5's client half and AC7 in its unit tests. No released client carries it yet, so its field reads are P3's |
 | P3 | the field reads F1–F5 on P1's server and P2's clients | P1's switch | not started |
 | P4 | the docs: tunnel-client enrollment in `docs/tunnels.md` (the id, its file, the claim and the split, the 409s, with a diagram), the field and the index in `docs/data-model.md`, and the `docs/README.md` rows | none: docs | not started |
 
