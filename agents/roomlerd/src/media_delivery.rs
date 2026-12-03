@@ -680,6 +680,9 @@ pub struct DeliverySampler {
     /// FR-148 P4b-3 — the deadline channel's switch as this pump read it, and
     /// its counts ([`Self::deadline`]).
     deadline: std::sync::Arc<crate::media_deadline::Counters>,
+    /// FR-148 P0 (4b-7) — the open-time train's switch as this pump read it
+    /// ([`Self::path_probe`] answers it beside the path model's).
+    path_probe: crate::media_probe::Mode,
     /// FR-148 P0 (4b-6) — the open-time train's state, from its start
     /// ([`Self::hold_probe`]): while its span is open this sampler starts no
     /// sample and takes nothing (C1), the governor's fence keeps the span
@@ -691,8 +694,9 @@ pub struct DeliverySampler {
 
 impl DeliverySampler {
     /// On unless `ROOMLERD_PATH_MODEL=off`: the pump's one read of the switch,
-    /// and of FR-148 D46's, `ROOMLERD_INFLIGHT_BUDGET`, and FR-148 P4b-3's,
-    /// `ROOMLERD_VIDEO_DEADLINE`, beside it.
+    /// and of FR-148 D46's, `ROOMLERD_INFLIGHT_BUDGET`, FR-148 P4b-3's,
+    /// `ROOMLERD_VIDEO_DEADLINE`, and FR-148 P0 step 4b's,
+    /// `ROOMLERD_PATH_PROBE`, beside it.
     pub fn from_env() -> Self {
         let mode = mode();
         let mut sampler = Self::new(mode.samples());
@@ -701,12 +705,21 @@ impl DeliverySampler {
         sampler.deadline = std::sync::Arc::new(crate::media_deadline::Counters::new(
             crate::media_deadline::mode(),
         ));
+        sampler.path_probe = crate::media_probe::mode();
         sampler
     }
 
     /// FR-148 P1 — the switch as this pump read it.
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// FR-148 P0 (4b-7) — the open-time train's switch for this pump, beside
+    /// the path model's: `off` when `ROOMLERD_PATH_MODEL=off`, P0's kill
+    /// switch, whatever `ROOMLERD_PATH_PROBE` says; otherwise as read, so
+    /// `shadow` never turns it on (`media_probe::Mode::beside`).
+    pub fn path_probe(&self) -> crate::media_probe::Mode {
+        self.path_probe.beside(self.mode)
     }
 
     pub fn new(on: bool) -> Self {
@@ -732,6 +745,7 @@ impl DeliverySampler {
             deadline: std::sync::Arc::new(crate::media_deadline::Counters::new(
                 crate::media_deadline::Mode::Off,
             )),
+            path_probe: crate::media_probe::Mode::Off,
             probe: None,
         }
     }
@@ -13029,5 +13043,53 @@ mod fences {
         }
         let old = ["the train takes", "only in its tests"].join(" ");
         assert!(!src.contains(&old), "the comment before 4b-6 stands");
+    }
+}
+
+/// FR-148 P0 step 4b-7 — the open-time train's switch, read once per pump
+/// beside the path model's.
+#[cfg(test)]
+mod probe_switch {
+    use super::*;
+    use crate::media_probe;
+
+    /// Ruling Q8, D37: `PATH_MODEL=off`, P0's kill switch, forces the probe
+    /// `off` whatever `PATH_PROBE` says, and the path model's `shadow` (its
+    /// default) and `on` never turn it on: only `PATH_PROBE=open` does. Read
+    /// through the sampler as `from_env` builds it, and through
+    /// `media_probe::Mode::beside`; and `from_env` reads the switch beside
+    /// `PATH_MODEL`'s, after the path model's own read.
+    #[test]
+    fn path_model_off_forces_the_probe_off() {
+        let probes = [media_probe::Mode::Off, media_probe::Mode::Open];
+        for path_model in [Mode::Off, Mode::Shadow, Mode::On] {
+            for probe in probes {
+                let want = match (path_model, probe) {
+                    (Mode::Shadow | Mode::On, media_probe::Mode::Open) => media_probe::Mode::Open,
+                    _ => media_probe::Mode::Off,
+                };
+                assert_eq!(probe.beside(path_model), want, "{path_model:?}, {probe:?}");
+                let mut sampler = DeliverySampler::new(path_model.samples());
+                sampler.mode = path_model;
+                sampler.path_probe = probe;
+                assert_eq!(sampler.path_probe(), want, "{path_model:?}, {probe:?}");
+            }
+        }
+        let fresh = DeliverySampler::new(true);
+        assert_eq!(
+            fresh.path_probe(),
+            media_probe::Mode::Off,
+            "a sampler not from the env"
+        );
+        let src = include_str!("media_delivery.rs").replace("\r\n", "\n");
+        let head = "    pub fn from_env() -> Self {\n";
+        let body = &src[src.find(head).expect("from_env")..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        let model = body
+            .find("let mode = mode();")
+            .expect("the path model's read");
+        let read = "sampler.path_probe = crate::media_probe::mode();";
+        assert_eq!(body.matches(read).count(), 1, "{body}");
+        assert!(model < body.find(read).unwrap(), "{body}");
     }
 }
