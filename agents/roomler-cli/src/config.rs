@@ -257,7 +257,7 @@ fn settle(old: &Path, new: &Path) -> Settled {
         )),
         Ok(meta) if new_is_there => match one_place(old, new) {
             Ok(true) => settled_at(new, None, None),
-            Ok(false) if meta.file_type().is_file() => both_places(old, new),
+            Ok(false) if meta.file_type().is_file() => both_places(old, new, OS_FILES),
             Ok(false) => settled_at(new, None, Some(not_used(old, new))),
             Err(e) => uncompared(old, new, &e),
         },
@@ -266,7 +266,7 @@ fn settle(old: &Path, new: &Path) -> Settled {
             old.display(),
             new.display()
         )),
-        Ok(_) => move_config(old, new),
+        Ok(_) => move_config(old, new, OS_FILES),
     }
 }
 
@@ -314,9 +314,25 @@ fn settled_at(new: &Path, moved: Option<String>, warning: Option<String>) -> Set
     }
 }
 
+/// What the move does to the old place's file: rename it, or remove it. A
+/// seam (R4838's finding 5), so that a test can refuse either; in use, the
+/// OS's own ([`OS_FILES`]).
+#[derive(Clone, Copy)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct MoveOps {
+    rename: fn(&Path, &Path) -> std::io::Result<()>,
+    remove: fn(&Path) -> std::io::Result<()>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const OS_FILES: MoveOps = MoveOps {
+    rename: |from, to| std::fs::rename(from, to),
+    remove: |path| std::fs::remove_file(path),
+};
+
 /// [`settle`]'s move of the regular file `old` to `new`, where nothing is.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn move_config(old: &Path, new: &Path) -> Settled {
+fn move_config(old: &Path, new: &Path, ops: MoveOps) -> Settled {
     let moved = Some(format!(
         "Moved the tunnel client's config from {} to {}, the local app-data folder, which \
          does not roam.",
@@ -345,7 +361,7 @@ fn move_config(old: &Path, new: &Path) -> Settled {
         Ok(true) => return settled_at(new, None, None),
         Err(e) => return uncompared(old, new, &e),
     }
-    if std::fs::rename(old, new).is_ok() {
+    if (ops.rename)(old, new).is_ok() {
         return settled_at(new, moved, None);
     }
     // A rename fails across volumes (a redirected folder) and on a file held
@@ -359,7 +375,7 @@ fn move_config(old: &Path, new: &Path) -> Settled {
     if let Err(e) = write_private_atomic(new, &bytes) {
         return failed(&e);
     }
-    match std::fs::remove_file(old) {
+    match (ops.remove)(old) {
         Ok(()) => settled_at(new, moved, None),
         Err(e) if e.kind() == ErrorKind::NotFound => settled_at(new, moved, None),
         Err(e) => settled_at(
@@ -378,7 +394,7 @@ fn move_config(old: &Path, new: &Path) -> Settled {
 /// [`settle`] when both places hold a config: `new` is used, and `old` is
 /// removed only when it is a copy of `new`, its token byte for byte.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn both_places(old: &Path, new: &Path) -> Settled {
+fn both_places(old: &Path, new: &Path, ops: MoveOps) -> Settled {
     // An unreadable or empty token counts as another client's.
     let token = |path: &Path| {
         read_file(path)
@@ -386,7 +402,7 @@ fn both_places(old: &Path, new: &Path) -> Settled {
             .filter(|token| !token.is_empty())
     };
     match (token(old), token(new)) {
-        (Some(was), Some(is)) if was == is => match std::fs::remove_file(old) {
+        (Some(was), Some(is)) if was == is => match (ops.remove)(old) {
             Ok(()) => settled_at(
                 new,
                 Some(format!(
@@ -1147,5 +1163,61 @@ mod tests {
         save(&cfg("tok"), Some(&old)).unwrap();
         assert_eq!(settle_unless_off(&old, &new, true).path, new);
         assert!(!old.exists(), "a copy was left in the old place");
+    }
+
+    // ── R4838's findings 5 and 8: a rename or a removal the OS refuses ─────
+
+    fn refused_rename(_: &Path, _: &Path) -> std::io::Result<()> {
+        Err(ErrorKind::PermissionDenied.into())
+    }
+
+    fn refused_remove(_: &Path) -> std::io::Result<()> {
+        Err(ErrorKind::PermissionDenied.into())
+    }
+
+    /// A rename the OS refuses (a folder on another volume, a file held
+    /// open): the move is made as a copy, and the old file is removed.
+    #[test]
+    fn a_refused_rename_is_made_as_a_copy_and_the_old_file_removed() {
+        let (_dir, old, new) = places();
+        save(&cfg("tok"), Some(&old)).unwrap();
+        let ops = MoveOps {
+            rename: refused_rename,
+            ..OS_FILES
+        };
+        let settled = move_config(&old, &new, ops);
+        assert_eq!(settled.path, new);
+        assert_eq!(token_at(&new), "tok");
+        assert!(!old.exists(), "a copy was left in the old place");
+        assert!(
+            settled.moved.is_some() && settled.warning.is_none(),
+            "{settled:?}"
+        );
+    }
+
+    /// The copy is made but the old file cannot be removed: it is said, and
+    /// the next start removes it.
+    #[test]
+    fn a_refused_removal_is_said_and_the_next_start_removes_the_copy() {
+        let (_dir, old, new) = places();
+        save(&cfg("tok"), Some(&old)).unwrap();
+        let refused = MoveOps {
+            rename: refused_rename,
+            remove: refused_remove,
+        };
+        let settled = move_config(&old, &new, refused);
+        assert_eq!(settled.path, new);
+        assert_eq!(token_at(&new), "tok");
+        assert!(old.exists());
+        let said = settled.warning.unwrap_or_default();
+        assert!(
+            said.contains(&old.display().to_string()) && said.contains("next start"),
+            "{said}"
+        );
+
+        let next = settle(&old, &new);
+        assert_eq!(next.path, new);
+        assert!(!old.exists(), "the copy is still there");
+        assert!(next.warning.is_none(), "{next:?}");
     }
 }
