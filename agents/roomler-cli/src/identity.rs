@@ -366,11 +366,19 @@ pub fn keyed_note(sent_instance_id: bool, keyed_by: Option<&str>) -> Option<Stri
 /// machines that shared a row split, and the other one kept it), so the line
 /// names it and leaves the removal to the person.
 ///
-/// `before` is the config this enrollment replaces, and `now_row` the
-/// answer's `tunnel_client_id`. The old token's `sub` names its row; it is
-/// read without verifying ([`crate::credential::unverified_subject`]), only
-/// to name it.
-pub fn left_behind(made_new: bool, before: Option<&TunnelConfig>, now_row: &str) -> Option<String> {
+/// `before` is the config this enrollment replaces, `now_row` the answer's
+/// `tunnel_client_id`, and `keyed_by` the answer's own. The old token's `sub`
+/// names its row; it is read without verifying
+/// ([`crate::credential::unverified_subject`]), only to name it. The line
+/// says the client enrolled with an id of its own only when the server keyed
+/// it by that id (R4838's finding 7): an older server, or one with its switch
+/// off, keyed it the old way.
+pub fn left_behind(
+    made_new: bool,
+    keyed_by: Option<&str>,
+    before: Option<&TunnelConfig>,
+    now_row: &str,
+) -> Option<String> {
     if !made_new {
         return None;
     }
@@ -384,10 +392,15 @@ pub fn left_behind(made_new: bool, before: Option<&TunnelConfig>, now_row: &str)
     } else {
         format!(" \"{}\"", before.machine_name)
     };
+    let enrolled = if keyed_by == Some("instance_id") {
+        "This client enrolled with an id of its own"
+    } else {
+        "This client enrolled"
+    };
     Some(format!(
-        "This client enrolled with an id of its own, as tunnel client {now_row}. The tunnel \
-         client this config held before{name} ({row}) stays in the organization's list: remove \
-         it there if no other machine uses it."
+        "{enrolled}, as tunnel client {now_row}. The tunnel client this config held \
+         before{name} ({row}) stays in the organization's list: remove it there if no other \
+         machine uses it."
     ))
 }
 
@@ -643,11 +656,53 @@ mod tests {
             machine_name: "laptop".to_string(),
             allow_plaintext_server: false,
         };
-        let said = left_behind(true, Some(&before), now).expect("the row left is named");
+        let keyed = Some("instance_id");
+        let said = left_behind(true, keyed, Some(&before), now).expect("the row left is named");
         assert!(said.contains("\"laptop\"") && said.contains(row), "{said}");
-        assert_eq!(left_behind(true, Some(&before), row), None, "a claim");
-        assert_eq!(left_behind(false, Some(&before), now), None, "a kept id");
-        assert_eq!(left_behind(true, None, now), None, "no config before");
+        assert_eq!(
+            left_behind(true, keyed, Some(&before), row),
+            None,
+            "a claim"
+        );
+        assert_eq!(
+            left_behind(false, keyed, Some(&before), now),
+            None,
+            "a kept id"
+        );
+        assert_eq!(
+            left_behind(true, keyed, None, now),
+            None,
+            "no config before"
+        );
+    }
+
+    /// R4838's finding 7: the line says the client enrolled with an id of its
+    /// own only when the server keyed the row by it. Keyed the old way (an
+    /// older server, or its switch off), the row left behind is still named.
+    #[test]
+    fn the_line_credits_the_clients_own_id_only_when_the_server_keyed_by_it() {
+        let row = "6650a1b2c3d4e5f6a7b8c9d0";
+        let now = "6650ffffffffffffffffffff";
+        let before = TunnelConfig {
+            server_url: "https://example.invalid".to_string(),
+            tunnel_client_token: crate::credential::shaped_token(
+                serde_json::json!({ "sub": row, "exp": 1 }),
+            ),
+            machine_name: "laptop".to_string(),
+            allow_plaintext_server: false,
+        };
+        let own = left_behind(true, Some("instance_id"), Some(&before), now).unwrap();
+        assert!(
+            own.contains("an id of its own") && own.contains(row),
+            "{own}"
+        );
+        for old_way in [None, Some("machine_id"), Some("instance_id_v2")] {
+            let said = left_behind(true, old_way, Some(&before), now).expect("the row is named");
+            assert!(
+                !said.contains("an id of its own") && said.contains(row) && said.contains(now),
+                "{old_way:?}: {said}"
+            );
+        }
     }
 
     // ── R4838's finding 2: a fact that could not be read this time ─────────

@@ -1468,7 +1468,12 @@ async fn enroll_cmd(
         say!("{line}")?;
     }
     if let Some(row) = &parsed.tunnel_client_id
-        && let Some(line) = crate::identity::left_behind(ids.made_new, before.as_ref(), row)
+        && let Some(line) = crate::identity::left_behind(
+            ids.made_new,
+            parsed.keyed_by.as_deref(),
+            before.as_ref(),
+            row,
+        )
     {
         say!("{line}")?;
     }

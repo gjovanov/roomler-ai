@@ -149,7 +149,8 @@ next enrollment would make a new one and a new row. A file none of them knows su
 - When a client makes a new id while its config already holds a token for another row, it says so and names that
   row (`left_behind`, `identity.rs:292`), so the person can remove it if no other machine uses it. The row is read from
   the old token's `sub` without verifying it, only to name it (`unverified_subject`,
-  `agents/roomler-cli/src/credential.rs:74`).
+  `agents/roomler-cli/src/credential.rs:74`). The line says the client enrolled with an id of its own only when the
+  answer's `keyed_by` is `instance_id`; keyed the old way, it names the row all the same (P2's review, finding 7).
 
 **The paths.** On Windows the config is `config.toml` in `ProjectDirs::config_local_dir()` (`default_config_path`,
 `config.rs:102-116`); before P2 it was the same file in `config_dir()`, the roaming folder (`roaming_config_path`,
@@ -434,6 +435,7 @@ config where it is), so each test is RED on master's behaviour, on an assertion 
 | `the_switch_off_sends_no_id_and_makes_no_file` | `ROOMLER_TUNNEL_INSTANCE_ID=0` |
 | `an_answer_without_keyed_by_was_keyed_the_old_way` | AC5's client half |
 | `a_new_id_names_the_client_it_leaves_behind` | the left row, named by the old token's `sub` |
+| `the_line_credits_the_clients_own_id_only_when_the_server_keyed_by_it` | that line, for each `keyed_by` an answer can carry |
 | `a_failed_read_with_a_file_keeps_the_id_and_the_file` | a fact that could not be read, with a file: the id and the file's bytes are kept; with not one fact read, no id |
 | `a_failed_read_with_no_file_sends_no_id_and_writes_no_file` | a fact that could not be read, with no file: no id and no file; the next full read makes them |
 | `a_file_from_another_machine_is_caught_with_one_fact_unread` | the binding, with one of two facts unread |

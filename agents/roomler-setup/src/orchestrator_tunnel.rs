@@ -354,9 +354,12 @@ async fn run_install_inner(
     if let Some(line) = roomler_cli::identity::keyed_note(sent_id, result.keyed_by.as_deref()) {
         tracing::info!("{line}");
     }
-    if let Some(message) =
-        roomler_cli::identity::left_behind(ids.made_new, before.as_ref(), &result.tunnel_client_id)
-    {
+    if let Some(message) = roomler_cli::identity::left_behind(
+        ids.made_new,
+        result.keyed_by.as_deref(),
+        before.as_ref(),
+        &result.tunnel_client_id,
+    ) {
         emit(on_event, ProgressEvent::PreflightWarning { message });
     }
     let config_path = write_config(&result, &settled.path)

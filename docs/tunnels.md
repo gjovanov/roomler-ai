@@ -2649,7 +2649,7 @@ makes no file.
 | no id: the switch is off, the file cannot be read, the OS gives no random bytes, or the file cannot be written | `Enrolling without this client's own id, as an older client does`, and why (`identity.rs:43`) |
 | a file bound to another machine, or not an id, is replaced | the file, and why a new id is made |
 | a request that carried an id is answered without `keyed_by`, or with `keyed_by: machine_id` | the server keyed the client the old way (an older server, or its switch is off); the client keeps its id, and its next enrollment against a server that reads it claims the row (`keyed_note`, `:267`) |
-| a new id, where the config it replaces held another row's credential | that row, named by the old token's `sub`, read without verifying it, stays in the organization's list: remove it there if no other machine uses it (`left_behind`, `:292`) |
+| a new id, where the config it replaces held another row's credential | that row, named by the old token's `sub`, read without verifying it, stays in the organization's list: remove it there if no other machine uses it (`left_behind`, `:292`). The line says the client enrolled with an id of its own only when the answer's `keyed_by` is `instance_id` |
 
 `roomler enroll` prints each line. The wizard shows the first, the second and the fourth as
 preflight warnings, and logs the third.
