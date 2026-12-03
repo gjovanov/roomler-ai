@@ -33,8 +33,8 @@ pub mod color;
 /// FR-130 P1 — the colour description every encoder writes, in one place.
 pub mod color_desc;
 /// FR-135 R17 — the `gpu-cross` probe phase's verdict: its key, its file, and
-/// what a child's run leaves cached. Read only by that phase in PR 1, which
-/// only a build with the SYSTEM-context arm runs: the module gates its lint.
+/// what a child's run leaves cached. Read by that phase and by `copy_readback`
+/// (PR 2), which only a build with the SYSTEM-context arm runs: the module gates its lint.
 pub(crate) mod gpu_cross;
 /// #3439 — how busy the host and a probe child were, so a child that ran out of
 /// time can say whether it was starved or stuck.

@@ -1262,6 +1262,14 @@ pub struct AgentConfig {
     /// Env `ROOMLERD_VIDEO_DEADLINE`, read once per pump. Local only.
     #[serde(default)]
     pub video_deadline: Option<String>,
+    /// FR-148 P0 step 4b (D37) — the open-time train's switch: `off` (unset;
+    /// the default) or `open`. `open` writes a line at each session entry
+    /// point that runs no train, saying why (4b-7); a later step runs the
+    /// train beside the open of a session that leads its FFmpeg data-channel
+    /// pipeline. Env `ROOMLERD_PATH_PROBE`, read once per pump and at each
+    /// entry point. Local only.
+    #[serde(default)]
+    pub path_probe: Option<String>,
     /// Bitrate ceiling for a CONSTRAINED (relay) remote-control transport,
     /// kbps. Built-in default 3000; clamped 100-100000. See `relay_max_kbps`
     /// in the config surface.
@@ -3207,6 +3215,7 @@ pub fn test_fixture() -> AgentConfig {
         path_model: None,
         inflight_budget: None,
         video_deadline: None,
+        path_probe: None,
         relay_max_kbps: None,
         rate_slow_start: None,
         media_thread: None,
@@ -3660,6 +3669,11 @@ pub fn env_fallbacks(cfg: &AgentConfig) -> std::collections::HashMap<String, Str
     // FR-148 P4b-3 — the deadline channel's switch, read once per pump.
     if let Some(v) = &cfg.video_deadline {
         fallbacks.insert("VIDEO_DEADLINE".to_string(), v.clone());
+    }
+    // FR-148 P0 step 4b — the open-time train's switch, read once per pump
+    // and at each entry point.
+    if let Some(v) = &cfg.path_probe {
+        fallbacks.insert("PATH_PROBE".to_string(), v.clone());
     }
     // FR-77 P4 / FR-78 P1 — the pinned hardware-frame devices reach the
     // probe child too.

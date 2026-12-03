@@ -78,6 +78,47 @@ pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths) -> bool {
     dc_capture_wait_on(paths, held)
 }
 
+/// What a pump's open hands its capture (FR-135 R17 widens R4a's answer here,
+/// so a pump's call changes by a line or not at all). A `bool` is R4a's answer
+/// alone, with the readback off: the RTP pump's, and every open outside a pump.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Open {
+    /// R4a: [`ScreenCapture::next_frame`]'s contract
+    /// (`capture::open_async`).
+    ///
+    /// [`ScreenCapture::next_frame`]: super::ScreenCapture::next_frame
+    pub paced: bool,
+    /// R17's `copy_readback` on for this session: a SYSTEM-context capture
+    /// reads its frames through the COPY queue where `gpu-cross` proved it
+    /// (`system_context::copy_readback`). Every other capture ignores it.
+    pub copy_readback: bool,
+    /// The session whose `rc:media-plan` the capture writes its moves to.
+    pub session: Option<bson::oid::ObjectId>,
+}
+
+impl From<bool> for Open {
+    fn from(paced: bool) -> Self {
+        Self {
+            paced,
+            ..Self::default()
+        }
+    }
+}
+
+/// A DataChannel pump's open: R4a's `paced` ([`dc_capture_wait`]), and this
+/// session's `copy_readback`. Read once per pump, as `paced` is.
+pub fn dc_open(
+    paced: bool,
+    paths: &crate::media_paths::MediaPaths,
+    session: bson::oid::ObjectId,
+) -> Open {
+    Open {
+        paced,
+        copy_readback: paths.is_new(crate::media_paths::MediaPath::CopyReadback),
+        session: Some(session),
+    }
+}
+
 /// [`dc_capture_wait`] for a session that is `held` back, or is not: the switch
 /// first, then the hold.
 fn dc_capture_wait_on(paths: &crate::media_paths::MediaPaths, held: Option<&'static str>) -> bool {
@@ -439,6 +480,43 @@ mod tests {
         dc_capture_wait_on(&paths(legacy, canary), None)
     }
 
+    /// FR-135 R17: a `bool` is R4a's answer alone, with the readback off, so the
+    /// RTP pump's open and every open outside a pump keep today's capture. A
+    /// DataChannel pump's open carries its session's `copy_readback`, sent back
+    /// by `rc_media_legacy` as any path is, and its session.
+    #[test]
+    fn only_a_dc_pump_s_open_carries_the_readback() {
+        for paced in [false, true] {
+            assert_eq!(
+                Open::from(paced),
+                Open {
+                    paced,
+                    copy_readback: false,
+                    session: None
+                }
+            );
+        }
+        let session = bson::oid::ObjectId::new();
+        let on = dc_open(true, &paths(None, Some("copy_readback")), session);
+        assert_eq!(
+            on,
+            Open {
+                paced: true,
+                copy_readback: true,
+                session: Some(session)
+            }
+        );
+        for (legacy, canary) in [
+            (None, None),
+            (Some("copy_readback"), Some("copy_readback")),
+            (None, Some("cross_adapter")),
+        ] {
+            let open = dc_open(false, &paths(legacy, canary), session);
+            assert!(!open.copy_readback, "{legacy:?} {canary:?}");
+            assert_eq!(open.session, Some(session));
+        }
+    }
+
     /// The model runs in slow motion, 1000 to 1: the test clock's timers tick in
     /// whole milliseconds, and a frame may land at any microsecond of a 2 ms
     /// sleep. Every reading is divided back.
@@ -791,7 +869,8 @@ mod tests {
     /// heartbeats end with the arm a line came from.
     #[test]
     fn with_the_switch_on_no_dc_pump_sleeps_on_an_empty() {
-        const OPEN: &str = "capture::open_async(target_fps, downscale, pace_capture,";
+        const OPEN: &str = "capture::open_async(target_fps, downscale, \
+            capture::pace::dc_open(pace_capture, &media_paths, session_id),";
         const LET_GO: &str = "if pace_capture { drop(capturer); }";
         const BACKOFF: &str = "tokio::time::sleep(reopen_backoff.delay()).await;";
         const REST_VP9: &str = "if pace_capture { \
