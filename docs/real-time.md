@@ -712,7 +712,7 @@ the call's owner pod is counted once, where it came in.
 |---|---|
 | is not run, and the socket hears `media:error` with `code: "rate_limited"`, `retry_after_ms` (the time until the bucket holds a frame again) and a `message` | `crates/modules/conference/src/frame_limit.rs:48` `refused` |
 | leaves the socket open: a client that overruns loses that frame, never its socket or its call | the same |
-| counts in `media_frames_rate_limited_total` on `GET /api/cluster/status` | `crates/core/src/cluster/metrics.rs:38`, `crates/api/src/cluster/metrics.rs:63` |
+| counts in `media_frames_rate_limited_total` on `GET /api/cluster/status` | `crates/core/src/cluster/metrics.rs:41`, `crates/api/src/cluster/metrics.rs:64` |
 | is logged: the socket's first refusal at warn, and its total at info when it closes | `frame_limit.rs:48`, `:85` `socket_closed` |
 
 **How deep, measured.** The deepest burst a real client sends is a join into a large
@@ -895,7 +895,7 @@ more packets than one worker carries without it.
 
 **Reading it.** `GET /api/cluster/status` gains `local.media_video_paused` — the video
 consumers held back by their viewers' views, never the owner's FR-30 pause
-(`crates/api/src/cluster/metrics.rs:100`, from `MediaGauges::video_paused_total`,
+(`crates/api/src/cluster/metrics.rs:101`, from `MediaGauges::video_paused_total`,
 `crates/modules/conference/src/lib.rs:135`) — and each row of `media_rooms_detail` its
 `video_paused`. With `RUST_LOG=roomler_ai_mod_conference=debug` every applied report logs
 `view applied` with `resumed` and `paused` counts. What this lever buys in packets, and the
@@ -1774,7 +1774,7 @@ person `act` ends the idle seat open longest for one page more
 |---|---|---|---|---|
 | `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1965`, `:2065`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:637`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2257`) |
 | `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:146`, `:226`) | the signed-in user | at work, as its page's seat (`admit_person`, `crates/core/src/ws/budget.rs:772`) | from its first frame |
-| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:3231`, `:3292`) | the tunnel client | waiting (`admit`) | once its session is in the pod's table (`enter_session`, `crates/modules/network/src/tunnel/budget.rs:142`), or once the overlay admits its client's join over it (`after_join`, `crates/modules/network/src/tunnel/budget.rs:179`) |
+| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:3258`, `:3319`) | the tunnel client | waiting (`admit`) | once its session is in the pod's table (`enter_session`, `crates/modules/network/src/tunnel/budget.rs:142`), or once the overlay admits its client's join over it (`after_join`, `crates/modules/network/src/tunnel/budget.rs:179`) |
 | `relay` | `admit` (`crates/modules/network/src/derp.rs:364`, `:487`) | the device, as a role of its own | waiting (`admit`) | once its registration frame is read and admitted, ahead of the write of its registration (`registers`, `crates/modules/network/src/derp.rs:780`) |
 
 ```mermaid
@@ -1848,7 +1848,7 @@ stateDiagram-v2
 - **A tunnel client's socket waits until it carries work** (FR-162 P3). It turns to working
   at one of two steps, each `Permit::working` with nothing awaited between it and what it
   guards: the write of its session into the pod's table (`enter_session`, called in
-  `handle_tunnel_open`, `crates/modules/network/src/tunnel.rs:1219`), and the overlay's
+  `handle_tunnel_open`, `crates/modules/network/src/tunnel.rs:1246`), and the overlay's
   admission of its client's join over it (`after_join`,
   `crates/modules/network/src/tunnel.rs:446`). A join is admitted once its node's row is
   written and kept, past the owner's settlement (`handle_overlay_join` answers `true`,
@@ -1861,7 +1861,7 @@ stateDiagram-v2
   while it waits as well: in its loop (`crates/modules/network/src/tunnel.rs:384`), in the
   read of each frame (`:409`), and ahead of each wait of its start, where it asks and
   never cuts a wait already begun: the upgrade asks once the read of the client's row has
-  answered, ahead of the socket's task (`:3372`), and the task asks ahead of its presence
+  answered, ahead of the socket's task (`:3399`), and the task asks ahead of its presence
   (`:200`) and ahead of the read of the client's row for its audit (`:205`). Each of
   those gives back what the socket took by then, its permit and, past the presence, its
   presence seat, and writes nothing.
@@ -1957,7 +1957,7 @@ stateDiagram-v2
   that predates its client's removal, get `rc:tunnel.revoked` and the close frame 4003
   from the upgrade. The read of the client's row that decides it does not hear the
   budget's end, and the budget's end is asked once that read has answered and neither
-  goodbye was due (`crates/modules/network/src/tunnel.rs:3372`).
+  goodbye was due (`crates/modules/network/src/tunnel.rs:3399`).
 - **The level a pod runs at is the setting's** (`from_setting`,
   `crates/core/src/ws/budget.rs:591`, read at `crates/api/src/state.rs:524`). The build's
   ceiling is `act` since P1, because a device's waiting socket hears its end and closes.

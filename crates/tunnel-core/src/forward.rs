@@ -2238,4 +2238,12 @@ mod tests {
         client_conn.close(0u32.into(), b"done");
         agent_conn.close(0u32.into(), b"done");
     }
+
+    // #4822 — what a cell may read of a demux: whether it holds a mailbox for a
+    // flow. Test-only; nothing the demux does changes.
+    impl FlowDemux {
+        pub(crate) async fn is_registered(&self, flow_id: u32) -> bool {
+            self.flows.lock().await.contains_key(&flow_id)
+        }
+    }
 }

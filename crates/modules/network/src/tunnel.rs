@@ -1029,8 +1029,8 @@ async fn handle_tunnel_open(
     // rehome code — the CLI driver bails on open-errors, its reconnect
     // loop dials a FRESH WS, and the LB re-hashes it onto the owner pod —
     // and nudge the owner to cycle the agent if idle so both ends
-    // converge. Plain hub-miss with no foreign record keeps today's
-    // behaviour (the P7 terminate machinery owns real agent flaps).
+    // converge. A plain hub miss with no foreign record is answered at
+    // 3d below (#4821); the P7 terminate machinery owns real agent flaps.
     if !state.fleet.rc_hub.is_agent_online(agent_id)
         && let Some(redis) = &state.redis_pubsub
         && let Ok(Ok(Some(owner))) = tokio::time::timeout(
@@ -1125,6 +1125,33 @@ async fn handle_tunnel_open(
             session_id: None,
             code: NET_GRANT_REFUSED.into(),
             message: why.into(),
+            open_nonce: open_nonce.clone(),
+        })
+        .await;
+        return None;
+    }
+
+    // 3d. #4821 — an exit this pod does not hold, and no other pod holds
+    // (3a½ answers that), is answered at once with `agent_offline`, which
+    // every client retries on its backoff, as remote control answers the
+    // same miss. Opened, its session could do nothing: the quic-v1 setup and
+    // the webrtc-dc-v1 offer would reach no exit, and the client would wait
+    // 30 s, then fall back to webrtc-dc-v1. Answered, its retry after the
+    // exit's hello opens on the transport it asked for. Read again, not taken
+    // from 3a½: the reads since may outlast the exit's absence. Before step
+    // 4, so nothing is registered; an exit that is connected goes on as before.
+    if !state.fleet.rc_hub.is_agent_online(agent_id) {
+        roomler_core::cluster::metrics::bump(
+            &roomler_core::cluster::metrics::TUNNEL_EXIT_OFFLINE_TOTAL,
+        );
+        info!(
+            origin = %orig.log_id(), %agent_id,
+            "tunnel open answered at once: the device is not connected"
+        );
+        orig.reply(ServerMsg::Error {
+            session_id: None,
+            code: "agent_offline".into(),
+            message: "device is not connected; retry the open".into(),
             open_nonce: open_nonce.clone(),
         })
         .await;
