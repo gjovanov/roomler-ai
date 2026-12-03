@@ -151,7 +151,8 @@ pub struct Settled {
 /// The move is tried once per process, before anything reads or writes the
 /// config or the id, and its lines are logged then. When it cannot be made,
 /// the old place is used for this run and the move is tried again at the next
-/// start. Linux and macOS keep their paths: there it is
+/// start. `ROOMLER_TUNNEL_CONFIG_MOVE=0` turns the move off
+/// ([`settle_unless_off`]). Linux and macOS keep their paths: there it is
 /// [`default_config_path`].
 pub fn settled_config() -> Result<Settled> {
     #[cfg(windows)]
@@ -159,8 +160,9 @@ pub fn settled_config() -> Result<Settled> {
         static SETTLED: std::sync::OnceLock<Option<Settled>> = std::sync::OnceLock::new();
         let settled = SETTLED.get_or_init(|| {
             let new = default_config_path().ok()?;
+            let move_on = std::env::var("ROOMLER_TUNNEL_CONFIG_MOVE").as_deref() != Ok("0");
             let settled = match roaming_config_path() {
-                Ok(old) => settle(&old, &new),
+                Ok(old) => settle_unless_off(&old, &new, move_on),
                 Err(_) => Settled {
                     path: new,
                     moved: None,
@@ -211,14 +213,27 @@ pub fn found_config_path() -> Option<PathBuf> {
     None
 }
 
+/// [`settle`], unless the move is turned off (`ROOMLER_TUNNEL_CONFIG_MOVE=0`,
+/// `move_on` false). Then nothing is moved, copied or removed, and the config
+/// is used from `new` when it holds one, else from `old`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn settle_unless_off(old: &Path, new: &Path, move_on: bool) -> Settled {
+    if move_on {
+        return settle(old, new);
+    }
+    settled_at(if new.is_file() { new } else { old }, None, None)
+}
+
 /// FR-159 D6: settle a config left in the old place, `old`, against the new
 /// place, `new`. The new place always wins, and modification times decide
 /// nothing. Nothing moves through a link, and what is not a regular file is
-/// never moved or removed.
+/// never moved or removed. Before anything in the old place is moved, copied,
+/// removed or said not to be used, [`one_place`] tells whether the two are one.
 ///
 /// | `old` | `new` | the result |
 /// |---|---|---|
 /// | nothing | anything | `new`, and nothing said |
+/// | one place with `new`: one path, or folders that resolve to one | | `new`, nothing touched and nothing said. When the folders cannot be resolved, nothing is touched either: `new` is used when it holds a config, else `old`, and it is said |
 /// | a regular file | nothing | moved: renamed, else copied (owner-only and atomic, as [`save`] writes) and then removed. When the copy cannot be made, `old` is used for this run, it is said, and the move is tried again at the next start |
 /// | a regular file | a config | `new`. `old` is removed only when its token is byte-equal to `new`'s, the copy a removal that failed left behind. Otherwise both are left, and the line that `old` is not used is said |
 /// | a link or a folder | nothing | `old`, used where it is, and said |
@@ -240,19 +255,53 @@ fn settle(old: &Path, new: &Path) -> Settled {
             old.display(),
             new.display()
         )),
-        Ok(meta) if !meta.file_type().is_file() => {
-            if new_is_there {
-                settled_at(new, None, Some(not_used(old, new)))
-            } else {
-                at_old(format!(
-                    "{} is a link or a folder, so it is used where it is and not moved to {}.",
-                    old.display(),
-                    new.display()
-                ))
-            }
-        }
-        Ok(_) if new_is_there => both_places(old, new),
+        Ok(meta) if new_is_there => match one_place(old, new) {
+            Ok(true) => settled_at(new, None, None),
+            Ok(false) if meta.file_type().is_file() => both_places(old, new),
+            Ok(false) => settled_at(new, None, Some(not_used(old, new))),
+            Err(e) => uncompared(old, new, &e),
+        },
+        Ok(meta) if !meta.file_type().is_file() => at_old(format!(
+            "{} is a link or a folder, so it is used where it is and not moved to {}.",
+            old.display(),
+            new.display()
+        )),
         Ok(_) => move_config(old, new),
+    }
+}
+
+/// R4838's finding 1: whether `old` and `new` are one file under two names:
+/// one path, or one file name in folders that resolve to one folder (a link,
+/// or two app-data folders set to one). Settled on that file, a move or a
+/// removal of the old one's copy would remove the only config. An error when
+/// a folder cannot be resolved: then the two cannot be told apart.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn one_place(old: &Path, new: &Path) -> std::io::Result<bool> {
+    if old == new {
+        return Ok(true);
+    }
+    if old.file_name() != new.file_name() {
+        return Ok(false);
+    }
+    let folder = |path: &Path| std::fs::canonicalize(path.parent().unwrap_or(path));
+    Ok(folder(old)? == folder(new)?)
+}
+
+/// [`settle`] when [`one_place`] cannot tell: nothing is moved, copied or
+/// removed. `new` is used when it holds a config, else `old`, and it is said.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn uncompared(old: &Path, new: &Path, e: &std::io::Error) -> Settled {
+    let path = if new.is_file() { new } else { old };
+    Settled {
+        path: path.to_path_buf(),
+        moved: None,
+        warning: Some(format!(
+            "{} and {} could not be compared ({e}), so nothing is moved or removed for now, \
+             and {} is used. The move is tried again at the next start.",
+            old.display(),
+            new.display(),
+            path.display()
+        )),
     }
 }
 
@@ -288,6 +337,13 @@ fn move_config(old: &Path, new: &Path) -> Settled {
         && let Err(e) = std::fs::create_dir_all(parent)
     {
         return failed(&e);
+    }
+    // R4838's finding 1, with the new folder there: nothing in the old place
+    // is touched before the two are known to be two.
+    match one_place(old, new) {
+        Ok(false) => {}
+        Ok(true) => return settled_at(new, None, None),
+        Err(e) => return uncompared(old, new, &e),
     }
     if std::fs::rename(old, new).is_ok() {
         return settled_at(new, moved, None);
@@ -1020,5 +1076,76 @@ mod tests {
             assert!(kind.is_symlink(), "the link was replaced");
             assert!(elsewhere.exists() && !new.exists());
         }
+    }
+
+    // ── R4838's finding 1: the old and the new place are one ───────────────
+
+    /// One path for both places: the one config is kept, with its bytes.
+    #[test]
+    fn one_path_for_both_places_keeps_the_config() {
+        let (_dir, _old, new) = places();
+        save(&cfg("tok"), Some(&new)).unwrap();
+        let before = std::fs::read(&new).unwrap();
+        assert_eq!(settle(&new, &new), nothing_said(&new));
+        assert_eq!(std::fs::read(&new).unwrap(), before, "the config changed");
+    }
+
+    /// The old folder is a link to the new one: one place under two names,
+    /// so the one config is kept, with its bytes.
+    #[cfg(unix)]
+    #[test]
+    fn an_old_folder_that_links_to_the_new_one_keeps_the_config() {
+        let (_dir, old, new) = places();
+        save(&cfg("tok"), Some(&new)).unwrap();
+        let before = std::fs::read(&new).unwrap();
+        let old_folder = old.parent().unwrap();
+        std::fs::create_dir_all(old_folder.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(new.parent().unwrap(), old_folder).unwrap();
+        assert_eq!(settle(&old, &new), nothing_said(&new));
+        assert_eq!(std::fs::read(&new).unwrap(), before, "the config changed");
+    }
+
+    /// Folders that cannot be resolved: nothing is touched, the new place is
+    /// used when it holds a config, else the old, and it is said.
+    #[test]
+    fn places_that_cannot_be_compared_are_left_as_they_are() {
+        let (_dir, old, new) = places();
+        save(&cfg("tok"), Some(&old)).unwrap();
+        let e = std::io::Error::from(ErrorKind::PermissionDenied);
+        let alone = uncompared(&old, &new, &e);
+        assert_eq!(alone.path, old);
+        let said = alone.warning.unwrap_or_default();
+        assert!(said.contains("could not be compared"), "{said}");
+        save(&cfg("tok"), Some(&new)).unwrap();
+        assert_eq!(uncompared(&old, &new, &e).path, new);
+        assert!(old.exists() && new.exists(), "a place was touched");
+    }
+
+    /// `ROOMLER_TUNNEL_CONFIG_MOVE=0`: nothing is moved, copied or removed,
+    /// and the new place is used when it holds a config, else the old.
+    #[test]
+    fn the_move_switched_off_moves_copies_and_removes_nothing() {
+        // Only the old place: used where it is, and nothing is made.
+        let (_dir, old, new) = places();
+        save(&cfg("tok"), Some(&old)).unwrap();
+        let before = std::fs::read(&old).unwrap();
+        assert_eq!(settle_unless_off(&old, &new, false), nothing_said(&old));
+        assert_eq!(std::fs::read(&old).unwrap(), before);
+        assert!(!new.parent().unwrap().exists(), "the new place was made");
+
+        // Both places, the old one a copy that the move would remove: both kept.
+        save(&cfg("tok"), Some(&new)).unwrap();
+        assert_eq!(settle_unless_off(&old, &new, false), nothing_said(&new));
+        assert_eq!(std::fs::read(&old).unwrap(), before, "the copy was touched");
+        assert_eq!(token_at(&new), "tok");
+
+        // Neither place: the old one, where a client from before the move looks.
+        let (_dir, old, new) = places();
+        assert_eq!(settle_unless_off(&old, &new, false), nothing_said(&old));
+
+        // Switched on, the move is made.
+        save(&cfg("tok"), Some(&old)).unwrap();
+        assert_eq!(settle_unless_off(&old, &new, true).path, new);
+        assert!(!old.exists(), "a copy was left in the old place");
     }
 }

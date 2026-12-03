@@ -265,6 +265,12 @@ roaming profile to other machines, and the config moves with it so that the two 
   is, says why on one line, and the next start tries again. A link or a folder in the old place is never moved: the
   client uses it where it is and says so. A probe, such as the setup wizard's check for an existing install, moves
   nothing.
+- **One folder under two names.** When the old and the new folder are one (a link, or the two app-data folders set to
+  one), the config is used where it is, and nothing is moved or removed. When that cannot be told, nothing is moved or
+  removed either: the client uses the new place if it holds a config, else the old one, and says why on one line.
+- **Off:** `ROOMLER_TUNNEL_CONFIG_MOVE=0` turns the move off. Nothing is moved, copied or removed, and the client uses
+  the config in the new place when there is one, else the old place. The setup wizard takes the variable only when it
+  is not elevated.
 - **A config in both places.** The new place wins, whichever file is newer. The old file is removed only when it holds
   the same token as the new one, as a copy of it. Otherwise both files stay as they are, and each start says on one
   line that the old one is not used: delete the old one to keep the new, or the new one to use the old instead.

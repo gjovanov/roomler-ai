@@ -2654,11 +2654,13 @@ Linux and macOS keep their paths.
 
 A config in the old place is settled once per start, before the config or the id is read or
 written (`settled_config`, `config.rs:156`; `settle`, `:227`). The new place always wins, and
-modification times decide nothing:
+modification times decide nothing. Before anything in the old place is moved, copied, removed
+or said not to be used, the two places are compared (`one_place`, `config.rs:279`):
 
 | the old place | the new place | the result |
 |---|---|---|
 | nothing | anything | the new place, and nothing said |
+| the new place's file under another name: one path, or folders that resolve to one (a link, or the two app-data folders set to one) | the same file | the new place, with nothing moved or removed and nothing said. When a folder cannot be resolved, nothing is touched either: the new place is used if it holds a config, else the old, and a warning says why (`uncompared`, `:293`) |
 | a config | nothing | moved: renamed, else copied owner-only and atomically and then removed (`move_config`, `:270`). When neither can be done, the old place is used for this run, a warning says why, and the next start tries again |
 | a config | a config | the new place. The old file is removed only when its token is byte-equal to the new file's, as a copy of it; otherwise both stay, and a warning says once per start that the old one is not used, and which of the two to delete (`both_places`, `:325`). A token that cannot be read, or is empty, counts as another client's |
 | a link or a folder | nothing | used where it is, never moved or removed, and said |
@@ -2679,6 +2681,7 @@ modification times decide nothing:
 |---|---|
 | `ROOMLER_TUNNEL_INSTANCE_ID=0` on the client (`identity.rs:83`) | no id file is read or made, and the request carries no `instance_id`: the client enrolls as an older one does. The wizard takes it only when it is not elevated, as every `ROOMLER*` variable (`distrusted_variable`, `agents/roomler-setup/src/launch.rs:254`) |
 | fail-open, always | an id file that cannot be read or written: the same, and the enrollment says why |
+| `ROOMLER_TUNNEL_CONFIG_MOVE=0` on the client (`config.rs:163`) | the Windows move is off: nothing is moved, copied or removed, and the client uses the config in the new place when there is one, else the old place (`settle_unless_off`, `config.rs:220`). The wizard takes it only when it is not elevated, as the id's switch |
 
 The tests: `identity.rs`'s; the move's in `config.rs`, each in a test's own folders;
 `the_legacy_machine_id_is_masters_byte_for_byte` and

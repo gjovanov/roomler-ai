@@ -146,11 +146,14 @@ next enrollment would make a new one and a new row. A file none of them knows su
 [tunnel-install.md](../tunnel-install.md#4-enroll-the-tunnel-client).
 
 **The move** runs on Windows once per start, before anything reads or writes the config or the id (`settled_config`,
-`config.rs:156`; `settle`, `:227`). The new place always wins, and modification times decide nothing:
+`config.rs:156`; `settle`, `:227`), unless `ROOMLER_TUNNEL_CONFIG_MOVE=0` turns it off (§ Kill switches). The new
+place always wins, and modification times decide nothing. Before anything in the old place is moved, copied, removed or
+said not to be used, the two places are compared (`one_place`, `:279`):
 
 | the old place | the new place | the result |
 |---|---|---|
 | nothing | anything | the new place |
+| the new place's file under another name: one path, or folders that resolve to one (a link, or the two app-data folders set to one) | the same file | the new place, with nothing moved or removed. When a folder cannot be resolved, nothing is touched either: the new place is used if it holds a config, else the old, and one line says why (`uncompared`, `:293`) |
 | a config | nothing | moved: renamed, else copied owner-only and atomically and then removed (`move_config`, `:270`). When neither can be made (a locked file, no rights, a disk error), the old place is used for this run, one line says why, and the next start tries again. No config is lost, and none is enrolled twice |
 | a config | a config | the new place. The old file is removed only when its token is byte-equal to the new file's: a copy. Otherwise both are left, and one line says once per start that the old one is not used, and which of the two to delete (`both_places`, `:325`). A token that cannot be read, or is empty, counts as another client's |
 | a link or a folder | nothing | used where it is, never moved or removed, and said |
@@ -383,6 +386,7 @@ is a field of an HTTP body and `keyed_by` a field of its answer. P2 does not mov
 | P2 | `ROOMLER_TUNNEL_INSTANCE_ID=0` on the client (`agents/roomler-cli/src/identity.rs:83`) | no id file is read or made, and the request carries no `instance_id`. The wizard takes it only when not elevated: it is one more `ROOMLER*` variable `distrusted_variable` refuses (`agents/roomler-setup/src/launch.rs:254`), and the wizard's test finds it in `identity.rs` (`launch.rs:777-796`) |
 | P2 | fail-open, always | a client that cannot read or write its id file enrolls as an older client does, and says why |
 | P2 (D6) | fail-open, always | a Windows config that cannot be moved is used where it is for that run, one line says why, and the next start tries again |
+| P2 (D6) | `ROOMLER_TUNNEL_CONFIG_MOVE=0` on the client (`settled_config`, `agents/roomler-cli/src/config.rs:163`) | no config is moved, copied or removed: the client uses the config in the new place when there is one, else the old place, where a client from before P2 looks (`settle_unless_off`, `:220`). The wizard takes it only when not elevated, as it takes the id's switch, and the same test finds it in `config.rs` |
 
 P0 and P3 read and change nothing. P4 is docs.
 
@@ -506,7 +510,7 @@ the agent, tunnel and setup lanes, then P3 and P4. Each code PR carries its own 
 |---|---|---|---|
 | P0 | the RED reads of F1 and F2 on the current release and server, F4's pair left enrolled; the coordinator's R0–R3 | none: it reads and changes nothing | done: R0–R3 (AC1), F2 and F1 (AC2) read on 2026-11-27 (the field log); F1's pair is kept for F4 |
 | P1 | the server: `instance_id` on the request and the row, the order of the lookups, the claim, the index, `keyed_by`, the 400, the 409 sentence for an instance match; the baseline re-recorded | `ROOMLER__RC__TUNNEL_INSTANCE_ID`, default on | done: built in #4522 (AC3, AC4, AC6), live in production since 2026-11-27 (the field log); AC5's client half is P2's |
-| P2 | the clients: the identity function in `roomler-cli`, the id file and its binding, `roomler enroll` and the wizard on that one function, the wizard's copy gone; D6: on Windows the config and the id in the local app-data folder, a config in the old place moved there once, and an uninstall that keeps them | `ROOMLER_TUNNEL_INSTANCE_ID=0`, and fail-open (a config that cannot be moved is used where it is) | built in [#4838](https://github.com/gjovanov/roomler-ai/pull/4838), in review: CI green on 2026-12-03 (run 47132891670), with AC5's client half and AC7 in its unit tests. No released client carries it yet, so its field reads are P3's |
+| P2 | the clients: the identity function in `roomler-cli`, the id file and its binding, `roomler enroll` and the wizard on that one function, the wizard's copy gone; D6: on Windows the config and the id in the local app-data folder, a config in the old place moved there once, and an uninstall that keeps them | `ROOMLER_TUNNEL_INSTANCE_ID=0`; `ROOMLER_TUNNEL_CONFIG_MOVE=0`, which turns the move off; and fail-open (a config that cannot be moved is used where it is) | built in [#4838](https://github.com/gjovanov/roomler-ai/pull/4838), in review: CI green on 2026-12-03 (run 47132891670), with AC5's client half and AC7 in its unit tests. No released client carries it yet, so its field reads are P3's |
 | P3 | the field reads F1–F5 on P1's server and P2's clients | P1's switch | not started |
 | P4 | the docs: tunnel-client enrollment in `docs/tunnels.md` (the id, its file, the claim and the split, the 409s, with a diagram), the field and the index in `docs/data-model.md`, and the `docs/README.md` rows | none: docs | not started |
 
