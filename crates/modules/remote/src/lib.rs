@@ -419,3 +419,6 @@ impl Module for RemoteState {
 /// owner half, the membership hooks, each pod's re-check and their lines. At
 /// the end of the file so no anchor above moves.
 pub mod access;
+/// FR-163 — the passes a change asks for, at most one per key at a time on a
+/// pod ([`pass_queue::PassQueue`]).
+mod pass_queue;

@@ -6594,8 +6594,8 @@ a sentence that the access could not be checked (`GateRefusal`, `:1294`).
 
 | When | Where | Which sessions are decided |
 |---|---|---|
-| a removal from the org | `org_member_removed` (`crates/modules/remote/src/access.rs:363`): at once on the pod that took the removal, and on every pod that holds one of the org's devices, asked over `PodBus` (`rc.access_recheck`, `:254`) | the person's, on the org's devices |
-| a role given or taken, a role's permissions edited, a device's allow-list or owner edited | `org_roles_changed` (`:389`): one pass per burst, on every such pod | every session on the org's devices |
+| a removal from the org | `org_member_removed` (`crates/modules/remote/src/access.rs:363`): at once on the pod that took the removal, and on every pod that holds one of the org's devices, asked over `PodBus` (`rc.access_recheck`, `:254`): each answers at once and runs its pass 750 ms later | the person's, on the org's devices |
+| a role given or taken, a role's permissions edited, a device's allow-list or owner edited | `org_roles_changed` (`:389`): one pass per org at a time on each pod, 750 ms after the change; a change during the pass costs exactly one more (`PassQueue`, `crates/modules/remote/src/pass_queue.rs:35`) | every session on the org's devices |
 | every `rc.access_recheck_secs` (60 s) | each pod's re-check (`spawn_recheck`, `:318`) | every session its hub holds |
 
 Each pass decides a session as a resume does (`access_decision`,

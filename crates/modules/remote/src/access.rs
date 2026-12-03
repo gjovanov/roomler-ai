@@ -13,9 +13,11 @@
 //!   ([`AccessHooks`]): a removal from the org ends the person's sessions there;
 //!   a change of who holds which role, of a role's permissions, or of a
 //!   device's allow-list or owner (`org_roles_changed`) has every session on
-//!   the org's devices decided again. Each pod decides the sessions its own hub
-//!   holds ([`recheck_here`]), and asks every other pod that holds a socket of
-//!   one of the org's devices to do the same ([`ACCESS_RECHECK`]). A pod that
+//!   the org's devices decided again, in one pass per org at a time on each
+//!   pod, [`PASS_DELAY`] after the change ([`PassQueue`]). Each pod decides the
+//!   sessions its own hub holds ([`recheck_here`]), and asks every other pod
+//!   that holds a socket of one of the org's devices to do the same
+//!   ([`ACCESS_RECHECK`]), which answers at once and queues its pass. A pod that
 //!   does not answer is logged (`alert = rc_access_unreached`) and never fails
 //!   the change.
 //! * **Each pod's re-check** ([`spawn_recheck`]): every `rc.access_recheck_secs`
@@ -31,7 +33,7 @@
 //! re-check). The admission rule does not depend on it.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -44,17 +46,19 @@ use tracing::{info, warn};
 
 use crate::RemoteState;
 use crate::controller::{ResumeGate, access_decision};
+use crate::pass_queue::{PASS_DELAY, PassQueue};
 
 /// The `PodBus` class a pod asks another with: "decide again the sessions you
 /// hold on this org's devices" (`tenant_id`, optionally narrowed to one
-/// controller, `user_id`, with the change's `cause`).
+/// controller, `user_id`, with the change's `cause`). Answered at once, with
+/// the pass queued ([`wire_recheck`]).
 pub(crate) const ACCESS_RECHECK: &str = "rc.access_recheck";
 
 /// The `alert` field of the line about a pod a change could not reach.
 const ALERT_UNREACHED: &str = "rc_access_unreached";
 
 /// What an access refusal or end answers to: the `cause` field of its line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Cause {
     /// The person is not a member of the device's org.
     MemberRemoved,
@@ -210,24 +214,21 @@ pub(crate) async fn recheck_here(
 
 /// The pods other than this one that hold the socket of one of `tenant`'s
 /// devices: the ones whose hub may hold a session on them. Read from the
-/// devices' presence records. Empty without Redis (one pod).
+/// devices' presence records, for the ids of the org's live devices (read
+/// alone, with a projection). Empty without Redis (one pod).
 async fn other_pods(state: &RemoteState, tenant: ObjectId) -> Vec<String> {
     let Some(redis) = state.redis_pubsub.as_ref() else {
         return Vec::new();
     };
-    let agents = match state.fleet.agents.list_all_active_for_tenant(tenant).await {
-        Ok(agents) => agents,
+    let ids = match state.fleet.agents.live_ids_for_tenant(tenant).await {
+        Ok(ids) => ids,
         Err(e) => {
             warn!(%tenant, %e, alert = ALERT_UNREACHED,
                 "rc access: the org's devices could not be read; the other pods' re-checks end what the change does not admit");
             return Vec::new();
         }
     };
-    let hexes: Vec<String> = agents
-        .iter()
-        .filter_map(|a| a.id)
-        .map(|id| id.to_hex())
-        .collect();
+    let hexes: Vec<String> = ids.iter().map(|id| id.to_hex()).collect();
     let records = match redis.agent_presence_get_many(&hexes).await {
         Ok(records) => records,
         Err(e) => {
@@ -250,8 +251,9 @@ async fn other_pods(state: &RemoteState, tenant: ObjectId) -> Vec<String> {
 }
 
 /// Ask every other pod that holds one of `tenant`'s devices to run
-/// [`recheck_here`] for the change. A pod that does not answer is logged and
-/// skipped: its own re-check is the floor.
+/// [`recheck_here`] for the change: each answers at once and queues the pass
+/// ([`wire_recheck`]). A pod that does not answer is logged, and its own
+/// re-check is the floor.
 async fn ask_other_pods(
     state: &RemoteState,
     tenant: ObjectId,
@@ -278,14 +280,19 @@ async fn ask_other_pods(
 }
 
 /// Answer [`ACCESS_RECHECK`] on this pod's bus. Called once, at the module's
-/// init.
+/// init. A request is answered at once and its pass queued: one pass per
+/// org, person and cause at a time on this pod, [`PASS_DELAY`] after the
+/// request ([`PassQueue`]). The pass decides this pod's sessions alone, so
+/// two pods never ask each other back.
 pub(crate) fn wire_recheck(state: &RemoteState) {
     let Some(bus) = state.cluster_bus.clone() else {
         return;
     };
     let state = state.clone();
+    let asked: PassQueue<(ObjectId, Option<ObjectId>, Cause)> = PassQueue::new(PASS_DELAY);
     bus.register(ACCESS_RECHECK, move |body| {
         let state = state.clone();
+        let asked = asked.clone();
         Box::pin(async move {
             // FR-163's test seam: the message is dropped here, as one that
             // never arrived, so only this pod's own re-check can end it.
@@ -305,10 +312,15 @@ pub(crate) fn wire_recheck(state: &RemoteState) {
                 .and_then(Cause::parse)
                 .ok_or_else(|| "bad cause".to_string())?;
             if !state.settings.rc.access_ends {
-                return Ok(serde_json::json!({ "ended": 0 }));
+                return Ok(serde_json::json!({ "queued": false }));
             }
-            let ended = recheck_here(&state, Some(tenant), user, cause).await;
-            Ok(serde_json::json!({ "ended": ended }))
+            asked.request((tenant, user, cause), move |(tenant, user, cause)| {
+                let state = state.clone();
+                async move {
+                    recheck_here(&state, Some(tenant), user, cause).await;
+                }
+            });
+            Ok(serde_json::json!({ "queued": true }))
         })
     });
 }
@@ -334,16 +346,22 @@ pub(crate) fn spawn_recheck(state: &RemoteState) {
 /// `Module::hooks`.
 pub struct AccessHooks {
     state: RemoteState,
-    /// The orgs whose decision a role change scheduled and that has not
-    /// started yet: a burst of changes to one org costs one more pass.
-    pending: Arc<Mutex<HashSet<ObjectId>>>,
+    /// The passes a change of roles or rights asks for: one per org at a time
+    /// on this pod, [`PASS_DELAY`] after the change ([`PassQueue`]). A burst of
+    /// changes to one org costs at most two passes here: those that land
+    /// during the wait join the pass, and those that land during it cost
+    /// exactly one more. A pass of this queue and one another pod asked for
+    /// ([`wire_recheck`]) may run at once for one org on one pod: each ends a
+    /// session at most once, since the hub's end is idempotent
+    /// (`Hub::end_for_access` removes the session only while it is there).
+    passes: PassQueue<ObjectId>,
 }
 
 impl AccessHooks {
     pub fn new(state: RemoteState) -> Self {
         Self {
             state,
-            pending: Arc::new(Mutex::new(HashSet::new())),
+            passes: PassQueue::new(PASS_DELAY),
         }
     }
 }
@@ -383,31 +401,21 @@ impl MembershipLifecycle for AccessHooks {
         Ok(())
     }
 
-    /// Every session on the org's devices is decided again. Scheduled, never
-    /// inline. An org's mark is taken off before its pass reads anything, so
-    /// every change is followed by a pass that started after it, and a change
-    /// that finds the mark set joins the pass that is about to start.
+    /// Every session on the org's devices is decided again: on this pod, then
+    /// on every other pod that holds one of its devices. Scheduled, never
+    /// inline, one pass per org at a time ([`PassQueue`]): every change is
+    /// followed by a pass that started after it.
     async fn org_roles_changed(&self, tenant_id: ObjectId) {
         if !self.state.settings.rc.access_ends {
             return;
         }
-        let first = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(tenant_id);
-        if !first {
-            return;
-        }
         let state = self.state.clone();
-        let pending = self.pending.clone();
-        tokio::spawn(async move {
-            pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&tenant_id);
-            recheck_here(&state, Some(tenant_id), None, Cause::RightRemoved).await;
-            ask_other_pods(&state, tenant_id, None, Cause::RightRemoved).await;
+        self.passes.request(tenant_id, move |tenant| {
+            let state = state.clone();
+            async move {
+                recheck_here(&state, Some(tenant), None, Cause::RightRemoved).await;
+                ask_other_pods(&state, tenant, None, Cause::RightRemoved).await;
+            }
         });
     }
 }

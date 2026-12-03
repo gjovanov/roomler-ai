@@ -108,11 +108,16 @@ flowchart LR
 - **The hooks.** The remote module implements `org_member_removed` and `org_roles_changed`
   (`AccessHooks`, `crates/modules/remote/src/access.rs:334`, the module's hooks at
   `crates/modules/remote/src/lib.rs:412`). A removal decides the person's sessions on the org's devices at once
-  (`access.rs:363`); a roles change schedules a pass over every session on the org's devices, one per burst
-  (`access.rs:389`). Neither returns an error: what a pod could not end is its re-check's.
+  (`access.rs:363`); a roles change schedules a pass over every session on the org's devices (`access.rs:389`): one
+  pass per org at a time on each pod, 750 ms after the change, so changes that land during the wait join it and
+  those that land during the pass cost exactly one more (`PassQueue`, `crates/modules/remote/src/pass_queue.rs:35`).
+  Neither returns an error: what a pod could not end is its re-check's.
 - **Every pod.** Each pod decides the sessions its own hub holds (`recheck_here`, `access.rs:180`), and asks every
   other pod that holds a socket of one of the org's devices to do the same (`ask_other_pods`, `:254`; the answer,
-  `wire_recheck`, `:281`). A pod that does not answer is logged with `alert = rc_access_unreached`.
+  `wire_recheck`, `:281`). A pod asked answers at once and queues its pass the same way, one per org, person and
+  cause, and that pass decides its own sessions alone. The org's devices are read by id alone, with a projection
+  (`AgentDao::live_ids_for_tenant`, `crates/services/src/dao/agent.rs:473`). A pod that does not answer is logged
+  with `alert = rc_access_unreached`.
 - **The re-check.** Every `rc.access_recheck_secs` (D2: 60 s) each pod decides every session its hub holds again,
   from the database (`spawn_recheck`, `access.rs:318`), so a session ends even when the message about a change never
   reached its pod. A read that fails decides nothing; the session stands until the next pass.
@@ -203,6 +208,10 @@ variable and no file sets it.
 - Ending a person's login in every org at once (a token epoch): the known issue "user sessions are irrevocable".
 - A shorter SSH ceiling.
 - SSH keys that a device keeps in its own config.
+- Fewer reads per pass: a pass reads the device, the org and the membership of each session; one read per org and
+  pass is later work.
+- One membership read per forward: a tunnel client's forward reads its owner's membership in its admission and again
+  for its subject; reading it once is later work.
 
 ## Related
 
