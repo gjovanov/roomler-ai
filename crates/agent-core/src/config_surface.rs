@@ -1489,6 +1489,14 @@ const KEYS: &[KeyMeta] = &[
         description: "FR-148 P4b-3 - the deadline-limited video channel's switch, for a remote-desktop session on a data-channel pump (VP9 4:4:4 or FFmpeg) whose viewer opened `video-deadline` beside `video-bytes`: `off` (empty; the default: every frame goes on `video-bytes`, as before), `shadow` (the channel is picked per carrier and the frames older than 300 ms there are counted, and lines say what `on` would do; every frame still goes on `video-bytes`) or `on` (on a carrier that is TCP somewhere - TURN over TCP or TLS, or a relayed mesh path - frames go on the unordered `video-deadline`, switching at a key frame once the old channel drained, and a frame older than 300 ms there is dropped whole and a key frame asked). Its counts ride the path delivery line, so they need `path_model` other than `off`; the switch itself does not. Env: ROOMLERD_VIDEO_DEADLINE (a set variable wins). This device only: never pushable. Restart required.",
     },
     KeyMeta {
+        key: "path_probe",
+        group: Group::VideoRate,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "enum:off|open",
+        description: "FR-148 P0 - the open-time train's switch, for a remote-desktop session on a data-channel pump (VP9 4:4:4 or FFmpeg): `off` (empty; the default: no train, no channel and no line, as before) or `open` (a session entry point that runs no train writes one `path train` line saying why: a session that joins another's FFmpeg pipeline as a follower, and a VP9 4:4:4 session. A later build also runs the train beside the open of a session that leads its FFmpeg pipeline). `path_model = off` keeps the train from running. Env: ROOMLERD_PATH_PROBE (a set variable wins). This device only: never pushable. Restart required.",
+    },
+    KeyMeta {
         key: "relay_max_kbps",
         group: Group::VideoRate,
         tier: Tier::Advanced,
@@ -2192,6 +2200,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "path_model" => cfg.path_model.clone(),
         "inflight_budget" => cfg.inflight_budget.clone(),
         "video_deadline" => cfg.video_deadline.clone(),
+        "path_probe" => cfg.path_probe.clone(),
         "relay_max_kbps" => cfg.relay_max_kbps.map(|p| p.to_string()),
         "rate_slow_start" => cfg.rate_slow_start.map(fmt_bool),
         "media_thread" => cfg.media_thread.map(fmt_bool),
@@ -2789,6 +2798,8 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "inflight_budget" => cfg.inflight_budget = parse_declared(key, value, None)?,
         // FR-148 P4b-3 — as `inflight_budget`.
         "video_deadline" => cfg.video_deadline = parse_declared(key, value, None)?,
+        // FR-148 P0 step 4b — as `video_deadline`.
+        "path_probe" => cfg.path_probe = parse_declared(key, value, None)?,
         "relay_max_kbps" => cfg.relay_max_kbps = parse_u32_range(key, value, 100, 100_000)?,
         "rate_slow_start" => cfg.rate_slow_start = parse_tribool(value)?,
         "media_thread" => cfg.media_thread = parse_tribool(value)?,
@@ -6322,5 +6333,53 @@ mod one_description_tests {
             }
         }
         text
+    }
+}
+
+/// FR-148 P0 step 4b-7 — `path_probe`, the open-time train's switch.
+#[cfg(test)]
+mod path_probe_surface_tests {
+    use super::*;
+
+    /// `off` and `open` are stored as their words, in any case and with any
+    /// space around them; a blank clears the key back to the default, and
+    /// `train` (D37's first word for `open`) is refused, as is every other
+    /// word. It reaches the daemon's env fallbacks under the switch's own
+    /// name, and no longer once cleared.
+    #[test]
+    fn path_probe_sets_echoes_refuses_and_clears() {
+        let mut cfg = crate::config::test_fixture();
+        assert_eq!(current_value(&cfg, "path_probe"), None);
+        apply(&mut cfg, "path_probe", Some(" Open ")).unwrap();
+        assert_eq!(cfg.path_probe.as_deref(), Some("open"));
+        assert_eq!(
+            entry_for(&cfg, "path_probe").unwrap().value.as_deref(),
+            Some("open")
+        );
+        assert_eq!(
+            crate::config::env_fallbacks(&cfg)
+                .get("PATH_PROBE")
+                .map(String::as_str),
+            Some("open")
+        );
+        apply(&mut cfg, "path_probe", Some("off")).unwrap();
+        assert_eq!(cfg.path_probe.as_deref(), Some("off"), "kept, not cleared");
+        assert_eq!(
+            entry_for(&cfg, "path_probe").unwrap().value.as_deref(),
+            Some("off")
+        );
+        apply(&mut cfg, "path_probe", Some("")).unwrap();
+        assert_eq!(cfg.path_probe, None, "blank clears to the default");
+        assert_eq!(crate::config::env_fallbacks(&cfg).get("PATH_PROBE"), None);
+        for bad in ["train", "on", "shadow", "1", "true", "open,off", "opened"] {
+            assert!(
+                apply(&mut cfg, "path_probe", Some(bad)).is_err(),
+                "{bad:?} must be refused"
+            );
+            assert_eq!(cfg.path_probe, None, "{bad:?} left the key as it was");
+        }
+        let meta = KEYS.iter().find(|m| m.key == "path_probe").unwrap();
+        assert!(!meta.live, "read at start: a restart applies it");
+        assert_eq!(meta.kind, "enum:off|open");
     }
 }
