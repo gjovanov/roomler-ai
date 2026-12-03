@@ -62,8 +62,11 @@ pub enum MediaPath {
     /// R17 — the frame carried across adapters to NVENC's (PR 3). In this
     /// build its new code is the `gpu-cross` proof run alone.
     CrossAdapter,
-    /// R17 — the COPY queue's readback of a SYSTEM-context DXGI frame (PR 2).
-    /// In this build its new code is the `gpu-cross` proof run alone.
+    /// R17 — the COPY queue's readback of a SYSTEM-context DXGI frame (PR 2):
+    /// the `gpu-cross` proof run, and the DXGI-direct arm's native CPU frames
+    /// read through the panel adapter's COPY queue where that proof passed
+    /// (`system_context::copy_readback`). Old code: D3D11's `CopyResource` and
+    /// `Map`.
     CopyReadback,
 }
 
@@ -168,10 +171,12 @@ impl Rules {
     /// turns it on with `rc_media_canary=capture_wait`, and its flip is a
     /// release of its own (#3275).
     ///
-    /// R17's two names are built and off by default (D19 = C). In this build
-    /// the only new code either one turns on is the `gpu-cross` proof run at a
-    /// consented session's start (`encode::gpu_cross::trigger`); the readback
-    /// (PR 2) and the route (PR 3) come later under the same names.
+    /// R17's two names are built and off by default (D19 = C). Either one
+    /// turns on the `gpu-cross` proof run at a consented session's start
+    /// (`encode::gpu_cross::trigger`). `copy_readback` also turns on the
+    /// SYSTEM arm's COPY-queue readback where that proof passed (PR 2,
+    /// `system_context::copy_readback`); the route (PR 3) comes later under
+    /// `cross_adapter`.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()

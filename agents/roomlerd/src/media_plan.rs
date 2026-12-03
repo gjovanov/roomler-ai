@@ -47,6 +47,32 @@ use webrtc::data_channel::RTCDataChannel;
 const MAX_LADDER: usize = 24;
 /// The most characters of a backend's error text, in `why` and `detail`.
 const MAX_WHY: usize = 160;
+/// FR-135 R17 PR 2 — the most capture arrows ([`capture_step`]) one session's
+/// ladder carries. The SYSTEM arm's readback refused at every retry moves twice
+/// a minute, and must not fill the ladder the session's other steps need; the
+/// capture's own line still names every refusal.
+#[cfg(any(
+    test,
+    all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )
+))]
+const MAX_CAPTURE_STEPS: usize = 4;
+/// FR-135 R17 PR 2 — the `kind` of an arrow the capture wrote. A viewer leaves
+/// such arrows out of the cells it names.
+#[cfg(any(
+    test,
+    all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )
+))]
+const CAPTURE_KIND: &str = "capture";
 /// Between tries while the control channel is not open: it usually opens after
 /// the pump starts, and on a relay well after.
 const RETRY: Duration = Duration::from_millis(500);
@@ -63,6 +89,11 @@ pub struct Step {
     pub to: String,
     pub why: String,
     pub at_ms: u64,
+    /// FR-135 R17 — `capture` on an arrow the capture wrote ([`capture_step`]),
+    /// which names no cell. Absent on every other arrow, so their wire is as
+    /// before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -201,6 +232,7 @@ impl Plan {
                 to: to.to_string(),
                 why: bounded(why),
                 at_ms,
+                kind: None,
             });
         }
     }
@@ -292,6 +324,35 @@ impl Plan {
             why: "no_encoder",
             detail: bounded(error),
         });
+    }
+
+    /// FR-135 R17 PR 2 (§6.9) — the capture moved its frames from one form to
+    /// another: an arrow marked `capture`, while the session has written fewer
+    /// than [`MAX_CAPTURE_STEPS`] of them.
+    #[cfg(any(
+        test,
+        all(
+            target_os = "windows",
+            feature = "system-context",
+            feature = "mf-encoder",
+            feature = "scrap-capture"
+        )
+    ))]
+    fn capture_step(&mut self, from: &'static str, to: &'static str, why: &str, at_ms: u64) {
+        let written = self
+            .ladder
+            .iter()
+            .filter(|s| s.kind == Some(CAPTURE_KIND))
+            .count();
+        if written < MAX_CAPTURE_STEPS && self.ladder.len() < MAX_LADDER {
+            self.ladder.push(Step {
+                from: from.to_string(),
+                to: to.to_string(),
+                why: bounded(why),
+                at_ms,
+                kind: Some(CAPTURE_KIND),
+            });
+        }
     }
 
     fn encoder_fault(&mut self, error: &str, at_ms: u64) {
@@ -465,6 +526,44 @@ pub(crate) fn fps_answer(session_id: ObjectId, granted: u32, refused: Option<(u3
 pub(crate) fn gpu_cross(session_id: ObjectId, state: &str) {
     let state = bounded(state);
     with(session_id, |p, _| p.gpu_cross = Some(state));
+}
+
+/// FR-135 R17 PR 2 (§6.9) — the capture moved its frames from one form to
+/// another during the session: an arrow marked `capture`. Its one writer here is
+/// the SYSTEM-context DXGI arm's CPU readback (`system_context::copy_readback`),
+/// `from` and `to` `map` or `copy_readback`, and `why` `gpu_cross:proven`,
+/// `retry`, the step refused, or `gpu_cross:<why not>`. Bounded per session
+/// ([`MAX_CAPTURE_STEPS`]), and as an error's text is.
+#[cfg(all(
+    target_os = "windows",
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+pub(crate) fn capture_step(session_id: ObjectId, from: &'static str, to: &'static str, why: &str) {
+    with(session_id, |p, at| p.capture_step(from, to, why, at));
+}
+
+/// The ladder `f` leaves in a plan registered for `session_id` with no
+/// emitter: for the tests of a writer's callers, which are the arm's.
+#[cfg(all(
+    test,
+    target_os = "windows",
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+pub(crate) fn test_ladder(session_id: ObjectId, f: impl FnOnce()) -> Vec<Step> {
+    let plan = Arc::new(SessionPlan {
+        started: Instant::now(),
+        plan: Mutex::new(Plan::new(None, "h264")),
+        changed: tokio::sync::Notify::new(),
+    });
+    registry().insert(session_id, plan.clone());
+    f();
+    registry().remove(&session_id);
+    let ladder = plan.plan.lock().unwrap_or_else(|e| e.into_inner());
+    ladder.ladder.clone()
 }
 
 /// Nothing opened, and the pump is exiting.
@@ -798,6 +897,49 @@ mod tests {
         let d = &p.stopped.as_ref().unwrap().detail;
         assert_eq!(d.chars().count(), MAX_WHY);
         assert!(d.starts_with("line one line two "));
+    }
+
+    /// FR-135 R17 PR 2, red first: a readback refused at every retry, ten
+    /// rounds, writes four capture arrows, and leaves the rest of the ladder to
+    /// the session's other steps.
+    #[test]
+    fn a_readback_refused_at_every_retry_writes_four_ladder_entries() {
+        let mut p = plan();
+        p.capture_step("copy_readback", "map", "fence_late", 0);
+        for round in 1..10u64 {
+            p.capture_step("map", "copy_readback", "retry", round * 60_000);
+            p.capture_step("copy_readback", "map", "fence_late", round * 60_000);
+        }
+        assert_eq!(MAX_CAPTURE_STEPS, 4);
+        assert_eq!(p.ladder.len(), 4, "{:?}", p.ladder);
+        assert_eq!(
+            (p.ladder[0].from.as_str(), p.ladder[0].to.as_str()),
+            ("copy_readback", "map")
+        );
+        assert_eq!(p.ladder[1].why, "retry");
+        assert!(p.ladder.iter().all(|s| s.kind == Some("capture")));
+        p.step("hevc_nvenc:yuv420", "h264_nvenc:yuv420", "rebuild", 600_001);
+        assert_eq!(p.ladder.len(), 5, "the cap is the capture's alone");
+    }
+
+    /// FR-135 R17 PR 2, red first: a capture arrow says `"kind":"capture"` on
+    /// the wire, so a viewer can leave it out of the cells it names, and every
+    /// other arrow says nothing new.
+    #[test]
+    fn a_capture_arrow_is_marked_and_an_encoder_arrow_is_as_before() {
+        let mut p = plan();
+        p.step("hevc_nvenc:yuv420", "h264_nvenc:yuv420", "rebuild", 1);
+        p.capture_step("map", "copy_readback", "gpu_cross:proven", 2);
+        let json = serde_json::to_value(&p).unwrap();
+        let ladder = json["ladder"].as_array().unwrap();
+        assert_eq!(
+            serde_json::to_string(&ladder[0]).unwrap(),
+            r#"{"from":"hevc_nvenc:yuv420","to":"h264_nvenc:yuv420","why":"rebuild","at_ms":1}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ladder[1]).unwrap(),
+            r#"{"from":"map","to":"copy_readback","why":"gpu_cross:proven","at_ms":2,"kind":"capture"}"#
+        );
     }
 
     /// A session that keeps rebuilding must not grow a control message.
