@@ -274,6 +274,10 @@ roaming profile to other machines, and the config moves with it so that the two 
 - **A config in both places.** The new place wins, whichever file is newer. The old file is removed only when it holds
   the same token as the new one, as a copy of it. Otherwise both files stay as they are, and each start says on one
   line that the old one is not used: delete the old one to keep the new, or the new one to use the old instead.
+- **A copy that could not be removed.** When the move copied the config but could not remove the old file, it says so,
+  and keeps a mark of the copy beside the new config (`config.toml.old-copy`). Each start then removes the old file
+  while it is unchanged, even after the token was renewed, and then the mark. If another client was enrolled in the old
+  place meanwhile, the old file is not a copy any more: it is kept, said not to be used, and the mark goes.
 - **A rollback.** A `roomler` from before FR-159, and a setup wizard from before it, know only the old place. After the
   move, the older `roomler` finds no config until it is enrolled again, and an older wizard's fresh enrollment lands
   in the old place, where a newer client then says it is not used, as above.

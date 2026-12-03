@@ -234,8 +234,8 @@ fn settle_unless_off(old: &Path, new: &Path, move_on: bool) -> Settled {
 /// |---|---|---|
 /// | nothing | anything | `new`, and nothing said |
 /// | one place with `new`: one path, or folders that resolve to one | | `new`, nothing touched and nothing said. When the folders cannot be resolved, nothing is touched either: `new` is used when it holds a config, else `old`, and it is said |
-/// | a regular file | nothing | moved: renamed, else copied (owner-only and atomic, as [`save`] writes) and then removed. When the copy cannot be made, `old` is used for this run, it is said, and the move is tried again at the next start |
-/// | a regular file | a config | `new`. `old` is removed only when its token is byte-equal to `new`'s, the copy a removal that failed left behind. Otherwise both are left, and the line that `old` is not used is said |
+/// | a regular file | nothing | moved: renamed, else copied (owner-only and atomic, as [`save`] writes) and then removed. When the copy cannot be made, `old` is used for this run, it is said, and the move is tried again at the next start. When the copy is made and `old` cannot be removed, it is said, and the copy is marked ([`copy_marker`]) |
+/// | a regular file | a config | `new`. `old` is removed only when it is a copy: the marked bytes, unchanged, or with no mark a token byte-equal to `new`'s. A marked file whose bytes changed is not a copy, and its mark goes. Otherwise both are left, and the line that `old` is not used is said |
 /// | a link or a folder | nothing | `old`, used where it is, and said |
 /// | a link or a folder | a config | `new`, `old` left, and the line that it is not used said |
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -375,57 +375,109 @@ fn move_config(old: &Path, new: &Path, ops: MoveOps) -> Settled {
     if let Err(e) = write_private_atomic(new, &bytes) {
         return failed(&e);
     }
-    match (ops.remove)(old) {
-        Ok(()) => settled_at(new, moved, None),
-        Err(e) if e.kind() == ErrorKind::NotFound => settled_at(new, moved, None),
-        Err(e) => settled_at(
-            new,
-            moved,
-            Some(format!(
-                "{} could not be removed ({e}). It is a copy of {}, and it is removed at the \
-                 next start.",
-                old.display(),
-                new.display()
-            )),
-        ),
+    match remove_copy(old, new, &bytes, ops) {
+        Ok(_) => settled_at(new, moved, None),
+        Err(warning) => settled_at(new, moved, Some(warning)),
     }
 }
 
 /// [`settle`] when both places hold a config: `new` is used, and `old` is
-/// removed only when it is a copy of `new`, its token byte for byte.
+/// removed only when it is a copy of `new`: the bytes a removal that failed
+/// marked ([`copy_marker`]), or a config with `new`'s token byte for byte.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn both_places(old: &Path, new: &Path, ops: MoveOps) -> Settled {
+    let read = std::fs::read(old);
+    let marker = copy_marker(new);
+    if let Ok(marked) = std::fs::read_to_string(&marker) {
+        match &read {
+            Ok(bytes) if marked.trim() == digest(bytes) => {
+                return copy_removed(old, new, bytes, ops);
+            }
+            // Other bytes (a writer from before P2): the mark goes, and the
+            // rule for two configs decides.
+            Ok(_) => {
+                let _ = std::fs::remove_file(&marker);
+            }
+            // Not read this time: the mark is kept for the next start.
+            Err(_) => {}
+        }
+    }
     // An unreadable or empty token counts as another client's.
-    let token = |path: &Path| {
-        read_file(path)
-            .map(|cfg| cfg.tunnel_client_token)
-            .filter(|token| !token.is_empty())
+    let token = |raw: &[u8], path: &Path| {
+        let cfg = parse(std::str::from_utf8(raw).ok()?, path).ok()?;
+        Some(cfg.tunnel_client_token).filter(|token| !token.is_empty())
     };
-    match (token(old), token(new)) {
-        (Some(was), Some(is)) if was == is => match (ops.remove)(old) {
-            Ok(()) => settled_at(
-                new,
-                Some(format!(
-                    "Removed {}, a copy of {} that an earlier move left.",
-                    old.display(),
-                    new.display()
-                )),
-                None,
-            ),
-            Err(e) if e.kind() == ErrorKind::NotFound => settled_at(new, None, None),
-            Err(e) => settled_at(
-                new,
-                None,
-                Some(format!(
-                    "{} could not be removed ({e}). It is a copy of {}, and it is removed at the \
-                     next start.",
-                    old.display(),
-                    new.display()
-                )),
-            ),
-        },
+    let is = std::fs::read(new).ok().and_then(|raw| token(&raw, new));
+    match read {
+        Ok(bytes) if is.is_some() && token(&bytes, old) == is => {
+            copy_removed(old, new, &bytes, ops)
+        }
+        // Gone meanwhile: nothing is left to settle.
+        Err(e) if e.kind() == ErrorKind::NotFound => settled_at(new, None, None),
         _ => settled_at(new, None, Some(not_used(old, new))),
     }
+}
+
+/// [`both_places`]' removal of `old`, a copy of `new` whose bytes are
+/// `bytes`, and what is said of it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn copy_removed(old: &Path, new: &Path, bytes: &[u8], ops: MoveOps) -> Settled {
+    match remove_copy(old, new, bytes, ops) {
+        Ok(true) => settled_at(
+            new,
+            Some(format!(
+                "Removed {}, a copy of {} that an earlier move left.",
+                old.display(),
+                new.display()
+            )),
+            None,
+        ),
+        Ok(false) => settled_at(new, None, None),
+        Err(warning) => settled_at(new, None, Some(warning)),
+    }
+}
+
+/// Remove `old`, a copy of `new` whose bytes are `bytes`: `Ok(true)` once it
+/// is removed, `Ok(false)` when it was gone, and either way its mark goes.
+/// When it cannot be removed, its hash is kept beside `new` ([`copy_marker`])
+/// and the warning is returned.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn remove_copy(old: &Path, new: &Path, bytes: &[u8], ops: MoveOps) -> Result<bool, String> {
+    let marker = copy_marker(new);
+    let removed = match (ops.remove)(old) {
+        Ok(()) => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = write_private_atomic(&marker, format!("{}\n", digest(bytes)).as_bytes());
+            return Err(format!(
+                "{} could not be removed ({e}). It is a copy of {}, and it is removed at the \
+                 next start.",
+                old.display(),
+                new.display()
+            ));
+        }
+    };
+    let _ = std::fs::remove_file(&marker);
+    Ok(removed)
+}
+
+/// R4838's finding 8: the mark of a copy that is left in the old place
+/// because its removal failed, `<config file name>.old-copy` beside `new`. It
+/// holds the copy's hash, so that a later start still knows that file for a
+/// copy after `new` has changed (a renewed token), and removes it while its
+/// bytes are unchanged.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn copy_marker(new: &Path) -> PathBuf {
+    let mut name = new.file_name().unwrap_or_default().to_os_string();
+    name.push(".old-copy");
+    new.with_file_name(name)
+}
+
+/// The SHA-256 of `bytes`, in lowercase hex.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// The line for what the old place holds when it is not used, said once per
@@ -1209,6 +1261,7 @@ mod tests {
         assert_eq!(settled.path, new);
         assert_eq!(token_at(&new), "tok");
         assert!(old.exists());
+        assert!(copy_marker(&new).exists(), "the copy is not marked");
         let said = settled.warning.unwrap_or_default();
         assert!(
             said.contains(&old.display().to_string()) && said.contains("next start"),
@@ -1218,6 +1271,58 @@ mod tests {
         let next = settle(&old, &new);
         assert_eq!(next.path, new);
         assert!(!old.exists(), "the copy is still there");
+        assert!(!copy_marker(&new).exists(), "the mark stayed");
         assert!(next.warning.is_none(), "{next:?}");
+    }
+
+    /// A renewal between the failed removal and the next start: the copy is
+    /// still removed, and its mark with it. The same for a copy that a later
+    /// start found and could not remove.
+    #[test]
+    fn a_copy_left_behind_is_removed_after_a_renewal() {
+        let refused = MoveOps {
+            rename: refused_rename,
+            remove: refused_remove,
+        };
+        let (_dir, old, new) = places();
+        save(&cfg("tok"), Some(&old)).unwrap();
+        assert!(move_config(&old, &new, refused).warning.is_some());
+        save_renewed_token(&cfg("tok-renewed"), "tok", Some(&new)).unwrap();
+        let next = settle(&old, &new);
+        assert_eq!(next.path, new);
+        assert!(!old.exists(), "the copy outlived the renewal");
+        assert!(!copy_marker(&new).exists(), "the mark stayed");
+        assert_eq!(token_at(&new), "tok-renewed");
+        assert!(next.warning.is_none(), "{next:?}");
+
+        let (_dir, old, new) = places();
+        save(&cfg("tok"), Some(&new)).unwrap();
+        save(&cfg("tok"), Some(&old)).unwrap();
+        assert!(both_places(&old, &new, refused).warning.is_some());
+        save_renewed_token(&cfg("tok-renewed"), "tok", Some(&new)).unwrap();
+        assert_eq!(settle(&old, &new).path, new);
+        assert!(!old.exists(), "the copy outlived the renewal");
+        assert!(!copy_marker(&new).exists(), "the mark stayed");
+    }
+
+    /// The marked copy changed before the next start (a writer from before
+    /// P2 enrolled there): it is left alone and said not to be used, and its
+    /// mark goes.
+    #[test]
+    fn a_marked_copy_whose_bytes_changed_is_left_alone() {
+        let refused = MoveOps {
+            rename: refused_rename,
+            remove: refused_remove,
+        };
+        let (_dir, old, new) = places();
+        save(&cfg("tok"), Some(&old)).unwrap();
+        assert!(move_config(&old, &new, refused).warning.is_some());
+        save(&cfg("tok-other"), Some(&old)).unwrap();
+        let next = settle(&old, &new);
+        assert_eq!(next.path, new);
+        assert_eq!(token_at(&old), "tok-other");
+        assert_eq!(token_at(&new), "tok");
+        assert!(says_not_used(&next, &old), "{next:?}");
+        assert!(!copy_marker(&new).exists(), "the mark stayed");
     }
 }
