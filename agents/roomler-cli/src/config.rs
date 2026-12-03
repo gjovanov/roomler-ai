@@ -7,10 +7,18 @@
 //! by `forward` / `run` / `diagnose`. Env vars `ROOMLER_TUNNEL_SERVER`
 //! and `ROOMLER_TUNNEL_TOKEN` override the file when both are set, so
 //! CI / smoke tests don't need to drop a real file.
+//!
+//! FR-159 D6: on Windows the config is kept in the local app-data folder,
+//! beside the client's own id ([`crate::identity`]). One found in the old
+//! place, the roaming app-data folder, is moved there once
+//! ([`settled_config`]).
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// The config's file name, in either of its places.
+const CONFIG_FILE: &str = "config.toml";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TunnelConfig {
@@ -85,7 +93,7 @@ pub fn enrollment_server_url(raw: &str) -> String {
 /// command, whatever `HOME` it was given, and `$XDG_CONFIG_HOME` or
 /// `~/.config` for a person's, the folder `ProjectDirs` names.
 pub fn default_config_path() -> Result<PathBuf> {
-    // RETIRED-NAME-ANCHOR(7): tunnel-only hosts keep their ENROLLED config here.
+    // RETIRED-NAME-ANCHOR(3): tunnel-only hosts keep their ENROLLED config here.
     // Renaming the segment orphans it, exactly as it would for appdirs::OLD_APP.
     // Migrating it needs the same new-then-old resolution appdirs has — P4, not a
     // drive-by. See docs/fr/FR-21.
@@ -94,10 +102,80 @@ pub fn default_config_path() -> Result<PathBuf> {
         .map(|own| own.config.join("roomler-tunnel"))
         .context("no platform config dir available for roomler-tunnel")?;
     #[cfg(not(target_os = "linux"))]
-    let config_dir = directories::ProjectDirs::from("ai", "roomler", "roomler-tunnel")
-        .map(|dirs| dirs.config_dir().to_path_buf())
-        .context("no platform config dir available for roomler-tunnel")?;
-    Ok(config_dir.join("config.toml"))
+    let config_dir = tunnel_dirs()?.config_dir().to_path_buf();
+    Ok(config_dir.join(CONFIG_FILE))
+}
+
+/// The tunnel client's `ProjectDirs`, on Windows and macOS.
+#[cfg(not(target_os = "linux"))]
+fn tunnel_dirs() -> Result<directories::ProjectDirs> {
+    // RETIRED-NAME-ANCHOR(2): the frozen segment of `default_config_path`, which
+    // both of Windows' places share.
+    directories::ProjectDirs::from("ai", "roomler", "roomler-tunnel")
+        .context("no platform config dir available for roomler-tunnel")
+}
+
+/// FR-159 D6: the old place of a Windows config, the same file in the roaming
+/// app-data folder (`ProjectDirs::config_dir()`).
+#[cfg(windows)]
+fn roaming_config_path() -> Result<PathBuf> {
+    Ok(tunnel_dirs()?.config_dir().join(CONFIG_FILE))
+}
+
+/// Where the config is used from, once FR-159 D6's move is settled, and what
+/// the person is told about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled {
+    /// The config file to read and write.
+    pub path: PathBuf,
+    /// Said at info: the config moved, or a copy an earlier move left was
+    /// removed.
+    pub moved: Option<String>,
+    /// Said as a warning: a move that could not be made, or a config in the
+    /// old place that is not used.
+    pub warning: Option<String>,
+}
+
+/// [`default_config_path`], once a Windows config left in the old place has
+/// been moved there (FR-159 D6), with what the move said.
+///
+/// The move is tried once per process, before anything reads or writes the
+/// config or the id, and its lines are logged then. When it cannot be made,
+/// the old place is used for this run and the move is tried again at the next
+/// start. Linux and macOS keep their paths: there it is
+/// [`default_config_path`].
+pub fn settled_config() -> Result<Settled> {
+    // FR-159 P2's seam: today's path, nothing moved and nothing said.
+    Ok(Settled {
+        path: default_config_path()?,
+        moved: None,
+        warning: None,
+    })
+}
+
+/// [`settled_config`]'s path: where [`load`], [`save`] and
+/// [`save_renewed_token`] read and write when they are given none.
+pub fn settled_config_path() -> Result<PathBuf> {
+    settled_config().map(|settled| settled.path)
+}
+
+/// Where a config is now, moving nothing: [`default_config_path`] if one is
+/// there, else, on Windows, the old place (FR-159 D6) if one is there. For a
+/// probe that must change nothing, such as the setup wizard's.
+pub fn found_config_path() -> Option<PathBuf> {
+    // The seam: today's probe, the default path alone.
+    default_config_path().ok().filter(|path| path.exists())
+}
+
+/// FR-159 D6: settle a config left in the old place, `old`, against the new
+/// place, `new`. The seam: today's client uses the old place, and moves
+/// nothing.
+fn settle(old: &Path, _new: &Path) -> Settled {
+    Settled {
+        path: old.to_path_buf(),
+        moved: None,
+        warning: None,
+    }
 }
 
 /// Parse a tunnel config, saying where it stopped and nothing of the file (#3086):
@@ -129,7 +207,7 @@ fn parse(raw: &str, path: &Path) -> Result<TunnelConfig> {
     })
 }
 
-/// Load config from `path` (or the default). Env-var overrides
+/// Load config from `path` (or [`settled_config_path`]). Env-var overrides
 /// short-circuit the file read when BOTH `ROOMLER_TUNNEL_SERVER` and
 /// `ROOMLER_TUNNEL_TOKEN` are set — useful for CI / smoke tests where
 /// dropping a file is more friction than setting two env vars.
@@ -151,7 +229,7 @@ pub fn load(path: Option<PathBuf>) -> Result<TunnelConfig> {
 
     let resolved = match path {
         Some(p) => p,
-        None => default_config_path()?,
+        None => settled_config_path()?,
     };
     if !resolved.exists() {
         bail!(
@@ -179,7 +257,7 @@ pub fn from_environment() -> bool {
     std::env::var("ROOMLER_TUNNEL_SERVER").is_ok() && std::env::var("ROOMLER_TUNNEL_TOKEN").is_ok()
 }
 
-/// Persist `cfg` to `path` (or the default). Creates the parent
+/// Persist `cfg` to `path` (or [`settled_config_path`]). Creates the parent
 /// directory if absent. Idempotent overwrite.
 ///
 /// FR-103 — atomic and private: a crash mid-write leaves the previous file,
@@ -189,7 +267,7 @@ pub fn from_environment() -> bool {
 pub fn save(cfg: &TunnelConfig, path: Option<&Path>) -> Result<PathBuf> {
     let target = match path {
         Some(p) => p.to_path_buf(),
-        None => default_config_path()?,
+        None => settled_config_path()?,
     };
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
@@ -212,7 +290,7 @@ pub fn save_renewed_token(
 ) -> Result<()> {
     let target = match path {
         Some(p) => p.to_path_buf(),
-        None => default_config_path()?,
+        None => settled_config_path()?,
     };
     let current = std::fs::read_to_string(&target)
         .with_context(|| format!("reading tunnel config {}", target.display()))?;
@@ -525,5 +603,223 @@ mod tests {
         let path = tmp.path().join("nonexistent.toml");
         let err = load(Some(path)).unwrap_err();
         assert!(err.to_string().contains("roomler enroll"));
+    }
+
+    // ── FR-159 D6: the move, in a test's own folders ───────────────────────
+
+    /// The old place and the new, as the real two are: one folder each.
+    fn places() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("Roaming").join("config").join(CONFIG_FILE);
+        let new = dir.path().join("Local").join("config").join(CONFIG_FILE);
+        (dir, old, new)
+    }
+
+    fn token_at(path: &Path) -> String {
+        load(Some(path.to_path_buf())).unwrap().tunnel_client_token
+    }
+
+    fn nothing_said(path: &Path) -> Settled {
+        Settled {
+            path: path.to_path_buf(),
+            moved: None,
+            warning: None,
+        }
+    }
+
+    /// Make `path` older by `secs`.
+    fn age(path: &Path, secs: u64) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        file.set_modified(then).unwrap();
+    }
+
+    /// `settled` says that what `old` holds is not used, and names it.
+    fn says_not_used(settled: &Settled, old: &Path) -> bool {
+        settled
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains(&old.display().to_string()) && w.contains("is not used"))
+    }
+
+    /// Windows keeps the config in the local app-data folder, which does not
+    /// roam; the old place is the roaming one's same file.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_config_is_kept_in_the_local_app_data_folder() {
+        let dirs = tunnel_dirs().unwrap();
+        let local = dirs.config_local_dir().join(CONFIG_FILE);
+        let roaming = dirs.config_dir().join(CONFIG_FILE);
+        assert!(local != roaming, "the two app-data folders are one");
+        assert!(
+            default_config_path().unwrap() == local,
+            "the config is not in the local app-data folder"
+        );
+        assert!(
+            roaming_config_path().unwrap() == roaming,
+            "the old place is not the roaming folder's"
+        );
+    }
+
+    /// Only the old place holds a config: it moves, no copy is left, and the
+    /// next start has nothing to do.
+    #[test]
+    fn a_config_only_in_the_old_place_moves_and_leaves_no_copy() {
+        let (_dir, old, new) = places();
+        save(&cfg("tok"), Some(&old)).unwrap();
+        let settled = settle(&old, &new);
+        assert_eq!(settled.path, new);
+        assert_eq!(token_at(&new), "tok");
+        assert!(!old.exists(), "a copy was left in the old place");
+        assert!(
+            settled.moved.is_some() && settled.warning.is_none(),
+            "{settled:?}"
+        );
+        assert_eq!(settle(&old, &new), nothing_said(&new));
+    }
+
+    /// Only the new place holds a config: it is used, and not touched.
+    #[test]
+    fn a_config_already_in_the_new_place_is_left_as_it_is() {
+        let (_dir, old, new) = places();
+        save(&cfg("tok"), Some(&new)).unwrap();
+        let before = std::fs::read(&new).unwrap();
+        assert_eq!(settle(&old, &new), nothing_said(&new));
+        assert_eq!(std::fs::read(&new).unwrap(), before);
+    }
+
+    /// The move cannot be made: the old place's config is used for this run,
+    /// and the person is told why and that it is tried again.
+    #[test]
+    fn a_move_that_fails_keeps_the_old_config_in_use_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("Roaming").join(CONFIG_FILE);
+        save(&cfg("tok"), Some(&old)).unwrap();
+        // A file stands where the new place's folder goes.
+        std::fs::write(dir.path().join("Local"), b"").unwrap();
+        let new = dir.path().join("Local").join("config").join(CONFIG_FILE);
+        let settled = settle(&old, &new);
+        assert_eq!(settled.path, old);
+        assert_eq!(token_at(&old), "tok");
+        let said = settled.warning.expect("the failed move is said");
+        assert!(
+            said.contains(&old.display().to_string()) && said.contains("next start"),
+            "{said}"
+        );
+    }
+
+    /// Both places, the old one a copy of the new (a removal after the copy
+    /// failed): the copy is removed.
+    #[test]
+    fn both_places_with_one_token_remove_the_old_copy() {
+        let (_dir, old, new) = places();
+        save(&cfg("tok"), Some(&new)).unwrap();
+        save(&cfg("tok"), Some(&old)).unwrap();
+        let settled = settle(&old, &new);
+        assert_eq!(settled.path, new);
+        assert!(!old.exists(), "the copy is still there");
+        assert_eq!(token_at(&new), "tok");
+        assert!(settled.warning.is_none(), "{settled:?}");
+    }
+
+    /// Both places, another client in the old one: both are left, the new
+    /// one is used, and the old one is named.
+    #[test]
+    fn both_places_with_another_client_leave_both_and_say_so() {
+        let (_dir, old, new) = places();
+        save(&cfg("tok-new"), Some(&new)).unwrap();
+        save(&cfg("tok-old"), Some(&old)).unwrap();
+        let settled = settle(&old, &new);
+        assert_eq!(settled.path, new);
+        assert_eq!(token_at(&old), "tok-old");
+        assert_eq!(token_at(&new), "tok-new");
+        assert!(says_not_used(&settled, &old), "{settled:?}");
+    }
+
+    /// An old file written after the new one changes neither answer:
+    /// modification times decide nothing.
+    #[test]
+    fn an_old_file_newer_than_the_new_one_changes_neither_answer() {
+        let (_dir, old, new) = places();
+        save(&cfg("tok"), Some(&new)).unwrap();
+        save(&cfg("tok"), Some(&old)).unwrap();
+        age(&new, 3_600);
+        let settled = settle(&old, &new);
+        assert_eq!(settled.path, new);
+        assert!(!old.exists(), "a copy is removed, however new it is");
+
+        let (_dir, old, new) = places();
+        save(&cfg("tok-new"), Some(&new)).unwrap();
+        save(&cfg("tok-old"), Some(&old)).unwrap();
+        age(&new, 3_600);
+        let settled = settle(&old, &new);
+        assert_eq!(settled.path, new, "the newer old file won");
+        assert_eq!(token_at(&new), "tok-new");
+        assert_eq!(token_at(&old), "tok-old");
+        assert!(says_not_used(&settled, &old), "{settled:?}");
+    }
+
+    /// Both places, one row, a fresh token in the old one (an older client
+    /// that enrolled again): not a copy, so both are left.
+    #[test]
+    fn both_places_with_one_row_and_a_fresh_token_leave_both() {
+        let row = "6650a1b2c3d4e5f6a7b8c9d0";
+        let token = |iat: i64| {
+            crate::credential::shaped_token(serde_json::json!({ "sub": row, "iat": iat }))
+        };
+        let (_dir, old, new) = places();
+        save(&cfg(&token(1)), Some(&new)).unwrap();
+        save(&cfg(&token(2)), Some(&old)).unwrap();
+        let settled = settle(&old, &new);
+        assert_eq!(settled.path, new);
+        assert_eq!(token_at(&old), token(2));
+        assert_eq!(token_at(&new), token(1));
+        assert!(says_not_used(&settled, &old), "{settled:?}");
+    }
+
+    /// An old file whose token cannot be read counts as another client's.
+    #[test]
+    fn an_old_config_that_cannot_be_read_counts_as_another_clients() {
+        let (_dir, old, new) = places();
+        save(&cfg("tok"), Some(&new)).unwrap();
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "not a config [").unwrap();
+        let settled = settle(&old, &new);
+        assert_eq!(settled.path, new);
+        assert!(old.exists(), "what could not be read was removed");
+        assert!(says_not_used(&settled, &old), "{settled:?}");
+    }
+
+    /// What is not a regular file is never moved or removed: alone it is used
+    /// where it is, and beside a config in the new place it is not used.
+    #[test]
+    fn what_is_not_a_regular_file_is_never_moved_or_removed() {
+        let (_dir, old, new) = places();
+        std::fs::create_dir_all(&old).unwrap();
+        let alone = settle(&old, &new);
+        assert_eq!(alone.path, old);
+        assert!(old.is_dir() && !new.exists());
+        assert!(alone.warning.is_some(), "{alone:?}");
+        save(&cfg("tok"), Some(&new)).unwrap();
+        let beside = settle(&old, &new);
+        assert_eq!(beside.path, new);
+        assert!(old.is_dir());
+        assert!(says_not_used(&beside, &old), "{beside:?}");
+
+        // A link to a config elsewhere: the link stays a link, and what it
+        // names stays where it is.
+        #[cfg(unix)]
+        {
+            let (dir, old, new) = places();
+            let elsewhere = dir.path().join("elsewhere.toml");
+            save(&cfg("tok"), Some(&elsewhere)).unwrap();
+            std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &old).unwrap();
+            let settled = settle(&old, &new);
+            assert_eq!(settled.path, old);
+            let kind = std::fs::symlink_metadata(&old).unwrap().file_type();
+            assert!(kind.is_symlink(), "the link was replaced");
+            assert!(elsewhere.exists() && !new.exists());
+        }
     }
 }

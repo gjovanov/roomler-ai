@@ -1460,14 +1460,45 @@ async fn enroll_cmd(
     Ok(())
 }
 
-/// Hash `machine_name` + the hostname to a hex-encoded blob the server
-/// uses to dedupe re-enrollments from the same host. Mirrors the
-/// agent's `derive_machine_id` shape (lowercase 16-hex of the SHA-256).
-fn derive_machine_id(machine_name: &str) -> String {
+/// FR-159 P2's seam: the request's body, today's, whatever ids it is handed.
+fn enroll_body(
+    enrollment_token: &str,
+    machine_name: &str,
+    ids: &crate::identity::EnrollIds,
+) -> serde_json::Value {
+    serde_json::json!({
+        "enrollment_token": enrollment_token,
+        "machine_name": machine_name,
+        "machine_id": ids.machine_id,
+        "os": std::env::consts::OS,
+        "client_version": env!("CARGO_PKG_VERSION"),
+    })
+}
+
+/// FR-159 D2 — the request's `machine_id`, the legacy hash: `machine_name`
+/// and the host variable, hashed as every client before FR-159 hashed them.
+/// A row enrolled before FR-159 is found by it, so it stays byte for byte,
+/// and it reads its two variables here, by design ([`hostname_lossy`]).
+/// [`crate::identity::enroll_ids`] calls it for `roomler enroll` and the
+/// setup wizard both.
+pub(crate) fn derive_machine_id(machine_name: &str) -> String {
+    legacy_machine_id(
+        machine_name,
+        &hostname_lossy(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+/// The legacy hash of its four inputs: the lowercase hex of the first 16
+/// bytes of SHA-256(name, 0, host, 0, OS, 0, architecture).
+pub(crate) fn legacy_machine_id(
+    machine_name: &str,
+    hostname: &str,
+    os: &str,
+    arch: &str,
+) -> String {
     use sha2::{Digest, Sha256};
-    let hostname = hostname_lossy();
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
     let mut h = Sha256::new();
     h.update(machine_name.as_bytes());
     h.update(b"\0");
@@ -1741,6 +1772,70 @@ mod tests {
     #[test]
     fn derive_machine_id_changes_with_name() {
         assert_ne!(derive_machine_id("a"), derive_machine_id("b"));
+    }
+
+    /// FR-159 D2 — a row enrolled before FR-159 is found by this hash, so it
+    /// is master's, byte for byte. The values were computed outside Rust from
+    /// master's derivation: SHA-256(name, 0, host, 0, OS, 0, architecture),
+    /// the first 16 bytes as lowercase hex.
+    #[test]
+    fn the_legacy_machine_id_is_masters_byte_for_byte() {
+        for (name, host, os, arch, pinned) in [
+            (
+                "example-laptop",
+                "unknown",
+                "linux",
+                "x86_64",
+                "354078cd44cc3ef2bd80efb71dd931c9",
+            ),
+            (
+                "example-laptop",
+                "BUILD-HOST",
+                "windows",
+                "x86_64",
+                "6eee5a9f0bcd1e6e0e526748bbbe2fde",
+            ),
+            (
+                "work mac",
+                "unknown",
+                "macos",
+                "aarch64",
+                "8d9c4369e34bd6ddbe07cb2acde7b5f8",
+            ),
+            (
+                "",
+                "",
+                "linux",
+                "x86_64",
+                "8b46c114aa184e515e34f15f51ea318b",
+            ),
+        ] {
+            assert_eq!(
+                legacy_machine_id(name, host, os, arch),
+                pinned,
+                "{name:?} on {host:?}"
+            );
+        }
+    }
+
+    /// FR-159 — the request carries both ids when the client has its own,
+    /// and today's request when it has none.
+    #[test]
+    fn the_enroll_request_carries_the_instance_id_when_there_is_one() {
+        let mut ids = crate::identity::EnrollIds {
+            machine_id: "354078cd44cc3ef2bd80efb71dd931c9".to_string(),
+            instance_id: Some("0123456789abcdef0123456789abcdef".to_string()),
+            made_new: true,
+            notes: Vec::new(),
+        };
+        let body = enroll_body("t", "example-laptop", &ids);
+        assert_eq!(body["machine_id"], "354078cd44cc3ef2bd80efb71dd931c9");
+        assert_eq!(body["instance_id"], "0123456789abcdef0123456789abcdef");
+        assert_eq!(body["machine_name"], "example-laptop");
+        ids.instance_id = None;
+        let today = enroll_body("t", "example-laptop", &ids);
+        assert!(today.get("instance_id").is_none(), "{today}");
+        assert_eq!(today["machine_id"], "354078cd44cc3ef2bd80efb71dd931c9");
     }
 
     #[test]

@@ -783,9 +783,6 @@ mod tests {
             let mut seen = 0;
             for piece in source.split("env::var(\"").skip(1) {
                 let name = piece.split('"').next().unwrap();
-                if name == "HOSTNAME" || name == "COMPUTERNAME" {
-                    continue;
-                }
                 seen += 1;
                 assert!(distrusted_variable(std::ffi::OsStr::new(name)), "{name}");
             }
