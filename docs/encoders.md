@@ -642,9 +642,9 @@ is announced as `ROOMLER_CAPS_PROGRESS:gpu-cross:<step>` before it runs, so a de
 
 | Step | What | A failure |
 |---|---|---|
-| (before) | binds `WinSta0` and the input desktop, which must be `Default`; enumerates the adapters | `could_not_try:desktop:…`, never counted, when the desktop is not `Default`, or refuses a process that is not SYSTEM; `could_not_try:bind:…`, counted, when the bind failed any other way (`Unbound::could_not_try`, `agents/roomlerd/src/encode/gpu_cross.rs:279`); `could_not_try:pair:…` |
+| (before) | binds `WinSta0` and the input desktop, which must be `Default`; enumerates the adapters | `could_not_try:desktop:…`, never counted, when the desktop is not `Default`, or refuses a process that is not SYSTEM; `could_not_try:bind:…`, counted, when the bind failed any other way (`Unbound::could_not_try`, `agents/roomlerd/src/encode/gpu_cross.rs:282`); `could_not_try:pair:…` |
 | `duplicate` | a D3D11 device on the panel's adapter (the DXGI-direct arm's rule, `find_primary_output`), `DuplicateOutput`, one BGRA8 frame within 5 s | `could_not_try:duplicate:<HRESULT> (<call>)` |
-| `reference` | D3D11's copy and `Map` of that frame. It must hold two colours: a frame of one reads the same whether a copy moved its rows or, on a black frame, never ran (`tells_a_copy`, `agents/roomlerd/src/encode/gpu_cross.rs:309`) | `could_not_try:reference:…`, a frame of one colour's included: `a uniform frame proves nothing` |
+| `reference` | D3D11's copy and `Map` of that frame. It must hold two colours: a frame of one reads the same whether a copy moved its rows or, on a black frame, never ran (`tells_a_copy`, `agents/roomlerd/src/encode/gpu_cross.rs:312`) | `could_not_try:reference:…`, a frame of one colour's included: `a uniform frame proves nothing` |
 | `readback` | `copy_readback`: the panel's COPY queue waits on the D3D11 context's fence, copies to a READBACK buffer, and the rows are compared without their padding | `copy_readback` refused, naming the D3D12 step (`panel_device`, `surface_open`, `fence_late`, `bytes`, …) |
 | `carry` | the panel's COPY queue copies the frame into a buffer in a cross-adapter heap and signals a shared cross-adapter fence; the frame goes back to the duplication once the CPU sees it; the NVIDIA adapter's COPY queue copies the buffer into a landing texture (`carry`, `agents/roomlerd/src/system_context/gpu_cross.rs:665`) | every cell's `cross_adapter` refused, naming the step. After the readback's `fence` or `fence_late` it does not run, and every cell takes the readback's refusal (below) |
 | `encode:<cell>` | that cell, opened on the landing texture's device with its GPU input at even sides, an odd side less one (NVENC's GPU input refuses an odd side; the encoder reads the frame's top left), encodes two landed frames to something (`feed`, `agents/roomlerd/src/system_context/gpu_cross.rs:767`) | that cell's `cross_adapter` refused |
@@ -656,22 +656,28 @@ fault the device. So the child keeps those objects until it exits, a deliberate 
 process about to end (`keep_until_exit`, `agents/roomlerd/src/system_context/gpu_cross.rs:320`),
 and nothing more goes on that device: after the readback's, `carry` does not run, and each cell
 takes that refusal (`carry_after`, `agents/roomlerd/src/system_context/gpu_cross.rs:308`).
-A `fence` refusal skips `carry` wherever it was raised: its step does not say whether the copy was
-submitted. A transient one costs a verdict (R17's PR 2 makes it exact); any other lets `carry` run.
+Whether the copy was submitted is the refusal's own bit (`Refusal::in_flight`,
+`agents/roomlerd/src/system_context/d3d12.rs:193`): `fence_late`, or a `fence` at `done`'s signal
+or its wait, skips `carry`; a `fence` refused before the submission (the D3D11 signal, the queue's
+wait on it) leaves the device idle, and `carry` runs, as after any other refusal.
 
 **D3D12 is resolved at run time.** `d3d12.dll` is loaded by name from System32 only
 (`LOAD_LIBRARY_SEARCH_SYSTEM32`), the first time a device is asked for
-(`load_runtime`, `agents/roomlerd/src/system_context/d3d12.rs:222`), so the import
-table gains no `d3d12.dll` and a copy planted beside the binary is never the one loaded. Only
-the child loads it: the SYSTEM worker reads the key through DXGI alone, so a session with
-both switches off never loads it, and neither does the daemon with them on.
+(`load_runtime`, `agents/roomlerd/src/system_context/d3d12.rs:237`), so the import
+table gains no `d3d12.dll` and a copy planted beside the binary is never the one loaded. The
+child loads it, and so does a SYSTEM worker whose session has `copy_readback` on and proven
+for the panel's adapter, at the first native frame its readback reads (`Path::build`,
+`agents/roomlerd/src/system_context/copy_readback.rs:542`,
+[remote-control.md](remote-control.md#the-system-arms-readback-through-the-copy-queue-fr-135-r17)).
+The worker reads the key through DXGI alone, so a session without `copy_readback`, or without
+its proof, never loads it, and the daemon never does.
 
-**The key** (`CrossKey`, `agents/roomlerd/src/encode/gpu_cross.rs:216`). Stable ids only, never a
+**The key** (`CrossKey`, `agents/roomlerd/src/encode/gpu_cross.rs:219`). Stable ids only, never a
 LUID: Windows assigns those at each boot.
 
 | Key part | What it is | Why |
 |---|---|---|
-| **pair** | the PCI vendor, device and subsystem ids and the user-mode driver's version (`a.b.c.d`) of the adapter that owns the panel, and of the first NVIDIA adapter when that is another (`pair_at`, `agents/roomlerd/src/encode/gpu_cross.rs:193`) | the proof is about those two drivers; a reboot that moves every LUID keeps the verdict, and a driver update asks again |
+| **pair** | the PCI vendor, device and subsystem ids and the user-mode driver's version (`a.b.c.d`) of the adapter that owns the panel, and of the first NVIDIA adapter when that is another (`pair_at`, `agents/roomlerd/src/encode/gpu_cross.rs:196`) | the proof is about those two drivers; a reboot that moves every LUID keeps the verdict, and a driver update asks again |
 | **build** | `caps-cache.json`'s: the crate version and the executable's length and mtime | the D3D12 calls, FFmpeg and NVENC's open ship in the binary |
 | **os** | `CurrentBuildNumber.UBR` | DXGI and the D3D12 runtime ship with Windows |
 
@@ -680,13 +686,13 @@ with time, and the switches that pick a session's form are read by the session. 
 `gpu-cross.json`, beside `caps-cache.json`, written atomically (a temporary file, then a
 rename), so two workers that overlap at a session switch cannot tear it.
 
-**What a run leaves** (`fold`, `agents/roomlerd/src/encode/gpu_cross.rs:628`):
+**What a run leaves** (`fold`, `agents/roomlerd/src/encode/gpu_cross.rs:631`):
 
 | The child | Cached under the key |
 |---|---|
 | ran to its end | every form it printed; a form it left out is refused |
 | died of a fault (`is_fault`'s list, the planted fault's `0xC0000409` included), or ran out of time (`Hung`, a cut-off pipe, one that would not die) | the forms it printed; every other form refused at the step it was in: `fault (<status>) at carry`, `timeout at readback` |
-| could not try (a desktop it could not bind, no hardware adapter owns the panel, another pair than the key's, no duplication, no frame, not BGRA8, a frame of one colour) | a count: the third caches `could_not_try:<step>:<why>` until the key changes (`COULD_NOT_TRY_BEFORE_CACHED`, `agents/roomlerd/src/encode/gpu_cross.rs:102`) |
+| could not try (a desktop it could not bind, no hardware adapter owns the panel, another pair than the key's, no duplication, no frame, not BGRA8, a frame of one colour) | a count: the third caches `could_not_try:<step>:<why>` until the key changes (`COULD_NOT_TRY_BEFORE_CACHED`, `agents/roomlerd/src/encode/gpu_cross.rs:105`) |
 | could not try because the input desktop is not `Default`, or refuses a process that is not SYSTEM | nothing, and no count: a wait is not a try |
 | was never started, because the worker found no pair in ten reads of the key (the session shows `could_not_try:pair:<why>`) | nothing, and no count: there is no key to count under |
 | died any other way (an EDR's terminate, an OOM kill) | a count: the third caches every form it left `refused: killed` |
@@ -698,14 +704,14 @@ The two counts are kept apart, a key change sets both back to 0, and so does a d
 verdict. Without them a host whose duplication never opens, or whose EDR kills the child,
 would start a child at every consented session, the pattern such products escalate on.
 
-**When it runs** (D19 = C, `trigger::run`, `agents/roomlerd/src/encode/gpu_cross/trigger.rs:131`).
+**When it runs** (D19 = C, `trigger::run`, `agents/roomlerd/src/encode/gpu_cross/trigger.rs:133`).
 In the SYSTEM worker, at a consented session's start
 (`agents/roomlerd/src/peer.rs:1719`, right after the session's
 `rc:media-plan` starts), and only:
 
 - when the session's `cross_adapter` or `copy_readback` is on, from the device's
   `rc_media_canary`, and a pushed `rc_media_legacy` names neither
-  (`wanted`, `agents/roomlerd/src/encode/gpu_cross/trigger.rs:48`);
+  (`wanted`, `agents/roomlerd/src/encode/gpu_cross/trigger.rs:50`);
 - on a thread of its own, which the session never waits for;
 - on `Default`. It reads the console's lock state through WTS and the input desktop's name
   once a second (`OpenInputDesktop` with `GENERIC_READ`, as the lock-state probe opens it, then
@@ -717,7 +723,7 @@ In the SYSTEM worker, at a consented session's start
   `waiting:desktop:<why>`, once, and again only when the reason changes. If the session ends
   while it waits, nothing happens;
 - there, it reads the key up to ten times, a second apart (`KEY_TRIES`,
-  `agents/roomlerd/src/encode/gpu_cross/trigger.rs:79`), and shows
+  `agents/roomlerd/src/encode/gpu_cross/trigger.rs:81`), and shows
   `waiting:pair:<why>` while a read fails. That comes before the claim, so a session whose
   adapters do not read holds no other back. The read that finds them is logged with its try
   (`gpu-cross: the key read`). After the tenth failure the session shows
@@ -727,7 +733,7 @@ In the SYSTEM worker, at a consented session's start
   it (`waiting:child:another session's child is running`), then reads the verdict it left. Two
   workers that overlap at a session switch can each run one, and the file's atomic write keeps
   it whole;
-- only when no verdict holds for this boot's key (`needs_run`, `agents/roomlerd/src/encode/gpu_cross.rs:751`):
+- only when no verdict holds for this boot's key (`needs_run`, `agents/roomlerd/src/encode/gpu_cross.rs:754`):
   none yet, another key, a stand-in's, or an NVENC cell the `gpu` phase has proven since.
   One child at most per session.
 
@@ -737,7 +743,7 @@ and the job tie, through the same spawn and wait as every phase
 (`child_command`, `agents/roomlerd/src/encode/caps.rs:1487`). The cells it is handed go
 through the learned deny list first, and the spawn hands the child that list, as every process
 that opens encoders must read it (`cells_to_prove`,
-`agents/roomlerd/src/encode/gpu_cross.rs:334`). What the session
+`agents/roomlerd/src/encode/gpu_cross.rs:337`). What the session
 shows is in [remote-control.md §5.1h](remote-control.md#the-cross-adapter-proof-fr-135-r17).
 
 **The planted fault and the diagnostic.** `roomlerd gpu-cross-smoke` runs the parent's real
@@ -1978,7 +1984,7 @@ direct `av1_nvenc` session at 144 fps on the dev box (0.4.186, 2026-10-29) climb
 coarsened to the top rung and `set_bitrate` returned. Until its first rung crossing the
 encoder runs at the maxrate it opened with, and after that at the rung, never at the target.
 
-**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10436-10469`):
+**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10454-10487`):
 
 | Field | Meaning |
 |---|---|
@@ -2055,7 +2061,7 @@ constant bitrate (`libavcodec/qsvenc.c:628-631`). The runtime then pads every fr
 and `global_quality` is never read. [FR-148](fr/FR-148-path-measured-plan-follows.md)
 measured what follows on CORPLAP-1: a still screen spends the cap (about 0.9 Mbit/s of
 keepalive filler in a 1.64 Mbit/s session), and every real frame, a caret blink's too,
-is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:9937`), so
+is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:9955`), so
 a rebuild-bound rate apply that waits for quiet waits for good: 0 rate moves in 16,719 s.
 
 `qsv_rate_mode = qvbr` (`ROOMLERD_QSV_RATE_MODE`) opens HEVC and H.264 QSV off that
@@ -2148,7 +2154,7 @@ read on silicon.
 Under `inflight_budget = on` the in-flight budget holds frames on a relayed session
 ([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
 that gate before they capture: the FFmpeg pump re-polls it every 2 ms
-(`agents/roomlerd/src/peer.rs:8284-8369`) and captures after it (`:8416`), and its
+(`agents/roomlerd/src/peer.rs:8302-8387`) and captures after it (`:8434`), and its
 encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2357-2362`), so
 a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
 VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds
@@ -2162,7 +2168,7 @@ same gap.
 **Every NVENC and AMF encoder holds, to the byte.** `o18_spend_after_a_hold`
 (`encoder.rs:4891-5303`) opens each encoder as a relayed session does (`new_preferred`
 with `constrained`, as `FfmpegDcCodec::open` does at
-`agents/roomlerd/src/peer.rs:5611-5614`; `hevc_nvenc`
+`agents/roomlerd/src/peer.rs:5629-5632`; `hevc_nvenc`
 4:4:4 through `new_hevc_adaptive`) and feeds it two arms, a fresh encoder each: three
 seconds at the frame interval, a 500 ms jump in the pts, three more seconds (`hold`);
 and the same frames with no jump (`interval`). The content is the libvpx cell's, a grey
@@ -2624,7 +2630,7 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
 - **#3472 — a frame fed again carries its own time.** libvpx's one-pass CBR
   reads its frame rate off the gaps between timestamps and grants each encode
   `target ÷ that rate`. The VP9 4:4:4 data-channel pump's idle keepalive
-  re-encodes its last frame 60 ms after it (`IDLE_KEEPALIVE`, `peer.rs:4154`): the same
+  re-encodes its last frame 60 ms after it (`IDLE_KEEPALIVE`, `peer.rs:4172`): the same
   `Arc<Frame>`, so the same `monotonic_us`. That repeated pts added no time
   and still took a grant, so a damage-gated screen spent about twice its
   target: 2.0–2.4× in the field, 1.76× at 800×600 and 2.05× at 1920×1080
@@ -2641,7 +2647,7 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   made; `media_deadline::Pump::layering`,
   `agents/roomlerd/src/media_deadline.rs:1276`), and the pump hands it to every
   encoder it builds (`Vp9Encoder::with_layering`,
-  `agents/roomlerd/src/encode/libvpx.rs:409`, at `peer.rs:4939`), so a rebuilt
+  `agents/roomlerd/src/encode/libvpx.rs:409`, at `peer.rs:4957`), so a rebuilt
   encoder keeps it. While it is on, frames alternate TL0 and TL1 from a key
   frame. A TL1 frame is asked with `VP8_EFLAG_NO_UPD_LAST`, `_GF`, `_ARF` and
   `_ENTROPY` (`TL1_FLAGS`, `libvpx.rs:932`): it refreshes no reference slot and
@@ -2659,9 +2665,9 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   every TL0 frame decodes byte for byte the same with TL1 dropped, in both
   chroma forms (`tl0_decodes_the_same_without_tl1`, `libvpx.rs:2745`). The
   pump's `video-bytes` record sets bit 1 on a discardable packet
-  (`encode::layering::record_bytes`, `layering.rs:263`, at `peer.rs:5379`), and
+  (`encode::layering::record_bytes`, `layering.rs:263`, at `peer.rs:5397`), and
   its four shed arms ask a key frame only when a frame they shed is referenced
-  (`layering.rs:274`; `peer.rs:5324`, `:5330`, `:5359`, `:5411`). The layers
+  (`layering.rs:274`; `peer.rs:5342`, `:5348`, `:5377`, `:5429`). The layers
   cost bytes: at equal quantizer the layered stream spends 1.72–2.46× the
   unlayered stream's bytes per frame on the clip's scroll, 1.41–1.47× on the
   dragged window alone and up to 4.33× on a full-frame pan; error resilience

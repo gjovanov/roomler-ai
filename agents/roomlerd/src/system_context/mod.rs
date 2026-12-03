@@ -78,6 +78,10 @@ pub mod dxgi_direct;
 pub(crate) mod d3d12;
 #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
 pub(crate) mod gpu_cross;
+// FR-135 R17 PR 2 — `copy_readback`: the DXGI-direct arm's CPU readback through
+// the COPY queue, where the `gpu-cross` child proved it, under the arm's gate.
+#[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+pub(crate) mod copy_readback;
 // rc.105 Phase 0 — DXGI adapter/output enumeration for the hybrid-GPU
 // capture diagnostics. Uses the `windows` crate, gated on `mf-encoder`
 // (present in the production `full-hw` build).
