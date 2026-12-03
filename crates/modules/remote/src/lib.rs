@@ -135,6 +135,11 @@ pub struct RemoteState {
     /// rejoin runs the gate at most once per 5 s per session and viewer, and
     /// always before a bind or a relay.
     pub rejoin_gates: Arc<rejoin::GateRuns>,
+    /// FR-163 — the access passes this pod has finished, by kind
+    /// ([`access::AccessPasses`]). The integration tests' counting seam;
+    /// nothing reads it in production.
+    #[doc(hidden)]
+    pub access_passes: Arc<access::AccessPasses>,
 }
 
 impl std::ops::Deref for RemoteState {
@@ -176,6 +181,7 @@ impl Module for RemoteState {
             sweep_cursor: Arc::new(sweep::Cursor::default()),
             resume_gate_runs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             rejoin_gates: Arc::new(rejoin::GateRuns::new()),
+            access_passes: Arc::new(access::AccessPasses::default()),
             fleet,
             core,
         };

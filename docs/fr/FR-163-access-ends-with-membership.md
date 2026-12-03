@@ -159,7 +159,9 @@ variable and no file sets it.
 |---|---|
 | `a_removed_members_live_session_ends_at_once` | a removed member's session ends within 10 s, both ends told; another person's session is left as it is |
 | `a_removal_through_another_pod_ends_the_session_where_it_is_held` | the same, with the removal made through a second pod sharing Redis |
-| `a_change_of_rights_ends_the_session_it_does_not_admit` | the role taken, the role's mask edited, the device's allow-list edited, the device handed to someone else, also in an edit refused for a field after the owner; an edit that keeps the right ends nothing |
+| `a_change_of_rights_ends_the_session_it_does_not_admit` | the role taken, the role's mask edited, the device's allow-list edited, the device handed to someone else, also in an edit refused for a field after the owner; at the default period, so each end is the change's |
+| `an_edit_that_keeps_the_right_leaves_the_session_as_it_is` | a mask edit that keeps the right leaves the session live after two of the pod's re-checks at 1 s; one that leaves it out ends it |
+| `a_change_of_rights_through_another_pod_reaches_the_pod_that_holds_the_session` | a mask edit made through a second pod: one that keeps the right leaves the session live after a pass the message asked for and two re-checks; one that leaves it out ends it |
 | `a_pod_that_drops_the_message_ends_the_session_at_its_recheck` | a pod that drops the change message ends the session at its re-check |
 | `an_owner_who_is_not_a_member_is_refused_as_a_non_member_is` | the owner's session ends at the removal, and the next request is refused as a non-member's is |
 | `consent_that_asks_the_owner_asks_them_only_while_they_are_a_member` | email consent asks the owner while a member, and the device's prompt otherwise |
@@ -168,6 +170,10 @@ variable and no file sets it.
 | `a_grant_naming_a_person_forwards_for_their_device_while_they_are_a_member` | the next forward under that grant is refused; a grant to the device and one to all users forward |
 | `an_overlay_rule_naming_a_person_matches_their_device_while_they_are_a_member` | the removal tells the device its peer is gone, and its next join reaches nothing |
 | `a_tunnel_client_is_admitted_only_while_its_owner_is_a_member` | the forward, the open, the renewal, the roster, the upgrade and the 60 s check refuse the client with the owner's reason; a member's client is served past its check |
+
+A cell that reads a session after a pass waits on the pod's passes, counted by kind as each ends: its re-checks
+and the passes another pod asked for (`AccessPasses`, `crates/modules/remote/src/access.rs:353`, on
+`RemoteState::access_passes`). It is a test's seam; nothing reads it in production.
 
 ## Phases
 

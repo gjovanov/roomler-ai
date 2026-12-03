@@ -51,6 +51,7 @@ use crate::rc_resume_claim_tests::{
     QUIET, REMOTE_CONTROL, WITHIN, Ws, end_reason, ended, enroll, give_member, hello, next_of, oid,
     open, registered, row, tenant_of, wait_audit, wait_row,
 };
+use crate::rc_resume_ends_tests::remote;
 use crate::rc_resume_rejoin_tests::{controller, live_session, request, wait_bus};
 use crate::tunnel_policy_permission_tests::{
     call, connect_tunnel_client, frame_for_flow, owner_creates, person_with_role, send,
@@ -304,7 +305,9 @@ async fn a_removal_through_another_pod_ends_the_session_where_it_is_held() {
 /// allow-list set to name only someone else; the device handed to someone else
 /// while its owner, with no right to control others' devices, holds a session
 /// on it, and the same hand-over in an edit that is refused for a field after
-/// the owner. An edit that keeps the right leaves the session as it is.
+/// the owner. The pod re-checks at the default period, so each end is the
+/// change's own. An edit that keeps the right is
+/// `an_edit_that_keeps_the_right_leaves_the_session_as_it_is`.
 #[tokio::test]
 async fn a_change_of_rights_ends_the_session_it_does_not_admit() {
     let app = uncapped().await;
@@ -320,16 +323,9 @@ async fn a_change_of_rights_ends_the_session_it_does_not_admit() {
     hold_role(&app, &seeded, &role, member, false).await;
     ended_for_access(&app, sid, &mut agent, &mut ctl, "the role taken").await;
 
-    // An edit that keeps the right, then one that leaves it out.
+    // The role's permissions edited to leave it out.
     hold_role(&app, &seeded, &role, member, true).await;
     let (mut ctl, sid, _) = live_session(&app, &member.access_token, agent_id, &mut agent).await;
-    let kept = REMOTE_CONTROL | permissions::VIEW_REMOTE_AUDIT;
-    set_mask(&app, &seeded, &role, kept).await;
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    assert!(
-        app.state.fleet().rc_hub.session_snapshot(sid).is_some(),
-        "an edit that keeps the right leaves the session as it is"
-    );
     set_mask(&app, &seeded, &role, permissions::VIEW_REMOTE_AUDIT).await;
     ended_for_access(
         &app,
@@ -391,6 +387,122 @@ async fn a_change_of_rights_ends_the_session_it_does_not_admit() {
         &mut agent,
         &mut ctl,
         "the device handed over in a refused edit",
+    )
+    .await;
+}
+
+/// The access passes `app` has finished: those another pod asked for, and its
+/// own re-checks (`RemoteState::access_passes`).
+fn passes(app: &TestApp) -> (u64, u64) {
+    let counted = &remote(app).access_passes;
+    (
+        counted.asked.load(Ordering::SeqCst),
+        counted.recheck.load(Ordering::SeqCst),
+    )
+}
+
+/// Waits, within FR-163's bound, until `app` has finished at least `asked`
+/// passes another pod asked for and `recheck` re-checks of its own.
+async fn passes_reach(app: &TestApp, asked: u64, recheck: u64, what: &str) {
+    let deadline = Instant::now() + ENDS_WITHIN;
+    loop {
+        let (a, r) = passes(app);
+        if a >= asked && r >= recheck {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: within {ENDS_WITHIN:?}, {a} of {asked} asked passes and {r} of {recheck} re-checks"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// An edit of a role's permissions that keeps the right leaves the session as
+/// it is. The pod re-checks every second, and the session is read once the pod
+/// has finished two re-checks since the edit, so a whole pass decided it under
+/// the new permissions. The control: an edit that leaves the right out ends it.
+#[tokio::test]
+async fn an_edit_that_keeps_the_right_leaves_the_session_as_it_is() {
+    let app = TestApp::spawn_with_settings(|s| {
+        s.rc.org_session_cap = false;
+        s.rc.access_recheck_secs = 1;
+    })
+    .await;
+    let seeded = app.seed_tenant("fr163kept").await;
+    let member = &seeded.member;
+    let role = role_with(&app, &seeded, "controller", REMOTE_CONTROL).await;
+    hold_role(&app, &seeded, &role, member, true).await;
+    let (agent_id, token) = enroll(&app, &seeded, "fr163-kept").await;
+    let mut agent = hello(&app, &token, &[], &[]).await;
+    let (mut ctl, sid, _) = live_session(&app, &member.access_token, agent_id, &mut agent).await;
+
+    let (_, rechecked) = passes(&app);
+    let kept = REMOTE_CONTROL | permissions::VIEW_REMOTE_AUDIT;
+    set_mask(&app, &seeded, &role, kept).await;
+    passes_reach(&app, 0, rechecked + 2, "an edit that keeps the right").await;
+    assert!(
+        app.state.fleet().rc_hub.session_snapshot(sid).is_some(),
+        "an edit that keeps the right leaves the session as it is"
+    );
+
+    set_mask(&app, &seeded, &role, permissions::VIEW_REMOTE_AUDIT).await;
+    ended_for_access(
+        &app,
+        sid,
+        &mut agent,
+        &mut ctl,
+        "the role's permissions edited",
+    )
+    .await;
+}
+
+/// A change of rights reaches the pod that holds the session. The device's
+/// socket and the viewer's are on pod 1, both pods re-check every 2 s, and the
+/// owner edits the role's permissions through pod 2. An edit that keeps the
+/// right leaves the session live once pod 1 has finished a pass that pod 2's
+/// message asked for and two re-checks of its own since the edit. An edit that
+/// leaves the right out then ends it, within FR-163's bound.
+#[tokio::test]
+async fn a_change_of_rights_through_another_pod_reaches_the_pod_that_holds_the_session() {
+    let (app1, app2) = TestApp::spawn_pair(|s| s.rc.access_recheck_secs = 2).await;
+    if !wait_bus(&app1, &app2).await {
+        eprintln!("skipping: no Redis available");
+        return;
+    }
+    let seeded = app1.seed_tenant("fr163podrights").await;
+    let member = &seeded.member;
+    let role = role_with(&app1, &seeded, "controller", REMOTE_CONTROL).await;
+    hold_role(&app1, &seeded, &role, member, true).await;
+    let (agent_id, token) = enroll(&app1, &seeded, "fr163-podrights").await;
+    let mut agent = hello(&app1, &token, &[], &[]).await;
+    let (mut ctl, sid, _) = live_session(&app1, &member.access_token, agent_id, &mut agent).await;
+    wait_row(&app1, sid, "the session goes live", open).await;
+    // Pod 2 finds the device on pod 1 by its presence record.
+    seen_from(&app2, agent_id).await;
+
+    let (asked, rechecked) = passes(&app1);
+    let kept = REMOTE_CONTROL | permissions::VIEW_REMOTE_AUDIT;
+    set_mask(&app2, &seeded, &role, kept).await;
+    passes_reach(
+        &app1,
+        asked + 1,
+        rechecked + 2,
+        "an edit that keeps the right",
+    )
+    .await;
+    assert!(
+        app1.state.fleet().rc_hub.session_snapshot(sid).is_some(),
+        "an edit that keeps the right leaves the session as it is"
+    );
+
+    set_mask(&app2, &seeded, &role, permissions::VIEW_REMOTE_AUDIT).await;
+    ended_for_access(
+        &app1,
+        sid,
+        &mut agent,
+        &mut ctl,
+        "the role's permissions edited through pod 2",
     )
     .await;
 }

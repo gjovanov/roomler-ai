@@ -34,6 +34,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -318,6 +319,7 @@ pub(crate) fn wire_recheck(state: &RemoteState) {
                 let state = state.clone();
                 async move {
                     recheck_here(&state, Some(tenant), user, cause).await;
+                    state.access_passes.asked.fetch_add(1, Ordering::SeqCst);
                 }
             });
             Ok(serde_json::json!({ "queued": true }))
@@ -338,8 +340,21 @@ pub(crate) fn spawn_recheck(state: &RemoteState) {
         loop {
             tokio::time::sleep(every).await;
             recheck_here(&state, None, None, Cause::Recheck).await;
+            state.access_passes.recheck.fetch_add(1, Ordering::SeqCst);
         }
     });
+}
+
+/// FR-163 — the passes this pod has finished, by kind, each counted as it
+/// ends. The integration tests' counting seam: a cell asserts after a whole
+/// pass rather than after a fixed wait. Nothing reads it in production.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct AccessPasses {
+    /// This pod's re-checks ([`spawn_recheck`]).
+    pub recheck: AtomicU64,
+    /// The passes another pod's message asked for ([`wire_recheck`]).
+    pub asked: AtomicU64,
 }
 
 /// The remote module's [`MembershipLifecycle`], registered by
