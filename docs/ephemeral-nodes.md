@@ -254,7 +254,7 @@ A device's `ephemeral` (`crates/agent-core/src/config.rs:45-55`) is what the
 server answered the enrollment that wrote the file, on every enrollment. One
 that folds into a file already there keeps that file's settings and takes the
 rest from the fresh enrollment: the identity fields, and `ephemeral`
-(`preserve_operator_config`, `crates/agent-core/src/enrollment.rs:1054-1067`).
+(`preserve_operator_config`, `crates/agent-core/src/enrollment.rs:1055-1068`).
 That covers the three folds of `apply_enrollment` into the primary: onto a file
 with no enrollment in it (a one-row Mac person's), a `--replace`, and a
 re-enrollment into the same server and org. Before #4331 a fold kept the old
@@ -293,12 +293,12 @@ and a fold would put it on a real device's row.
 ### A second organization is never ephemeral (#4352)
 
 A secondary org (`[[orgs]]`) has no `ephemeral` (`OrgEntry`,
-`crates/agent-core/src/config.rs:2011-2069`), and a stop removes only the row
+`crates/agent-core/src/config.rs:2019-2077`), and a stop removes only the row
 its run started as ([below](#a-stop-removes-only-the-row-its-run-started-as-4352)),
 so nothing would ever remove an ephemeral secondary's row. An enrollment whose
 answer is ephemeral, and which would add an `[[orgs]]` entry or refresh one, is
-refused (`refuse_ephemeral_org`, `crates/agent-core/src/enrollment.rs:801-822`,
-decided in `apply_enrollment` at `:944-950`):
+refused (`refuse_ephemeral_org`, `crates/agent-core/src/enrollment.rs:802-823`,
+decided in `apply_enrollment` at `:945-951`):
 
 | The answer | The config file | The row |
 |---|---|---|

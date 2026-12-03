@@ -249,7 +249,7 @@ one row, and the server's reaper deletes an offline ephemeral row however it sto
 | A person's primary that the root half does not hold | move it, though it lives only with the half that enrolled it. Refused before #4312 too | the same |
 | The root half's primary | stop the daemon that holds it, at the restart and again at the undo's | `migrate` (`one_row.rs:2490-2492`), with `ephemeral_root` (`:1216`), once the plan has something to do. A Mac that is one row already restarts nothing and still reads "nothing to do" (`:2478-2486`) |
 | Root's file that `--revert` restarts onto | stop the daemon at that restart, whose stop reads root's file as it is by then, the one put back | `revert_main` (`one_row.rs:4769-4771`), with `ephemeral_revert` (`:4681`): root's kept copy where there is one, since it goes back first, else root's own file |
-| An `[[orgs]]` entry, a person's or the root's | nothing new | not refused. An entry has no `ephemeral` (`OrgEntry`, `crates/agent-core/src/config.rs:2011-2069`), an enrollment appended as one is built without it (`crates/agent-core/src/enrollment.rs:961-991`), and the stop deletes only the primary's row (`agents/roomlerd/src/app.rs:6271`) |
+| An `[[orgs]]` entry, a person's or the root's | nothing new | not refused. An entry has no `ephemeral` (`OrgEntry`, `crates/agent-core/src/config.rs:2019-2077`), an enrollment appended as one is built without it (`crates/agent-core/src/enrollment.rs:962-992`), and the stop deletes only the primary's row (`agents/roomlerd/src/app.rs:6271`) |
 
 Each comes before Keep, so no file is written and launchd is asked nothing, and `--dry-run` refuses the same way.
 A person's line comes from the pure `plan`, before the plan is said. The root half's comes after it, beside R1 to R5,
@@ -258,7 +258,7 @@ and `--revert`'s after its own plan.
 Each line ends with the way on: remove the row on the Devices page, then enroll that half again with a key that is
 not ephemeral. The same file serves. Since #4331 an enrollment that folds into a file keeps the file's settings and
 takes `ephemeral` from the server's answer, which is the row's (`preserve_operator_config`,
-`crates/agent-core/src/enrollment.rs:1054-1067`; the answer, `crates/modules/fleet/src/agent.rs:497`). The row goes
+`crates/agent-core/src/enrollment.rs:1055-1068`; the answer, `crates/modules/fleet/src/agent.rs:497`). The row goes
 first because a live ephemeral row stays ephemeral when a standard token enrolls over it (`OVER_EPHEMERAL`,
 `one_row.rs:1212`; [`ephemeral-nodes.md`](../ephemeral-nodes.md#enrolling-again-over-an-existing-config-4331)). Until
 #4331 the way on was a new config, since a fold kept the old file's flag. The line before #4312 also offered
@@ -283,7 +283,7 @@ its `.prev` before it writes it as the config, both the way every write of the c
 changes anything, so a `.prev` the person may not write, one another account owns among them, is replaced. Where the
 name still cannot be replaced (a folder there, a file locked by a flag, a full disk), what is there may be an older
 `.prev` that holds the enrollments this conversion takes out, and a load of the config restores it
-(`crates/agent-core/src/config.rs:3777-3824`). So `convert` stops with exit 1, after the plist went and before the
+(`crates/agent-core/src/config.rs:3791-3838`). So `convert` stops with exit 1, after the plist went and before the
 config, and the undo puts both files back (C in "Order, failure and undo"). Before #4184 a `.prev` that could not be
 written was a note on stderr, and the conversion went on.
 
@@ -333,7 +333,7 @@ result holds no enrollment root's file holds.
 **The supervisor's enrolled worker** (`run --supervised` without `--unenrolled`: a two-row Mac with
 `macos_supervise_gui_worker` on, or one row turned off by hand) never restores a config that is there and does not
 load (`config_at_start::load`, `agents/roomlerd/src/app/config_at_start.rs:121`, through
-`config::load_without_restore`, `crates/agent-core/src/config.rs:5708`), as it never restored a missing one
+`config::load_without_restore`, `crates/agent-core/src/config.rs:5722`), as it never restored a missing one
 (#4157). It ends with 78 and the line `the config at <path> does not load (<why>), and this worker does not restore
 its last good copy: …` (`ConfigDoesNotLoad`, `agents/roomlerd/src/daemon_error.rs:113`), both files as they
 were. The supervisor records no crash for it, and its give-up after exit 78 names both ends (`gave_up_reason`,
@@ -428,9 +428,9 @@ verb's own name (`"read": {…}`). It is parsed with unknown fields refused.
   group or others can write, and the package sets 644 (`postinstall:360-361`). It writes the config with its
   recorded owner bits, 0600 when none was recorded: the file holds a token and a key.
 - **Root's side.** Config bytes go through `config::parse_text(raw, origin)`, split out of `try_load`
-  (`crates/agent-core/src/config.rs:4326-4342`): the same rules, no path, unknown keys noted from the text
-  (`note_unknown_keys` reads by path, `:4746-4749`), and no `.prev` repair, which belongs to the person's own agent
-  (`:3777-3824`). A config that does not parse stops Read, as before (`find_people`, `one_row.rs:2066`). Root never parses the
+  (`crates/agent-core/src/config.rs:4340-4356`): the same rules, no path, unknown keys noted from the text
+  (`note_unknown_keys` reads by path, `:4760-4763`), and no `.prev` repair, which belongs to the person's own agent
+  (`:3791-3838`). A config that does not parse stops Read, as before (`find_people`, `one_row.rs:2066`). Root never parses the
   plist's bytes.
 - **Failure.** A non-zero exit, a death by signal, a reply that does not parse, exceeds its bound or carries another
   identity or version, or the deadline: at Read the command stops with nothing changed; during the conversion it is
@@ -451,7 +451,7 @@ and any error runs `undo` (`:3025`), with `Done` (`:2294`) recording what to put
 | K1 | root's kept copy, then `root.json` (root) | a temporary file at most | remove them |
 | K2 | `/etc/roomler/one-row/<uid>/` per person, `record.json` last (root) | the uids before it, and one unfinished folder | remove them |
 | L | bootout by label of each loaded agent (root, `:4779`) | the job may still drain | bootstrap it back (D6) for every uid booted out |
-| L2 | `read` again, for each person L booted out (child, `:2317-2354`, #4097). The agent's graceful stop saves its config (`mark_clean_shutdown`), and in its first five minutes that save moves `last_run_unhealthy`. A save that moved only the agent's own run state (`config::RUN_STATE_KEYS`, `crates/agent-core/src/config.rs:2824`) is kept again in K2's order, `record.json` removed, the config's copy replaced, `record.json` written again last (`rekeep`, `one_row.rs:2908`), and C converts from it. Anything else that moved stops here: "this Mac changed after the plan was said" (`since_read`, `:2836`) | that uid's folder unfinished, or kept again | remove them |
+| L2 | `read` again, for each person L booted out (child, `:2317-2354`, #4097). The agent's graceful stop saves its config (`mark_clean_shutdown`), and in its first five minutes that save moves `last_run_unhealthy`. A save that moved only the agent's own run state (`config::RUN_STATE_KEYS`, `crates/agent-core/src/config.rs:2832`) is kept again in K2's order, `record.json` removed, the config's copy replaced, `record.json` written again last (`rekeep`, `one_row.rs:2908`), and C converts from it. Anything else that moved stops here: "this Mac changed after the plan was said" (`since_read`, `:2836`) | that uid's folder unfinished, or kept again | remove them |
 | W | root's file (root; `config::save` is atomic) | root's file, old or new | root's file back as a copy of its kept copy; if that write fails, no agent starts, and after S nothing else goes back (below) |
 | C | `convert` per person (child), on the bytes root kept last | that person's plist gone or not, the config old or new, each atomically | `put-back` for every person `convert` was started for, answered or not, unless their child refused before any change: exit 2, 3 or 4 (`before_any_change`, `:2607`), whose files stay as they are |
 | S, V | restart, verify (root) | the new files and the restarted daemon | everything above, the bootstraps last: the restart onto it (`:2768-2769`), then, once it has answered, the bootstraps |
@@ -819,7 +819,7 @@ recommends below; D8 stays open, with no recommendation. P1's root side (#4050) 
 - The running two-row worker saving the person's config during the conversion, as today.
 - Repairing a `~/Library/LaunchAgents` that an earlier package made (#3763).
 - The person's `config.toml.prev` after a conversion held the enrollment that moved to root, and a load of the
-  person's config (`config.rs:3777-3824`) could bring it back. #4184 fixed that for every conversion from its release
+  person's config (`config.rs:3791-3838`) could bring it back. #4184 fixed that for every conversion from its release
   on: `convert` keeps the new config as its `.prev` too ("Refusals at convert"). #4379 fixed what #4184 left, each
   named there: on a Mac converted before it, the root daemon's sweep has each person's own process replace a `.prev`
   that holds an enrollment root's file holds, console or not, beside a config that is missing too ("A `.prev` an

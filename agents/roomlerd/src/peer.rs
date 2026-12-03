@@ -3853,6 +3853,8 @@ async fn run_ffmpeg_dc_session(
     // P7 — chroma-discriminated hard-profile label (HEVC only; every other
     // codec ignores the flag).
     let profile_label: &'static str = codec.pipeline_label(chroma444);
+    // FR-148 P0 step 4b-7 — how the session reaches its next join or pump.
+    let mut entry = crate::media_probe::EntryKind::Open;
     loop {
         let sink = crate::media_share::FollowerSink {
             session_id,
@@ -3872,9 +3874,17 @@ async fn run_ffmpeg_dc_session(
             sink,
             ffmpeg_target_fps(false),
         ) {
+            // FR-148 P0 step 4b-7 — a follower runs no train.
+            crate::media_probe::skip(
+                session_id,
+                crate::media_delivery::Pump::FfmpegDc,
+                entry,
+                crate::media_probe::Why::Follower,
+            );
             match guard.detached().await {
                 crate::media_share::DetachReason::PipelineClosed => {
                     info!(%session_id, codec = codec.label(), "P5: shared pipeline closed — re-dispatching");
+                    entry = crate::media_probe::EntryKind::Redispatch;
                     continue;
                 }
                 crate::media_share::DetachReason::Spilled => {
@@ -3938,6 +3948,14 @@ async fn run_vp9_444_dc_session(
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
 ) {
+    // FR-148 P0 step 4b-7 — a VP9 4:4:4 session runs no train, whichever
+    // join or pump it enters (D36): its one line, at its open.
+    crate::media_probe::skip(
+        session_id,
+        crate::media_delivery::Pump::Vp9444Dc,
+        crate::media_probe::EntryKind::Open,
+        crate::media_probe::Why::Vp9444,
+    );
     loop {
         let sink = crate::media_share::FollowerSink {
             session_id,
