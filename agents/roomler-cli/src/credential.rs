@@ -71,9 +71,13 @@ pub fn unverified_times(token: &str) -> Option<(i64, Option<i64>)> {
 /// [`unverified_times`] reads `exp`. A tunnel client's token names its row
 /// there. For naming the row an enrollment leaves behind, never for trusting
 /// anything. `None` when the token is not a JWT or names no subject.
-pub fn unverified_subject(_token: &str) -> Option<String> {
-    // FR-159 P2's seam: nothing is read yet.
-    None
+pub fn unverified_subject(token: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Subject {
+        sub: Option<String>,
+    }
+    let subject: Subject = unverified_claims(token)?;
+    subject.sub.filter(|sub| !sub.is_empty())
 }
 
 /// A JWT's claims, decoded WITHOUT verifying the signature.

@@ -26,9 +26,21 @@
 //! `instance_id` in the request: the client enrolls as an older client does,
 //! and says why. `ROOMLER_TUNNEL_INSTANCE_ID=0` turns the id off the same way.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
 use crate::config::TunnelConfig;
+
+/// The tag the binding is hashed under, as `machine-id(5)` asks of any use of
+/// the machine id: another product hashing the same facts gets another value,
+/// and a later rule (`v2`) never matches a `v1` file.
+const BINDING_TAG: &str = "roomler/tunnel-client-instance/v1";
+
+/// What an enrollment says when it goes ahead without the client's own id.
+const WITHOUT_ID: &str = "Enrolling without this client's own id, as an older client does";
 
 /// The two ids an enrollment sends, and what the person is told about them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,51 +78,236 @@ pub fn id_file_path(config_path: &Path) -> PathBuf {
 /// The id file is written BEFORE the request, so a request whose answer was
 /// lost sends the same id when it is tried again.
 pub fn enroll_ids(config_path: &Path, machine_name: &str) -> EnrollIds {
+    // The kill switch. Only `0` turns it off; the wizard drops the variable
+    // when it runs elevated (`distrusted_variable`).
+    let switch_on = std::env::var("ROOMLER_TUNNEL_INSTANCE_ID").as_deref() != Ok("0");
     ids_with(
         config_path,
         crate::cli::derive_machine_id(machine_name),
-        true,
-        String::new,
+        switch_on,
+        || binding_of(&machine_facts()),
     )
 }
 
-/// FR-159 P2's seam: today's request, the legacy hash alone, and nothing
-/// kept or said.
+/// [`enroll_ids`] with what it reads from the system handed in: the switch,
+/// and the binding of the machine it runs on, which is read only when the
+/// switch is on. A test sets no variable and reads no machine.
 fn ids_with(
-    _config_path: &Path,
+    config_path: &Path,
     machine_id: String,
-    _switch_on: bool,
-    _binding: impl FnOnce() -> String,
+    switch_on: bool,
+    binding: impl FnOnce() -> String,
 ) -> EnrollIds {
-    EnrollIds {
+    let mut ids = EnrollIds {
         machine_id,
         instance_id: None,
         made_new: false,
         notes: Vec::new(),
+    };
+    if !switch_on {
+        ids.notes
+            .push(format!("{WITHOUT_ID}: ROOMLER_TUNNEL_INSTANCE_ID=0."));
+        return ids;
     }
+    let file = id_file_path(config_path);
+    let bound_to = binding();
+    let replaced = match std::fs::read_to_string(&file) {
+        Ok(text) => match parse_id_file(&text) {
+            Some(kept) if kept.bound_to == bound_to => {
+                ids.instance_id = Some(kept.instance_id);
+                return ids;
+            }
+            Some(_) => format!(
+                "{} was made on another machine, so this client makes an id of its own.",
+                file.display()
+            ),
+            None => format!(
+                "{} does not hold an id this client can read, so it makes a new one.",
+                file.display()
+            ),
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            ids.notes.push(format!(
+                "{WITHOUT_ID}: {} could not be read ({e}).",
+                file.display()
+            ));
+            return ids;
+        }
+    };
+    let instance_id = match fresh_id() {
+        Ok(id) => id,
+        Err(e) => {
+            ids.notes
+                .push(format!("{WITHOUT_ID}: the OS gave no random bytes ({e})."));
+            return ids;
+        }
+    };
+    let kept = IdFile {
+        instance_id,
+        bound_to,
+    };
+    if let Err(e) = write_id_file(&file, &kept) {
+        ids.notes.push(format!(
+            "{WITHOUT_ID}: {} could not be written ({e:#}).",
+            file.display()
+        ));
+        return ids;
+    }
+    if !replaced.is_empty() {
+        ids.notes.push(replaced);
+    }
+    ids.instance_id = Some(kept.instance_id);
+    ids.made_new = true;
+    ids
+}
+
+/// The id file: the id, and the binding of the machine it was made on.
+#[derive(Serialize, Deserialize)]
+struct IdFile {
+    instance_id: String,
+    bound_to: String,
+}
+
+/// The id file's text, or `None` when it is not one: a value of another shape
+/// is replaced, as a missing one is.
+fn parse_id_file(text: &str) -> Option<IdFile> {
+    let file: IdFile = toml::from_str(text).ok()?;
+    (lower_hex(&file.instance_id, 32) && lower_hex(&file.bound_to, 64)).then_some(file)
 }
 
 fn lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The seam: no binding yet.
-fn binding_of(_facts: &[String]) -> String {
-    String::new()
+/// 128 bits from the OS's random source, as 32 lowercase hex.
+fn fresh_id() -> Result<String, String> {
+    use rand::TryRngCore as _;
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(hex::encode(bytes))
 }
 
-/// The seam: today's client says nothing of `keyed_by`.
-pub fn keyed_note(_sent_instance_id: bool, _keyed_by: Option<&str>) -> Option<String> {
-    None
+/// Owner-only and atomic, as the config is written
+/// ([`crate::config::write_private_atomic`]).
+fn write_id_file(file: &Path, kept: &IdFile) -> anyhow::Result<()> {
+    if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = toml::to_string(kept)?;
+    crate::config::write_private_atomic(file, text.as_bytes())
 }
 
-/// The seam: today's client names no row it leaves.
-pub fn left_behind(
-    _made_new: bool,
-    _before: Option<&TunnelConfig>,
-    _now_row: &str,
-) -> Option<String> {
-    None
+/// SHA-256 of [`BINDING_TAG`] and each fact, each followed by a 0 byte, as 64
+/// lowercase hex. It stays on the machine: the server never sees it.
+fn binding_of(facts: &[String]) -> String {
+    let mut h = Sha256::new();
+    h.update(BINDING_TAG.as_bytes());
+    h.update([0u8]);
+    for fact in facts {
+        h.update(fact.as_bytes());
+        h.update([0u8]);
+    }
+    hex::encode(h.finalize())
+}
+
+/// The facts the binding hashes, read from the OS and never from the
+/// environment. A fact that cannot be read is empty.
+///
+/// - Linux: `gethostname(3)`, and `/etc/machine-id` (else
+///   `/var/lib/dbus/machine-id`).
+/// - macOS: the root half's facts (`read_mac_hardware`): the
+///   `IOPlatformUUID`, and on a virtual Mac the permanent `en0` address.
+///   Never the host name, which follows the network.
+/// - Windows: the computer name, of the type the setup wizard pre-fills as a
+///   device's name, and the `MachineGuid` (`read_windows_facts`).
+fn machine_facts() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let host = roomler_node_core::machine::hostname().unwrap_or_default();
+        let machine_id = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+            .iter()
+            .find_map(|path| {
+                let id = std::fs::read_to_string(path).ok()?;
+                let id = id.trim();
+                (!id.is_empty()).then(|| id.to_string())
+            })
+            .unwrap_or_default();
+        vec![host, machine_id]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match roomler_node_core::machine::read_mac_hardware() {
+            Ok(hw) => vec![hw.platform_uuid, hw.link_address.unwrap_or_default()],
+            Err(_) => vec![String::new(), String::new()],
+        }
+    }
+    #[cfg(windows)]
+    {
+        let facts = roomler_node_core::machine::read_windows_facts();
+        vec![
+            facts.computer_name.unwrap_or_default(),
+            facts.machine_guid.unwrap_or_default(),
+        ]
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        Vec::new()
+    }
+}
+
+/// AC5's client half: the line an answer earns, by its `keyed_by`, for a
+/// request that carried an `instance_id` (`sent_instance_id`). A server older
+/// than FR-159 never sends `keyed_by`, and one with its switch off answers
+/// `machine_id`: either way the row was keyed the old way, and the client
+/// keeps its id for the next enrollment. A request without an id is answered
+/// as today, and earns nothing.
+pub fn keyed_note(sent_instance_id: bool, keyed_by: Option<&str>) -> Option<String> {
+    if !sent_instance_id {
+        return None;
+    }
+    match keyed_by {
+        None | Some("machine_id") => Some(
+            "The server keyed this client the old way, by its machine_id: it is an older \
+             server, or its instance ids are switched off. This client keeps its own id, and \
+             its next enrollment against a server that reads it claims the row."
+                .to_string(),
+        ),
+        Some(_) => None,
+    }
+}
+
+/// The line a new id earns when the config it replaces held another row's
+/// token: that row stays in the organization's list. It may be stale (the
+/// folder that held the old id was lost), or another machine's (two
+/// machines that shared a row split, and the other one kept it), so the line
+/// names it and leaves the removal to the person.
+///
+/// `before` is the config this enrollment replaces, and `now_row` the
+/// answer's `tunnel_client_id`. The old token's `sub` names its row; it is
+/// read without verifying ([`crate::credential::unverified_subject`]), only
+/// to name it.
+pub fn left_behind(made_new: bool, before: Option<&TunnelConfig>, now_row: &str) -> Option<String> {
+    if !made_new {
+        return None;
+    }
+    let before = before?;
+    let row = crate::credential::unverified_subject(&before.tunnel_client_token)?;
+    if row == now_row {
+        return None;
+    }
+    let name = if before.machine_name.is_empty() {
+        String::new()
+    } else {
+        format!(" \"{}\"", before.machine_name)
+    };
+    Some(format!(
+        "This client enrolled with an id of its own, as tunnel client {now_row}. The tunnel \
+         client this config held before{name} ({row}) stays in the organization's list: remove \
+         it there if no other machine uses it."
+    ))
 }
 
 #[cfg(test)]

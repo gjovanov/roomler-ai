@@ -66,9 +66,9 @@ pub struct Cli {
     // ENROLLED credential on tunnel-only hosts, and renaming it strands
     // every one of them. agents/roomler-cli/src/config.rs
     /// Override config file location. Defaults to the platform config dir
-    /// (`%APPDATA%\roomler\roomler-tunnel\config.toml` on Windows,
+    /// (`%LOCALAPPDATA%\roomler\roomler-tunnel\config\config.toml` on Windows,
     /// `~/.config/roomler-tunnel/config.toml` on Linux, the equivalent on
-    /// macOS via the `directories` crate).
+    /// macOS via the `directories` crate); the client's own id is kept beside it.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
@@ -1421,17 +1421,26 @@ async fn enroll_cmd(
     // a remote `http://` URL is posted to, and saved, as `https://`.
     let server_url = config::enrollment_server_url(&server_url);
     let enroll_url = format!("{server_url}/api/tunnel-client/enroll");
-    let body = serde_json::json!({
-        "enrollment_token": enrollment_token,
-        "machine_name": machine_name,
-        "machine_id": derive_machine_id(&machine_name),
-        // The server's TunnelEnrollRequest requires `os` (OsKind,
-        // snake_case) + `client_version`. `std::env::consts::OS` already
-        // yields the exact wire values ("windows" / "linux" / "macos").
-        // Without these the enroll fails with HTTP 422 "missing field".
-        "os": std::env::consts::OS,
-        "client_version": env!("CARGO_PKG_VERSION"),
-    });
+    // A URL that does not parse ends the command here, before an id is read
+    // or made: an id file is kept only for a request that can be sent.
+    reqwest::Url::parse(&enroll_url).with_context(|| format!("POST {enroll_url}"))?;
+    // FR-159 D6 — the config is written where it is used, once a Windows
+    // config left in the old place has moved; the id is kept beside the
+    // config's own place, which on Windows is the local app-data folder even
+    // while a move that failed leaves the config in the old one.
+    let (cfg_path, id_home) = match cfg_path {
+        Some(path) => (path.clone(), path),
+        None => (
+            config::settled_config_path()?,
+            config::default_config_path()?,
+        ),
+    };
+    let before = config::read_file(&cfg_path);
+    let ids = crate::identity::enroll_ids(&id_home, &machine_name);
+    for note in &ids.notes {
+        say!("{note}")?;
+    }
+    let body = enroll_body(&enrollment_token, &machine_name, &ids);
     let resp = reqwest::Client::new()
         .post(&enroll_url)
         .json(&body)
@@ -1446,8 +1455,23 @@ async fn enroll_cmd(
     #[derive(serde::Deserialize)]
     struct EnrollResponse {
         tunnel_client_token: String,
+        #[serde(default)]
+        tunnel_client_id: Option<String>,
+        /// FR-159 — `instance_id` or `machine_id`; absent from an older
+        /// server, and from the answer to a request without an `instance_id`.
+        #[serde(default)]
+        keyed_by: Option<String>,
     }
     let parsed: EnrollResponse = resp.json().await.context("parsing enrollment response")?;
+    let sent_id = ids.instance_id.is_some();
+    if let Some(line) = crate::identity::keyed_note(sent_id, parsed.keyed_by.as_deref()) {
+        say!("{line}")?;
+    }
+    if let Some(row) = &parsed.tunnel_client_id
+        && let Some(line) = crate::identity::left_behind(ids.made_new, before.as_ref(), row)
+    {
+        say!("{line}")?;
+    }
 
     let cfg = config::TunnelConfig {
         server_url,
@@ -1455,24 +1479,33 @@ async fn enroll_cmd(
         machine_name,
         allow_plaintext_server: false,
     };
-    let path = config::save(&cfg, cfg_path.as_deref()).context("saving tunnel config")?;
+    let path = config::save(&cfg, Some(&cfg_path)).context("saving tunnel config")?;
     say!("Enrolled. Config written to {}", path.display())?;
     Ok(())
 }
 
-/// FR-159 P2's seam: the request's body, today's, whatever ids it is handed.
+/// The body of `POST /api/tunnel-client/enroll`: today's fields, and FR-159's
+/// `instance_id` when the client has one.
 fn enroll_body(
     enrollment_token: &str,
     machine_name: &str,
     ids: &crate::identity::EnrollIds,
 ) -> serde_json::Value {
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "enrollment_token": enrollment_token,
         "machine_name": machine_name,
         "machine_id": ids.machine_id,
+        // The server's TunnelEnrollRequest requires `os` (OsKind,
+        // snake_case) + `client_version`. `std::env::consts::OS` already
+        // yields the exact wire values ("windows" / "linux" / "macos").
+        // Without these the enroll fails with HTTP 422 "missing field".
         "os": std::env::consts::OS,
         "client_version": env!("CARGO_PKG_VERSION"),
-    })
+    });
+    if let Some(instance_id) = &ids.instance_id {
+        body["instance_id"] = serde_json::Value::from(instance_id.as_str());
+    }
+    body
 }
 
 /// FR-159 D2 — the request's `machine_id`, the legacy hash: `machine_name`
