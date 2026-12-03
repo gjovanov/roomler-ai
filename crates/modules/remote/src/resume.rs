@@ -261,8 +261,19 @@ pub async fn claim_as_read(
             max_duration,
             org_session_cap,
         } => (max_duration, org_session_cap),
-        ResumeGate::Deny(why) => {
-            info!(%agent, session = %session_id, %why, "rc session claim: the controller may no longer control the device — refused");
+        ResumeGate::Deny(why, cause) => {
+            match cause {
+                Some(cause) => crate::access::refused(
+                    row.controller_user_id,
+                    agent,
+                    Some(session_id),
+                    cause,
+                    &why,
+                ),
+                None => {
+                    info!(%agent, session = %session_id, %why, "rc session claim: the controller may not control the device — refused")
+                }
+            }
             let end = RowEnd::fenced(seq);
             return refuse(
                 state,

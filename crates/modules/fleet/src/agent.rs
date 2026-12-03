@@ -2116,10 +2116,14 @@ pub async fn update_agent(
         .await?;
     }
 
+    // FR-163 — an owner or allow-list write changes who the device admits:
+    // `org_roles_changed` once the writes below are done.
+    let mut admits_changed = false;
     if let Some(owner) = body.owner_user_id {
         let owner_id = ObjectId::parse_str(&owner)
             .map_err(|_| ApiError::BadRequest("Invalid owner_user_id".to_string()))?;
         state.agents.update_owner(tid, aid, owner_id).await?;
+        admits_changed |= owner_id != current.owner_user_id;
     }
     // Rename outcome for the response: was there a live overlay node, and
     // what label does it carry now? Additive next to `updated` — nothing
@@ -2163,10 +2167,16 @@ pub async fn update_agent(
     }
     if let Some(policy) = body.access_policy {
         state.agents.update_access_policy(tid, aid, &policy).await?;
+        let was = &current.access_policy;
+        admits_changed |= policy.allowed_user_ids != was.allowed_user_ids
+            || policy.allowed_role_ids != was.allowed_role_ids;
     }
     if let Some(routes) = body.routes {
         let normalized = normalize_routes(routes)?;
         state.agents.update_routes(tid, aid, &normalized).await?;
+    }
+    if admits_changed {
+        state.hooks.org_roles_changed(tid).await;
     }
 
     // Hand back the refreshed row so the UI can patch without a refetch —

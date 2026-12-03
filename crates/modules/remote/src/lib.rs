@@ -187,6 +187,10 @@ impl Module for RemoteState {
         // socket: does your hub hold this session?
         sweep::spawn(state.clone());
         dead_rows::wire_session_held(&state);
+        // FR-163 — what another pod asks at a membership or rights change,
+        // and this pod's re-check of its own sessions.
+        access::wire_recheck(&state);
+        access::spawn_recheck(&state);
         // The agent socket is fleet's; this module's arm (the session-stats
         // merge) is dispatched to it by `ClientMsg::namespace()` (P5c).
         // FR-138 — and its lifecycle answers a hello's claims on the sessions
@@ -401,4 +405,17 @@ impl Module for RemoteState {
             },
         ]
     }
+
+    /// FR-163 — the membership hooks: a removal from an org, or a change of
+    /// roles or rights in it, ends the sessions it does not admit
+    /// ([`access::AccessHooks`]).
+    fn hooks(&self) -> roomler_core::Hooks {
+        access::hooks(self)
+    }
 }
+
+/// FR-163 — a person's remote-control access ends with their membership of
+/// the device's org or their right to control it: the admission rule's
+/// owner half, the membership hooks, each pod's re-check and their lines. At
+/// the end of the file so no anchor above moves.
+pub mod access;

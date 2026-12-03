@@ -105,6 +105,9 @@ impl MembershipLifecycle for MembershipHooks {
                 "tunnel clients ended with the org membership"
             );
         }
+        // FR-163 — the person's roles and membership went with the row, so
+        // the org's overlay rules are compiled again, as at a role change.
+        self.org_roles_changed(tenant_id).await;
         // Never `Err`: see the module doc.
         Ok(())
     }

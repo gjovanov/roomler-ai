@@ -53,6 +53,23 @@ async fn resolve(
     if req.expires_at < bson::DateTime::now() {
         return Err(ApiError::BadRequest("This request has expired".to_string()));
     }
+    // FR-163 — a link counts only while its recipient, the device's owner, is
+    // a member of the device's org, read when it is used. Otherwise it is
+    // answered as a link that is not there, and decides nothing.
+    if !state
+        .tenants
+        .is_member(req.tenant_id, req.owner_user_id)
+        .await?
+    {
+        tracing::info!(
+            user = %req.owner_user_id, agent = %req.agent_id, session = %req.session_id.to_hex(),
+            cause = "member_removed", why = "the consent link's recipient is not a member of the device's organization",
+            "rc access refused"
+        );
+        return Err(ApiError::NotFound(
+            "Consent request not found or expired".to_string(),
+        ));
+    }
 
     let id = req
         .id

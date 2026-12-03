@@ -914,7 +914,16 @@ pub async fn resolve_session_authz(
     // and nothing on screen said so. The UI now labels it, and this flag is how
     // an owner opts into being asked (a shared workstation, or field-testing the
     // attended modes without a second account).
-    if agent.owner_user_id == controller_user_id {
+    //
+    // FR-163 — owning the device admits its owner only while the owner is a
+    // member of the device's org. An owner who is not one is answered as any
+    // non-member is.
+    let member = state
+        .tenants
+        .get_member_permissions(agent.tenant_id, controller_user_id)
+        .await;
+    let is_owner = agent.owner_user_id == controller_user_id;
+    if crate::access::owner_admitted(is_owner, &member) {
         // FR-85 P3 — the owner may record their own device.
         return Ok(SessionAuthz::allow_with_input(
             agent.access_policy.owner_consent_mode(),
@@ -928,15 +937,34 @@ pub async fn resolve_session_authz(
         .lock_ask(lock_on_end)
         .capped(org_session_cap));
     }
+    if is_owner
+        && matches!(
+            member,
+            Err(roomler_ai_services::dao::base::DaoError::NotAMember)
+        )
+    {
+        crate::access::refused(
+            controller_user_id,
+            agent_id,
+            None,
+            crate::access::Cause::MemberRemoved,
+            "the device's owner is not a member of its organization",
+        );
+    }
 
     // The effective mode for an allowed non-owner controller (attended default).
-    let mode = agent.access_policy.effective_consent_mode();
+    // FR-163 — a mode that asks the device's owner asks them only while they
+    // are a member of the device's org (`access::consent_mode_for`).
+    let mode = crate::access::consent_mode_for(
+        state,
+        agent.tenant_id,
+        agent_id,
+        agent.owner_user_id,
+        agent.access_policy.effective_consent_mode(),
+    )
+    .await;
 
-    let perms = state
-        .tenants
-        .get_member_permissions(agent.tenant_id, controller_user_id)
-        .await
-        .unwrap_or(0);
+    let perms = member.unwrap_or(0);
     if permissions::has(perms, permissions::ADMINISTRATOR) {
         // Phase 5 break-glass: an ADMINISTRATOR may SKIP consent, but only with a
         // non-empty reason. A blank/absent reason ⇒ the admin gets the device's
@@ -1102,7 +1130,10 @@ pub(crate) enum ResumeGate {
     },
     /// Refused: the device or its org is gone, quarantined or archived, or
     /// the person may no longer control the device.
-    Deny(String),
+    /// FR-163 — the cause, when the refusal is the person's: not a member of
+    /// the device's org, or a member without the right
+    /// ([`crate::access::Cause`]).
+    Deny(String, Option<crate::access::Cause>),
     /// A read failed, so the gate decided nothing. The caller refuses the
     /// resume as `agent_disconnect` and writes nothing: the viewer's redial
     /// then runs the whole gate, consent included.
@@ -1121,9 +1152,20 @@ fn gate_read<T>(
     match read {
         Ok(v) => Ok(v),
         Err(DaoError::NotFound | DaoError::NotAMember) => {
-            Err(ResumeGate::Deny(missing.to_string()))
+            Err(ResumeGate::Deny(missing.to_string(), None))
         }
         Err(e) => Err(ResumeGate::Unknown(format!("{what}: {e}"))),
+    }
+}
+
+impl ResumeGate {
+    /// FR-163 — the same answer, a refusal naming `cause`. Any other answer
+    /// is left as it is.
+    fn because(self, cause: crate::access::Cause) -> Self {
+        match self {
+            ResumeGate::Deny(why, _) => ResumeGate::Deny(why, Some(cause)),
+            other => other,
+        }
     }
 }
 
@@ -1131,23 +1173,36 @@ fn gate_read<T>(
 /// session `controller_user_id` already had on `agent_id`, a device of
 /// `tenant_id` (spec §4.4, "The claim"; the rejoin, §4.5): the device live
 /// in its org and not quarantined, the org there and not archived, and the
-/// person its owner, an ADMINISTRATOR, or a member still holding
-/// `REMOTE_CONTROL` and on the device's allowlist. The same decisions as
-/// [`resolve_session_authz`] makes for a request, in the same order. Consent
-/// is the one check not re-run: the session is the one the device decided
-/// on.
+/// person a member of the device's org who owns the device, is an
+/// ADMINISTRATOR, or holds `REMOTE_CONTROL` and is on the device's
+/// allowlist (FR-163: owning it counts only for a member). The same decisions
+/// as [`resolve_session_authz`] makes for a request. Consent is the one check
+/// not re-run: the session is the one the device decided on.
 pub(crate) async fn resume_gate(
     state: &RemoteState,
     controller_user_id: ObjectId,
     tenant_id: ObjectId,
     agent_id: ObjectId,
 ) -> ResumeGate {
-    use roomler_ai_db::models::role::permissions;
-    use roomler_ai_remote_control::models::AgentStatus;
-
     state
         .resume_gate_runs
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    access_decision(state, controller_user_id, tenant_id, agent_id).await
+}
+
+/// FR-163 — [`resume_gate`]'s decision, which each pod's access re-check and
+/// the membership hooks also run (`crate::access`), uncounted. A refusal that
+/// is the person's names its cause.
+pub(crate) async fn access_decision(
+    state: &RemoteState,
+    controller_user_id: ObjectId,
+    tenant_id: ObjectId,
+    agent_id: ObjectId,
+) -> ResumeGate {
+    use crate::access::Cause;
+    use roomler_ai_db::models::role::permissions;
+    use roomler_ai_remote_control::models::AgentStatus;
+
     let agent = match gate_read(
         state
             .fleet
@@ -1161,7 +1216,7 @@ pub(crate) async fn resume_gate(
         Err(gate) => return gate,
     };
     if agent.status == AgentStatus::Quarantined {
-        return ResumeGate::Deny("the device is quarantined".to_string());
+        return ResumeGate::Deny("the device is quarantined".to_string(), None);
     }
     let tenant = match gate_read(
         state.tenants.base.find_by_id(agent.tenant_id).await,
@@ -1172,7 +1227,7 @@ pub(crate) async fn resume_gate(
         Err(gate) => return gate,
     };
     if tenant.is_archived {
-        return ResumeGate::Deny("the organization is archived".to_string());
+        return ResumeGate::Deny("the organization is archived".to_string(), None);
     }
     let allow = ResumeGate::Allow {
         max_duration: tenant
@@ -1186,25 +1241,30 @@ pub(crate) async fn resume_gate(
             None
         },
     };
-    if agent.owner_user_id == controller_user_id {
+    // FR-163 — owning the device counts only for a member of its org.
+    let member = state
+        .tenants
+        .get_member_permissions(agent.tenant_id, controller_user_id)
+        .await;
+    if crate::access::owner_admitted(agent.owner_user_id == controller_user_id, &member) {
         return allow;
     }
     let perms = match gate_read(
-        state
-            .tenants
-            .get_member_permissions(agent.tenant_id, controller_user_id)
-            .await,
+        member,
         "no longer a member of the device's organization",
         "the membership could not be read",
     ) {
         Ok(p) => p,
-        Err(gate) => return gate,
+        Err(gate) => return gate.because(Cause::MemberRemoved),
     };
     if permissions::has(perms, permissions::ADMINISTRATOR) {
         return allow;
     }
     if !permissions::has(perms, permissions::REMOTE_CONTROL) {
-        return ResumeGate::Deny("no longer allowed to control others' devices".to_string());
+        return ResumeGate::Deny(
+            "not allowed to control others' devices".to_string(),
+            Some(Cause::RightRemoved),
+        );
     }
     let policy = &agent.access_policy;
     if (policy.allowed_user_ids.is_empty() && policy.allowed_role_ids.is_empty())
@@ -1221,8 +1281,11 @@ pub(crate) async fn resume_gate(
         "the member's roles could not be read",
     ) {
         Ok(roles) if policy.allowed_role_ids.iter().any(|r| roles.contains(r)) => allow,
-        Ok(_) => ResumeGate::Deny("no longer on the device's control allowlist".to_string()),
-        Err(gate) => gate,
+        Ok(_) => ResumeGate::Deny(
+            "not on the device's control allowlist".to_string(),
+            Some(Cause::RightRemoved),
+        ),
+        Err(gate) => gate.because(Cause::MemberRemoved),
     }
 }
 
@@ -1242,9 +1305,22 @@ mod tests {
         for missing in [DaoError::NotFound, DaoError::NotAMember] {
             assert_eq!(
                 gate_read::<u8>(Err(missing), "gone", "read"),
-                Err(ResumeGate::Deny("gone".to_string()))
+                Err(ResumeGate::Deny("gone".to_string(), None))
             );
         }
+        // FR-163 — a refusal that is the person's names its cause; an answer
+        // that decided nothing stays one.
+        assert_eq!(
+            ResumeGate::Deny("gone".to_string(), None).because(crate::access::Cause::MemberRemoved),
+            ResumeGate::Deny(
+                "gone".to_string(),
+                Some(crate::access::Cause::MemberRemoved)
+            )
+        );
+        assert_eq!(
+            ResumeGate::Unknown("read".to_string()).because(crate::access::Cause::RightRemoved),
+            ResumeGate::Unknown("read".to_string())
+        );
         for failed in [
             DaoError::Validation("x".into()),
             DaoError::Forbidden("x".into()),

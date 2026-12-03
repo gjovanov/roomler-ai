@@ -61,7 +61,7 @@ fn hangup(sid: ObjectId) -> Value {
 }
 
 /// The first `rc:terminate` naming `sid` on `ws` within `within`, or `None`.
-async fn terminate_for(ws: &mut Ws, sid: ObjectId, within: Duration) -> Option<Value> {
+pub(crate) async fn terminate_for(ws: &mut Ws, sid: ObjectId, within: Duration) -> Option<Value> {
     let deadline = tokio::time::Instant::now() + within;
     let hex = sid.to_hex();
     loop {
@@ -92,7 +92,7 @@ async fn device_ice(agent: &mut Ws, sid: ObjectId) {
 
 /// Until `app` reads the device's presence record as another pod's: the
 /// record a request on `app` is relayed by.
-async fn seen_from(app: &TestApp, agent_id: ObjectId) {
+pub(crate) async fn seen_from(app: &TestApp, agent_id: ObjectId) {
     let redis = app
         .state
         .redis_pubsub
