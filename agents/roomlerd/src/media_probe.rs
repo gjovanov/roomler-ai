@@ -576,6 +576,13 @@ pub struct Facts {
     pub rwnd_start: Option<u32>,
     pub acks: Option<u64>,
     pub ack_gap_max: Option<Duration>,
+    /// The least round trip the yield rule held at the step before the one
+    /// that read `control_wait_max` (4b-7): that stand is at most
+    /// `YIELD_AFTER`, this least and one step's gap. At a yield whose
+    /// declared stand is the longest, it is the least of the step before
+    /// the declaring one. `None` where no SACK had set a least by then. The
+    /// real-time cells' bar on the stand reads it; it is not on the line.
+    pub control_wait_least: Option<Duration>,
 }
 
 /// The stop: the train's end, as the exit found it before its lowering.
@@ -900,6 +907,7 @@ impl ProbeState {
         inner.facts.rwnd_start = tally.rwnd_start;
         inner.facts.acks = tally.acks();
         inner.facts.ack_gap_max = tally.ack_gap_max;
+        inner.facts.control_wait_least = tally.wait_least;
     }
 
     /// The stop, at the exit's start and before its lowering: its instant and
@@ -1645,6 +1653,14 @@ struct Tally {
     /// C3's rule on control's buffered amount; `None` with no control
     /// channel.
     waits: Option<Waits>,
+    /// The least as the step before this one left it: the least the rule
+    /// held there (4b-7).
+    least_before: Option<Duration>,
+    /// The least the rule held at the step before the read that saw
+    /// control's longest stand: each step takes a lower delay before the
+    /// rule judges with it, so a stand that the step lowering the least
+    /// declares is bounded by the least before (`Facts::control_wait_least`).
+    wait_least: Option<Duration>,
 }
 
 impl Tally {
@@ -1667,6 +1683,8 @@ impl Tally {
             acks_moved: None,
             ack_gap_max: None,
             waits: control.then(Waits::default),
+            least_before: None,
+            wait_least: None,
         }
     }
 
@@ -1680,6 +1698,7 @@ impl Tally {
         own: &Delivery,
         gauges: &Gauges,
     ) {
+        self.least_before = self.least;
         self.clock_first.get_or_insert(clock.acked_bytes);
         self.clock_last = clock.acked_bytes;
         self.own_last = own.acked_bytes;
@@ -1757,12 +1776,19 @@ impl Tally {
     }
 
     /// Control's read at `at`: its buffered amount, or the bound it did not
-    /// answer within. Whether a message is stuck.
+    /// answer within. Whether a message is stuck. A read that saw a longer
+    /// stand keeps the least of the step before it.
     fn control(&mut self, at: Duration, read: Result<usize, Duration>) -> bool {
-        let least = self.least;
-        self.waits
-            .as_mut()
-            .is_some_and(|waits| waits.read(at, read, least))
+        let (least, before) = (self.least, self.least_before);
+        let Some(waits) = self.waits.as_mut() else {
+            return false;
+        };
+        let most = waits.most;
+        let stuck = waits.read(at, read, least);
+        if waits.most != most {
+            self.wait_least = before;
+        }
+        stuck
     }
 
     /// The bytes the association acknowledged from the first step to the
@@ -6601,6 +6627,51 @@ mod tests {
             assert_eq!(none.control_wait_max(), None);
         }
 
+        /// 4b-7: the least that bounds control's longest stand. A step takes
+        /// a lower delay before the rule judges with it, so the step whose
+        /// SACK lowers the least can declare a stand that the step before,
+        /// under the least it held, did not: that stand is at most
+        /// `YIELD_AFTER`, the least of the step before and one step's gap, and
+        /// the tally keeps that least for the read that saw the longest
+        /// stand. A message stands from 0 ms; a SACK at 50 ms sets the least
+        /// at 120 ms, and one at 200 ms lowers it to 80 ms, and that step
+        /// declares the stand of 200 ms, past 180 ms: the least kept is
+        /// 120 ms. A shorter stand after it keeps it.
+        #[test]
+        fn the_longest_stand_keeps_the_least_of_the_step_before_it() {
+            let own = |acked| Delivery {
+                acked_bytes: acked,
+                ..Delivery::default()
+            };
+            let sampled = |delay| Gauges {
+                ack_delay_min: Some(delay),
+                ..Gauges::default()
+            };
+            let none = Gauges::default();
+            let step = |tally: &mut Tally, t, acked, gauges: &Gauges, amount| {
+                tally.step(ms(t), Acks::default(), &own(acked), &own(acked), gauges);
+                tally.control(ms(t), Ok(amount))
+            };
+            let mut tally = Tally::new(MSG, true, Acks::default(), &none);
+            assert!(!step(&mut tally, 0, 0, &none, 64));
+            assert!(!step(&mut tally, 50, 2 * MSG, &sampled(ms(120)), 64));
+            assert!(!step(&mut tally, 150, 2 * MSG, &none, 64));
+            assert_eq!(tally.wait_least, Some(ms(120)));
+            assert!(step(&mut tally, 200, 4 * MSG, &sampled(ms(80)), 64));
+            assert_eq!(tally.least, Some(ms(80)), "the declaring step lowered it");
+            assert_eq!(tally.control_wait_max(), Some(ms(200)));
+            assert_eq!(tally.wait_least, Some(ms(120)), "the step before's");
+            assert!(ms(200) > YIELD_AFTER + ms(80), "past the run's least");
+            let gap = tally.step_gap_max.expect("a gap");
+            assert!(ms(200) <= YIELD_AFTER + ms(120) + gap);
+            // Emptied, then a shorter stand: the longest stand's least stays.
+            assert!(!step(&mut tally, 210, 4 * MSG, &none, 0));
+            assert!(!step(&mut tally, 220, 4 * MSG, &none, 64));
+            assert!(!step(&mut tally, 300, 4 * MSG, &none, 64));
+            assert_eq!(tally.control_wait_max(), Some(ms(200)));
+            assert_eq!(tally.wait_least, Some(ms(120)), "the longest stand's");
+        }
+
         /// D31, R13: the selected pair, read at the train's start and at its
         /// stop. A new pair at the stop ends `path_changed`, and the reading
         /// is kept: the line prints the machine's stop and its numbers beside
@@ -7386,7 +7457,10 @@ mod tests {
         /// Timed from the cell's write, the stop comes within `YIELD_AFTER`,
         /// the least round trip and two gaps: one until a step first reads the
         /// message, one more until a step reads its stand past the bound. The
-        /// stand as the train read it, `control_wait_max`, takes one gap.
+        /// stand as the train read it, `control_wait_max`, takes one gap over
+        /// `YIELD_AFTER` and the least the rule held at the step before the
+        /// one that declared it (`Facts::control_wait_least`): here the run's
+        /// least, as the stall holds every SACK from the write to the stop.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
         async fn a_control_message_waiting_past_the_bound_yields() {
@@ -7425,8 +7499,11 @@ mod tests {
             let reading = state.reading().expect("a reading");
             let least = reading.min_rtt.expect("a least round trip");
             let step_gap_max = facts.step_gap_max.expect("a gap between steps");
-            // The stand, as the steps read it: the bound and one step's gap.
-            let bar = YIELD_AFTER + least + step_gap_max;
+            // The stand, as the steps read it: the bound the rule held at the
+            // step before the one that declared it, and one step's gap.
+            let before = facts.control_wait_least.expect("a least before the stand");
+            let bound = YIELD_AFTER + before;
+            let bar = bound + step_gap_max;
             // From the cell's own write: a gap more, until a step first reads
             // the message.
             let stop_bar = YIELD_AFTER + least + 2 * step_gap_max;
@@ -7434,9 +7511,10 @@ mod tests {
             let stood = facts.control_wait_max;
             println!(
                 "a_control_message_waiting_past_the_bound_yields: end {}, stop {}, floor_only {}; \
-                 least {least:?}, step_gap_max {step_gap_max:?}, bar {stop_bar:?} on the stop \
-                 and {bar:?} on the stand; from the write to the stop {took:?}; \
-                 control_wait_max {stood:?}",
+                 least {least:?}, the step before the stand's {before:?}, step_gap_max \
+                 {step_gap_max:?}; bar {stop_bar:?} on the stop; bound {bound:?} and bar \
+                 {bar:?} on the stand; from the write to the stop {took:?}; control_wait_max \
+                 {stood:?}",
                 end.as_str(),
                 reading.stop.as_str(),
                 reading.floor_only,
@@ -7459,14 +7537,20 @@ mod tests {
         /// first-round stall at 50 Mbit/s and 80 ms, behind the viewer's 64
         /// KiB window, path I, which held a cap on trial of three messages
         /// for about 900 ms, and the control stream's chunks wait behind it
-        /// in the one ordered FIFO (C3). A control message every 20 ms from
-        /// the train's first write: a cap engaged on trial (`trials` engaged
-        /// above 0), as a run with none never reached D68's state, and the
-        /// longest control's amount stood, `control_wait_max`, is at most
-        /// `YIELD_AFTER`, the least round trip and the same run's
-        /// `step_gap_max`. The stall stays in the first round: placed later,
-        /// no trial engaged before the yield ended the train, about 190 ms
-        /// after its first write (docs/rate-control.md).
+        /// in the one ordered FIFO (C3). The stall's SACKs set the least, and
+        /// the next round's first sample, at the path's own round trip,
+        /// engages a cap on trial. A control message every 20 ms from the
+        /// step that engaged it, so that each waits under the cap on trial or
+        /// after it: a cap engaged on trial (`trials` engaged above 0), as a
+        /// run with none never reached D68's state, and the longest control's
+        /// amount stood, `control_wait_max`, is at most `YIELD_AFTER`, the
+        /// least the rule held at the step before the one that read it
+        /// (`Facts::control_wait_least`) and the same run's `step_gap_max`.
+        /// Written from the train's first write, control's first message
+        /// mostly met the yield before that sample: it stood from the first
+        /// write past `YIELD_AFTER` and the least the stall set, about 225 ms,
+        /// and the next round's SACK mostly came later, about 235 ms in
+        /// (docs/rate-control.md).
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
         async fn a_cap_on_trial_never_holds_control_past_the_bound() {
@@ -7490,7 +7574,17 @@ mod tests {
                 },
             )
             .await;
-            live.first_write().await;
+            let first = live.first_write().await;
+            live.until("a cap on trial, or the exit", || {
+                live.state.outcome().is_some()
+                    || live
+                        .state
+                        .facts()
+                        .trials
+                        .is_some_and(|trials| trials.engaged > 0)
+            })
+            .await;
+            let from = first.elapsed();
             let writer = {
                 let (control, state) = (Arc::clone(&live.control), Arc::clone(&live.state));
                 tokio::spawn(async move {
@@ -7511,22 +7605,28 @@ mod tests {
             let (end, state, _) = live.end().await;
             let facts = state.facts();
             let reading = state.reading().expect("a reading");
-            let least = reading.min_rtt.expect("a least round trip");
             let step_gap_max = facts.step_gap_max.expect("a gap between steps");
-            let bar = YIELD_AFTER + least + step_gap_max;
+            // The longest stand, as the steps read it: the bound the rule held
+            // at the step before the one that read it, and one step's gap.
+            let before = facts.control_wait_least;
+            let bound = before.map(|before| YIELD_AFTER + before);
+            let bar = bound.map(|bound| bound + step_gap_max);
             let stood = facts.control_wait_max;
             println!(
                 "a_cap_on_trial_never_holds_control_past_the_bound: end {}, stop {}, trials {:?}; \
-                 {messages} control messages; least {least:?}, step_gap_max {step_gap_max:?}, bar \
-                 {bar:?}; control_wait_max {stood:?}",
+                 {messages} control messages from {from:?} after the first write; least {:?}, \
+                 the step before the longest stand's {before:?}, step_gap_max {step_gap_max:?}; \
+                 bound {bound:?} and bar {bar:?}; control_wait_max {stood:?}",
                 end.as_str(),
                 reading.stop.as_str(),
                 facts.trials,
+                reading.min_rtt,
             );
             let line = one(&TrainLine::of(ctx(), &state).expect("an outcome"));
             println!("{}", line.trim_end());
             let engaged = facts.trials.map_or(0, |trials| trials.engaged);
             assert!(engaged > 0, "no cap engaged on trial: {:?}", facts.trials);
+            let bar = bar.expect("a least at the step before the longest stand");
             assert!(
                 stood.is_some_and(|stood| stood <= bar),
                 "{stood:?} past {bar:?}"

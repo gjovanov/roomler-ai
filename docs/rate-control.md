@@ -3227,7 +3227,7 @@ child of the session's `session_end`, and hands the pump a guard that cancels it
 session's stop, close or drop ends the task, and so does a pump that returns, is aborted or
 panics. Every wait races the token first, and so does every wait of the span. 4b-8 threads
 `session_end` into the leader pump, in the `Entry` the FFmpeg wrapper hands it
-(`media_probe.rs:2263`: 4b-7 defines it, and no caller builds one yet).
+(`media_probe.rs:2289`: 4b-7 defines it, and no caller builds one yet).
 
 | End | When | Bound |
 |---|---|---|
@@ -3503,7 +3503,7 @@ cargo test -p roomlerd --lib -- --include-ignored --nocapture --test-threads=1 a
 
 FR-148 P0, step 4b-4's second part (#3953): C11's line, as the rulings amend it (`reset` takes
 `lowered`, and `cwnd_at_handoff` sits beside `losses_after_stop`), at INFO:
-`path train (FR-148 P0, 4b)` (`TRAIN_LINE`, `agents/roomlerd/src/media_probe.rs:1840`). **Under
+`path train (FR-148 P0, 4b)` (`TRAIN_LINE`, `agents/roomlerd/src/media_probe.rs:1866`). **Under
 `open` an FFmpeg data-channel session writes one `path train` line at each entry, ran or
 skipped**: at its open, then at each re-dispatch or spill after it (a VP9-444 data-channel
 session writes one, at its open). **Only skip lines so far**: since 4b-7 the two data-channel
@@ -3515,15 +3515,15 @@ counts in a session", below).
 
 The line is a value before it is a line. `TrainLine` (`media_probe.rs:1943`) holds the
 session's context and the line's form, ran or skipped. The context, `LineContext`
-(`media_probe.rs:1874`), is the caller's: the wrappers' skip helper (4b-7) and 4b-8's leader
-fill it with the session's id, the pump, the entry (`EntryKind`, `media_probe.rs:1849`: `open`,
+(`media_probe.rs:1900`), is the caller's: the wrappers' skip helper (4b-7) and 4b-8's leader
+fill it with the session's id, the pump, the entry (`EntryKind`, `media_probe.rs:1875`: `open`,
 `spilled` or `redispatch`), the carrier, and the two switches the caller read, the in-flight
-budget's and the deadline lane's. `TrainLine::of` (`media_probe.rs:2033`) builds the line from
+budget's and the deadline lane's. `TrainLine::of` (`media_probe.rs:2059`) builds the line from
 the task's state once `run` has returned: one read of the bytes written, and the rest under the
 state's lock. A state with no outcome gives no line, since that is a caller's error. An end
 before the train's first write gives that end's skip line, and any other end a ran line.
-`TrainLine::skipped` (`media_probe.rs:2020`) builds a skip line for the wrappers and the leader.
-`emit_train` (`media_probe.rs:2092`) writes either, and it is the one place where the names and
+`TrainLine::skipped` (`media_probe.rs:2046`) builds a skip line for the wrappers and the leader.
+`emit_train` (`media_probe.rs:2118`) writes either, and it is the one place where the names and
 their order live.
 
 **The ran line**, in this order. A duration is in whole milliseconds, rounded down.
@@ -3901,7 +3901,12 @@ round trip is the machine's, mirrored by its own sample rule on the adapter's in
 (`Tally::step`, `:1675`), and a debug assertion holds it equal to the stop's reading. The read
 races the token and its bound, `YIELD_AFTER` and the least round trip (C8's bound for `yield`):
 a read past it is a message stuck that long at least. `control_wait_max_ms` is the longest
-stand a step read.
+stand a step read. A step takes a lower delay before the rule judges with it, so the step whose
+SACK lowers the least can declare a stand that the step before, under the least it held, did
+not: a declared stand is at most 100 ms, the least as the step before left it, and one step's
+gap. The tally keeps that least for the read that saw the longest stand
+(`Facts::control_wait_least`, `:585`, 4b-7), and the real-time cells' bars read it. The line
+does not carry it.
 
 **How control reaches the task.** `Link::control` (`agents/roomlerd/src/media_probe.rs:329`)
 gives the task the channel as a `Weak`, upgraded for one read at a time (R11), and
@@ -3994,6 +3999,7 @@ cell failed first, against a build with a deliberate fault for it, before it pas
 |---|---|
 | `…::own_counts_equal_the_associations_when_only_the_train_writes` (`media_probe.rs:6376`) | on a model association the cell drives, with five patterns of acknowledgement (all, two, one or none a step, and a loss): the adapter hands the machine the association's own readings step for step, and two machines, one fed each, step alike and stop |
 | `…::the_yield_rule_reads_a_stuck_message_not_a_busy_stream` (`media_probe.rs:6440`) | a message stuck from 10 ms, with two written behind it, yields at the first read past 100 ms and the least round trip (191 ms at 80 ms); a stream that falls once a round trip never yields in 10 s; one that empties starts over; with no least round trip nothing yields; a read that never answers is stuck, its bound the stand; with no control channel there is no wait |
+| `…::the_longest_stand_keeps_the_least_of_the_step_before_it` (`media_probe.rs:6641`) | on the tally alone (4b-7): a message stands from 0 ms, a SACK at 50 ms sets the least at 120 ms, and one at 200 ms lowers it to 80 ms at the step that declares the stand of 200 ms, past 100 ms and 80 ms and within 100 ms, 120 ms and the step's gap: the least kept is 120 ms, and a shorter stand after the message empties keeps it |
 | `…::a_new_pair_at_the_end_is_path_changed` (`media_probe.rs:6498`) | on stand-in pair reads: a new pair at the stop ends `path_changed`, with the reading on the line; the same pair, no pair at the start and no pair at the stop end on the stop's own end; two reads each |
 | `…::each_count_read_ends_at_its_bound` (`media_probe.rs:6533`) | `rc-probe`'s read that never answers ends `send_timeout` at 2.5 s; control's yields, `control_wait_max` at its bound; a pair read that never answers holds the snapshot, or the exit, 100 ms and is no change |
 | `…::a_cancel_at_any_count_read_returns_within_a_tick` (`media_probe.rs:6592`) | the session's end at each of the four reads: `session_end` within a tick and 10 ms |
@@ -4004,37 +4010,54 @@ cell failed first, against a build with a deliberate fault for it, before it pas
 | `…::the_side_that_starts_at_0_reads_the_peers_window_after_a_sack` (`media_probe.rs:7241`) | on `shaped_link`, 8 Mbit/s at 80 ms, path C, the side that holds the peer's window at 0 until its first SACK, handed over once one came: the snapshot's window reads 0 and `rwnd_start=none`; `rwnd_min` is above 0, the viewer's window less what was in flight (`rwnd_min=1047376` in a run), and `acks` above 0 |
 | `…::a_control_message_waiting_past_the_bound_yields`, `…::a_cap_on_trial_never_holds_control_past_the_bound`, `…::a_train_on_a_deep_lossless_queue_stops_within_its_budget` (`media_probe.rs:7280`, `:7360`, `:7436`) | ignored, measurements (D44), below |
 
-**Measured (D44).** One run of each, alone, with `--test-threads=1`, on a Windows box:
+**Measured (D44).** Each run alone, with `--test-threads=1`, on a Windows box: one run of the
+deep-queue cell, and on 4b-7's code five runs of the yield cell and 21 of the cap cell:
 
 | Cell | Link | Bar | Read |
 |---|---|---|---|
-| `a_control_message_waiting_past_the_bound_yields` | 8 Mbit/s, 80 ms, path I; the viewer's acknowledgements held from 300 ms after the first write, and a 64-byte control message written then | `end=yield`, `stop=ready`, `floor_only`; timed from the write, the stop within 100 ms, the least round trip and two of the same run's `step_gap_max`, and `control_wait_max` within 100 ms, the least round trip and one | `yield`, `ready`, a floor; least 84.3 ms and `step_gap_max` 3.9 ms, so bars of 192.2 ms on the stop and 188.2 ms on the stand; the stop 188.5 ms after the write, and `control_wait_max` 185.4 ms. Held |
-| `a_cap_on_trial_never_holds_control_past_the_bound` | D68's case: 50 Mbit/s, 80 ms, the viewer's 64 KiB window, path I; the first round stalled 40 ms from the first send; a 64-byte control message every 20 ms | a cap engaged on trial, and `control_wait_max_ms` at most 100 ms, the least round trip and the same run's `step_gap_max` | `yield`, `ready`, a floor, 229 ms in, with no trial engaged; least 124.0 ms and `step_gap_max` 3.1 ms, so a bar of 227.1 ms; `control_wait_max` 225.0 ms, within it. Missed: D68's state was not reached |
+| `a_control_message_waiting_past_the_bound_yields` | 8 Mbit/s, 80 ms, path I; the viewer's acknowledgements held from 300 ms after the first write, and a 64-byte control message written then | `end=yield`, `stop=ready`, `floor_only`; timed from the write, the stop within 100 ms, the least round trip and two of the same run's `step_gap_max`, and `control_wait_max` within 100 ms, the least the rule held at the step before the one that declared it (`control_wait_least`) and one | each run `yield`, `ready`, a floor. The stall holds every SACK from the write to the stop, so the least before the stand is the run's: 83.0 to 84.3 ms, with `step_gap_max` 3.5 to 4.0 ms. The stop 185.2 to 188.0 ms after the write, against bars of 190.0 to 191.8 ms, and `control_wait_max` 183.1 to 185.3 ms, against bars of 186.5 to 188.0 ms, the closest 2.4 ms under. Held, five of five |
+| `a_cap_on_trial_never_holds_control_past_the_bound` | D68's case: 50 Mbit/s, 80 ms, the viewer's 64 KiB window, path I; the first round stalled 40 ms from the first send; a 64-byte control message every 20 ms from the step that engaged a cap on trial (4b-7) | a cap engaged on trial, and `control_wait_max_ms` at most 100 ms, the least the rule held at the step before the read that saw it (`control_wait_least`) and the same run's `step_gap_max` | a cap engaged on trial in each run, and control was written from 209.9 to 241.5 ms after the first write. Each ended `stopped`, `budget`, a floor: 13 on the 512 KiB budget, 1.45 to 1.65 s in, and 8 on the write budget, 34,800 to 36,000 bytes in 0.90 to 1.02 s. The least before the longest stand 81.6 to 83.3 ms and `step_gap_max` 3.5 to 4.6 ms, so bars of 185.3 to 187.3 ms; `control_wait_max` 159.5 to 167.0 ms, the closest 19.9 ms under. Held, 21 of 21 |
 | `a_train_on_a_deep_lossless_queue_stops_within_its_budget` | 0.4, 2 and 8 Mbit/s, 60 ms, a queue of 60 s, path I | no `loss` stop; the stop within D38's 512 KiB and 2.5 s; and the first frame, 64 KiB in four 16 KiB messages written at the release on a stream of its own, read within 2.5 s of the first write and one drain (ruling 21) | `plateau`, `delay` and `delay`, with no retransmission; 26,400, 117,600 and 454,800 bytes in 0.69, 0.85 and 1.14 s; the frame read 1.40, 0.32 and 0.13 s after the stop, against bounds of 3.26, 2.06 and 1.58 s after it. Held |
 
 **The misses.** The yield is read at the steps, so it comes at the first step past its bound,
-and the bound the rule keeps is 100 ms, the least round trip and one step's gap: a host whose
-steps run late yields late by as much. 4b-5's cap cell missed a bar with a 1 ms tick for that,
-and 4b-5b's bars take the run's own `step_gap_max`. The yield cell times the wait from its own
-write, and the first step to see the message can read it up to a step's gap after the write, so
-the stop may trail the write by the bound and two steps' gaps: one until a step first reads the
-message, one more until a step reads its stand past the bound. Its bar on the stop takes both,
-and its bar on the stand, `control_wait_max` as the steps read it, one. Against one gap on the
-stop, the run above missed by 0.2 ms; it holds both bars. D68's cell reached no cap on
-trial in the run above. Placed later, so that a cap would engage on trial before it, the stall
-reached none either: 100, 300 and 600 ms after the first write, one run each, the train yielded
-187 to 188 ms in, at `rounds` 0 or 1, with no trial engaged and no lead claimed
-(`trials=(0,0,0,0,0,0,0)`), its stand within each bar (184.5, 182.9 and 184.0 ms against 187.6,
-186.5 and 188.4 ms). The yield does not wait for the stall: control's first message, written at
-the first write, waits behind the probe's queue under the viewer's 64 KiB window and passes
-100 ms and the least round trip about 185 ms in, and a stall placed later comes after it. Only
-the first-round stall, which holds the first acknowledgements, led the machine to claim a lead
-and put a cap on trial before the yield, and it did so in one run of three: 205 ms in,
-`trials=(1,0,0,1,0,1,0)`, and `control_wait_max` 197.3 ms against a bar of 185.6 ms (least
-81.6 ms, `step_gap_max` 4.0 ms), past it by 11.7 ms. The other two read no trial: the run above,
-and 4b-5's (231 ms in, `control_wait_max` 226.5 ms). So the cell keeps the first-round stall and
-fails a run in which no trial engaged, which never reached D68's state. D68's 900 ms under a cap
-on trial is still unmeasured here. A measurement that misses its bar is reported, not tuned.
+and the bound the rule keeps is 100 ms, the least the step before held and one step's gap: a
+host whose steps run late yields late by as much. 4b-5's cap cell missed a bar with a 1 ms tick
+for that, and 4b-5b's bars take the run's own `step_gap_max`. The yield cell times the wait
+from its own write, and the first step to see the message can read it up to a step's gap after
+the write, so the stop may trail the write by the bound and two steps' gaps: one until a step
+first reads the message, one more until a step reads its stand past the bound. Its bar on the
+stop takes both, and its bar on the stand, `control_wait_max` as the steps read it, one.
+Against one gap on the stop, 4b-6's run missed by 0.2 ms; it held both bars, and so did
+4b-7's five.
+
+Up to 4b-6, D68's cell wrote control from the train's first write, and its bar took the run's
+last least. Placed later, the stall reached no cap on trial: 100, 300 and 600 ms after the first
+write, one run each, the train yielded 187 to 188 ms in, at `rounds` 0 or 1, with no trial
+engaged and no lead claimed (`trials=(0,0,0,0,0,0,0)`), its stand within each bar (184.5, 182.9
+and 184.0 ms against 187.6, 186.5 and 188.4 ms): control's first message, written at the first
+write, waits behind the probe's queue under the viewer's 64 KiB window and passes 100 ms and the
+least round trip about 185 ms in, before a later stall. The first-round stall engaged a cap on
+trial in one run of three: 205 ms in, `trials=(1,0,0,1,0,1,0)`, and `control_wait_max` 197.3 ms
+against a bar of 185.6 ms (least 81.6 ms, `step_gap_max` 4.0 ms), past it by 11.7 ms. The other
+two, and 4b-5's run, yielded 229 to 231 ms in with no trial engaged, and so did five more on
+4b-7's code with a trace of each step, 226 to 232 ms in. The trace shows why. The stall's SACKs
+set the least at 122 to 126 ms, so control's first message passes 100 ms and that least 222 to
+226 ms in, while the next round's SACK, the sample that lowers the least to the path's own round
+trip and engages a cap on trial, mostly comes after it: in the 21 runs below, the step that
+engaged a trial came 234.9 to 241.5 ms in, and in two of them 209.9 ms in. Where that sample
+comes first, its step lowers the least to about 82 ms and, judging with it, declares a stand that
+the step before, under the stall's least, did not: 4b-6's 197.3 ms. Such a stand is bounded by
+the least the step before held, and since 4b-7 both cells' bars read it (`control_wait_least`).
+
+The cap cell now writes control from the step that engaged a cap on trial, so that each message
+waits under the cap or after it, and in 21 runs of 21 a cap engaged and the stand held its bar.
+Thirteen ran to the 512 KiB budget, the trial lifted and its lead refuted. Eight stopped on the
+write budget, the case `write_budget` names (`agents/roomlerd/src/media_train.rs:1086`): the
+stall reads as a slow link's pair, and the trial's three messages spend the budget its estimate
+sizes, at about 340 kbit/s, 0.90 to 1.02 s in. In four of them the trial was still on at the
+stop, 0.72 to 0.78 s after it engaged: D68's state, near its 900 ms. Under the cap in those
+eight, control's longest stand was 159.5 to 164.0 ms, against bars of 185.3 to 186.4 ms. A
+measurement that misses its bar is reported, not tuned.
 
 The ran line the yield cell's run logged, with 4b-5b's fields filled:
 
@@ -4199,11 +4222,11 @@ before: all it adds is the switch's read.
 **The two words.** `off` creates no channel, no task and no line. `open` writes a skip line at each
 entry point where a session runs no train, and from 4b-8 also runs the train beside the open of a
 session that leads its FFmpeg pipeline (`media_probe::Mode`,
-`agents/roomlerd/src/media_probe.rs:2216`). `mode_of` (`:2251`) reads `open` as written and
+`agents/roomlerd/src/media_probe.rs:2242`). `mode_of` (`:2277`) reads `open` as written and
 anything else as `off`: unset, `OPEN`, D37's retired `train`, and any word a later build adds to
 the probe ladder (R25).
 
-**The read, and who wins.** `media_probe::mode` (`:2244`) is the module's one environment read. It
+**The read, and who wins.** `media_probe::mode` (`:2270`) is the module's one environment read. It
 reads through `node_env` (`crates/tunnel-core/src/env.rs:254`): `ROOMLERD_PATH_PROBE`, then
 `ROOMLER_NODE_PATH_PROBE`, then the config key, so a set variable wins over the key. A pump reads
 it once, beside `ROOMLERD_PATH_MODEL` (`DeliverySampler::from_env`,
@@ -4219,14 +4242,14 @@ which retires with FR-148 P5).
 
 **`PATH_MODEL=off` forces it off (ruling Q8).** The pump answers the switch beside the path
 model's (`DeliverySampler::path_probe`, `media_delivery.rs:721`, through `Mode::beside`,
-`media_probe.rs:2232`): `off` under `ROOMLERD_PATH_MODEL=off`, P0's kill switch, whatever
+`media_probe.rs:2258`): `off` under `ROOMLERD_PATH_MODEL=off`, P0's kill switch, whatever
 `ROOMLERD_PATH_PROBE` says, and otherwise as read, so `shadow` and `on` never turn it on. The
 sampler keeps the switch as read beside that answer, since where the path model forced an `open`
 off, 4b-8's leader writes `why=path_model_off`. An entry point reads the switch as set: its own
 `why` comes first, so a follower under `PATH_MODEL=off` and `open` still says `follower`.
 
-**The entry points.** Each is one call into `media_probe::skip` (`media_probe.rs:2282`), which
-returns at `off` before it reads anything more (`skip_under`, `:2292`). Under `open` it writes one
+**The entry points.** Each is one call into `media_probe::skip` (`media_probe.rs:2308`), which
+returns at `off` before it reads anything more (`skip_under`, `:2318`). Under `open` it writes one
 skip line: `ran=false`, the entry point's `why`, `carrier=unknown`, and the in-flight budget's and
 the deadline lane's switches as set. The carrier is `unknown` because the wrappers read no
 carrier: its class (`class_now`, `agents/roomlerd/src/media_deadline.rs:421`, private to that
@@ -4254,7 +4277,7 @@ INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=ffmpeg-
 INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=vp9-444-dc entry=open ran=false why=vp9_444 carrier=unknown budget=off lane=off
 ```
 
-`media_probe::Entry` (`media_probe.rs:2263`) is what the FFmpeg wrapper hands the leader pump from
+`media_probe::Entry` (`media_probe.rs:2289`) is what the FFmpeg wrapper hands the leader pump from
 4b-8: the session's end, its id, how it entered and its stats path. No caller builds one yet.
 
 **The cells.** Each failed first, against a build with a deliberate fault for it, before it
@@ -4262,10 +4285,10 @@ passed.
 
 | Test | Shows | Red against |
 |---|---|---|
-| `media_probe::switch::mode_of_reads_only_off_and_open` (`media_probe.rs:7994`) | `open` reads `open`; unset, `off`, `train`, `on`, `shadow`, `OPEN`, `Open`, `open` with a space beside it, a blank and `1` read `off`; each word reads back as itself | a `mode_of` that ignores case: `OPEN` read `open` |
+| `media_probe::switch::mode_of_reads_only_off_and_open` (`media_probe.rs:8094`) | `open` reads `open`; unset, `off`, `train`, `on`, `shadow`, `OPEN`, `Open`, `open` with a space beside it, a blank and `1` read `off`; each word reads back as itself | a `mode_of` that ignores case: `OPEN` read `open` |
 | `media_delivery::probe_switch::path_model_off_forces_the_probe_off` (`media_delivery.rs:13063`) | over the three path models and the two words, the pump's answer is `open` only for `open` beside `shadow` or `on`; a sampler not built from the environment reads `off`; and `from_env` reads the switch once, after the path model's own read | a `beside` that keeps the switch under `PATH_MODEL=off` |
-| `media_probe::switch::every_entry_point_reads_the_switch` (`media_probe.rs:8044`) | a source pin over both wrappers as compiled, so it runs in every lane: one call each; the FFmpeg wrapper's where `try_join` hands it a guard and before the guard's wait, with `redispatch` set before the re-dispatch's `continue`; the VP9-444 wrapper's before its loop; and the helper returns at `off` before it reads the two switches or writes | the re-dispatch's entry left out: a follower that joined again said `open` |
-| `media_probe::switch::the_skip_helper_names_each_why` (`media_probe.rs:8107`) | each of the ten words and each end before the first write, at each wrapper's pump and entry: under `off` no line, and under `open` one INFO line whose fields, in order, are the session, the pump, the entry, `ran=false`, that `why`, `carrier=unknown` and the two switches | a helper that writes `follower` whatever it is handed |
+| `media_probe::switch::every_entry_point_reads_the_switch` (`media_probe.rs:8144`) | a source pin over both wrappers as compiled, so it runs in every lane: one call each; the FFmpeg wrapper's where `try_join` hands it a guard and before the guard's wait, with `redispatch` set before the re-dispatch's `continue`; the VP9-444 wrapper's before its loop; and the helper returns at `off` before it reads the two switches or writes | the re-dispatch's entry left out: a follower that joined again said `open` |
+| `media_probe::switch::the_skip_helper_names_each_why` (`media_probe.rs:8207`) | each of the ten words and each end before the first write, at each wrapper's pump and entry: under `off` no line, and under `open` one INFO line whose fields, in order, are the session, the pump, the entry, `ran=false`, that `why`, `carrier=unknown` and the two switches | a helper that writes `follower` whatever it is handed |
 | `config_surface::path_probe_surface_tests::path_probe_sets_echoes_refuses_and_clears` (`crates/agent-core/src/config_surface.rs:6350`) | `config set` stores ` Open ` as `open`, echoes it and registers `PATH_PROBE=open` as the env fallback; keeps `off`; clears the key and its fallback on a blank; refuses `train`, `on`, `shadow`, `1`, `true`, `open,off` and `opened`, each leaving the key unset; the key takes a restart and declares `off` and `open` | a kind that declares `train` too |
 | `config_enum_pins::path_probe_declares_every_mode_the_pump_reads` (`agents/roomlerd/src/config_enum_pins.rs:122`) | every declared word is taken by the setter, and `mode_of` reads each as a mode of its own; each mode is read from one | the same kind: `train` and `off` both read `off` |
 | `remote_config::path_probe_tests::desired_config_carries_no_path_probe` (`crates/modules/fleet/src/remote_config.rs:901`) | a push naming `path_probe` leaves it in the body's unknown keys, which neither the device-owned refusal nor a device switch names; and the desired config a device reconciles, read with the key and written back, carries none | a body with a `path_probe` field: the key never reached the unknown keys |
@@ -7980,7 +8003,7 @@ still waiting for its evidence.
 | `QSV_RATE_MODE` | `agents/roomlerd/src/encode/ffmpeg/encoder.rs:3480`, not `encode/mod.rs` | FR-148 P2 (FR-62 A5) | `cbr` | constant bitrate on QSV: `qvbr` opens HEVC and H.264 QSV at QVBR, the target at 0.9 × the cap, and falls back to `cbr` on a refusal (`QsvRateOpen`, [`encoders.md`](encoders.md#qsv-off-constant-bitrate-fr-148-p2)) | FR-148 AC13 read with it on: a QSV keepalive no longer `maxrate ÷ fps ÷ 8` bytes, a still screen under 0.3 Mbit/s. FR-148 P5 then deletes the constant-bitrate path, and the switch with it | FR-148 P5 | — |
 | `INFLIGHT_BUDGET` | `agents/roomlerd/src/media_inflight.rs:160`, not `encode/mod.rs` | FR-148 D46 B1 | off | the in-flight budget, computed in shadow on both data-channel pumps, and its fields at the end of the `path delivery` line ([§ The in-flight budget](#the-in-flight-budget-fr-148-d46--what-may-be-out-in-time)). Since D46's step B3 `on` acts on relay sessions, in place of the relay byte gate and the VP9-444 watermark arm ([§ The budget acts under `on`](#the-budget-acts-under-on-d46-b3)). Since D48 the same computing reads a path that drops for the shadow model and the pair memory ([§ A path that drops](#a-path-that-drops-who-bound-the-sample-d48)) | B3's gates: D46's fresh-delivery bar on the stall shapes, O11's field read of the sessions that ride a TCP leg, and AC32 in the lab; B3 then holds on it on relay sessions. FR-148 P5 deletes the switch, kept or not | FR-148 P5 | — |
 | `VIDEO_DEADLINE` | `agents/roomlerd/src/media_deadline.rs:102`, not `encode/mod.rs` | FR-148 P4b-3 (D55) | off | since P4b-6 (D76), the lane rule on both data-channel send tasks: a discardable frame on `video-deadline` for a viewer that declared two lanes, every other frame on `video-bytes`, the stream's mark and the deadline D on discardable frames ([§ The deadline channel](#the-deadline-channel-fr-148-p4b-3--a-frame-that-cannot-arrive-in-time-is-not-sent)). Until P4b-6, the video channel's pick per carrier class and the viewer's relay report, and the switch at a key frame with its drain | FR-148 P5: one controller picks the channel and owns D, or the field read rejects the deadline channel. P5 deletes the switch either way | FR-148 P5 | — |
-| `PATH_PROBE` | `agents/roomlerd/src/media_probe.rs:2244`, not `encode/mod.rs` | FR-148 P0 step 4b (D37) | off | the open-time train beside a session's open: since 4b-7, under `open`, the skip lines of the sessions that run no train; from 4b-8 the train itself, in the leader pump of an FFmpeg pipeline ([§ The switch and its entry points](#the-switch-and-its-entry-points)). `PATH_MODEL=off` keeps the train from running | FR-148 P5: the probe ladder's switch is deleted with P3's probes, or the lab's reads reject the train | FR-148 P5 | — |
+| `PATH_PROBE` | `agents/roomlerd/src/media_probe.rs:2270`, not `encode/mod.rs` | FR-148 P0 step 4b (D37) | off | the open-time train beside a session's open: since 4b-7, under `open`, the skip lines of the sessions that run no train; from 4b-8 the train itself, in the leader pump of an FFmpeg pipeline ([§ The switch and its entry points](#the-switch-and-its-entry-points)). `PATH_MODEL=off` keeps the train from running | FR-148 P5: the probe ladder's switch is deleted with P3's probes, or the lab's reads reject the train | FR-148 P5 | — |
 
 **Heuristics with no switch of their own.** FR-62's A4 deletions, FR-63's B4 since 2026-11-05.
 Each one retires through this table too, and its deletion PR cites the precondition below.
