@@ -6589,7 +6589,9 @@ non-member is. The rule has no switch.
 cannot be read, and a read that fails decides nothing (`device_read`,
 `crates/modules/remote/src/controller.rs:1351`). A row that is gone gets `agent_offline`,
 the answer a device the hub does not hold gets; a read that fails gets `internal`, with
-a sentence that the access could not be checked (`GateRefusal`, `:1294`).
+a sentence that the access could not be checked (`GateRefusal`, `:1294`). The request's
+membership and role reads answer the same when they fail, never `permission_denied`
+(`member_bits`, `:1368`).
 
 **What ends.** A live session that the same decision does not admit ends:
 

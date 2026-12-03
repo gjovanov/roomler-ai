@@ -373,8 +373,10 @@ admitted ends with it, on every pod.** The spec is
   session ends within that period even when the message about a change never reached
   its pod.
 - ⚠️ **A read that fails decides nothing.** A re-check or a resume whose read fails
-  leaves the session as it is until the next decision; a request whose membership read
-  fails is refused; a tunnel client's is answered as a row read that fails. A session
+  leaves the session as it is until the next decision; a request whose membership or
+  role read fails is refused as one whose access could not be checked, never as a person
+  without the right (`member_bits`, `crates/modules/remote/src/controller.rs:1368`); a
+  tunnel client's is answered as a row read that fails. A session
   request is refused when its device's row is gone or cannot be read (`device_read`,
   `crates/modules/remote/src/controller.rs:1351`). An owner's consent keeps the device's
   mode when the owner's membership could not be read (`consent_route`,

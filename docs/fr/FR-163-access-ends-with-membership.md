@@ -38,8 +38,10 @@ The rule this FR guarantees, and the paths it covers:
   (`resolve_session_authz`, `crates/modules/remote/src/controller.rs:803`; the owner at `:926`) and a resume
   (`access_decision`, `:1196`; the owner at `:1249`), which the device's claim and the viewer's rejoin run through
   `resume_gate` (`:1181`). A refusal that is the person's names its cause on `ResumeGate::Deny` (`:1136`). A
-  membership read that fails admits no owner: the request is refused, and a resume decides nothing
-  (`ResumeGate::Unknown`, `:1140`), as for any read of the resume gate that fails.
+  membership read that fails admits no owner and decides nothing. A request is refused as one whose access could
+  not be checked, as for the device's row below, never as a person without the right (`member_bits`, `:1368`, read
+  at `:967`; the controller's roles likewise, `:1057`). A resume decides nothing (`ResumeGate::Unknown`, `:1136`),
+  as for any read of the resume gate that fails.
 - **The device's row.** A session request is refused when its device's row is gone or cannot be read, and a read
   that fails decides nothing (`device_read`, `crates/modules/remote/src/controller.rs:1351`, read at `:833`). A row
   that is gone, removed or never there, gets the answer a device the hub does not hold gets: `agent_offline`, in
@@ -147,8 +149,8 @@ variable and no file sets it.
 
 ### Tests
 
-- Unit: `owner_admitted` and `consent_route` (`access.rs`), the resume decision's cause and the request's device read
-  (`controller.rs`), the
+- Unit: `owner_admitted` and `consent_route` (`access.rs`), the resume decision's cause and the request's device and
+  membership reads (`controller.rs`), the
   tunnel subject (`policy.rs`; `names_person`, `tunnel.rs`), the overlay source (`overlay.rs`), the tunnel-client
   admission (`tunnel_admission.rs`), and the switch, the period and the test's seam (`settings.rs`).
 - Integration (`crates/tests/src/access_ends_with_membership_tests.rs`), on real servers and real sockets:
@@ -213,6 +215,8 @@ variable and no file sets it.
   pass is later work.
 - One membership read per forward: a tunnel client's forward reads its owner's membership in its admission and again
   for its subject; reading it once is later work.
+- A database error on the request path answers `internal`, which the viewer does not retry in a reconnect cycle; a
+  retryable answer for every read on that path is later work.
 
 ## Related
 

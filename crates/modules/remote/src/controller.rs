@@ -962,7 +962,9 @@ pub async fn resolve_session_authz(
     )
     .await;
 
-    let perms = member.unwrap_or(0);
+    // FR-163 — a membership read that fails decides nothing: the request is
+    // refused as one whose access could not be checked ([`member_bits`]).
+    let perms = member_bits(&member)?;
     if permissions::has(perms, permissions::ADMINISTRATOR) {
         // Phase 5 break-glass: an ADMINISTRATOR may SKIP consent, but only with a
         // non-empty reason. A blank/absent reason ⇒ the admin gets the device's
@@ -1045,19 +1047,14 @@ pub async fn resolve_session_authz(
     }
     // The roles the controller holds in the device's org NOW, as that org has
     // them: an id their row still lists for a role deleted since, or one of
-    // another org, matches no allow-list entry. A failed read matches none.
-    let role_ids = match state
+    // another org, matches no allow-list entry. FR-163 — a read that fails
+    // decides nothing: the request is refused as one whose access could not
+    // be checked, never as a person off the allow-list.
+    let role_ids = state
         .tenants
         .member_live_role_ids(agent.tenant_id, controller_user_id)
         .await
-    {
-        Ok(roles) => roles,
-        Err(e) => {
-            tracing::warn!(tenant = %agent.tenant_id, user = %controller_user_id, %e,
-                "rc: the controller's roles could not be read; role entries of the allow-list will not match");
-            Vec::new()
-        }
-    };
+        .map_err(|e| GateRefusal::Unread(format!("the member's roles could not be read: {e}")))?;
     if policy.allowed_role_ids.iter().any(|r| role_ids.contains(r)) {
         return Ok(SessionAuthz::allow_with_input(
             mode,
@@ -1363,6 +1360,24 @@ fn device_read<T>(
     }
 }
 
+/// FR-163 — a controller's permissions in the device's org, from the
+/// membership read. A person who is not a member holds none. A read that
+/// fails decides nothing: it is refused as one whose access could not be
+/// checked, never as a person without the right. Pure: the unit cells hand
+/// it any answer.
+fn member_bits(
+    member: &Result<u64, roomler_ai_services::dao::base::DaoError>,
+) -> Result<u64, GateRefusal> {
+    use roomler_ai_services::dao::base::DaoError;
+    match member {
+        Ok(bits) => Ok(*bits),
+        Err(DaoError::NotAMember) => Ok(0),
+        Err(e) => Err(GateRefusal::Unread(format!(
+            "the membership could not be read: {e}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1466,6 +1481,33 @@ mod tests {
             (code.as_str(), message.as_str()),
             ("permission_denied", "not yours")
         );
+    }
+
+    /// FR-163 — the permissions a session request is decided on: a member's
+    /// mask, none for a person who is not a member, and a membership read
+    /// that fails decides nothing. It is refused as one whose access could not
+    /// be checked, with the device read's answer, never `permission_denied`.
+    #[test]
+    fn a_membership_read_that_fails_is_refused_as_unchecked() {
+        use roomler_ai_services::dao::base::DaoError;
+        assert_eq!(member_bits(&Ok(0b1010)), Ok(0b1010));
+        assert_eq!(member_bits(&Err(DaoError::NotAMember)), Ok(0));
+        for failed in [
+            DaoError::Validation("db words".into()),
+            DaoError::Forbidden("db words".into()),
+            DaoError::Conflict("db words".into()),
+        ] {
+            let refusal = member_bits(&Err(failed)).unwrap_err();
+            assert!(matches!(refusal, GateRefusal::Unread(_)), "{refusal:?}");
+            assert!(refusal.to_string().contains("db words"));
+            let ServerMsg::Error { code, message, .. } = refusal.frame() else {
+                panic!("a refusal answers rc:error");
+            };
+            assert_eq!(
+                (code.as_str(), message.as_str()),
+                ("internal", ACCESS_UNCHECKED)
+            );
+        }
     }
 
     fn probed(agent_id: Option<String>) -> LocalRelayDescriptor {
