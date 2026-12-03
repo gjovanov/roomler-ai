@@ -90,6 +90,16 @@ pub mod pointer;
 ))]
 pub mod gpu_frame;
 
+/// FR-135 R17 — the CPU buffers the SYSTEM-context arm's COPY-queue readback
+/// fills, which come back when their frame is dropped.
+#[cfg(all(
+    target_os = "windows",
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+pub mod cpu_pool;
+
 /// FR-118 P5 — a frame that stays on the GPU on macOS: the IOSurface the
 /// display stream delivered.
 #[cfg(all(target_os = "macos", feature = "scrap-capture"))]
@@ -282,6 +292,13 @@ impl Frame {
             FrameData::Gpu(gpu) => gpu.cpu(),
             #[cfg(all(target_os = "macos", feature = "scrap-capture"))]
             FrameData::IoSurface(surface) => surface.cpu(),
+            #[cfg(all(
+                target_os = "windows",
+                feature = "system-context",
+                feature = "mf-encoder",
+                feature = "scrap-capture"
+            ))]
+            FrameData::Pooled(pooled) => pooled.bytes(),
         }
     }
 
@@ -300,6 +317,18 @@ impl Frame {
         if let FrameData::IoSurface(surface) = &self.data {
             self.data = FrameData::Cpu(surface.cpu().to_vec());
         }
+        #[cfg(all(
+            target_os = "windows",
+            feature = "system-context",
+            feature = "mf-encoder",
+            feature = "scrap-capture"
+        ))]
+        if let FrameData::Pooled(_) = &self.data
+            && let FrameData::Pooled(pooled) =
+                std::mem::replace(&mut self.data, FrameData::Cpu(Vec::new()))
+        {
+            self.data = FrameData::Cpu(pooled.into_vec());
+        }
         match &mut self.data {
             FrameData::Cpu(bytes) => bytes,
             #[cfg(all(
@@ -310,6 +339,15 @@ impl Frame {
             #[cfg(all(target_os = "macos", feature = "scrap-capture"))]
             FrameData::IoSurface(_) => {
                 unreachable!("an IOSurface frame was replaced by its bytes just above")
+            }
+            #[cfg(all(
+                target_os = "windows",
+                feature = "system-context",
+                feature = "mf-encoder",
+                feature = "scrap-capture"
+            ))]
+            FrameData::Pooled(_) => {
+                unreachable!("a pooled frame was replaced by its bytes just above")
             }
         }
     }
@@ -336,6 +374,19 @@ pub enum FrameData {
     /// long as a consumer holds the frame.
     #[cfg(all(target_os = "macos", feature = "scrap-capture"))]
     IoSurface(iosurface_frame::IoSurfaceFrame),
+    /// FR-135 R17 — in system memory, in a buffer of the capture's pool that
+    /// goes back to it when the frame's last clone is dropped: the SYSTEM-context
+    /// arm's COPY-queue readback (`system_context::copy_readback`). A consumer
+    /// that changes the pixels ([`Frame::cpu_mut`], the recorder's pointer)
+    /// takes the buffer when it is the last holder, so the pool makes a new one
+    /// at a later frame, what `Map`'s frames cost each frame.
+    #[cfg(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    ))]
+    Pooled(cpu_pool::PooledBytes),
 }
 
 impl From<Vec<u8>> for FrameData {
@@ -2946,7 +2997,7 @@ pub fn open_default(target_fps: u32, downscale: DownscalePolicy) -> Box<dyn Scre
         target_fps,
         downscale,
         pointer::PointerRequest::Separate,
-        false,
+        false.into(),
     )
 }
 
@@ -2983,12 +3034,17 @@ pub async fn open_default_async(
 /// open is the first thing it changes. The RTP pump asks, and a DataChannel pump
 /// on a session that runs `capture_wait` ([`pace::dc_capture_wait`]); #3275's
 /// delete removes the choice.
+///
+/// FR-135 R17 — `open` is `paced` alone (a `bool`), or a DataChannel pump's
+/// whole answer ([`pace::dc_open`]), which also carries its session's
+/// `copy_readback` to the SYSTEM-context capture.
 pub async fn open_async(
     target_fps: u32,
     downscale: DownscalePolicy,
-    paced: bool,
+    open: impl Into<pace::Open>,
     on_wait: OnOpenWait,
 ) -> Box<dyn ScreenCapture> {
+    let open = open.into();
     let pointer = pointer::PointerRequest::Separate;
     #[cfg(target_os = "linux")]
     {
@@ -2998,7 +3054,7 @@ pub async fn open_async(
         let _mark = SetOnDrop(std::sync::Arc::clone(&abandoned));
         match tokio::task::spawn_blocking(move || {
             let _hook = ParkHook::install(on_wait, abandoned);
-            open_with(target_fps, downscale, pointer, paced)
+            open_with(target_fps, downscale, pointer, open)
         })
         .await
         {
@@ -3016,7 +3072,7 @@ pub async fn open_async(
     {
         // No open here waits for a person: there is no portal off Linux.
         drop(on_wait);
-        open_with(target_fps, downscale, pointer, paced)
+        open_with(target_fps, downscale, pointer, open)
     }
 }
 
@@ -3230,17 +3286,17 @@ pub fn open_for_recording(target_fps: u32) -> Box<dyn ScreenCapture> {
         target_fps,
         DownscalePolicy::Never,
         pointer::PointerRequest::InFrame,
-        false,
+        false.into(),
     )
 }
 
-/// The backend cascade, shared by the live path and the recorder. `_paced`:
+/// The backend cascade, shared by the live path and the recorder. `_open`:
 /// see [`open_async`].
 fn open_with(
     _target_fps: u32,
     _downscale: DownscalePolicy,
     _pointer: pointer::PointerRequest,
-    _paced: bool,
+    _open: pace::Open,
 ) -> Box<dyn ScreenCapture> {
     // Phase 1 — synthetic-frame-source short-circuit. When the agent
     // is running inside the agent-e2e Pod (or any headless CI
@@ -3282,7 +3338,7 @@ fn open_with(
                 match crate::system_context::capture_pump::SystemContextCapture::primary(
                     _target_fps,
                     _downscale,
-                    _paced,
+                    _open,
                 ) {
                     Ok(c) => {
                         tracing::info!(

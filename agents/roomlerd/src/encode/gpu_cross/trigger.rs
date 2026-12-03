@@ -21,9 +21,10 @@
 //!    retries holds no other back; after the last try,
 //!    `could_not_try:pair:<why>`, and no child.
 //! 4. One child at a time per worker process. A session that starts while
-//!    another's child runs waits for it (`waiting:child:<why>`), then reads
-//!    the verdict it left. Two workers that overlap at a session switch can
-//!    each run one, and the file's atomic write keeps it whole.
+//!    another's child runs waits for it (`waiting:child:<why>`), reading the
+//!    key again right before each claim, then reads the verdict it left, or runs
+//!    its own if the key moved meanwhile. Two workers that overlap at a session
+//!    switch can each run one, and the file's atomic write keeps it whole.
 //! 5. Only when the verdict on disk does not hold for this boot's key
 //!    ([`super::needs_run`]). One child at most per session.
 //! 6. A session that ends while its child runs ends the child, and nothing is
@@ -38,7 +39,8 @@ use std::time::Duration;
 use super::{ChildRun, CrossFile, CrossKey, cached_state, fold, needs_run};
 use crate::media_paths::{MediaPath, MediaPaths};
 
-/// The two names whose new code is, in this build, the proof run alone.
+/// The two names that ask for the proof. `copy_readback`'s new code also reads
+/// the verdict the proof leaves (`system_context::copy_readback`).
 const NAMES: [MediaPath; 2] = [MediaPath::CrossAdapter, MediaPath::CopyReadback];
 
 /// Whether this session's switches ask for the proof: either name on (only a
@@ -139,44 +141,43 @@ pub(crate) fn run(host: &dyn Host, ended: &dyn Fn() -> bool, show: &dyn Fn(&str)
             shown = state;
         }
     };
-    // Each tick: wait for `Default`; there, read the key until it reads, up to
-    // `KEY_TRIES` times; then wait for this process's one child.
+    // Each tick: wait for `Default`; there, read the key, up to `KEY_TRIES`
+    // failed reads, and with it claim this process's one child at once. While
+    // another session's child runs, every tick reads the key again right before
+    // the claim: a key read before that wait can be dead by its end (PR 1's
+    // review, nit 3), and the verdict is stored and read under the key the
+    // claim was taken with.
     let mut tries = 0;
-    let mut found = None;
+    let mut read = false;
     let (_claim, key) = loop {
         if ended() {
             return;
         }
-        match (host.on_default(), found.take()) {
-            (Err(why), read) => {
-                found = read;
-                wait("desktop", &why);
-            }
-            (Ok(()), None) => {
-                tries += 1;
-                match host.key() {
-                    Ok(key) => {
+        match host.on_default() {
+            Err(why) => wait("desktop", &why),
+            Ok(()) => match host.key() {
+                Ok(key) => {
+                    if !read {
                         // Q1's field read: which try found the panel.
-                        tracing::info!(tries, "gpu-cross: the key read");
-                        found = Some(key);
-                        continue;
+                        tracing::info!(tries = tries + 1, "gpu-cross: the key read");
+                        read = true;
                     }
+                    match Claim::take(host.one_child()) {
+                        Some(claim) => break (claim, key),
+                        None => wait("child", ANOTHER_CHILD),
+                    }
+                }
+                Err(why) => {
+                    tries += 1;
                     // No pair, so no key to count under, and no child: nothing
                     // to cache.
-                    Err(why) if tries >= KEY_TRIES => {
+                    if tries >= KEY_TRIES {
                         let state = format!("could_not_try:pair:{why}");
                         tracing::info!(tries, %why, "gpu-cross: no key; this session runs no child");
                         show(&state);
                         return;
                     }
-                    Err(why) => wait("pair", &why),
-                }
-            }
-            (Ok(()), Some(key)) => match Claim::take(host.one_child()) {
-                Some(claim) => break (claim, key),
-                None => {
-                    found = Some(key);
-                    wait("child", ANOTHER_CHILD);
+                    wait("pair", &why);
                 }
             },
         }
@@ -238,6 +239,8 @@ mod tests {
         key_reads: AtomicUsize,
         /// Whether a read of the key ever came while the claim was held.
         read_under_claim: AtomicBool,
+        /// What a read of the key returns once it reads.
+        key: Mutex<CrossKey>,
         file: Mutex<Option<CrossFile>>,
         runs: AtomicUsize,
         stores: AtomicUsize,
@@ -270,6 +273,7 @@ mod tests {
                 key_fails: AtomicUsize::new(0),
                 key_reads: AtomicUsize::new(0),
                 read_under_claim: AtomicBool::new(false),
+                key: Mutex::new(key()),
                 file: Mutex::new(None),
                 runs: AtomicUsize::new(0),
                 stores: AtomicUsize::new(0),
@@ -295,7 +299,7 @@ mod tests {
             if read < self.key_fails.load(Ordering::SeqCst) {
                 Err(NO_PAIR.into())
             } else {
-                Ok(key())
+                Ok(self.key.lock().unwrap().clone())
             }
         }
         fn cells(&self) -> Vec<String> {
@@ -471,6 +475,59 @@ mod tests {
                 "cached:proven"
             ]
         );
+    }
+
+    /// PR 1's review, nit 3, red first: a session that waits for another
+    /// session's child reads the key again right before its claim. Before, it
+    /// claimed with the key it read before the wait: with the key moved
+    /// meanwhile (here a Windows update's revision), it showed the verdict
+    /// left under the dead key and ran no child.
+    #[test]
+    fn a_key_that_moves_while_another_child_runs_is_read_again_before_the_claim() {
+        let fake = Fake::new(Child::Proves { ms: 300 });
+        let (first, second) = (states(), states());
+        let a = start(
+            &canary("copy_readback"),
+            fake.clone(),
+            never(),
+            show_into(&first),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fake.runs() == 0 {
+            assert!(Instant::now() < deadline, "the first child never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let b = start(
+            &canary("copy_readback"),
+            fake.clone(),
+            never(),
+            show_into(&second),
+        )
+        .unwrap();
+        // The second session has read the key and waits for the first's child.
+        while second.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the second session never waited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let moved = CrossKey {
+            os: "26300.2".into(),
+            ..key()
+        };
+        *fake.key.lock().unwrap() = moved.clone();
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(fake.runs(), 2, "the second session ran its own child");
+        assert_eq!(
+            *second.lock().unwrap(),
+            vec![
+                "waiting:child:another session's child is running",
+                "running",
+                "proven"
+            ]
+        );
+        let stored = fake.file.lock().unwrap().clone().expect("the verdict");
+        assert_eq!(stored.key, moved, "stored under the key read at the claim");
     }
 
     /// D19 item 5 and A3 item 4, red first: a session that ends while its

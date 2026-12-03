@@ -1579,7 +1579,7 @@ What a viewer notices:
 - **A session whose offer the root daemon answered before the person signed in** keeps its declined
   channel until it ends.
 - **The no-screen sentence** that daemon sends (`no_display`, `mac_no_display_hint`,
-  `agents/roomlerd/src/capture/mod.rs:933`) ends "Remote shell works here.", where it said file
+  `agents/roomlerd/src/capture/mod.rs:984`) ends "Remote shell works here.", where it said file
   transfer worked there too. On a one-row Mac it names no row since #4543: "This roomlerd runs as a
   system daemon, which has no desktop session and therefore no screen to capture. On this Mac the
   screen is captured by the screen worker of the person signed in at it, and none served this
