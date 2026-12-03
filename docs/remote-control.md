@@ -3102,8 +3102,9 @@ directive on `ServerMsg::Request`:
 org** (FR-163, [§11.22](#1122-a-persons-access-ends-with-their-membership-or-their-right-fr-163)).
 The membership is read per request, and only for a mode that asks the owner
 ([`access.rs:123`](../crates/modules/remote/src/access.rs#L123)). For an owner who is
-not a member, or whose membership could not be read, the device's on-host prompt asks,
-as `prompt` does, and `consent_asks` reads `host`. The consumer sends nothing to an
+not a member, the device's on-host prompt asks, as `prompt` does, and `consent_asks`
+reads `host`. A read that fails decides nothing: the device's mode stands, and the
+consumer and the link below read the membership again. The consumer sends nothing to an
 owner who is not a member: no request, no link, no notice
 ([`consent_consumer.rs:127`](../crates/modules/fleet/src/consent_consumer.rs#L127)).
 A link counts only while its recipient is a member, read when it is used: otherwise

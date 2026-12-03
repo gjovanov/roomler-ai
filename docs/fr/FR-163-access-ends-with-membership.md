@@ -48,9 +48,10 @@ The rule this FR guarantees, and the paths it covers:
 - **Owner consent.** A mode that asks the owner (`email`, `push`, and the email of `prompt_then_email`) asks them only
   while they are a member of the device's org (`consent_route`, `access.rs:99`, read per request by
   `consent_mode_for`, `:123`, from `controller.rs:958`). Otherwise the device's on-host prompt asks, as `prompt` does:
-  every device row names an owner, so the prompt is the one other party to ask. A read that fails sends the request
-  to the prompt too. The consumer that sends the owner's request reads the membership when it handles the event,
-  and sends nothing to an owner who is not a member: no request row, no link, no notice
+  every device row names an owner, so the prompt is the one other party to ask. Only a read that answers "not a
+  member" does so. A read that fails decides nothing: the device's mode stands, with one WARN line, and the consumer
+  and the link read the membership again. The consumer that sends the owner's request reads the membership when it
+  handles the event, and sends nothing to an owner who is not a member: no request row, no link, no notice
   (`crates/modules/fleet/src/consent_consumer.rs:127`). A link counts only while its recipient is a member, read
   when it is used (`crates/modules/fleet/src/consent.rs:59`). A link that does not count is answered as one that is
   not there, and decides nothing.

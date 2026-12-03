@@ -91,15 +91,21 @@ pub(crate) fn owner_admitted<T>(is_owner: bool, member: &Result<T, DaoError>) ->
     is_owner && member.is_ok()
 }
 
-/// FR-163 — the consent mode a session request runs under, given whether the
-/// device's owner is a member of the device's org. A mode that asks the owner
-/// (`email`, `push`, and `prompt_then_email`'s email) asks them only while
-/// they are a member. Otherwise the device's on-host prompt asks, as
-/// `prompt` does. Pure: the unit cells hand it any answer.
-pub(crate) fn consent_route(mode: ConsentMode, owner_is_member: bool) -> ConsentMode {
+/// FR-163 — the consent mode a session request runs under, given the read of
+/// whether the device's owner is a member of the device's org. A mode that
+/// asks the owner (`email`, `push`, and `prompt_then_email`'s email) asks
+/// them only while they are a member: a read that answers "not a member"
+/// sends the request to the device's on-host prompt, as `prompt` does. A read
+/// that fails decides nothing, and the mode stands: the consumer and the link
+/// read the membership again before they send or count anything. Pure: the
+/// unit cells hand it any answer.
+pub(crate) fn consent_route(
+    mode: ConsentMode,
+    owner_is_member: &Result<bool, DaoError>,
+) -> ConsentMode {
     match mode {
         ConsentMode::Email | ConsentMode::Push | ConsentMode::PromptThenEmail
-            if !owner_is_member =>
+            if matches!(owner_is_member, Ok(false)) =>
         {
             ConsentMode::Prompt
         }
@@ -118,8 +124,7 @@ pub(crate) fn asks_owner(mode: ConsentMode) -> bool {
 
 /// FR-163 — [`consent_route`] for one session request on `agent_id`: the
 /// owner's membership of `tenant_id` is read only when `mode` asks the owner.
-/// A read that fails sends nothing to the owner either: the device's prompt
-/// asks.
+/// A read that fails leaves `mode` as it is, with one WARN line.
 pub(crate) async fn consent_mode_for(
     state: &RemoteState,
     tenant_id: ObjectId,
@@ -130,19 +135,15 @@ pub(crate) async fn consent_mode_for(
     if !asks_owner(mode) {
         return mode;
     }
-    let member = match state.tenants.is_member(tenant_id, owner).await {
-        Ok(member) => member,
-        Err(e) => {
-            warn!(agent = %agent_id, %owner, %e,
-                "rc consent: the owner's membership could not be read; the device's prompt asks");
-            false
-        }
-    };
-    if !member {
-        info!(agent = %agent_id, %owner, ?mode,
-            "rc consent: the device's owner is not a member of its organization; the device's prompt asks");
+    let member = state.tenants.is_member(tenant_id, owner).await;
+    match &member {
+        Ok(true) => {}
+        Ok(false) => info!(agent = %agent_id, %owner, ?mode,
+            "rc consent: the device's owner is not a member of its organization; the device's prompt asks"),
+        Err(e) => warn!(agent = %agent_id, %owner, %e, ?mode,
+            "rc consent: the owner's membership could not be read; the device's mode stands"),
     }
-    consent_route(mode, member)
+    consent_route(mode, &member)
 }
 
 /// The INFO line of a refusal: a request (no session yet), or a resume (the
@@ -430,23 +431,34 @@ mod tests {
 
     #[test]
     fn a_mode_that_asks_the_owner_asks_only_a_member() {
+        let failed = || Err(DaoError::Validation("read failed".into()));
         for mode in [
             ConsentMode::Email,
             ConsentMode::Push,
             ConsentMode::PromptThenEmail,
         ] {
             assert!(asks_owner(mode));
-            assert_eq!(consent_route(mode, true), mode, "{mode:?} for a member");
             assert_eq!(
-                consent_route(mode, false),
+                consent_route(mode, &Ok(true)),
+                mode,
+                "{mode:?} for a member"
+            );
+            assert_eq!(
+                consent_route(mode, &Ok(false)),
                 ConsentMode::Prompt,
                 "{mode:?} for a non-member"
+            );
+            assert_eq!(
+                consent_route(mode, &failed()),
+                mode,
+                "{mode:?} stands when the membership could not be read"
             );
         }
         for mode in [ConsentMode::Auto, ConsentMode::Prompt] {
             assert!(!asks_owner(mode));
-            assert_eq!(consent_route(mode, false), mode);
-            assert_eq!(consent_route(mode, true), mode);
+            assert_eq!(consent_route(mode, &Ok(false)), mode);
+            assert_eq!(consent_route(mode, &Ok(true)), mode);
+            assert_eq!(consent_route(mode, &failed()), mode);
         }
     }
 

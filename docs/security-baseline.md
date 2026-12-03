@@ -376,7 +376,9 @@ admitted ends with it, on every pod.** The spec is
   leaves the session as it is until the next decision; a request whose membership read
   fails is refused; a tunnel client's is answered as a row read that fails. A session
   request is refused when its device's row is gone or cannot be read (`device_read`,
-  `crates/modules/remote/src/controller.rs:1351`).
+  `crates/modules/remote/src/controller.rs:1351`). An owner's consent keeps the device's
+  mode when the owner's membership could not be read (`consent_route`,
+  `crates/modules/remote/src/access.rs:99`).
 - **The lines.** Every refusal and every end writes one INFO line, `rc access refused`
   or `rc access ended`, with `user`, `agent`, `session` and `cause`
   (`member_removed`, `right_removed` or `recheck`).
