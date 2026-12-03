@@ -100,8 +100,8 @@ flowchart LR
 - **The hooks.** The remote module implements `org_member_removed` and `org_roles_changed`
   (`AccessHooks`, `crates/modules/remote/src/access.rs:334`, the module's hooks at
   `crates/modules/remote/src/lib.rs:412`). A removal decides the person's sessions on the org's devices at once
-  (`:363`); a roles change schedules a pass over every session on the org's devices, one per burst (`:389`).
-  Neither returns an error: what a pod could not end is its re-check's.
+  (`access.rs:363`); a roles change schedules a pass over every session on the org's devices, one per burst
+  (`access.rs:389`). Neither returns an error: what a pod could not end is its re-check's.
 - **Every pod.** Each pod decides the sessions its own hub holds (`recheck_here`, `access.rs:180`), and asks every
   other pod that holds a socket of one of the org's devices to do the same (`ask_other_pods`, `:254`; the answer,
   `wire_recheck`, `:281`). A pod that does not answer is logged with `alert = rc_access_unreached`.
@@ -119,7 +119,7 @@ flowchart LR
   (`crates/modules/network/src/membership.rs:110`).
 - **The lines.** Every refusal and every end writes one INFO line, `rc access refused` or `rc access ended`, with
   `user`, `agent`, `session` when there is one, and `cause` = `member_removed` | `right_removed` | `recheck`
-  (`refused`, `access.rs:150`; `ended`, `:167`).
+  (`refused`, `crates/modules/remote/src/access.rs:150`; `ended`, `:167`).
 
 ### Kill switches
 
