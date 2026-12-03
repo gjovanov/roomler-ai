@@ -40,6 +40,11 @@ The rule this FR guarantees, and the paths it covers:
   `resume_gate` (`:1181`). A refusal that is the person's names its cause on `ResumeGate::Deny` (`:1136`). A
   membership read that fails admits no owner: the request is refused, and a resume decides nothing
   (`ResumeGate::Unknown`, `:1140`), as for any read of the resume gate that fails.
+- **The device's row.** A session request is refused when its device's row is gone or cannot be read, and a read
+  that fails decides nothing (`device_read`, `crates/modules/remote/src/controller.rs:1351`, read at `:833`). A row
+  that is gone, removed or never there, gets the answer a device the hub does not hold gets: `agent_offline`, in
+  that error's own words. A read that fails gets `internal` with the sentence "Your access to this device could not
+  be checked just now. Try again in a moment." (`GateRefusal`, `:1294`), and the server's line names what failed.
 - **Owner consent.** A mode that asks the owner (`email`, `push`, and the email of `prompt_then_email`) asks them only
   while they are a member of the device's org (`consent_route`, `access.rs:99`, read per request by
   `consent_mode_for`, `:123`, from `controller.rs:958`). Otherwise the device's on-host prompt asks, as `prompt` does:
@@ -135,7 +140,8 @@ variable and no file sets it.
 
 ### Tests
 
-- Unit: `owner_admitted` and `consent_route` (`access.rs`), the resume decision's cause (`controller.rs`), the
+- Unit: `owner_admitted` and `consent_route` (`access.rs`), the resume decision's cause and the request's device read
+  (`controller.rs`), the
   tunnel subject (`policy.rs`; `names_person`, `tunnel.rs`), the overlay source (`overlay.rs`), the tunnel-client
   admission (`tunnel_admission.rs`), and the switch, the period and the test's seam (`settings.rs`).
 - Integration (`crates/tests/src/access_ends_with_membership_tests.rs`), on real servers and real sockets:

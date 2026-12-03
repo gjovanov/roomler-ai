@@ -6583,6 +6583,12 @@ a resume, the device's claim and the viewer's rejoin (`access_decision`, `:1249`
 `resume_gate`, `:1181`, runs). An owner who is not a member is refused as any
 non-member is. The rule has no switch.
 
+**The device's row.** A session request is refused when its device's row is gone or
+cannot be read, and a read that fails decides nothing (`device_read`,
+`crates/modules/remote/src/controller.rs:1351`). A row that is gone gets `agent_offline`,
+the answer a device the hub does not hold gets; a read that fails gets `internal`, with
+a sentence that the access could not be checked (`GateRefusal`, `:1294`).
+
 **What ends.** A live session that the same decision does not admit ends:
 
 | When | Where | Which sessions are decided |

@@ -63,17 +63,13 @@ pub async fn handle_controller_frame(state: &RemoteState, frame: ControllerFrame
     // Authorization + consent-mode gate for `rc:session.request`
     // (self-control / admin / REMOTE_CONTROL + per-device allowlist +
     // quarantine). A non-request rc:* message resolves to `Ok(Prompt)` and
-    // falls straight through to dispatch (the mode is unused for it).
+    // falls straight through to dispatch (the mode is unused for it). A
+    // refusal answers with its own code ([`GateRefusal::frame`]).
     let authz = match resolve_session_authz(state, frame.user_id, frame.text).await {
         Ok(a) => a,
-        Err(reason) => {
-            warn!(user_id = ?frame.user_id, %reason, "rc:session.request denied by authz gate");
-            let _ = frame.controller_tx.try_send(ServerMsg::Error {
-                session_id: None,
-                code: "permission_denied".to_string(),
-                message: reason,
-                open_nonce: None,
-            });
+        Err(refusal) => {
+            warn!(user_id = ?frame.user_id, reason = %refusal, "rc:session.request denied by authz gate");
+            let _ = frame.controller_tx.try_send(refusal.frame());
             return true;
         }
     };
@@ -790,7 +786,7 @@ async fn far_turn_hint(
 /// Authorization + consent-mode gate for `rc:session.request` — the Hub can't
 /// do this because the `remote_control` crate sits below `services` in the dep
 /// graph and has no access to tenant roles. Returns `Ok(SessionAuthz)` for an
-/// allowed request, or `Err(reason)` to DENY. A non-`SessionRequest` rc:* message
+/// allowed request, or `Err(GateRefusal)` to DENY. A non-`SessionRequest` rc:* message
 /// returns `Ok(allow(Prompt))` — those are intra-session and the mode is unused.
 ///
 /// Layers (coarse→fine authz): quarantine → self-control → tenant capability
@@ -804,7 +800,7 @@ pub async fn resolve_session_authz(
     state: &RemoteState,
     controller_user_id: ObjectId,
     text: &str,
-) -> Result<SessionAuthz, String> {
+) -> Result<SessionAuthz, GateRefusal> {
     use roomler_ai_db::models::role::permissions;
     use roomler_ai_remote_control::models::AgentStatus;
 
@@ -832,16 +828,16 @@ pub async fn resolve_session_authz(
         _ => return Ok(SessionAuthz::allow(ConsentMode::Prompt)),
     };
 
-    // Unknown / soft-deleted agent → let the Hub answer with a clean
-    // AgentNotFound rather than surfacing a permission error (the mode is moot —
-    // create_session will fail on the agent lookup).
-    let agent = match state.fleet.agents.base.find_by_id(agent_id).await {
-        Ok(a) if a.deleted_at.is_none() => a,
-        _ => return Ok(SessionAuthz::allow(ConsentMode::Prompt)),
-    };
+    // FR-163 — a session request is refused when its device's row is gone or
+    // cannot be read; a read that fails decides nothing ([`device_read`]).
+    let agent = device_read(
+        state.fleet.agents.base.find_by_id(agent_id).await,
+        |a| a.deleted_at.is_none(),
+        agent_id,
+    )?;
 
     if agent.status == AgentStatus::Quarantined {
-        return Err("device is quarantined; new sessions are blocked".to_string());
+        return Err(denied("device is quarantined; new sessions are blocked"));
     }
 
     // P6 — the device's input arbitration mode rides every allowed outcome.
@@ -870,7 +866,9 @@ pub async fn resolve_session_authz(
     // can refuse.
     let tenant = state.tenants.base.find_by_id(agent.tenant_id).await.ok();
     if tenant.as_ref().is_some_and(|t| t.is_archived) {
-        return Err("this organization is archived; new sessions are blocked".to_string());
+        return Err(denied(
+            "this organization is archived; new sessions are blocked",
+        ));
     }
     // FR-101 P2 — the org's session policy, from the same read. A row we
     // could not see refuses the features rather than guessing they are on.
@@ -1009,7 +1007,9 @@ pub async fn resolve_session_authz(
         .capped(org_session_cap));
     }
     if !permissions::has(perms, permissions::REMOTE_CONTROL) {
-        return Err("you don't have permission to control others' devices".to_string());
+        return Err(denied(
+            "you don't have permission to control others' devices",
+        ));
     }
     // FR-85 P3 — past the ADMINISTRATOR branch, recording is its own grant.
     let may_record = permissions::has(perms, permissions::RECORD_REMOTE_SCREEN);
@@ -1071,7 +1071,7 @@ pub async fn resolve_session_authz(
         .lock_ask(lock_on_end)
         .capped(org_session_cap));
     }
-    Err("you're not on this device's control allowlist".to_string())
+    Err(denied("you're not on this device's control allowlist"))
 }
 /// Stable short code for the wire. Exhaustive match so a new
 /// `remote_control::Error` variant triggers a compile error here rather
@@ -1116,10 +1116,9 @@ fn error_session_id(e: &roomler_ai_remote_control::Error) -> Option<bson::oid::O
 
 /// FR-138 — what the gate a request runs says, run again at a resume: the
 /// device's claim and the viewer's rejoin (spec §4.4). Three ways, so a read
-/// that fails is never taken for a yes or a no (P1b-1's review, H1): the
-/// request's own gate reads a device row it cannot read as "allow" and a
-/// member row it cannot read as "no permission", and neither is right for a
-/// session that is already running.
+/// that fails is never taken for a yes or a no (P1b-1's review, H1): a
+/// session that is already running is neither resumed nor ended on a read
+/// that failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ResumeGate {
     /// Allowed, with what a claim arms again: the org's maximum length and
@@ -1289,6 +1288,81 @@ pub(crate) async fn access_decision(
     }
 }
 
+/// Why [`resolve_session_authz`] refused a session request. Each refusal
+/// answers the controller with its own code ([`GateRefusal::frame`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateRefusal {
+    /// The person may not control the device: `permission_denied`, with the
+    /// sentence they read.
+    Denied(String),
+    /// FR-163 — the device's row is gone, or was never there: the answer a
+    /// device the hub does not hold gets (`agent_offline`).
+    NoDevice(ObjectId),
+    /// FR-163 — a read the gate needs failed: `internal`, with
+    /// [`ACCESS_UNCHECKED`]. The read decides nothing. What failed, and the
+    /// database's words, go to the server's line only.
+    Unread(String),
+}
+
+/// FR-163 — what a controller reads when a read its request needs failed.
+pub const ACCESS_UNCHECKED: &str =
+    "Your access to this device could not be checked just now. Try again in a moment.";
+
+impl GateRefusal {
+    /// The `rc:error` the controller reads.
+    pub fn frame(&self) -> ServerMsg {
+        let (code, message) = match self {
+            GateRefusal::Denied(why) => ("permission_denied", why.clone()),
+            GateRefusal::NoDevice(agent_id) => {
+                let e = roomler_ai_remote_control::Error::AgentOffline(agent_id.to_hex());
+                (error_code(&e), e.to_string())
+            }
+            GateRefusal::Unread(_) => ("internal", ACCESS_UNCHECKED.to_string()),
+        };
+        ServerMsg::Error {
+            session_id: None,
+            code: code.to_string(),
+            message,
+            open_nonce: None,
+        }
+    }
+}
+
+/// The server's line for a refusal.
+impl std::fmt::Display for GateRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GateRefusal::Denied(why) => f.write_str(why),
+            GateRefusal::NoDevice(agent_id) => write!(f, "device {agent_id} has no live row"),
+            GateRefusal::Unread(what) => f.write_str(what),
+        }
+    }
+}
+
+fn denied(why: &str) -> GateRefusal {
+    GateRefusal::Denied(why.to_string())
+}
+
+/// FR-163 — the request gate's read of the device row. A live row is read
+/// on. A row that is gone, never there or removed, is refused with the answer
+/// a device the hub does not hold gets. A read that fails is refused as one
+/// whose access could not be checked, and decides nothing. Pure: the unit
+/// cells hand it any answer.
+fn device_read<T>(
+    read: Result<T, roomler_ai_services::dao::base::DaoError>,
+    live: impl Fn(&T) -> bool,
+    agent_id: ObjectId,
+) -> Result<T, GateRefusal> {
+    use roomler_ai_services::dao::base::DaoError;
+    match read {
+        Ok(row) if live(&row) => Ok(row),
+        Ok(_) | Err(DaoError::NotFound) => Err(GateRefusal::NoDevice(agent_id)),
+        Err(e) => Err(GateRefusal::Unread(format!(
+            "the device could not be read: {e}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1331,6 +1405,67 @@ mod tests {
                 Err(ResumeGate::Unknown(_))
             ));
         }
+    }
+
+    /// FR-163 — a session request is refused when its device's row is gone
+    /// or cannot be read; a read that fails decides nothing. A row here is
+    /// whether it was removed.
+    #[test]
+    fn a_request_is_refused_when_its_device_row_is_gone_or_cannot_be_read() {
+        use roomler_ai_services::dao::base::DaoError;
+        let live = |removed: &bool| !*removed;
+        let id = ObjectId::new();
+        assert_eq!(
+            device_read(Ok::<bool, DaoError>(false), live, id),
+            Ok(false)
+        );
+
+        // Gone, removed or never there: the answer a device the hub does not
+        // hold gets, word for word.
+        let offline = roomler_ai_remote_control::Error::AgentOffline(id.to_hex());
+        for gone in [Ok(true), Err(DaoError::NotFound)] {
+            let refusal = device_read(gone, live, id).unwrap_err();
+            assert_eq!(refusal, GateRefusal::NoDevice(id));
+            let ServerMsg::Error {
+                session_id,
+                code,
+                message,
+                open_nonce,
+            } = refusal.frame()
+            else {
+                panic!("a refusal answers rc:error");
+            };
+            assert!(session_id.is_none() && open_nonce.is_none());
+            assert_eq!(code, error_code(&offline));
+            assert_eq!(code, "agent_offline");
+            assert_eq!(message, offline.to_string());
+        }
+
+        // A read that fails: refused as one whose access could not be
+        // checked. The database's words reach the server's line only.
+        for failed in [
+            DaoError::Validation("db words".into()),
+            DaoError::Forbidden("db words".into()),
+            DaoError::Conflict("db words".into()),
+        ] {
+            let refusal = device_read::<bool>(Err(failed), live, id).unwrap_err();
+            assert!(matches!(refusal, GateRefusal::Unread(_)), "{refusal:?}");
+            assert!(refusal.to_string().contains("db words"));
+            let ServerMsg::Error { code, message, .. } = refusal.frame() else {
+                panic!("a refusal answers rc:error");
+            };
+            assert_eq!(code, "internal");
+            assert_eq!(message, ACCESS_UNCHECKED);
+        }
+
+        // A person the gate does not admit reads the gate's own sentence.
+        let ServerMsg::Error { code, message, .. } = denied("not yours").frame() else {
+            panic!("a refusal answers rc:error");
+        };
+        assert_eq!(
+            (code.as_str(), message.as_str()),
+            ("permission_denied", "not yours")
+        );
     }
 
     fn probed(agent_id: Option<String>) -> LocalRelayDescriptor {
