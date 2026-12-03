@@ -658,6 +658,13 @@ async fn run_install_inner(
     // after its startup writes. Up to 0.4.187 one of those wrote the copy it
     // had loaded back over this wizard's, a second after it.
     let settled = settle_daemon(wfx, &config_path).await;
+    // When this process writes the machine's config, the wizard does not close
+    // while it reads that config as found and seals its parent (`main.rs`'s
+    // close guard): each runs to its end once begun. The guard ends before the
+    // enroll; the write holds one of its own (`ConfigWriter::write`).
+    #[cfg(target_os = "windows")]
+    let running =
+        (is_system_context && writer.is_local()).then(crate::unix_daemon::PrivilegedRunning::begin);
     let prepared = writer
         .prepare()
         .await
@@ -673,13 +680,20 @@ async fn run_install_inner(
     // that judged it a plain folder. #3666: only once the config was read
     // as found (`writer.prepare`): sealed first, a parent another account made
     // would read as the machine's, and a sealed folder moved into it would be
-    // folded. Best-effort: a failure is said, and the install goes on.
+    // folded. Best-effort: a failure is said, and the install goes on, unless
+    // what the machine folder holds could not be kept aside, or a folder could
+    // not be closed while the save judges what it holds: then it stops here,
+    // before the enroll spends the token.
     #[cfg(target_os = "windows")]
     if is_system_context && writer.is_local() {
-        for message in crate::machine_write::seal_parent(&config_path) {
+        let warnings = crate::machine_write::seal_parent(&config_path)
+            .map_err(crate::machine_write::Failure::fail)?;
+        for message in warnings {
             emit(on_event, ProgressEvent::PreflightWarning { message });
         }
     }
+    #[cfg(target_os = "windows")]
+    drop(running);
     // #3116 — a config was already here: a reinstall, whose MSI restarted the
     // service onto it before the write below (step 7a).
     let had_config = prepared.had_config;

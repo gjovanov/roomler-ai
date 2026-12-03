@@ -442,6 +442,20 @@ pub(crate) fn install_proven(names: Vec<String>) {
     *PROVEN.write().unwrap_or_else(|e| e.into_inner()) = names;
 }
 
+/// FR-135 R17 — the NVENC cells whose GPU-input form a probe child proved: the
+/// cells the `gpu-cross` child carries a frame to, since the route it proves
+/// hands an encoder GPU frames.
+#[cfg_attr(not(feature = "system-context"), allow(dead_code))]
+pub(crate) fn proven_nvenc() -> Vec<String> {
+    PROVEN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|name| is_nvenc(name))
+        .cloned()
+        .collect()
+}
+
 /// Whether `name`'s GPU-input form may open in this process: the probe child
 /// proved it, or this process IS the probe child, whose job is proving it. A
 /// form no child has opened never opens in the daemon (`encoder-cells` §1: a

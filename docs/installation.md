@@ -162,7 +162,7 @@ step's words (`steps.rs:305`); the download's ticks and a script's lines have
 panels of their own. The daemon's and the companion's downloads are separate
 rows. No row names an MSI flavour: `AssetResolving` is drawn nowhere, and the
 preflight says what is installed here already and what the install does to it,
-in a person's words (`label_existing`, `orchestrator_agent.rs:1785`,
+in a person's words (`label_existing`, `orchestrator_agent.rs:1799`,
 `orchestrator_unix.rs:1577`; `orchestrator_tunnel.rs:412`), for example
 "Roomler is installed for the whole computer (version 0.4.207): this install
 replaces it". A switch to the other kind is the switch's warning row to say.
@@ -285,14 +285,14 @@ new name. Two changes close it:
 
 | Where | What it does |
 |---|---|
-| the daemon's start (`agents/roomlerd/src/app.rs:4253`, `crates/agent-core/src/config.rs:4834`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
-| the wizard (`agents/roomler-setup/src/orchestrator_agent.rs:660`, `:996`) | On a perMachine reinstall it reads the config to fold into only once the daemon the MSI restarted answers on its LocalAPI (up to 90 s), which a daemon serves only after its startup saves, so an older daemon's save cannot land after the wizard's write either. After the write it asks that daemon to restart through its own LocalAPI (`RestartDaemon`, the companion's Apply now), as `install.sh` restarts the Linux unit. That is the internal arm: the restart is not counted as a crash, and an ephemeral device does not take it for the OS stop that unenrolls it. When the daemon declines or does not answer, the Done page says why: the enrollment is written and takes effect at its next start. |
+| the daemon's start (`agents/roomlerd/src/app.rs:4289`, `crates/agent-core/src/config.rs:4834`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
+| the wizard (`agents/roomler-setup/src/orchestrator_agent.rs:660`, `:1010`) | On a perMachine reinstall it reads the config to fold into only once the daemon the MSI restarted answers on its LocalAPI (up to 90 s), which a daemon serves only after its startup saves, so an older daemon's save cannot land after the wizard's write either. After the write it asks that daemon to restart through its own LocalAPI (`RestartDaemon`, the companion's Apply now), as `install.sh` restarts the Linux unit. That is the internal arm: the restart is not counted as a crash, and an ephemeral device does not take it for the OS stop that unenrolls it. When the daemon declines or does not answer, the Done page says why: the enrollment is written and takes effect at its next start. |
 
 **A reinstall of the pre-logon service needs Roomler Setup run as
 administrator.** Once that config is there, the daemon keeps its folder to
 SYSTEM and Administrators (#3073, #3609), and a wizard that is not elevated
 cannot open it. The wizard says so on its first page, before a token is pasted
-or paired (`agents/roomler-setup/src/orchestrator_agent.rs:1297`), and the
+or paired (`agents/roomler-setup/src/orchestrator_agent.rs:1311`), and the
 install refuses it before anything is downloaded (`:299`). Before the enroll it
 also stops on a config it may not read (`agents/roomler-setup/src/machine_write.rs:186`,
 never reported as a damaged config) or a folder it may not write (`:192`). The
@@ -478,10 +478,10 @@ sequenceDiagram
 | | What it does |
 |---|---|
 | the channel (`crates/roomler-setup-core/src/step_channel.rs:166`) | a named pipe the wizard makes before the prompt, named after the step's random stage folder: the first and only instance, local clients only, and SYSTEM and Administrators alone may open it. The wizard takes one connection, the step's: its process id must be the one the shell returned (`:188`). The step opens it with identification as its security quality of service (`:255`), so the wizard can tell who connected and never act as it |
-| what crosses | the server's answer to the enroll (`Issued`, `crates/agent-core/src/enrollment.rs:230`: the server, the device and organization ids, the agent token, the machine id and name, ephemeral) and the five Advanced options, nothing else. The step builds the config with the one literal `enroll` uses (`Issued::into_config`), folds it into the machine config it read itself, and writes only the machine path: no path and no other key is on the wire (`machine_write.rs:548`, `:668`) |
+| what crosses | the server's answer to the enroll (`Issued`, `crates/agent-core/src/enrollment.rs:230`: the server, the device and organization ids, the agent token, the machine id and name, ephemeral) and the five Advanced options, nothing else. The step builds the config with the one literal `enroll` uses (`Issued::into_config`), folds it into the machine config it read itself, and writes only the machine path: no path and no other key is on the wire (`machine_write.rs:583`, `:721`) |
 | who writes | `ConfigWriter::new` (`machine_write.rs:323`): the step's channel when there is one; an elevated wizard in its own process; and a limited wizard never, which stops the install instead (nothing enrolled, the token unused) |
 | a wizard that goes away | the step reads the end of the channel and exits without writing. The service is installed and waits for a machine enrollment ([the SystemContext checklist](operator-systemcontext-smoke.md), step 2a); Setup run again writes it |
-| a step that does not finish | it ends itself after 20 minutes, never in the middle of the write (`machine_write.rs:483`) |
+| a step that does not finish | it ends itself after 20 minutes, never in the middle of the write (`machine_write.rs:517`) |
 | the step's exit codes after the install | `0x5245_0001`-`0x5245_0004` (`agents/roomler-setup/src/package_step.rs:112`): the installer ran and the enrollment was not written, so Setup says to run it again with the same token |
 
 **The enroll says how it was installed** (FR-102 P3, the install trace in
@@ -578,14 +578,14 @@ file is a *normal* answer for that caller.
 |---|---|---|
 | `config::load` (`crates/agent-core/src/config.rs:3746`) | the config the process **runs on** | promotes `config.toml.prev` if it parses, without the copy's run marks (#4157) — ERROR *"…from the previous good copy"*, and the host carries on; with no usable previous copy, ERROR *"…the host must be enrolled (again)"* or *"…the host must be re-enrolled"* (`:3836`, `:3844`), and the load fails. Each line is worded for what happened to the live file (below) |
 | `config::read_if_present` (`crates/agent-core/src/config.rs:3875`) | a **probe** for a file that may legitimately not exist | `None`, and at most a `debug!` |
-| `config::load_without_restore` (`crates/agent-core/src/config.rs:5641`, #4379) | the config the macOS supervisor's **enrolled worker** runs on | the load fails as it is: no `config.toml.prev` is read and nothing is written, and that worker ends with exit 78 and its own line (below) |
+| `config::load_without_restore` (`crates/agent-core/src/config.rs:5708`, #4379) | the config the macOS supervisor's **enrolled worker** runs on | the load fails as it is: no `config.toml.prev` is read and nothing is written, and that worker ends with exit 78 and its own line (below) |
 
 A start restores a missing file too (#4157). An enrolled device's start whose `config.toml` is missing but whose `config.toml.prev`
 loads and holds an enrollment takes the single-instance lock, then `load` restores the copy with the *"config missing — RESTORED"*
 line and without its run marks, so the next start counts no crash (`agents/roomlerd/src/app/config_at_start.rs:52`,
-`agents/roomlerd/src/app.rs:4075-4080`). With no copy, or one that does not load or holds no enrollment, it stops with
+`agents/roomlerd/src/app.rs:4111-4116`). With no copy, or one that does not load or holds no enrollment, it stops with
 *"no config found"* before the lock, as before. An unenrolled one-row Mac's screen worker never restores at its start: it writes the
-person a new file with no enrollment (`agents/roomlerd/src/app.rs:4225-4237`). Nor does the macOS supervisor's enrolled worker
+person a new file with no enrollment (`agents/roomlerd/src/app.rs:4261-4273`). Nor does the macOS supervisor's enrolled worker
 (`run --supervised` without `--unenrolled`): it ends as before, with exit 78, because on a one-row Mac an earlier release converted, the person's `config.toml.prev` can still hold the enrollment that moved to root (#4184; a conversion now keeps its new file there).
 Since #4379 that worker restores no copy when its `config.toml` is there and does not load either: it ends with exit 78 and its own
 line, *"the config at … does not load (…), and this worker does not restore its last good copy"*, both files left as they are
@@ -596,8 +596,8 @@ So removing `config.toml` alone does not make a device forget its enrollment: re
 restores its missing machine config the same way (#4176), with one rule more: only from a copy that passes every check the config itself
 would. That is the machine tree's check, and the rule that `%PROGRAMDATA%\roomler`, the machine folder and the copy were the machine's
 as found (#3609, #3666, [below](#windows)), read through one function
-(`crates/agent-core/src/machine_tree.rs:1352`). While only the copy is there, the repair leaves the tree as it found it unless the
-copy, the machine folder and its keys were the machine's as found, inherited entries counted (`machine_tree.rs:789`). The service host
+(`crates/agent-core/src/machine_tree.rs:1434`). While only the copy is there, the repair leaves the tree as it found it unless the
+copy, the machine folder and its keys were the machine's as found, inherited entries counted (`machine_tree.rs:807`). The service host
 asks that function after the machine config and the SYSTEM profile's own config, the order of the worker's ladder
 (`agents/roomlerd/src/win_service/supervisor.rs:990`), so a SYSTEM-profile config that opens runs, and nothing is restored. For a copy
 that passes, it starts the SYSTEM worker, whose start restores the file as above: written from the bytes the check judged, and put in
@@ -895,10 +895,10 @@ Details worth knowing:
   the tree as it found it, a replace right on `%PROGRAMDATA%\roomler` included,
   unless that file, the folder and its keys were the machine's as found,
   inherited entries counted, and a `.prev` beside a config inherited no right for
-  another account to change it (`machine_tree.rs:789`). With neither file, it
+  another account to change it (`machine_tree.rs:807`). With neither file, it
   leaves the tree as it is (above, #4485). It repairs the attempt
   record in every case, and what was not closed stays refused at every start and
-  tick, until an elevated save writes a closed tree. An elevated save whose config does not load takes the `.prev` beside it only where a start would, by the same rule: from one a start refuses it recovers nothing, and it says so in one line (#4453, `crates/agent-core/src/config.rs:4008`). Whatever the config's state, an elevated save (its merge base, its write, and the taking of the machine folder and its parent) keeps aside each file in the machine folder that a reader loads and that was not the machine's as found, by this rule, and deletes none. Each goes to a name no reader loads (`-1` to `-9` when that name is in use, so nothing is written over): a `.prev` to `config.toml.prev.set-aside` beside it, saying `machine tree: a config.toml.prev that a start would not take is set aside`; a key file in `peer-auth\` to `peer-auth.<name>.set-aside` in the machine folder, saying `machine tree: a key file that was not the machine's as found is kept aside`, after which the device makes a new key and each browser that knew the old one warns once; `peer-auth\` itself, when it is not a plain folder or its owner is not an administrator, to `peer-auth.set-aside`, whole, saying `machine tree: peer-auth that was not the machine's as found is kept aside whole`; and a config the save refused, or one a fresh save keeps nothing of, to `config.toml.set-aside`, saying `machine tree: the machine config that was not the machine's as found is kept aside` (`crates/agent-core/src/machine_tree.rs:3681`). On a tree that passes the check, nothing is kept aside. A `.prev` whose own owner or entries were open, and which cannot be moved, stays at its name, keeping the entries it was found with as its own. Anything else that cannot be moved stops the save with every owner and entry as found, naming the file and what to do (`machine tree: a file that was not the machine's as found is not moved; the save stops`), and Setup and `roomlerd enroll --machine-global` stop there before they spend the enrollment token. With `ROOMLERD_MACHINE_TREE_CHECK=0`, a `.prev` a start would not take is still set aside, and a key file, `peer-auth\` or a config that was not the machine's is said in one line ending `ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is`, and left. A config that was not the
+  tick, until an elevated save writes a closed tree. An elevated save whose config does not load takes the `.prev` beside it only where a start would, by the same rule: from one a start refuses it recovers nothing, and it says so in one line (#4453, `crates/agent-core/src/config.rs:4008`). Whatever the config's state, an elevated save (its merge base, its write, and the taking of the machine folder and its parent) keeps aside each file in the machine folder that a reader loads and that was not the machine's as found, by this rule, and deletes none. Each goes to a name no reader loads (`-1` to `-9` when that name is in use, so nothing is written over): a `.prev` to `config.toml.prev.set-aside` beside it, saying `machine tree: a config.toml.prev that a start would not take is set aside`; a key file in `peer-auth\` to `peer-auth.<name>.set-aside` in the machine folder, saying `machine tree: a key file that was not the machine's as found is kept aside`, after which the device makes a new key and each browser that knew the old one warns once; `peer-auth\` itself, when it is not a plain folder or its owner is not an administrator, to `peer-auth.set-aside`, whole, saying `machine tree: peer-auth that was not the machine's as found is kept aside whole`; and a config the save refused, or one a fresh save keeps nothing of, to `config.toml.set-aside`, saying `machine tree: the machine config that was not the machine's as found is kept aside` (`crates/agent-core/src/machine_tree.rs:3858`). On a tree that passes the check, nothing is kept aside. A `.prev` whose own owner or entries were open, and which cannot be moved, stays at its name, keeping the entries it was found with as its own. Anything else that cannot be moved stops the save with every owner and entry as found, naming the file and what to do (`machine tree: a file that was not the machine's as found is not moved; the save stops`), and Setup, its seal of `%PROGRAMDATA%\roomler` included, and `roomlerd enroll --machine-global` stop there before they spend the enrollment token. While the save reads the machine folder, no other account can change what it holds: the folder, `%PROGRAMDATA%\roomler` and `peer-auth\` are closed to every account but SYSTEM and Administrators, each on that entry alone, and each is then set by the save's own writes as they always set it, or written back as it was found. `%PROGRAMDATA%\roomler` or `peer-auth\`, when it must close and this process may not change its DACL, stops the save the same way, and so does any of the three when the write that closes it fails (`… could not be closed while the save judges what it holds (…). The save stops: run it again as SYSTEM or from an elevated prompt`). Where this process may not change the machine folder's owner and DACL, nothing is closed and nothing is kept aside. With `ROOMLERD_MACHINE_TREE_CHECK=0`, a `.prev` a start would not take is still set aside, and a key file, `peer-auth\` or a config that was not the machine's is said in one line ending `ROOMLERD_MACHINE_TREE_CHECK=0, so it is left where it is`, and left. A config that was not the
   machine's is never run, never folded into (below), and `roomlerd re-enroll` and `roomlerd
   org` refuse it with nothing sent (they load only the config file they judged, read through
   the same open file). Such a device stays without SYSTEM mode until the entry is removed and
@@ -938,15 +938,15 @@ Details worth knowing:
   step that ran the installer for one started without elevation) and
   `roomlerd enroll --machine-global` take the machine folder and
   `%PROGRAMDATA%\roomler` for Administrators before they save
-  (`crates/agent-core/src/config.rs:5295`): the repair takes over nothing
+  (`crates/agent-core/src/config.rs:5356`): the repair takes over nothing
   another account owns, and a person's daemon may have made both to stage
   received files before the service ever ran. The folder's owner and nothing
   else; for `%PROGRAMDATA%\roomler` its owner, and what it inherits derived
   again for that owner, so the entry `%PROGRAMDATA%` hands whoever made it
-  names Administrators (`machine_tree.rs:1082`). A link is refused, never taken
+  names Administrators (`machine_tree.rs:1137`). A link is refused, never taken
   over. What that person made below them stays theirs. Setup also seals
   `%PROGRAMDATA%\roomler` (rc.52), through one handle to it, the one on which
-  it was judged a plain folder (#4488, `machine_tree.rs:1132`): no step after
+  it was judged a plain folder (#4488, `machine_tree.rs:1202`): no step after
   that check names it by path. Its new DACL is planned before anything is
   written; then Administrators are made its owner, and that DACL, protected,
   with full control for SYSTEM and Administrators, is written in one call. The
@@ -956,7 +956,7 @@ Details worth knowing:
   warns. And with
   `roomlerd adopt-enrollment` they carry an
   existing machine config over only when it is private to the computer's
-  administrators once the repair has run (`machine_tree.rs:1532`), and was the
+  administrators once the repair has run (`machine_tree.rs:1614`), and was the
   machine's as found before it (#3666; Setup reads it before it seals
   `%PROGRAMDATA%\roomler`): one that is not is set aside, and a fresh one is
   written in its place, keeping no `.prev` and no key this build does not know
@@ -1634,7 +1634,7 @@ install's update, which has no service, logs nothing about the switch, #3889),
 and otherwise KeepSystemContext follows the record of the last
 `enable-system-context` or `disable-system-context`. A carried switch never
 overrides that decision, so `set-service-env-var` says to use those two verbs for
-it (`agents/roomlerd/src/app.rs:6658`). A block larger than 64 KiB is not carried
+it (`agents/roomlerd/src/app.rs:6722`). A block larger than 64 KiB is not carried
 (`carry.rs:47`). An entry with no `=` after its name is left out alone, because
 the restore refuses any block that holds one, and the log names it by the name
 characters it starts with, never what follows (`carry.rs:219`, `carriable`).
@@ -1703,7 +1703,7 @@ restore writes only the new entry's `Environment`.
 **The one new way an upgrade can fail.** An entry the old release ran with but
 the new one cannot start with used to be dropped, and the upgrade succeeded. Now
 it is carried, and every SystemContext action restarts the service and waits up
-to 120 s for RUNNING (`agents/roomlerd/src/app.rs:6525`,
+to 120 s for RUNNING (`agents/roomlerd/src/app.rs:6589`,
 `agents/roomlerd/src/win_service/environment.rs:409`):
 
 | The run | The action that runs | What that entry does to the upgrade |
@@ -1929,7 +1929,7 @@ upgrade the old product goes first: `MajorUpgrade` removes it right after `Insta
 before the new product's cleanup, `service install --as-service` and SystemContext step.
 
 `resolve_config_path` repairs the machine tree for every SYSTEM command
-(`agents/roomlerd/src/app.rs:1157`), so the first `machine tree: repaired` line comes from the
+(`agents/roomlerd/src/app.rs:1182`), so the first `machine tree: repaired` line comes from the
 first of these steps to run: on an install or a repair the cleanup step, and on an upgrade the
 old product's `service uninstall --as-service`, then the new product's cleanup step. It is in
 this log once that step's build has #3230. Which step writes it is read from the source, not
@@ -1940,23 +1940,23 @@ What a step writes, in order. Its own lines have the target `roomler_node_core::
 
 | Line | Fields | Written by |
 |---|---|---|
-| `installer step started: roomlerd <verb and arguments>` | `version`, `pid`, `account` (the process's SID, `S-1-5-18` for LocalSystem) | `begin_step` (`crates/agent-core/src/logging.rs:680`), right after `logging::init` (`agents/roomlerd/src/app.rs:1651`) |
+| `installer step started: roomlerd <verb and arguments>` | `version`, `pid`, `account` (the process's SID, `S-1-5-18` for LocalSystem) | `begin_step` (`crates/agent-core/src/logging.rs:680`), right after `logging::init` (`agents/roomlerd/src/app.rs:1676`) |
 | everything the verb logs | as the verb logs it | the verb |
 | each answer: `Service registered…`, `Service reconfigured in place…`, `Service deregistered`, the cleanup's summary, the SystemContext verbs' answers | none | `answer` (`crates/agent-core/src/logging.rs:698`): on stdout as before, and inside a step in the log |
-| `installer step ended: roomlerd <verb and arguments>`, INFO | `exit_code`, `elapsed_ms`, `result` (the last answer) | `end_step` (`crates/agent-core/src/logging.rs:717`), from `main` (`agents/roomlerd/src/app.rs:1414`) |
+| `installer step ended: roomlerd <verb and arguments>`, INFO | `exit_code`, `elapsed_ms`, `result` (the last answer) | `end_step` (`crates/agent-core/src/logging.rs:717`), from `main` (`agents/roomlerd/src/app.rs:1439`) |
 | `installer step failed: roomlerd <verb and arguments>`, ERROR | `exit_code`, `elapsed_ms`, `error` (the whole cause chain) | the same |
 
 `end_step` ends with `logging::finish` (`crates/agent-core/src/logging.rs:749`). It drops the
 file writer's guard, which writes every queued line before the process exits. The guard lives
 in a static, and no exit drops a static: without the flush, one run in six of the test below
 lost the last 1,101 of its 20,000 lines, and the answer and the end line with them. A restart
-exit flushes the same way instead of sleeping 200 ms (`agents/roomlerd/src/app.rs:2335`).
+exit flushes the same way instead of sleeping 200 ms (`agents/roomlerd/src/app.rs:2371`).
 
 One function decides which commands take the installer role: `is_installer_step`
-(`agents/roomlerd/src/app.rs:1443`). It gives the role to `service install` and
+(`agents/roomlerd/src/app.rs:1468`). It gives the role to `service install` and
 `service uninstall` with `--as-service`, to `cleanup-legacy-install --target-flavour perMachine`,
 and to the three SystemContext verbs. `the_installer_role_is_what_each_msi_runs_as_local_system`
-(`agents/roomlerd/src/app.rs:8269`) reads every custom action with an `ExeCommand` in both WiX
+(`agents/roomlerd/src/app.rs:8305`) reads every custom action with an `ExeCommand` in both WiX
 files, parses the command with the CLI's own parser, and holds `Impersonate='no'` to the
 installer role and `Impersonate='yes'` to none, so a verb added to either MSI cannot miss it.
 
@@ -1972,7 +1972,7 @@ whole stack with no level, which tracing reads as TRACE in every daemon that kee
 and `init_keeps_the_level_of_the_default_filter` keeps one out. With no log folder it can
 write, the console keeps them too. One line moved:
 `service uninstall --as-service` logs `Companion login start removed.` rather than printing it
-(`agents/roomlerd/src/app.rs:6466`), and its answer stays `Service deregistered`.
+(`agents/roomlerd/src/app.rs:6502`), and its answer stays `Service deregistered`.
 
 Read the log with `roomler logs --source installer` on the device, or through `roomler exec`
 ([Fleet RPC](fleet-rpc.md)). One table names every service role's log, `ServiceLogRole::ALL`
@@ -1992,8 +1992,8 @@ step shows what it always showed (`crates/agent-core/src/logging.rs:2245`). A da
 run in a child with a log file and a console, leaves tracing at the default filter's own level,
 INFO, not TRACE (`crates/agent-core/src/logging.rs:2288`). The Windows lane runs the module
 beside `stderr_capture` (`.github/workflows/ci.yml:2024`). In `roomlerd`,
-`the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:8363`) and
-`a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:8396`)
+`the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:8399`) and
+`a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:8432`)
 pin the role per command and the end line of a failure.
 
 ### Where a step on the service account finds its folders (#3702)
@@ -2003,10 +2003,10 @@ folder they name from the system, never from the environment they were started w
 
 | What | Where it comes from | Code |
 |---|---|---|
-| The folder variables of a process on the service account | Set first thing in `main`, before the process has a second thread: the machine's (`ProgramData`, `ProgramFiles` and the rest) from the kernel and the machine's registry, and `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` of the service account's own profile. A process on any other account keeps the environment the system gave it. | `crates/agent-core/src/appdirs.rs:536`, `agents/roomlerd/src/app.rs:1393` |
+| The folder variables of a process on the service account | Set first thing in `main`, before the process has a second thread: the machine's (`ProgramData`, `ProgramFiles` and the rest) from the kernel and the machine's registry, and `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` of the service account's own profile. A process on any other account keeps the environment the system gave it. | `crates/agent-core/src/appdirs.rs:536`, `agents/roomlerd/src/app.rs:1418` |
 | The machine's data and program folders | `machine_program_data`, `machine_program_files`: the machine's registry, on the kernel's system drive. The machine tree, the SystemContext attempt record, the per-Machine install folder, the peer-presence marker and the cleanup step's service-log sweep are rooted there. | `crates/agent-core/src/appdirs.rs:516`, `crates/agent-core/src/appdirs.rs:527` |
 | The service account's profile | `system_profile`: the machine's profile list entry for `S-1-5-18` (`profile_of_account`), else `config\systemprofile` in the system directory. | `crates/agent-core/src/appdirs.rs:578`, `crates/agent-core/src/appdirs.rs:537` |
-| The SystemContext ladder's second rung | The profile config, only when it lies in that profile; the service host asks the same question. | `agents/roomlerd/src/app.rs:1123`, `agents/roomlerd/src/win_service/supervisor.rs:977` |
+| The SystemContext ladder's second rung | The profile config, only when it lies in that profile; the service host asks the same question. | `agents/roomlerd/src/app.rs:1148`, `agents/roomlerd/src/win_service/supervisor.rs:977` |
 | The one-time folder move | Only for the account that owns the folders (`may_migrate`): never in an installer step, and only over folders in the profile the system names for the account the process runs as (its profile list entry, found by its SID; on Unix its home in the account database, `own_home`), by no link below it (`kept_in_place`). On Linux the move of root's config into `/etc/roomler` keeps the same rule. A folder left in place says why in the daemon's log, and the read-both resolution keeps working. | `crates/agent-core/src/appdirs.rs:1014`, `crates/agent-core/src/appdirs.rs:1023`, `crates/agent-core/src/appdirs.rs:873`, `crates/agent-core/src/appdirs.rs:1261`, `crates/agent-core/src/appdirs.rs:979` |
 | The one-time sweep of the vacated install folder | Reached by handle from the folder it lives below (FR-145): the machine's `Program Files` for a per-Machine install; for a per-User one, the profile the system records for the step's own account, found by its SID, then `AppData\Local\Programs`. Each folder on the way is opened below the one above it, never through a link. The product files are deleted below the held folder, and the folder itself, when empty, through the held folder above it. A folder that is a link, or sits below one, is left as it is, with a line that names it. | `agents/roomlerd/src/install_cleanup.rs:308`, `agents/roomlerd/src/install_cleanup.rs:349` |
 | The service logs of the cleanup step (`cleanup-legacy-install --target-flavour perUser`, run by hand) | Both segments' `service-logs` (the `roomler` app segment's and the retired one's, below `ProgramData\roomler`), FR-145: `ProgramData` held by handle, `roomler\<segment>` walked below it, never through a link, and `service-logs` removed bottom-up by handle through that walk (`HeldPath::remove_tree`). A link on the way or in the tree is never followed and never deleted: that tree stays, with a line that names the link, and the other segment's is still handled. | `agents/roomlerd/src/install_cleanup.rs:1112`, `agents/roomlerd/src/install_cleanup.rs:1160` |
@@ -2031,7 +2031,7 @@ folder, so the two cannot disagree (`macos_config_dir_in_home`,
 if it exists, else the OLD one (`machine_global_dir`, `crates/agent-core/src/appdirs.rs:811`).
 
 **How the folder move runs.** It runs when `roomlerd` starts, before logging starts and before
-anything asks for one of its folders (`agents/roomlerd/src/app.rs:1598`), and not while the
+anything asks for one of its folders (`agents/roomlerd/src/app.rs:1623`), and not while the
 desktop companion runs (`crates/agent-core/src/appdirs.rs:965`). The per-user pairs are the
 config folder, then the Roaming data, then the Local data (on Linux the config, then the data; on
 macOS one folder); the machine folder is a pair of its own (`crates/agent-core/src/appdirs.rs:971`,
@@ -2085,7 +2085,7 @@ profile, or the machine's data folder) or is reached through a link below it (`k
   daemon, which runs unelevated, merges at its next start, so the merge never runs above the
   integrity level of the folder owner's own processes. When the token cannot be read, the merge
   is left too (`DataMerge`, `crates/agent-core/src/appdirs.rs:1543`;
-  `agents/roomlerd/src/app.rs:7987`). A data folder whose NEW folder is not there still moves by
+  `agents/roomlerd/src/app.rs:8023`). A data folder whose NEW folder is not there still moves by
   one rename.
 - Every run writes a note that names what it moved, what it kept beside, and what it left for
   the next start (`crates/agent-core/src/appdirs.rs:1656`).
@@ -2326,7 +2326,7 @@ neither line: its CLI names itself after an install (`installed: roomler <v>`, `
 dash, bash 5 and bash 3.2 (macOS's `/bin/sh`), both bashes in POSIX mode, against stand-ins for the
 feed, the downloads, `sudo` and the daemon. It checks every line above, that no control byte but newline
 and tab reaches the output, and that each case runs the commands `scripts/install-sh-output-check.calls`
-records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3235-3246`).
+records for its mode. CI runs it in the "macOS post-install roads" job (`.github/workflows/ci.yml:3241-3252`).
 Since #3931 it also runs every mode with every stand-in reading its stdin on every call, under dash
 with the script padded so that one of dash's 8 KiB reads ends inside the main block (from the
 `# ─── main ─` line to the end), and with the script cut short at sampled lines above the main block,
@@ -2385,7 +2385,7 @@ and with `set -o pipefail` (bash, zsh) the pipeline's status is curl's.
 
 The daemon's `.deb` has to start on a host with nothing on it: a bare server, a
 container, a cluster node. FFmpeg, libvpx and libva ride in the package, so
-`depends` is short (`agents/roomlerd/Cargo.toml:958`), and every name in it backs
+`depends` is short (`agents/roomlerd/Cargo.toml:964`), and every name in it backs
 a library the binary links directly:
 
 | `Depends` | Why it reads this way |
@@ -2607,11 +2607,11 @@ sequenceDiagram
     | a config that does not load, with no usable `.prev` | *"written fresh: the config here could not be read and had no usable last good copy (kept as …`.unreadable`)"* | `:58-65` |
     | a config that does not load, whose `.prev` loads and holds no enrollment | *"written into the config's last good copy, which held no enrollment (its settings kept); the config here could not be read (kept as …`.unreadable`)"* | `:66-73` |
     | Windows, the machine-global config, not private to its administrators (#3609) | *"written fresh: the config here was not private to this computer's administrators, so nothing of it was carried over"* | `:74-76` |
-    | an enrolled config | the words it always had: refreshed, replaced, refreshed org, appended | `agents/roomlerd/src/app.rs:3328-3335` |
+    | an enrolled config | the words it always had: refreshed, replaced, refreshed org, appended | `agents/roomlerd/src/app.rs:3364-3371` |
 
     The record is made where the read is matched
-    (`agents/roomlerd/src/app.rs:3247-3277`) and the words are chosen at
-    `:3327`. A copy that could not be kept says why instead of where, and the
+    (`agents/roomlerd/src/app.rs:3283-3313`) and the words are chosen at
+    `:3363`. A copy that could not be kept says why instead of where, and the
     WARNING above it is unchanged.
   - A system scope's machine id is **derived from the host name** (the person
     cannot read the one in root's config). On a renamed host, or a VM cloned
@@ -3392,11 +3392,11 @@ console user are skipped and every root row runs as on any install
   (`crates/agent-core/src/appdirs.rs:346`). The person's `live.roomler.roomler`
   is made by the person's own processes. On a Mac where an earlier root step made
   it, the screen worker's config write fails with an error that names the folder,
-  its owner and its mode (`agents/roomlerd/src/app.rs:4031`, `:4232`). The
+  its owner and its mode (`agents/roomlerd/src/app.rs:4067`, `:4268`). The
   macOS release build (`viewer-indicator-macos`,
   `.github/workflows/release-agent.yml:2915`) runs the AppKit `main`
-  (`agents/roomlerd/src/app.rs:1295`), which cannot return the error for std
-  to print: its daemon thread exits 1 itself (`:1327-1329`). That thread
+  (`agents/roomlerd/src/app.rs:1320`), which cannot return the error for std
+  to print: its daemon thread exits 1 itself (`:1352-1354`). That thread
   writes the error on stderr as std prints it for the other `main`, `Error:`
   and then every cause, before it logs it through tracing
   (`agents/roomlerd/src/daemon_error.rs:26`, `:34`). A failed write is
@@ -3741,7 +3741,7 @@ described above.
 ⚠️ **A stopped (`SIGSTOP`) worker cannot stand in for an old one.** When its
 daemon dies, the worker's process group becomes orphaned with a stopped member,
 so the kernel sends the whole group SIGHUP and then SIGCONT (POSIX). roomlerd
-handles SIGTERM and SIGINT, not SIGHUP (`agents/roomlerd/src/app.rs:3829`), so
+handles SIGTERM and SIGINT, not SIGHUP (`agents/roomlerd/src/app.rs:3865`), so
 the worker is gone before the next daemon's reap looks. That exit is abrupt, and
 the next worker counts it as a crash (`crash_count=1`). This is harmless while
 `last_known_good_version` is the running release: `should_rollback` never rolls
@@ -4520,7 +4520,7 @@ Macs on 2026-11-24 ([field log](fr/FR-151-mac-update-waits-for-live-work.md#fiel
 **What `roomlerd self-update` says (#4423).** The person's ask is a `roomlerd
 self-update` run as the console person. The companion's "Install update" runs it
 and shows what it prints in the Updates card (`cmd_apply_update`,
-`agents/roomler-desktop/src/commands.rs:2403`). Once it has woken the helper, it
+`agents/roomler-desktop/src/commands.rs:2533`). Once it has woken the helper, it
 prints one line about what the helper does with the ask, and that depends on
 whether the Mac has a root half. The helper's own reading of that half is out of
 a person's reach: `/var/run/roomler` is root's alone, and the person socket never
@@ -4530,7 +4530,7 @@ keeps the connection only when root serves it, sends nothing, and gives up after
 500 ms: the evidence of a root half that `roomler status` reads
 (`macos_root_half_serves_me`, `crates/localapi/src/lib.rs:5997-6010`). The look is
 `root_half_seen` (`agents/roomlerd/src/helper_gate.rs:503-519`), the call is in
-`self_update_cmd` (`agents/roomlerd/src/app.rs:6824-6845`), and the lines are
+`self_update_cmd` (`agents/roomlerd/src/app.rs:6860-6881`), and the lines are
 `ask_recorded_says` and `NO_ASK_SAYS` (`helper_gate.rs:530-558`):
 
 | The ask | What the look finds | The line | Why it holds |
@@ -4738,7 +4738,7 @@ SIGPIPE, and the failed pipe read as "idle", as did a print that failed.
 container: a case for each reading, one where launchctl writes its answer in
 pieces, and a daemon that hangs on shutdown. CI's "macOS post-install roads"
 job runs it under the container's bash and again under bash 3.2, the version
-macOS ships (`--bash 3.2`, `.github/workflows/ci.yml:3233-3234`), and "macOS overlay
+macOS ships (`--bash 3.2`, `.github/workflows/ci.yml:3239-3240`), and "macOS overlay
 compile check" parses the script with a Mac's own `/bin/bash` (`bash -n`,
 `:1585-1590`).
 
@@ -4893,7 +4893,7 @@ flowchart TD
 
 ⚠️ **Stop through the manager before any file goes.** The stop is a SIGTERM,
 the daemon's clean stop: it takes back the exit routes and the DNS steer it put
-in the host (FR-97 P0e's `purge_after_daemon`, `agents/roomlerd/src/app.rs:2297`),
+in the host (FR-97 P0e's `purge_after_daemon`, `agents/roomlerd/src/app.rs:2333`),
 and an ephemeral device unenrolls itself. Delete the files first and the host
 keeps pins and a steer that nothing installed will ever heal.
 
@@ -4967,8 +4967,8 @@ The rule has four homes, word for word, each with the same table test
 belongs in is shared by all of them: the relay's one Roomler dependency is the wire
 crate, and the CLI does not depend on `roomler-node-core`. Each home's doc comment names
 the others, so `git grep -n NO_COLOR -- '*.rs'` lists all four. `roomlerd cli`
-dispatches before the daemon's `logging::init` (`agents/roomlerd/src/app.rs:1517`, on a
-Mac `:1302`; `logging::init` is at `:1637`), so it logs, and colours, as the CLI does.
+dispatches before the daemon's `logging::init` (`agents/roomlerd/src/app.rs:1542`, on a
+Mac `:1327`; `logging::init` is at `:1662`), so it logs, and colours, as the CLI does.
 
 A new console cannot skip the rule unseen. The root `clippy.toml` lists every
 tracing-subscriber constructor that starts a fmt layer or subscriber under
@@ -5016,7 +5016,7 @@ nothing (`agents/roomler-setup/src/front/app.js:1802`, written with `textContent
 keeps them in memory only. The scripts that strip the codes with `sed`
 (`scripts/e2e-nightly.sh:258`, `scripts/fr139-restart-cell.sh:126`,
 `scripts/aws-testbox/guest-roomlerd.sh:31`) change nothing on plain text, and the PoP
-README's grep of the relay's log (`scripts/relay-pop/README.md:283`) matches message
+README's grep of the relay's log (`scripts/relay-pop/README.md:285`) matches message
 text, which was never coloured. `scripts/install-sh-output-check.sh` counts every
 control byte but newline and tab in the script's output
 (`scripts/install-sh-output-check.sh:475`) against a stand-in daemon (`:315`), so it

@@ -509,6 +509,11 @@ mod tunnel_client_presence_tests;
 /// holder of `MANAGE_AGENTS`.
 #[cfg(test)]
 mod tunnel_enroll_tests;
+/// #4821 — a tunnel open whose exit is not connected is answered at once,
+/// with a code every client retries, and the retry opens on quic-v1 once the
+/// exit is back.
+#[cfg(test)]
+mod tunnel_open_exit_not_connected_tests;
 /// An org's tunnel policies are read and written under `MANAGE_AGENTS`, the
 /// bit decided before the policy or the body is read; the forward itself is
 /// the policy's to decide.

@@ -1706,6 +1706,22 @@ impl AgentPeer {
             &media_paths,
         );
 
+        // FR-135 R17 (D19 = C) — the `gpu-cross` proof, in the SYSTEM worker,
+        // when this session's `cross_adapter` or `copy_readback` is on: on a
+        // thread of its own that this session never waits for, its state in the
+        // plan just started. The session's end ends the child.
+        #[cfg(all(
+            target_os = "windows",
+            feature = "system-context",
+            feature = "mf-encoder",
+            feature = "scrap-capture"
+        ))]
+        crate::system_context::gpu_cross::at_session_start(
+            session_id,
+            &media_paths,
+            session_end.clone(),
+        );
+
         // Start the capture→encode→track pump. The pump is self-regulating:
         // with no capture backend compiled in, open_default returns a Noop
         // that parks forever, producing no samples. Phase Y.3:

@@ -160,6 +160,9 @@ mod tests {
                 "agent_on_other_pod",
                 "device is homed on another pod; re-dial and retry",
             ),
+            // #4821 — an open whose exit is not connected: retried on the
+            // client's backoff, so the retry opens once the exit is back.
+            open_error("agent_offline", "device is not connected; retry the open"),
             open_error(
                 "origin_lookup_failed",
                 "originating tunnel client could not be read; retry the open",

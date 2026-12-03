@@ -47,7 +47,7 @@ const WITHIN: Duration = Duration::from_secs(2);
 const DISCONNECTED: &str = "remote-control agent WS disconnected";
 
 /// The pod's settings for a cell: the pause, and the token rotation.
-fn paused(rotation: bool) -> impl FnOnce(&mut roomler_ai_config::Settings) {
+fn paused(rotation: bool) -> impl Fn(&mut roomler_ai_config::Settings) + Clone {
     move |s| {
         s.rc.registration_row_check_pause = Some(PAUSE);
         s.rc.agent_token_rotation = rotation;
@@ -324,8 +324,7 @@ async fn a_registered_connection_is_taken_by_its_devices_removal() {
 /// connection, and the device hears the goodbye once, then the close frame.
 #[tokio::test]
 async fn a_registered_connection_is_taken_by_its_devices_removal_on_another_pod() {
-    let (app1, app2) =
-        TestApp::spawn_pair(|s| s.rc.registration_row_check_pause = Some(PAUSE)).await;
+    let (app1, app2) = TestApp::spawn_pair(paused(false)).await;
     if app1.state.redis_pubsub.is_none() {
         eprintln!("skipping: no Redis available");
         return;

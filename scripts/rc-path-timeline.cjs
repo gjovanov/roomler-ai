@@ -487,7 +487,7 @@ const FIELDS = {
   // order DROP_CAUSES names them and the agent writes them
   shed: ['dropped_stale', 'since_last'],
   drops: ['dropped_stale', 'since_last', 'dropped_full', 'full_since_last', 'dropped_backpressure', 'backpressure_since_last', 'dropped_unrouted', 'unrouted_since_last'],
-  derp: ['napped_s', 'silent_s', 'paused_s', 'wait_ms', 'left'],
+  derp: ['napped_s', 'silent_s', 'paused_s', 'lived_ms', 'wait_ms', 'left'],
 };
 
 /** The rows a kind's line prints as, where they are not one row of its name. */
@@ -2902,7 +2902,7 @@ function selfTest() {
   check('KEPT: no /derp kind projects relay or e, and no kind e', Object.keys(KEPT).every((k) => KEPT[k].every((x) => !(x in thenOf(k)))) && projecting('e') === '');
   check(
     'the /derp lines leave their counts, as numbers only',
-    FIELDS.shed.concat(FIELDS.drops, FIELDS.derp).length === 15 && DERP_KINDS.every((k) => FIELDS[k].every((x) => asNumber(k, x))) && DERP_KINDS.every((k) => NUMBER_KINDS.includes(k)),
+    FIELDS.shed.concat(FIELDS.drops, FIELDS.derp).length === 16 && DERP_KINDS.every((k) => FIELDS[k].every((x) => asNumber(k, x))) && DERP_KINDS.every((k) => NUMBER_KINDS.includes(k)),
   );
   check(
     'the /derp patterns read the drop line, the shed line and the lifecycle lines, and none of the other "overlay derp:" lines',

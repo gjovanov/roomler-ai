@@ -379,7 +379,7 @@ roles do not.
   The rest of the network module's gated writes followed in #4218, and a guard now
   holds the order in every module ([below](#a-gated-write-decides-its-gate-before-it-reads-its-body)).
 - ⚠️ **The forward itself reads no permission bit, and must not.**
-  `handle_forward_request` (`crates/modules/network/src/tunnel.rs:1543`) asks only
+  `handle_forward_request` (`crates/modules/network/src/tunnel.rs:1570`) asks only
   the policies: default deny, first match. The policy IS the grant. It exists to let
   people who hold no management bit reach what a holder named them for, so a bit on
   the forward would either defeat it or repeat it. When a policy names a role, the
@@ -693,26 +693,36 @@ the config file it judged, read through the same open file. It opens the file
 once, never through a link: the as-found rule and the check read the file's
 owner and DACL through that handle, and the bytes it folds come through it too
 (`crates/agent-core/src/config.rs:4008`; `open_config` and `may_fold`,
-`crates/agent-core/src/machine_tree.rs:1481`, `:1532`). A file it could not
+`crates/agent-core/src/machine_tree.rs:1563`, `:1614`). A file it could not
 judge as the machine's, a link, a folder, or a path in a folder below the
 machine folder is never folded into, whatever `ROOMLERD_MACHINE_TREE_CHECK`
 reads. A file that does not open for any other reason is still judged, by the
 same rule, and a refusal reads as a config that is not the machine's
-(`may_recover`, `crates/agent-core/src/machine_tree.rs:1556`).
+(`may_recover`, `crates/agent-core/src/machine_tree.rs:1639`).
 
 Each elevated save of the machine config, the service's own included, keeps
 aside each file in the machine folder that a reader loads and that was not the
 machine's as found, by the same rule: the `.prev`, each key file in
 `peer-auth\`, and a config it refuses or keeps nothing of. Each goes to a name
 no reader loads, and none is deleted (`keep_aside_what_was_not_the_machines`,
-`crates/agent-core/src/machine_tree.rs:3681`). One it cannot move stops the
-save with every owner and entry as found, and Setup and `roomlerd enroll
---machine-global` stop before they spend the enrollment token.
+`crates/agent-core/src/machine_tree.rs:3858`). While such a save reads the
+machine folder, no other account can change what it holds: the folder, its
+parent and `peer-auth\` are closed to every account but SYSTEM and
+Administrators, each through its own handle and on that entry alone, and each
+is then set by the save's own writes as they always set it, or written back as
+it was found (`close_and_keep_aside`,
+`crates/agent-core/src/machine_tree.rs:4120`). One it cannot move stops the save
+with every owner and entry as found, and so does the parent or `peer-auth\` when
+it must close and this process may not change its DACL, or any of the three when
+the write that closes it fails; Setup, its seal of `%ProgramData%\roomler`
+included, and `roomlerd enroll --machine-global` stop there before they spend
+the enrollment token. Where this process may not change the machine folder's
+owner and DACL, nothing is closed and nothing is kept aside.
 
 At the same location, `roomlerd re-enroll` and `roomlerd org` load only the
 config file they judged as the machine's, read through the same open file
-(`crates/agent-core/src/config.rs:5159`; `may_load`,
-`crates/agent-core/src/machine_tree.rs:1608`). The as-found rule reads the
+(`crates/agent-core/src/config.rs:5220`; `may_load`,
+`crates/agent-core/src/machine_tree.rs:1692`). The as-found rule reads the
 file's owner and DACL through that handle, with no repair, and the bytes they
 load come through it too. A config that was not the machine's as found is
 refused, or with `ROOMLERD_MACHINE_TREE_CHECK=0` logged and loaded. A link, a
@@ -720,6 +730,20 @@ folder, a file this process may not read, or one that does not open for any
 other reason is refused, whatever that switch reads. With no config there,
 `roomlerd re-enroll` refuses, and the `roomlerd org` verbs load only the copy a
 start would restore it from (#4176).
+
+On the same host, the desktop companion of a machine-wide service uses the
+machine config (`active_config_in`, `agents/roomler-desktop/src/commands.rs:461`;
+`read_machine_config`, `crates/agent-core/src/config.rs:5152`) only when it
+judged that file the machine's as found, by the same rule, read through the same
+open file, with the check always on, whatever `ROOMLERD_MACHINE_TREE_CHECK` reads
+(that switch is the service's). Choosing and reading the machine config repairs
+nothing, reads no copy and writes nothing there. Otherwise the companion uses the
+person's own per-user config: with no config there, with one this process may
+not read, and, with one WARN, with one that was not the machine's as found, which
+is what the service runs on such a host (#3387). One that does not open for any
+other reason leaves no config in use, and each action says to try again. Every
+action of the companion acts on the config in use, or on the device service's own
+answer ([`desktop-companion.md`](desktop-companion.md) §3.3, #4787).
 
 The SYSTEM service's FR-94 anchor is no file: it is read only from `HKLM\SOFTWARE\Roomler\ExecService`, a key that SYSTEM or Administrators own and no other account may change, read or create, below a parent no other account may change, neither of them a registry link (#3737, [`fleet-rpc.md`](fleet-rpc.md#where-the-anchor-lives-3737)). A writer makes a key that fails that check again rather than sealing it where it stands, so a handle opened while it was loose reaches nothing.
 
@@ -798,7 +822,7 @@ The sites on it since P1:
 | The install clean-up's per-Machine arm | `roomler\<segment>` walked below `ProgramData`, then `remove_tree("service-logs")` | `agents/roomlerd/src/install_cleanup.rs:1160` |
 | The install clean-up's per-user arm | the profile the system records for the session account's SID (`ProfileList`), never `C:\Users\<name>`, which can be another account's folder or none; then `AppData\<area>\roomler` walked and `remove_tree(<segment>)` | `agents/roomlerd/src/install_cleanup.rs:1042`, `agents/roomlerd/src/system_context/user_profile.rs:62` |
 | The sweep of the vacated install folder | the folder above it walked from its base, then `remove_file` per product file and `remove_empty_dir` | `agents/roomlerd/src/install_cleanup.rs:349` |
-| #3737's readers (`PrivateFolder::open`, the earlier anchor files' deletes) | `HeldPath::below(ProgramData, dir)` | `crates/agent-core/src/machine_tree.rs:1987` |
+| #3737's readers (`PrivateFolder::open`, the earlier anchor files' deletes) | `HeldPath::below(ProgramData, dir)` | `crates/agent-core/src/machine_tree.rs:2071` |
 | The machine config's key files the daemon writes: a device key (`peer-auth\<tenant>.json`) and the browser keys (`<tenant>.controllers.json`), #3956 | `HeldPath::base(<machine folder>)`, then `open_or_make_dir("peer-auth", Seal::Private)`: opened as it is, or made sealed, with no leaf policy, since the keys folder is FR-94's to repair; then `write_file(.., Seal::Private)`, so each file comes out as that repair leaves it. A link at `peer-auth` leaves the key unwritten, and the hello offers none | `agents/roomlerd/src/peer_auth.rs:1193`, `crates/agent-core/src/machine_tree/held.rs:453` |
 
 P2 put the service logs on it (next table). P3 moves the remaining SYSTEM writers below
@@ -819,7 +843,7 @@ swapped. A process with no role, and every platform but Windows, writes as befor
 |---|---|---|
 | The day's log | `append_file("<basename>.<YYYY-MM-DD>")`, tracing-appender's daily name, a new one each UTC day, rolled forward only. A day whose file cannot be opened keeps the day before's, as tracing-appender's roll does | `crates/agent-core/src/logging/held_logs.rs:302`, `crates/agent-core/src/logging/held_logs.rs:365` |
 | The prune, the panic file, stderr's file (#3292, #3438) | `entries` and `remove_file`, by the same name and age rule; `write_file`; `append_file` twice, the cap read from the file itself, never from the folder's listing, which NTFS updates lazily for a file open for writing | `crates/agent-core/src/logging.rs:1166`, `crates/agent-core/src/logging.rs:1218`, `crates/agent-core/src/logging.rs:863` |
-| The daemon's encoder caps cache, install record, wedged MSI log and update-attempt marker | `write_file`; the cache read with `read_file`; the wedged log's slot before with `rename_file` | `agents/roomlerd/src/encode/caps_cache.rs:317`, `:337`, `agents/roomlerd/src/post_install.rs:272`, `agents/roomlerd/src/post_install.rs:1000`, `agents/roomlerd/src/updater.rs:261` |
+| The daemon's encoder caps cache, install record, wedged MSI log and update-attempt marker | `write_file`; the cache read with `read_file`; the wedged log's slot before with `rename_file` | `agents/roomlerd/src/encode/caps_cache.rs:319`, `:339`, `agents/roomlerd/src/post_install.rs:272`, `agents/roomlerd/src/post_install.rs:1000`, `agents/roomlerd/src/updater.rs:261` |
 
 Every handle a writer keeps open there appends and reads attributes, nothing more: the
 one `append_file` gives holds `DELETE`, for what it finds at the name and deletes, so it
@@ -904,8 +928,8 @@ as it is only after a check of its own shape:
 | Logged as it is | The check it passed |
 |---|---|
 | an upload's id (`files:end`, `files:cancel`, `files:resume`, a chunk) | `transfer_id` (above) |
-| `rc:layout.set`'s layout token | at most 16 hex digits (`agents/roomlerd/src/peer.rs:11787`) |
-| `rc:decode-error`'s codec and message | control characters dropped, cut short (`viewer_decode_error`, `agents/roomlerd/src/peer.rs:11087`) |
+| `rc:layout.set`'s layout token | at most 16 hex digits (`agents/roomlerd/src/peer.rs:11803`) |
+| `rc:decode-error`'s codec and message | control characters dropped, cut short (`viewer_decode_error`, `agents/roomlerd/src/peer.rs:11103`) |
 
 The daemon's own ids (`anative-N`, `ahtml-N`, `aimg-N`, `ev-N`) and an error the
 host returns (its clipboard's, a socket's) hold nothing a viewer sent, and are
@@ -1491,7 +1515,7 @@ password record have no row there, and `apply` refuses them like any unknown key
 
 #3831 widened the allowlist by one read: `EncoderCaps`, the companion's encoder matrix. The
 daemon answers it from the probe's cached summary alone (`caps::summarize_cached`,
-`agents/roomlerd/src/encode/caps.rs:298`), which starts no probe, runs no vendor code
+`agents/roomlerd/src/encode/caps.rs:311`), which starts no probe, runs no vendor code
 (`not_probed_never_triggers_a_probe`) and changes nothing on the host. Besides what the probe
 found, it carries the denylist and the encoder preference, which the configuration listing
 (`ConfigGet`) already shows. Like `Status` and `Peers`, it has no per-peer gate of its own.

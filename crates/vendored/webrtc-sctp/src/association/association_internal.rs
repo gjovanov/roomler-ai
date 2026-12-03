@@ -1706,11 +1706,11 @@ impl AssociationInternal {
         }
 
         // roomler (FR-148 P0): the windows this SACK moved, and what it left
-        // in flight.
+        // in flight; 4b-5b counts the SACK after them, last (`on_sack`).
         self.store_gauges();
 
-        self.postprocess_sack(state, cum_tsn_ack_point_advanced)
-            .await;
+        self.postprocess_sack(state, cum_tsn_ack_point_advanced).await;
+        self.pending_queue.delivery().on_sack();
 
         Ok(vec![])
     }

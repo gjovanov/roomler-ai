@@ -229,7 +229,7 @@ record's file. Two topologies split roles:
   would report as `NEVER REPORTED` had a SystemContext worker read it.
   ⚠️ **Under SystemContext the worker and its watcher log apart.** The
   worker takes the `service-logs` role (S1b,
-  `agents/roomlerd/src/app.rs:1632`). The watcher it spawns has none and
+  `agents/roomlerd/src/app.rs:1657`). The watcher it spawns has none and
   writes the record into SYSTEM's profile. Read on a per-machine guest, a
   real self-update from candidate 0.4.220 to 0.4.221 left the record
   `InProgress` in SYSTEM's profile past the clean-run threshold, with no
@@ -268,7 +268,7 @@ $ roomler status
   the sentence per word, `last_install_line`, `:2987`).
 - **The startup log**: one line, always prefixed `last install:`, right after
   `agent starting` (`post_install::log_at_startup`, `post_install.rs:2233`,
-  called from `run_cmd`, `agents/roomlerd/src/app.rs:4527`). `journalctl -u
+  called from `run_cmd`, `agents/roomlerd/src/app.rs:4563`). `journalctl -u
   roomlerd -g "last install"`, `roomler logs --grep "last install"`, or the
   dashboard's log viewer, since WARN lines ride the centralized upload. The
   level is `startup_level`'s (`post_install.rs:2217`): the two quiet states and a watcher
@@ -276,7 +276,7 @@ $ roomler status
 - **The watcher's own line — a surface that ends at 0.4.176.** Written as
   the verdict lands: `post-install verdict: SucceededVerified (new binary at
   /usr/bin/roomlerd reports roomlerd 0.4.172)` on the watcher's stdout
-  (`post_install_watch_cmd`, `app.rs:2616`), which journald captured on a
+  (`post_install_watch_cmd`, `app.rs:2652`), which journald captured on a
   systemd host, beside the watcher's `post-install watcher started` tracing
   line on its stderr. This is the line the P7 field log read on 2026-10-19
   and the rows of §7 read on 10-26; it was the only reader before P3.
@@ -401,7 +401,7 @@ can name a person.
 - ⚠️ **The signalling loop never reads a record** (#3439's rule). The
   refresher is a thread of its own (`health_words::start`,
   `health_words.rs:95`, started by `run_cmd` once enrolled,
-  `agents/roomlerd/src/app.rs:5466`), and the hello and the heartbeat read only
+  `agents/roomlerd/src/app.rs:5502`), and the hello and the heartbeat read only
   its cache (`Announcer::now`, `agents/roomlerd/src/signaling.rs:8826`).
   `start` waits up to 2 s for the first read (`FIRST_READ_WAIT`,
   `health_words.rs:43`), before the loop connects; a hello sent before it
@@ -415,7 +415,7 @@ can name a person.
   `Announced` whole (`if now == last.0`, `signaling.rs:8966`), so the
   `InProgress` of the first hello after an update is replaced on the first beat
   after the verdict lands: within the refresher's 30 s, or at once, since the
-  settle asks for a read (`refresh_soon`, `app.rs:6001`).
+  settle asks for a read (`refresh_soon`, `app.rs:6037`).
 - ⚠️ **`rolled_back` compares like for like.** `last_known_good_version` is
   written only by the clean-run promotion (`record_clean_run_at`,
   `crates/agent-core/src/config.rs:2715`), from the running daemon's own
@@ -425,7 +425,7 @@ can name a person.
   daemon still on the accused build holds it too
   (`rolled_back_needs_the_last_known_good_running_not_the_mark_alone`). Five
   minutes into a clean run the promotion resets the count and the mark, and
-  asks for a read (`app.rs:5990`), and the word goes back to `ok`.
+  asks for a read (`app.rs:6026`), and the word goes back to `ok`.
 - **Host-wide.** One daemon, one updater, one ladder: every org's connection
   of a multi-org device announces the same two words.
 - **The devices page** (`docs/ui.md`, the "needs a person" chips): the install

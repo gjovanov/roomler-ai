@@ -1295,10 +1295,10 @@ impl DxgiCapture for DxgiDirectBackend {
     }
 }
 
-/// FR-118 P2-3 — a D3D11 device on the adapter that owns the primary output:
-/// the adapter this arm captures on, so the capability probe opens the GPU
-/// input form where a session will. `None` when no adapter owns a primary
-/// output, or the device would not open.
+/// FR-118 P2-3 — a D3D11 device on the adapter that owns the primary output, so the
+/// capability probe opens the GPU input form where a session will. `None` when no
+/// adapter owns one or the device would not open. Gated as `probe_gpu`, its one caller.
+#[cfg(feature = "ffmpeg-encoder")]
 pub(crate) fn primary_output_device() -> Option<ID3D11Device> {
     // SAFETY: DXGI enumeration, then a device on the live adapter it found.
     unsafe {
@@ -1319,7 +1319,7 @@ pub(crate) fn primary_output_device() -> Option<ID3D11Device> {
 /// # Safety
 /// Calls DXGI enumeration vtable methods; `factory` must be a live
 /// `IDXGIFactory1`.
-unsafe fn find_primary_output(
+pub(crate) unsafe fn find_primary_output(
     factory: &IDXGIFactory1,
 ) -> Option<(IDXGIAdapter1, IDXGIOutput, String)> {
     let mut adapter_index = 0u32;
@@ -1367,7 +1367,7 @@ unsafe fn find_primary_output(
 ///
 /// # Safety
 /// Calls `D3D11CreateDevice`; `adapter` must be a live `IDXGIAdapter1`.
-unsafe fn create_device_on(
+pub(crate) unsafe fn create_device_on(
     adapter: &IDXGIAdapter1,
 ) -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
     let adapter_base: IDXGIAdapter = adapter.cast()?;

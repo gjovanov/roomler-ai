@@ -264,7 +264,7 @@ impl HeldAt {
 /// config this person reads holds none: the config to look for.
 ///
 /// - **Windows**: the machine-global one, when the machine-wide service is
-///   registered (`scmService`), as [`active_config_path`] reads it. A
+///   registered (`scmService`), as [`active_config`] looks for it. A
 ///   per-user install with a machine copy left behind is not asked.
 /// - **Linux**: [`ROOT_CONFIG`], when the root unit is registered
 ///   (`systemDaemon`). A per-user install is not asked.
@@ -367,44 +367,144 @@ fn resolve_log_dir_string(is_scm: bool) -> String {
         .unwrap_or_else(|| "(unknown)".to_string())
 }
 
+/// The config the companion reads ([`active_config`]): where it is, and what
+/// it holds.
+#[derive(Debug)]
+enum ActiveConfig {
+    /// The person's own per-user config, read and written by its path.
+    /// `machine_not_used`: why the machine config, which is there, is not
+    /// used.
+    PerUser {
+        path: PathBuf,
+        machine_not_used: Option<String>,
+    },
+    /// The machine config, judged the machine's as found, and what the open
+    /// that was judged held.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Machine {
+        path: PathBuf,
+        held: Result<Box<AgentConfig>, String>,
+    },
+}
+
+impl ActiveConfig {
+    /// The person's own per-user config at `path`.
+    fn persons(path: PathBuf) -> Self {
+        Self::PerUser {
+            path,
+            machine_not_used: None,
+        }
+    }
+
+    /// Where it is: what a save writes, and the folder the page shows.
+    fn path(&self) -> &PathBuf {
+        match self {
+            Self::PerUser { path, .. } | Self::Machine { path, .. } => path,
+        }
+    }
+
+    /// What it holds. No file there is `Ok(None)` ([`load_if_there`]). The
+    /// machine config is what its judged open held: it is not read again, and
+    /// nothing is recovered or written.
+    fn load(&self) -> Result<Option<AgentConfig>, String> {
+        match self {
+            Self::PerUser { path, .. } => load_if_there(path),
+            Self::Machine { held, .. } => held
+                .as_ref()
+                .map(|cfg| Some(AgentConfig::clone(cfg)))
+                .map_err(|e| format!("Loading config: {e}")),
+        }
+    }
+}
+
 /// The config file the daemon on this host actually reads. Mirrors the role
 /// rung of the daemon's own `pick_config_path` ladder: only a machine-wide
 /// (SCM/SystemContext) service reads the machine-global `%PROGRAMDATA%` config
 /// — a per-user daemon reads the per-user default ALWAYS, so a stale
 /// machine-global file left behind by an old perMachine install must never
-/// shadow it. Pure decision in [`choose_config_path`] so the precedence is
-/// locked by a test.
-fn active_config_path(is_scm: bool) -> Result<PathBuf, String> {
+/// shadow it. The choice is [`active_config_in`], over a machine tree a test
+/// can make.
+fn active_config(is_scm: bool) -> Result<ActiveConfig, String> {
     let default = config::default_config_path().map_err(|e| format!("Config path: {e}"))?;
     #[cfg(windows)]
     {
-        let mg = config::machine_global_config_path();
-        let mg_exists = mg.exists();
-        Ok(choose_config_path(is_scm, mg_exists, mg, default))
+        active_config_in(
+            is_scm,
+            &roomler_node_core::machine_tree::MachineTree::here(),
+            default,
+        )
     }
     #[cfg(not(windows))]
     {
         let _ = is_scm;
-        Ok(default)
+        Ok(ActiveConfig::persons(default))
     }
 }
 
-/// Machine-global only for an SCM-service flavour AND when the file exists
-/// (an SCM install with no machine enrollment runs the person's own per-user
-/// config, as that person, until one is written: #3387); per-user in every
-/// other case.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn choose_config_path(
+/// [`active_config`] with the machine config under `tree` and the person's
+/// own at `per_user`. A per-user install never looks at the machine config.
+/// A machine-wide service's companion uses the machine config only when this
+/// process judged it the machine's as found, by the rule `roomlerd re-enroll`
+/// loads it with, through the one open it reads it by
+/// ([`config::read_machine_config`]), with the check always on, whatever
+/// `ROOMLERD_MACHINE_TREE_CHECK` reads (that switch is the service's).
+/// Choosing and reading it repairs nothing, reads no copy and writes nothing.
+///
+/// With no machine config the person's own is used: the service runs on it
+/// until a machine enrollment is written (#3387). With one this process may
+/// not read, the person's own as well; where that holds no enrollment, the
+/// status takes the device service's word. With one that was not the
+/// machine's as found, the person's own too, as the service runs on such a
+/// host, and one WARN says so. One that does not open for another reason is
+/// an error that says to try again.
+#[cfg(windows)]
+fn active_config_in(
     is_scm: bool,
-    machine_global_exists: bool,
-    machine_global: PathBuf,
-    default: PathBuf,
-) -> PathBuf {
-    if is_scm && machine_global_exists {
-        machine_global
-    } else {
-        default
+    tree: &roomler_node_core::machine_tree::MachineTree,
+    per_user: PathBuf,
+) -> Result<ActiveConfig, String> {
+    use config::MachineConfig;
+    if !is_scm {
+        return Ok(ActiveConfig::persons(per_user));
     }
+    match config::read_machine_config(tree, roomler_node_core::machine_tree::Switches::ON) {
+        MachineConfig::TheMachines(held) => Ok(ActiveConfig::Machine {
+            path: tree.config(),
+            held,
+        }),
+        MachineConfig::Absent | MachineConfig::Denied(_) => Ok(ActiveConfig::persons(per_user)),
+        MachineConfig::NotTheMachines(why) => {
+            note_machine_config_not_used(&tree.config(), &why, &per_user);
+            Ok(ActiveConfig::PerUser {
+                path: per_user,
+                machine_not_used: Some(why),
+            })
+        }
+        MachineConfig::Failed(why) => Err(format!(
+            "The machine-wide configuration at {} could not be opened ({why}). Try again.",
+            tree.config().display()
+        )),
+    }
+}
+
+/// The WARN of a machine config at `path` that is not used (`why`), with the
+/// person's own config at `per_user` used instead: once a path and reason per
+/// process, as the status chooses the config at every poll.
+#[cfg(windows)]
+fn note_machine_config_not_used(path: &Path, why: &str, per_user: &Path) {
+    static NOTED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = (path.to_path_buf(), why.to_string());
+    if noted.contains(&seen) {
+        return;
+    }
+    noted.push(seen);
+    tracing::warn!(
+        path = %path.display(),
+        reason = %why,
+        config = %per_user.display(),
+        "machine config: not the machine's as found, so this person's own config is used"
+    );
 }
 
 /// Is `path` the machine-global config? (`machine_global_config_path` is
@@ -435,11 +535,11 @@ fn config_split_detected() -> bool {
     false
 }
 
-/// The config directory to show / open — the parent of [`active_config_path`].
+/// The config directory to show / open — the parent of [`active_config`]'s.
 fn resolve_config_dir_path(is_scm: bool) -> Option<PathBuf> {
-    active_config_path(is_scm)
+    active_config(is_scm)
         .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .and_then(|active| active.path().parent().map(Path::to_path_buf))
 }
 
 fn resolve_config_dir_string(is_scm: bool) -> String {
@@ -625,10 +725,7 @@ pub async fn cmd_enroll(
     let is_scm = tokio::task::spawn_blocking(|| probe_service_state().0 == "scmService")
         .await
         .unwrap_or(false);
-    let path = match active_config_path(is_scm) {
-        Ok(p) => p,
-        Err(_) => config::default_config_path().map_err(|e| format!("Config path: {e}"))?,
-    };
+    let path = active_config(is_scm)?.path().clone();
     let machine_id = roomler_node_core::machine::derive_machine_id(&path);
     let cfg = enrollment::enroll(EnrollInputs {
         server_url: &server,
@@ -696,13 +793,10 @@ pub async fn cmd_re_enroll(token: String) -> Result<StatusReport, String> {
     let is_scm = tokio::task::spawn_blocking(|| probe_service_state().0 == "scmService")
         .await
         .unwrap_or(false);
-    let path = active_config_path(is_scm)?;
+    let active = active_config(is_scm)?;
+    let path = active.path().clone();
     let machine_global = is_machine_global(&path);
-    // FR-43 P3a — this file has nothing to refresh. #3996 — nor has a file
-    // that is not there: the device service holds the enrollment.
-    let Some(existing) = load_if_there(&path)?.filter(AgentConfig::has_primary_enrollment) else {
-        return Err(enrollment_elsewhere());
-    };
+    let existing = re_enroll_base(&active)?;
     let fresh = enrollment::enroll(EnrollInputs {
         server_url: &existing.server_url,
         enrollment_token: &trimmed,
@@ -740,6 +834,27 @@ pub async fn cmd_re_enroll(token: String) -> Result<StatusReport, String> {
     };
     config::save(&path, &merged).map_err(|e| explain_save_error(e, &path, machine_global))?;
     Ok(status_report())
+}
+
+/// The enrollment a re-enroll refreshes: the one the config in use holds.
+/// FR-43 P3a — a file with no enrollment has nothing to refresh. #3996 — nor
+/// has a file that is not there: the device service holds the enrollment.
+/// Where the machine config is there and not used (`active_config_in`), a
+/// fresh one is written by Setup, and the answer says so.
+fn re_enroll_base(active: &ActiveConfig) -> Result<AgentConfig, String> {
+    if let Some(cfg) = active.load()?.filter(AgentConfig::has_primary_enrollment) {
+        return Ok(cfg);
+    }
+    match active {
+        ActiveConfig::PerUser {
+            machine_not_used: Some(why),
+            ..
+        } => Err(format!(
+            "This device's machine-wide configuration is not used: {why}. Run Setup, or \
+             `roomlerd enroll --machine-global` from an elevated prompt, to write a fresh one."
+        )),
+        _ => Err(enrollment_elsewhere()),
+    }
 }
 
 /// S1b — ask the RUNNING daemon to archive the stale config copy (the
@@ -828,20 +943,21 @@ pub async fn cmd_config_entries() -> Result<ConfigListing, String> {
     }
     tokio::task::spawn_blocking(|| {
         let is_scm = probe_service_state().0 == "scmService";
-        let path = active_config_path(is_scm)?;
-        entries_from_file(&path)
+        entries_from_file(&active_config(is_scm)?)
     })
     .await
     .map_err(|e| format!("task join: {e}"))?
 }
 
-/// The configuration page's rows from the file at `path`, when no device
-/// service answered the listing. #3996 — no file there is said so, with
-/// nothing in the log: the Welcome reads this listing as it opens, and a
+/// The configuration page's rows from the config in use (`active`), when no
+/// device service answered the listing. #3996 — no file there is said so,
+/// with nothing in the log: the Welcome reads this listing as it opens, and a
 /// start with no service answering logged "the host must be re-enrolled"
 /// for a one-row Mac's person or a host not enrolled yet.
-fn entries_from_file(path: &PathBuf) -> Result<ConfigListing, String> {
-    let cfg = load_if_there(path)?.ok_or_else(|| no_config_here(path))?;
+fn entries_from_file(active: &ActiveConfig) -> Result<ConfigListing, String> {
+    let cfg = active
+        .load()?
+        .ok_or_else(|| no_config_here(active.path()))?;
     Ok(ConfigListing {
         entries: roomler_node_core::config_surface::entries(&cfg),
         machine_merged: false,
@@ -1145,11 +1261,12 @@ fn config_set_blocking(
     value: Option<String>,
 ) -> Result<localapi::ConfigEntry, String> {
     let is_scm = probe_service_state().0 == "scmService";
-    let path = active_config_path(is_scm)?;
-    let machine_global = is_machine_global(&path);
-    let mut cfg = load_if_there(&path)?.ok_or_else(|| no_config_here(&path))?;
+    let active = active_config(is_scm)?;
+    let path = active.path();
+    let machine_global = is_machine_global(path);
+    let mut cfg = active.load()?.ok_or_else(|| no_config_here(path))?;
     roomler_node_core::config_surface::apply(&mut cfg, &key, value.as_deref())?;
-    config::save(&path, &cfg).map_err(|e| explain_save_error(e, &path, machine_global))?;
+    config::save(path, &cfg).map_err(|e| explain_save_error(e, path, machine_global))?;
     roomler_node_core::config_surface::entry_for(&cfg, &key)
         .ok_or_else(|| format!("unknown config key {key:?}"))
 }
@@ -2099,12 +2216,11 @@ fn no_handler_message(scheme: &str) -> String {
 /// probe): call from the blocking pool.
 pub fn server_origin_blocking() -> Result<String, String> {
     let is_scm = probe_service_state().0 == "scmService";
-    let path = active_config_path(is_scm)?;
-    server_origin_from(&path, daemon_node_status_blocking)
+    server_origin_from(&active_config(is_scm)?, daemon_node_status_blocking)
 }
 
-/// [`server_origin_blocking`] for the config at `path`, asking the daemon
-/// (`daemon`) when that file holds no enrollment. #3996 — or is not there. A
+/// [`server_origin_blocking`] for the config in use (`active`), asking the
+/// daemon (`daemon`) when it holds no enrollment. #3996 — or is not there. A
 /// one-row Mac's screen worker (`run --supervised --unenrolled`) writes the
 /// person's `config.toml` at its first start, with no enrollment in it, so
 /// the file is missing only in the install's first seconds or on a device not
@@ -2112,11 +2228,11 @@ pub fn server_origin_blocking() -> Result<String, String> {
 /// `config::load`'s "must be re-enrolled" in the log, and the daemon was never
 /// asked.
 fn server_origin_from(
-    path: &PathBuf,
+    active: &ActiveConfig,
     daemon: impl FnOnce() -> Option<NodeStatus>,
 ) -> Result<String, String> {
     let not_enrolled = || "This device isn't enrolled yet — no server to open.".to_string();
-    let cfg = load_if_there(path).map_err(|_| not_enrolled())?;
+    let cfg = active.load().map_err(|_| not_enrolled())?;
     // FR-43 P3a — on a one-row Mac the server is in the root daemon's enrollment,
     // not in the person's file.
     let server = match cfg.filter(AgentConfig::has_primary_enrollment) {
@@ -2171,22 +2287,35 @@ pub async fn cmd_open_remote(
     }
     let url = tokio::task::spawn_blocking(move || {
         let is_scm = probe_service_state().0 == "scmService";
-        let path = active_config_path(is_scm)?;
-        // #3996 — no file is a file with no enrollment: ask the daemon.
-        let (server, tid) = match load_if_there(&path)?.filter(AgentConfig::has_primary_enrollment)
-        {
-            Some(cfg) => remote_target(&cfg, org.as_deref())?,
-            None => {
-                let status = daemon_node_status_blocking()
-                    .ok_or_else(|| "The Roomler service isn't answering.".to_string())?;
-                daemon_remote_target(&status, org.as_deref())?
-            }
-        };
+        let (server, tid) = view_screen_target(
+            &active_config(is_scm)?,
+            org.as_deref(),
+            daemon_node_status_blocking,
+        )?;
         Ok::<String, String>(format!("{server}/tenant/{tid}/agent/{aid}/remote"))
     })
     .await
     .map_err(|e| format!("task join: {e}"))??;
     open_web_or_browser(&app, &url)
+}
+
+/// The `(server origin, tenant id)` a "View screen" for a device in `org`
+/// opens against: from the config in use (`active`), or, when it holds no
+/// enrollment, from the daemon's own `orgs` (`daemon`). #3996 — no file is a
+/// file with no enrollment: ask the daemon.
+fn view_screen_target(
+    active: &ActiveConfig,
+    org: Option<&str>,
+    daemon: impl FnOnce() -> Option<NodeStatus>,
+) -> Result<(String, String), String> {
+    match active.load()?.filter(AgentConfig::has_primary_enrollment) {
+        Some(cfg) => remote_target(&cfg, org),
+        None => {
+            let status =
+                daemon().ok_or_else(|| "The Roomler service isn't answering.".to_string())?;
+            daemon_remote_target(&status, org)
+        }
+    }
 }
 
 /// The `(server origin, tenant id)` a "View screen" for a device in `org`
@@ -2337,11 +2466,12 @@ fn set_device_name_blocking(name: String) -> Result<StatusReport, String> {
         return Err("Device name is empty".to_string());
     }
     let is_scm = probe_service_state().0 == "scmService";
-    let path = active_config_path(is_scm)?;
-    let machine_global = is_machine_global(&path);
-    let mut cfg = load_if_there(&path)?.ok_or_else(|| no_config_here(&path))?;
+    let active = active_config(is_scm)?;
+    let path = active.path();
+    let machine_global = is_machine_global(path);
+    let mut cfg = active.load()?.ok_or_else(|| no_config_here(path))?;
     cfg.machine_name = trimmed;
-    config::save(&path, &cfg).map_err(|e| explain_save_error(e, &path, machine_global))?;
+    config::save(path, &cfg).map_err(|e| explain_save_error(e, path, machine_global))?;
     Ok(status_report())
 }
 
@@ -3843,8 +3973,8 @@ fn refresh_ok(surface: &'static str) {
 
 // ─── helpers ───────────────────────────────────────────────────────
 
-/// Load the agent config from the path the daemon actually reads
-/// ([`active_config_path`]). Returns `None` on "no config yet" (operator
+/// Load the agent config the daemon actually reads ([`active_config`]).
+/// Returns `None` on "no config yet" (operator
 /// hasn't enrolled), which is the natural pre-enrollment state. Errors
 /// during parse are also collapsed to `None` — the status view shows
 /// "not enrolled" and the operator re-onboards. Pre-overhaul this read
@@ -3852,8 +3982,7 @@ fn refresh_ok(surface: &'static str) {
 /// config, no per-user copy) showed "Not enrolled" while the service ran
 /// enrolled.
 fn load_optional_config(is_scm: bool) -> Option<AgentConfig> {
-    let path = active_config_path(is_scm).ok()?;
-    load_if_there(&path).ok().flatten()
+    active_config(is_scm).ok()?.load().ok().flatten()
 }
 
 /// #3996 — the config at `path`, for a caller to whom no file there is a
@@ -4298,11 +4427,11 @@ mod tests {
     #[test]
     fn a_start_with_no_config_and_no_service_logs_no_error() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let path = dir.path().join("config.toml");
+        let own = ActiveConfig::persons(dir.path().join("config.toml"));
         let (log, guard) = capture();
-        let listing = entries_from_file(&path).map(|l| l.entries.len());
-        let no_service = server_origin_from(&path, || None);
-        let one_row = server_origin_from(&path, || {
+        let listing = entries_from_file(&own).map(|l| l.entries.len());
+        let no_service = server_origin_from(&own, || None);
+        let one_row = server_origin_from(&own, || {
             Some(daemon_status(
                 "6ab7a24f352abff7547c5062",
                 Some("6a975e17971e2d55ddcdedb2"),
@@ -4340,7 +4469,7 @@ mod tests {
         // All NUL, as an unclean shutdown once left one (`config::load`).
         std::fs::write(&path, [0u8; 64]).expect("the broken file");
         let (log, guard) = capture();
-        let listing = entries_from_file(&path).map(|l| l.entries.len());
+        let listing = entries_from_file(&ActiveConfig::persons(path)).map(|l| l.entries.len());
         drop(guard);
         let shown = listing.expect_err("a broken file lists nothing");
         assert!(shown.starts_with("Loading config: "), "{shown}");
@@ -4953,33 +5082,6 @@ mod tests {
         );
     }
 
-    /// The split-brain lock: machine-global is read ONLY under an SCM
-    /// flavour — a stale `%PROGRAMDATA%` config from an old perMachine
-    /// install must never shadow a per-user daemon's real config, and an
-    /// SCM install falls back to per-user until the daemon self-heals the
-    /// machine-global copy into place.
-    #[test]
-    fn choose_config_prefers_machine_global_only_for_scm() {
-        let mg = PathBuf::from("mg/config.toml");
-        let user = PathBuf::from("user/config.toml");
-        assert_eq!(
-            choose_config_path(true, true, mg.clone(), user.clone()),
-            mg,
-            "SCM flavour + machine-global present must read machine-global"
-        );
-        assert_eq!(
-            choose_config_path(true, false, mg.clone(), user.clone()),
-            user,
-            "SCM flavour before self-heal falls back to per-user"
-        );
-        assert_eq!(
-            choose_config_path(false, true, mg.clone(), user.clone()),
-            user,
-            "a per-user daemon never reads a (stale) machine-global config"
-        );
-        assert_eq!(choose_config_path(false, false, mg, user.clone()), user);
-    }
-
     #[test]
     fn save_error_mentions_elevation_only_for_machine_global() {
         let p = Path::new("C:/ProgramData/roomler/config.toml");
@@ -4993,6 +5095,324 @@ mod tests {
             !user.contains("administrator"),
             "per-user failures must not claim elevation is needed: {user}"
         );
+    }
+
+    /// Which config the companion uses on a host whose device service is
+    /// machine-wide, and what its reads leave in the machine folder. Every
+    /// tree is made below a temp folder (`machine_tree::test_support`).
+    #[cfg(windows)]
+    mod machine_config {
+        use super::*;
+        use roomler_node_core::machine_tree::MachineTree;
+        use roomler_node_core::machine_tree::test_support::{self, ConfigPresent, MissingConfig};
+
+        const MACHINE: &str = "https://machine.example";
+        const PERSON: &str = "https://person.example";
+
+        /// The line a machine config that was not the machine's leaves.
+        const NOT_USED: &str =
+            "machine config: not the machine's as found, so this person's own config is used";
+
+        /// An enrolled config that names `server`.
+        fn enrolled(server: &str) -> AgentConfig {
+            let mut cfg = config::test_fixture();
+            cfg.server_url = server.to_string();
+            cfg.agent_id = "6ab7a24f352abff7547c5062".to_string();
+            cfg.tenant_id = "6a975e17971e2d55ddcdedb2".to_string();
+            cfg
+        }
+
+        /// `cfg` as the text of a config file: saved in a scratch folder of
+        /// its own, and read back.
+        fn config_text(cfg: &AgentConfig) -> Vec<u8> {
+            let scratch = tempfile::tempdir().expect("a scratch folder");
+            let path = scratch.path().join("config.toml");
+            config::save(&path, cfg).expect("the config saves");
+            std::fs::read(&path).expect("its text")
+        }
+
+        /// The person's own per-user config, below `root`, naming [`PERSON`].
+        fn persons_config(root: &Path) -> PathBuf {
+            let dir = root.join("person");
+            std::fs::create_dir(&dir).expect("the person's folder");
+            let path = dir.join("config.toml");
+            std::fs::write(&path, config_text(&enrolled(PERSON))).expect("the person's config");
+            path
+        }
+
+        /// `%ProgramData%\roomler` and its machine folder below a stand-in for
+        /// `%ProgramData%` under `root`, made by this process with only the
+        /// entries the stand-in hands down and no owner set: a config in it is
+        /// not the machine's as found. This needs no elevation.
+        fn open_tree(root: &Path) -> MachineTree {
+            let parent = test_support::program_data(root).join("roomler");
+            let folder = parent.join("roomler");
+            std::fs::create_dir_all(&folder).expect("the machine folder");
+            for dir in [&parent, &folder] {
+                assert!(test_support::icacls(dir, &["/reset"]), "{}", dir.display());
+            }
+            MachineTree::under(&parent)
+        }
+
+        /// The `%ProgramData%` stand-in `tree` was made below.
+        fn stand_in(tree: &MachineTree) -> &Path {
+            tree.parent().parent().expect("the stand-in")
+        }
+
+        /// One entry below a stand-in: its path, its bytes (a file this
+        /// process may read), its owner and DACL, and when it was last written.
+        type Found = (
+            PathBuf,
+            Option<Vec<u8>>,
+            String,
+            Option<std::time::SystemTime>,
+        );
+
+        /// Every entry below `dir`, in order.
+        fn snapshot(dir: &Path) -> Vec<Found> {
+            let mut out = Vec::new();
+            let mut folders = vec![dir.to_path_buf()];
+            while let Some(folder) = folders.pop() {
+                for entry in std::fs::read_dir(&folder).expect("the folder lists") {
+                    let path = entry.expect("an entry").path();
+                    let meta = std::fs::symlink_metadata(&path).expect("its metadata");
+                    if meta.is_dir() {
+                        folders.push(path.clone());
+                    }
+                    let bytes = if meta.is_file() {
+                        std::fs::read(&path).ok()
+                    } else {
+                        None
+                    };
+                    let security = test_support::sddl(&path);
+                    out.push((path, bytes, security, meta.modified().ok()));
+                }
+            }
+            out.sort();
+            out
+        }
+
+        /// What every reader of the companion makes of `active`: the status,
+        /// the configuration page, Open Roomler, View screen and Re-enroll.
+        fn read_all(active: &ActiveConfig) {
+            let _ = active.load();
+            let _ = entries_from_file(active);
+            let _ = server_origin_from(active, || None);
+            let _ = view_screen_target(active, None, || None);
+            let _ = re_enroll_base(active);
+        }
+
+        /// The server `active` loads, when it loads one.
+        fn server_of(active: &ActiveConfig) -> Option<String> {
+            active.load().ok().flatten().map(|cfg| cfg.server_url)
+        }
+
+        /// Beside a machine config that was not the machine's as found, the
+        /// config in use is the person's own: what the device service runs on
+        /// such a host (#3387). One line says so, however often it is read. A
+        /// per-user install, and a host with no machine config, use the
+        /// person's own as well.
+        #[test]
+        fn the_persons_own_config_is_used_beside_a_machine_config_that_was_not_the_machines() {
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = open_tree(root.path());
+            let per_user = persons_config(root.path());
+            let machine = config_text(&enrolled(MACHINE));
+            let (log, guard) = capture();
+            let no_machine_config = active_config_in(true, &tree, per_user.clone());
+            std::fs::write(tree.config(), machine).expect("the machine config");
+            let first = active_config_in(true, &tree, per_user.clone());
+            let second = active_config_in(true, &tree, per_user.clone());
+            let per_user_install = active_config_in(false, &tree, per_user.clone());
+            drop(guard);
+            for (case, active) in [
+                ("no machine config", no_machine_config),
+                ("a first read", first),
+                ("a second read", second),
+                ("a per-user install", per_user_install),
+            ] {
+                let active = active.unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert_eq!(active.path(), &per_user, "{case}");
+                assert_eq!(server_of(&active).as_deref(), Some(PERSON), "{case}");
+            }
+            let text = log.text();
+            assert_eq!(text.matches(NOT_USED).count(), 1, "{text}");
+        }
+
+        /// Reading a machine config that was not the machine's as found writes
+        /// nothing in the machine folder, not even where it does not load and
+        /// a copy beside it does.
+        #[test]
+        fn reading_a_machine_config_that_was_not_the_machines_writes_nothing() {
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = open_tree(root.path());
+            let per_user = persons_config(root.path());
+            // All NUL, as an unclean shutdown once left one, beside a copy
+            // that loads.
+            std::fs::write(tree.config(), [0u8; 64]).expect("the machine config");
+            std::fs::write(tree.prev(), config_text(&enrolled(MACHINE))).expect("its copy");
+            let before = snapshot(stand_in(&tree));
+            let active = active_config_in(true, &tree, per_user.clone());
+            if let Ok(active) = &active {
+                read_all(active);
+            }
+            assert_eq!(
+                snapshot(stand_in(&tree)),
+                before,
+                "the machine folder is as it was"
+            );
+            let active = active.expect("a config in use");
+            assert_eq!(active.path(), &per_user);
+            assert_eq!(server_of(&active).as_deref(), Some(PERSON));
+        }
+
+        /// Open Roomler and View screen take their server from the config in
+        /// use: beside a machine config that was not the machine's as found,
+        /// the person's own.
+        #[test]
+        fn open_roomler_and_view_screen_take_their_server_from_the_config_in_use() {
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = open_tree(root.path());
+            let per_user = persons_config(root.path());
+            std::fs::write(tree.config(), config_text(&enrolled(MACHINE)))
+                .expect("the machine config");
+            let active = active_config_in(true, &tree, per_user).expect("a config in use");
+            assert_eq!(
+                server_origin_from(&active, || None).as_deref(),
+                Ok(PERSON),
+                "Open Roomler"
+            );
+            let (server, _tenant) =
+                view_screen_target(&active, None, || None).expect("a View screen target");
+            assert_eq!(server, PERSON, "View screen");
+        }
+
+        /// Re-enroll starts from the config in use: beside a machine config
+        /// that was not the machine's as found, the person's own enrollment.
+        #[test]
+        fn re_enroll_starts_from_the_config_in_use() {
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = open_tree(root.path());
+            let per_user = persons_config(root.path());
+            std::fs::write(tree.config(), config_text(&enrolled(MACHINE)))
+                .expect("the machine config");
+            let active = active_config_in(true, &tree, per_user).expect("a config in use");
+            let base = re_enroll_base(&active).expect("an enrollment to refresh");
+            assert_eq!(base.server_url, PERSON);
+        }
+
+        /// A machine config this process may not open to read leaves the
+        /// person's own config in use, as a machine folder its person may not
+        /// read does.
+        #[test]
+        fn a_machine_config_this_process_may_not_read_leaves_the_persons_own_config_in_use() {
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = open_tree(root.path());
+            let per_user = persons_config(root.path());
+            std::fs::write(tree.config(), config_text(&enrolled(MACHINE)))
+                .expect("the machine config");
+            // Its content may be read by no one; its name and owner still show.
+            test_support::set_own_entries(&tree.config(), "D:(D;;0x1;;;WD)");
+            let active = active_config_in(true, &tree, per_user.clone()).expect("a config in use");
+            assert_eq!(active.path(), &per_user);
+            assert_eq!(server_of(&active).as_deref(), Some(PERSON));
+        }
+
+        /// A machine config that was the machine's as found is the config in
+        /// use, as before: every reader takes the machine's server from it,
+        /// and reading it writes nothing.
+        #[test]
+        fn the_machines_config_as_found_is_used_and_reading_it_writes_nothing() {
+            if !test_support::elevated_or_skip("the machine's own config, read by the companion") {
+                return;
+            }
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = test_support::config_present(root.path(), ConfigPresent::Sealed);
+            // Into the file the save sealed, so it keeps that owner and DACL.
+            std::fs::write(tree.config(), config_text(&enrolled(MACHINE)))
+                .expect("the machine config");
+            let per_user = persons_config(root.path());
+            let before = snapshot(stand_in(&tree));
+            let active = active_config_in(true, &tree, per_user).expect("a config in use");
+            read_all(&active);
+            assert_eq!(
+                snapshot(stand_in(&tree)),
+                before,
+                "the machine folder is as it was"
+            );
+            assert_eq!(active.path(), &tree.config());
+            assert_eq!(server_of(&active).as_deref(), Some(MACHINE), "the status");
+            assert_eq!(
+                server_origin_from(&active, || None).as_deref(),
+                Ok(MACHINE),
+                "Open Roomler"
+            );
+            let (server, _tenant) =
+                view_screen_target(&active, None, || None).expect("a View screen target");
+            assert_eq!(server, MACHINE, "View screen");
+            let base = re_enroll_base(&active).expect("an enrollment to refresh");
+            assert_eq!(base.server_url, MACHINE, "Re-enroll");
+        }
+
+        /// Where the machine's own config does not load, the companion writes
+        /// nothing: the config in use is still the machine's, each reader
+        /// answers that it does not load, and its copy stays where it is.
+        #[test]
+        fn the_companion_writes_nothing_where_the_machines_config_does_not_load() {
+            if !test_support::elevated_or_skip("the machine's own config that does not load") {
+                return;
+            }
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = test_support::config_present(root.path(), ConfigPresent::Sealed);
+            // Into the files the save sealed: a config of all NUL, and a copy
+            // that loads.
+            std::fs::write(tree.config(), [0u8; 64]).expect("the machine config");
+            std::fs::write(tree.prev(), config_text(&enrolled(MACHINE))).expect("its copy");
+            let per_user = persons_config(root.path());
+            let before = snapshot(stand_in(&tree));
+            let active = active_config_in(true, &tree, per_user);
+            let loaded = active
+                .as_ref()
+                .map(ActiveConfig::load)
+                .map_err(String::clone);
+            if let Ok(active) = &active {
+                read_all(active);
+            }
+            assert_eq!(
+                snapshot(stand_in(&tree)),
+                before,
+                "the machine folder is as it was"
+            );
+            let active = active.expect("a config in use");
+            assert_eq!(active.path(), &tree.config());
+            let shown = loaded
+                .expect("a config in use")
+                .expect_err("a config that does not load");
+            assert!(shown.starts_with("Loading config: "), "{shown}");
+        }
+
+        /// With no machine config, and only the copy a start of the device
+        /// service would put back, the companion reads the person's own config
+        /// and puts nothing back.
+        #[test]
+        fn a_missing_machine_config_is_not_restored_by_the_companion() {
+            if !test_support::elevated_or_skip("a missing machine config, read by the companion") {
+                return;
+            }
+            let root = tempfile::tempdir().expect("a temp folder");
+            let tree = test_support::missing_config(root.path(), MissingConfig::Restorable);
+            let per_user = persons_config(root.path());
+            let before = snapshot(stand_in(&tree));
+            let active = active_config_in(true, &tree, per_user.clone()).expect("a config in use");
+            read_all(&active);
+            assert_eq!(
+                snapshot(stand_in(&tree)),
+                before,
+                "the machine folder is as it was"
+            );
+            assert_eq!(active.path(), &per_user);
+            assert_eq!(server_of(&active).as_deref(), Some(PERSON));
+        }
     }
 
     /// FR-84 D1 — the refresh-failure ledger: first failure logs, identical

@@ -7,24 +7,70 @@
 //! moments the queue of written, not yet sent chunks fills and runs empty, in
 //! the pending queue: a reader learns from them whether the sender had more
 //! to send than the path took for a whole interval, or ran out.
+//!
+//! roomler (FR-148 P0, 4b-5b): and the SACKs the handler accepted, with the
+//! instant of the last, counted after the windows each one published
+//! (`gauges.rs`), so a reader of the count, then the windows, reads windows
+//! no older than the last SACK it counted.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use portable_atomic::AtomicU64;
+use tokio::time::Instant;
 
 /// The counters, kept by the pending queue (fills and empties) and by the
-/// SACK handler (acknowledged bytes, and the loss mark that decides them).
-#[derive(Debug, Default)]
+/// SACK handler (acknowledged bytes, the loss mark that decides them, and
+/// the SACKs it accepted).
+#[derive(Debug)]
 pub(crate) struct DeliveryCounters {
     acked_bytes: AtomicU64,
     queue_fills: AtomicU64,
     queue_empties: AtomicU64,
     /// [`Self::loss_mark`], plus one; 0 is none.
     loss_mark: AtomicU64,
+    /// roomler (FR-148 P0, 4b-5b): the SACKs the handler accepted and
+    /// finished.
+    sacks: AtomicU64,
+    /// The last of them: nanoseconds from `base` to its end, plus one; 0 is
+    /// none.
+    last_sack: AtomicU64,
+    /// When the counters were made, on tokio's clock, which the association's
+    /// timers run on: a paused clock moves `last_sack` as it moves them.
+    base: Instant,
+}
+
+impl Default for DeliveryCounters {
+    fn default() -> Self {
+        Self {
+            acked_bytes: AtomicU64::new(0),
+            queue_fills: AtomicU64::new(0),
+            queue_empties: AtomicU64::new(0),
+            loss_mark: AtomicU64::new(0),
+            sacks: AtomicU64::new(0),
+            last_sack: AtomicU64::new(0),
+            base: Instant::now(),
+        }
+    }
 }
 
 impl DeliveryCounters {
+    /// roomler (FR-148 P0, 4b-5b): one SACK accepted and finished, called
+    /// last in `handle_sack`, after the windows it moved were stored: a SACK
+    /// dropped before the association was established, one older than the
+    /// cumulative point, and one whose processing failed never get here. The
+    /// instant is stored before the count is added to, both `SeqCst`: the
+    /// add releases the windows and the instant, so a reader that loads the
+    /// count and sees this SACK in it reads this SACK's windows and instant,
+    /// or later ones ([`DeliveryClock::acks`]).
+    pub(crate) fn on_sack(&self) {
+        let since = Instant::now().saturating_duration_since(self.base);
+        let ns = u64::try_from(since.as_nanos()).map_or(u64::MAX - 1, |ns| ns.min(u64::MAX - 1));
+        self.last_sack.store(ns + 1, Ordering::SeqCst);
+        self.sacks.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// `n` bytes of user data that one SACK newly acknowledged the peer
     /// received, by its cumulative point and its gap blocks, over every
     /// stream.
@@ -87,6 +133,20 @@ impl Delivery {
     }
 }
 
+/// roomler (FR-148 P0, 4b-5b): one reading of the SACKs an association's
+/// handler accepted and finished, from the association's start: how many,
+/// and when the last one did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Acks {
+    /// SACKs accepted and finished: not one dropped before the association
+    /// was established, nor one older than the cumulative point, nor one
+    /// whose processing failed.
+    pub count: u64,
+    /// When the last of them finished, on tokio's clock; `None` before the
+    /// first.
+    pub last: Option<Instant>,
+}
+
 /// A handle onto one association's [`Delivery`] counters. It keeps the
 /// counters alive, and nothing else of the association.
 #[derive(Debug, Clone)]
@@ -109,6 +169,22 @@ impl DeliveryClock {
             queue_fills,
             queue_empties,
         }
+    }
+
+    /// roomler (FR-148 P0, 4b-5b): the SACKs so far, lock-free: two loads,
+    /// the count first. A reading that counts a SACK holds its instant or a
+    /// later SACK's, never an earlier one, and a count above 0 always has an
+    /// instant. A reader that reads this, then the gauges
+    /// (`gauges::GaugeReader`), reads the windows of the last SACK it
+    /// counted, or later ones: the handler adds to the count after it stored
+    /// them.
+    pub fn acks(&self) -> Acks {
+        let count = self.0.sacks.load(Ordering::SeqCst);
+        let last = match self.0.last_sack.load(Ordering::SeqCst) {
+            0 => None,
+            ns => Some(self.0.base + Duration::from_nanos(ns - 1)),
+        };
+        Acks { count, last }
     }
 
     /// Whether `self` and `other` read the same association.

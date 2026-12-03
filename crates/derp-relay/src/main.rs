@@ -1462,9 +1462,9 @@ async fn handle_socket(
     info!(%network, "derp-relay: node disconnected");
 }
 
-/// FR-148 D52 — one drop line per network and destination per this long, as
-/// the central relay paces its own (`DROP_LOG_INTERVAL` in
-/// `modules/network/src/derp.rs`).
+/// FR-148 D52 — one drop line per network and destination per this long. The
+/// central relay keeps this rule and these constants in its own copy (#4805,
+/// `crates/modules/network/src/derp/drop_lines.rs`).
 const DROP_LOG_EVERY: Duration = Duration::from_secs(30);
 /// FR-148 D52 — the most (network, destination) pairs one cause's line book
 /// holds (a race can add one more per thread in flight). Past it the counts

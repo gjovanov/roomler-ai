@@ -190,7 +190,7 @@ socket it was minted to (`gen`), and the API tells every PoP that takes them the
 generation floors of the devices whose token rotated
 ([the spec](../../docs/fr/FR-155-one-row-new-credentials.md#every-regional-relay-holds-a-and-b-for-the-devices-generation-p1e)).
 While the token rotation is on (`rc.agent_token_rotation` and
-`rc.token_generation_check` on the API), a PoP:
+`rc.token_generation_check` on the API, by default since FR-155 P1f), a PoP:
 
 - admits a registration only at the device's current generation;
 - ends a registration below it before the rotation's route answers when the
@@ -250,9 +250,9 @@ which drops the PoP's DERP sockets once; the nodes reconnect at once. A
 read the PoP's `GET https://derp-{region}.roomler.ai/stats`: `floors` with
 `"kept": "file"`. A relay from before P1e verifies a ticket that carries `gen`,
 and a P1e relay admits a ticket without it for a key with no floor, so pods and
-PoPs of either release work together while the switch is off. Going back to an
-older binary needs nothing else. P1f, the switch on, comes after every regional
-PoP runs this relay.
+PoPs of either release work together while the switch is off. Since FR-155 P1f
+the switch is on by default: a PoP back on an older binary still serves its
+nodes, but reports no `floors`, so it is pushed none and enforces no floor.
 
 ## The drop lines (FR-148 D52)
 
@@ -274,8 +274,10 @@ between two others says how many fell between. The two forward drops are
 counted and paced in `ForwardDrops` (`crates/derp-relay/src/main.rs:1504`,
 pacing `drop_log_due`, `:1551`); each cause keeps the last line's time for at
 most 4,096 network and destination pairs, and a pair past that waits for a
-sweep, at most one a window. A frame shorter than 32 bytes or longer than
-2,048 is still dropped without a count.
+sweep, at most one a window. The central relay keeps the lines of its own drop
+causes by the same rule and constants, in a copy of its own (`drop_log_due`,
+`crates/modules/network/src/derp/drop_lines.rs:43`, #4805). A frame shorter
+than 32 bytes or longer than 2,048 is still dropped without a count.
 
 ⚠️ **There is no census line.** `derp-relay` writes no periodic line, and
 `GET /stats` does not carry these totals, so the drop lines are the only place

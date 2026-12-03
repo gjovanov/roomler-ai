@@ -58,7 +58,7 @@ The shared rules live in `crates/remote_control/src/upgrade_auth.rs`.
 From 0.4.210 every native dial puts its credential in an `Authorization: Bearer`
 header whose value is marked sensitive: the daemon's control socket
 (`agents/roomlerd/src/signaling.rs:2376`), its central and regional DERP sockets
-(`agents/roomlerd/src/derp.rs:424`) and the CLI's tunnel-client socket. The URL
+(`agents/roomlerd/src/derp.rs:427`) and the CLI's tunnel-client socket. The URL
 names the role and the tenant only. The rule is one function in each client
 (`agents/roomlerd/src/ws_connect.rs:224`, `agents/roomler-cli/src/forward.rs:526`):
 
@@ -712,7 +712,7 @@ the call's owner pod is counted once, where it came in.
 |---|---|
 | is not run, and the socket hears `media:error` with `code: "rate_limited"`, `retry_after_ms` (the time until the bucket holds a frame again) and a `message` | `crates/modules/conference/src/frame_limit.rs:48` `refused` |
 | leaves the socket open: a client that overruns loses that frame, never its socket or its call | the same |
-| counts in `media_frames_rate_limited_total` on `GET /api/cluster/status` | `crates/core/src/cluster/metrics.rs:38`, `crates/api/src/cluster/metrics.rs:63` |
+| counts in `media_frames_rate_limited_total` on `GET /api/cluster/status` | `crates/core/src/cluster/metrics.rs:41`, `crates/api/src/cluster/metrics.rs:64` |
 | is logged: the socket's first refusal at warn, and its total at info when it closes | `frame_limit.rs:48`, `:85` `socket_closed` |
 
 **How deep, measured.** The deepest burst a real client sends is a join into a large
@@ -895,7 +895,7 @@ more packets than one worker carries without it.
 
 **Reading it.** `GET /api/cluster/status` gains `local.media_video_paused` — the video
 consumers held back by their viewers' views, never the owner's FR-30 pause
-(`crates/api/src/cluster/metrics.rs:100`, from `MediaGauges::video_paused_total`,
+(`crates/api/src/cluster/metrics.rs:101`, from `MediaGauges::video_paused_total`,
 `crates/modules/conference/src/lib.rs:135`) — and each row of `media_rooms_detail` its
 `video_paused`. With `RUST_LOG=roomler_ai_mod_conference=debug` every applied report logs
 `view applied` with `resumed` and `paused` counts. What this lever buys in packets, and the
@@ -1027,7 +1027,7 @@ UDP-blocked:
     `agents/roomlerd/src/relay_probe.rs:176`, from the arm at
     `agents/roomlerd/src/signaling.rs:6464`). The arm that takes the reply fills the
     slot, which the regional dialer reads at each connect attempt
-    (`agents/roomlerd/src/derp.rs:366`), and schedules the ticket's renewal on the same
+    (`agents/roomlerd/src/derp.rs:367`), and schedules the ticket's renewal on the same
     connection, at about 90 % of its remaining validity
     (`agents/roomlerd/src/signaling.rs:6506`, `relay_probe.rs:193`).
     The renewal ends with its connection, so a later connection's ask never waits on
@@ -1109,7 +1109,7 @@ first Ping one period in, and say why in their own two lines
 - Each overlay node keeps one `/derp` socket to a relay. The central relay pings it
   every 30 s and ends one that has delivered no frame for 90 s as a lost link, a socket
   that never sends its registration frame too (#4600, `DERP_KEEPALIVE`,
-  `DERP_SILENT_PERIODS`, `crates/modules/network/src/derp.rs:98`, `:107`;
+  `DERP_SILENT_PERIODS`, `crates/modules/network/src/derp.rs:100`, `:109`;
   [overlay-communication.md § 6](overlay-communication.md#a-socket-that-goes-silent-is-ended-4600)).
   Every daemon that dials it answers each Ping, and since agent-v0.3.0-rc.293 it also
   pings every 25 s and dials again after 80 s with no inbound frame
@@ -1458,9 +1458,9 @@ sequenceDiagram
 - It never counts an upgrade from before the failed attempt began: the loop reads the
   count as seen when each attempt starts.
 - Beside sockets that keep opening and dropping, the loop dials through the wake at most
-  once every 10 s (`PATH_WAKE_SPACING`). The limit is the loop's own. The relay keeps no
-  such spacing: it redials 1 s after a session it had opened ends
-  (`agents/roomlerd/src/derp.rs:426`, `:617`).
+  once every 10 s (`PATH_WAKE_SPACING`). The limit is the loop's own. The relay redials
+  1 s only after a session that lived 10 s, and after a shorter one it waits its ladder's
+  next step, up to 10 s (#4802, `agents/roomlerd/src/derp.rs:660`, `:631`).
 - A MAJOR network change still ends the wait at once, as before.
 
 **What it can add.** A dial that ran out its 30 s is one with no HTTP answer, whether it
@@ -1540,7 +1540,7 @@ flowchart LR
 | `cause` | its fields | what ended the socket |
 |---|---|---|
 | `close` | `code`, `reason` (quoted) | the device sent a close frame with a status code |
-| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2862`), and since #4774 its end on the server's `rc:goodbye`, once its peers have ended (`end_on_goodbye`, `:9820`). So a told device whose row was removed or quarantined ends its socket this way before the 5 s of `removed` or `quarantined` (below) pass; before #4774 that line read `cause=error kind=eof`. A replaced connection's line still reads `by=replaced`: the Hub cancels its loop at once, before the daemon's close can arrive |
+| `close_no_frame` | — | a close frame with no status code: the daemon's own clean stop, on a service stop, a restart or an update (`agents/roomlerd/src/signaling.rs:2862`), and since #4774 its end on the server's `rc:goodbye`, once its peers have ended (`end_on_goodbye`, `:9820`). So a told device whose row was removed or quarantined ends its socket this way before the 5 s of `removed` or `quarantined` (below) pass; before #4774 that line read `cause=error kind=eof`. A replaced connection's line still reads `by=replaced`: the Hub cancels its loop at once, before the daemon's close can arrive. Since #4780 a key rotation's end reads this way too, after the device's report and the end of its peers (`end_on_key_rotation`, `:9838`); before #4780 that line read `cause=error kind=eof`. Every such close goes through `close_control_socket` (`:9873`): after the frame the daemon reads on, and drops what it reads, until the pod answers, which it does by ending the socket once this line is written; for 2 s at most (`CLOSE_ANSWER_WITHIN`, `:9852`), within `WS_SEND_TIMEOUT` with the send. A socket dropped with input it has not read is reset on Linux and on Windows, and the reset discards a close that still waits in the device's kernel behind bytes the far end has not acknowledged; read to the answer, the drop leaves nothing unread and ends the socket after the close. The rotation's side: [overlay-key-rotation.md](overlay-key-rotation.md#how-a-rotations-end-reads-on-the-pod-4780) |
 | `error` | `kind`, `error` (quoted) | the read failed; `kind` below |
 | `liveness_deadline` | `elapsed_s` | no frame for longer than `rc.ws_rx_deadline_secs` (90 s by default): a half-open socket, reaped (`socket.rs:736`). The check runs on a tick, so `elapsed_s` reads past the deadline |
 | `send_deadline` | — | a write to the device did not complete within its send deadline, 30 s plus the write's size at 32 KiB/s ([above](#connection-hygiene), #4675): a lost link. The loop sees the writer's end in the arm right after the cancel's (`socket.rs:721`), and the device dials again |
@@ -1774,8 +1774,8 @@ person `act` ends the idle seat open longest for one page more
 |---|---|---|---|---|
 | `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1965`, `:2065`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:637`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2257`) |
 | `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:146`, `:226`) | the signed-in user | at work, as its page's seat (`admit_person`, `crates/core/src/ws/budget.rs:772`) | from its first frame |
-| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:3231`, `:3292`) | the tunnel client | waiting (`admit`) | once its session is in the pod's table (`enter_session`, `crates/modules/network/src/tunnel/budget.rs:142`), or once the overlay admits its client's join over it (`after_join`, `crates/modules/network/src/tunnel/budget.rs:179`) |
-| `relay` | `admit` (`crates/modules/network/src/derp.rs:349`, `:472`) | the device, as a role of its own | waiting (`admit`) | once its registration frame is read and admitted, ahead of the write of its registration (`registers`, `crates/modules/network/src/derp.rs:765`) |
+| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:3258`, `:3319`) | the tunnel client | waiting (`admit`) | once its session is in the pod's table (`enter_session`, `crates/modules/network/src/tunnel/budget.rs:142`), or once the overlay admits its client's join over it (`after_join`, `crates/modules/network/src/tunnel/budget.rs:179`) |
+| `relay` | `admit` (`crates/modules/network/src/derp.rs:364`, `:487`) | the device, as a role of its own | waiting (`admit`) | once its registration frame is read and admitted, ahead of the write of its registration (`registers`, `crates/modules/network/src/derp.rs:780`) |
 
 ```mermaid
 stateDiagram-v2
@@ -1848,7 +1848,7 @@ stateDiagram-v2
 - **A tunnel client's socket waits until it carries work** (FR-162 P3). It turns to working
   at one of two steps, each `Permit::working` with nothing awaited between it and what it
   guards: the write of its session into the pod's table (`enter_session`, called in
-  `handle_tunnel_open`, `crates/modules/network/src/tunnel.rs:1219`), and the overlay's
+  `handle_tunnel_open`, `crates/modules/network/src/tunnel.rs:1246`), and the overlay's
   admission of its client's join over it (`after_join`,
   `crates/modules/network/src/tunnel.rs:446`). A join is admitted once its node's row is
   written and kept, past the owner's settlement (`handle_overlay_join` answers `true`,
@@ -1861,7 +1861,7 @@ stateDiagram-v2
   while it waits as well: in its loop (`crates/modules/network/src/tunnel.rs:384`), in the
   read of each frame (`:409`), and ahead of each wait of its start, where it asks and
   never cuts a wait already begun: the upgrade asks once the read of the client's row has
-  answered, ahead of the socket's task (`:3372`), and the task asks ahead of its presence
+  answered, ahead of the socket's task (`:3399`), and the task asks ahead of its presence
   (`:200`) and ahead of the read of the client's row for its audit (`:205`). Each of
   those gives back what the socket took by then, its permit and, past the presence, its
   presence seat, and writes nothing.
@@ -1873,14 +1873,14 @@ stateDiagram-v2
   reads a lost connection and dials again by its growing wait.
 - **A device's relay socket waits for its registration** (FR-162 P3, `crate::derp_budget`).
   Its wait for the registration frame hears the budget's end (`first_frame`, in
-  `registration_frame`, `crates/modules/network/src/derp.rs:934`), and a socket ended by then is dropped ahead of the registration's
+  `registration_frame`, `crates/modules/network/src/derp.rs:949`), and a socket ended by then is dropped ahead of the registration's
   reads. Its task asks ahead of each of its reads as well, and never cuts a read already
-  begun: ahead of the read of its node (`:610`), at its first frame, which is ahead of
-  the retired-key read (`ended_at_frame`, `:654`), and ahead of the read of the device's
-  generation (`:722`). Each gives back its permit and drops the socket with nothing
+  begun: ahead of the read of its node (`:625`), at its first frame, which is ahead of
+  the retired-key read (`ended_at_frame`, `:669`), and ahead of the read of the device's
+  generation (`:737`). Each gives back its permit and drops the socket with nothing
   written, and a registration frame read by then is counted as work that reached an
   ended socket. It turns to working once the frame is read and admitted, at one step ahead of
-  the write of its registration (`registers`, `crates/modules/network/src/derp.rs:765`). Nothing is awaited
+  the write of its registration (`registers`, `crates/modules/network/src/derp.rs:780`). Nothing is awaited
   between that step and the write, and nothing between the read of the device's
   generation and the write (FR-155). A socket the budget ended first writes no
   registration, replaces none, and is dropped with nothing written. The registration in
@@ -1957,7 +1957,7 @@ stateDiagram-v2
   that predates its client's removal, get `rc:tunnel.revoked` and the close frame 4003
   from the upgrade. The read of the client's row that decides it does not hear the
   budget's end, and the budget's end is asked once that read has answered and neither
-  goodbye was due (`crates/modules/network/src/tunnel.rs:3372`).
+  goodbye was due (`crates/modules/network/src/tunnel.rs:3399`).
 - **The level a pod runs at is the setting's** (`from_setting`,
   `crates/core/src/ws/budget.rs:591`, read at `crates/api/src/state.rs:524`). The build's
   ceiling is `act` since P1, because a device's waiting socket hears its end and closes.

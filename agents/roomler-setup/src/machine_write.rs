@@ -387,20 +387,31 @@ impl ConfigWriter {
                 config_path,
                 is_system_context,
                 existing,
-            } => match write(
-                config_path,
-                existing.take().map(|cfg| *cfg),
-                issued,
-                advanced,
-                *is_system_context,
-                flavour,
-            ) {
-                Ok(written) => Ok(written),
-                Err(Stopped::Failed(failure)) => Err(failure),
-                Err(Stopped::Refused(e)) => Err(Failure::enrollment(
-                    &roomlerd::enrollment::remove_refused_row(e).await,
-                )),
-            },
+            } => {
+                // An elevated wizard writing the machine's config does not
+                // close until the write returns (`main.rs`'s close guard): it
+                // runs to its end once begun, and waits on nothing remote.
+                #[cfg(target_os = "windows")]
+                let running =
+                    (*is_system_context).then(crate::unix_daemon::PrivilegedRunning::begin);
+                let written = write(
+                    config_path,
+                    existing.take().map(|cfg| *cfg),
+                    issued,
+                    advanced,
+                    *is_system_context,
+                    flavour,
+                );
+                #[cfg(target_os = "windows")]
+                drop(running);
+                match written {
+                    Ok(written) => Ok(written),
+                    Err(Stopped::Failed(failure)) => Err(failure),
+                    Err(Stopped::Refused(e)) => Err(Failure::enrollment(
+                        &roomlerd::enrollment::remove_refused_row(e).await,
+                    )),
+                }
+            }
             #[cfg(target_os = "windows")]
             Self::Step(link) => {
                 let _ = flavour;
@@ -451,18 +462,41 @@ async fn exchange(link: &mut StepLink, request: &Request) -> std::io::Result<Ans
 /// (`config::seal_machine_parent`). A parent that is not a plain folder, or
 /// holds an explicit entry that is neither an allow nor a deny, is not sealed:
 /// it and all it holds keep their permissions. The warnings, for the person.
+///
+/// `Err` when what the machine folder holds could not be kept aside, or a
+/// folder could not be closed while the save judges what it holds
+/// (`config::Untaken::Stopped`): the install stops there, before the enroll
+/// spends the token, saying so.
 #[cfg(target_os = "windows")]
-pub(crate) fn seal_parent(config_path: &Path) -> Vec<String> {
+pub(crate) fn seal_parent(config_path: &Path) -> Result<Vec<String>, Failure> {
     if let Err(e) = roomlerd::config::take_machine_parent(config_path) {
-        return vec![format!(
-            "could not take the machine-global config directory's parent for Administrators ({e})"
-        )];
+        return untaken(e, |e| {
+            format!(
+                "could not take the machine-global config directory's parent for Administrators ({e})"
+            )
+        });
     }
     match roomlerd::config::seal_machine_parent(config_path) {
-        Ok(()) => Vec::new(),
-        Err(e) => vec![format!(
-            "could not restrict permissions on the machine-global config directory ({e})"
-        )],
+        Ok(()) => Ok(Vec::new()),
+        Err(e) => untaken(e, |e| {
+            format!("could not restrict permissions on the machine-global config directory ({e})")
+        }),
+    }
+}
+
+/// [`seal_parent`]'s answer for `e`: a stop before the token, or the warning
+/// `said` words.
+#[cfg(target_os = "windows")]
+fn untaken(
+    e: roomlerd::config::Untaken,
+    said: impl FnOnce(&str) -> String,
+) -> Result<Vec<String>, Failure> {
+    use crate::orchestrator_agent::NOTHING_SPENT;
+    match e {
+        roomlerd::config::Untaken::Stopped(why) => {
+            Err(Failure::config(format!("{why} {NOTHING_SPENT}")))
+        }
+        roomlerd::config::Untaken::Failed(why) => Ok(vec![said(&why)]),
     }
 }
 
@@ -542,9 +576,10 @@ pub enum Served {
 
 /// The step's side, once the installer has run and `Answer::Msi` is sent: the
 /// wizard's two requests, in order, for the config at `config_path`, which is
-/// the machine's (`hand_over`) and never one the wizard names. The write runs
-/// under `gate`, which the step's watchdog takes before it ends the process,
-/// so the process never ends in the middle of one.
+/// the machine's (`hand_over`) and never one the wizard names. The read as
+/// found, the parent's seal and the write each run under `gate`, which the
+/// step's watchdog takes before it ends the process, so the process never ends
+/// in the middle of one.
 pub fn serve<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -558,7 +593,13 @@ pub fn serve<R: BufRead, W: Write>(
         }
         Err(end) => return end,
     }
-    let found = match prepare(config_path) {
+    // Under `gate` too: the read as found holds the machine's folders closed
+    // until it writes them back.
+    let found = {
+        let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+        prepare(config_path)
+    };
+    let found = match found {
         Ok(found) => found,
         Err(failure) => {
             let _ = send(writer, &Answer::Failed(failure));
@@ -573,7 +614,19 @@ pub fn serve<R: BufRead, W: Write>(
     // read as the machine's, and a sealed folder moved into it would be folded.
     #[cfg(target_os = "windows")]
     if config_path == roomlerd::config::machine_global_config_path().as_path() {
-        prepared.warnings.splice(0..0, seal_parent(config_path));
+        let sealed = {
+            let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+            seal_parent(config_path)
+        };
+        match sealed {
+            Ok(warnings) => {
+                prepared.warnings.splice(0..0, warnings);
+            }
+            Err(failure) => {
+                let _ = send(writer, &Answer::Failed(failure));
+                return Served::Failed;
+            }
+        }
     }
     if send(writer, &Answer::Prepared(prepared)).is_err() {
         return Served::HungUp;
@@ -962,8 +1015,8 @@ mod tests {
     mod on_ntfs {
         use super::*;
         use roomler_node_core::machine_tree::test_support::{
-            USERS, aces, another_account, elevated_or_skip, icacls, junction, local_guest, me,
-            names, owner, protected, sddl, sealed, set_dacl,
+            MissingConfig, USERS, aces, another_account, elevated_or_skip, icacls, junction,
+            local_guest, me, missing_config, names, owner, protected, sddl, sealed, set_dacl,
         };
         use roomler_node_core::machine_tree::{self, MachineTree};
 
@@ -973,6 +1026,7 @@ mod tests {
         const PLANTED_TEST: &str = "machine_write::tests::on_ntfs::a_limited_setup_never_folds_into_a_folder_moved_into_a_parent_a_person_made";
         const SWITCH_TEST: &str = "machine_write::tests::on_ntfs::the_repair_switch_skips_the_parents_take_and_never_its_seal";
         const STOPS_TEST: &str = "machine_write::tests::on_ntfs::the_install_stops_before_the_token_when_a_save_could_not_keep_aside_what_it_did_not_judge";
+        const SEAL_STOP_TEST: &str = "machine_write::tests::on_ntfs::the_parents_seal_stops_before_the_token_when_a_save_could_not_keep_aside_what_it_did_not_judge";
         /// Which parent [`the_switch_case`] finds: `link` or `plain`.
         const CASE: &str = "ROOMLER_TEST_MACHINE_WRITE_CASE";
         const CHECKED: &str = "MACHINE WRITE CHECKED";
@@ -1255,7 +1309,7 @@ mod tests {
                 let [parent, folder, config, record] = parent_found(root.path(), found);
                 let below = [(&folder, "OICIID"), (&config, "ID"), (&record, "ID")];
                 let owners: Vec<String> = below.iter().map(|(e, _)| owner(&sddl(e))).collect();
-                let warnings = seal_parent(&config);
+                let warnings = seal_parent(&config).expect("the seal goes on");
                 assert!(warnings.is_empty(), "{found:?}: {warnings:?}");
                 let got = sddl(&parent);
                 assert_eq!(owner(&got), "BA", "{found:?}: {got}");
@@ -1289,7 +1343,7 @@ mod tests {
             junction(&parent, &elsewhere);
             let target = sddl(&elsewhere);
             assert_eq!(
-                seal_parent(&parent.join("roomler").join("config.toml")),
+                seal_parent(&parent.join("roomler").join("config.toml")).expect("the seal goes on"),
                 vec![format!(
                     "could not restrict permissions on the machine-global config directory ({} \
                      is a link (a junction or a symbolic link), not a plain folder)",
@@ -1300,7 +1354,8 @@ mod tests {
 
             let file = root.path().join("a-file");
             std::fs::write(&file, b"x").unwrap();
-            let warnings = seal_parent(&file.join("roomler").join("config.toml"));
+            let warnings =
+                seal_parent(&file.join("roomler").join("config.toml")).expect("the seal goes on");
             let said = format!(
                 "could not restrict permissions on the machine-global config directory (create {}: ",
                 file.display()
@@ -1340,7 +1395,7 @@ mod tests {
             let found: Vec<String> = entries.iter().map(|e| sddl(e)).collect();
             assert!(found[0].contains("(XA;"), "{}", found[0]);
             assert_eq!(
-                seal_parent(&config),
+                seal_parent(&config).expect("the seal goes on"),
                 vec![format!(
                     "could not restrict permissions on the machine-global config directory ({} \
                      carries an access rule of a kind the seal cannot write back (type 9), so \
@@ -1401,7 +1456,7 @@ mod tests {
             assert!(config_path.starts_with(root), "{}", config_path.display());
             let parent = root.join("ProgramData").join("roomler");
             let repair_off = std::env::var_os("ROOMLERD_MACHINE_TREE_REPAIR").is_some();
-            let warnings = seal_parent(&config_path);
+            let warnings = seal_parent(&config_path).expect("the seal goes on");
             match std::env::var(CASE).as_deref() {
                 Ok("link") => {
                     let link = format!(
@@ -1458,6 +1513,66 @@ mod tests {
                 "{case}, repair off {repair_off}: {said}"
             );
             assert!(said.contains(CHECKED), "the child ran the case: {said}");
+        }
+
+        /// The parent's seal, as Setup runs it (in the wizard or in its step),
+        /// stops before the token when the machine folder holds a copy that
+        /// was not the machine's as found and that cannot be kept aside (every
+        /// name it is kept aside under is in use): no warning lets the install
+        /// go on, and the parent, the folder and the copy are as found.
+        #[test]
+        fn the_parents_seal_stops_before_the_token_when_a_save_could_not_keep_aside_what_it_did_not_judge()
+         {
+            if let Some(root) = std::env::var_os(ROOT) {
+                return the_seal_stop(Path::new(&root));
+            }
+            if !elevated_or_skip("the parent's seal beside a copy that cannot be kept aside") {
+                return;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let tree = missing_config(root.path(), MissingConfig::CopyInAnOpenFolder);
+            for n in 0..10 {
+                let name = match n {
+                    0 => "config.toml.prev.set-aside".to_string(),
+                    n => format!("config.toml.prev.set-aside-{n}"),
+                };
+                std::fs::write(tree.folder().join(name), "in use").unwrap();
+            }
+            run_the_child(SEAL_STOP_TEST, root.path());
+        }
+
+        /// [`SEAL_STOP_TEST`] in the child, on the stand-in under `root`.
+        fn the_seal_stop(root: &Path) {
+            roomler_node_core::appdirs::test_fixture::program_data_is(root.join("ProgramData"));
+            let config_path = roomlerd::config::machine_global_config_path();
+            assert!(config_path.starts_with(root), "{}", config_path.display());
+            let tree = MachineTree::here();
+            let copy = std::fs::read(tree.prev()).unwrap();
+            let found = [sddl(tree.parent()), sddl(tree.folder()), sddl(&tree.prev())];
+            for (entry, was) in ["parent", "folder", "copy"].iter().zip(&found) {
+                println!("SDDL C7 {entry} {was}");
+            }
+            let said = match seal_parent(&config_path) {
+                Err(failure) => failure.message,
+                Ok(warnings) => {
+                    panic!("the parent's seal let the install go on to the token: {warnings:?}")
+                }
+            };
+            assert!(
+                said.contains(crate::orchestrator_agent::NOTHING_SPENT),
+                "{said}"
+            );
+            assert!(
+                said.contains(&tree.prev().display().to_string()),
+                "it names the copy: {said}"
+            );
+            assert_eq!(
+                [sddl(tree.parent()), sddl(tree.folder()), sddl(&tree.prev())],
+                found,
+                "the owners and entries as found"
+            );
+            assert_eq!(std::fs::read(tree.prev()).unwrap(), copy);
+            println!("{CHECKED}");
         }
 
         /// `%ProgramData%`'s stand-in under `root`, with the parent and the

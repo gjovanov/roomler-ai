@@ -2073,8 +2073,14 @@ jobs:
       # features, as release-agent.yml builds it; its Tauri 2 tree is the
       # wizard's plus `tray-icon` and `protocol-asset`. The test binary is
       # `roomler_desktop-<hash>.exe`: no word UAC's installer detection elevates.
+      # Its machine-config cases (`commands::tests::machine_config`) build a
+      # machine tree an elevated save leaves, under a temp folder, which sets
+      # owners and takes this runner's elevated token: here a runner that is
+      # not elevated fails them instead of skipping them.
       - name: The desktop companion on Windows — clippy + unit tests (#3940)
         if: ${{ !cancelled() }}
+        env:
+          ROOMLERD_TEST_REQUIRE_ELEVATED: "1"
         run: |
           cargo clippy -p roomler-desktop --all-targets -- -D warnings
           cargo test -p roomler-desktop --bins
@@ -2356,12 +2362,12 @@ jobs:
       # ROOMLERD_WGC_CURSOR=1), and the pointer's placement.
       # FR-118 P2-1 — and the GPU frame (`capture::gpu_frame`): a texture on a
       # WARP device reads back the bytes it holds, once, on any thread, and
-      # goes back to its pool. The same features compile it.
+      # goes back to its pool. The same features compile it. #4813 — `system-context` (a marker, no dependencies) adds the SYSTEM service's capture arm, `system_context::dxgi_direct`, which no other PR lane compiles; its one test that needs a desktop is ignored.
       - name: The recorder's pointer — Windows capture compiles, lints, and its units pass
         if: ${{ !cancelled() }}
         run: |
-          cargo clippy -p roomlerd --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture --tests -- -D warnings
-          cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture -- capture::pointer capture::wgc_backend::tests::only_a_recording_or_the_escape_hatch_bakes_the_pointer capture::wgc_backend::tests::the_mta_outlives_a_wgc_worker capture::gpu_frame
+          cargo clippy -p roomlerd --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context --tests -- -D warnings
+          cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context -- capture::pointer capture::wgc_backend::tests::only_a_recording_or_the_escape_hatch_bakes_the_pointer capture::wgc_backend::tests::the_mta_outlives_a_wgc_worker capture::gpu_frame system_context::dxgi_direct
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.

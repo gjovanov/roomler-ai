@@ -196,7 +196,9 @@ pub(crate) fn current_key() -> Option<CacheKey> {
     })
 }
 
-fn build_identity() -> String {
+/// The build: the crate version and the binary's length and mtime. FR-135 R17's
+/// `gpu-cross.json` keys on it too.
+pub(crate) fn build_identity() -> String {
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| std::fs::metadata(p).ok())
@@ -281,7 +283,7 @@ pub(crate) fn now_unix() -> u64 {
 
 /// Read the file and accept it only under `key`, fresh enough.
 pub(crate) fn load_matching(path: &Path, key: &CacheKey, now_unix: u64) -> Result<CacheFile, Miss> {
-    let text = match read_cache(path) {
+    let text = match read_text(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Miss::NoFile),
         Err(e) => return Err(Miss::Unreadable(e.to_string())),
@@ -311,10 +313,10 @@ pub(crate) fn load_matching(path: &Path, key: &CacheKey, now_unix: u64) -> Resul
     Ok(file)
 }
 
-/// The cache's text. FR-145 P2: in a process that holds its `service-logs`,
-/// read below the held folder, never through a link nor from a file of more
-/// than one name; by path elsewhere.
-fn read_cache(path: &Path) -> std::io::Result<String> {
+/// The cache's text, or FR-135 R17's `gpu-cross.json` beside it. FR-145 P2: in
+/// a process that holds its `service-logs`, read below the held folder, never
+/// through a link nor from a file of more than one name; by path elsewhere.
+pub(crate) fn read_text(path: &Path) -> std::io::Result<String> {
     #[cfg(windows)]
     if let Some((held, name)) = crate::logging::held_logs::held_file(path) {
         let bytes = held
@@ -335,15 +337,20 @@ const MAX_HELD_READ: u64 = 4 * 1024 * 1024;
 /// FR-145 P2: in a process that holds its `service-logs`, the same by handle:
 /// a fresh file below the held folder, renamed onto the name.
 pub(crate) fn store(path: &Path, file: &CacheFile) -> std::io::Result<()> {
+    let json = serde_json::to_vec_pretty(file).map_err(std::io::Error::other)?;
+    write_atomic(path, &json)
+}
+
+/// [`store`]'s write, for the cache or a file beside it (FR-135 R17's
+/// `gpu-cross.json`).
+pub(crate) fn write_atomic(path: &Path, json: &[u8]) -> std::io::Result<()> {
     #[cfg(windows)]
     if let Some((held, name)) = crate::logging::held_logs::held_file(path) {
-        let json = serde_json::to_vec_pretty(file).map_err(std::io::Error::other)?;
-        return held.write_file(name, &json);
+        return held.write_file(name, json);
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let json = serde_json::to_vec_pretty(file).map_err(std::io::Error::other)?;
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&tmp, json)?;
     if let Err(e) = std::fs::rename(&tmp, path) {
