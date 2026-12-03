@@ -343,12 +343,54 @@ are in [permissions.md](permissions.md#which-roles-count-the-orgs-own-read-where
 delete, with a positive control that every member keeps the permissions their roles
 give.
 
+### Access ends with the membership or the right it rests on (FR-163)
+
+**Owning a device admits its owner only while they are a member of the device's org,
+at every gate that admits a person to a device, and what a membership or a right
+admitted ends with it, on every pod.** The spec is
+[FR-163](fr/FR-163-access-ends-with-membership.md).
+
+| Gate | The rule | Where |
+|---|---|---|
+| a remote-control request, and a resume (the device's claim, the viewer's rejoin) | the owner is admitted only while a member of the device's org; an owner who is not one is answered as any non-member is | `owner_admitted`, `crates/modules/remote/src/access.rs:90`; the request, `crates/modules/remote/src/controller.rs:926`; the resume, `:1249` |
+| the owner's consent (`email`, `push`, the email of `prompt_then_email`) | the owner is asked only while a member; otherwise the device's on-host prompt asks. Nothing is sent to an owner who is not a member, and their link answers 404 and decides nothing | `consent_route`, `crates/modules/remote/src/access.rs:99`; `crates/modules/fleet/src/consent_consumer.rs:127`; `crates/modules/fleet/src/consent.rs:59` |
+| a tunnel grant that names a person (`UserId`) | the originator's owner matches only while a member of the org whose policies decide, read on each forward | `forward_subject`, `crates/modules/network/src/tunnel.rs:1535` |
+| an overlay rule that names a person (`UserId`) | a node matches through its owner only while the owner is a member of the compile's org | `counted`, `crates/modules/network/src/overlay.rs:3734` |
+| a tunnel client, on every path that asks | admitted only while its owner is a member of its org, read at each call | `tunnel_admission::admission`, `crates/modules/network/src/tunnel_admission.rs:91` ([below](#a-tunnel-client-ends-with-its-owners-membership)) |
+
+- **Read where it decides, with no switch.** Each gate reads the membership at its
+  decision, and nothing caches it.
+- **A live remote-control session ends at a change.** A removal from the org, a role
+  given or taken, a role's permissions edited, and a device's allow-list or owner
+  edited each have the sessions on the org's devices decided again (`AccessHooks`,
+  `crates/modules/remote/src/access.rs:334`), on the pod that holds each one: a pod
+  decides the sessions its own hub holds, and asks every other pod that holds one of
+  the org's devices to do the same (`PodBus` `rc.access_recheck`). A session the
+  decision does not admit ends, both ends told `rc:terminate` `admin_terminated` with
+  the limit `access_ended` (`end_for_access`, `crates/modules/fleet/src/hub/access.rs:66`).
+- **Each pod re-checks its own sessions** every `rc.access_recheck_secs` (60 s) from
+  the database (`spawn_recheck`, `crates/modules/remote/src/access.rs:318`), so a
+  session ends within that period even when the message about a change never reached
+  its pod.
+- ⚠️ **A read that fails decides nothing.** A re-check or a resume whose read fails
+  leaves the session as it is until the next decision; a request whose membership read
+  fails is refused; a tunnel client's is answered as a row read that fails.
+- **The lines.** Every refusal and every end writes one INFO line, `rc access refused`
+  or `rc access ended`, with `user`, `agent`, `session` and `cause`
+  (`member_removed`, `right_removed` or `recheck`).
+- **Kill switch:** `rc.access_ends` (`crates/config/src/settings.rs:1262`, default
+  `true`) turns off the ends at a change and the re-check, never a gate's rule.
+- **The devices a removed person owns stay in the org**, their rows unchanged
+  (FR-163 D3): removing one stays a device manager's decision.
+
+`crates/tests/src/access_ends_with_membership_tests.rs` pins each gate and each end.
+
 ### A tunnel policy is a grant: `MANAGE_AGENTS`, reads included
 
 A tunnel policy names who may reach which `host:port` through which of the org's
 devices, so writing one is granting access. Every `…/tunnel-policy` route needs
 **`MANAGE_AGENTS` in the path org**, the bit the overlay ACL beside it sits behind
-(`tunnel_policy_manager`, `crates/modules/network/src/routes/tunnel.rs:991`; the
+(`tunnel_policy_manager`, `crates/modules/network/src/routes/tunnel.rs:999`; the
 overlay twin is `gate`, `crates/modules/network/src/routes/overlay_policy.rs:157`).
 The org's owner and admins hold it; the managed `moderator`, `member` and `guest`
 roles do not.
@@ -379,7 +421,7 @@ roles do not.
   The rest of the network module's gated writes followed in #4218, and a guard now
   holds the order in every module ([below](#a-gated-write-decides-its-gate-before-it-reads-its-body)).
 - ⚠️ **The forward itself reads no permission bit, and must not.**
-  `handle_forward_request` (`crates/modules/network/src/tunnel.rs:1570`) asks only
+  `handle_forward_request` (`crates/modules/network/src/tunnel.rs:1594`) asks only
   the policies: default deny, first match. The policy IS the grant. It exists to let
   people who hold no management bit reach what a holder named them for, so a bit on
   the forward would either defeat it or repeat it. When a policy names a role, the
@@ -1099,8 +1141,17 @@ person's membership of the org, as a call seat and a room membership do
   `rc:tunnel.open`, a renewal, the agent roster and an overlay join refuse it, and its
   open socket closes at the next 60 s poll
   ([below](#a-removed-thing-answers-nothing-1821-1829)). This is `network`'s
-  `MembershipLifecycle` hook (`crates/modules/network/src/membership.rs`), first in
-  `HOOK_ORDER`.
+  `MembershipLifecycle` hook (`crates/modules/network/src/membership.rs`), next in
+  `HOOK_ORDER` to `remote`'s, which ends the person's remote-control sessions on the
+  org's devices ([§3](#access-ends-with-the-membership-or-the-right-it-rests-on-fr-163)).
+- **Every path admits a tunnel client only while its owner is a member of its org**
+  (FR-163): one rule, `tunnel_admission::admission`
+  (`crates/modules/network/src/tunnel_admission.rs:91`), reads the owner's membership
+  at each call: the upgrade, the 60 s check, each `rc:tunnel.open`, each forward and
+  the client's HTTP routes ([tunnels.md](tunnels.md#one-rule-admits-a-tunnel-client-4574)).
+  A client refused for its owner gets what a client refused for its row gets, with the
+  reason `tunnel client's owner is not a member of its organization`, and a membership
+  read that fails is answered as a row read that fails.
 - **That hook never stops the cascade.** The cascade stops on a failing holder because
   `chat` must not drop the room rows `conference` reads to find the person's calls;
   nothing after `network` reads what it holds, so it tries every client, logs one it

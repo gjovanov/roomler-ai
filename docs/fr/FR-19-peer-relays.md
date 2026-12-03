@@ -450,16 +450,16 @@ tenant that genuinely has ACLs disabled, so a caller shaped like the existing pr
 while its author believes it fails closed. Required: a `try_load_acl(…) -> Result<AclCtx, _>`
 for the new gate, with the two existing callers keeping their posture via an explicit
 `.unwrap_or_else(|_| AclCtx::off())` — which also turns their fail-open into a visible
-decision. Same for `overlay_source_of` (`crates/modules/network/src/overlay.rs:2818`), which swallows both errors
+decision. Same for `overlay_source_of` (`crates/modules/network/src/overlay.rs:2817`), which swallows both errors
 (`.ok()` → `owner_user_id: None`; `unwrap_or_default()` → empty roles), silently failing to
 match a `UserId`/`RoleId`-scoped grant with no log — against `feedback_log_every_silent_drop`.
 Both landed in P3b (#893): `try_load_acl(…, PolicyLoad) -> Result<AclCtx, DaoError>`
-(`crates/modules/network/src/overlay.rs:2679`) and `try_overlay_source_of` (`:2728`). The mint
+(`crates/modules/network/src/overlay.rs:2679`) and `try_overlay_source_of` (`:2727`). The mint
 reads through both and refuses on any error (`plan_mint`,
 `crates/modules/network/src/org_relay.rs:402-420`). `load_acl` and `overlay_source_of` keep
 their open posture as wrappers that log what they swallow: `load_acl` in one explicit
 `unwrap_or_else`, at `error!` (`crates/modules/network/src/overlay.rs:2709-2715`), and
-`overlay_source_of` at `warn!`, once for each error (`:2841-2845`, `:2850-2854`).
+`overlay_source_of` at `warn!`, once for each error (`:2840-2844`, `:2849-2853`).
 
 **Permissions.** ⚠️ Exit-node approval requires `MANAGE_AGENTS`
 (`crates/modules/network/src/routes/overlay_route.rs:372`, checked at `:388`), which **is** in `DEFAULT_ADMIN`
