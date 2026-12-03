@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
 
-//! FR-148 P0, steps 4b-3 to 4b-6: the open-time train's task beside a
+//! FR-148 P0, steps 4b-3 to 4b-7: the open-time train's task beside a
 //! session, every way it ends, the association's window (its snapshot at the
 //! train's start, its lowering as the flight drains, its restore before the
 //! first frame), what the train counts in a session (`Tally`), its line, ran
-//! or skipped ([`emit_train`]), and what the session's fences read of it: the
-//! span ([`ProbeState::fence`]) and whether the train met the first frame
-//! ([`ProbeState::overlapped`]). **No session calls any of it yet**: 4b-7
-//! adds the switch and the wrappers' skip lines, and 4b-8 starts the task in
-//! the leader pump, hands its state to the delivery sampler, writes its line
-//! and reads `overlapped` at the opener (`docs/rate-control.md`, "In a
-//! session (4b)").
+//! or skipped ([`emit_train`]), what the session's fences read of it (the
+//! span, [`ProbeState::fence`], and whether the train met the first frame,
+//! [`ProbeState::overlapped`]), and its switch ([`mode`]), with the entry
+//! points' skip lines ([`skip`]). **No session runs the train yet**: 4b-8
+//! starts the task in the leader pump, hands its state to the delivery
+//! sampler, writes its line and reads `overlapped` at the opener
+//! (`docs/rate-control.md`, "In a session (4b)").
 //!
 //! **What the task holds (R11).** The association's clock, gauges and pacer,
 //! which are atomics and keep no association alive; its [`WindowHandle`], a
@@ -1833,28 +1833,28 @@ impl Waits {
     }
 }
 
-/// The train's line (FR-148 P0 4b-4; C11, as the rulings amend it): once a
-/// session under `open`, at INFO, ran or skipped, the names and their order
-/// pinned by a test. 4b-8 writes it when the task has ended; nothing writes it
-/// yet.
+/// The train's line (FR-148 P0 4b-4; C11, as the rulings amend it): under
+/// `open`, at INFO, ran or skipped, the names and their order pinned by a
+/// test. The entry points write their skip lines ([`skip`], 4b-7), and 4b-8's
+/// leader its own once the task has ended.
 pub const TRAIN_LINE: &str = "path train (FR-148 P0, 4b)";
 
 /// The line's `provenance`: the train's reading is a provenance of its own,
 /// and never becomes the floor (D39).
 const PROVENANCE: &str = "probe";
 
-/// How the session's pump was entered: the line's `entry` (C8, C9). 4b-7's
-/// `Entry` carries it.
+/// How the session reached its entry point: the line's `entry` (C8, C9).
+/// [`Entry`] carries it to the leader pump.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
-    /// At the session's open: no shared pipeline took it, and its pump is a
-    /// leader's.
+    /// At the session's open: its first join as a follower, or a leader's
+    /// pump.
     Open,
     /// A follower that spilled from its shared pipeline into a pump of its
     /// own.
     Spilled,
-    /// A follower whose shared pipeline closed, re-dispatched into a pump of
-    /// its own.
+    /// A follower whose shared pipeline closed, re-dispatched: into a pump of
+    /// its own, or a join of the new owner's pipeline.
     Redispatch,
 }
 
@@ -1868,8 +1868,8 @@ impl EntryKind {
     }
 }
 
-/// What the caller knows of the session for its line: 4b-7's `Entry` and
-/// 4b-8's leader fill it.
+/// What the caller knows of the session for its line: the entry points'
+/// [`skip`] (4b-7) and 4b-8's leader fill it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineContext {
     pub session_id: bson::oid::ObjectId,
@@ -1877,9 +1877,9 @@ pub struct LineContext {
     pub entry: EntryKind,
     /// The carrier of the session's selected pair, as the pick reads it.
     pub carrier: crate::media_deadline::CarrierClass,
-    /// The in-flight budget's switch, as the pump read it (C6).
+    /// The in-flight budget's switch, as the caller read it (C6).
     pub budget: crate::media_inflight::Mode,
-    /// The deadline lane's switch, as the pump read it (C7).
+    /// The deadline lane's switch, as the caller read it (C7).
     pub lane: crate::media_deadline::Mode,
 }
 
@@ -2087,8 +2087,8 @@ impl TrainLine {
 
 /// Writes the train's line at INFO: the skip form, or the ran form with every
 /// field of [`Ran`] in its order, durations in whole milliseconds rounded
-/// down, `none` for a field with no value. 4b-8 calls it once a session, when
-/// the task has ended.
+/// down, `none` for a field with no value. [`skip`] calls it at the entry
+/// points (4b-7), and 4b-8 once the task has ended.
 pub fn emit_train(line: &TrainLine) {
     let ctx = &line.ctx;
     let session_id = ctx.session_id;
@@ -2208,6 +2208,108 @@ fn signed_ms(offset: Offset) -> i64 {
     sign * i64::try_from(size.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// The open-time train's switch (D37): `ROOMLERD_PATH_PROBE`, or the config
+/// key `path_probe`. `off`, the default, creates no channel, no task and no
+/// line. Under `open` each session entry point that runs no train writes its
+/// skip line ([`skip`], 4b-7), and 4b-8's leader pump runs the train.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Off,
+    Open,
+}
+
+impl Mode {
+    pub fn word(self) -> &'static str {
+        match self {
+            Mode::Off => "off",
+            Mode::Open => "open",
+        }
+    }
+
+    /// The switch as a pump runs it, beside the path model's (ruling Q8):
+    /// `PATH_MODEL=off`, P0's kill switch, forces it `off`; `shadow` and `on`
+    /// leave it as it was set, so neither turns it on (D37).
+    pub fn beside(self, path_model: crate::media_delivery::Mode) -> Self {
+        match path_model {
+            crate::media_delivery::Mode::Off => Mode::Off,
+            crate::media_delivery::Mode::Shadow | crate::media_delivery::Mode::On => self,
+        }
+    }
+}
+
+/// The switch, read once per data-channel pump, beside `ROOMLERD_PATH_MODEL`'s
+/// read (`media_delivery::DeliverySampler::from_env`), and at each entry point
+/// that writes a skip line ([`skip`]). A set variable wins over the config key
+/// `path_probe`.
+pub fn mode() -> Mode {
+    mode_of(tunnel_core::env::node_env("PATH_PROBE").as_deref())
+}
+
+/// `open` as written; unset or any other value is `off`: `OPEN`, D37's
+/// retired `train`, and any word a later build adds to the probe ladder
+/// (R25).
+pub fn mode_of(value: Option<&str>) -> Mode {
+    match value {
+        Some("open") => Mode::Open,
+        _ => Mode::Off,
+    }
+}
+
+/// How a session reached its pump (C8): what the FFmpeg wrapper hands the
+/// leader pump from 4b-8. The task's token is a child of `session_end`
+/// ([`Lifetime::new`]), and the leader skips the train for a spilled or a
+/// re-dispatched entry and for a session on the legacy stats path.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    /// The session's end: its stop, close or drop.
+    pub session_end: CancellationToken,
+    pub session_id: bson::oid::ObjectId,
+    pub kind: EntryKind,
+    /// The session's stats path (FR-135 R0, `MediaPath::Stats`): `true` on
+    /// the new one, the only path whose first-frame signal fires (D40,
+    /// ruling Q20).
+    pub stats_new: bool,
+}
+
+/// An entry point's skip line (C9): the one call an entry point makes where
+/// it knows the session runs no train. Under `off` it writes nothing and
+/// reads nothing more. Under `open` it writes one `path train` line,
+/// `ran=false`, its `why` the reason, with the two switches as the entry
+/// point reads them (the in-flight budget's and the deadline lane's) and
+/// `carrier=unknown`: a wrapper reads no carrier (4b-8's leader does). The
+/// FFmpeg wrapper calls it at each join as a follower (`follower`), and the
+/// VP9-444 wrapper once, at the session's open (`vp9_444`).
+pub fn skip(
+    session_id: bson::oid::ObjectId,
+    pump: crate::media_delivery::Pump,
+    entry: EntryKind,
+    why: Why,
+) {
+    skip_under(mode(), session_id, pump, entry, why);
+}
+
+/// [`skip`] under a switch already read.
+fn skip_under(
+    mode: Mode,
+    session_id: bson::oid::ObjectId,
+    pump: crate::media_delivery::Pump,
+    entry: EntryKind,
+    why: Why,
+) {
+    if mode == Mode::Off {
+        return;
+    }
+    let ctx = LineContext {
+        session_id,
+        pump,
+        entry,
+        carrier: crate::media_deadline::CarrierClass::Unknown,
+        budget: crate::media_inflight::mode(),
+        lane: crate::media_deadline::mode(),
+    };
+    emit_train(&TrainLine::skipped(ctx, why));
+}
+
 /// The line's cells (4b-4): its names and their order, the skip form, what
 /// a value can be, and one formula for `wire_bytes`. The cell that reads a
 /// task's state is in `tests`, beside the stand-in it needs.
@@ -2233,7 +2335,7 @@ mod line_tests {
 
     /// What `f` logs, as the daemon's log file writes it (`roomler_node_core::
     /// logging::init`'s file layer: time, level, message, fields; no target).
-    fn logged(f: impl FnOnce()) -> String {
+    pub(super) fn logged(f: impl FnOnce()) -> String {
         let log = roomler_log_capture::Captured::default();
         let subscriber = roomler_log_capture::fmt(log.clone())
             .with_target(false)
@@ -2308,7 +2410,7 @@ mod line_tests {
     ];
 
     /// The ten skip words (C9), each with its `Why`.
-    const SKIPS: [(Why, &str); 10] = [
+    pub(super) const SKIPS: [(Why, &str); 10] = [
         (Why::Follower, "follower"),
         (Why::Vp9444, "vp9_444"),
         (Why::Spilled, "spilled"),
@@ -2324,7 +2426,7 @@ mod line_tests {
     /// The ends that can come before the train's first write, each with its
     /// word: every wait before it races the token and the hand-off, and the
     /// first step always writes.
-    const BEFORE_THE_FIRST_WRITE: [(End, &str); 7] = [
+    pub(super) const BEFORE_THE_FIRST_WRITE: [(End, &str); 7] = [
         (End::SessionEnd, "session_end"),
         (End::PumpEnded, "pump_ended"),
         (End::Gone, "gone"),
@@ -4911,13 +5013,23 @@ mod tests {
     }
 
     /// R35, ruling Q14: the task's constants live in code and none is a
-    /// knob. 4b-7 adds the switch; 4b-3 has none, so this file reads no
-    /// environment at all, in code, comments or tests.
+    /// knob. The file's one environment read is its switch's (4b-7): once,
+    /// in `mode`, and never in another function, a comment or a test.
     #[test]
     fn media_probe_reads_no_env_but_its_switch() {
         let src = source();
+        let read = ["node", "_env("].concat();
+        let body = &src[src
+            .find("\npub fn mode() -> Mode {\n")
+            .expect("the switch's reader")..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        assert!(body.contains(&read), "{read} in mode");
+        assert_eq!(
+            src.matches(&read).count(),
+            1,
+            "{read}: the switch's one read"
+        );
         for needle in [
-            ["node", "_env("].concat(),
             ["node", "_env_os("].concat(),
             ["env::", "flag("].concat(),
             ["env::", "var("].concat(),
@@ -7861,5 +7973,169 @@ mod tests {
             };
             assert_eq!(held, fenced, "a late frame");
         }
+    }
+}
+
+/// FR-148 P0 step 4b-7's cells: the switch's words, the entry points' calls,
+/// and their helper's line. The sampler's read beside the path model's is
+/// `media_delivery::probe_switch`'s.
+#[cfg(test)]
+mod switch {
+    use bson::oid::ObjectId;
+
+    use super::line_tests::{BEFORE_THE_FIRST_WRITE, SKIPS, fields, logged};
+    use super::*;
+    use crate::media_delivery::Pump;
+
+    /// D37 and R25: only `open` reads `open`. Unset, `off`, D37's retired
+    /// `train`, the siblings' `on` and `shadow`, `OPEN`, and `open` with a
+    /// space beside it each read `off`, as will a word a later build adds.
+    #[test]
+    fn mode_of_reads_only_off_and_open() {
+        assert_eq!(mode_of(Some("open")), Mode::Open);
+        for value in [
+            None,
+            Some("off"),
+            Some("train"),
+            Some("on"),
+            Some("shadow"),
+            Some("OPEN"),
+            Some("Open"),
+            Some(" open"),
+            Some("open "),
+            Some(""),
+            Some("1"),
+        ] {
+            assert_eq!(mode_of(value), Mode::Off, "{value:?}");
+        }
+        for mode in [Mode::Off, Mode::Open] {
+            assert_eq!(mode_of(Some(mode.word())), mode, "{mode:?}");
+        }
+        assert_eq!([Mode::Off.word(), Mode::Open.word()], ["off", "open"]);
+    }
+
+    /// `src` with every space taken out, and a comma before a closing paren
+    /// too, so a pin reads a call however it is wrapped.
+    fn squeezed(src: &str) -> String {
+        let src: String = src.split_whitespace().collect();
+        src.replace(",)", ")")
+    }
+
+    /// The body of `async fn <name>(` in `peer.rs` as compiled, to its closing
+    /// brace at the start of a line.
+    fn peer_fn(name: &str) -> String {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let head = format!("async fn {name}(");
+        assert_eq!(src.matches(&head).count(), 1, "one {head:?} in peer.rs");
+        let rest = &src[src.find(&head).unwrap()..];
+        rest[..rest.find("\n}\n").expect("the fn's end")].to_owned()
+    }
+
+    /// C9, R34 and R19: each wrapper's one call into the helper, read from
+    /// `peer.rs` as compiled, so this cell runs in every lane while the
+    /// wrappers build only with their features. The FFmpeg wrapper calls it
+    /// where `try_join` hands it a guard, before the guard's wait, with
+    /// `follower` and the entry it tracks: `open` at the session's open, and
+    /// `redispatch` once a pipeline it followed closed. The VP9-444 wrapper
+    /// calls it once, before its loop, with `vp9_444` and `open`. The helper
+    /// reads the switch first, and under `off` returns before any other read
+    /// or write.
+    #[test]
+    fn every_entry_point_reads_the_switch() {
+        const CALL: &str = "crate::media_probe::skip(";
+        let follower = "crate::media_probe::skip(session_id,crate::media_delivery::Pump::FfmpegDc,\
+                        entry,crate::media_probe::Why::Follower);";
+        let ffmpeg = squeezed(&peer_fn("run_ffmpeg_dc_session"));
+        assert_eq!(
+            ffmpeg.matches(CALL).count(),
+            1,
+            "the FFmpeg wrapper's one call"
+        );
+        let tracked = "letmutentry=crate::media_probe::EntryKind::Open;loop{";
+        let joined = "ifletSome(guard)=crate::media_share::try_join(";
+        let waits = "matchguard.detached().await{";
+        let [tracked, joined, called, waits] = [tracked, joined, follower, waits]
+            .map(|text| ffmpeg.find(text).unwrap_or_else(|| panic!("{text}")));
+        assert!(
+            tracked < joined && joined < called && called < waits,
+            "the follower's call sits where try_join hands the guard, before its wait"
+        );
+        let closed = &ffmpeg[ffmpeg.find("DetachReason::PipelineClosed=>{").unwrap()..];
+        let closed = &closed[..closed.find("continue;").expect("the re-dispatch")];
+        assert!(
+            closed.contains("entry=crate::media_probe::EntryKind::Redispatch;"),
+            "a re-dispatch joins again as `redispatch`: {closed}"
+        );
+        let vp9 = squeezed(&peer_fn("run_vp9_444_dc_session"));
+        let once = "crate::media_probe::skip(session_id,crate::media_delivery::Pump::Vp9444Dc,\
+                    crate::media_probe::EntryKind::Open,crate::media_probe::Why::Vp9444);loop{";
+        assert_eq!(
+            vp9.matches(CALL).count(),
+            1,
+            "the VP9-444 wrapper's one call"
+        );
+        assert!(vp9.contains(once), "once, before the loop: {vp9}");
+        // The helper's own source, up to the first test module after it, so
+        // these needles never find themselves.
+        let own = include_str!("media_probe.rs").replace("\r\n", "\n");
+        let own = &own[own.find("\npub fn skip(").expect("the helper")..];
+        let own = squeezed(&own[..own.find("\n#[cfg(test)]").expect("the tests")]);
+        assert!(own.contains("){skip_under(mode(),session_id,pump,entry,why);}"));
+        let under = &own[own.find("fnskip_under(").expect("its body")..];
+        let off = under
+            .find("){ifmode==Mode::Off{return;}")
+            .expect("off returns first");
+        for read in [
+            "letctx",
+            "media_inflight::mode()",
+            "media_deadline::mode()",
+            "emit_train(",
+        ] {
+            assert!(
+                under.find(read).is_some_and(|at| off < at),
+                "{read} after off's return"
+            );
+        }
+    }
+
+    /// C9: under `open` the helper writes one skip line a call, naming the
+    /// `why` it was given (each of the ten words, and each end before the
+    /// first write), after the entry point's context: its session, pump and
+    /// entry, `carrier=unknown`, and the two switches as it reads them.
+    /// Under `off` it writes nothing at all.
+    #[test]
+    fn the_skip_helper_names_each_why() {
+        let session = ObjectId::parse_str("65a1b2c3d4e5f60718293a4b").unwrap();
+        let budget = crate::media_inflight::mode().word();
+        let lane = crate::media_deadline::mode().word();
+        let ended = BEFORE_THE_FIRST_WRITE.map(|(end, word)| (Why::Ended(end), word));
+        let mut named = 0;
+        for (why, word) in SKIPS.into_iter().chain(ended) {
+            for (pump, entry) in [
+                (Pump::FfmpegDc, EntryKind::Open),
+                (Pump::FfmpegDc, EntryKind::Redispatch),
+                (Pump::Vp9444Dc, EntryKind::Open),
+            ] {
+                let off = logged(|| skip_under(Mode::Off, session, pump, entry, why));
+                assert_eq!(off, "", "{word}: off writes nothing");
+                let out = logged(|| skip_under(Mode::Open, session, pump, entry, why));
+                assert_eq!(out.lines().count(), 1, "{word}: one line: {out:?}");
+                assert!(out.contains(" INFO "), "{word}: at INFO: {out:?}");
+                let want = [
+                    ("session_id", "65a1b2c3d4e5f60718293a4b"),
+                    ("pump", pump.word()),
+                    ("entry", entry.word()),
+                    ("ran", "false"),
+                    ("why", word),
+                    ("carrier", "unknown"),
+                    ("budget", budget),
+                    ("lane", lane),
+                ]
+                .map(|(name, value)| (name.to_owned(), value.to_owned()));
+                assert_eq!(fields(&out), want, "{out:?}");
+                named += 1;
+            }
+        }
+        assert_eq!(named, 3 * (SKIPS.len() + BEFORE_THE_FIRST_WRITE.len()));
     }
 }

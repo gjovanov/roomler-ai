@@ -3186,8 +3186,11 @@ ran or skipped (4b-4's second part), what the lowering and the restore buy the f
 measured on a shaped link (4b-4's third part), what the train counts in a session: its own
 bytes, a stuck control message, the pair it ran on, and the gaps (4b-5), and the fences: the
 train's span teaches no model and no memory, and the budget's verdicts in it are counted
-apart (4b-6). Nothing a session sends, reads or logs changes until 4b-7 and 4b-8 start the
-task, behind a switch.
+apart (4b-6). 4b-7 adds the switch, `ROOMLERD_PATH_PROBE`: every data-channel session reads
+it, and under `open` the entry points that run no train write their skip lines ("The switch
+and its entry points", below). Nothing else a session sends, reads or logs changes until 4b-8
+starts the task in the leader pump, and under `off`, the default, nothing changes but the
+switch's read.
 
 #### The task and its ends
 
@@ -3222,8 +3225,9 @@ on it: it stays open until the connection closes (ruling Q12).
 **Its lifetime (C8, ruling Q13).** `Lifetime::new` (`media_probe.rs:177`) makes the task's token a
 child of the session's `session_end`, and hands the pump a guard that cancels it. So the
 session's stop, close or drop ends the task, and so does a pump that returns, is aborted or
-panics. Every wait races the token first, and so does every wait of the span. The pump threads
-`session_end` in at 4b-7 and 4b-8.
+panics. Every wait races the token first, and so does every wait of the span. 4b-8 threads
+`session_end` into the leader pump, in the `Entry` the FFmpeg wrapper hands it
+(`media_probe.rs:2263`: 4b-7 defines it, and no caller builds one yet).
 
 | End | When | Bound |
 |---|---|---|
@@ -3319,7 +3323,7 @@ pacer off at once: a stop goes to the exit like every other end.
 | `…::a_stop_never_turns_the_pacer_off_outside_the_exit` | at each of the machine's stops, and at `ready`, the pacer is on when the exit begins, and no step found it off |
 | `…::the_task_holds_no_strong_peer` | an in-process pair closes and drops while the task runs, and the connection is freed: waiting for the association, the task ends `gone`; in a write, `send_failed`, since a connection's close closes its channels before the task's next tick could find it gone |
 | `…::the_probe_channel_is_ordered_and_reliable` | `rc-probe` is ordered and reliable at both ends, and 200 numbered messages arrive once each, in order |
-| `…::the_task_never_creates_session_counters`, `…::the_probe_registers_no_buffered_amount_low_handler`, `…::media_probe_reads_no_env_but_its_switch` | source pins (R9, R17 and ruling Q12, R35 and ruling Q14): no session counters, no buffered-amount-low handler, and no environment read at all; 4b-7 adds the switch |
+| `…::the_task_never_creates_session_counters`, `…::the_probe_registers_no_buffered_amount_low_handler`, `…::media_probe_reads_no_env_but_its_switch` | source pins (R9, R17 and ruling Q12, R35 and ruling Q14): no session counters, no buffered-amount-low handler, and no environment read but the switch's, once, in `mode` (4b-7) |
 | `…::beside_4a::the_session_runner_reads_what_4as_runner_reads` | ignored, a measurement (D44): the task on `shaped_link`, on 4a's nine named cells and the three stall placements that fail before any trial (ruling Q19) |
 
 **The task reads what 4a's runner reads (ruling Q19, D44).** The measurement runs the task
@@ -3498,26 +3502,29 @@ cargo test -p roomlerd --lib -- --include-ignored --nocapture --test-threads=1 a
 #### The line
 
 FR-148 P0, step 4b-4's second part (#3953): C11's line, as the rulings amend it (`reset` takes
-`lowered`, and `cwnd_at_handoff` sits beside `losses_after_stop`). **One line a session under
-`open`, ran or skipped**, at INFO: `path train (FR-148 P0, 4b)` (`TRAIN_LINE`,
-`agents/roomlerd/src/media_probe.rs:1840`). **No session writes it yet**: 4b-7's wrappers will
-write their skip lines, and 4b-8's leader the rest, once its task has ended. 4b-5 filled the
-fields that printed `none` before it, all but `acks` and `ack_gap_max_ms`, and 4b-5b fills those
-two from the clock's count of SACKs and the instant of the last, and reads the peer's window only
-once a SACK has said it ("What the train counts in a session", below).
+`lowered`, and `cwnd_at_handoff` sits beside `losses_after_stop`), at INFO:
+`path train (FR-148 P0, 4b)` (`TRAIN_LINE`, `agents/roomlerd/src/media_probe.rs:1840`). **Under
+`open` an FFmpeg data-channel session writes one `path train` line at each entry, ran or
+skipped**: at its open, then at each re-dispatch or spill after it (a VP9-444 data-channel
+session writes one, at its open). **Only skip lines so far**: since 4b-7 the two data-channel
+wrappers write theirs ("The switch and its entry points", below), and 4b-8's leader will write
+the rest, once its task has ended. 4b-5 filled the fields that printed `none` before it, all but
+`acks` and `ack_gap_max_ms`, and 4b-5b fills those two from the clock's count of SACKs and the
+instant of the last, and reads the peer's window only once a SACK has said it ("What the train
+counts in a session", below).
 
 The line is a value before it is a line. `TrainLine` (`media_probe.rs:1943`) holds the
 session's context and the line's form, ran or skipped. The context, `LineContext`
-(`media_probe.rs:1874`), is the caller's: 4b-7's `Entry` and 4b-8's leader fill it with the
-session's id, the pump, the entry (`EntryKind`, `media_probe.rs:1849`: `open`, `spilled` or
-`redispatch`), the carrier, and the two switches the pump read, the in-flight budget's and the
-deadline lane's. `TrainLine::of` (`media_probe.rs:2033`) builds the line from the task's state
-once `run` has returned: one read of the bytes written, and the rest under the state's lock. A
-state with no outcome gives no line, since that is a caller's error. An end before the train's
-first write gives that end's skip line, and any other end a ran line. `TrainLine::skipped`
-(`media_probe.rs:2020`) builds a skip line for the wrappers and the leader. `emit_train`
-(`media_probe.rs:2092`) writes either, and it is the one place where the names and their order
-live.
+(`media_probe.rs:1874`), is the caller's: the wrappers' skip helper (4b-7) and 4b-8's leader
+fill it with the session's id, the pump, the entry (`EntryKind`, `media_probe.rs:1849`: `open`,
+`spilled` or `redispatch`), the carrier, and the two switches the caller read, the in-flight
+budget's and the deadline lane's. `TrainLine::of` (`media_probe.rs:2033`) builds the line from
+the task's state once `run` has returned: one read of the bytes written, and the rest under the
+state's lock. A state with no outcome gives no line, since that is a caller's error. An end
+before the train's first write gives that end's skip line, and any other end a ran line.
+`TrainLine::skipped` (`media_probe.rs:2020`) builds a skip line for the wrappers and the leader.
+`emit_train` (`media_probe.rs:2092`) writes either, and it is the one place where the names and
+their order live.
 
 **The ran line**, in this order. A duration is in whole milliseconds, rounded down.
 
@@ -3557,8 +3564,8 @@ enum, `Why` (`agents/roomlerd/src/media_probe.rs:1888`):
 
 | `why` | Written by | When |
 |---|---|---|
-| `follower` | the FFmpeg wrapper (4b-7) | the session joined another's pipeline as a follower, and has no pump of its own (D40) |
-| `vp9_444` | the VP9-444 wrapper (4b-7) | libvpx's short open: tens of milliseconds between the association and the first frame (D36, ruling Q9) |
+| `follower` | the FFmpeg wrapper, at each join (4b-7, `media_probe::skip`) | the session joined another's pipeline as a follower, and has no pump of its own (D40) |
+| `vp9_444` | the VP9-444 wrapper, once, at the session's open (4b-7, `media_probe::skip`) | libvpx's short open: tens of milliseconds between the association and the first frame (D36, ruling Q9) |
 | `spilled` | the leader (4b-8), from the wrapper's `Entry` | a follower that spilled into a pump of its own (D40) |
 | `redispatch` | the leader (4b-8), from the wrapper's `Entry` | a session re-dispatched into a pump of its own after its shared pipeline closed: no open (ruling Q11) |
 | `stats_path` | the leader (4b-8) | the legacy stats path, where the first frame's signal never fires (D40, ruling Q20) |
@@ -3841,9 +3848,10 @@ path can move under it. 4b-5 makes the task read the train's own bytes, give way
 message the train holds up, and notice a new pair, and it fills the line's fields that printed
 `none`, all but two. 4b-5b fills those two, `acks` and `ack_gap_max_ms`, from a count of the SACKs
 the association accepted and the instant of the last, kept beside the clock, and reads the peer's
-window only once a SACK has said it. **No session runs the train yet**: nothing a session sends,
-reads or logs changes until 4b-7 and 4b-8 start the task. The machine is unchanged: the task
-reads more at each step and hands the machine what it read.
+window only once a SACK has said it. **No session runs the train yet**: nothing a session sends
+or reads changes until 4b-8 starts the task, and under `open` 4b-7's skip lines are all it logs
+of the train. The machine is unchanged: the task reads more at each step and hands the machine
+what it read.
 
 **A step's reads, in order** (`train`, `agents/roomlerd/src/media_probe.rs:1264`): `rc-probe`'s
 buffered amount (`:1371`), then control's (`:1379`), then, with no await between them, the
@@ -4178,6 +4186,94 @@ it passed.
 
 ```
 cargo test -p roomlerd --lib ::fences::
+```
+
+#### The switch and its entry points
+
+FR-148 P0, step 4b-7 (#3953). The train has a switch of its own (D37): `ROOMLERD_PATH_PROBE`, or
+the config key `path_probe`. 4b-7 builds it, reads it in every data-channel pump, and acts on it
+at every entry point but one, the leader pump's, where 4b-8 adds the train. **No session runs
+the train yet**, and under `off`, the default, a session sends and logs exactly what it did
+before: all it adds is the switch's read.
+
+**The two words.** `off` creates no channel, no task and no line. `open` writes a skip line at each
+entry point where a session runs no train, and from 4b-8 also runs the train beside the open of a
+session that leads its FFmpeg pipeline (`media_probe::Mode`,
+`agents/roomlerd/src/media_probe.rs:2216`). `mode_of` (`:2251`) reads `open` as written and
+anything else as `off`: unset, `OPEN`, D37's retired `train`, and any word a later build adds to
+the probe ladder (R25).
+
+**The read, and who wins.** `media_probe::mode` (`:2244`) is the module's one environment read. It
+reads through `node_env` (`crates/tunnel-core/src/env.rs:254`): `ROOMLERD_PATH_PROBE`, then
+`ROOMLER_NODE_PATH_PROBE`, then the config key, so a set variable wins over the key. A pump reads
+it once, beside `ROOMLERD_PATH_MODEL` (`DeliverySampler::from_env`,
+`agents/roomlerd/src/media_delivery.rs:708`), and an entry point reads it each time it may write a
+skip line. The key is built as `video_deadline`'s: the field, its env fallback, the key's metadata,
+its echo and its check (`crates/agent-core/src/config.rs:1272`, `:3675`;
+`crates/agent-core/src/config_surface.rs:1492`, `:2203`, `:2802`). `config set` stores `off` or
+`open`, trimmed and lowercased, refuses any other word, and clears the key on a blank; a change
+takes a restart. Remote config cannot set it: `DesiredConfigBody` has no field for it, so a push
+naming it is dropped unread with the body's other unknown keys ([remote-config.md](remote-config.md)).
+The read is inside the FR-135 ratchet's media path, so the ratchet counts it (ledger `p0:PROBE-1`,
+which retires with FR-148 P5).
+
+**`PATH_MODEL=off` forces it off (ruling Q8).** The pump answers the switch beside the path
+model's (`DeliverySampler::path_probe`, `media_delivery.rs:721`, through `Mode::beside`,
+`media_probe.rs:2232`): `off` under `ROOMLERD_PATH_MODEL=off`, P0's kill switch, whatever
+`ROOMLERD_PATH_PROBE` says, and otherwise as read, so `shadow` and `on` never turn it on. The
+sampler keeps the switch as read beside that answer, since where the path model forced an `open`
+off, 4b-8's leader writes `why=path_model_off`. An entry point reads the switch as set: its own
+`why` comes first, so a follower under `PATH_MODEL=off` and `open` still says `follower`.
+
+**The entry points.** Each is one call into `media_probe::skip` (`media_probe.rs:2282`), which
+returns at `off` before it reads anything more (`skip_under`, `:2292`). Under `open` it writes one
+skip line: `ran=false`, the entry point's `why`, `carrier=unknown`, and the in-flight budget's and
+the deadline lane's switches as set. The carrier is `unknown` because the wrappers read no
+carrier: its class (`class_now`, `agents/roomlerd/src/media_deadline.rs:421`, private to that
+module) is the leader's read, from 4b-8. The word says nothing of the pair: one may already be
+selected when an entry point writes, since a join after a re-dispatch can come at any point of
+the session.
+
+| Entry point | Where | Under `open` it writes |
+|---|---|---|
+| a session that joins another's FFmpeg pipeline as a follower | `run_ffmpeg_dc_session`, where `try_join` hands it a guard, before the guard's wait (`agents/roomlerd/src/peer.rs:3862`) | one skip line a join, `why=follower`: `entry=open` at the session's first join, and `entry=redispatch` at a join after the pipeline it followed closed (`:3871`) |
+| a VP9 4:4:4 session | `run_vp9_444_dc_session`, once, before its first join or pump (`peer.rs:3937`) | one skip line, `why=vp9_444`, `entry=open`, whichever join or pump the session then enters (D36, ruling Q9) |
+| a session that leads its FFmpeg pipeline, or spills or is re-dispatched into a pump of its own | the leader pump (4b-8) | nothing yet: 4b-8 runs the train there, or writes the leader's skip line (`spilled`, `redispatch`, `stats_path`, `mesh_relay`, `carrier_unknown`, `budget_on`, `deadline_on` or `path_model_off`) |
+
+So under `open` an FFmpeg data-channel session writes one `path train` line at each entry, ran
+or skipped: at its open, then at each re-dispatch or spill after it (a VP9-444 data-channel
+session writes one, at its open). A follower that joins again after a re-dispatch writes
+`follower` again at the wrapper (`entry=redispatch`); a session that ends up in a pump of its own
+after a re-dispatch or a spill gets the leader's line from 4b-8 (`redispatch` or `spilled`).
+
+The wrappers' lines under `open`, with the budget and the lane at their default:
+
+```
+INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=ffmpeg-dc entry=open ran=false why=follower carrier=unknown budget=off lane=off
+INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=ffmpeg-dc entry=redispatch ran=false why=follower carrier=unknown budget=off lane=off
+INFO path train (FR-148 P0, 4b) session_id=65a1b2c3d4e5f60718293a4b pump=vp9-444-dc entry=open ran=false why=vp9_444 carrier=unknown budget=off lane=off
+```
+
+`media_probe::Entry` (`media_probe.rs:2263`) is what the FFmpeg wrapper hands the leader pump from
+4b-8: the session's end, its id, how it entered and its stats path. No caller builds one yet.
+
+**The cells.** Each failed first, against a build with a deliberate fault for it, before it
+passed.
+
+| Test | Shows | Red against |
+|---|---|---|
+| `media_probe::switch::mode_of_reads_only_off_and_open` (`media_probe.rs:7994`) | `open` reads `open`; unset, `off`, `train`, `on`, `shadow`, `OPEN`, `Open`, `open` with a space beside it, a blank and `1` read `off`; each word reads back as itself | a `mode_of` that ignores case: `OPEN` read `open` |
+| `media_delivery::probe_switch::path_model_off_forces_the_probe_off` (`media_delivery.rs:13063`) | over the three path models and the two words, the pump's answer is `open` only for `open` beside `shadow` or `on`; a sampler not built from the environment reads `off`; and `from_env` reads the switch once, after the path model's own read | a `beside` that keeps the switch under `PATH_MODEL=off` |
+| `media_probe::switch::every_entry_point_reads_the_switch` (`media_probe.rs:8044`) | a source pin over both wrappers as compiled, so it runs in every lane: one call each; the FFmpeg wrapper's where `try_join` hands it a guard and before the guard's wait, with `redispatch` set before the re-dispatch's `continue`; the VP9-444 wrapper's before its loop; and the helper returns at `off` before it reads the two switches or writes | the re-dispatch's entry left out: a follower that joined again said `open` |
+| `media_probe::switch::the_skip_helper_names_each_why` (`media_probe.rs:8107`) | each of the ten words and each end before the first write, at each wrapper's pump and entry: under `off` no line, and under `open` one INFO line whose fields, in order, are the session, the pump, the entry, `ran=false`, that `why`, `carrier=unknown` and the two switches | a helper that writes `follower` whatever it is handed |
+| `config_surface::path_probe_surface_tests::path_probe_sets_echoes_refuses_and_clears` (`crates/agent-core/src/config_surface.rs:6350`) | `config set` stores ` Open ` as `open`, echoes it and registers `PATH_PROBE=open` as the env fallback; keeps `off`; clears the key and its fallback on a blank; refuses `train`, `on`, `shadow`, `1`, `true`, `open,off` and `opened`, each leaving the key unset; the key takes a restart and declares `off` and `open` | a kind that declares `train` too |
+| `config_enum_pins::path_probe_declares_every_mode_the_pump_reads` (`agents/roomlerd/src/config_enum_pins.rs:122`) | every declared word is taken by the setter, and `mode_of` reads each as a mode of its own; each mode is read from one | the same kind: `train` and `off` both read `off` |
+| `remote_config::path_probe_tests::desired_config_carries_no_path_probe` (`crates/modules/fleet/src/remote_config.rs:901`) | a push naming `path_probe` leaves it in the body's unknown keys, which neither the device-owned refusal nor a device switch names; and the desired config a device reconciles, read with the key and written back, carries none | a body with a `path_probe` field: the key never reached the unknown keys |
+
+```
+cargo test -p roomlerd --lib -- media_probe::switch:: media_delivery::probe_switch:: config_enum_pins::path_probe
+cargo test -p roomler-node-core --lib path_probe_surface_tests
+cargo test -p roomler-ai-mod-fleet --lib desired_config_carries_no_path_probe
 ```
 
 ## Path numbers and their provenance (FR-148 P0) — how each was obtained, and how old it is
@@ -7819,6 +7915,7 @@ All keys live in the agent config (`roomler config set …`) with
 | `ROOMLERD_INFLIGHT_BUDGET` (config key `inflight_budget`) | off | FR-148 D46 B1 — `shadow` computes the in-flight budget once a frame on both data-channel pumps, counts what it would have held, and writes its fields at the end of the `path delivery` line; it holds nothing. Since B2 what it sees also reaches the shadow model, and only it: a backlogged delivery sample with no still span is a push-back (P3), one a still span met is none, and the windows after a stall it saw are no reading ([§ The delivery samples' push-backs](#the-delivery-samples-push-backs-d46-b2)). Since D48 the same reading reads a path that drops: a P3 with a loss in it is re-read at the budget's rate, one the association's ramp bound is none, a sample is held only when the budget held in a fifth of each second's whole grains, and near a loss a window reaches the model at no more than the measured rate and makes no link push-back under 0.9 of it ([§ A path that drops](#a-path-that-drops-who-bound-the-sample-d48)); no switch of its own. Since D46's step B3 `on` acts on relay sessions: the budget's hold skips a pass before capture, a hold in a still span of `least + S` calls no AIMD decrease, and the FFmpeg relay byte gate and the VP9-444 watermark arm hold nothing; a direct session computes it as `shadow` does ([§ The budget acts under `on`](#the-budget-acts-under-on-d46-b3)). Any other value is `off`. With `ROOMLERD_PATH_MODEL=off` it stays off ([§ The in-flight budget](#the-in-flight-budget-fr-148-d46--what-may-be-out-in-time)). A set variable wins over the key; remote config cannot set it |
 | `qsv_rate_mode` / `ROOMLERD_QSV_RATE_MODE` | `cbr` | FR-148 P2 — `qvbr` opens an HEVC or H.264 QSV encoder off constant bitrate: its target at 0.9 × the cap, under `maxrate` at the cap, at the session's quality (QVBR), so a frame is no longer padded to the cap. A driver that refuses it opens at `cbr`. Every rebuild and reopen follows. This device only: not pushable ([`encoders.md`](encoders.md#qsv-off-constant-bitrate-fr-148-p2)) |
 | `ROOMLERD_VIDEO_DEADLINE` (config key `video_deadline`) | off | FR-148 P4b-3 (D55), since P4b-6 (D76) the lane rule — `shadow` reads the carrier class and the viewer's report of its own relay (P4b-3b, D58) as facts for the lines, says the road `on` would give each discardable frame, counts the ones D would drop, and sends exactly as `off`: no mark, no drop. `on` keeps every frame a decoder needs on `video-bytes`, puts a discardable frame on `video-deadline` once the viewer declared two lanes on `rc:decodestat`, marking that channel's SCTP stream first, and drops a discardable frame older than 300 ms whole on either channel. Only libvpx marks discardable frames, its TL1 frames while its layering is on (P4b-6 step 6d), and since P4b-6 step 6e only the lane's layering verdict turns that on: `on` acts on it, `shadow` runs it and sets nothing, so under `shadow` every frame rides `video-bytes` ([§ The layering verdict](#the-layering-verdict-fr-148-p4b-6-step-6e--the-vp9-pump-layers-where-the-path-loses-or-queues), [§ The deadline channel](#the-deadline-channel-fr-148-p4b-3--a-frame-that-cannot-arrive-in-time-is-not-sent), [§ The lane rule](#the-lane-rule-fr-148-p4b-6-d76--a-frame-rides-video-deadline-only-if-no-frame-predicts-from-it), [remote-control.md §11.20](remote-control.md#1120-two-video-channels-and-the-lane-rule-fr-148-p4b-3-p4b-6)). Any other value is `off`. It acts with `ROOMLERD_PATH_MODEL=off` too; only its counts ride that line. Since P4b-5a both `shadow` and `on` also count the key frames written and completed by the viewer ([§ The key frame ledger](#the-key-frame-ledger-fr-148-p4b-5a-o20)) and write the wake lines ([§ The wake lines](#the-wake-lines-fr-148-p4b-5a-d60)), since P4b-6 the discardable frames written and dropped, and since P4b-6 step 6e the VP9 4:4:4 pump's layering verdict, its `video layers` line and its state on the `path delivery` line. A set variable wins over the key; remote config cannot set it |
+| `ROOMLERD_PATH_PROBE` (config key `path_probe`) | off | FR-148 P0 step 4b (D37) — the open-time train's switch. `off` creates no channel, no task and no line. `open` writes one `path train` skip line at each session entry point that runs no train: a follower of another session's FFmpeg pipeline, at each join, and a VP9 4:4:4 session, once. From step 4b-8 it also runs the train beside the open of a session that leads its FFmpeg pipeline ([§ The switch and its entry points](#the-switch-and-its-entry-points), [§ In a session (4b)](#in-a-session-4b)). Any other value is `off`, and with `ROOMLERD_PATH_MODEL=off` the train never runs. A set variable wins over the key; remote config cannot set it |
 
 ⚠️ Three keys an older `config.toml` may still carry are **deleted, not off**
 — the daemon ignores them: `transit_classify` and `transit_hold` (FR-71
@@ -7883,6 +7980,7 @@ still waiting for its evidence.
 | `QSV_RATE_MODE` | `agents/roomlerd/src/encode/ffmpeg/encoder.rs:3480`, not `encode/mod.rs` | FR-148 P2 (FR-62 A5) | `cbr` | constant bitrate on QSV: `qvbr` opens HEVC and H.264 QSV at QVBR, the target at 0.9 × the cap, and falls back to `cbr` on a refusal (`QsvRateOpen`, [`encoders.md`](encoders.md#qsv-off-constant-bitrate-fr-148-p2)) | FR-148 AC13 read with it on: a QSV keepalive no longer `maxrate ÷ fps ÷ 8` bytes, a still screen under 0.3 Mbit/s. FR-148 P5 then deletes the constant-bitrate path, and the switch with it | FR-148 P5 | — |
 | `INFLIGHT_BUDGET` | `agents/roomlerd/src/media_inflight.rs:160`, not `encode/mod.rs` | FR-148 D46 B1 | off | the in-flight budget, computed in shadow on both data-channel pumps, and its fields at the end of the `path delivery` line ([§ The in-flight budget](#the-in-flight-budget-fr-148-d46--what-may-be-out-in-time)). Since D46's step B3 `on` acts on relay sessions, in place of the relay byte gate and the VP9-444 watermark arm ([§ The budget acts under `on`](#the-budget-acts-under-on-d46-b3)). Since D48 the same computing reads a path that drops for the shadow model and the pair memory ([§ A path that drops](#a-path-that-drops-who-bound-the-sample-d48)) | B3's gates: D46's fresh-delivery bar on the stall shapes, O11's field read of the sessions that ride a TCP leg, and AC32 in the lab; B3 then holds on it on relay sessions. FR-148 P5 deletes the switch, kept or not | FR-148 P5 | — |
 | `VIDEO_DEADLINE` | `agents/roomlerd/src/media_deadline.rs:102`, not `encode/mod.rs` | FR-148 P4b-3 (D55) | off | since P4b-6 (D76), the lane rule on both data-channel send tasks: a discardable frame on `video-deadline` for a viewer that declared two lanes, every other frame on `video-bytes`, the stream's mark and the deadline D on discardable frames ([§ The deadline channel](#the-deadline-channel-fr-148-p4b-3--a-frame-that-cannot-arrive-in-time-is-not-sent)). Until P4b-6, the video channel's pick per carrier class and the viewer's relay report, and the switch at a key frame with its drain | FR-148 P5: one controller picks the channel and owns D, or the field read rejects the deadline channel. P5 deletes the switch either way | FR-148 P5 | — |
+| `PATH_PROBE` | `agents/roomlerd/src/media_probe.rs:2244`, not `encode/mod.rs` | FR-148 P0 step 4b (D37) | off | the open-time train beside a session's open: since 4b-7, under `open`, the skip lines of the sessions that run no train; from 4b-8 the train itself, in the leader pump of an FFmpeg pipeline ([§ The switch and its entry points](#the-switch-and-its-entry-points)). `PATH_MODEL=off` keeps the train from running | FR-148 P5: the probe ladder's switch is deleted with P3's probes, or the lab's reads reject the train | FR-148 P5 | — |
 
 **Heuristics with no switch of their own.** FR-62's A4 deletions, FR-63's B4 since 2026-11-05.
 Each one retires through this table too, and its deletion PR cites the precondition below.
