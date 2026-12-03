@@ -26,7 +26,7 @@ use crate::config_surface::{self, pin_declared_values};
 use crate::extauth::ExternalConsent;
 use crate::power::PowerPolicy;
 use crate::rc_overlay::RankMode;
-use crate::{media_deadline, media_delivery, media_inflight};
+use crate::{media_deadline, media_delivery, media_inflight, media_probe};
 
 /// A key's config fallback, as `tunnel_core::env::node_env` hands it to the
 /// parser when no environment variable is set.
@@ -116,6 +116,21 @@ fn video_deadline_declares_every_mode_the_pump_reads() {
     );
 }
 
+/// `media_probe::mode`, once per pump and at each entry point, through
+/// `PATH_PROBE`.
+#[test]
+fn path_probe_declares_every_mode_the_pump_reads() {
+    use media_probe::Mode;
+    let modes = [Mode::Off, Mode::Open].map(|m| match m {
+        Mode::Off | Mode::Open => m,
+    });
+    pin_declared_values(
+        "path_probe",
+        |cfg| media_probe::mode_of(fallback(cfg, "PATH_PROBE").as_deref()),
+        &modes,
+    );
+}
+
 /// The power keeper's policy, read from the config at start (`app.rs`).
 #[test]
 fn power_policy_declares_every_policy_the_keeper_reads() {
@@ -188,6 +203,7 @@ fn every_enum_key_is_pinned() {
         "path_model",
         "inflight_budget",
         "video_deadline",
+        "path_probe",
         "power_policy",
         "external_consent_mode",
         "control_ws_handover",

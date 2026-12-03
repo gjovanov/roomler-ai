@@ -168,8 +168,8 @@ pub mod media_paths;
 /// FR-135 R2 — `rc:media-plan`: what a session promised its viewer, and every
 /// step it took down from there.
 pub mod media_plan;
-/// FR-148 P0 step 4b-3 — the open-time train's task beside a session, and
-/// every way it ends. No session calls it yet.
+/// FR-148 P0 step 4b — the open-time train's task beside a session, every way
+/// it ends, and its switch, read at each entry point. No session runs it yet.
 pub mod media_probe;
 /// FR-148 P0 step 4a — the open-time train's reading, as a pure state
 /// machine over SCTP's acknowledgement clock and gauges. No session runs it.
