@@ -6647,7 +6647,7 @@ says the reason's own words and does not retry (`friendlyEndReason`,
 | `a_change_of_rights_ends_the_session_it_does_not_admit` | the role taken, the role's mask edited, the device's allow-list edited, the device handed to someone else, also in an edit refused for a field after the owner; an edit that keeps the right ends nothing |
 | `a_pod_that_drops_the_message_ends_the_session_at_its_recheck` | a pod that never hears of the change ends the session at its re-check |
 | `an_owner_who_is_not_a_member_is_refused_as_a_non_member_is` | the owner's next request is refused as a non-member's is |
-| `consent_that_asks_the_owner_asks_them_only_while_they_are_a_member`, `a_consent_link_counts_only_while_its_recipient_is_a_member` | the consent gate ([§11.2](#112-consent)) |
+| `consent_that_asks_the_owner_asks_them_only_while_they_are_a_member`, `a_consent_link_counts_only_while_its_recipient_is_a_member`, `nothing_goes_to_an_owner_who_is_not_a_member` | the consent gate ([§11.2](#112-consent)) |
 
 ## 12. Performance targets & budget
 

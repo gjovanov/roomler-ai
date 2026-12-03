@@ -27,14 +27,21 @@
 //! returns when the harness has no Redis.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bson::{Document, doc, oid::ObjectId};
 use roomler_ai_db::models::consent_request::ConsentRequestStatus;
 use roomler_ai_db::models::role::permissions;
+use roomler_ai_mod_fleet::consent_consumer::{ConsentConsumerDeps, handle_consent_event};
+use roomler_ai_mod_fleet::hub::ConsentEvent;
 use roomler_ai_mod_network::tunnel::REJECT_REASON_ORIGIN_REFUSED;
 use roomler_ai_mod_network::tunnel_admission::NotAdmitted;
+use roomler_ai_remote_control::models::ConsentMode;
+use roomler_ai_services::EmailService;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::fixtures::seed::{SeededTenant, SeededUser};
 use crate::fixtures::test_app::TestApp;
@@ -642,6 +649,165 @@ async fn a_consent_link_counts_only_while_its_recipient_is_a_member() {
             "a member's expired link: {body}"
         );
     }
+}
+
+/// A mail server on a loopback port that takes every message it is sent: its
+/// port, and how many messages it took.
+async fn mail_sink() -> (u16, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let taken = Arc::new(AtomicUsize::new(0));
+    let count = taken.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let count = count.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                let _ = write.write_all(b"220 sink\r\n").await;
+                let mut in_data = false;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let verb = line.to_ascii_uppercase();
+                    let answer: &[u8] = if in_data {
+                        if line != "." {
+                            continue;
+                        }
+                        in_data = false;
+                        count.fetch_add(1, Ordering::SeqCst);
+                        b"250 taken\r\n"
+                    } else if verb.starts_with("DATA") {
+                        in_data = true;
+                        b"354 go on\r\n"
+                    } else if verb.starts_with("QUIT") {
+                        let _ = write.write_all(b"221 bye\r\n").await;
+                        return;
+                    } else {
+                        b"250 ok\r\n"
+                    };
+                    if write.write_all(answer).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, taken)
+}
+
+/// A consent event for a new session on the device, from the org's owner: an
+/// approval asked of the device's owner by email or, with a reason, a
+/// break-glass notice to them, as the hub sends each.
+fn consent_event(
+    seeded: &SeededTenant,
+    agent_id: ObjectId,
+    override_reason: Option<&str>,
+) -> ConsentEvent {
+    ConsentEvent {
+        session_id: ObjectId::new(),
+        agent_id,
+        tenant_id: tenant_of(seeded),
+        controller_user_id: oid(&seeded.admin.id),
+        controller_name: "Owner".into(),
+        // A break-glass session asks nobody.
+        mode: if override_reason.is_some() {
+            ConsentMode::Auto
+        } else {
+            ConsentMode::Email
+        },
+        timeout_secs: 300,
+        override_reason: override_reason.map(str::to_string),
+    }
+}
+
+/// What a consent event left for its session: request rows, and the
+/// notifications that name the session.
+async fn consent_left(app: &TestApp, session: ObjectId) -> (u64, u64) {
+    let rows = app
+        .db
+        .collection::<Document>("consent_requests")
+        .count_documents(doc! { "session_id": session })
+        .await
+        .unwrap();
+    let notices = app
+        .db
+        .collection::<Document>("notifications")
+        .count_documents(doc! { "source.entity_id": session })
+        .await
+        .unwrap();
+    (rows, notices)
+}
+
+/// Nothing goes to a device's owner who is not a member of its org: an
+/// approval asked of them and a break-glass notice to them each leave no
+/// request row, no mail and no notification. The control: while the owner is
+/// a member, the approval leaves its row, and each event its notification and
+/// its mail, at the same mail server.
+#[tokio::test]
+async fn nothing_goes_to_an_owner_who_is_not_a_member() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("fr163notice").await;
+    let (agent_id, _) = enroll(&app, &seeded, "fr163-notice").await;
+    hand_device(&app, &seeded, agent_id, &seeded.member.id).await;
+    let (port, mails) = mail_sink().await;
+    let mut mailer = app.settings.email.clone();
+    mailer.api_key = String::new();
+    mailer.smtp_host = Some("127.0.0.1".into());
+    mailer.smtp_port = Some(port);
+    let email = EmailService::from_settings(&mailer).expect("a mailer at the sink");
+    let fleet = app.state.fleet();
+    let deps = ConsentConsumerDeps {
+        agents: fleet.agents.clone(),
+        users: fleet.core.users.clone(),
+        consent_requests: fleet.consent_requests.clone(),
+        push_subscriptions: fleet.core.push_subscriptions.clone(),
+        email: Some(Arc::new(email)),
+        push: None,
+        base_url: app.base_url.clone(),
+        notifications: fleet.core.notifications.clone(),
+        ws_storage: fleet.core.ws_storage.clone(),
+        redis_pubsub: None,
+        tenants: fleet.core.tenants.clone(),
+    };
+
+    let approval = consent_event(&seeded, agent_id, None);
+    let notice = consent_event(&seeded, agent_id, Some("an outage"));
+    for event in [&approval, &notice] {
+        handle_consent_event(&deps, event)
+            .await
+            .expect("a member's event");
+    }
+    assert_eq!(
+        consent_left(&app, approval.session_id).await,
+        (1, 1),
+        "a member is asked: the request row and the notification"
+    );
+    assert_eq!(
+        consent_left(&app, notice.session_id).await,
+        (0, 1),
+        "a member is told: the notification"
+    );
+    assert_eq!(mails.load(Ordering::SeqCst), 2, "and mailed both");
+
+    remove(&app, &seeded, &seeded.member).await;
+
+    let approval = consent_event(&seeded, agent_id, None);
+    let notice = consent_event(&seeded, agent_id, Some("an outage"));
+    for event in [&approval, &notice] {
+        handle_consent_event(&deps, event)
+            .await
+            .expect("the event is handled");
+    }
+    assert_eq!(
+        consent_left(&app, approval.session_id).await,
+        (0, 0),
+        "an approval asked of an owner who is not a member: no row and no notification"
+    );
+    assert_eq!(
+        consent_left(&app, notice.session_id).await,
+        (0, 0),
+        "a break-glass notice to them: no notification"
+    );
+    assert_eq!(mails.load(Ordering::SeqCst), 2, "and no mail");
 }
 
 // ─── tunnels and the overlay ────────────────────────────────────────────────

@@ -164,6 +164,7 @@ variable and no file sets it.
 | `an_owner_who_is_not_a_member_is_refused_as_a_non_member_is` | the owner's session ends at the removal, and the next request is refused as a non-member's is |
 | `consent_that_asks_the_owner_asks_them_only_while_they_are_a_member` | email consent asks the owner while a member, and the device's prompt otherwise |
 | `a_consent_link_counts_only_while_its_recipient_is_a_member` | the link of a person who is not a member answers 404 as a link that is not there, whatever its state (waiting, decided or expired), and decides nothing; a member's links answer by their state |
+| `nothing_goes_to_an_owner_who_is_not_a_member` | an approval asked of an owner who is not a member, and a break-glass notice to them, leave no request row, no mail and no notification; while they are a member, both reach them |
 | `a_grant_naming_a_person_forwards_for_their_device_while_they_are_a_member` | the next forward under that grant is refused; a grant to the device and one to all users forward |
 | `an_overlay_rule_naming_a_person_matches_their_device_while_they_are_a_member` | the removal tells the device its peer is gone, and its next join reaches nothing |
 | `a_tunnel_client_is_admitted_only_while_its_owner_is_a_member` | the forward, the open, the renewal, the roster, the upgrade and the 60 s check refuse the client with the owner's reason; a member's client is served past its check |
