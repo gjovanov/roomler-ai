@@ -532,55 +532,83 @@ async fn consent_that_asks_the_owner_asks_them_only_while_they_are_a_member() {
     );
 }
 
+/// The token of a consent link to `recipient` on the device, in `state`:
+/// `"waiting"`, `"decided"` (approved) or `"expired"` (a minute ago).
+async fn consent_link(
+    app: &TestApp,
+    seeded: &SeededTenant,
+    agent_id: ObjectId,
+    recipient: ObjectId,
+    state: &str,
+) -> String {
+    let links = &app.state.fleet().consent_requests;
+    let ttl_secs = if state == "expired" { -60 } else { 600 };
+    let link = links
+        .create(
+            tenant_of(seeded),
+            ObjectId::new(),
+            agent_id,
+            oid(&seeded.admin.id),
+            "Owner".into(),
+            recipient,
+            ttl_secs,
+        )
+        .await
+        .expect("a consent link");
+    if state == "decided" {
+        let id = link.id.expect("the link's id");
+        let decided = links
+            .resolve(id, ConsentRequestStatus::Approved)
+            .await
+            .unwrap();
+        assert!(decided, "the {state} link");
+    }
+    link.token
+}
+
 /// A consent link counts only while its recipient, the device's owner, is a
 /// member of the device's org: the link of a person removed from the org is
-/// answered as a link that is not there, approving or denying, and decides
-/// nothing. A member's link resolves.
+/// answered as a link that is not there, approving or denying, whatever its
+/// state (waiting, decided or expired), and decides nothing. The control: a
+/// member's links answer by their state. A waiting one resolves, a decided one
+/// was already handled, and an expired one has expired.
 #[tokio::test]
 async fn a_consent_link_counts_only_while_its_recipient_is_a_member() {
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("fr163link").await;
     let (agent_id, _) = enroll(&app, &seeded, "fr163-link").await;
     let links = &app.state.fleet().consent_requests;
-    let tid = tenant_of(&seeded);
-    let asker = oid(&seeded.admin.id);
-    let removed = links
-        .create(
-            tid,
-            ObjectId::new(),
-            agent_id,
-            asker,
-            "Owner".into(),
-            oid(&seeded.member.id),
-            600,
-        )
-        .await
-        .expect("the removed person's link");
-    let members = links
-        .create(
-            tid,
-            ObjectId::new(),
-            agent_id,
-            asker,
-            "Owner".into(),
-            asker,
-            600,
-        )
-        .await
-        .expect("a member's link");
+    let (removed, member) = (oid(&seeded.member.id), oid(&seeded.admin.id));
+    let mut removed_links = Vec::new();
+    let mut member_links = Vec::new();
+    for state in ["waiting", "decided", "expired"] {
+        let token = consent_link(&app, &seeded, agent_id, removed, state).await;
+        removed_links.push((state, token));
+        member_links.push(consent_link(&app, &seeded, agent_id, member, state).await);
+    }
+    let not_there = post_public(&app, "/api/consent/no-such-link/approve").await;
+    assert_eq!(
+        not_there.0, 404,
+        "a link that is not there: {}",
+        not_there.1
+    );
 
     remove(&app, &seeded, &seeded.member).await;
 
-    for verb in ["approve", "deny"] {
-        let (status, body) =
-            post_public(&app, &format!("/api/consent/{}/{verb}", removed.token)).await;
-        assert_eq!(status, 404, "{verb}: the removed person's link: {body}");
+    for (state, token) in &removed_links {
+        for verb in ["approve", "deny"] {
+            let answer = post_public(&app, &format!("/api/consent/{token}/{verb}")).await;
+            assert_eq!(
+                answer, not_there,
+                "{verb}: the removed person's {state} link is answered as one that is not there"
+            );
+        }
     }
     let row = links
-        .find_by_token(&removed.token)
+        .find_by_token(&removed_links[0].1)
         .await
         .unwrap()
-        .expect("the link's row");
+        .expect("the waiting link's row");
     assert_eq!(
         row.status,
         ConsentRequestStatus::Pending,
@@ -588,9 +616,32 @@ async fn a_consent_link_counts_only_while_its_recipient_is_a_member() {
     );
 
     let (status, body) =
-        post_public(&app, &format!("/api/consent/{}/approve", members.token)).await;
-    assert_eq!(status, 200, "a member's link: {body}");
+        post_public(&app, &format!("/api/consent/{}/approve", member_links[0])).await;
+    assert_eq!(status, 200, "a member's waiting link: {body}");
     assert_eq!(body["resolved"], true, "{body}");
+    let (status, body) = post_public(&app, &format!("/api/consent/{}/deny", member_links[1])).await;
+    assert_eq!(
+        (status, body["message"].as_str()),
+        (400, Some("This request has already been handled")),
+        "a member's decided link: {body}"
+    );
+    let (status, body) =
+        post_public(&app, &format!("/api/consent/{}/approve", member_links[2])).await;
+    // The database's TTL index removes an expired row at its own pace.
+    let gone = links
+        .find_by_token(&member_links[2])
+        .await
+        .unwrap()
+        .is_none();
+    if status == 404 && gone {
+        eprintln!("the member's expired link was removed by its TTL first: that state went unread");
+    } else {
+        assert_eq!(
+            (status, body["message"].as_str()),
+            (400, Some("This request has expired")),
+            "a member's expired link: {body}"
+        );
+    }
 }
 
 // ─── tunnels and the overlay ────────────────────────────────────────────────

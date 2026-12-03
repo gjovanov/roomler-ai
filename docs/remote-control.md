@@ -3107,9 +3107,10 @@ reads `host`. A read that fails decides nothing: the device's mode stands, and t
 consumer and the link below read the membership again. The consumer sends nothing to an
 owner who is not a member: no request, no link, no notice
 ([`consent_consumer.rs:127`](../crates/modules/fleet/src/consent_consumer.rs#L127)).
-A link counts only while its recipient is a member, read when it is used: otherwise
-approve and deny answer 404, as for a link that is not there, and decide nothing
-([`consent.rs:59`](../crates/modules/fleet/src/consent.rs#L59)).
+A link counts only while its recipient is a member, read when it is used, right after
+its token is found: otherwise approve and deny answer 404, as for a link that is not
+there, whatever the link's state (waiting, decided or expired), and decide nothing
+([`consent.rs:52`](../crates/modules/fleet/src/consent.rs#L52)).
 
 **Every owner-side mode also reaches the owner in-app.** Before the email or push
 leg, the server writes the owner a notification linking to the same

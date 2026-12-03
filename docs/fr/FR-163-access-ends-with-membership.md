@@ -53,8 +53,8 @@ The rule this FR guarantees, and the paths it covers:
   and the link read the membership again. The consumer that sends the owner's request reads the membership when it
   handles the event, and sends nothing to an owner who is not a member: no request row, no link, no notice
   (`crates/modules/fleet/src/consent_consumer.rs:127`). A link counts only while its recipient is a member, read
-  when it is used (`crates/modules/fleet/src/consent.rs:59`). A link that does not count is answered as one that is
-  not there, and decides nothing.
+  when it is used, right after its token is found (`crates/modules/fleet/src/consent.rs:52`). A link that does not
+  count is answered as one that is not there, whatever its state (waiting, decided or expired), and decides nothing.
 - **Tunnel grants.** A `UserId` subject matches the originator's owner only while that owner is a member of the org
   whose policies decide (`forward_subject`, `crates/modules/network/src/tunnel.rs:1511`; the read at `:1535`). The
   membership is read on each forward, on whichever pod serves it, and only when a live policy names the owner
@@ -161,7 +161,7 @@ variable and no file sets it.
 | `a_pod_that_drops_the_message_ends_the_session_at_its_recheck` | a pod that drops the change message ends the session at its re-check |
 | `an_owner_who_is_not_a_member_is_refused_as_a_non_member_is` | the owner's session ends at the removal, and the next request is refused as a non-member's is |
 | `consent_that_asks_the_owner_asks_them_only_while_they_are_a_member` | email consent asks the owner while a member, and the device's prompt otherwise |
-| `a_consent_link_counts_only_while_its_recipient_is_a_member` | the link of a person who is not a member answers 404 and decides nothing; a member's link resolves |
+| `a_consent_link_counts_only_while_its_recipient_is_a_member` | the link of a person who is not a member answers 404 as a link that is not there, whatever its state (waiting, decided or expired), and decides nothing; a member's links answer by their state |
 | `a_grant_naming_a_person_forwards_for_their_device_while_they_are_a_member` | the next forward under that grant is refused; a grant to the device and one to all users forward |
 | `an_overlay_rule_naming_a_person_matches_their_device_while_they_are_a_member` | the removal tells the device its peer is gone, and its next join reaches nothing |
 | `a_tunnel_client_is_admitted_only_while_its_owner_is_a_member` | the forward, the open, the renewal, the roster, the upgrade and the 60 s check refuse the client with the owner's reason; a member's client is served past its check |
