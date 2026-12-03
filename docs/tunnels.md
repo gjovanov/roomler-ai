@@ -2799,6 +2799,13 @@ after that, and the one write of `quarantined` (`quarantine`, `:478`) has no cal
 the integration tests. Only a write to the database sets or lifts them, as with a
 device's quarantine ([device-credentials.md](device-credentials.md#a-revived-device-starts-from-a-new-devices-settings-3627)).
 
+The owner's refusal (FR-163) is not the row's, and no re-enrolment lifts it: a
+re-enrolment keeps a live row's owner (`revive`,
+`crates/services/src/dao/tunnel_client.rs:215`). The client is admitted again once its
+owner is a member of its org again. A member's removal tombstones the clients they own
+in the org (`end_tunnel_clients_of`, `crates/modules/network/src/membership.rs:247`),
+and the first row above is the way back for those.
+
 On Unix, the four commands that talk to the server from their own process keep SIGPIPE
 ignored while they run (`Command::on_broken_pipe`, `agents/roomler-cli/src/cli.rs:921`):
 `forward` and `socks5` without `--daemon`, `enroll` and `self-update`. On Linux a write

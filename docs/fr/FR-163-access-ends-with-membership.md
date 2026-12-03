@@ -74,10 +74,12 @@ The rule this FR guarantees, and the paths it covers:
   (`forward_rows`, `:1868`), and the HTTP routes, the renewal and the agent roster (`accepted_tunnel_client`,
   `crates/modules/network/src/routes/tunnel.rs:582`). A client refused for its owner gets what a client refused for
   its row gets, with the reason `tunnel client's owner is not a member of its organization`
-  (`tunnel_admission.rs:78`): `rc:tunnel.revoked` and close 4003 at the upgrade and at the 60 s check,
-  `origin_revoked` at an open, `origin refused: <reason>` at a forward, and 401 on the HTTP routes. It adds no wire
-  value: a released client reads the code and the status, never the text, and stops on them as it does for its row
-  (`tunnel_core::refusal::refused_for_good`, `crates/tunnel-core/src/refusal.rs:89`). Each refusal writes one INFO
+  (`tunnel_admission.rs:78`): `rc:tunnel.revoked` and close 4003 at the upgrade, `rc:tunnel.revoked` and the close
+  at the 60 s check, `origin_revoked` at an open, `origin refused: <reason>` at a forward, and 401 on the HTTP routes. It adds no wire
+  value: a released client stops on the frame, the code and the status whatever their text, as it does for its row
+  (`rc:tunnel.revoked` and `origin_revoked` through `tunnel_core::refusal::refused_for_good`,
+  `crates/tunnel-core/src/refusal.rs:89`; a 401 at the renewal, `agents/roomler-cli/src/credential.rs:186`). The
+  way back is the owner's membership: a re-enrolment keeps a live row's owner. Each refusal writes one INFO
   line, `tunnel client refused`, with `cause` = `member_removed` (`tunnel_admission.rs:105`). A membership read that
   fails is answered as a row read that fails, on each path: the upgrade drops the socket with no frame and the client
   dials again, the 60 s check keeps the socket and reads again at its next tick, an open is answered
