@@ -248,12 +248,16 @@ client's row again whatever name or host variable it enrolls with
 
 - **One id per config.** Two config files on one machine are two clients, with two ids.
 - **A file made on another machine** (a copied or restored folder, a clone) is replaced by a new id at the next
-  enrollment, and so is a missing file or one that holds no id. If the config held another client's token, the
-  enrollment then names that client: its row stays in the organization's list, so remove it there if no other machine
-  uses it.
+  enrollment, and so is a missing file or one that holds no id. So is the file of a machine renamed on Linux or
+  Windows, and that of a container created again unless a volume keeps the file and the host name is fixed (a set
+  `--hostname`, a StatefulSet's stable pod name): the host name is one of the facts the id is bound to. If the config
+  held another client's token, the enrollment then names that client: its row stays in the organization's list, so
+  remove it there if no other machine uses it.
 - **Off:** `ROOMLER_TUNNEL_INSTANCE_ID=0` reads and makes no id file, and the client enrolls as an older client does. An
   id file that is there but cannot be read, or that cannot be written, does the same, and the enrollment says why. The
   setup wizard takes the variable only when it is not elevated.
+- **A fact the OS could not give this time** never changes the id: an id file whose other facts match is kept as it
+  is, and otherwise the enrollment goes without an id this time, writes nothing, and says why.
 - **An older server** ignores the id and keys the row by `machine_id`, as before. The enrollment says so, and the client
   keeps its id: its next enrollment against a newer server claims the row.
 

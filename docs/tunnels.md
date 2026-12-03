@@ -2609,6 +2609,11 @@ lost sends the same id when it is tried again. The hash never leaves the machine
 | macOS | the root half's (`read_mac_hardware`, `crates/agent-core/src/machine.rs:386`): the `IOPlatformUUID`, and on a virtual Mac the permanent `en0` address. Never the host name, which follows the network |
 | Windows | the computer name from `GetComputerNameExW(ComputerNamePhysicalDnsHostname)`, the type the setup wizard pre-fills as a device's name, and the `MachineGuid` through the 64-bit registry view (`read_windows_facts`, `machine.rs:100`). Nothing from a variable |
 
+The host name is in the binding on Linux and Windows because it is what makes a renamed clone a
+machine of its own. So a machine renamed there makes a new id at its next enrollment: its old
+row stays in the organization's list, offline, and the line the enrollment prints names it
+(`left_behind`, below).
+
 A fact the machine does not have (no machine-id file, no `MachineGuid` value, a physical Mac's
 `en0`) hashes as empty, so a machine that never had one keeps its id. A fact whose read failed
 this time (any other error) is told apart from it (`machine_id_from`, `identity.rs:310`;
@@ -2627,7 +2632,7 @@ flowchart TD
     S -- "no" --> F{"the id file beside the config"}
     F -- "bound to this machine" --> K["its id"]
     F -- "none" --> M["a new id"]
-    F -- "bound to another machine, or not an id" --> M2["a new id, said"]
+    F -- "made on another machine or before a rename, or not an id" --> M2["a new id, said"]
     F -- "cannot be read" --> O2["no instance_id, said; the file is left"]
     M --> W{"written, owner-only and atomically?"}
     M2 --> W
@@ -2647,7 +2652,7 @@ makes no file.
 | when | the line |
 |---|---|
 | no id: the switch is off, the file cannot be read, the OS gives no random bytes, or the file cannot be written | `Enrolling without this client's own id, as an older client does`, and why (`identity.rs:43`) |
-| a file bound to another machine, or not an id, is replaced | the file, and why a new id is made |
+| a file made on another machine or before this machine was renamed, or not an id, is replaced | the file, and why a new id is made |
 | a request that carried an id is answered without `keyed_by`, or with `keyed_by: machine_id` | the server keyed the client the old way (an older server, or its switch is off); the client keeps its id, and its next enrollment against a server that reads it claims the row (`keyed_note`, `:267`) |
 | a new id, where the config it replaces held another row's credential | that row, named by the old token's `sub`, read without verifying it, stays in the organization's list: remove it there if no other machine uses it (`left_behind`, `:292`). The line says the client enrolled with an id of its own only when the answer's `keyed_by` is `instance_id` |
 

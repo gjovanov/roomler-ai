@@ -80,15 +80,16 @@ From #4479, every anchor read again on master `21f0923b0`.
 | clones of one template, not renamed, enrolled after the clone | **one row** | holds | **one row**: they share the facts |
 | a clone of an enrolled machine, renamed, enrolls again | holds | holds, through the binding below | holds |
 | the same machine, its config folder lost | holds | **a new row**; the old one stays, offline | holds |
+| a machine renamed (Linux, Windows) | **a new id**: the host name enters it | **a new id** at its next enrollment: the host name is in the binding. The old row stays, offline, and the line at enrollment names it | **a new id**: the host name is one of the facts |
 | a Mac on another network | **a new id**: the host name follows the network (`machine.rs:20-23`) | holds | holds, with the hardware UUID |
 | two people on one machine | holds (the config path) | holds | holds |
-| a container created again | a new id each time, as today | a new id, unless a volume keeps the file | a new id each time |
+| a container created again | a new id each time, as today | a new id, unless a volume keeps the file and the host name is fixed (a set `--hostname`, a StatefulSet's stable pod name) | a new id each time |
 
 **Recommended: (b), with (c)'s read of the machine used as a binding, not as the seed.** At its first enrollment a
 client makes a random 128-bit `instance_id` (32 lowercase hex, the shape today's id has) from the OS's random source,
 and keeps it. (a) and (c) both put clones on one row, the failure that must not happen, and (a) also makes a new id
-when a Mac changes networks. (b) fails only where a new row may happen: after the folder was lost, which the person
-sees and removes.
+when a Mac changes networks. (b) fails only where a new row may happen: after the folder was lost, or after the
+machine was renamed, which the person sees and removes.
 
 **The binding.** Beside the id the file keeps a hash of facts about the machine it was made on. An enrollment that
 finds a file whose hash names another machine (a copied or restored profile, a renamed clone) makes a new id. The
@@ -176,10 +177,11 @@ said not to be used, the two places are compared (`one_place`, `:279`):
 - **Probes move nothing.** The wizard's Welcome probe and its preflight row find a config with `found_config_path`
   (`config.rs:198`): the new place, else the old.
 - **Writers from before P2.** The setup lane ships on its own tags, so for a while a wizard from before P2 can still
-  write the old place after a P2 client has moved the config; and a `roomler` from before P2, after a rollback, looks
-  only in the old place, so it finds no config there until it is enrolled again. No copy is kept for their sake. Their
-  fresh enrollment in the old place meets the config in the new one: the new place wins, and the line says that the
-  old one is not used.
+  write the old place after a P2 client has moved the config; and a `roomler` from before P2 looks only in the old
+  place. A rollback of the agent or tunnel lane past P2 does this to every moved client: a release from before P2 finds
+  no config for it until the roll-forward, or until it is enrolled again. No copy is kept for their sake. Their fresh
+  enrollment in the old place meets the config in the new one: the new place wins, and the line says that the old one
+  is not used.
 - **A roaming profile used on several machines.** The first machine whose client moves the config keeps it. Once the
   profile has synced, its other machines find no config, and each one enrolled there is a client of its own.
 - **The wizard, elevated or not.** Its tunnel role is closed when it runs elevated as another account
@@ -453,6 +455,14 @@ config where it is), so each test is RED on master's behaviour, on an assertion 
 | `config::tests::an_old_file_newer_than_the_new_one_changes_neither_answer` | modification times decide nothing |
 | `config::tests::an_old_config_that_cannot_be_read_counts_as_another_clients` | an unreadable token |
 | `config::tests::what_is_not_a_regular_file_is_never_moved_or_removed` | a folder, and on Unix a link |
+| `config::tests::one_path_for_both_places_keeps_the_config` | one place under one path: nothing touched (P2's review, finding 1) |
+| `config::tests::an_old_folder_that_links_to_the_new_one_keeps_the_config` (Unix) | one place under two names |
+| `config::tests::places_that_cannot_be_compared_are_left_as_they_are` | folders that cannot be resolved: nothing touched |
+| `config::tests::the_move_switched_off_moves_copies_and_removes_nothing` | `ROOMLER_TUNNEL_CONFIG_MOVE=0` |
+| `config::tests::a_refused_rename_is_made_as_a_copy_and_the_old_file_removed` | the copy, when the rename is refused (finding 5) |
+| `config::tests::a_refused_removal_is_said_and_the_next_start_removes_the_copy` | a removal refused: said, marked, and done at the next start |
+| `config::tests::a_copy_left_behind_is_removed_after_a_renewal` | the mark outlives a renewal (finding 8) |
+| `config::tests::a_marked_copy_whose_bytes_changed_is_left_alone` | a marked file another writer changed: not a copy |
 
 The move's tests run on every OS, each in a test's own folders: no test reads the real app-data folders. Guards,
 green on the seam and after: `cli::tests::the_legacy_machine_id_is_masters_byte_for_byte`, which pins the legacy hash
@@ -524,6 +534,8 @@ later decides D5.
 
 Ship order: P0, then P1 (a server that reads an absent field as today can go before any client sends one), then P2 in
 the agent, tunnel and setup lanes, then P3 and P4. Each code PR carries its own docs; P4 checks that they are whole.
+P2's setup wizard must be live no later than the first agent or tunnel release that carries P2's client: a wizard from
+before P2 that enrolls after the move writes the old place, where the moved client does not use it.
 
 | phase | what | kill switch | status |
 |---|---|---|---|
@@ -560,7 +572,10 @@ the agent, tunnel and setup lanes, then P3 and P4. Each code PR carries its own 
   once at random, and bound to the machine it was made on (§ Where the id comes from). A derived or seeded id collides
   wherever two machines share what it is derived from: two Windows clones that nobody renamed share their computer
   name, and the wizard gives both the same default name. A random id never does. Its one failure, a new row after the
-  folder is lost, is the one the root half's rule allows (`machine.rs:169-174`).
+  folder is lost, is the one the root half's rule allows (`machine.rs:169-174`). P2's review found a second, by
+  design: the host name in the binding gives a machine renamed on Linux or Windows a new id and a new row at its next
+  enrollment, since it is what makes a renamed clone a machine of its own (§ Cloned VMs); it is documented, and the
+  binding is unchanged.
 - **D2, the migration: does the client send again the id it enrolled with, or send the old one beside the new?**
   Ruled as recommended on #4511 (2026-11-27): the old beside the new, with the row's `machine_id` never rewritten. A client enrolled today keeps no id
   it could send again (`config.rs:15-40`), so sending today's hash again is the only way such a client can be found,
@@ -593,6 +608,11 @@ the agent, tunnel and setup lanes, then P3 and P4. Each code PR carries its own 
   and a row an FR-159 client creates shows its `instance_id` there. It is no secret: the owner scope, not the id,
   decides who may revive a row. One config enrolled into two organizations shows one id in both lists, as today's
   hash does; only someone who can read both lists can compare them.
+- Later work, from P2's review: every start still checks the old place after the move, so an old place on a share out
+  of reach waits for its timeout, as master's load did.
+- Later work, from P2's review: the wizard keeps the move's result for its run (`OnceLock`,
+  `agents/roomler-cli/src/config.rs:160`). When its own move could not be made and another process moves the config
+  during the wizard's enrollment round trip, the wizard's fresh config lands in the old place, where it is not used.
 
 ## Field log
 

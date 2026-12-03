@@ -153,7 +153,10 @@ fn ids_with(
                 ids.instance_id = Some(kept.instance_id);
                 return ids;
             }
-            Some(_) => format!("{} was made on another machine", file.display()),
+            Some(_) => format!(
+                "{} was made on another machine, or before this machine was renamed",
+                file.display()
+            ),
             None => format!(
                 "{} does not hold an id this client can read",
                 file.display()
