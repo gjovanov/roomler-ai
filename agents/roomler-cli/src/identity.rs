@@ -557,10 +557,12 @@ mod tests {
         assert!(control.instance_id.is_some(), "{control:?}");
     }
 
-    /// FR-103's rule for the config, kept for the id: owner-only, and
-    /// replaced through a temp file that is never left behind.
+    /// FR-103's rule for the config, kept for the id: replaced through a temp
+    /// file that is never left behind, and owner-only. The mode is checked on
+    /// Unix; on Windows the file takes its folder's access, which this test
+    /// does not read.
     #[test]
-    fn the_id_file_is_owner_only_and_replaced_atomically() {
+    fn the_id_file_is_replaced_atomically_and_its_unix_mode_is_owner_only() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
         enroll(

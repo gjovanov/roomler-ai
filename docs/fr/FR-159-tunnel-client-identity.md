@@ -430,7 +430,7 @@ config where it is), so each test is RED on master's behaviour, on an assertion 
 | `the_typed_name_does_not_enter_the_id` | master's changes with it |
 | `a_file_bound_to_another_machine_is_replaced_and_one_bound_here_is_kept` | the binding |
 | `an_id_file_that_cannot_be_read_or_written_means_no_id_and_says_why` | fail-open: no `instance_id`, and the enrollment goes on |
-| `the_id_file_is_owner_only_and_replaced_atomically` | the file |
+| `the_id_file_is_replaced_atomically_and_its_unix_mode_is_owner_only` | the file: no temp file left, and on Unix mode `0600` |
 | `the_switch_off_sends_no_id_and_makes_no_file` | `ROOMLER_TUNNEL_INSTANCE_ID=0` |
 | `an_answer_without_keyed_by_was_keyed_the_old_way` | AC5's client half |
 | `a_new_id_names_the_client_it_leaves_behind` | the left row, named by the old token's `sub` |
