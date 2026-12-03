@@ -16,23 +16,33 @@
 //! older binary's next renewal would drop a key it does not know. Two config
 //! files are two clients, with two ids.
 //!
-//! **The binding.** Beside the id the file keeps a hash of facts the OS gives
-//! about the machine the id was made on ([`machine_facts`]). An enrollment
-//! that finds a file bound to another machine (a copied or restored profile,
-//! a renamed clone) makes a new id. A fact that cannot be read hashes as
-//! empty, so a machine that never had one keeps its id.
+//! **The binding.** Beside the id the file keeps a hash of each fact the OS
+//! gives about the machine the id was made on ([`machine_facts`]), by the
+//! fact's name. An enrollment that finds a file one of whose facts differs (a
+//! copied or restored profile, a renamed clone) makes a new id. A fact this
+//! machine does not have hashes as empty, so a machine that never had one
+//! keeps its id. A fact that could not be read this time is left out of the
+//! comparison, and nothing is written after such a read: an id is made only
+//! when every fact was read.
 //!
 //! **Fail-open.** An id file that cannot be read or written means no
 //! `instance_id` in the request: the client enrolls as an older client does,
 //! and says why. `ROOMLER_TUNNEL_INSTANCE_ID=0` turns the id off the same way.
 
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use roomler_node_core::machine::MacHardware;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::TunnelConfig;
+
+/// A fact the binding hashes, by its name: `Ok` with its value, empty when
+/// this machine has none, or `Err` with why it could not be read this time
+/// (R4838's finding 2).
+type Fact = (&'static str, Result<String, String>);
 
 /// The tag the binding is hashed under, as `machine-id(5)` asks of any use of
 /// the machine id: another product hashing the same facts gets another value,
@@ -85,18 +95,18 @@ pub fn enroll_ids(config_path: &Path, machine_name: &str) -> EnrollIds {
         config_path,
         crate::cli::derive_machine_id(machine_name),
         switch_on,
-        || binding_of(&machine_facts()),
+        machine_facts,
     )
 }
 
 /// [`enroll_ids`] with what it reads from the system handed in: the switch,
-/// and the binding of the machine it runs on, which is read only when the
+/// and the facts of the machine it runs on, which are read only when the
 /// switch is on. A test sets no variable and reads no machine.
 fn ids_with(
     config_path: &Path,
     machine_id: String,
     switch_on: bool,
-    binding: impl FnOnce() -> String,
+    facts: impl FnOnce() -> Vec<Fact>,
 ) -> EnrollIds {
     let mut ids = EnrollIds {
         machine_id,
@@ -110,19 +120,42 @@ fn ids_with(
         return ids;
     }
     let file = id_file_path(config_path);
-    let bound_to = binding();
+    // Each fact read, hashed under its name, and each that could not be read
+    // this time, named with why (R4838's finding 2).
+    let mut read = BTreeMap::new();
+    let mut unread = Vec::new();
+    for (name, value) in facts() {
+        match value {
+            Ok(value) => {
+                read.insert(name.to_string(), fact_hash(name, &value));
+            }
+            Err(why) => unread.push(format!("{name} ({why})")),
+        }
+    }
+    let unread = unread.join(", ");
     let replaced = match std::fs::read_to_string(&file) {
+        // Only the facts read are compared: one that could not be read is
+        // skipped, never hashed as empty.
         Ok(text) => match parse_id_file(&text) {
-            Some(kept) if kept.bound_to == bound_to => {
+            Some(_) if read.is_empty() && !unread.is_empty() => {
+                ids.notes.push(format!(
+                    "{WITHOUT_ID}: none of this machine's facts could be read ({unread}), so {} \
+                     cannot be checked.",
+                    file.display()
+                ));
+                return ids;
+            }
+            Some(kept)
+                if read
+                    .iter()
+                    .all(|(name, hash)| kept.bound_to.get(name) == Some(hash)) =>
+            {
                 ids.instance_id = Some(kept.instance_id);
                 return ids;
             }
-            Some(_) => format!(
-                "{} was made on another machine, so this client makes an id of its own.",
-                file.display()
-            ),
+            Some(_) => format!("{} was made on another machine", file.display()),
             None => format!(
-                "{} does not hold an id this client can read, so it makes a new one.",
+                "{} does not hold an id this client can read",
                 file.display()
             ),
         },
@@ -135,6 +168,21 @@ fn ids_with(
             return ids;
         }
     };
+    // A new id is bound to every fact, so it is made, and its file written,
+    // only when every fact was read: the next enrollment that reads them all
+    // makes it. A file from elsewhere is not sent either way.
+    if !unread.is_empty() {
+        let first = if replaced.is_empty() {
+            String::new()
+        } else {
+            format!("{replaced}, and ")
+        };
+        ids.notes.push(format!(
+            "{WITHOUT_ID}: {first}this machine's {unread} could not be read, so no id is made \
+             this time."
+        ));
+        return ids;
+    }
     let instance_id = match fresh_id() {
         Ok(id) => id,
         Err(e) => {
@@ -145,7 +193,7 @@ fn ids_with(
     };
     let kept = IdFile {
         instance_id,
-        bound_to,
+        bound_to: read,
     };
     if let Err(e) = write_id_file(&file, &kept) {
         ids.notes.push(format!(
@@ -155,25 +203,29 @@ fn ids_with(
         return ids;
     }
     if !replaced.is_empty() {
-        ids.notes.push(replaced);
+        ids.notes.push(format!(
+            "{replaced}, so this client makes an id of its own."
+        ));
     }
     ids.instance_id = Some(kept.instance_id);
     ids.made_new = true;
     ids
 }
 
-/// The id file: the id, and the binding of the machine it was made on.
+/// The id file: the id, and the hash of each fact of the machine it was made
+/// on, by the fact's name ([`fact_hash`]).
 #[derive(Serialize, Deserialize)]
 struct IdFile {
     instance_id: String,
-    bound_to: String,
+    bound_to: BTreeMap<String, String>,
 }
 
 /// The id file's text, or `None` when it is not one: a value of another shape
 /// is replaced, as a missing one is.
 fn parse_id_file(text: &str) -> Option<IdFile> {
     let file: IdFile = toml::from_str(text).ok()?;
-    (lower_hex(&file.instance_id, 32) && lower_hex(&file.bound_to, 64)).then_some(file)
+    (lower_hex(&file.instance_id, 32) && file.bound_to.values().all(|hash| lower_hex(hash, 64)))
+        .then_some(file)
 }
 
 fn lower_hex(s: &str, len: usize) -> bool {
@@ -200,61 +252,90 @@ fn write_id_file(file: &Path, kept: &IdFile) -> anyhow::Result<()> {
     crate::config::write_private_atomic(file, text.as_bytes())
 }
 
-/// SHA-256 of [`BINDING_TAG`] and each fact, each followed by a 0 byte, as 64
-/// lowercase hex. It stays on the machine: the server never sees it.
-fn binding_of(facts: &[String]) -> String {
+/// SHA-256 of [`BINDING_TAG`], the fact's name and its value, each followed
+/// by a 0 byte, as 64 lowercase hex. It stays on the machine: the server
+/// never sees it.
+fn fact_hash(name: &str, value: &str) -> String {
     let mut h = Sha256::new();
-    h.update(BINDING_TAG.as_bytes());
-    h.update([0u8]);
-    for fact in facts {
-        h.update(fact.as_bytes());
+    for part in [BINDING_TAG, name, value] {
+        h.update(part.as_bytes());
         h.update([0u8]);
     }
     hex::encode(h.finalize())
 }
 
 /// The facts the binding hashes, read from the OS and never from the
-/// environment. A fact that cannot be read is empty.
+/// environment, each as a [`Fact`]: empty when this machine has none, an
+/// error when it could not be read this time.
 ///
 /// - Linux: `gethostname(3)`, and `/etc/machine-id` (else
-///   `/var/lib/dbus/machine-id`).
-/// - macOS: the root half's facts (`read_mac_hardware`): the
+///   `/var/lib/dbus/machine-id`; [`machine_id_from`]).
+/// - macOS: the root half's facts (`read_mac_hardware`; [`mac_facts`]): the
 ///   `IOPlatformUUID`, and on a virtual Mac the permanent `en0` address.
 ///   Never the host name, which follows the network.
 /// - Windows: the computer name, of the type the setup wizard pre-fills as a
 ///   device's name, and the `MachineGuid` (`read_windows_facts`).
-fn machine_facts() -> Vec<String> {
+fn machine_facts() -> Vec<Fact> {
     #[cfg(target_os = "linux")]
     {
-        let host = roomler_node_core::machine::hostname().unwrap_or_default();
-        let machine_id = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
-            .iter()
-            .find_map(|path| {
-                let id = std::fs::read_to_string(path).ok()?;
-                let id = id.trim();
-                (!id.is_empty()).then(|| id.to_string())
-            })
-            .unwrap_or_default();
-        vec![host, machine_id]
+        let host = roomler_node_core::machine::hostname().map_err(|e| e.to_string());
+        let machine_id = machine_id_from(&[
+            Path::new("/etc/machine-id"),
+            Path::new("/var/lib/dbus/machine-id"),
+        ]);
+        vec![("host-name", host), ("machine-id", machine_id)]
     }
     #[cfg(target_os = "macos")]
     {
-        match roomler_node_core::machine::read_mac_hardware() {
-            Ok(hw) => vec![hw.platform_uuid, hw.link_address.unwrap_or_default()],
-            Err(_) => vec![String::new(), String::new()],
-        }
+        mac_facts(roomler_node_core::machine::read_mac_hardware())
     }
     #[cfg(windows)]
     {
         let facts = roomler_node_core::machine::read_windows_facts();
         vec![
-            facts.computer_name.unwrap_or_default(),
-            facts.machine_guid.unwrap_or_default(),
+            ("computer-name", facts.computer_name),
+            ("machine-guid", facts.machine_guid),
         ]
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         Vec::new()
+    }
+}
+
+/// The Linux machine id: the first of `paths` that holds one. A file that is
+/// not there, or holds nothing, is none; any other error is a read that
+/// failed, and the fact could not be read.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn machine_id_from(paths: &[&Path]) -> Result<String, String> {
+    for path in paths {
+        match std::fs::read_to_string(path) {
+            Ok(id) if !id.trim().is_empty() => return Ok(id.trim().to_string()),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(String::new())
+}
+
+/// The macOS facts from the root half's read: a read that failed could not
+/// read either fact. The `en0` address is a virtual Mac's fact only, and one
+/// the read did not find there could not be read: a virtual Mac that
+/// enrolls has its network on `en0`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_facts(hw: Result<MacHardware, String>) -> Vec<Fact> {
+    match hw {
+        Ok(hw) => {
+            let en0 = if hw.virtual_machine {
+                hw.link_address
+                    .ok_or_else(|| "en0's address was not found".to_string())
+            } else {
+                Ok(String::new())
+            };
+            vec![("platform-uuid", Ok(hw.platform_uuid)), ("en0", en0)]
+        }
+        Err(e) => vec![("platform-uuid", Err(e.clone())), ("en0", Err(e))],
     }
 }
 
@@ -325,13 +406,26 @@ mod tests {
         ids.instance_id.as_deref().unwrap_or(&ids.machine_id)
     }
 
-    /// A machine, by two made-up facts.
-    fn machine(host: &str, id: &str) -> String {
-        binding_of(&[host.to_string(), id.to_string()])
+    /// A machine, by two made-up facts, both read.
+    fn machine(host: &str, id: &str) -> Vec<Fact> {
+        vec![
+            ("host-name", Ok(host.to_string())),
+            ("machine-id", Ok(id.to_string())),
+        ]
     }
 
-    fn enroll(config: &Path, machine_id: String, bound_to: &str) -> EnrollIds {
-        ids_with(config, machine_id, true, || bound_to.to_string())
+    /// A read that failed this time.
+    fn refused() -> Result<String, String> {
+        Err("refused".to_string())
+    }
+
+    fn enroll(config: &Path, machine_id: String, facts: &[Fact]) -> EnrollIds {
+        let facts = facts.to_vec();
+        ids_with(config, machine_id, true, move || facts)
+    }
+
+    fn file_bytes(config: &Path) -> Vec<u8> {
+        std::fs::read(id_file_path(config)).unwrap()
     }
 
     /// One config folder, the host variable set and then not set: master's
@@ -554,15 +648,161 @@ mod tests {
         assert_eq!(left_behind(true, None, now), None, "no config before");
     }
 
-    /// Each fact is hashed apart from the next, and a fact that cannot be
-    /// read hashes as empty.
+    // ── R4838's finding 2: a fact that could not be read this time ─────────
+
+    /// With a file, a failed read keeps the id and the file's bytes: the
+    /// facts read still match it. With not one fact read, no id is sent,
+    /// nothing is written, and the person is told why.
     #[test]
-    fn the_binding_hashes_each_fact_apart_and_an_unread_one_as_empty() {
-        let b = machine("host", "id");
-        assert!(lower_hex(&b, 64), "not 64 lowercase hex: {b}");
-        assert_eq!(b, machine("host", "id"));
-        assert_ne!(machine("ab", ""), machine("a", "b"));
-        assert_ne!(machine("host", ""), b);
-        assert_eq!(machine("host", ""), machine("host", ""));
+    fn a_failed_read_with_a_file_keeps_the_id_and_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let made = enroll(
+            &config,
+            legacy("laptop", "unknown"),
+            &machine("host-1", "id-1"),
+        );
+        let before = file_bytes(&config);
+        let one_unread = [
+            ("host-name", Ok("host-1".to_string())),
+            ("machine-id", refused()),
+        ];
+        let kept = enroll(&config, legacy("laptop", "unknown"), &one_unread);
+        assert_eq!(kept.instance_id, made.instance_id, "{:?}", kept.notes);
+        assert!(!kept.made_new && kept.notes.is_empty(), "{kept:?}");
+        assert_eq!(file_bytes(&config), before, "the file was written");
+
+        let none_read = [("host-name", refused()), ("machine-id", refused())];
+        let unchecked = enroll(&config, legacy("laptop", "unknown"), &none_read);
+        assert_eq!(unchecked.instance_id, None);
+        assert!(
+            unchecked.notes.iter().any(|n| n.contains("could be read")),
+            "{:?}",
+            unchecked.notes
+        );
+        assert_eq!(file_bytes(&config), before, "the file was written");
+    }
+
+    /// With no file, a failed read sends no id and writes no file; the next
+    /// enrollment that reads every fact makes the id.
+    #[test]
+    fn a_failed_read_with_no_file_sends_no_id_and_writes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let one_unread = [
+            ("host-name", Ok("host-1".to_string())),
+            ("machine-id", refused()),
+        ];
+        let first = enroll(&config, legacy("laptop", "unknown"), &one_unread);
+        assert_eq!(first.instance_id, None);
+        assert_eq!(first.machine_id, legacy("laptop", "unknown"));
+        assert!(!id_file_path(&config).exists(), "a file was written");
+        assert!(
+            first
+                .notes
+                .iter()
+                .any(|n| n.contains("machine-id (refused) could not be read")),
+            "{:?}",
+            first.notes
+        );
+        let next = enroll(
+            &config,
+            legacy("laptop", "unknown"),
+            &machine("host-1", "id-1"),
+        );
+        assert!(next.instance_id.is_some() && id_file_path(&config).exists());
+    }
+
+    /// A file made on another machine is still caught when one of its two
+    /// facts could not be read: the other one differs. No id is sent, since
+    /// one made now could not be kept, and the file is not written.
+    #[test]
+    fn a_file_from_another_machine_is_caught_with_one_fact_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        enroll(
+            &config,
+            legacy("laptop", "unknown"),
+            &machine("host-1", "id-1"),
+        );
+        let before = file_bytes(&config);
+        let elsewhere = [
+            ("host-name", Ok("host-2".to_string())),
+            ("machine-id", refused()),
+        ];
+        let caught = enroll(&config, legacy("laptop", "unknown"), &elsewhere);
+        assert_eq!(caught.instance_id, None, "{:?}", caught.notes);
+        assert!(
+            caught.notes.iter().any(|n| n.contains("another machine")),
+            "{:?}",
+            caught.notes
+        );
+        assert_eq!(file_bytes(&config), before, "the file was written");
+    }
+
+    /// A fact this machine does not have hashes as empty, so a machine that
+    /// never had one keeps its id; each fact is hashed under its own name.
+    #[test]
+    fn an_absent_fact_hashes_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let without = machine("host-1", "");
+        let made = enroll(&config, legacy("laptop", "unknown"), &without);
+        let text = std::fs::read_to_string(id_file_path(&config)).unwrap();
+        let file = parse_id_file(&text).expect("a well-formed file");
+        assert_eq!(
+            file.bound_to.get("machine-id"),
+            Some(&fact_hash("machine-id", ""))
+        );
+        let again = enroll(&config, legacy("laptop", "unknown"), &without);
+        assert_eq!(again.instance_id, made.instance_id, "{:?}", again.notes);
+        let appeared = enroll(
+            &config,
+            legacy("laptop", "unknown"),
+            &machine("host-1", "id-1"),
+        );
+        assert_ne!(
+            appeared.instance_id, made.instance_id,
+            "a new fact was missed"
+        );
+        assert_ne!(fact_hash("host-name", "x"), fact_hash("machine-id", "x"));
+        assert!(lower_hex(&fact_hash("host-name", "x"), 64));
+    }
+
+    /// The readers tell a fact this machine does not have from one that
+    /// could not be read: Linux's machine id, and the macOS facts.
+    #[test]
+    fn the_readers_tell_a_fact_not_there_from_one_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (etc, dbus) = (dir.path().join("etc-id"), dir.path().join("dbus-id"));
+        let paths = [etc.as_path(), dbus.as_path()];
+        assert_eq!(machine_id_from(&paths), Ok(String::new()), "no file");
+        std::fs::write(&dbus, "abc\n").unwrap();
+        assert_eq!(machine_id_from(&paths), Ok("abc".to_string()));
+        std::fs::create_dir(&etc).unwrap();
+        assert!(machine_id_from(&paths).is_err(), "a failed read was none");
+
+        let mac = |virtual_machine, link_address: Option<&str>| MacHardware {
+            platform_uuid: "uuid".to_string(),
+            virtual_machine,
+            link_address: link_address.map(str::to_string),
+        };
+        let read = |facts: Vec<Fact>| -> Vec<Result<String, String>> {
+            facts.into_iter().map(|(_, value)| value).collect()
+        };
+        assert!(
+            read(mac_facts(Err("ioreg".into())))
+                .iter()
+                .all(Result::is_err)
+        );
+        assert_eq!(
+            read(mac_facts(Ok(mac(false, None)))),
+            [Ok("uuid".to_string()), Ok(String::new())]
+        );
+        assert_eq!(
+            read(mac_facts(Ok(mac(true, Some("aa:bb"))))),
+            [Ok("uuid".to_string()), Ok("aa:bb".to_string())]
+        );
+        assert!(read(mac_facts(Ok(mac(true, None))))[1].is_err());
     }
 }

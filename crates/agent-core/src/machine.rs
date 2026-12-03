@@ -79,23 +79,25 @@ unsafe extern "C" {
 
 /// What a Windows machine says about itself, read from the OS and never from
 /// the environment: the facts a tunnel client's id is bound to (FR-159 D1,
-/// `roomler_cli::identity`). `None` = not read, which the caller hashes as
-/// empty. No `Debug`: the values are this machine's own, and a test or a log
-/// line must not print them.
+/// `roomler_cli::identity`). Each is `Err` with why when it could not be read
+/// this time, which the caller tells from a fact this machine does not have
+/// (R4838's finding 2). No `Debug`: the values are this machine's own, and a
+/// test or a log line must not print them.
 #[cfg(windows)]
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WindowsFacts {
     /// `GetComputerNameExW(ComputerNamePhysicalDnsHostname)`: the name type
     /// the `gethostname` crate reads, and so the name the setup wizard
     /// pre-fills as a device's name (`cmd_default_device_name`).
-    pub computer_name: Option<String>,
+    pub computer_name: Result<String, String>,
     /// `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`, through the 64-bit
     /// registry view whatever this process's bitness, trimmed and lowercase.
-    pub machine_guid: Option<String>,
+    /// Empty when the value is not there: this machine has none.
+    pub machine_guid: Result<String, String>,
 }
 
-/// Read this machine's [`WindowsFacts`]. Never fails: a fact that cannot be
-/// read is `None`. Unlike [`hostname`], nothing here comes from a variable.
+/// Read this machine's [`WindowsFacts`]. Unlike [`hostname`], nothing here
+/// comes from a variable.
 #[cfg(windows)]
 pub fn read_windows_facts() -> WindowsFacts {
     WindowsFacts {
@@ -105,7 +107,7 @@ pub fn read_windows_facts() -> WindowsFacts {
 }
 
 #[cfg(windows)]
-fn physical_dns_host_name() -> Option<String> {
+fn physical_dns_host_name() -> Result<String, String> {
     use windows_sys::Win32::System::SystemInformation::{
         ComputerNamePhysicalDnsHostname, GetComputerNameExW,
     };
@@ -120,8 +122,9 @@ fn physical_dns_host_name() -> Option<String> {
             &mut len,
         )
     };
+    let unread = || format!("GetComputerNameExW: {}", std::io::Error::last_os_error());
     if len == 0 {
-        return None;
+        return Err(unread());
     }
     let mut buf = vec![0u16; len as usize];
     // SAFETY: `buf` holds `len` UTF-16 units; on success `len` is set to the
@@ -129,14 +132,15 @@ fn physical_dns_host_name() -> Option<String> {
     let ok =
         unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, buf.as_mut_ptr(), &mut len) };
     if ok == 0 {
-        return None;
+        return Err(unread());
     }
-    let name = String::from_utf16_lossy(buf.get(..len as usize)?);
-    (!name.is_empty()).then_some(name)
+    buf.get(..len as usize)
+        .map(String::from_utf16_lossy)
+        .ok_or_else(|| "GetComputerNameExW: a longer name than it asked room for".to_string())
 }
 
 #[cfg(windows)]
-fn machine_guid() -> Option<String> {
+fn machine_guid() -> Result<String, String> {
     use windows_sys::Win32::System::Registry::{
         HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
     };
@@ -161,15 +165,28 @@ fn machine_guid() -> Option<String> {
             &mut bytes,
         )
     };
-    if status != 0 {
-        return None;
+    guid_read(status, buf.get(..(bytes as usize) / 2).unwrap_or_default())
+}
+
+/// What a `MachineGuid` read of `status` that left `chars` gives: no value
+/// there (`ERROR_FILE_NOT_FOUND`, the value or its key) means this machine
+/// has none, and empty; any other failing status means it could not be read.
+#[cfg(windows)]
+fn guid_read(status: u32, chars: &[u16]) -> Result<String, String> {
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    match status {
+        0 => {
+            let end = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
+            Ok(String::from_utf16_lossy(&chars[..end])
+                .trim()
+                .to_ascii_lowercase())
+        }
+        ERROR_FILE_NOT_FOUND => Ok(String::new()),
+        _ => Err(format!(
+            "RegGetValueW: {}",
+            std::io::Error::from_raw_os_error(status as i32)
+        )),
     }
-    let chars = buf.get(..(bytes as usize) / 2)?;
-    let end = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
-    let guid = String::from_utf16_lossy(&chars[..end])
-        .trim()
-        .to_ascii_lowercase();
-    (!guid.is_empty()).then_some(guid)
 }
 
 // ─── FR-129 B2: the macOS root half's machine id, from the hardware ─────────
@@ -716,5 +733,18 @@ mod tests {
             "the MachineGuid is not lowercase"
         );
         assert!(read_windows_facts() == facts, "a second read differs");
+    }
+
+    /// FR-159 — a `MachineGuid` that is not there is a fact this machine does
+    /// not have, and empty; any other failed read could not read it (R4838's
+    /// finding 2). Made-up values only.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_machine_tells_a_missing_guid_from_an_unread_one() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND};
+        let made_up: Vec<u16> = " 0A1B-2C3D \0".encode_utf16().collect();
+        assert_eq!(guid_read(0, &made_up), Ok("0a1b-2c3d".to_string()));
+        assert_eq!(guid_read(ERROR_FILE_NOT_FOUND, &[]), Ok(String::new()));
+        assert!(guid_read(ERROR_ACCESS_DENIED, &[]).is_err());
     }
 }

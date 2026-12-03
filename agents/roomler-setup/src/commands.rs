@@ -1189,7 +1189,9 @@ mod tests {
     #[test]
     fn the_id_binds_the_computer_name_this_wizard_prefills() {
         let prefilled = gethostname::gethostname().into_string().ok();
-        let bound = roomler_node_core::machine::read_windows_facts().computer_name;
+        let bound = roomler_node_core::machine::read_windows_facts()
+            .computer_name
+            .ok();
         assert!(prefilled.is_some(), "the wizard reads no name here");
         assert!(bound == prefilled, "the two reads name the computer apart");
     }

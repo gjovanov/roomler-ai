@@ -100,10 +100,21 @@ facts, read from the OS and never from the environment:
 | macOS | the `IOPlatformUUID`, and on a virtual Mac the permanent `en0` address: the root half's facts (`read_mac_hardware`, `crates/agent-core/src/machine.rs:386`). Never the host name, which follows the network |
 | Windows | the computer name the OS gives, `GetComputerNameExW(ComputerNamePhysicalDnsHostname)`: the type the `gethostname` crate reads, so the name the wizard pre-fills (`cmd_default_device_name`, `agents/roomler-setup/src/commands.rs:537-541`). And the `MachineGuid`, through the 64-bit registry view. Both from `read_windows_facts` (`machine.rs:100`), new in P2; nothing from a variable |
 
-The facts are hashed with a fixed tag (`roomler/tunnel-client-instance/v1`; `binding_of`, `identity.rs:205`), as
+The facts are hashed with a fixed tag (`roomler/tunnel-client-instance/v1`; `fact_hash`, `identity.rs:258`), as
 `machine-id(5)` asks of any use of the machine id, and the hash stays on the machine: the server never sees it. A fact
-that cannot be read hashes as empty, so a host that never had one keeps its id. Both roads, `roomler enroll` and the
+the host does not have hashes as empty, so a host that never had one keeps its id. Both roads, `roomler enroll` and the
 wizard, run the same code on all three OSes (below).
+
+**A fact that could not be read** (P2's review, finding 2). Each fact is hashed apart, with the tag and its name, and
+the file keeps one hash per fact. The readers tell a fact the host does not have
+from one whose read failed this time: on Linux a missing machine-id file is none and any other error could not read
+(`machine_id_from`, `identity.rs:310`); on Windows a `MachineGuid` value that is not there is none and any other status could not
+read (`guid_read`, `crates/agent-core/src/machine.rs:175`); on macOS a `read_mac_hardware` error could not read either
+fact, and a virtual Mac's `en0` address that was not found could not be read (`mac_facts`, `identity.rs:327`); a host name the OS
+does not give could not be read. An enrollment compares only the facts it read: a read fact that differs makes a new
+id, and one that could not be read is skipped. After a failed read nothing is written: with no well-formed file, with
+a file from another machine, or with a file and not one fact read, the request carries no `instance_id` that time, and
+one line says why. The next enrollment that reads every fact makes the id.
 
 ### Cloned VMs
 
@@ -423,7 +434,11 @@ config where it is), so each test is RED on master's behaviour, on an assertion 
 | `the_switch_off_sends_no_id_and_makes_no_file` | `ROOMLER_TUNNEL_INSTANCE_ID=0` |
 | `an_answer_without_keyed_by_was_keyed_the_old_way` | AC5's client half |
 | `a_new_id_names_the_client_it_leaves_behind` | the left row, named by the old token's `sub` |
-| `the_binding_hashes_each_fact_apart_and_an_unread_one_as_empty` | the hash's shape |
+| `a_failed_read_with_a_file_keeps_the_id_and_the_file` | a fact that could not be read, with a file: the id and the file's bytes are kept; with not one fact read, no id |
+| `a_failed_read_with_no_file_sends_no_id_and_writes_no_file` | a fact that could not be read, with no file: no id and no file; the next full read makes them |
+| `a_file_from_another_machine_is_caught_with_one_fact_unread` | the binding, with one of two facts unread |
+| `an_absent_fact_hashes_as_empty` | a fact the host does not have, and each fact hashed under its name |
+| `the_readers_tell_a_fact_not_there_from_one_not_read` | Linux's machine id and the macOS facts: none here, or could not read |
 | `cli::tests::the_enroll_request_carries_the_instance_id_when_there_is_one` | the request |
 | `credential::tests::a_subject_is_read_without_verifying` | the row a token names |
 | `config::tests::the_windows_config_is_kept_in_the_local_app_data_folder` (Windows) | D6's path |
@@ -440,7 +455,8 @@ config where it is), so each test is RED on master's behaviour, on an assertion 
 The move's tests run on every OS, each in a test's own folders: no test reads the real app-data folders. Guards,
 green on the seam and after: `cli::tests::the_legacy_machine_id_is_masters_byte_for_byte`, which pins the legacy hash
 to values computed from master's derivation (the claim depends on it), and every existing test. In
-`roomler-node-core`, `a_windows_machine_names_itself_from_the_os` reads the Windows facts' shapes, never their values.
+`roomler-node-core`, `a_windows_machine_names_itself_from_the_os` reads the Windows facts' shapes, never their values,
+and `a_windows_machine_tells_a_missing_guid_from_an_unread_one` maps the `MachineGuid` read's statuses.
 In the wizard's mechanics crate, `the_request_carries_the_instance_id_only_when_there_is_one` and
 `keyed_by_is_read_when_the_answer_has_it`; in the wizard, `the_id_binds_the_computer_name_this_wizard_prefills`
 (Windows).

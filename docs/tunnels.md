@@ -2595,9 +2595,10 @@ tunnel dependency.
   config files are two clients.
 
 **The id file** holds two keys: `instance_id`, 32 lowercase hex from the OS's random source
-(`fresh_id`, `identity.rs:184`), and `bound_to`, the SHA-256 of the tag
-`roomler/tunnel-client-instance/v1` and of each fact the OS gives about the machine the id was
-made on, each followed by a 0 byte (`binding_of`, `:205`). It is written owner-only and
+(`fresh_id`, `identity.rs:184`), and `bound_to`, a table that holds, for each fact the OS
+gives about the machine the id was made on, the SHA-256 of the tag
+`roomler/tunnel-client-instance/v1`, the fact's name and its value, each followed by a 0 byte
+(`fact_hash`, `identity.rs:258`). It is written owner-only and
 replaced atomically, as the config is (`write_private_atomic`,
 `agents/roomler-cli/src/config.rs:509`), and before the request, so a request whose answer was
 lost sends the same id when it is tried again. The hash never leaves the machine.
@@ -2608,7 +2609,16 @@ lost sends the same id when it is tried again. The hash never leaves the machine
 | macOS | the root half's (`read_mac_hardware`, `crates/agent-core/src/machine.rs:386`): the `IOPlatformUUID`, and on a virtual Mac the permanent `en0` address. Never the host name, which follows the network |
 | Windows | the computer name from `GetComputerNameExW(ComputerNamePhysicalDnsHostname)`, the type the setup wizard pre-fills as a device's name, and the `MachineGuid` through the 64-bit registry view (`read_windows_facts`, `machine.rs:100`). Nothing from a variable |
 
-A fact that cannot be read hashes as empty, so a machine that never had one keeps its id.
+A fact the machine does not have (no machine-id file, no `MachineGuid` value, a physical Mac's
+`en0`) hashes as empty, so a machine that never had one keeps its id. A fact whose read failed
+this time (any other error) is told apart from it (`machine_id_from`, `identity.rs:310`;
+`mac_facts`, `:327`; `guid_read`, `crates/agent-core/src/machine.rs:175`):
+
+- an enrollment compares only the facts it read: a read fact that differs makes a new id, and
+  one that could not be read is skipped, never hashed as empty;
+- after a failed read nothing is written. With no usable id file, with a file from another
+  machine, or with a file and not one fact read, the request goes without an `instance_id`
+  this time, and one line says why. The next enrollment that reads every fact makes the id.
 
 ```mermaid
 flowchart TD
