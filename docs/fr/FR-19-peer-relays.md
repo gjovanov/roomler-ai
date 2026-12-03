@@ -501,7 +501,7 @@ The bullets below describe the design *once #888 lands*:
 precedents this FR claims equivalence with do enforce one, deliberately after the identity
 gates so refusals are attributable: `crates/modules/fleet/src/agent_exec.rs:383` (30/min)
 and `crates/modules/network/src/routes/agent_ssh.rs:422` (20/min). `CLAUDE.md` recorded why
-when this was written (the text is now `docs/security-baseline.md:533-535`):
+when this was written (the text is now `docs/security-baseline.md:581-583`):
 *"The HTTP `tower_governor` is per-IP and never saw the device-originated
 `rc:rpc.request` / `rc:ssh.request` WS legs, so those had no ceiling at all."* A mint is
 another device-originated WS leg and is **more** expensive, because it writes state onto a

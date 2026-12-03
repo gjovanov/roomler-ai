@@ -1146,7 +1146,7 @@ first Ping one period in, and say why in their own two lines
   within one period of `rc.presence_sweep_secs` (30 s by default, never under 5 s) and
   5 s more, whatever the token rotation says (#4704). Once a period the pod reads the
   rows of the device sockets it holds, on the primary in one query
-  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1646`),
+  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1667`),
   and each entry takes its verdict (`verdict`,
   `crates/modules/fleet/src/generation_check.rs:232`). A removed row's connection is told
   the removal's `rc:goodbye AgentDeleted` and ends `by=removed` 5 s on, through the step
@@ -1159,7 +1159,7 @@ first Ping one period in, and say why in their own two lines
   fails ends nothing, a row of another tenant is left as it is with a warning, and an end
   takes the entry only while it holds the connection the round read. The presence
   writes match only a row a registration admits, live and not quarantined
-  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1694`): the hello's, the
+  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1715`): the hello's, the
   teardown's `Offline`, `mark_status`, a pod's shutdown and the heartbeat's `Online`. So
   none of them changes the `status` of a removed or a quarantined row; the heartbeat
   writes its other fields on such a row as on any other. `rc.row_liveness_check`
@@ -1707,7 +1707,7 @@ so in any order of a removal and a registration the device's connection ends the
 
 The hello's write of the row comes before step 1 (`socket.rs:189-206`). It matches only a row
 that is live and not quarantined (`AgentDao::update_hello`,
-`crates/services/src/dao/agent.rs:628`), so on a removed or quarantined row it writes nothing,
+`crates/services/src/dao/agent.rs:649`), so on a removed or quarantined row it writes nothing,
 and step 2 reads such a row as it was.
 
 **The grep.** Since #4402 a pod's log is plain text; a log written before that roll carries
@@ -2061,8 +2061,8 @@ stateDiagram-v2
 | Work on the seat | Where its mark is set | Who keeps it | What drops it |
 |---|---|---|---|
 | a call | `media:join`, after `admit_join` and before placement (`crates/modules/conference/src/ws_media.rs:180`); kept once the join took (`:216`) | the conference module, one for each connection in a call (`call_marks`, `crates/modules/conference/src/lib.rs:96`) | the connection's `media:leave` of that room (`ws_media.rs:241`), its socket's close (`on_closed`, `:86`), a later join of it that took |
-| a remote-control session this pod's hub holds | `rc:session.request` (`crates/modules/remote/src/controller.rs:188`), `rc:session.rejoin` (`crates/modules/remote/src/rejoin.rs:258`), an external-access session (`crates/modules/remote/src/extauth.rs:1140`) | the hub, beside the session, while that connection is its viewer (`Hub::keep_mark`, `crates/modules/fleet/src/hub.rs:1604`, from `dispatch_marked`, `:3705`), also once the session leaves the hub for its device's claim | the session's end (`end_removed`, `:2846`), its viewer's socket's end (`unregister_controller`, `:1576`), a rejoin on another connection, a request on the same connection that replaces a session kept for its device's claim (`Hub::end_replaced`, `crates/modules/fleet/src/hub/hold.rs:290`) |
-| a remote-control session a hub on another pod holds | the same frames; a request holds its one mark through the probe and the relay (`controller.rs:289`, `relay::dispatch`, `crates/modules/remote/src/relay.rs:879`) | the remote module, one for each connection, beside its sender (`rc_relay_marks`, `crates/modules/remote/src/lib.rs:116`), kept once the frame was relayed, and when no answer came back from the owner (`controller.rs:355`, `:390`, `rejoin.rs:359`, `extauth.rs:1152`, over `keep_relayed`, `crates/modules/remote/src/seat.rs:55`) | the connection's end (`forward_conn_closed`, `crates/modules/remote/src/relay.rs:538`), or the next close of another connection once its sender has closed (`connection_closed`, `seat.rs:67`) |
+| a remote-control session this pod's hub holds | `rc:session.request` (`crates/modules/remote/src/controller.rs:184`), `rc:session.rejoin` (`crates/modules/remote/src/rejoin.rs:258`), an external-access session (`crates/modules/remote/src/extauth.rs:1140`) | the hub, beside the session, while that connection is its viewer (`Hub::keep_mark`, `crates/modules/fleet/src/hub.rs:1604`, from `dispatch_marked`, `:3705`), also once the session leaves the hub for its device's claim | the session's end (`end_removed`, `:2846`), its viewer's socket's end (`unregister_controller`, `:1576`), a rejoin on another connection, a request on the same connection that replaces a session kept for its device's claim (`Hub::end_replaced`, `crates/modules/fleet/src/hub/hold.rs:290`) |
+| a remote-control session a hub on another pod holds | the same frames; a request holds its one mark through the probe and the relay (`controller.rs:285`, `relay::dispatch`, `crates/modules/remote/src/relay.rs:879`) | the remote module, one for each connection, beside its sender (`rc_relay_marks`, `crates/modules/remote/src/lib.rs:116`), kept once the frame was relayed, and when no answer came back from the owner (`controller.rs:351`, `:386`, `rejoin.rs:359`, `extauth.rs:1152`, over `keep_relayed`, `crates/modules/remote/src/seat.rs:55`) | the connection's end (`forward_conn_closed`, `crates/modules/remote/src/relay.rs:538`), or the next close of another connection once its sender has closed (`connection_closed`, `seat.rs:67`) |
 | a remote-control session held for its device's claim, while a rejoin is answered `rc:session.detached` | `rc:session.rejoin` (`rejoin.rs:258`) | the remote module, as above, for as long as the answer says the session is held (`answer_held`, `crates/modules/remote/src/rejoin.rs:235`) | as above |
 
 A session a hub on another pod holds keeps its page's seat marked until that page's

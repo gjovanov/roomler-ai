@@ -231,13 +231,13 @@ frame to that they took (`remote_rc_conns`, recorded at `crates/modules/remote/s
 A hub answers the terminate of a session it does not hold with `Ok`, on purpose, because the agent's
 teardown races rely on it (`crates/modules/fleet/src/hub.rs:3945-3952`). So a viewer's
 `rc:terminate` never errs on its own pod. The session-scoped relay forwards only a frame that missed
-there with `SessionNotFound` (`crates/modules/remote/src/controller.rs:459-467`), so it never sees a
+there with `SessionNotFound` (`crates/modules/remote/src/controller.rs:455-463`), so it never sees a
 hang-up either. Before #4042, nothing else carried the hang-up at the window's default of 0. The
 device was not told, and the session lived on until the socket closed or the device gave up on its
 peer. The same tab's next Connect was coalesced back into it (`hub.rs:1895`). With the window on,
 the `controller_terminate` event carried it.
 
-The controller's dispatch is now `relay::dispatch` (`relay.rs:879`, called at `controller.rs:289`).
+The controller's dispatch is now `relay::dispatch` (`relay.rs:879`, called at `controller.rs:285`).
 It gives every frame to the local hub, as before. Then it relays an `rc:terminate` of a session that
 hub does not hold, over `rc.cmd`, to **every** owner pod the socket's route names, at every resume
 window. It asks them all, because an owner answers `dispatched` whether it held the session or not
@@ -436,7 +436,7 @@ whatever its cause, and what heals a write applied behind a lost reply, or one t
 | Pod bus (`bus.rs:233`, `:336`) | PUBLISH | a request fails before its deadline starts; a lost reply is a deadline at the requester | handlers are idempotent |
 | Cross-pod RC relay (`crates/modules/remote/src/relay.rs:718`, `:526`) | bus requests `rc.conn_alive`, `rc.cmd` | "unknown": the janitor keeps the proxy and asks again at the next sweep; a frame that cannot be relayed is dropped with a warn, the route is kept, and the viewer's own timers recover the setup. A hang-up is dropped the same way, and its session then ends at the socket's close or by the device's own end, as before #4042 ([above](#a-viewers-hang-up-across-pods-4042)). A deadline, or the owner's answer (`alive: false`; a NACK, which to a relayed frame is also the owner's refusal of that one frame), still reaps a proxy or forgets a route. A deadline says only that the owner did not answer: after a Redis lost without a reset, it can be this pod's own deaf bus subscriber, until its probe finds it deaf ([the subscriptions](#the-subscriptions-3952): at most 45 s once the command connection answers) | nothing is written |
 | Session slots (`crates/core/src/cluster/session_slots.rs:209`, `:263`, `:346`, `:366`) | Lua claim, renew pipeline, keep, release | a claim error, or a set full only by stale leases Redis did not let go (`crates/modules/remote/src/slots.rs:206-210`), lets the session proceed uncounted (fails open, as the code intends); a keep is tried again 1, 2, 4, 8, 16 s apart while its lease can still exist (`keep_retrying`, `session_slots.rs:417`); renew and release log | a lease lapses in 90 s; a keep only lengthens a live lease, so trying it again is harmless |
-| Reads with a shorter bound of their own (`crates/modules/fleet/src/agent.rs:2711`, `crates/modules/remote/src/resume.rs:621`, `extauth.rs:305`, `rejoin.rs:417`, `controller.rs:311`, `dead_rows.rs:365`, `crates/modules/network/src/tunnel.rs:1038`) | GET, MGET | their own bound fires first, as before | — |
+| Reads with a shorter bound of their own (`crates/modules/fleet/src/agent.rs:2717`, `crates/modules/remote/src/resume.rs:621`, `extauth.rs:305`, `rejoin.rs:417`, `controller.rs:307`, `dead_rows.rs:365`, `crates/modules/network/src/tunnel.rs:1038`) | GET, MGET | their own bound fires first, as before | — |
 
 Paths that wait more than one bound, because they await Redis once per item: a call start (two
 commands per member, `notify.rs:270`), a post with mentions (two per mention), a member's removal

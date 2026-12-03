@@ -34,22 +34,22 @@ The rule this FR guarantees, and the paths it covers:
 
 - **Sessions.** Owning a device admits its owner only while the owner is a member of the device's org, and an owner
   who is not one is answered as any non-member is. The rule is one pure function, `owner_admitted`
-  (`crates/modules/remote/src/access.rs:90`), over the membership read. It decides a new request
-  (`resolve_session_authz`, `crates/modules/remote/src/controller.rs:803`; the owner at `:926`) and a resume
-  (`access_decision`, `:1196`; the owner at `:1249`), which the device's claim and the viewer's rejoin run through
-  `resume_gate` (`:1181`). A refusal that is the person's names its cause on `ResumeGate::Deny` (`:1136`). A
+  (`crates/modules/remote/src/access.rs:95`), over the membership read. It decides a new request
+  (`resolve_session_authz`, `crates/modules/remote/src/controller.rs:799`; the owner at `:924`) and a resume
+  (`access_decision`, `:1192`; the owner at `:1245`), which the device's claim and the viewer's rejoin run through
+  `resume_gate` (`:1177`). A refusal that is the person's names its cause on `ResumeGate::Deny` (`:1132`). A
   membership read that fails admits no owner and decides nothing. A request is refused as one whose access could
   not be checked, as for the device's row below, never as a person without the right (`member_bits`, `:1368`, read
   at `:967`; the controller's roles likewise, `:1057`). A resume decides nothing (`ResumeGate::Unknown`, `:1136`),
   as for any read of the resume gate that fails.
 - **The device's row.** A session request is refused when its device's row is gone or cannot be read, and a read
-  that fails decides nothing (`device_read`, `crates/modules/remote/src/controller.rs:1351`, read at `:833`). A row
+  that fails decides nothing (`device_read`, `crates/modules/remote/src/controller.rs:1348`, read at `:833`). A row
   that is gone, removed or never there, gets the answer a device the hub does not hold gets: `agent_offline`, in
   that error's own words. A read that fails gets `internal` with the sentence "Your access to this device could not
-  be checked just now. Try again in a moment." (`GateRefusal`, `:1294`), and the server's line names what failed.
+  be checked just now. Try again in a moment." (`GateRefusal`, `:1291`), and the server's line names what failed.
 - **Owner consent.** A mode that asks the owner (`email`, `push`, and the email of `prompt_then_email`) asks them only
-  while they are a member of the device's org (`consent_route`, `access.rs:99`, read per request by
-  `consent_mode_for`, `:123`, from `controller.rs:958`). Otherwise the device's on-host prompt asks, as `prompt` does:
+  while they are a member of the device's org (`consent_route`, `access.rs:107`, read per request by
+  `consent_mode_for`, `:133`, from `controller.rs:956`). Otherwise the device's on-host prompt asks, as `prompt` does:
   every device row names an owner, so the prompt is the one other party to ask. Only a read that answers "not a
   member" does so. A read that fails decides nothing: the device's mode stands, with one WARN line, and the consumer
   and the link read the membership again. The consumer that sends the owner's request reads the membership when it
@@ -108,20 +108,20 @@ flowchart LR
 ```
 
 - **The hooks.** The remote module implements `org_member_removed` and `org_roles_changed`
-  (`AccessHooks`, `crates/modules/remote/src/access.rs:334`, the module's hooks at
-  `crates/modules/remote/src/lib.rs:412`). A removal decides the person's sessions on the org's devices at once
-  (`access.rs:363`); a roles change schedules a pass over every session on the org's devices (`access.rs:389`): one
+  (`AccessHooks`, `crates/modules/remote/src/access.rs:362`, the module's hooks at
+  `crates/modules/remote/src/lib.rs:418`). A removal decides the person's sessions on the org's devices at once
+  (`access.rs:397`); a roles change schedules a pass over every session on the org's devices (`access.rs:423`): one
   pass per org at a time on each pod, 750 ms after the change, so changes that land during the wait join it and
   those that land during the pass cost exactly one more (`PassQueue`, `crates/modules/remote/src/pass_queue.rs:35`).
   Neither returns an error: what a pod could not end is its re-check's.
-- **Every pod.** Each pod decides the sessions its own hub holds (`recheck_here`, `access.rs:180`), and asks every
-  other pod that holds a socket of one of the org's devices to do the same (`ask_other_pods`, `:254`; the answer,
-  `wire_recheck`, `:281`). A pod asked answers at once and queues its pass the same way, one per org, person and
+- **Every pod.** Each pod decides the sessions its own hub holds (`recheck_here`, `access.rs:186`), and asks every
+  other pod that holds a socket of one of the org's devices to do the same (`ask_other_pods`, `:258`; the answer,
+  `wire_recheck`, `:288`). A pod asked answers at once and queues its pass the same way, one per org, person and
   cause, and that pass decides its own sessions alone. The org's devices are read by id alone, with a projection
   (`AgentDao::live_ids_for_tenant`, `crates/services/src/dao/agent.rs:473`). A pod that does not answer is logged
   with `alert = rc_access_unreached`.
 - **The re-check.** Every `rc.access_recheck_secs` (D2: 60 s) each pod decides every session its hub holds again,
-  from the database (`spawn_recheck`, `access.rs:318`), so a session ends even when the message about a change never
+  from the database (`spawn_recheck`, `access.rs:333`), so a session ends even when the message about a change never
   reached its pod. A read that fails decides nothing; the session stands until the next pass.
 - **The end.** The hub lists the sessions a person controls as a member (`access_holders`,
   `crates/modules/fleet/src/hub/access.rs:46`: every session but an external one, FR-52, in any phase) and ends one
@@ -135,7 +135,7 @@ flowchart LR
   (`crates/modules/network/src/membership.rs:110`).
 - **The lines.** Every refusal and every end writes one INFO line, `rc access refused` or `rc access ended`, with
   `user`, `agent`, `session` when there is one, and `cause` = `member_removed` | `right_removed` | `recheck`
-  (`refused`, `crates/modules/remote/src/access.rs:150`; `ended`, `:167`).
+  (`refused`, `crates/modules/remote/src/access.rs:156`; `ended`, `:173`).
 
 ### Kill switches
 

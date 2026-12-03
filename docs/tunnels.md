@@ -1487,9 +1487,9 @@ half (`finish_entry`, `tunnel_resume.rs:1144`):
 |---|---|---|---|---|
 | nobody claims it by `resume_by`: the pod's timer, which reads the record and ends it at the number read | `timer` | told, `close_connection: true` | told, `false` | `on_timer` (`tunnel_resume.rs:1578`), armed at the detach |
 | a record no pod ended by `resume_by` (its pod went away): the sweep, every `rc.presence_sweep_secs`, on one pod a cycle | `sweep` | the same, from the sweeping pod | the same | `run_sweep` (`:1679`), spawned by `spawn` (`:1647`) only while the window is on |
-| a claim the server refuses at a check past the newest-connection gate: `resume_by` passed, a device removed, or a policy that no longer admits it ([the claim](#the-claim-p2b)) | `claim` | `true`: its refusal, or told when the client claimed | `false`: its refusal, or told when the exit claimed | `refuse_and_end` (`:2008`), from `answer_claims` (`:1733`) |
-| a device's hello that does not claim it, while that connection is the device's newest, for a record created before that registration | `registration` | `true` | `false` | `spawn_registration_read` (`:2480`), from `answer_claims` (`:1733`) |
-| one of its devices is removed, at once, connected or not (O7 a), while the window is on (`removal_reads`, `:2548`): at 0 a removal reads nothing | `removed` | `true` | `false` | `end_removed` (`:2572`), from `NetworkHooks::agent_removed` (`crates/modules/network/src/hooks.rs:47`), before the row delete and the kick. Like every end the server decides, the exit is asked to close and the end is audited once; the removed device's own client half, when attached to this pod, ends with its kick's teardown, which does both. What the removal does not finish here, past its `REMOVAL_BUDGET` (5 s, `tunnel_resume.rs:74`) or on another pod, ends at the kick's teardown or at `resume_by`, and is audited there too (#4706) |
+| a claim the server refuses at a check past the newest-connection gate: `resume_by` passed, a device removed, or a policy that no longer admits it ([the claim](#the-claim-p2b)) | `claim` | `true`: its refusal, or told when the client claimed | `false`: its refusal, or told when the exit claimed | `refuse_and_end` (`:2015`), from `answer_claims` (`:1733`) |
+| a device's hello that does not claim it, while that connection is the device's newest, for a record created before that registration | `registration` | `true` | `false` | `spawn_registration_read` (`:2487`), from `answer_claims` (`:1733`) |
+| one of its devices is removed, at once, connected or not (O7 a), while the window is on (`removal_reads`, `:2555`): at 0 a removal reads nothing | `removed` | `true` | `false` | `end_removed` (`:2579`), from `NetworkHooks::agent_removed` (`crates/modules/network/src/hooks.rs:47`), before the row delete and the kick. Like every end the server decides, the exit is asked to close and the end is audited once; the removed device's own client half, when attached to this pod, ends with its kick's teardown, which does both. What the removal does not finish here, past its `REMOVAL_BUDGET` (5 s, `tunnel_resume.rs:74`) or on another pod, ends at the kick's teardown or at `resume_by`, and is audited there too (#4706) |
 | a device's own terminate | `client` or `exit` | relayed as today | relayed as today; an exit's own end of a kept session whose client is away ends the session there, and with no client to tell, nothing is relayed (its close is audited there) | `asked_end` (`:1084`); the exit's from `on_exit_frame` (`:1050`), before the relay |
 
 Each end the server decides is fenced at the number the pod holds or read (`EndFence`,
@@ -1529,7 +1529,7 @@ passed (`decide_one`, `:1889`), and a fact that cannot be read counts as false:
 | every check passed | `rc:tunnel.resumed` | the commit, below |
 
 A claim refused with the record's end goes on in a task of its own: the end, the other half's tell, then the
-claimant's refusal (`refuse_and_end`, `:2008`). A claim that resumes does too (`commit_and_rebuild`, `:2070`). The
+claimant's refusal (`refuse_and_end`, `:2015`). A claim that resumes does too (`commit_and_rebuild`, `:2077`). The
 hello's deadline never cuts such a task short. The hello waits for them up to 2 s past it (`ANSWER_GRACE`, `:77`), and
 one still running then answers its own claim. Each answer waits for room in the socket's own queue until that time,
 with no guard held (`Claimant::answer`, `:1866`; `SocketQueue`, `crates/core/src/agent_socket.rs:94`;
@@ -1554,7 +1554,7 @@ A commit that matched nothing reads the record once more. Ended or gone, the cla
 past `resume_by`, it is refused with the record's end; otherwise, while this connection is still the device's newest,
 it commits once more at the number read, and if not, it is refused with nothing written.
 
-**The rebuild** (`rebuild`, `:2195`), under the entry's guard: the entry, made from the record when this pod holds
+**The rebuild** (`rebuild`, `:2202`), under the entry's guard: the entry, made from the record when this pod holds
 none (after a roll, the first claim on the survivor; `Kept::from_row`, `:137`); the claimed half's connection; the
 entry's number, which only goes up; a client half's reply path and by-origin index; an exit half indexed again, as at
 the open. A session whole on this pod loses its `resume_by`; one that waits keeps the earliest and arms its timer at
@@ -1568,7 +1568,7 @@ was away are released. Three cases go otherwise:
 |---|---|
 | the commit made the session whole here, and the entry has gone since: an end took it | the entry is not made again from the record (`claimed_entry`, `tunnel_resume.rs:2340`). The record ends at the committed number (`claim`); both halves are told, whatever the write says: an exit claimant's client through its reply path, a client claimant's exit asked to close its connection; then the claimant hears its refusal (`whole_claim_lost`, `:2361`). A client claimant's half is in no connection's map, so the close's audit is written there, when that end matched |
 | an exit half's connection is no longer open once the half is back in the device's set | the half is detached compare-and-set on that connection, as the connection's teardown detaches a half it holds (`exit_gone`, `:889`), and its id leaves the device's set; with no window, the session ends as that teardown ends it (`exit_claim_gone`, `:933`; `exit_conn_gone`, `:973`). Its held requests go through the forward path again |
-| a client half's connection has closed before the session reached its map | `adopt` reads the connection under its lock before the insert, so the session goes into no map that the connection's teardown reads, and what that teardown does for a session in its map is done here, its `PeerClose` audit included (`claimed_conn_gone`, `:2160`) |
+| a client half's connection has closed before the session reached its map | `adopt` reads the connection under its lock before the insert, so the session goes into no map that the connection's teardown reads, and what that teardown does for a session in its map is done here, its `PeerClose` audit included (`claimed_conn_gone`, `:2167`) |
 
 **Fencing.** Every write a pod decides carries the number it holds, and a write on a half the connection that held
 it, so a late write from an older connection or pod matches nothing. After a claim on another pod, the first pod's
@@ -2049,7 +2049,7 @@ sequenceDiagram
   opens on quic-v1. A roll costs a route a few seconds of reconnect, not 30 s and its
   best transport.
 - **It is remote control's answer to the same miss** (`agent_offline`,
-  `crates/modules/remote/src/controller.rs:1082`): a device whose hello the pod has not
+  `crates/modules/remote/src/controller.rs:1079`): a device whose hello the pod has not
   registered yet is not connected at that moment, and the retry finds it.
 - **The earlier answers keep their order.** Step 3d comes after the target's checks
   (steps 1 to 3a½), the opener's own row (3b) and a retired grant (3c), so a refusal
@@ -2379,7 +2379,7 @@ builds the same subject, so a claim is admitted by what admits a forward.
 | Test | What it locks |
 |---|---|
 | `tunnel_role_subject_tests::a_role_subject_forwards_for_a_member_who_holds_the_role_and_for_no_one_else` (`crates/tests/src/tunnel_role_subject_tests.rs:297`) | a holder of the role forwards; a member without it is refused `acl_denied` |
-| `access_ends_with_membership_tests::a_grant_naming_a_person_forwards_for_their_device_while_they_are_a_member` (`crates/tests/src/access_ends_with_membership_tests.rs:558`) | a device forwards through a grant naming its owner while the owner is a member; the owner removed, its next forward on the same session is refused `acl_denied`, while a grant to the device and one to all users forward |
+| `access_ends_with_membership_tests::a_grant_naming_a_person_forwards_for_their_device_while_they_are_a_member` (`crates/tests/src/access_ends_with_membership_tests.rs:933`) | a device forwards through a grant naming its owner while the owner is a member; the owner removed, its next forward on the same session is refused `acl_denied`, while a grant to the device and one to all users forward |
 | `tunnel::tests::only_a_live_policy_naming_the_owner_asks_for_the_owners_membership` (`crates/modules/network/src/tunnel.rs:4935`) | the owner's membership is read only while a live policy names the owner |
 | `…::the_role_is_read_on_every_forward_so_losing_it_or_the_org_stops_the_next_one` (`:342`) | on one open session: the role taken back refuses, given back allows, the person removed from the org refuses |
 | `…::a_device_forwards_on_its_owners_roles_until_its_owner_leaves_the_org` (`:398`) | a device forwards on its owner's role, and is refused once the owner left the org |
@@ -2912,8 +2912,8 @@ no route writes its `status` after that: only a write to the database sets
 60 s check. Whether the client is connected is derived on
 every read from its live tunnel socket, the way an agent's presence is derived from
 its hub registration (Phase A-1). ONE function does it,
-`derive_tunnel_client_presence` (`crates/modules/fleet/src/agent.rs:2946`), beside
-`derive_agent_presence` (`:2744`), and every list that shows a tunnel client calls
+`derive_tunnel_client_presence` (`crates/modules/fleet/src/agent.rs:2952`), beside
+`derive_agent_presence` (`:2750`), and every list that shows a tunnel client calls
 it: the unified device list and a device's own listing
 (`crates/api/src/routes/device.rs:226`, `crates/api/src/routes/agent_self.rs`), and
 `GET …/tunnel-client` with the PUT's answer
@@ -2934,8 +2934,8 @@ flowchart TD
 
 | What the read finds | `presence` | `is_online` |
 |---|---|---|
-| a socket of the client is live on this pod (`TunnelClientSockets`, `agent.rs:2784`) | `online` | `true` |
-| else, a fresh record of it from any pod (`tunnel_client_presence_batch`, `agent.rs:2912`) | `online` | `true` |
+| a socket of the client is live on this pod (`TunnelClientSockets`, `agent.rs:2790`) | `online` | `true` |
+| else, a fresh record of it from any pod (`tunnel_client_presence_batch`, `agent.rs:2918`) | `online` | `true` |
 | else, the directory answered | `offline` | `false` |
 | else (no Redis, an error, or the 200 ms budget spent), and `last_seen_at` is fresh | `stale` | `false` |
 | else | `offline` | `false` |
@@ -2949,7 +2949,7 @@ after a clean close, so read on its own it would show every client that just clo
 or just enrolled, as `stale`. A directory that answered knows the sockets; the trail
 stands in only for one that did not, and then it is never green: with Redis down, a
 pod reads a client connected to the other pod as `stale` (`tunnel_client_presence`,
-`agent.rs:2976`, and its table test).
+`agent.rs:2982`, and its table test).
 
 ### The record its sockets write
 
@@ -2968,12 +2968,12 @@ live client nor its trail.
 | pod shutdown | every token this pod holds is taken, so no refresh writes it back, then released | `NetworkState::shutdown` (`crates/modules/network/src/lib.rs:1035`) |
 
 - ⚠️ **The client's sockets on one pod share one token**, as an agent's hub slot holds
-  one (`TunnelClientSockets::sit`, `agent.rs:2802`). Two `roomler` processes on one
+  one (`TunnelClientSockets::sit`, `agent.rs:2808`). Two `roomler` processes on one
   machine hold two sockets, and the newer one often closes first (a short `roomler
   ssh` beside a long-lived forward). With a token per socket, that close would delete
   the record the other socket stands behind, and every other pod would read the client
   offline until the next refresh, up to 60 s. Shared, the first close releases nothing;
-  the last one releases the record (`leave`, `:2862`).
+  the last one releases the record (`leave`, `:2868`).
 - ⚠️ **The release waits for the check.** `refresh_if_mine` writes a missing key back:
   that is how a record lost to a Redis blip heals within one check. A refresh still in
   flight after the release would bring the record back for its whole TTL, so the
