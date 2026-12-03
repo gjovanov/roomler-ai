@@ -7574,9 +7574,10 @@ path wake key (FR-148 P4b-5a, D60) session=… delay_ms=300 bytes=40000 channel=
 
 **How P4b-5 reads D60.** A T3 sets `cwnd` to one MTU, `max_payload` + 28 bytes (1,228 at the stack's
 MTU), and `ssthresh` to the larger of half the window and four MTUs, 4,912
-(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:2620-2621`). Nothing else sets the
-window that low: a fast recovery leaves it at `ssthresh`, and the stack has no reset after an idle
-period. The window grows back in slow start only while data is pending (`:1458`). So a wake line with
+(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:2620-2621`). Nothing else leaves the
+window that low: a fast recovery leaves it at `ssthresh`, the stack has no reset after an idle
+period, and the open-time train's window handle writes one MTU only from a snapshot, or onto a window,
+that a T3 left (`crates/vendored/webrtc-sctp/src/association/windows.rs:159`, `:191`; FR-148 O26). The window grows back in slow start only while data is pending (`association_internal.rs:1458`). So a wake line with
 `t3_in_stretch` of 1 or more and `cwnd` at `max_payload` + 28 is D60's case: a T3 found the stretch's
 tail loss, and the frames after it start from one packet. The `path wake key` line reads the window
 again where D60 asks, at the first key frame after the stretch, and `t3_since_wake` says whether another
