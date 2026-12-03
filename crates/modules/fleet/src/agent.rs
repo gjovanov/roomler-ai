@@ -2116,14 +2116,19 @@ pub async fn update_agent(
         .await?;
     }
 
-    // FR-163 — an owner or allow-list write changes who the device admits:
-    // `org_roles_changed` once the writes below are done.
-    let mut admits_changed = false;
+    // FR-163 — an owner or allow-list write changes who the device admits, so
+    // `org_roles_changed` fires right after the write is tried, whatever the
+    // request answers after it: a later field's error, or the write's own,
+    // since a write that answers an error may still have landed. A pass that
+    // finds nothing changed ends nothing.
     if let Some(owner) = body.owner_user_id {
         let owner_id = ObjectId::parse_str(&owner)
             .map_err(|_| ApiError::BadRequest("Invalid owner_user_id".to_string()))?;
-        state.agents.update_owner(tid, aid, owner_id).await?;
-        admits_changed |= owner_id != current.owner_user_id;
+        let written = state.agents.update_owner(tid, aid, owner_id).await;
+        if owner_id != current.owner_user_id {
+            state.hooks.org_roles_changed(tid).await;
+        }
+        written?;
     }
     // Rename outcome for the response: was there a live overlay node, and
     // what label does it carry now? Additive next to `updated` — nothing
@@ -2166,17 +2171,18 @@ pub async fn update_agent(
         state.agents.set_tags(tid, aid, &normalized).await?;
     }
     if let Some(policy) = body.access_policy {
-        state.agents.update_access_policy(tid, aid, &policy).await?;
+        let written = state.agents.update_access_policy(tid, aid, &policy).await;
         let was = &current.access_policy;
-        admits_changed |= policy.allowed_user_ids != was.allowed_user_ids
-            || policy.allowed_role_ids != was.allowed_role_ids;
+        if policy.allowed_user_ids != was.allowed_user_ids
+            || policy.allowed_role_ids != was.allowed_role_ids
+        {
+            state.hooks.org_roles_changed(tid).await;
+        }
+        written?;
     }
     if let Some(routes) = body.routes {
         let normalized = normalize_routes(routes)?;
         state.agents.update_routes(tid, aid, &normalized).await?;
-    }
-    if admits_changed {
-        state.hooks.org_roles_changed(tid).await;
     }
 
     // Hand back the refreshed row so the UI can patch without a refetch —

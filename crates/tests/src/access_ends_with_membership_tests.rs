@@ -92,6 +92,17 @@ async fn end_membership_row(app: &TestApp, seeded: &SeededTenant, user: &SeededU
 
 /// The owner writes `body` to the device's row, as the device dialog does.
 async fn put_device(app: &TestApp, seeded: &SeededTenant, agent_id: ObjectId, body: Value) {
+    put_device_answered(app, seeded, agent_id, body, 200).await;
+}
+
+/// The owner writes `body` to the device's row and is answered `want`.
+async fn put_device_answered(
+    app: &TestApp,
+    seeded: &SeededTenant,
+    agent_id: ObjectId,
+    body: Value,
+    want: u16,
+) {
     let (status, answer) = call(
         app,
         "PUT",
@@ -104,7 +115,7 @@ async fn put_device(app: &TestApp, seeded: &SeededTenant, agent_id: ObjectId, bo
         Some(body.clone()),
     )
     .await;
-    assert_eq!(status, 200, "the device takes {body}: {answer}");
+    assert_eq!(status, want, "the device answers {body}: {answer}");
 }
 
 /// The owner hands the device to `owner`.
@@ -285,7 +296,8 @@ async fn a_removal_through_another_pod_ends_the_session_where_it_is_held() {
 /// the member; the role's permissions edited to leave it out; the device's
 /// allow-list set to name only someone else; the device handed to someone else
 /// while its owner, with no right to control others' devices, holds a session
-/// on it. An edit that keeps the right leaves the session as it is.
+/// on it, and the same hand-over in an edit that is refused for a field after
+/// the owner. An edit that keeps the right leaves the session as it is.
 #[tokio::test]
 async fn a_change_of_rights_ends_the_session_it_does_not_admit() {
     let app = uncapped().await;
@@ -340,6 +352,40 @@ async fn a_change_of_rights_ends_the_session_it_does_not_admit() {
     let (mut ctl, sid, _) = live_session(&app, &member.access_token, agent_id, &mut agent).await;
     hand_device(&app, &seeded, agent_id, &seeded.admin.id).await;
     ended_for_access(&app, sid, &mut agent, &mut ctl, "the device handed over").await;
+
+    // The same hand-over in an edit refused for a field after the owner, a
+    // tag one character too long: the owner is written, and the session ends.
+    hand_device(&app, &seeded, agent_id, &member.id).await;
+    let (mut ctl, sid, _) = live_session(&app, &member.access_token, agent_id, &mut agent).await;
+    let too_long = "t".repeat(41);
+    put_device_answered(
+        &app,
+        &seeded,
+        agent_id,
+        json!({ "owner_user_id": seeded.admin.id, "tags": [too_long] }),
+        400,
+    )
+    .await;
+    let device = app
+        .db
+        .collection::<Document>("agents")
+        .find_one(doc! { "_id": agent_id })
+        .await
+        .unwrap()
+        .expect("the device's row");
+    assert_eq!(
+        device.get_object_id("owner_user_id").ok(),
+        Some(oid(&seeded.admin.id)),
+        "the refused edit wrote the owner before the field it refused"
+    );
+    ended_for_access(
+        &app,
+        sid,
+        &mut agent,
+        &mut ctl,
+        "the device handed over in a refused edit",
+    )
+    .await;
 }
 
 /// A pod that never hears about a change ends the session at its own re-check.

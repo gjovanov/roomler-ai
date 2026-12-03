@@ -127,8 +127,9 @@ flowchart LR
   `admin_terminated` and the limit `access_ended` (`:30`), which the audit's `session_ended` carries too, and the
   end written fenced at the number the hub holds.
 - **The triggers.** `org_roles_changed` fires at every write of who holds which role, at a change of a role's
-  permissions (`crates/api/src/routes/role.rs:229`), and at a change of a device's allow-list or owner
-  (`crates/modules/fleet/src/agent.rs:2179`). A removal also re-fans the org's overlay
+  permissions (`crates/api/src/routes/role.rs:229`), and at a change of a device's owner or allow-list
+  (`crates/modules/fleet/src/agent.rs:2129`, `:2179`): right after that write is tried, whatever the edit answers
+  after it, a later field's refusal or the write's own error included. A removal also re-fans the org's overlay
   (`crates/modules/network/src/membership.rs:110`).
 - **The lines.** Every refusal and every end writes one INFO line, `rc access refused` or `rc access ended`, with
   `user`, `agent`, `session` when there is one, and `cause` = `member_removed` | `right_removed` | `recheck`
@@ -156,7 +157,7 @@ variable and no file sets it.
 |---|---|
 | `a_removed_members_live_session_ends_at_once` | a removed member's session ends within 10 s, both ends told; another person's session is left as it is |
 | `a_removal_through_another_pod_ends_the_session_where_it_is_held` | the same, with the removal made through a second pod sharing Redis |
-| `a_change_of_rights_ends_the_session_it_does_not_admit` | the role taken, the role's mask edited, the device's allow-list edited, the device handed to someone else; an edit that keeps the right ends nothing |
+| `a_change_of_rights_ends_the_session_it_does_not_admit` | the role taken, the role's mask edited, the device's allow-list edited, the device handed to someone else, also in an edit refused for a field after the owner; an edit that keeps the right ends nothing |
 | `a_pod_that_drops_the_message_ends_the_session_at_its_recheck` | a pod that drops the change message ends the session at its re-check |
 | `an_owner_who_is_not_a_member_is_refused_as_a_non_member_is` | the owner's session ends at the removal, and the next request is refused as a non-member's is |
 | `consent_that_asks_the_owner_asks_them_only_while_they_are_a_member` | email consent asks the owner while a member, and the device's prompt otherwise |
