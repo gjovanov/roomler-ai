@@ -71,6 +71,13 @@ pub mod dxgi_dup;
 // MSI. See the module header for the WINHOST-B motivation.
 #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
 pub mod dxgi_direct;
+// FR-135 R17 — the D3D12 copies (D3D12 resolved from System32 at run time) and
+// the `gpu-cross` child that proves them on one duplicated frame, beside the
+// DXGI-direct arm they serve, under the same gate.
+#[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+pub(crate) mod d3d12;
+#[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+pub(crate) mod gpu_cross;
 // rc.105 Phase 0 — DXGI adapter/output enumeration for the hybrid-GPU
 // capture diagnostics. Uses the `windows` crate, gated on `mf-encoder`
 // (present in the production `full-hw` build).

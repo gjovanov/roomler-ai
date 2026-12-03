@@ -991,7 +991,7 @@ content nor existence), `mint_refused_for_secondary_org`, `mint_requires_relay_s
 ⚠️ **The data-plane round trip does NOT go here.** The first draft proposed
 `three_node_relay_roundtrip` in this crate with "A and B forced off direct". That is not
 implementable: `crates/tests/Cargo.toml:44` depends on `roomlerd` with **default
-features** (plus `external-access`, FR-52's crypto crates, `agents/roomlerd/Cargo.toml:869`),
+features** (plus `external-access`, FR-52's crypto crates, `agents/roomlerd/Cargo.toml:875`),
 and `overlay-l3`/`overlay-netstack` are opt-in — **the overlay data plane,
 WireGuard, carriers and `CarrierPlane` are not compiled into the test binary at all**
 (`grep -l 'tunnel_core|overlay::' crates/tests/src/` returns nothing). `connect_agent`

@@ -137,6 +137,13 @@ pub struct Plan {
     /// `path:why` (`legacy`, `not_built`, `requires:<path>`). Absent when none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<String>,
+    /// FR-135 R17 — the `gpu-cross` proof's state in this session: before a child,
+    /// `waiting:<step>:<why>` (`desktop`, `pair` or `child`); then `running`, `proven`,
+    /// `refused:<form>:<why>`, `could_not_try:<step>:<why>` (`pair` with no child),
+    /// `killed` or `stopped`; or `cached:<...>`, a verdict read instead. Absent when
+    /// the session asked for no proof (`encode::gpu_cross::trigger`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_cross: Option<String>,
 }
 
 /// What a backend's error text may put on a page: one line, bounded.
@@ -172,6 +179,7 @@ impl Plan {
             stopped: None,
             legacy: Vec::new(),
             refused: Vec::new(),
+            gpu_cross: None,
         }
     }
 
@@ -441,6 +449,22 @@ pub(crate) fn input_form(session_id: ObjectId, gpu: bool, reason: &'static str) 
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 pub(crate) fn fps_answer(session_id: ObjectId, granted: u32, refused: Option<(u32, &'static str)>) {
     with(session_id, |p, at| p.fps_answer(granted, refused, at));
+}
+
+/// FR-135 R17 — the `gpu-cross` proof's state, from the trigger's thread.
+/// Bounded as an error's text is, since a refusal quotes a driver.
+#[cfg_attr(
+    not(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn gpu_cross(session_id: ObjectId, state: &str) {
+    let state = bounded(state);
+    with(session_id, |p, _| p.gpu_cross = Some(state));
 }
 
 /// Nothing opened, and the pump is exiting.
@@ -830,7 +854,31 @@ mod tests {
         let id = ObjectId::new();
         fps_answer(id, 60, None);
         no_encoder(id, "x", &[]);
+        gpu_cross(id, "running");
         assert!(registry().get(&id).is_none());
+    }
+
+    /// FR-135 R17: the `gpu-cross` state is one more field, absent until the
+    /// trigger writes it, bounded, and a change only when it changes.
+    #[test]
+    fn the_gpu_cross_state_is_a_field_of_its_own() {
+        let s = SessionPlan {
+            started: Instant::now(),
+            plan: Mutex::new(plan()),
+            changed: tokio::sync::Notify::new(),
+        };
+        assert!(!s.snapshot().1.unwrap().contains("gpu_cross"));
+        s.update(|p, _| p.gpu_cross = Some("running".into()));
+        let (epoch, payload) = s.snapshot();
+        assert_eq!(epoch, 2);
+        let v: serde_json::Value = serde_json::from_str(&payload.unwrap()).unwrap();
+        assert_eq!(v["gpu_cross"], "running");
+        s.update(|p, _| p.gpu_cross = Some("running".into()));
+        assert_eq!(s.snapshot().0, 2, "the same state again is no change");
+        s.update(|p, _| p.gpu_cross = Some(bounded(&"x".repeat(500))));
+        let (_, payload) = s.snapshot();
+        let v: serde_json::Value = serde_json::from_str(&payload.unwrap()).unwrap();
+        assert_eq!(v["gpu_cross"].as_str().unwrap().len(), MAX_WHY);
     }
 
     /// The trail: what failed on this thread during the open, and only that.

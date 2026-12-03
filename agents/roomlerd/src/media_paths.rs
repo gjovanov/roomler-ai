@@ -25,7 +25,7 @@
 //! entry whose requirement is on the old path is refused. The session's
 //! `rc:media-plan` names both, so a reader sees what the keys did.
 //!
-//! ⚠️ The vocabulary is the spec's, all twelve names, though only the paths
+//! ⚠️ The vocabulary is the spec's, all fourteen names, though only the paths
 //! [`MediaPath::built`] says exist have new code to choose. A name stays on the
 //! list until its phase's delete gate retires the old code (§7.1), and is never
 //! reused.
@@ -59,6 +59,12 @@ pub enum MediaPath {
     RecordingDoor,
     /// R12 — the high-refresh ladder and gate.
     HighRefresh,
+    /// R17 — the frame carried across adapters to NVENC's (PR 3). In this
+    /// build its new code is the `gpu-cross` proof run alone.
+    CrossAdapter,
+    /// R17 — the COPY queue's readback of a SYSTEM-context DXGI frame (PR 2).
+    /// In this build its new code is the `gpu-cross` proof run alone.
+    CopyReadback,
 }
 
 use MediaPath::*;
@@ -67,7 +73,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 12] = [
+    pub const ALL: [MediaPath; 14] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -80,6 +86,8 @@ impl MediaPath {
         RtpSink,
         RecordingDoor,
         HighRefresh,
+        CrossAdapter,
+        CopyReadback,
     ];
 
     /// The entry the two keys take, and the name `rc:media-plan` reports.
@@ -97,6 +105,8 @@ impl MediaPath {
             RtpSink => "rtp_sink",
             RecordingDoor => "recording_door",
             HighRefresh => "high_refresh",
+            CrossAdapter => "cross_adapter",
+            CopyReadback => "copy_readback",
         }
     }
 
@@ -157,8 +167,17 @@ impl Rules {
     /// first of §7.1's three steps for a change to what an agent does. A device
     /// turns it on with `rc_media_canary=capture_wait`, and its flip is a
     /// release of its own (#3275).
+    ///
+    /// R17's two names are built and off by default (D19 = C). In this build
+    /// the only new code either one turns on is the `gpu-cross` proof run at a
+    /// consented session's start (`encode::gpu_cross::trigger`); the readback
+    /// (PR 2) and the route (PR 3) come later under the same names.
     pub const THIS_BUILD: Rules = Rules {
-        built: Stats.bit() | MediaPlan.bit() | CaptureWait.bit(),
+        built: Stats.bit()
+            | MediaPlan.bit()
+            | CaptureWait.bit()
+            | CrossAdapter.bit()
+            | CopyReadback.bit(),
         new_by_default: Stats.bit() | MediaPlan.bit(),
     };
 }
@@ -420,7 +439,7 @@ mod tests {
         }
     }
 
-    const EVERY: u16 = (1 << 12) - 1;
+    const EVERY: u16 = (1 << 14) - 1;
 
     fn subset(mask: u16) -> Vec<MediaPath> {
         MediaPath::ALL
@@ -429,7 +448,7 @@ mod tests {
             .collect()
     }
 
-    /// The vocabulary is twelve whole names, each one way round, and none is a
+    /// The vocabulary is fourteen whole names, each one way round, and none is a
     /// prefix of another: the match is equality, so a prefix would still not
     /// match, but a reader of a list must not have to know that.
     #[test]
@@ -481,8 +500,15 @@ mod tests {
             SctpRto,
             CellTable,
             RecordingDoor,
+            CrossAdapter,
+            CopyReadback,
         ] {
             assert!(need(p).is_empty(), "{p}");
+        }
+        // R17's two names stand on nothing, and nothing stands on them, so
+        // neither forces another path (FR-135 §6.3, "Switches").
+        for p in [CrossAdapter, CopyReadback] {
+            assert!(p.needed_by().is_empty(), "{p}");
         }
     }
 
@@ -577,6 +603,27 @@ mod tests {
         }
     }
 
+    /// FR-135 R17 (D19 = C): `cross_adapter` and `copy_readback` are built and
+    /// off by default. A device's canary turns either on, and a pushed legacy
+    /// entry sends it back and wins, each name alone.
+    #[test]
+    fn the_r17_names_are_built_and_off_until_a_device_s_canary_asks() {
+        for p in [CrossAdapter, CopyReadback] {
+            assert!(p.built(), "{p}");
+            assert!(!MediaPaths::default().is_new(p), "{p} is off by default");
+            let s = resolve(&Entries::default(), &entries(&[p]));
+            assert!(s.is_new(p), "{p}");
+            assert_eq!(s.canary, vec![p]);
+            let s = resolve(&entries(&[p]), &entries(&[p]));
+            assert!(!s.is_new(p), "{p}: legacy wins");
+            assert_eq!(s.refused_wire(), vec![format!("{p}:legacy")]);
+        }
+        let s = resolve(&Entries::default(), &parse(Some("cross_adapter")));
+        assert!(!s.is_new(CopyReadback), "one name turns on one path");
+        assert_eq!(parse(Some("cross_adapters")).paths, vec![]);
+        assert_eq!(parse(Some("copy_read")).paths, vec![]);
+    }
+
     /// On a build where a path has new code but a path under it is still old
     /// by default, its canary entry is refused for that requirement, and a
     /// default stands on its requirements: neither branch can fire in this
@@ -648,9 +695,9 @@ mod tests {
     /// §7.1: "A unit test walks every combination." Under this build's rules and
     /// under three builds that do not exist yet (every path built and none on,
     /// every path built and on, and one where a path flips before the paths it
-    /// stands on): every legacy subset of the twelve, against no canary, each
-    /// single canary entry, and every canary subset against no legacy. About
-    /// 230,000 sessions, each held to the rules.
+    /// stands on): every legacy subset of the fourteen, against no canary, each
+    /// single canary entry, and every canary subset against no legacy. About a
+    /// million sessions, each held to the rules.
     #[test]
     fn every_combination_keeps_the_rules() {
         let builds = [
@@ -715,7 +762,7 @@ mod tests {
                 }
             }
         };
-        for mask in 0u16..(1 << 12) {
+        for mask in 0u16..(1 << 14) {
             let legacy = subset(mask);
             check(&legacy, &[]);
             for c in MediaPath::ALL {
