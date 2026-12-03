@@ -2446,7 +2446,7 @@ function render(r) {
     "- The open-time train: the `path train (FR-148 P0, 4b)` line, one a session once the train's task has ended, a follower's at each join. " +
       'Its fields keep their names and the values it wrote; `none` is no value, never 0. ' +
       `D42's ${D42.factor} turns the edges into the rate on the wire on TURN over UDP alone, where a ${group(D42.messageLen)}-byte payload rides a ${group(D42.wireLen)}-byte packet; no factor is stated for any other carrier. ` +
-      `The yield's bar is ${YIELD_AFTER_MS} ms plus \`min_rtt_ms\`, read at the steps: \`past\` and \`within\` are certain under each field's rounding to whole milliseconds, a step's gap allowed, and the 2 ms between cannot tell.`,
+      `The yield's bar is ${YIELD_AFTER_MS} ms plus \`min_rtt_ms\`, read at the steps, a step's gap allowed, under each field's rounding to whole milliseconds, and the 2 ms between cannot tell. \`min_rtt_ms\` is the least at the stop, which only falls, so this bar is never above the one the rule held: \`within\` is certain, and \`past\` is past this bar only. The least can have stood higher while control waited, or the wait began before the first SACK (O29); the line holds no earlier least.`,
   );
   return L.join('\n');
 }
