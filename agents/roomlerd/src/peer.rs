@@ -3853,6 +3853,8 @@ async fn run_ffmpeg_dc_session(
     // P7 — chroma-discriminated hard-profile label (HEVC only; every other
     // codec ignores the flag).
     let profile_label: &'static str = codec.pipeline_label(chroma444);
+    // FR-148 P0 step 4b-7 — how the session reaches its next join or pump.
+    let mut entry = crate::media_probe::EntryKind::Open;
     loop {
         let sink = crate::media_share::FollowerSink {
             session_id,
@@ -3872,9 +3874,17 @@ async fn run_ffmpeg_dc_session(
             sink,
             ffmpeg_target_fps(false),
         ) {
+            // FR-148 P0 step 4b-7 — a follower runs no train.
+            crate::media_probe::skip(
+                session_id,
+                crate::media_delivery::Pump::FfmpegDc,
+                entry,
+                crate::media_probe::Why::Follower,
+            );
             match guard.detached().await {
                 crate::media_share::DetachReason::PipelineClosed => {
                     info!(%session_id, codec = codec.label(), "P5: shared pipeline closed — re-dispatching");
+                    entry = crate::media_probe::EntryKind::Redispatch;
                     continue;
                 }
                 crate::media_share::DetachReason::Spilled => {
@@ -3938,6 +3948,14 @@ async fn run_vp9_444_dc_session(
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
 ) {
+    // FR-148 P0 step 4b-7 — a VP9 4:4:4 session runs no train, whichever
+    // join or pump it enters (D36): its one line, at its open.
+    crate::media_probe::skip(
+        session_id,
+        crate::media_delivery::Pump::Vp9444Dc,
+        crate::media_probe::EntryKind::Open,
+        crate::media_probe::Why::Vp9444,
+    );
     loop {
         let sink = crate::media_share::FollowerSink {
             session_id,
@@ -4108,7 +4126,7 @@ async fn media_pump_vp9_444_dc(
     let mut capturer = capture::open_async(
         target_fps,
         downscale,
-        pace_capture,
+        capture::pace::dc_open(pace_capture, &media_paths, session_id),
         media_waiting_hook(session_id, control_dc.clone()),
     )
     .await;
@@ -4775,7 +4793,7 @@ async fn media_pump_vp9_444_dc(
                 capturer = capture::open_async(
                     target_fps,
                     downscale,
-                    pace_capture,
+                    capture::pace::dc_open(pace_capture, &media_paths, session_id),
                     shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
                 )
                 .await;
@@ -6951,7 +6969,7 @@ async fn media_pump_ffmpeg_dc(
     let mut capturer = capture::open_async(
         target_fps,
         downscale,
-        pace_capture,
+        capture::pace::dc_open(pace_capture, &media_paths, session_id),
         shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
     )
     .await;
@@ -6979,7 +6997,7 @@ async fn media_pump_ffmpeg_dc(
     if capture::stage::dc_capture_stage(&media_paths, pace_capture)
         && capturer.unavailable().is_none()
     {
-        let (opens, cdc) = (pipeline.opens(), control_dc.clone());
+        let (opens, cdc, paths) = (pipeline.opens(), control_dc.clone(), media_paths.clone());
         (capturer, stage) = capture::stage::start(
             capturer,
             target_fps,
@@ -6988,12 +7006,12 @@ async fn media_pump_ffmpeg_dc(
                 Box::pin(capture::open_async(
                     fps,
                     downscale,
-                    pace_capture,
+                    capture::pace::dc_open(pace_capture, &paths, session_id),
                     shared_media_waiting_hook(session_id, cdc.clone(), &opens),
                 ))
             }),
             Box::new(move |from, to, why| {
-                crate::media_plan::capture_step(session_id, from, to, why)
+                crate::media_plan::capture_rung(session_id, from, to, why)
             }),
         );
     }
@@ -7980,7 +7998,7 @@ async fn media_pump_ffmpeg_dc(
                                 capturer = capture::open_async(
                                     target_fps,
                                     downscale,
-                                    pace_capture,
+                                    capture::pace::dc_open(pace_capture, &media_paths, session_id),
                                     shared_media_waiting_hook(
                                         session_id,
                                         control_dc.clone(),
@@ -8767,7 +8785,7 @@ async fn media_pump_ffmpeg_dc(
                 capturer = capture::open_async(
                     target_fps,
                     downscale,
-                    pace_capture,
+                    capture::pace::dc_open(pace_capture, &media_paths, session_id),
                     shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
                 )
                 .await;

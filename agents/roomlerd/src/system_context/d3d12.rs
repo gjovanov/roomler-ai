@@ -24,9 +24,11 @@
 //!                                                                              \-> encoder COPY queue: buffer -> landing texture --landed fence--> CPU: the frame goes out
 //! ```
 //!
-//! R17's first PR builds these pieces, and only the `gpu-cross` probe child
-//! ([`super::gpu_cross`]) runs them, to prove them on one real frame. No
-//! session's frame goes through here.
+//! R17's first PR built these pieces, and the `gpu-cross` probe child
+//! ([`super::gpu_cross`]) runs them, to prove them on one real frame. PR 2's
+//! `copy_readback` ([`super::copy_readback`]) reads a session's frames through
+//! the COPY queue's readback where that proof passed. The cross-adapter pieces
+//! still run in the child alone.
 //!
 //! ## D3D12 is resolved at run time
 //!
@@ -162,6 +164,9 @@ impl Step {
 pub(crate) struct Refusal {
     pub(crate) step: Step,
     pub(crate) detail: String,
+    /// The copy had gone to its queue (`ExecuteCommandLists`) before this was
+    /// refused, so it may still run ([`Refusal::after_submit`]).
+    pub(crate) submitted: bool,
 }
 
 impl Refusal {
@@ -169,14 +174,24 @@ impl Refusal {
         Self {
             step,
             detail: detail.to_string(),
+            submitted: false,
         }
     }
 
-    /// Whether a copy may still run after this refusal: a fence refused (its
-    /// signal or wait, or a removed device) or late. What the copy reads and
-    /// writes must then outlive it.
+    /// This refusal came after the copy was submitted: `done`'s signal, or a
+    /// wait for it that was refused or ran out.
+    pub(crate) fn after_submit(self) -> Self {
+        Self {
+            submitted: true,
+            ..self
+        }
+    }
+
+    /// Whether a copy may still run after this refusal: it came once the copy was
+    /// submitted (a `fence` at `done`'s signal or its wait, or `fence_late`). What
+    /// the copy reads and writes must then outlive it.
     pub(crate) fn in_flight(&self) -> bool {
-        matches!(self.step, Step::Fence | Step::FenceLate)
+        self.submitted
     }
 }
 
@@ -341,7 +356,9 @@ impl CopyQueue {
             }
             let list: ID3D12CommandList = self.list.cast().map_err(refuse)?;
             self.queue.ExecuteCommandLists(&[Some(list)]);
-            self.queue.Signal(done.0, done.1).map_err(fence_refused)?;
+            self.queue
+                .Signal(done.0, done.1)
+                .map_err(|e| fence_refused(e).after_submit())?;
         }
         Ok(())
     }
@@ -384,7 +401,8 @@ impl Fence {
     /// Wait, spending no CPU, until the fence reaches `value`, for at most
     /// `within`. [`Step::FenceLate`] when it does not. [`Step::Fence`] when the
     /// device is gone: D3D12 then reads every fence as `u64::MAX`, which no value
-    /// here ever comes near.
+    /// here ever comes near. A queue was told to signal `value` after its copy,
+    /// so every refusal here comes after a submission ([`Refusal::in_flight`]).
     pub(crate) fn wait(&self, value: u64, within: Duration) -> Result<(), Refusal> {
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
         let deadline = Instant::now() + within;
@@ -392,7 +410,7 @@ impl Fence {
             // SAFETY: a read of a live fence.
             let seen = unsafe { self.fence.GetCompletedValue() };
             if seen == u64::MAX {
-                return Err(Refusal::new(Step::Fence, "the device was removed"));
+                return Err(Refusal::new(Step::Fence, "the device was removed").after_submit());
             }
             if seen >= value {
                 return Ok(());
@@ -405,7 +423,8 @@ impl Fence {
                         "at {seen}, waiting for {value}, after {} ms",
                         within.as_millis()
                     ),
-                ));
+                )
+                .after_submit());
             }
             // SAFETY: the event is this value's own, alive until its Drop.
             // An auto-reset event can carry a signal from an earlier wait that
@@ -414,7 +433,7 @@ impl Fence {
             unsafe {
                 self.fence
                     .SetEventOnCompletion(value, HANDLE(self.event))
-                    .map_err(|e| Refusal::new(Step::Fence, e))?;
+                    .map_err(|e| Refusal::new(Step::Fence, e).after_submit())?;
                 let ms = u32::try_from(left.as_millis().max(1)).unwrap_or(u32::MAX - 1);
                 WaitForSingleObject(self.event, ms);
             }
@@ -605,6 +624,24 @@ impl Readback {
     pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: the mapping covers `total` bytes and lives as long as `self`.
         unsafe { std::slice::from_raw_parts(self.mapped, self.layout.total as usize) }
+    }
+
+    /// The rows of a `width × height` BGRA texture, packed at `width × 4` bytes
+    /// each, into `out`: the copy out of the buffer, once the copy's fence was
+    /// seen. `out` holds the frame's rows exactly; a buffer laid out for
+    /// another size copies only what both hold.
+    pub(crate) fn copy_rows(&self, width: u32, height: u32, out: &mut [u8]) {
+        let (pitch, row) = (self.layout.pitch(), width as usize * 4);
+        if row == 0 {
+            return;
+        }
+        let bytes = self.bytes();
+        for (y, to) in out.chunks_exact_mut(row).take(height as usize).enumerate() {
+            let Some(from) = bytes.get(y * pitch..y * pitch + row) else {
+                return;
+            };
+            to.copy_from_slice(from);
+        }
     }
 }
 
@@ -937,6 +974,24 @@ mod tests {
     fn a_refusal_names_its_step_first() {
         let r = Refusal::new(Step::FenceLate, "at 0, waiting for 1");
         assert_eq!(r.to_string(), "fence_late: at 0, waiting for 1");
+    }
+
+    /// PR 1's review, nit 1, red first: a fence refused before its copy was
+    /// submitted (the queue's wait on the D3D11 context's signal) leaves no
+    /// copy running; one refused after it (`done`'s signal, a wait for it that
+    /// was refused or late) may. Before, every `fence` read as in flight.
+    #[test]
+    fn a_fence_refused_before_its_copy_was_submitted_is_not_in_flight() {
+        let before = Refusal::new(Step::Fence, "0x887A0005 (Wait)");
+        assert!(!before.in_flight());
+        assert!(before.clone().after_submit().in_flight());
+        let late = Refusal::new(Step::FenceLate, "at 0, waiting for 1, after 100 ms");
+        assert!(late.after_submit().in_flight());
+        assert_eq!(
+            before.clone().after_submit().to_string(),
+            before.to_string(),
+            "the bit changes no word of the refusal"
+        );
     }
 
     #[test]

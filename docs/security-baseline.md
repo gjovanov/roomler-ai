@@ -692,7 +692,7 @@ At the machine-global location, an elevated save (Setup, `roomlerd enroll
 the config file it judged, read through the same open file. It opens the file
 once, never through a link: the as-found rule and the check read the file's
 owner and DACL through that handle, and the bytes it folds come through it too
-(`crates/agent-core/src/config.rs:4008`; `open_config` and `may_fold`,
+(`crates/agent-core/src/config.rs:4022`; `open_config` and `may_fold`,
 `crates/agent-core/src/machine_tree.rs:1563`, `:1614`). A file it could not
 judge as the machine's, a link, a folder, or a path in a folder below the
 machine folder is never folded into, whatever `ROOMLERD_MACHINE_TREE_CHECK`
@@ -721,7 +721,7 @@ owner and DACL, nothing is closed and nothing is kept aside.
 
 At the same location, `roomlerd re-enroll` and `roomlerd org` load only the
 config file they judged as the machine's, read through the same open file
-(`crates/agent-core/src/config.rs:5220`; `may_load`,
+(`crates/agent-core/src/config.rs:5234`; `may_load`,
 `crates/agent-core/src/machine_tree.rs:1692`). The as-found rule reads the
 file's owner and DACL through that handle, with no repair, and the bytes they
 load come through it too. A config that was not the machine's as found is
@@ -733,7 +733,7 @@ start would restore it from (#4176).
 
 On the same host, the desktop companion of a machine-wide service uses the
 machine config (`active_config_in`, `agents/roomler-desktop/src/commands.rs:461`;
-`read_machine_config`, `crates/agent-core/src/config.rs:5152`) only when it
+`read_machine_config`, `crates/agent-core/src/config.rs:5166`) only when it
 judged that file the machine's as found, by the same rule, read through the same
 open file, with the check always on, whatever `ROOMLERD_MACHINE_TREE_CHECK` reads
 (that switch is the service's). Choosing and reading the machine config repairs
@@ -928,8 +928,8 @@ as it is only after a check of its own shape:
 | Logged as it is | The check it passed |
 |---|---|
 | an upload's id (`files:end`, `files:cancel`, `files:resume`, a chunk) | `transfer_id` (above) |
-| `rc:layout.set`'s layout token | at most 16 hex digits (`agents/roomlerd/src/peer.rs:11803`) |
-| `rc:decode-error`'s codec and message | control characters dropped, cut short (`viewer_decode_error`, `agents/roomlerd/src/peer.rs:11103`) |
+| `rc:layout.set`'s layout token | at most 16 hex digits (`agents/roomlerd/src/peer.rs:11821`) |
+| `rc:decode-error`'s codec and message | control characters dropped, cut short (`viewer_decode_error`, `agents/roomlerd/src/peer.rs:11121`) |
 
 The daemon's own ids (`anative-N`, `ahtml-N`, `aimg-N`, `ev-N`) and an error the
 host returns (its clipboard's, a socket's) hold nothing a viewer sent, and are
@@ -1509,9 +1509,9 @@ person at the device cannot turn the record off.
 The value in the daemon's line is never a secret, because no secret is on the config surface:
 `agent_token`, `ssh_host_key`, `overlay_wg_secret_key`, each `[[orgs]]` entry's own, and FR-52's
 password record have no row there, and `apply` refuses them like any unknown key
-(`crates/agent-core/src/config_surface.rs:2949`). Two tests lock it:
-`secrets_and_identity_are_not_exposed` (`:5123`) and
-`no_external_credential_key_is_editable_through_the_config_surface` (`:5945`).
+(`crates/agent-core/src/config_surface.rs:2960`). Two tests lock it:
+`secrets_and_identity_are_not_exposed` (`:5134`) and
+`no_external_credential_key_is_editable_through_the_config_surface` (`:5956`).
 
 #3831 widened the allowlist by one read: `EncoderCaps`, the companion's encoder matrix. The
 daemon answers it from the probe's cached summary alone (`caps::summarize_cached`,

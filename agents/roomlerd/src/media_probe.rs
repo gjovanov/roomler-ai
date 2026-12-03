@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
 
-//! FR-148 P0, steps 4b-3 to 4b-6: the open-time train's task beside a
+//! FR-148 P0, steps 4b-3 to 4b-7: the open-time train's task beside a
 //! session, every way it ends, the association's window (its snapshot at the
 //! train's start, its lowering as the flight drains, its restore before the
 //! first frame), what the train counts in a session (`Tally`), its line, ran
-//! or skipped ([`emit_train`]), and what the session's fences read of it: the
-//! span ([`ProbeState::fence`]) and whether the train met the first frame
-//! ([`ProbeState::overlapped`]). **No session calls any of it yet**: 4b-7
-//! adds the switch and the wrappers' skip lines, and 4b-8 starts the task in
-//! the leader pump, hands its state to the delivery sampler, writes its line
-//! and reads `overlapped` at the opener (`docs/rate-control.md`, "In a
-//! session (4b)").
+//! or skipped ([`emit_train`]), what the session's fences read of it (the
+//! span, [`ProbeState::fence`], and whether the train met the first frame,
+//! [`ProbeState::overlapped`]), and its switch ([`mode`]), with the entry
+//! points' skip lines ([`skip`]). **No session runs the train yet**: 4b-8
+//! starts the task in the leader pump, hands its state to the delivery
+//! sampler, writes its line and reads `overlapped` at the opener
+//! (`docs/rate-control.md`, "In a session (4b)").
 //!
 //! **What the task holds (R11).** The association's clock, gauges and pacer,
 //! which are atomics and keep no association alive; its [`WindowHandle`], a
@@ -576,6 +576,13 @@ pub struct Facts {
     pub rwnd_start: Option<u32>,
     pub acks: Option<u64>,
     pub ack_gap_max: Option<Duration>,
+    /// The least round trip the yield rule held at the step before the one
+    /// that read `control_wait_max` (4b-7): that stand is at most
+    /// `YIELD_AFTER`, this least and one step's gap. At a yield whose
+    /// declared stand is the longest, it is the least of the step before
+    /// the declaring one. `None` where no SACK had set a least by then. The
+    /// real-time cells' bar on the stand reads it; it is not on the line.
+    pub control_wait_least: Option<Duration>,
 }
 
 /// The stop: the train's end, as the exit found it before its lowering.
@@ -900,6 +907,7 @@ impl ProbeState {
         inner.facts.rwnd_start = tally.rwnd_start;
         inner.facts.acks = tally.acks();
         inner.facts.ack_gap_max = tally.ack_gap_max;
+        inner.facts.control_wait_least = tally.wait_least;
     }
 
     /// The stop, at the exit's start and before its lowering: its instant and
@@ -1645,6 +1653,14 @@ struct Tally {
     /// C3's rule on control's buffered amount; `None` with no control
     /// channel.
     waits: Option<Waits>,
+    /// The least as the step before this one left it: the least the rule
+    /// held there (4b-7).
+    least_before: Option<Duration>,
+    /// The least the rule held at the step before the read that saw
+    /// control's longest stand: each step takes a lower delay before the
+    /// rule judges with it, so a stand that the step lowering the least
+    /// declares is bounded by the least before (`Facts::control_wait_least`).
+    wait_least: Option<Duration>,
 }
 
 impl Tally {
@@ -1667,6 +1683,8 @@ impl Tally {
             acks_moved: None,
             ack_gap_max: None,
             waits: control.then(Waits::default),
+            least_before: None,
+            wait_least: None,
         }
     }
 
@@ -1680,6 +1698,7 @@ impl Tally {
         own: &Delivery,
         gauges: &Gauges,
     ) {
+        self.least_before = self.least;
         self.clock_first.get_or_insert(clock.acked_bytes);
         self.clock_last = clock.acked_bytes;
         self.own_last = own.acked_bytes;
@@ -1757,12 +1776,19 @@ impl Tally {
     }
 
     /// Control's read at `at`: its buffered amount, or the bound it did not
-    /// answer within. Whether a message is stuck.
+    /// answer within. Whether a message is stuck. A read that saw a longer
+    /// stand keeps the least of the step before it.
     fn control(&mut self, at: Duration, read: Result<usize, Duration>) -> bool {
-        let least = self.least;
-        self.waits
-            .as_mut()
-            .is_some_and(|waits| waits.read(at, read, least))
+        let (least, before) = (self.least, self.least_before);
+        let Some(waits) = self.waits.as_mut() else {
+            return false;
+        };
+        let most = waits.most;
+        let stuck = waits.read(at, read, least);
+        if waits.most != most {
+            self.wait_least = before;
+        }
+        stuck
     }
 
     /// The bytes the association acknowledged from the first step to the
@@ -1833,28 +1859,28 @@ impl Waits {
     }
 }
 
-/// The train's line (FR-148 P0 4b-4; C11, as the rulings amend it): once a
-/// session under `open`, at INFO, ran or skipped, the names and their order
-/// pinned by a test. 4b-8 writes it when the task has ended; nothing writes it
-/// yet.
+/// The train's line (FR-148 P0 4b-4; C11, as the rulings amend it): under
+/// `open`, at INFO, ran or skipped, the names and their order pinned by a
+/// test. The entry points write their skip lines ([`skip`], 4b-7), and 4b-8's
+/// leader its own once the task has ended.
 pub const TRAIN_LINE: &str = "path train (FR-148 P0, 4b)";
 
 /// The line's `provenance`: the train's reading is a provenance of its own,
 /// and never becomes the floor (D39).
 const PROVENANCE: &str = "probe";
 
-/// How the session's pump was entered: the line's `entry` (C8, C9). 4b-7's
-/// `Entry` carries it.
+/// How the session reached its entry point: the line's `entry` (C8, C9).
+/// [`Entry`] carries it to the leader pump.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
-    /// At the session's open: no shared pipeline took it, and its pump is a
-    /// leader's.
+    /// At the session's open: its first join as a follower, or a leader's
+    /// pump.
     Open,
     /// A follower that spilled from its shared pipeline into a pump of its
     /// own.
     Spilled,
-    /// A follower whose shared pipeline closed, re-dispatched into a pump of
-    /// its own.
+    /// A follower whose shared pipeline closed, re-dispatched: into a pump of
+    /// its own, or a join of the new owner's pipeline.
     Redispatch,
 }
 
@@ -1868,8 +1894,8 @@ impl EntryKind {
     }
 }
 
-/// What the caller knows of the session for its line: 4b-7's `Entry` and
-/// 4b-8's leader fill it.
+/// What the caller knows of the session for its line: the entry points'
+/// [`skip`] (4b-7) and 4b-8's leader fill it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineContext {
     pub session_id: bson::oid::ObjectId,
@@ -1877,9 +1903,9 @@ pub struct LineContext {
     pub entry: EntryKind,
     /// The carrier of the session's selected pair, as the pick reads it.
     pub carrier: crate::media_deadline::CarrierClass,
-    /// The in-flight budget's switch, as the pump read it (C6).
+    /// The in-flight budget's switch, as the caller read it (C6).
     pub budget: crate::media_inflight::Mode,
-    /// The deadline lane's switch, as the pump read it (C7).
+    /// The deadline lane's switch, as the caller read it (C7).
     pub lane: crate::media_deadline::Mode,
 }
 
@@ -2087,8 +2113,8 @@ impl TrainLine {
 
 /// Writes the train's line at INFO: the skip form, or the ran form with every
 /// field of [`Ran`] in its order, durations in whole milliseconds rounded
-/// down, `none` for a field with no value. 4b-8 calls it once a session, when
-/// the task has ended.
+/// down, `none` for a field with no value. [`skip`] calls it at the entry
+/// points (4b-7), and 4b-8 once the task has ended.
 pub fn emit_train(line: &TrainLine) {
     let ctx = &line.ctx;
     let session_id = ctx.session_id;
@@ -2208,6 +2234,108 @@ fn signed_ms(offset: Offset) -> i64 {
     sign * i64::try_from(size.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// The open-time train's switch (D37): `ROOMLERD_PATH_PROBE`, or the config
+/// key `path_probe`. `off`, the default, creates no channel, no task and no
+/// line. Under `open` each session entry point that runs no train writes its
+/// skip line ([`skip`], 4b-7), and 4b-8's leader pump runs the train.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Off,
+    Open,
+}
+
+impl Mode {
+    pub fn word(self) -> &'static str {
+        match self {
+            Mode::Off => "off",
+            Mode::Open => "open",
+        }
+    }
+
+    /// The switch as a pump runs it, beside the path model's (ruling Q8):
+    /// `PATH_MODEL=off`, P0's kill switch, forces it `off`; `shadow` and `on`
+    /// leave it as it was set, so neither turns it on (D37).
+    pub fn beside(self, path_model: crate::media_delivery::Mode) -> Self {
+        match path_model {
+            crate::media_delivery::Mode::Off => Mode::Off,
+            crate::media_delivery::Mode::Shadow | crate::media_delivery::Mode::On => self,
+        }
+    }
+}
+
+/// The switch, read once per data-channel pump, beside `ROOMLERD_PATH_MODEL`'s
+/// read (`media_delivery::DeliverySampler::from_env`), and at each entry point
+/// that writes a skip line ([`skip`]). A set variable wins over the config key
+/// `path_probe`.
+pub fn mode() -> Mode {
+    mode_of(tunnel_core::env::node_env("PATH_PROBE").as_deref())
+}
+
+/// `open` as written; unset or any other value is `off`: `OPEN`, D37's
+/// retired `train`, and any word a later build adds to the probe ladder
+/// (R25).
+pub fn mode_of(value: Option<&str>) -> Mode {
+    match value {
+        Some("open") => Mode::Open,
+        _ => Mode::Off,
+    }
+}
+
+/// How a session reached its pump (C8): what the FFmpeg wrapper hands the
+/// leader pump from 4b-8. The task's token is a child of `session_end`
+/// ([`Lifetime::new`]), and the leader skips the train for a spilled or a
+/// re-dispatched entry and for a session on the legacy stats path.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    /// The session's end: its stop, close or drop.
+    pub session_end: CancellationToken,
+    pub session_id: bson::oid::ObjectId,
+    pub kind: EntryKind,
+    /// The session's stats path (FR-135 R0, `MediaPath::Stats`): `true` on
+    /// the new one, the only path whose first-frame signal fires (D40,
+    /// ruling Q20).
+    pub stats_new: bool,
+}
+
+/// An entry point's skip line (C9): the one call an entry point makes where
+/// it knows the session runs no train. Under `off` it writes nothing and
+/// reads nothing more. Under `open` it writes one `path train` line,
+/// `ran=false`, its `why` the reason, with the two switches as the entry
+/// point reads them (the in-flight budget's and the deadline lane's) and
+/// `carrier=unknown`: a wrapper reads no carrier (4b-8's leader does). The
+/// FFmpeg wrapper calls it at each join as a follower (`follower`), and the
+/// VP9-444 wrapper once, at the session's open (`vp9_444`).
+pub fn skip(
+    session_id: bson::oid::ObjectId,
+    pump: crate::media_delivery::Pump,
+    entry: EntryKind,
+    why: Why,
+) {
+    skip_under(mode(), session_id, pump, entry, why);
+}
+
+/// [`skip`] under a switch already read.
+fn skip_under(
+    mode: Mode,
+    session_id: bson::oid::ObjectId,
+    pump: crate::media_delivery::Pump,
+    entry: EntryKind,
+    why: Why,
+) {
+    if mode == Mode::Off {
+        return;
+    }
+    let ctx = LineContext {
+        session_id,
+        pump,
+        entry,
+        carrier: crate::media_deadline::CarrierClass::Unknown,
+        budget: crate::media_inflight::mode(),
+        lane: crate::media_deadline::mode(),
+    };
+    emit_train(&TrainLine::skipped(ctx, why));
+}
+
 /// The line's cells (4b-4): its names and their order, the skip form, what
 /// a value can be, and one formula for `wire_bytes`. The cell that reads a
 /// task's state is in `tests`, beside the stand-in it needs.
@@ -2233,7 +2361,7 @@ mod line_tests {
 
     /// What `f` logs, as the daemon's log file writes it (`roomler_node_core::
     /// logging::init`'s file layer: time, level, message, fields; no target).
-    fn logged(f: impl FnOnce()) -> String {
+    pub(super) fn logged(f: impl FnOnce()) -> String {
         let log = roomler_log_capture::Captured::default();
         let subscriber = roomler_log_capture::fmt(log.clone())
             .with_target(false)
@@ -2308,7 +2436,7 @@ mod line_tests {
     ];
 
     /// The ten skip words (C9), each with its `Why`.
-    const SKIPS: [(Why, &str); 10] = [
+    pub(super) const SKIPS: [(Why, &str); 10] = [
         (Why::Follower, "follower"),
         (Why::Vp9444, "vp9_444"),
         (Why::Spilled, "spilled"),
@@ -2324,7 +2452,7 @@ mod line_tests {
     /// The ends that can come before the train's first write, each with its
     /// word: every wait before it races the token and the hand-off, and the
     /// first step always writes.
-    const BEFORE_THE_FIRST_WRITE: [(End, &str); 7] = [
+    pub(super) const BEFORE_THE_FIRST_WRITE: [(End, &str); 7] = [
         (End::SessionEnd, "session_end"),
         (End::PumpEnded, "pump_ended"),
         (End::Gone, "gone"),
@@ -4911,13 +5039,23 @@ mod tests {
     }
 
     /// R35, ruling Q14: the task's constants live in code and none is a
-    /// knob. 4b-7 adds the switch; 4b-3 has none, so this file reads no
-    /// environment at all, in code, comments or tests.
+    /// knob. The file's one environment read is its switch's (4b-7): once,
+    /// in `mode`, and never in another function, a comment or a test.
     #[test]
     fn media_probe_reads_no_env_but_its_switch() {
         let src = source();
+        let read = ["node", "_env("].concat();
+        let body = &src[src
+            .find("\npub fn mode() -> Mode {\n")
+            .expect("the switch's reader")..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        assert!(body.contains(&read), "{read} in mode");
+        assert_eq!(
+            src.matches(&read).count(),
+            1,
+            "{read}: the switch's one read"
+        );
         for needle in [
-            ["node", "_env("].concat(),
             ["node", "_env_os("].concat(),
             ["env::", "flag("].concat(),
             ["env::", "var("].concat(),
@@ -6489,6 +6627,51 @@ mod tests {
             assert_eq!(none.control_wait_max(), None);
         }
 
+        /// 4b-7: the least that bounds control's longest stand. A step takes
+        /// a lower delay before the rule judges with it, so the step whose
+        /// SACK lowers the least can declare a stand that the step before,
+        /// under the least it held, did not: that stand is at most
+        /// `YIELD_AFTER`, the least of the step before and one step's gap, and
+        /// the tally keeps that least for the read that saw the longest
+        /// stand. A message stands from 0 ms; a SACK at 50 ms sets the least
+        /// at 120 ms, and one at 200 ms lowers it to 80 ms, and that step
+        /// declares the stand of 200 ms, past 180 ms: the least kept is
+        /// 120 ms. A shorter stand after it keeps it.
+        #[test]
+        fn the_longest_stand_keeps_the_least_of_the_step_before_it() {
+            let own = |acked| Delivery {
+                acked_bytes: acked,
+                ..Delivery::default()
+            };
+            let sampled = |delay| Gauges {
+                ack_delay_min: Some(delay),
+                ..Gauges::default()
+            };
+            let none = Gauges::default();
+            let step = |tally: &mut Tally, t, acked, gauges: &Gauges, amount| {
+                tally.step(ms(t), Acks::default(), &own(acked), &own(acked), gauges);
+                tally.control(ms(t), Ok(amount))
+            };
+            let mut tally = Tally::new(MSG, true, Acks::default(), &none);
+            assert!(!step(&mut tally, 0, 0, &none, 64));
+            assert!(!step(&mut tally, 50, 2 * MSG, &sampled(ms(120)), 64));
+            assert!(!step(&mut tally, 150, 2 * MSG, &none, 64));
+            assert_eq!(tally.wait_least, Some(ms(120)));
+            assert!(step(&mut tally, 200, 4 * MSG, &sampled(ms(80)), 64));
+            assert_eq!(tally.least, Some(ms(80)), "the declaring step lowered it");
+            assert_eq!(tally.control_wait_max(), Some(ms(200)));
+            assert_eq!(tally.wait_least, Some(ms(120)), "the step before's");
+            assert!(ms(200) > YIELD_AFTER + ms(80), "past the run's least");
+            let gap = tally.step_gap_max.expect("a gap");
+            assert!(ms(200) <= YIELD_AFTER + ms(120) + gap);
+            // Emptied, then a shorter stand: the longest stand's least stays.
+            assert!(!step(&mut tally, 210, 4 * MSG, &none, 0));
+            assert!(!step(&mut tally, 220, 4 * MSG, &none, 64));
+            assert!(!step(&mut tally, 300, 4 * MSG, &none, 64));
+            assert_eq!(tally.control_wait_max(), Some(ms(200)));
+            assert_eq!(tally.wait_least, Some(ms(120)), "the longest stand's");
+        }
+
         /// D31, R13: the selected pair, read at the train's start and at its
         /// stop. A new pair at the stop ends `path_changed`, and the reading
         /// is kept: the line prints the machine's stop and its numbers beside
@@ -7274,7 +7457,10 @@ mod tests {
         /// Timed from the cell's write, the stop comes within `YIELD_AFTER`,
         /// the least round trip and two gaps: one until a step first reads the
         /// message, one more until a step reads its stand past the bound. The
-        /// stand as the train read it, `control_wait_max`, takes one gap.
+        /// stand as the train read it, `control_wait_max`, takes one gap over
+        /// `YIELD_AFTER` and the least the rule held at the step before the
+        /// one that declared it (`Facts::control_wait_least`): here the run's
+        /// least, as the stall holds every SACK from the write to the stop.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
         async fn a_control_message_waiting_past_the_bound_yields() {
@@ -7313,8 +7499,11 @@ mod tests {
             let reading = state.reading().expect("a reading");
             let least = reading.min_rtt.expect("a least round trip");
             let step_gap_max = facts.step_gap_max.expect("a gap between steps");
-            // The stand, as the steps read it: the bound and one step's gap.
-            let bar = YIELD_AFTER + least + step_gap_max;
+            // The stand, as the steps read it: the bound the rule held at the
+            // step before the one that declared it, and one step's gap.
+            let before = facts.control_wait_least.expect("a least before the stand");
+            let bound = YIELD_AFTER + before;
+            let bar = bound + step_gap_max;
             // From the cell's own write: a gap more, until a step first reads
             // the message.
             let stop_bar = YIELD_AFTER + least + 2 * step_gap_max;
@@ -7322,9 +7511,10 @@ mod tests {
             let stood = facts.control_wait_max;
             println!(
                 "a_control_message_waiting_past_the_bound_yields: end {}, stop {}, floor_only {}; \
-                 least {least:?}, step_gap_max {step_gap_max:?}, bar {stop_bar:?} on the stop \
-                 and {bar:?} on the stand; from the write to the stop {took:?}; \
-                 control_wait_max {stood:?}",
+                 least {least:?}, the step before the stand's {before:?}, step_gap_max \
+                 {step_gap_max:?}; bar {stop_bar:?} on the stop; bound {bound:?} and bar \
+                 {bar:?} on the stand; from the write to the stop {took:?}; control_wait_max \
+                 {stood:?}",
                 end.as_str(),
                 reading.stop.as_str(),
                 reading.floor_only,
@@ -7347,14 +7537,20 @@ mod tests {
         /// first-round stall at 50 Mbit/s and 80 ms, behind the viewer's 64
         /// KiB window, path I, which held a cap on trial of three messages
         /// for about 900 ms, and the control stream's chunks wait behind it
-        /// in the one ordered FIFO (C3). A control message every 20 ms from
-        /// the train's first write: a cap engaged on trial (`trials` engaged
-        /// above 0), as a run with none never reached D68's state, and the
-        /// longest control's amount stood, `control_wait_max`, is at most
-        /// `YIELD_AFTER`, the least round trip and the same run's
-        /// `step_gap_max`. The stall stays in the first round: placed later,
-        /// no trial engaged before the yield ended the train, about 190 ms
-        /// after its first write (docs/rate-control.md).
+        /// in the one ordered FIFO (C3). The stall's SACKs set the least, and
+        /// the next round's first sample, at the path's own round trip,
+        /// engages a cap on trial. A control message every 20 ms from the
+        /// step that engaged it, so that each waits under the cap on trial or
+        /// after it: a cap engaged on trial (`trials` engaged above 0), as a
+        /// run with none never reached D68's state, and the longest control's
+        /// amount stood, `control_wait_max`, is at most `YIELD_AFTER`, the
+        /// least the rule held at the step before the one that read it
+        /// (`Facts::control_wait_least`) and the same run's `step_gap_max`.
+        /// Written from the train's first write, control's first message
+        /// mostly met the yield before that sample: it stood from the first
+        /// write past `YIELD_AFTER` and the least the stall set, about 225 ms,
+        /// and the next round's SACK mostly came later, about 235 ms in
+        /// (docs/rate-control.md).
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[ignore = "a real-time measurement, not a CI gate (FR-148 D44): see docs/rate-control.md"]
         async fn a_cap_on_trial_never_holds_control_past_the_bound() {
@@ -7378,7 +7574,17 @@ mod tests {
                 },
             )
             .await;
-            live.first_write().await;
+            let first = live.first_write().await;
+            live.until("a cap on trial, or the exit", || {
+                live.state.outcome().is_some()
+                    || live
+                        .state
+                        .facts()
+                        .trials
+                        .is_some_and(|trials| trials.engaged > 0)
+            })
+            .await;
+            let from = first.elapsed();
             let writer = {
                 let (control, state) = (Arc::clone(&live.control), Arc::clone(&live.state));
                 tokio::spawn(async move {
@@ -7399,22 +7605,28 @@ mod tests {
             let (end, state, _) = live.end().await;
             let facts = state.facts();
             let reading = state.reading().expect("a reading");
-            let least = reading.min_rtt.expect("a least round trip");
             let step_gap_max = facts.step_gap_max.expect("a gap between steps");
-            let bar = YIELD_AFTER + least + step_gap_max;
+            // The longest stand, as the steps read it: the bound the rule held
+            // at the step before the one that read it, and one step's gap.
+            let before = facts.control_wait_least;
+            let bound = before.map(|before| YIELD_AFTER + before);
+            let bar = bound.map(|bound| bound + step_gap_max);
             let stood = facts.control_wait_max;
             println!(
                 "a_cap_on_trial_never_holds_control_past_the_bound: end {}, stop {}, trials {:?}; \
-                 {messages} control messages; least {least:?}, step_gap_max {step_gap_max:?}, bar \
-                 {bar:?}; control_wait_max {stood:?}",
+                 {messages} control messages from {from:?} after the first write; least {:?}, \
+                 the step before the longest stand's {before:?}, step_gap_max {step_gap_max:?}; \
+                 bound {bound:?} and bar {bar:?}; control_wait_max {stood:?}",
                 end.as_str(),
                 reading.stop.as_str(),
                 facts.trials,
+                reading.min_rtt,
             );
             let line = one(&TrainLine::of(ctx(), &state).expect("an outcome"));
             println!("{}", line.trim_end());
             let engaged = facts.trials.map_or(0, |trials| trials.engaged);
             assert!(engaged > 0, "no cap engaged on trial: {:?}", facts.trials);
+            let bar = bar.expect("a least at the step before the longest stand");
             assert!(
                 stood.is_some_and(|stood| stood <= bar),
                 "{stood:?} past {bar:?}"
@@ -7861,5 +8073,169 @@ mod tests {
             };
             assert_eq!(held, fenced, "a late frame");
         }
+    }
+}
+
+/// FR-148 P0 step 4b-7's cells: the switch's words, the entry points' calls,
+/// and their helper's line. The sampler's read beside the path model's is
+/// `media_delivery::probe_switch`'s.
+#[cfg(test)]
+mod switch {
+    use bson::oid::ObjectId;
+
+    use super::line_tests::{BEFORE_THE_FIRST_WRITE, SKIPS, fields, logged};
+    use super::*;
+    use crate::media_delivery::Pump;
+
+    /// D37 and R25: only `open` reads `open`. Unset, `off`, D37's retired
+    /// `train`, the siblings' `on` and `shadow`, `OPEN`, and `open` with a
+    /// space beside it each read `off`, as will a word a later build adds.
+    #[test]
+    fn mode_of_reads_only_off_and_open() {
+        assert_eq!(mode_of(Some("open")), Mode::Open);
+        for value in [
+            None,
+            Some("off"),
+            Some("train"),
+            Some("on"),
+            Some("shadow"),
+            Some("OPEN"),
+            Some("Open"),
+            Some(" open"),
+            Some("open "),
+            Some(""),
+            Some("1"),
+        ] {
+            assert_eq!(mode_of(value), Mode::Off, "{value:?}");
+        }
+        for mode in [Mode::Off, Mode::Open] {
+            assert_eq!(mode_of(Some(mode.word())), mode, "{mode:?}");
+        }
+        assert_eq!([Mode::Off.word(), Mode::Open.word()], ["off", "open"]);
+    }
+
+    /// `src` with every space taken out, and a comma before a closing paren
+    /// too, so a pin reads a call however it is wrapped.
+    fn squeezed(src: &str) -> String {
+        let src: String = src.split_whitespace().collect();
+        src.replace(",)", ")")
+    }
+
+    /// The body of `async fn <name>(` in `peer.rs` as compiled, to its closing
+    /// brace at the start of a line.
+    fn peer_fn(name: &str) -> String {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let head = format!("async fn {name}(");
+        assert_eq!(src.matches(&head).count(), 1, "one {head:?} in peer.rs");
+        let rest = &src[src.find(&head).unwrap()..];
+        rest[..rest.find("\n}\n").expect("the fn's end")].to_owned()
+    }
+
+    /// C9, R34 and R19: each wrapper's one call into the helper, read from
+    /// `peer.rs` as compiled, so this cell runs in every lane while the
+    /// wrappers build only with their features. The FFmpeg wrapper calls it
+    /// where `try_join` hands it a guard, before the guard's wait, with
+    /// `follower` and the entry it tracks: `open` at the session's open, and
+    /// `redispatch` once a pipeline it followed closed. The VP9-444 wrapper
+    /// calls it once, before its loop, with `vp9_444` and `open`. The helper
+    /// reads the switch first, and under `off` returns before any other read
+    /// or write.
+    #[test]
+    fn every_entry_point_reads_the_switch() {
+        const CALL: &str = "crate::media_probe::skip(";
+        let follower = "crate::media_probe::skip(session_id,crate::media_delivery::Pump::FfmpegDc,\
+                        entry,crate::media_probe::Why::Follower);";
+        let ffmpeg = squeezed(&peer_fn("run_ffmpeg_dc_session"));
+        assert_eq!(
+            ffmpeg.matches(CALL).count(),
+            1,
+            "the FFmpeg wrapper's one call"
+        );
+        let tracked = "letmutentry=crate::media_probe::EntryKind::Open;loop{";
+        let joined = "ifletSome(guard)=crate::media_share::try_join(";
+        let waits = "matchguard.detached().await{";
+        let [tracked, joined, called, waits] = [tracked, joined, follower, waits]
+            .map(|text| ffmpeg.find(text).unwrap_or_else(|| panic!("{text}")));
+        assert!(
+            tracked < joined && joined < called && called < waits,
+            "the follower's call sits where try_join hands the guard, before its wait"
+        );
+        let closed = &ffmpeg[ffmpeg.find("DetachReason::PipelineClosed=>{").unwrap()..];
+        let closed = &closed[..closed.find("continue;").expect("the re-dispatch")];
+        assert!(
+            closed.contains("entry=crate::media_probe::EntryKind::Redispatch;"),
+            "a re-dispatch joins again as `redispatch`: {closed}"
+        );
+        let vp9 = squeezed(&peer_fn("run_vp9_444_dc_session"));
+        let once = "crate::media_probe::skip(session_id,crate::media_delivery::Pump::Vp9444Dc,\
+                    crate::media_probe::EntryKind::Open,crate::media_probe::Why::Vp9444);loop{";
+        assert_eq!(
+            vp9.matches(CALL).count(),
+            1,
+            "the VP9-444 wrapper's one call"
+        );
+        assert!(vp9.contains(once), "once, before the loop: {vp9}");
+        // The helper's own source, up to the first test module after it, so
+        // these needles never find themselves.
+        let own = include_str!("media_probe.rs").replace("\r\n", "\n");
+        let own = &own[own.find("\npub fn skip(").expect("the helper")..];
+        let own = squeezed(&own[..own.find("\n#[cfg(test)]").expect("the tests")]);
+        assert!(own.contains("){skip_under(mode(),session_id,pump,entry,why);}"));
+        let under = &own[own.find("fnskip_under(").expect("its body")..];
+        let off = under
+            .find("){ifmode==Mode::Off{return;}")
+            .expect("off returns first");
+        for read in [
+            "letctx",
+            "media_inflight::mode()",
+            "media_deadline::mode()",
+            "emit_train(",
+        ] {
+            assert!(
+                under.find(read).is_some_and(|at| off < at),
+                "{read} after off's return"
+            );
+        }
+    }
+
+    /// C9: under `open` the helper writes one skip line a call, naming the
+    /// `why` it was given (each of the ten words, and each end before the
+    /// first write), after the entry point's context: its session, pump and
+    /// entry, `carrier=unknown`, and the two switches as it reads them.
+    /// Under `off` it writes nothing at all.
+    #[test]
+    fn the_skip_helper_names_each_why() {
+        let session = ObjectId::parse_str("65a1b2c3d4e5f60718293a4b").unwrap();
+        let budget = crate::media_inflight::mode().word();
+        let lane = crate::media_deadline::mode().word();
+        let ended = BEFORE_THE_FIRST_WRITE.map(|(end, word)| (Why::Ended(end), word));
+        let mut named = 0;
+        for (why, word) in SKIPS.into_iter().chain(ended) {
+            for (pump, entry) in [
+                (Pump::FfmpegDc, EntryKind::Open),
+                (Pump::FfmpegDc, EntryKind::Redispatch),
+                (Pump::Vp9444Dc, EntryKind::Open),
+            ] {
+                let off = logged(|| skip_under(Mode::Off, session, pump, entry, why));
+                assert_eq!(off, "", "{word}: off writes nothing");
+                let out = logged(|| skip_under(Mode::Open, session, pump, entry, why));
+                assert_eq!(out.lines().count(), 1, "{word}: one line: {out:?}");
+                assert!(out.contains(" INFO "), "{word}: at INFO: {out:?}");
+                let want = [
+                    ("session_id", "65a1b2c3d4e5f60718293a4b"),
+                    ("pump", pump.word()),
+                    ("entry", entry.word()),
+                    ("ran", "false"),
+                    ("why", word),
+                    ("carrier", "unknown"),
+                    ("budget", budget),
+                    ("lane", lane),
+                ]
+                .map(|(name, value)| (name.to_owned(), value.to_owned()));
+                assert_eq!(fields(&out), want, "{out:?}");
+                named += 1;
+            }
+        }
+        assert_eq!(named, 3 * (SKIPS.len() + BEFORE_THE_FIRST_WRITE.len()));
     }
 }

@@ -97,6 +97,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
+use super::copy_readback::{CopyReadback, Outcome};
 use super::dxgi_dup::{BackendBail, DxgiCapture, DxgiFrame};
 use crate::capture::gpu_frame::{self, TexturePool};
 use crate::capture::{Damage, DirtyRect, FrameData};
@@ -218,12 +219,18 @@ pub struct DxgiDirectBackend {
     /// host, until [`VP_RETRY_AFTER`] has passed. Contained like a VP failure,
     /// never a [`BackendBail`].
     gpu_failed_at: Option<std::time::Instant>,
+    /// FR-135 R17 PR 2 — `copy_readback`: whether a native BGRA8 frame read to
+    /// the CPU goes through the COPY queue or `Map`, and its D3D12 objects once
+    /// made. Off, the default and all of it with the switch off, it reads
+    /// nothing and makes nothing.
+    copy: CopyReadback,
 }
 
 /// Retry cadence for a failed VideoProcessor path — long enough that a
 /// persistently broken driver costs one attempt a minute, short enough
-/// that a transient (device reset mid-session) recovers.
-const VP_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+/// that a transient (device reset mid-session) recovers. `copy_readback`'s
+/// refused steps wait as long.
+pub(super) const VP_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// FR-118 P2-2 — what `reset` keeps across a rebuild while GPU frames are on:
 /// the device, its immediate context, and the texture pool GPU frames are
@@ -426,6 +433,20 @@ impl DxgiDirectBackend {
         Self::open(None)
     }
 
+    /// [`Self::primary`], for a session's capture (FR-135 R17 PR 2): with
+    /// `open.copy_readback` on, its native CPU frames go through the COPY queue
+    /// where the `gpu-cross` child proved that for this adapter
+    /// ([`CopyReadback`]). Its gate is read here, and nothing is made until a
+    /// frame needs it. Off, this is [`Self::primary`].
+    pub(crate) fn primary_with(open: crate::capture::pace::Open) -> Result<Self, BackendBail> {
+        let mut backend = Self::open(None)?;
+        if open.copy_readback {
+            backend.copy = CopyReadback::new(true, open.session);
+            backend.copy.at_open(&backend.device);
+        }
+        Ok(backend)
+    }
+
     /// [`Self::primary`], reusing `keep`'s device (and its texture pool) when
     /// the primary output is still on that device's adapter and the device is
     /// alive (FR-118 P2-2, see `reset`). Anything else makes a new device.
@@ -540,6 +561,7 @@ impl DxgiDirectBackend {
                 zero_copy: gpu_frame::gpu_frames_at_open(),
                 gpu_pool,
                 gpu_failed_at: None,
+                copy: CopyReadback::default(),
             })
         }
     }
@@ -1049,12 +1071,13 @@ impl DxgiDirectBackend {
 
     /// Copy the acquired GPU texture into the staging texture, map it, and
     /// read out a tightly-packed BGRA8 buffer. Called between
-    /// AcquireNextFrame and ReleaseFrame.
+    /// AcquireNextFrame and ReleaseFrame. FR-135 R17 PR 2: or have the COPY
+    /// queue copy it, its rows read after the release ([`Held::Copied`]).
     fn read_acquired(
         &mut self,
         resource: Option<IDXGIResource>,
         gpu_frames: bool,
-    ) -> Result<DxgiFrame, BackendBail> {
+    ) -> Result<Held, BackendBail> {
         // FR-118 P0 — the whole readback is timed, a GPU scale's included.
         let started = std::time::Instant::now();
         let resource = resource.ok_or_else(|| {
@@ -1067,7 +1090,7 @@ impl DxgiDirectBackend {
         // FR-118 P2 — with the switch on, the frame stays on the GPU: nothing
         // is read back here, so it reports no readback time.
         if gpu_frames && let Some(f) = self.try_gpu_frame(&src) {
-            return Ok(f);
+            return Ok(Held::Read(f));
         }
 
         // Phase B — GPU scale-before-readback when the pump asked for a
@@ -1075,7 +1098,32 @@ impl DxgiDirectBackend {
         // falls through to the native readback below unchanged.
         if let Some(f) = self.try_gpu_scaled(&src) {
             let readback_us = Some(started.elapsed().as_micros() as u64);
-            return Ok(DxgiFrame { readback_us, ..f });
+            return Ok(Held::Read(DxgiFrame { readback_us, ..f }));
+        }
+
+        // FR-135 R17 PR 2 — `copy_readback`, with its switch on: a native
+        // BGRA8 frame goes through the COPY queue where the gate says so. Off,
+        // nothing here runs, and every frame takes `Map` below, as before.
+        if self.copy.on() {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: valid texture + out-param.
+            unsafe { src.GetDesc(&mut desc) };
+            let bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+            match self
+                .copy
+                .read(&self.device, &src, desc.Width, desc.Height, bgra)
+            {
+                Outcome::Map => {}
+                Outcome::Copied => {
+                    self.copied(&desc);
+                    return Ok(Held::Copied {
+                        width: desc.Width,
+                        height: desc.Height,
+                        before_us: started.elapsed().as_micros() as u64,
+                    });
+                }
+                Outcome::Dropped => return Ok(Held::Dropped),
+            }
         }
 
         self.ensure_staging(&src)?;
@@ -1146,7 +1194,7 @@ impl DxgiDirectBackend {
             }
         }
 
-        Ok(DxgiFrame {
+        Ok(Held::Read(DxgiFrame {
             data: bytes.into(),
             width: self.width,
             height: self.height,
@@ -1154,8 +1202,68 @@ impl DxgiDirectBackend {
             damage: Damage::Unknown,
             source: None,
             readback_us: Some(started.elapsed().as_micros() as u64),
+        }))
+    }
+
+    /// FR-135 R17 PR 2 — the COPY queue read a frame of `desc`: its dims are
+    /// the truth now, as `ensure_staging` takes them on `Map`'s path. A desktop
+    /// whose format changed since the staging texture was made drops it, so a
+    /// later `Map` frame makes one of the right format, and [`DxgiCapture::kind`]
+    /// stops reading FP16.
+    fn copied(&mut self, desc: &D3D11_TEXTURE2D_DESC) {
+        self.width = desc.Width;
+        self.height = desc.Height;
+        if self.staging_fmt != desc.Format {
+            self.staging = None;
+            self.staging_fmt = desc.Format;
+        }
+    }
+
+    /// FR-135 R17 PR 2 — after the release: a copied frame's rows, out of the
+    /// READBACK buffer into a buffer of the pool. `readback_us` spans what
+    /// `Map`'s does, from the same start to the last row out, the release left
+    /// out on both.
+    fn copied_frame(
+        &mut self,
+        (width, height, before_us): (u32, u32, u64),
+        damage: Damage,
+    ) -> Result<DxgiFrame, BackendBail> {
+        let started = std::time::Instant::now();
+        // `None` only with no copied frame, which `Held::Copied` rules out:
+        // were it to come, it would mean what Transient means, not now.
+        let data = self
+            .copy
+            .rows_out(width, height)
+            .ok_or(BackendBail::Transient)?;
+        let readback_us = before_us + started.elapsed().as_micros() as u64;
+        self.delivered_any = true;
+        Ok(DxgiFrame {
+            data,
+            width,
+            height,
+            stride: width * 4,
+            damage,
+            source: None,
+            readback_us: Some(readback_us),
         })
     }
+}
+
+/// What [`DxgiDirectBackend::read_acquired`] did with the frame it holds.
+enum Held {
+    /// Read: today's frame, its damage still to stamp.
+    Read(DxgiFrame),
+    /// FR-135 R17 PR 2 — copied by the COPY queue, its fence seen. Its damage
+    /// is read while the frame is held, and its rows after the release.
+    /// `before_us`: the readback's time until the fence was seen.
+    Copied {
+        width: u32,
+        height: u32,
+        before_us: u64,
+    },
+    /// FR-135 R17 PR 2 — the copy may still run: the frame is released and
+    /// dropped, and the next one's damage reads `Unknown`.
+    Dropped,
 }
 
 impl DxgiCapture for DxgiDirectBackend {
@@ -1235,17 +1343,26 @@ impl DxgiCapture for DxgiDirectBackend {
         // touches self.duplication, so the borrows don't overlap; the
         // metadata read MUST happen while the frame is still held.
         let mut result = self.read_acquired(resource, gpu_frames);
-        if let Ok(f) = result.as_mut() {
-            f.damage = self.read_damage(&frame_info);
-            // Phase B — a GPU-scaled frame's damage must share ITS
-            // coordinate space (the codebase invariant behind
-            // area_permille + ROI hints); the duplication metadata is in
-            // native coords, so re-project it through the same per-edge
-            // floor/ceil the CPU resample uses.
-            if let Some((nw, nh)) = f.source {
-                f.damage = crate::capture::scale_damage(&f.damage, nw, nh, f.width, f.height);
+        let mut copied = None;
+        match result.as_mut() {
+            Ok(Held::Read(f)) => {
+                f.damage = self.read_damage(&frame_info);
+                // Phase B — a GPU-scaled frame's damage must share ITS
+                // coordinate space (the codebase invariant behind
+                // area_permille + ROI hints); the duplication metadata is in
+                // native coords, so re-project it through the same per-edge
+                // floor/ceil the CPU resample uses.
+                if let Some((nw, nh)) = f.source {
+                    f.damage = crate::capture::scale_damage(&f.damage, nw, nh, f.width, f.height);
+                }
+                if self.copy.take_damage_lost() {
+                    f.damage = Damage::Unknown;
+                }
+                self.delivered_any = true;
             }
-            self.delivered_any = true;
+            // FR-135 R17 PR 2 — a copied frame's damage, while it is held.
+            Ok(Held::Copied { .. }) => copied = Some(self.read_damage(&frame_info)),
+            Ok(Held::Dropped) | Err(_) => {}
         }
         // SAFETY: pairs with the AcquireNextFrame that just succeeded.
         unsafe {
@@ -1253,7 +1370,24 @@ impl DxgiCapture for DxgiDirectBackend {
                 tracing::trace!(?e, "DXGI-direct: ReleaseFrame (non-fatal)");
             }
         }
-        result
+        match result? {
+            Held::Read(f) => Ok(f),
+            Held::Copied {
+                width,
+                height,
+                before_us,
+            } => {
+                let damage = copied.unwrap_or(Damage::Unknown);
+                let damage = if self.copy.take_damage_lost() {
+                    Damage::Unknown
+                } else {
+                    damage
+                };
+                self.copied_frame((width, height, before_us), damage)
+            }
+            // Released and dropped: no frame this tick, as on a still desktop.
+            Held::Dropped => Err(BackendBail::Transient),
+        }
     }
 
     fn reset(&mut self) -> Result<(), BackendBail> {
@@ -1267,12 +1401,22 @@ impl DxgiCapture for DxgiDirectBackend {
         // frames from this device, and a new one would cost it a reopen (a
         // QSV open is 0.6–0.9 s) and a keyframe after every lock, unlock and
         // cap lift. The duplication is still rebuilt from scratch.
-        let keep = self.zero_copy.then(|| Kept {
+        //
+        // FR-135 R17 PR 2 — and while `copy_readback`'s D3D12 objects are made
+        // on the device: they live across the rebuild with it, and the gate is
+        // read again for the adapter the rebuild opened on. A rebuild that
+        // fails leaves them, and this backend, as they were.
+        let keep = (self.zero_copy || self.copy.has_path()).then(|| Kept {
             device: self.device.clone(),
             context: self.context.clone(),
             gpu_pool: self.gpu_pool.take(),
         });
-        *self = Self::open(keep)?;
+        let device = self.device.as_raw();
+        let mut rebuilt = Self::open(keep)?;
+        let same_device = rebuilt.device.as_raw() == device;
+        rebuilt.copy = std::mem::take(&mut self.copy).carried(same_device);
+        rebuilt.copy.at_open(&rebuilt.device);
+        *self = rebuilt;
         Ok(())
     }
 
@@ -1661,5 +1805,186 @@ mod tests {
             others.load(Ordering::SeqCst),
             backend.kind(),
         );
+    }
+
+    // FR-135 R17 PR 2 — `copy_readback` on a real desktop. Each needs the
+    // console unlocked and holds one duplication, so they run one at a time:
+    //
+    // `cargo test -p roomlerd --lib --features full-hw,system-context -- --ignored copy_readback_on_a_desktop --test-threads=1`
+
+    use crate::system_context::copy_readback::{self, Seams};
+    use crate::system_context::d3d12::{Refusal, Step};
+
+    /// A driver's fault under these tests ends the test, with no dialog on the
+    /// desktop.
+    fn quiet_faults() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+        };
+        // SAFETY: this process's own error mode.
+        unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    }
+
+    /// The primary output's backend with `copy_readback` on, its verdict's read
+    /// replaced by `proof` (these tests ask about the bytes and the gate, not
+    /// about the file), and its D3D12 objects made by `build`.
+    fn with_copy(
+        proof: fn(i64) -> Result<(), String>,
+        build: fn(&ID3D11Device) -> Result<copy_readback::Path, Refusal>,
+    ) -> DxgiDirectBackend {
+        let mut backend = DxgiDirectBackend::primary()
+            .unwrap_or_else(|e| panic!("no duplication on this desktop: {e:?}"));
+        let seams = Seams {
+            proof,
+            stored: || 0,
+            build,
+        };
+        backend.copy = CopyReadback::with_seams(true, None, seams);
+        let device = backend.device.clone();
+        backend.copy.at_open(&device);
+        backend
+    }
+
+    /// The first frame of `backend`'s duplication, which carries the desktop as
+    /// it is, through `frame()`. A new backend each time: a process duplicates
+    /// an output once, so a second duplication beside a live one is refused
+    /// (`DuplicateOutput`'s `E_INVALIDARG`), and `reset` makes one before it
+    /// lets the old one go.
+    fn first_frame(backend: &mut DxgiDirectBackend, cap: Option<(u32, u32)>) -> DxgiFrame {
+        for _ in 0..30 {
+            match backend.frame(cap, 100) {
+                Ok(f) => return f,
+                Err(BackendBail::Transient) => continue,
+                Err(e) => panic!("no frame: {e:?}"),
+            }
+        }
+        panic!("no frame in 3 s");
+    }
+
+    fn bytes(data: &FrameData) -> &[u8] {
+        match data {
+            FrameData::Cpu(bytes) => bytes,
+            FrameData::Gpu(gpu) => gpu.cpu(),
+            FrameData::Pooled(pooled) => pooled.bytes(),
+        }
+    }
+
+    /// Red first, "the bytes equal D3D11's": one real duplicated frame, read by
+    /// the COPY queue through the arm's own code and by `Map` while the same
+    /// frame is held, byte for byte, the rows landing on a pooled buffer that an
+    /// earlier frame filled with 0xA5. Then a new backend's first frame through
+    /// `frame()` comes out of the pool, timed, its D3D12 objects made for it.
+    #[test]
+    #[ignore = "needs a desktop to duplicate and D3D12 on its adapter: neo16, console unlocked"]
+    fn copy_readback_on_a_desktop_reads_the_bytes_map_reads() {
+        quiet_faults();
+        let mut backend = with_copy(|_| Ok(()), copy_readback::Path::build);
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource: Option<IDXGIResource> = None;
+        // SAFETY: valid out-params on a live duplication; released below.
+        unsafe {
+            backend
+                .duplication
+                .AcquireNextFrame(1000, &mut info, &mut resource)
+        }
+        .expect("the first frame of a new duplication");
+        let resource = resource.expect("a frame's surface");
+        let src: ID3D11Texture2D = resource.cast().expect("a texture");
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: valid texture + out-param.
+        unsafe { src.GetDesc(&mut desc) };
+        let (w, h) = (desc.Width, desc.Height);
+        let device = backend.device.clone();
+        let bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+        let copied = backend.copy.read(&device, &src, w, h, bgra);
+        // `Map` of the same held frame, through today's code: the switch off
+        // for this one read.
+        let on = std::mem::take(&mut backend.copy);
+        let mapped = backend.read_acquired(Some(resource.clone()), false);
+        backend.copy = on;
+        // SAFETY: pairs with the acquire above.
+        unsafe { backend.duplication.ReleaseFrame() }.expect("ReleaseFrame");
+        assert!(bgra, "a BGRA8 desktop: an FP16 one (ACM, HDR) keeps Map");
+        assert_eq!(copied, Outcome::Copied);
+        let Ok(Held::Read(mapped)) = mapped else {
+            panic!("Map read nothing");
+        };
+        assert!(matches!(mapped.data, FrameData::Cpu(_)));
+        // A buffer an earlier frame left, every byte 0xA5: the rows land on it,
+        // so a byte the copy does not write shows against `Map`'s, whatever
+        // the desktop holds there.
+        backend.copy.prime_pool((w * h * 4) as usize, 0xA5);
+        let rows = backend.copy.rows_out(w, h).expect("the copied rows");
+        assert!(matches!(rows, FrameData::Pooled(_)));
+        let (a, b) = (bytes(&rows), bytes(&mapped.data));
+        assert_eq!(a.len(), (w * h * 4) as usize);
+        assert_eq!(a.len(), b.len());
+        let first = a.iter().zip(b).position(|(x, y)| x != y);
+        assert_eq!(
+            first, None,
+            "{w}x{h}: the COPY queue's bytes differ from Map's"
+        );
+        drop(rows);
+        drop(backend);
+        let mut backend = with_copy(|_| Ok(()), copy_readback::Path::build);
+        assert!(!backend.copy.has_path(), "nothing made at the open");
+        let f = first_frame(&mut backend, None);
+        assert!(backend.copy.has_path(), "made at the first frame");
+        assert!(
+            matches!(f.data, FrameData::Pooled(_)),
+            "a copied frame is pooled"
+        );
+        assert_eq!((f.width, f.height, f.stride), (w, h, w * 4));
+        assert!(f.readback_us.is_some());
+        println!(
+            "FR-135 R17 PR 2: {w}x{h} equal to Map; frame() readback_us={:?} kind={}",
+            f.readback_us,
+            backend.kind()
+        );
+    }
+
+    /// Red first, "off is `Map` exactly": with the switch off, and with it on
+    /// and no proof, a native frame is `Map`'s, in its own buffer, and nothing
+    /// of D3D12 is made.
+    #[test]
+    #[ignore = "needs a desktop to duplicate: neo16, console unlocked"]
+    fn copy_readback_on_a_desktop_off_or_unproven_reads_by_map() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static BUILT: AtomicUsize = AtomicUsize::new(0);
+        fn counting(_: &ID3D11Device) -> Result<copy_readback::Path, Refusal> {
+            BUILT.fetch_add(1, Ordering::SeqCst);
+            Err(Refusal::new(Step::PanelDevice, "counted"))
+        }
+        quiet_faults();
+        let mut off = DxgiDirectBackend::primary()
+            .unwrap_or_else(|e| panic!("no duplication on this desktop: {e:?}"));
+        let f = first_frame(&mut off, None);
+        assert!(matches!(f.data, FrameData::Cpu(_)), "off: Map's buffer");
+        assert!(!off.copy.on() && !off.copy.has_path());
+        drop(off);
+        let mut unproven = with_copy(|_| Err("no_verdict".into()), counting);
+        let f = first_frame(&mut unproven, None);
+        assert!(
+            matches!(f.data, FrameData::Cpu(_)),
+            "unproven: Map's buffer"
+        );
+        assert_eq!(BUILT.load(Ordering::SeqCst), 0, "nothing made");
+        assert!(!unproven.copy.has_path());
+    }
+
+    /// Red first, "a scaled box keeps D3D11": a frame the VideoProcessor
+    /// scales is read by its own staging texture, with the switch on and
+    /// proven, and nothing of D3D12 is made.
+    #[test]
+    #[ignore = "needs a desktop to duplicate and a VideoProcessor: neo16, console unlocked"]
+    fn copy_readback_on_a_desktop_leaves_a_scaled_box_to_d3d11() {
+        quiet_faults();
+        let mut backend = with_copy(|_| Ok(()), copy_readback::Path::build);
+        let (w, h) = backend.dimensions();
+        let cap = Some(((w / 2) & !1, (h / 2) & !1));
+        let f = first_frame(&mut backend, cap);
+        assert_eq!(f.source, Some((w, h)), "the VideoProcessor scaled it");
+        assert!(matches!(f.data, FrameData::Cpu(_)));
+        assert!(!backend.copy.has_path());
     }
 }

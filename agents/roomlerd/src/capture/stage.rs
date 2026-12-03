@@ -27,10 +27,12 @@
 //! it on with `rc_media_canary=capture_wait,capture_stage` ([`dc_capture_stage`]).
 //!
 //! S16 (§8.2), the first test below, measured what a recycled readback buffer
-//! would save: about 1.4 to 1.7 ms a frame at 2880×1800 on the dev box. There is
-//! no pool here: the buffer is allocated inside the backend's readback, which
-//! R4b does not change, and `publish` hands back only the frames the pump never
-//! took.
+//! would save: about 1.4 to 1.7 ms a frame at 2880×1800 on the dev box. R4b adds
+//! no pool of its own. Since R17's PR 2, the SYSTEM-context DXGI arm's COPY-queue
+//! readback fills buffers from a pool of its own (`capture/cpu_pool.rs`). They
+//! come back when their frame drops, on this thread too for a frame the pump
+//! never took, which `publish` hands back. `Map`, scrap, GDI and WGC still
+//! allocate a buffer for each frame.
 
 #![cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 
@@ -3416,6 +3418,25 @@ mod tests {
         assert!(!dc_capture_stage(&s, true));
     }
 
+    /// FR-135 R17 PR 2 — a staged session opens its capture as the pump does:
+    /// on the paths that put it on the stage with `copy_readback` on, the open
+    /// the pump's opener hands the stage (`pace::dc_open`) carries the readback
+    /// and the session, so a SYSTEM-context capture reopened here keeps both.
+    #[test]
+    fn a_staged_session_s_open_carries_its_readback_and_its_session() {
+        let s = paths(None, Some("capture_wait,capture_stage,copy_readback"));
+        let session = bson::oid::ObjectId::new();
+        assert!(dc_capture_stage(&s, true), "on the stage");
+        assert_eq!(
+            crate::capture::pace::dc_open(true, &s, session),
+            crate::capture::pace::Open {
+                paced: true,
+                copy_readback: true,
+                session: Some(session)
+            }
+        );
+    }
+
     // ── The pump, read from `peer.rs` as compiled ───────────────────────────
 
     /// `text` as code, its comments dropped and all white space taken out (so a
@@ -3554,7 +3575,8 @@ mod tests {
         // Beside each branch, the old code as it was.
         for old in [
             "else { if pace_capture { drop(capturer); } \
-             capturer = capture::open_async(target_fps, downscale, pace_capture,",
+             capturer = capture::open_async(target_fps, downscale, \
+             capture::pace::dc_open(pace_capture, &media_paths, session_id),",
             "} else if let Some(area_pm) = arc.damage.area_permille(arc.width as u64 * arc.height as u64) \
              { area_judged = true; if idle_refine.area_major(area_pm) {",
             "return; } tracing::warn!(%session_id, codec_label, %e, \
@@ -3576,8 +3598,11 @@ mod tests {
             );
         }
         // And the stage's own reopen is the pump's paced open, with the hook
-        // that clears the pipeline's published capture (#3918).
-        let reopen = "Box::pin(capture::open_async(fps, downscale, pace_capture, \
+        // that clears the pipeline's published capture (#3918), and the
+        // session's `copy_readback` (R17 PR 2): a bare `pace_capture` would
+        // still compile, through `From<bool>`, with the readback off.
+        let reopen = "Box::pin(capture::open_async(fps, downscale, \
+                      capture::pace::dc_open(pace_capture, &paths, session_id), \
                       shared_media_waiting_hook(session_id, cdc.clone(), &opens),))";
         assert_eq!(code.matches(&code_of(reopen)).count(), 1, "{reopen}");
     }

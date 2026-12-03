@@ -533,6 +533,7 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         path_model: None,
         inflight_budget: None,
         video_deadline: None,
+        path_probe: None,
         relay_max_kbps: None,
         rate_slow_start: None,
         media_thread: None,

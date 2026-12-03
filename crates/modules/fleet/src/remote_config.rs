@@ -884,3 +884,48 @@ mod tests {
         }
     }
 }
+
+/// FR-148 P0 step 4b-7 — `path_probe`, the open-time train's switch, is the
+/// device's own, as `path_model`, `inflight_budget` and `video_deadline` are.
+#[cfg(test)]
+mod path_probe_tests {
+    use super::*;
+
+    /// The body has no field for it, so a push naming it lands in `rest`,
+    /// which the route reads only for a device-owned refusal: it is no
+    /// `external_*` key and no `DeviceSwitch`, so it is dropped unread with
+    /// the body's other unknown keys, as its siblings are. And
+    /// `DesiredConfig`, what the route stores and a device reconciles, cannot
+    /// hold it: read with it and written back, it carries none.
+    #[test]
+    fn desired_config_carries_no_path_probe() {
+        let body: DesiredConfigBody = serde_json::from_value(serde_json::json!({
+            "exec_enabled": true,
+            "path_probe": "open",
+        }))
+        .expect("a body");
+        assert_eq!(body.exec_enabled, Some(true));
+        assert_eq!(
+            body.rest.get("path_probe"),
+            Some(&serde_json::json!("open")),
+            "no field of the body takes it"
+        );
+        assert!(!names_a_device_owned_key(&body.rest));
+        assert_eq!(DeviceSwitch::named_in(&body.rest), None);
+        let stored: DesiredConfig = serde_json::from_value(serde_json::json!({
+            "exec_enabled": true,
+            "path_probe": "open",
+            "revision": 1,
+        }))
+        .expect("a desired config");
+        let json = serde_json::to_value(&stored).expect("serialises");
+        let keys: Vec<&str> = json
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(keys.contains(&"exec_enabled"), "{keys:?}");
+        assert!(!keys.contains(&"path_probe"), "{keys:?}");
+    }
+}
