@@ -76,14 +76,27 @@
 //   A held FFmpeg target landing (`deferred bitrate …`) prints `held b bps …`
 //   with the `why` it was handed out with. It is no new move.
 //
-// THE MESH RELAY'S T3 (FR-148 AC4)
+// THE MESH RELAY'S T3 (FR-148 AC4, O26)
 //
 //   An expiry of SCTP's retransmit timer (T3-rtx) sets the congestion window
-//   to one packet, 1,228 bytes (T3_CWND, the vendored SCTP's MTU), and nothing
-//   else sets it that low. A delivery line is a T3 line when its `loss` (fast
-//   retransmissions, T3 expiries over its samples) counts a T3, or when its
-//   `cwnd` was one packet at a sample's close. A line with a loss or a
-//   one-packet window prints a `loss` row, a T3 line's with `; T3`.
+//   to one packet, 1,228 bytes (T3_CWND, the vendored SCTP's MTU), and counts
+//   itself in the same place. A delivery line's `loss` (fast retransmissions,
+//   T3 expiries) sums its samples' counts, each the move between its sample's
+//   two reads of the gauges, so a line that carries `loss` is a T3 line when
+//   `loss` counts a T3, and only then (`t3Of`). Its window alone makes none:
+//   a one-packet window outlives its expiry while no SACK grows it (a stall
+//   the timer's backoff stretches past the line; a quiet stretch, as the
+//   window grows only with chunks waiting to be sent), an expiry no sample
+//   held leaves one too (before the first sample, or inside the open-time
+//   train's span, whose samples FR-148 D86 drops), and the train's window
+//   handle writes one packet from a snapshot, or onto a window, an expiry
+//   left, past its span too (FR-148 O26, windows.rs). Such a line, its `loss`
+//   counting no T3 and its `cwnd` one packet at a sample's close, prints
+//   `; one packet, no T3`: no T3 line, paired with no drop line, and its
+//   stall counted apart. A line without `loss`, from an agent before
+//   0.4.227, is a T3 line by its one-packet window, as every line was before
+//   O26. A line with a loss or a one-packet window prints a `loss` row, a T3
+//   line's with `; T3`.
 //   On the mesh relay (carrier `derp`) a node's DERP mux drops a carrier frame
 //   at four places, each counted (FR-148 D52, DROP_CAUSES): `stale`, an
 //   outbound frame that waited past its age bound; `full`, one the full
@@ -161,8 +174,14 @@
 //     another org than the agent's is read with --viewer-tenant.
 //   - A T3 count, on an agent before 0.4.227: its delivery lines carry no
 //     `loss`, so its T3 lines show only by the one-packet window, and their
-//     count prints `-`. A line whose samples were read without SCTP's gauges
-//     carries neither `loss` nor `cwnd`.
+//     count prints `-`; a stall that outlives its expiry's line reads as a T3
+//     line again in each line it spans. A line whose samples were read without
+//     SCTP's gauges carries neither `loss` nor `cwnd`.
+//   - Where a one-packet window with no T3 in its line came from: an expiry
+//     in a line before it, one no sample held, or the open-time train's write
+//     (THE MESH RELAY'S T3). The train's line counts the expiries of its train
+//     and its span (`t3_expiries`, `losses_after_stop`) and says its `reset`,
+//     but not the window it wrote, and this read does not read it.
 //   - The model's push-back, rule and fall, on an agent before FR-148 D46 B2,
 //     D48 (#4191) and D50 (#4231): its model lines carry none of the three
 //     fields, which print `-`, as the agent's own `-` (none yet) does.
@@ -268,8 +287,12 @@ const OPEN_AT_END_MS = 30000;
 /** FR-148 AC4: the congestion window a T3-rtx expiry leaves, one packet: the
  *  vendored SCTP's INITIAL_MTU (association/mod.rs), its `mtu` for good, to
  *  which the expiry sets the window (`self.cwnd = self.mtu;`,
- *  association_internal.rs). A fast retransmit sets it to ssthresh, four
- *  packets at least, and nothing else sets it. The self-test reads all three. */
+ *  association_internal.rs), counting itself there. A fast retransmit sets it
+ *  to ssthresh, four packets at least, and growth adds. FR-148 O26: the
+ *  window handle (windows.rs, the open-time train's) writes a snapshot's
+ *  window back, never under one MTU, and lowers toward it, never above the
+ *  window it finds: so one packet only from a snapshot, or onto a window, an
+ *  expiry left. The self-test reads each of these from the code (t3Of). */
 const T3_CWND = 1228;
 /** The /derp keepalive tick (derp.rs DERP_KEEPALIVE): the drop line (and the
  *  shed line before FR-148 D52) is written on it, so a drop is told at most
@@ -805,6 +828,35 @@ function movedOf(rec) {
 }
 
 /**
+ * FR-148 AC4 and O26: what a delivery line's `loss` and `cwnd` couples
+ * (`couple`) say of a T3-rtx expiry (THE MESH RELAY'S T3). `T3`: a T3 line.
+ * `window`: a line that carries `loss`, counts no expiry, and closed a sample
+ * in a one-packet window. null: neither.
+ *
+ * A line that carries `loss` (from 0.4.227) is read by its count alone. Each
+ * expiry counts itself where it cuts the window to one packet, and a sample's
+ * count is the difference between the gauges taken at its start and at its
+ * close, so the line's count holds every expiry its samples saw. Its window
+ * is no T3 by itself: the window an expiry cut stays one packet until a SACK
+ * grows it while something waits to be sent, past the line the expiry landed
+ * in (a stall the backed-off timer outlasts, an idle stretch), and an expiry
+ * no sample held leaves it too (one before the pump's first sample on its
+ * association, or inside the open-time train's span, whose samples FR-148
+ * D86 drops); and the train's window handle writes one packet from a
+ * snapshot, or onto a window, an expiry left, past its span too. A line
+ * without `loss`, from an agent before 0.4.227, is read by its window: such
+ * an agent writes `cwnd` without `loss`, and carries none of the train's
+ * writes (0.4.241 and later), so there only an expiry left one packet. The
+ * self-test pins each premise in the code.
+ */
+function t3Of(loss, cw) {
+  const onePacket = cw !== null && cw[0] === T3_CWND;
+  if (loss === null) return onePacket ? 'T3' : null;
+  if (loss[1] > 0) return 'T3';
+  return onePacket ? 'window' : null;
+}
+
+/**
  * FR-148 AC4 and D52: a T3 line at `t`, its samples from `span` ms before it,
  * against each node's /derp lines in time order (THE MESH RELAY'S T3). For
  * each node, the drop line that told a move (a count's since_last > 0)
@@ -891,12 +943,13 @@ function finishSession(s, windowEnd, nodes) {
   // FR-148 P0: `carried` counts the lines with the standing queue's fields,
   // `queued` those with a queued sample, `standingHigh` the highest standing.
   const del = { windows: 0, stalled: 0, longestMs: 0, stalledMs: 0, carried: 0, queued: 0, standingHigh: null };
-  // FR-148 AC4: the T3 lines (a T3 in `loss`, or a one-packet `cwnd`), the
-  // expiries `loss` counts and the lines carrying it, the stalled lines by
-  // whether they had a T3, and each T3 line's row for the pairing; by node
-  // (FR-148 D52) the pairings, the causes that moved, and the lines across
-  // which none moved on either node.
-  const t3 = { lines: 0, expiries: 0, carried: 0, stalledWith: 0, stalledWithout: 0, stalledUnread: 0, at: [], by: perNode(nodes, newBuckets), causes: perNode(nodes, () => ({})), quiet: 0 };
+  // FR-148 AC4: the T3 lines (t3Of: a T3 in `loss`, or, on a line without
+  // it, a one-packet `cwnd`), the expiries `loss` counts and the lines
+  // carrying it, the stalled lines by whether they had a T3 or, with none in
+  // their count, a one-packet window (FR-148 O26), and each T3 line's row for
+  // the pairing; by node (FR-148 D52) the pairings, the causes that moved,
+  // and the lines across which none moved on either node.
+  const t3 = { lines: 0, expiries: 0, carried: 0, stalledWith: 0, stalledWindow: 0, stalledWithout: 0, stalledUnread: 0, at: [], by: perNode(nodes, newBuckets), causes: perNode(nodes, () => ({})), quiet: 0 };
   const model = { n: 0, lastRx: null, maxRx: null, lastCap: null };
   let lastModelKey = null;
   let lastRuleAt = null;
@@ -1064,21 +1117,26 @@ function finishSession(s, windowEnd, nodes) {
             push(r.t, 'queue', kvAll(f, FIELDS.queue));
           }
         }
-        // FR-148 AC4: a T3-rtx expiry, by its count (`loss`, from 0.4.227) or
-        // by the one-packet window it leaves; a fast retransmission prints
-        // its row too, untagged. A line read without SCTP's gauges carries
-        // neither field, and its stall is counted apart.
+        // FR-148 AC4 and O26: a T3-rtx expiry, by its count (`loss`, from
+        // 0.4.227), or by the one-packet window it leaves on a line from an
+        // agent that counts none (t3Of). A one-packet window with no expiry
+        // in the count prints its row, `; one packet, no T3`, unpaired, and
+        // its stall counts apart; a fast retransmission prints its row too,
+        // untagged. A line read without SCTP's gauges carries neither field,
+        // and its stall is counted apart.
         const loss = couple(f.loss);
         const cw = couple(f.cwnd);
         if (loss) t3.carried++;
-        const isT3 = (loss !== null && loss[1] > 0) || (cw !== null && cw[0] === T3_CWND);
+        const rtx = t3Of(loss, cw);
+        const isT3 = rtx === 'T3';
         if (st !== null && st > 0) {
           if (isT3) t3.stalledWith++;
+          else if (rtx === 'window') t3.stalledWindow++;
           else if (loss !== null || cw !== null) t3.stalledWithout++;
           else t3.stalledUnread++;
         }
-        if (isT3 || (loss !== null && loss[0] > 0)) {
-          const e = push(r.t, 'loss', kvAll(f, FIELDS.loss) + (isT3 ? '; T3' : ''));
+        if (rtx !== null || (loss !== null && loss[0] > 0)) {
+          const e = push(r.t, 'loss', kvAll(f, FIELDS.loss) + (isT3 ? '; T3' : rtx === 'window' ? '; one packet, no T3' : ''));
           if (isT3) {
             t3.lines++;
             if (loss !== null) t3.expiries += loss[1];
@@ -1209,6 +1267,7 @@ function deviceOf(list, unattributed, nodes) {
       expiries: 0,
       carried: 0,
       stalledWith: 0,
+      stalledWindow: 0,
       stalledWithout: 0,
       stalledUnread: 0,
       pipes: {},
@@ -1261,7 +1320,7 @@ function deviceOf(list, unattributed, nodes) {
       m.sessions++;
       m.windows += x.del.windows;
       m.stalled += x.del.stalled;
-      for (const k of ['lines', 'expiries', 'carried', 'stalledWith', 'stalledWithout', 'stalledUnread']) m[k] += x.t3[k];
+      for (const k of ['lines', 'expiries', 'carried', 'stalledWith', 'stalledWindow', 'stalledWithout', 'stalledUnread']) m[k] += x.t3[k];
       for (const k of Object.keys(x.pipes)) m.pipes[k] = (m.pipes[k] || 0) + x.pipes[k];
       for (const n of Object.keys(m.by)) {
         for (const k of Object.keys(m.by[n])) {
@@ -1390,7 +1449,7 @@ function render(r) {
     if (x.carrier === MESH_RELAY) {
       const t = x.t3;
       L.push(`| mesh relay T3 (FR-148 AC4): delivery lines with a T3 / T3 expiries counted (delivery lines carrying loss) | ${t.lines} / ${t.carried ? t.expiries : '-'} (${t.carried} of ${x.del.windows}) |`);
-      L.push(`| mesh relay T3: stalled delivery lines with a T3 / without one / carrying neither loss nor cwnd | ${t.stalledWith} / ${t.stalledWithout} / ${t.stalledUnread} |`);
+      L.push(`| mesh relay T3: stalled delivery lines with a T3 / with no T3 but a one-packet window / with neither / carrying neither loss nor cwnd | ${t.stalledWith} / ${t.stalledWindow} / ${t.stalledWithout} / ${t.stalledUnread} |`);
       L.push(`| mesh relay T3: T3 lines by each node's nearest drop line with a count moved: within ${SHED_AFTER_MS / 1000} s after / only before, inside the line's span / none moved (of each, with a /derp lifecycle line between) | ${nodeCells(t.by, bucketCells)} |`);
       L.push(`| mesh relay T3: the causes that moved in that drop line, by node (T3 lines) | ${nodeCells(t.causes, causeCells)} |`);
       if (o.viewer) L.push(`| mesh relay T3: T3 lines across which no count moved on either node (a hold, or a loss below the overlay) | ${t.quiet} |`);
@@ -1425,7 +1484,7 @@ function render(r) {
   // FR-148 AC4's Read A, over the sessions on the mesh relay; and the /derp lines.
   const mr = d.mesh;
   L.push(`| mesh relay (carrier ${MESH_RELAY}, FR-148 AC4): sessions / delivery lines / stalled / with a T3 / T3 expiries counted (lines carrying loss) | ${mr.sessions} / ${mr.windows} / ${mr.stalled} / ${mr.lines} / ${mr.carried ? mr.expiries : '-'} (${mr.carried} of ${mr.windows}) |`);
-  L.push(`| mesh relay: stalled delivery lines with a T3 / without one / carrying neither loss nor cwnd; heartbeat windows transit-stalled | ${mr.stalledWith} / ${mr.stalledWithout} / ${mr.stalledUnread}; ${pipeCells(mr.pipes).share} |`);
+  L.push(`| mesh relay: stalled delivery lines with a T3 / with no T3 but a one-packet window / with neither / carrying neither loss nor cwnd; heartbeat windows transit-stalled | ${mr.stalledWith} / ${mr.stalledWindow} / ${mr.stalledWithout} / ${mr.stalledUnread}; ${pipeCells(mr.pipes).share} |`);
   L.push(`| mesh relay: T3 lines by each node's nearest drop line with a count moved: within ${SHED_AFTER_MS / 1000} s after / only before, inside the line's span / none moved (of each, with a /derp lifecycle line between) | ${nodeCells(mr.by, bucketCells)} |`);
   L.push(`| mesh relay: the causes that moved in that drop line, by node (T3 lines) | ${nodeCells(mr.causes, causeCells)} |`);
   if (o.viewer) L.push(`| mesh relay: T3 lines across which no count moved on either node (a hold, or a loss below the overlay) | ${mr.quiet} |`);
@@ -2034,12 +2093,83 @@ function selfTest() {
     const aint = lf(fs.readFileSync(path.join(sctp, 'association_internal.rs'), 'utf8'));
     const mtu = /\bconst INITIAL_MTU: u32 = (\d+);/.exec(amod);
     check('source: T3_CWND is the vendored SCTP\'s MTU, which nothing changes', mtu && Number(mtu[1]) === T3_CWND && aint.includes('let mtu = INITIAL_MTU;') && !/\bself\.mtu\s*=[^=]/.test(aint), mtu && mtu[1]);
+    // FR-148 AC4 and O26: t3Of's premises, from the code. (1) Each expiry
+    // counts itself where it cuts the window to one packet, and nothing else
+    // counts one; a sample's `loss` is the count between its two takes, and
+    // the line sums its samples': so a line's count holds every expiry its
+    // samples saw.
+    const gaugesRs = lf(fs.readFileSync(path.join(sctp, 'gauges.rs'), 'utf8'));
+    const mdl = lf(md);
+    check(
+      "source: a T3 expiry counts itself where it cuts the window to one packet, and only there; a sample's loss is the count between its two takes, and the line sums them",
+      /\n\s*self\.cwnd = self\.mtu;\n(?:\s*\/\/[^\n]*\n)*\s*self\.pending_queue\.gauges\(\)\.on_t3_expiry\(\);\n/.test(aint) &&
+        aint.split('self.cwnd = self.mtu;').length === 2 &&
+        aint.split('.on_t3_expiry()').length === 2 &&
+        /fn on_t3_expiry\(&self\) \{\s*self\.t3_expiries\.fetch_add\(1, Ordering::Relaxed\);\s*\}/.test(gaugesRs) &&
+        gaugesRs.includes('t3_expiries: self.t3_expiries.load(Ordering::Relaxed),') &&
+        mdl.includes('to.t3_expiries.saturating_sub(from.t3_expiries),') &&
+        mdl.includes('line.loss.1.saturating_add(q.loss.1),'),
+    );
+    // (2) `emit` writes `cwnd` and `loss` in one arm, from one QueueLine, and
+    // nowhere else: a line carries both or neither, so a line with `cwnd`
+    // and no `loss` comes from an agent before 0.4.227, which t3Of reads by
+    // its window.
+    const emitAt = mdl.indexOf('\npub fn emit(session_id: ObjectId, line: &LineReport) {');
+    const emitBody = emitAt < 0 ? '' : mdl.slice(emitAt, mdl.indexOf('\n}\n', emitAt));
+    const queueAt = emitBody.indexOf('queue($q:ident) $($rest:tt)*) => {');
+    const queueArm = queueAt < 0 ? '' : emitBody.slice(queueAt, emitBody.indexOf('};', queueAt));
+    check(
+      'source: the delivery line writes cwnd and loss in one arm of emit, from one QueueLine, and nowhere else: a line carries both or neither',
+      queueArm.includes('cwnd = ?$q.cwnd,') && queueArm.includes('loss = ?$q.loss,') && emitBody.split('cwnd = ').length === 2 && emitBody.split('loss = ').length === 2,
+      queueArm.slice(0, 60),
+    );
+    // (3) One packet comes from an expiry, or from the window handle given a
+    // one-packet snapshot (FR-148 D35, O26). The window starts at 4,380, two
+    // packets at least; a fast retransmit sets it to ssthresh, four packets
+    // at least; growth adds; the handle's two writes come from windows.rs
+    // alone, each floored at one MTU; and the agent calls the handle from the
+    // open-time train alone (media_probe.rs). A change that writes the window
+    // anywhere else fails here: read t3Of and THE MESH RELAY'S T3 again.
+    const rsOf = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? rsOf(path.join(dir, e.name)) : /\.rs$/.test(e.name) && !/_test\.rs$/.test(e.name) ? [path.join(dir, e.name)] : []));
+    const sctpSrc = path.join(__dirname, '..', 'crates', 'vendored', 'webrtc-sctp', 'src');
+    const cwndWrites = [];
+    const handleWrites = [];
+    for (const file of rsOf(sctpSrc)) {
+      const rel = path.relative(sctpSrc, file).split(path.sep).join('/');
+      const body = lf(fs.readFileSync(file, 'utf8'));
+      for (const m of body.matchAll(/^[ \t]*(?![ \t]|\/\/)([^\n]*\.cwnd\s*[-+*\/]?=(?!=)[^\n]*)$/gm)) cwndWrites.push(`${rel}: ${m[1].replace(/\s*\/\/.*$/, '')}`);
+      for (const m of body.matchAll(/\.(write_windows|write_cwnd)\(/g)) handleWrites.push(`${rel}: ${m[1]}`);
+    }
+    const ai = 'association/association_internal.rs: ';
     const halve = 'self.ssthresh = std::cmp::max(self.cwnd / 2, 4 * self.mtu);';
     const sets = Array.from(aint.matchAll(/^\s*(.*)\n\s*self\.cwnd = ([^;]+);/gm), (m) => `${m[1]} => ${m[2]}`);
+    const wnd = lf(fs.readFileSync(path.join(sctp, 'windows.rs'), 'utf8'));
+    const handleCalls = rsOf(src).filter((file) => /\btry_(?:restore|lower)\(/.test(fs.readFileSync(file, 'utf8'))).map((file) => path.relative(src, file).split(path.sep).join('/'));
     check(
-      'source: only a T3 expiry sets cwnd to one packet: it starts at 4,380 at least two packets, a fast retransmit sets it to ssthresh (four packets at least), and the rest adds',
-      aint.includes('let cwnd = std::cmp::min(4 * mtu, std::cmp::max(2 * mtu, 4380));') && sets.length === 2 && sets.includes(`${halve} => self.ssthresh`) && sets.includes(`${halve} => self.mtu`),
-      sets.join(' | '),
+      'source: one packet comes from a T3 expiry or from the window handle given a one-packet snapshot: the window starts at 4,380, a fast retransmit sets it to ssthresh (four packets at least), growth adds, the handle writes from windows.rs alone and never under one MTU, and the agent calls it from the train alone',
+      aint.includes('let cwnd = std::cmp::min(4 * mtu, std::cmp::max(2 * mtu, 4380));') &&
+        JSON.stringify(cwndWrites.slice().sort()) ===
+          JSON.stringify(
+            [
+              'self.cwnd += std::cmp::min(total_bytes_acked as u32, self.cwnd);',
+              'self.cwnd += self.mtu;',
+              'self.cwnd = self.ssthresh;',
+              'self.cwnd = self.mtu;',
+              'self.cwnd = to.cwnd;',
+              'self.cwnd = cwnd;',
+            ]
+              .map((w) => ai + w)
+              .sort(),
+          ) &&
+        JSON.stringify(sets.slice().sort()) ===
+          JSON.stringify(
+            [`${halve} => self.ssthresh`, `${halve} => self.mtu`, 'pub(crate) fn write_windows(&mut self, to: &super::windows::Windows) { => to.cwnd', 'pub(crate) fn write_cwnd(&mut self, cwnd: u32) { => cwnd'].sort(),
+          ) &&
+        JSON.stringify(handleWrites.slice().sort()) === JSON.stringify(['association/windows.rs: write_cwnd', 'association/windows.rs: write_windows']) &&
+        wnd.includes('let cwnd = to.cwnd.max(ai.mtu);\n        ai.write_windows(&Windows { cwnd, ..*to });') &&
+        wnd.includes('let after = before.min(to.cwnd.max(in_flight).max(ai.mtu));\n        ai.write_cwnd(after);') &&
+        JSON.stringify(handleCalls) === JSON.stringify(['media_probe.rs']),
+      [cwndWrites.join(' | '), sets.join(' | '), handleWrites.join(' | '), handleCalls.join(' | ')].join(' || '),
     );
     // FR-148 AC4 and D52: derp.rs `run` writes the drop line on its keepalive
     // tick when a count moved (`DropLine::due`, `DropLine::log`), and every
@@ -2587,7 +2717,7 @@ function selfTest() {
   check('AC4: each shed line a row, its time, dropped_stale and since_last', acl.filter((l) => / {2}shed {5}/.test(l)).join('\n') === wantShed.join('\n'), acl.filter((l) => / {2}shed {5}/.test(l)).join(' | '));
   check('AC4: each lifecycle line a row, its word and its counts', acl.filter((l) => / {2}derp {5}/.test(l)).join('\n') === wantDerp.join('\n'), acl.filter((l) => / {2}derp {5}/.test(l)).join(' | '));
   const MESH = '| mesh relay T3 (FR-148 AC4): delivery lines with a T3 / T3 expiries counted (delivery lines carrying loss) | ';
-  const STALLED = '| mesh relay T3: stalled delivery lines with a T3 / without one / carrying neither loss nor cwnd | ';
+  const STALLED = '| mesh relay T3: stalled delivery lines with a T3 / with no T3 but a one-packet window / with neither / carrying neither loss nor cwnd | ';
   const PAIRS = "| mesh relay T3: T3 lines by each node's nearest drop line with a count moved: within 25 s after / only before, inside the line's span / none moved (of each, with a /derp lifecycle line between) | ";
   const CAUSES = '| mesh relay T3: the causes that moved in that drop line, by node (T3 lines) | ';
   const QUIET = '| mesh relay T3: T3 lines across which no count moved on either node (a hold, or a loss below the overlay) | ';
@@ -2598,20 +2728,20 @@ function selfTest() {
   };
   check(
     'AC4: the session rows on the mesh relay, from an agent with loss',
-    [`${MESH}5 / 8 (9 of 9) |`, `${STALLED}3 / 1 / 0 |`, `${PAIRS}agent 2 (1) / 1 (0) / 2 (1) |`, `${CAUSES}agent stale 3 |`].every((l) => sessionRows(1).includes(l)) && !sessionRows(1).some((l) => l.startsWith(QUIET)),
+    [`${MESH}5 / 8 (9 of 9) |`, `${STALLED}3 / 0 / 1 / 0 |`, `${PAIRS}agent 2 (1) / 1 (0) / 2 (1) |`, `${CAUSES}agent stale 3 |`].every((l) => sessionRows(1).includes(l)) && !sessionRows(1).some((l) => l.startsWith(QUIET)),
     sessionRows(1).filter((l) => l.startsWith('| mesh')).join(' | '),
   );
   check('AC4: a TURN session prints no mesh relay rows', !sessionRows(2).some((l) => l.startsWith('| mesh')));
   check(
     'AC4: the session rows of an agent before 0.4.227: expiries not counted (-), a stall read without gauges apart',
-    [`${MESH}1 / - (0 of 2) |`, `${STALLED}1 / 0 / 1 |`, `${PAIRS}agent 0 (0) / 0 (0) / 1 (0) |`, `${CAUSES}agent - |`].every((l) => sessionRows(3).includes(l)),
+    [`${MESH}1 / - (0 of 2) |`, `${STALLED}1 / 0 / 0 / 1 |`, `${PAIRS}agent 0 (0) / 0 (0) / 1 (0) |`, `${CAUSES}agent - |`].every((l) => sessionRows(3).includes(l)),
     sessionRows(3).filter((l) => l.startsWith('| mesh')).join(' | '),
   );
   check(
     'AC4: the device rows: the mesh relay sessions summed, every /derp line counted, the one outside the sessions too',
     [
       `| mesh relay (carrier ${MESH_RELAY}, FR-148 AC4): sessions / delivery lines / stalled / with a T3 / T3 expiries counted (lines carrying loss) | 2 / 11 / 6 / 6 / 8 (9 of 11) |`,
-      '| mesh relay: stalled delivery lines with a T3 / without one / carrying neither loss nor cwnd; heartbeat windows transit-stalled | 4 / 1 / 1; 0 of 0 (-) |',
+      '| mesh relay: stalled delivery lines with a T3 / with no T3 but a one-packet window / with neither / carrying neither loss nor cwnd; heartbeat windows transit-stalled | 4 / 0 / 1 / 1; 0 of 0 (-) |',
       "| mesh relay: T3 lines by each node's nearest drop line with a count moved: within 25 s after / only before, inside the line's span / none moved (of each, with a /derp lifecycle line between) | agent 2 (1) / 1 (0) / 3 (1) |",
       '| mesh relay: the causes that moved in that drop line, by node (T3 lines) | agent stale 3 |',
       "| /derp lines, the agent's, every relay node: drop lines (moves summed by cause) / lifecycle lines by state | 6 (stale 60) / connected 3, closed 2, connect-failed 1, lb-no-pod 1, frozen 1 |",
@@ -2806,6 +2936,117 @@ function selfTest() {
   const found5 = leaks(JSON.stringify(serverRows(leaky5, d5Agent).map((x) => x.f))).join(',');
   leaky5[4].$project.f.$switch.branches[KINDS.findIndex((d) => d.k === 'drops')].then.relay = { $cond: [{ $isNumber: '$lines.fields.relay' }, '$lines.fields.relay', '$$REMOVE'] };
   check("D52: the search finds a drop line's relay in a read that lets it out, and the numbers-only layer alone keeps it in", found5 === 'central,example.net' && leaks(JSON.stringify(serverRows(leaky5, d5Agent).map((x) => x.f))).length === 0, found5);
+  // FR-148 O26: t3Of on each shape a line can take: `loss` and `cwnd` as an
+  // agent from 0.4.227 writes them, `cwnd` alone as one before it writes it,
+  // neither (no gauges).
+  check(
+    'O26: t3Of reads a line with loss by its count alone, and a line without it by its one-packet window',
+    JSON.stringify([
+      t3Of([0, 1], [1228, 9000]),
+      t3Of([0, 2], [4912, 9000]),
+      t3Of([0, 0], [1228, 40000]),
+      t3Of([2, 0], [1228, 1228]),
+      t3Of([1, 0], [4912, 9000]),
+      t3Of(null, [1228, 50000]),
+      t3Of(null, [4912, 50000]),
+      t3Of(null, null),
+    ]) === JSON.stringify(['T3', 'T3', 'window', 'window', null, 'T3', null, null]),
+  );
+  // FR-148 O26, end to end. Session R on the mesh relay, from an agent with
+  // `loss` that runs the open-time train; session P on the mesh relay, from
+  // an agent before 0.4.227. (i) The train's restore wrote back a one-packet
+  // window, from a snapshot an expiry left before its first write (in the
+  // sample FR-148 D86 dropped, so in no line), and the first sample after the
+  // span closed in it: no expiry in the line. (ii) One expiry, and a stall
+  // over two lines after it: the backed-off timer fires next after the second
+  // line, and nothing acknowledged grows the window, so that line closes
+  // every sample in one packet and counts no expiry. A drop line 8 s after
+  // each of (i) and (ii)'s second line: only the T3 line is paired. (iii) The
+  // same stall from an agent before 0.4.227, whose lines carry no `loss`:
+  // both T3 lines by their window, as before. The train's own line is in the
+  // rows, and the read does not take it.
+  const s26r = oid('d3a6');
+  const s26p = oid('d3a7');
+  const o26Lines = [
+    raw(2000, 'session carrier recorded (FR-102 P9c)', { session_id: s26r, carrier: MESH_RELAY, relay_transport: 'none', local_typ: 'Host', remote_typ: 'Host' }),
+    raw(2004, 'path train (FR-148 P0, 4b)', { session_id: s26r, pump: 'ffmpeg-dc', entry: 'open', ran: true, end: 'stopped', stop: 'delay', carrier: 'derp', ssthresh_at_start: 4912, t3_expiries: 0, losses_after_stop: '(0,0)', cwnd_at_handoff: 1228, reset: 'restored', reset_refusal: 'none' }),
+    dq(2012, s26r, { cwnd: '(1228, 40000)' }),
+    dropRaw(2020, 'central', { stale: [6, 6], full: [0, 0], backpressure: [0, 0], unrouted: [0, 0] }),
+    dq(2022, s26r, { stalled_ms: 3000, delivery_samples: '(3, 0, 2)', acked_bytes: 40000, cwnd: '(1228, 64000)', ssthresh: 32000, pending_high: 180000, loss: '(0, 1)' }),
+    dq(2032, s26r, { stalled_ms: 10000, delivery_samples: '(0, 0, 5)', acked_bytes: 0, ack_ms: 'None', standing_ms: 'None', inflight: '(1228, 1228)', cwnd: '(1228, 1228)', ssthresh: 32000, pending_high: 400000 }),
+    dropRaw(2040, 'central', { stale: [9, 3], full: [0, 0], backpressure: [0, 0], unrouted: [0, 0] }),
+    raw(2100, 'session carrier recorded (FR-102 P9c)', { session_id: s26p, carrier: MESH_RELAY, local_typ: 'Host', remote_typ: 'Host' }),
+    raw(2112, DL, { session_id: s26p, span_ms: 10000, delivery_samples: '(3, 0, 2)', backlogged_bps: 'None', app_limited_bps: 'None', stalled_ms: 3000, standing_ms: 'Some((40, 1900))', queued: 0, inflight: '(52000, 52000)', cwnd: '(1228, 64000)', rwnd_low: 1040000 }),
+    raw(2122, DL, { session_id: s26p, span_ms: 10000, delivery_samples: '(0, 0, 5)', backlogged_bps: 'None', app_limited_bps: 'None', stalled_ms: 10000, standing_ms: 'None', queued: 0, inflight: '(1228, 1228)', cwnd: '(1228, 1228)', rwnd_low: 1040000 }),
+  ];
+  const o26Set = { tenant: FX.tenant, agent: FX.agent, from: new Date(at(B + 1900)), to: new Date(at(B + 2400)), limit: 1000 };
+  const o26Served = serverRows(timelinePipeline(o26Set), o26Lines);
+  const o26Ids = masks();
+  const o26Printed = o26Served.map((x) => rowOut(x, o26Ids));
+  const o26Text = rowsHead(o26Set, {})
+    .concat(
+      o26Printed.map((x) => JSON.stringify(x)),
+      [rowsTail(o26Printed.length, o26Set.limit)],
+    )
+    .join('\n');
+  const o26 = render(fold(o26Printed, readOpts(o26Set, false, {})));
+  const o26l = o26.split('\n');
+  const o26Loss = o26l.filter((l) => / {2}loss {5}/.test(l));
+  const o26Session = (n) => {
+    const a = o26l.findIndex((l) => l.startsWith(`## session ${n}: `));
+    const b = o26l.findIndex((l, i) => i > a && /^## /.test(l));
+    return o26l.slice(a, b);
+  };
+  check(
+    "O26: every line read but the train's own, two sessions, in order",
+    o26Served.length === o26Lines.length - 1 && !o26Served.some((x) => /^path train/.test(x.m)) && !o26Text.includes('path train') && !o26.includes('path train'),
+    o26Served.map((x) => x.m).join(' | '),
+  );
+  check(
+    "O26 (i): a one-packet window the train restored, with no T3 in the line: its loss row says so, unpaired",
+    o26Loss[0] === `${at3(2012, 'loss')}span_ms=10000 stalled_ms=0 acked_bytes=1250000 loss=(0, 0) cwnd=(1228, 40000) pending_high=2400; one packet, no T3`,
+    o26Loss[0],
+  );
+  check(
+    'O26 (ii): a stall over two lines after one T3: the T3 line paired, the line after it one packet with no T3, unpaired',
+    o26Loss[1] === `${at3(2022, 'loss')}span_ms=10000 stalled_ms=3000 acked_bytes=40000 loss=(0, 1) cwnd=(1228, 64000) pending_high=180000; T3; agent: after +18.0 s: stale 3` &&
+      o26Loss[2] === `${at3(2032, 'loss')}span_ms=10000 stalled_ms=10000 acked_bytes=0 loss=(0, 0) cwnd=(1228, 1228) pending_high=400000; one packet, no T3` &&
+      o26l.includes(`${at3(2032, 'stall')}span_ms=10000 delivery_samples=(0, 0, 5) backlogged_bps=- app_limited_bps=- stalled_ms=10000`),
+    o26Loss.slice(1, 3).join(' | '),
+  );
+  check(
+    "O26 (i, ii): session R's rows: one T3 line and its expiry, the stall in a one-packet window counted apart, one pairing",
+    [`${MESH}1 / 1 (3 of 3) |`, `${STALLED}1 / 1 / 0 / 0 |`, `${PAIRS}agent 1 (0) / 0 (0) / 0 (0) |`, `${CAUSES}agent stale 1 |`].every((l) => o26Session(1).includes(l)),
+    o26Session(1)
+      .filter((l) => l.startsWith('| mesh'))
+      .join(' | '),
+  );
+  check(
+    'O26 (iii): an agent before 0.4.227: a one-packet window is a T3 line, in each line of the stall',
+    o26Loss[3] === `${at3(2112, 'loss')}span_ms=10000 stalled_ms=3000 acked_bytes=- loss=- cwnd=(1228, 64000) pending_high=-; T3; agent: none moved (the span's start to +25.0 s)` &&
+      o26Loss[4] === `${at3(2122, 'loss')}span_ms=10000 stalled_ms=10000 acked_bytes=- loss=- cwnd=(1228, 1228) pending_high=-; T3; agent: none moved (the span's start to +25.0 s)` &&
+      o26Loss.length === 5,
+    o26Loss.slice(3).join(' | '),
+  );
+  check(
+    "O26 (iii): session P's rows: two T3 lines by their window, no expiry counted, both stalls with a T3",
+    [`${MESH}2 / - (0 of 2) |`, `${STALLED}2 / 0 / 0 / 0 |`, `${PAIRS}agent 0 (0) / 0 (0) / 2 (0) |`, `${CAUSES}agent - |`].every((l) => o26Session(2).includes(l)),
+    o26Session(2)
+      .filter((l) => l.startsWith('| mesh'))
+      .join(' | '),
+  );
+  check(
+    'O26: the device rows, both sessions summed',
+    [
+      `| mesh relay (carrier ${MESH_RELAY}, FR-148 AC4): sessions / delivery lines / stalled / with a T3 / T3 expiries counted (lines carrying loss) | 2 / 5 / 4 / 3 / 1 (3 of 5) |`,
+      '| mesh relay: stalled delivery lines with a T3 / with no T3 but a one-packet window / with neither / carrying neither loss nor cwnd; heartbeat windows transit-stalled | 3 / 1 / 0 / 0; 0 of 0 (-) |',
+      "| mesh relay: T3 lines by each node's nearest drop line with a count moved: within 25 s after / only before, inside the line's span / none moved (of each, with a /derp lifecycle line between) | agent 1 (0) / 0 (0) / 2 (0) |",
+      '| mesh relay: the causes that moved in that drop line, by node (T3 lines) | agent stale 1 |',
+    ].every((l) => o26l.includes(l)),
+    o26l.filter((l) => /^\| mesh relay[:( ]/.test(l)).join(' | '),
+  );
+  check('O26: no undefined or NaN', !/undefined|NaN/.test(o26), (o26.match(/.{0,40}(undefined|NaN).{0,40}/) || [''])[0]);
+  check('O26: the --rows text, read back offline, renders byte for byte as the direct read', renderRows([o26Text], {}) === o26, firstDiffOf(o26, renderRows([o26Text], {})));
   // 3. Masking: a full id and an address in a field print neither.
   const leak = fold(
     [
