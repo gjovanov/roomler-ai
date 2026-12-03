@@ -435,7 +435,7 @@ enum Command {
     /// trigger would at a session: one frame through the D3D12 copies, each
     /// compared with D3D11's, then fed to NVENC. Prints the key, the child's
     /// lines, the fold, and the verdict file it would write. Windows, a
-    /// `system-context` build. It never writes the agent's own verdict.
+    /// `system-context` build. It never writes the daemon's own verdict.
     #[command(name = "gpu-cross-smoke")]
     GpuCrossSmoke {
         /// `duplicate` (the panel's output, which needs the `Default`
@@ -452,7 +452,7 @@ enum Command {
         #[arg(long)]
         cells: Option<String>,
         /// Write the verdict file here (its directory must exist, and must not
-        /// be the agent's own). Without it nothing is written.
+        /// be the daemon's own). Without it nothing is written.
         #[arg(long)]
         write: Option<std::path::PathBuf>,
     },

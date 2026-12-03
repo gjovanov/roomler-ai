@@ -741,16 +741,16 @@ that opens encoders must read it (`cells_to_prove`,
 shows is in [remote-control.md §5.1h](remote-control.md#the-cross-adapter-proof-fr-135-r17).
 
 **The planted fault and the diagnostic.** `roomlerd gpu-cross-smoke` runs the parent's real
-path by hand (`smoke`, `agents/roomlerd/src/encode/caps/cross.rs:199`): the same spawn,
+path by hand (`smoke`, `agents/roomlerd/src/encode/caps/cross.rs:221`): the same spawn,
 bounds, job tie and fold, and it prints the key, the child's lines, the fold and the file it
 would write.
 
 | Flag | Default | What |
 |---|---|---|
 | `--source` | `duplicate` | `stand-in` proves on a texture of the child's own, shared as the duplication's is: the pipeline, never a verdict (a stand-in's file reads as none) |
-| `--fault <step>` | none | the child aborts as it starts that step (`ROOMLERD_CAPS_CROSS_FAULT`): `0xC0000409` on Windows, a fault by `is_fault`'s list. Every other spawn removes the variable, so a service whose environment carries it plants nothing |
+| `--fault <step>` | none | the child aborts as it starts that step: `0xC0000409` on Windows, a fault by `is_fault`'s list. The child's inputs travel as ONE variable, `ROOMLERD_CAPS_CROSS_INPUT` (JSON: the cells, the source, the fault), which the parent builds from the cells and these flags, and the child reads once. Every spawn removes the one it inherits, and the daemon's trigger builds it with no fault and no source, so a service whose environment carries one plants nothing |
 | `--cells` | `av1_nvenc,h264_nvenc,hevc_nvenc` | the NVENC cells to carry the frame to, or `none`. The child reads `zero_copy` as a session's does, so on a host with it unset each cell opens on CPU frames and is refused (`it opened on CPU frames (default_off)`), a cell a session never carries to (above); `ROOMLERD_ZERO_COPY=1` on the run proves the form |
-| `--write <path>` | nothing written | where to write the verdict file; never the agent's own directory, which only a session writes |
+| `--write <path>` | nothing written | where to write the verdict file; never the daemon's own directory, which only a session writes: the folder of its `gpu-cross.json`, or the service's data root, `roomler` below the machine's `ProgramData` as `appdirs` names it, never a variable |
 
 ### The device is online while its first probe runs (#3439)
 

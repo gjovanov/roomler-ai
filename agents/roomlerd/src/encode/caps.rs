@@ -1481,9 +1481,9 @@ mod child {
     /// The `caps-probe` command: `extra` on top of the recursion guard, the S2
     /// config fallbacks and `list`.
     ///
-    /// FR-135 R17 — the knobs only the diagnostic gives a child
-    /// (`gpu_cross::DIAGNOSTIC_ONLY`) are removed unless `extra` names them, so
-    /// a service whose environment carries one plants nothing.
+    /// FR-135 R17 — the `gpu-cross` child's inputs (`gpu_cross::INPUT_ENV`) are
+    /// removed unless `extra` names them, so a service whose environment
+    /// carries them plants nothing: a fault comes from the diagnostic alone.
     pub(super) fn child_command(
         exe: std::path::PathBuf,
         list: &[LearnedDeny],
@@ -1498,9 +1498,9 @@ mod child {
             .envs(tunnel_core::env::config_fallbacks_for_child())
             // #3267 — process-local too, and the deny the next run depends on.
             .envs(cells::list_for_child(list));
-        for knob in crate::encode::gpu_cross::DIAGNOSTIC_ONLY {
-            cmd.env_remove(knob);
-        }
+        // FR-135 R17 — a `gpu-cross` child's inputs come from `extra` alone,
+        // never from this process's own environment.
+        cmd.env_remove(crate::encode::gpu_cross::INPUT_ENV);
         cmd.envs(extra.iter().map(|(k, v)| (*k, v.as_str())))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())

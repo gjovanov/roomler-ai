@@ -76,18 +76,18 @@ pub(crate) mod trigger;
 pub(crate) const MARKER: &str = "ROOMLER_CAPS_CROSS:";
 /// `ROOMLERD_CAPS_PHASE`'s value for this phase.
 pub(crate) const PHASE: &str = "gpu-cross";
-/// The NVENC cells whose `cross_adapter` form the child proves: those the
-/// `gpu` phase proved.
-pub(crate) const NAMES_ENV: &str = "ROOMLERD_CAPS_CROSS_NAMES";
-/// `<step>`: the child aborts as it starts that step, the planted fault. Only
-/// the diagnostic sets it. Every other spawn removes it ([`DIAGNOSTIC_ONLY`]).
-pub(crate) const FAULT_ENV: &str = "ROOMLERD_CAPS_CROSS_FAULT";
-/// `stand-in`: the child proves on a texture of its own instead of a
-/// duplicated frame ([`Source::StandIn`]). Only the diagnostic sets it.
-pub(crate) const SOURCE_ENV: &str = "ROOMLERD_CAPS_CROSS_SOURCE";
-/// The knobs only the diagnostic subcommand gives a child. Every other spawn
-/// removes them, so a service whose environment carries one plants nothing.
-pub(crate) const DIAGNOSTIC_ONLY: [&str; 2] = [FAULT_ENV, SOURCE_ENV];
+/// The child's inputs, as ONE variable it reads once: a JSON object
+/// (`caps::cross::Input`) of the NVENC cells whose `cross_adapter` form it
+/// proves (those the `gpu` phase proved) and, from the diagnostic only, its
+/// `source` (`stand-in`: a texture of its own instead of a duplicated frame,
+/// [`Source::StandIn`]) and its planted `fault` (`<step>`: it aborts as it
+/// starts that step). The parent builds it from the cells and its knobs, and
+/// only the diagnostic sets a knob. Every `caps-probe` spawn removes the
+/// variable unless its caller names it (`caps::child::child_command`), so a
+/// service whose environment carries one plants nothing: a fault or a
+/// stand-in reaches a child only from the diagnostic, never from the
+/// daemon's trigger.
+pub(crate) const INPUT_ENV: &str = "ROOMLERD_CAPS_CROSS_INPUT";
 /// Next to `caps-cache.json`.
 pub(crate) const FILE_NAME: &str = "gpu-cross.json";
 /// Bumped when the file's meaning changes. A file of another version reads as
@@ -451,7 +451,7 @@ pub(crate) struct Out {
     /// `caps::child::PROGRESS` and `NO_OPEN`: a step's line, and its end.
     pub(crate) progress: &'static str,
     pub(crate) no_open: &'static str,
-    /// The planted fault's step ([`FAULT_ENV`]), read in the child only.
+    /// The planted fault's step ([`INPUT_ENV`]'s `fault`), read in the child only.
     pub(crate) fault: Option<String>,
 }
 
