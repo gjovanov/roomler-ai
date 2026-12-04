@@ -165,11 +165,9 @@ org-relay grants, so a change of who holds which role reaches the nodes when the
 are recompiled. Every write that changes it (assign, unassign, delete, adding a
 member, an invite's redemption, registration with an invite) calls
 `HookRegistry::org_roles_changed` (`crates/core/src/hooks.rs:427`) after its write,
-as do an edit of a role's permissions (`crates/api/src/routes/role.rs:229`), of a
-device's allow-list or owner (`crates/modules/fleet/src/agent.rs:2129`, `:2179`) and of
-its exec allow-list when its users or roles change
-(`crates/modules/fleet/src/agent_exec.rs:1040`), which change what a role or a device
-admits (FR-163). A removal from the org re-fans it too
+as do an edit of a role's permissions (`crates/api/src/routes/role.rs:229`) and of a
+device's allow-list or owner (`crates/modules/fleet/src/agent.rs:2129`, `:2179`), which change
+what a role or a device admits (FR-163). A removal from the org re-fans it too
 (`crates/modules/network/src/membership.rs:110`).
 The network module's hook (`crates/modules/network/src/membership.rs:85`) re-fans the
 org 750 ms later, and only while the org's overlay ACL is `warn` or `enforce`

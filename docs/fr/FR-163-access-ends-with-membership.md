@@ -143,9 +143,9 @@ flowchart LR
 | Switch | Default | Turns off |
 |---|---|---|
 | `rc.access_ends` (`crates/config/src/settings.rs:1262`) | `true` | the ends at a change and at the re-check |
-| `rc.access_recheck_secs` (`:1268`) | `60` | (the period, not a switch) |
+| `rc.access_recheck_secs` (`:1269`) | `60` | (the period, not a switch) |
 
-The admission rule at every gate has no switch. `rc.access_bus_drop` (`:1274`) is a test's: `serde(skip)`, so no
+The admission rule at every gate has no switch. `rc.access_bus_drop` (`:1275`) is a test's: `serde(skip)`, so no
 variable and no file sets it.
 
 ### Tests
@@ -187,9 +187,10 @@ nothing new.
 
 ```mermaid
 flowchart LR
-    W["P1's changes, and an edit of a device's exec or SSH allow-list"] --> H["core.hooks"]
+    W["P1's changes, and an edit of a device's SSH allow-list"] --> H["core.hooks"]
     H --> F["fleet: the exec calls its hub holds"]
     H --> N["network: SSH grants and open forwards"]
+    X["an edit of a device's exec allow-list"] --> F
     F --> FB["PodBus rc.exec_access_recheck → the other pods"]
     N --> NB["PodBus net.access_recheck → the other pods"]
     T["each pod, every rc.access_recheck_secs"] --> F
@@ -209,9 +210,11 @@ flowchart LR
   sockets it holds, and its flow table. Each answers its own `PodBus` class at once and queues the pass with P1's
   `PassQueue`, which moves to fleet with `Cause` and the lookup of the other pods (re-exported where P1 has them).
   Every `rc.access_recheck_secs` each pod runs both passes from the database.
-- **The triggers.** P1's, and an edit of a device's exec or SSH allow-list (`set_policy`,
-  `crates/modules/fleet/src/agent_exec.rs:980`; `crates/modules/network/src/routes/agent_ssh.rs:935`), which fires
-  `org_roles_changed` when its allowed users or roles change.
+- **The triggers.** P1's; an edit of a device's exec allow-list (`set_policy`,
+  `crates/modules/fleet/src/agent_exec.rs:980`), which queues fleet's own pass over the org's exec calls when its
+  allowed users or roles change, and only while `rc.device_access_ends` is on (`:1054`); and an edit of its SSH
+  allow-list (`crates/modules/network/src/routes/agent_ssh.rs:935`), which fires `org_roles_changed` when its
+  allowed users or roles change.
 - **The wire.** New `ServerMsg` tags `rc:ssh.revoke`, `rc:tunnel.tcp.end` and `rc:tunnel.udp.end` (and
   `rc:tunnel.flows`, D6), each sent only to a connection whose `AgentCaps.rpc` holds its verb, `ssh-revoke` or
   `tunnel-flow-end`, matched by equality (`RpcCap`, `crates/remote_control/src/models.rs:1020`). A device that
@@ -331,6 +334,7 @@ Each PR is green on its own and carries its docs; one agent release carries the 
 - A database error on the request path answers `internal`, which the viewer does not retry in a reconnect cycle; a
   retryable answer for every read on that path is later work.
 - The command-line tunnel client's own end of a flow its exit closed: a CLI release.
+- A cancel owed to a device that is away when the call ends is not sent again at its reconnect.
 
 ## Related
 

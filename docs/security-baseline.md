@@ -378,8 +378,8 @@ admitted ends with it, on every pod.** The spec is
   member of the device's org, holding `EXEC_DEVICE` there, and on the device's exec
   allow-list, by the rules a new call's gates 2 and 3 run (`the_right`, `the_allow_list`,
   `crates/modules/fleet/src/access.rs:219`, `:249`). A call the decision does not admit
-  is answered at once, refused `no_permission` or `caller_not_allowed`, and its command
-  ends on the device (`end_call`, `crates/modules/fleet/src/access.rs:329`;
+  is answered at once, refused `no_permission` or `caller_not_allowed`, and its device
+  is told once to end the command (`end_call`, `crates/modules/fleet/src/access.rs:329`;
   [fleet-rpc.md](fleet-rpc.md#a-call-in-flight-ends-with-its-callers-access-fr-163)).
 - ⚠️ **A read that fails decides nothing.** A re-check or a resume whose read fails
   leaves the session as it is until the next decision, and a pass leaves a Fleet RPC

@@ -115,11 +115,16 @@ the caller's deadline
 command nobody answers. A cancel resolves its caller the same way: the device
 answers `rc:rpc.cancel` with an `rc:rpc.result` carrying `error`
 ([`hub.rs:3501`](../crates/modules/fleet/src/hub.rs#L3501)), at whatever point
-the command has reached. A question still waiting on the device's person is
-withdrawn and its panel taken down, a command approved and not started does not
-start, and a running one is killed with its process tree (`withdraw_exec`,
-[`signaling.rs:9921`](../agents/roomlerd/src/signaling.rs#L9921), then
-`ExecEngine::cancel`, [`exec.rs:2113`](../agents/roomlerd/src/exec.rs#L2113)).
+the command has reached. On an agent from the release that carries this change
+(FR-163 P2), a question still waiting on the device's person is withdrawn and
+its panel taken down, and a command approved and not started does not start
+(`withdraw_exec`, [`signaling.rs:9921`](../agents/roomlerd/src/signaling.rs#L9921)).
+Its SYSTEM service keeps each cancel for as long as a request may run, the last
+256 of them, so a command it claims after its cancel does not start either, and
+its result says the caller cancelled it (`cancelled_first`,
+[`exec_service.rs:2248`](../agents/roomlerd/src/exec_service.rs#L2248)). A
+running command is killed with its process tree (`ExecEngine::cancel`,
+[`exec.rs:2113`](../agents/roomlerd/src/exec.rs#L2113)).
 What each caller does with the delivery:
 
 | `ExecDelivery` | What it means | The read loop | The service route |
@@ -207,7 +212,7 @@ holds it lists its calls without a read (`exec_holders`,
 | What changes | Where and when the calls are decided | Which calls |
 |---|---|---|
 | a removal from the org | at once on the pod that took the removal (`member_removed`, [`access.rs:392`](../crates/modules/fleet/src/access.rs#L392)); every other pod that holds a socket of one of the org's devices is asked over `PodBus` (`rc.exec_access_recheck`), answers at once and runs its pass 750 ms later (`wire_exec_recheck`, [`access.rs:442`](../crates/modules/fleet/src/access.rs#L442)) | the person's, on the org's devices |
-| a role given or taken, a role's permissions edited, a device's allow-list or owner edited, or a device's exec allow-list edited in its users or roles ([`agent_exec.rs:1040`](../crates/modules/fleet/src/agent_exec.rs#L1040)) | one pass per org at a time on each pod, 750 ms after the change (`roles_changed`, [`access.rs:415`](../crates/modules/fleet/src/access.rs#L415)) | every call on the org's devices |
+| a role given or taken, a role's permissions edited, a device's allow-list or owner edited, or a device's exec allow-list edited in its users or roles ([`agent_exec.rs:1054`](../crates/modules/fleet/src/agent_exec.rs#L1054), which queues this pass alone and fires no hook of another module) | one pass per org at a time on each pod, 750 ms after the change, through one queue for all of these changes (`roles_changed`, [`access.rs:415`](../crates/modules/fleet/src/access.rs#L415)) | every call on the org's devices |
 | every `rc.access_recheck_secs` (60 s) | each pod's own pass, from the database (`spawn_exec_recheck`, [`access.rs:479`](../crates/modules/fleet/src/access.rs#L479)) | every call its hub holds |
 
 A pass reads the person's membership and roles and the device's row from the
@@ -217,21 +222,36 @@ WARN names it.
 
 An end (`end_call`, [`access.rs:329`](../crates/modules/fleet/src/access.rs#L329)):
 
-1. answers the caller at once, refused with the reason a new call would get:
-   `no_permission` (not a member, or no `EXEC_DEVICE`) or `caller_not_allowed`
-   (the allow-list), in the call's audit row, with "access to this device ended"
-   ([`agent_exec.rs:590`](../crates/modules/fleet/src/agent_exec.rs#L590)). The
+1. answers the caller at once with "access to this device ended", refused with
+   the reason a new call would get: `no_permission` (not a member, or no
+   `EXEC_DEVICE`) or `caller_not_allowed` (the allow-list). The call's audit row
+   holds that reason in `denied`, with `ran_as`, the identity the command was
+   sent to, and `duration_ms`, the time from the push to the end
+   ([`agent_exec.rs:590`](../crates/modules/fleet/src/agent_exec.rs#L590)). A row
+   with both `denied` and `ran_as` set is a call that reached the device and
+   ended before its result: the command may have run until the device stopped
+   it. The admin list reads it as "access ended", the gate's label after it. The
    end and the device's answer each take the call's waiter in one step
    (`end_exec_for_access`,
    [`hub/access.rs:119`](../crates/modules/fleet/src/hub/access.rs#L119)):
    whichever takes it answers the caller, and only it. The caller of a command
    for the device's SYSTEM service is answered the same way, through its wait
    (`await_service_result`,
-   [`exec_service.rs:501`](../crates/modules/fleet/src/exec_service.rs#L501));
+   [`exec_service.rs:501`](../crates/modules/fleet/src/exec_service.rs#L501)).
+   When the service claimed the command and the worker answered first, the
+   caller waits for the row's result, parked again for its person on that device
+   (`park_service_exec_again`,
+   [`hub/access.rs:144`](../crates/modules/fleet/src/hub/access.rs#L144)), so a
+   pass still ends the call;
 2. withdraws a command for the device's SYSTEM service from its queue
-   (`exec_pending.cancel`), so a claim after the end does not start it;
+   (`exec_pending.cancel`), so a claim after the withdrawal does not start it;
 3. tells the device `rc:rpc.cancel`, which ends the command at whatever point it
-   has reached ([above](#transport)).
+   has reached ([above](#transport)). The cancel is sent once, to the device's
+   connection on the pod that holds the call, as the caller's own cancel route
+   sends it. A device that is away at that moment, or connected to another pod,
+   runs the command to its own limit (at most 5 min, `exec_limits::MAX_TIMEOUT_MS`,
+   [`models.rs:1918`](../crates/remote_control/src/models.rs#L1918)), and its
+   late result is dropped.
 
 ```mermaid
 sequenceDiagram
@@ -242,6 +262,7 @@ sequenceDiagram
     P->>P: decide the person: member, EXEC_DEVICE, the exec allow-list
     P-->>C: refused: no_permission or caller_not_allowed
     P->>D: rc:rpc.cancel
+    Note over D: an agent from the release that carries this change
     D->>D: withdraw the question, or do not start, or kill the run
 ```
 
@@ -663,7 +684,8 @@ signed-in user.
 Every `exec_audit` row that ran records the server's own routing decision as
 `ran_as`: `system` or `console_user` through the service, `console_user` for a
 Linux or macOS daemon told to drop to the person at its screen (FR-97 P5a),
-`worker` otherwise.
+`worker` otherwise. So does the row of a call that ended with its caller's
+access after it was sent ([above](#a-call-in-flight-ends-with-its-callers-access-fr-163)).
 That is what the audit view shows. The result the caller gets carries the
 device's claim instead, and only the service makes one: a worker's answer has
 no `ran_as`. The audit row is authoritative.
