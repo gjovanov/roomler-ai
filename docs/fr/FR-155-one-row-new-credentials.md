@@ -10,8 +10,8 @@ true); P3b merged (#4735: root's daemon and root's verbs write root's file under
 takes a label `rekey.json` names closes its entry); and P4 merged (#4744: a Mac converted by an earlier release gets
 its `rekey.json` at root's daemon's start).
 D1–D3, D5 and D6 were decided on 2026-11-25, with two requirements added (Q1, Q2), and P3's split and the rules of
-its PRs on 2026-11-29, and P4's rules on 2026-11-30; D4 is open: the operator's count of the Macs P4 cannot name
-decides it.
+its PRs on 2026-11-29, and P4's rules on 2026-11-30; D4 was decided on 2026-12-04, after the count of 2026-12-02:
+nothing to build.
 **Builds on:** [FR-43](FR-43-macos-single-enrollment.md) P3c (`sudo roomlerd one-row`),
 [FR-147](FR-147-root-out-of-homes-macos.md) (root's records, the person's child),
 [FR-103](FR-103-device-credentials-renew-themselves.md) (the token generation),
@@ -1519,12 +1519,25 @@ Decided by the coordinator on 2026-11-30, for P4:
   enrollment; never an entry root's kept file held; nothing while a `next.json` is there; the first rule whose
   record is there decides; and P3-4's generation rule.
 
+Decided on 2026-12-04, after the count of 2026-12-02:
+
+- **D4, nothing to build:** the count (the field log's "D4's count" row) was one bounded read of the server's device
+  rows, with its client outside the database's pod. It matched every Mac row, not removed, whose daemon last reported
+  the Mac as one row (FR-157's `gui_worker.one_row`): two rows, both offline and, by their names, both of the lab Mac
+  guest that F5 reads, which P4 recorded by rule 1. No Mac outside the lab read as one row, so the count finds no Mac of
+  D4's; with neither row online, no Mac was read on the host. The count sees only a daemon that reports `gui_worker`,
+  which the server has stored since FR-157 P2 (2026-11-27): a Mac made one row whose daemon is too old to report it, or
+  whose last report came before the server stored it, is not in it. For such a Mac P4 stays as built: at its root
+  daemon's start on a release that carries P4, the moved enrollments root's records name are recorded (rules 1 and 2). A
+  Mac of D4's records nothing, whether its records hold neither kept file (rule 3, with its line) or are all gone (it
+  does not read as converted), and nothing re-keys its moved enrollments. A conversion by a release that carries P3-4
+  writes its own `rekey.json` (with `ROOMLERD_CREDENTIAL_ROTATION=0`, P4 records it at the first start with it on), so
+  such a Mac is never D4's.
+
 ## Open decisions
 
-- **D4, Macs whose root records cannot show a conversion by an earlier release:** a Mac whose root records are all
-  gone does not read as converted (`converted_root` is false), and one whose records hold neither root's kept file
-  nor a person's kept config records nothing (rule 3). The operator counts both, read-only, and the decision follows
-  the count. Until then, P4 covers only the Macs that root's records identify.
+- **D4, Macs whose root records cannot show a conversion by an earlier release:** decided on 2026-12-04
+  ("D4, nothing to build", in Decisions above).
 - **For P3, a replay near the token's expiry:** decided on 2026-11-29 ("A first request, and a replay", in
   Decisions above).
 - **For P3, every relay takes the live floor set at fleet scale:** a push sends the set as one signed body, which a
@@ -1566,3 +1579,4 @@ Decided by the coordinator on 2026-11-30, for P4:
 | 2026-12-02 | F5, read before P1f on the published 0.4.242, the first release that carries P4 (#4744) | a lab Mac guest converted by 0.4.241 took 0.4.242 through its own updater. Past the clean-run threshold, root's daemon's start found the one-row lock held, said so once and recorded 5 s later, by rule 1: one `pending` entry in `rekey.json` and one line in `one-row.log` for the one moved label, none for root's primary, and `Status` read `rekey_pending` for that label. At each of the two starts on 0.4.242 the label asked once, was answered 404 and logged that its next look is after the renewal's interval (12 h); its one `re-key: ending this connection` line came before the first request, and none followed either 404 in the 59 and 47 min read after them. The second start, past its gate, said that `rekey.json` is there and recorded nothing. Root's token against the kept record read `equal`, and its generation against the entry's `from_gen` `equal`. The moved row was online in 591 of 592 polls over an hour that held the update and the second start; the one offline poll was the update's restart. Not read: the row's generation on the server, which the admin API does not show; a bounded database read of it is owed. F5's generations and F8 are read once P1f is on |
 | 2026-12-02 | P1f (#4748) on production | `hosted-20261202-c72b92c`, built from P1f's merge, served on every app pod from 22:53:33Z, when the second of the two was ready; the image it replaced predates P1f. The roll was dispatched at 22:51:32Z, after a read found no remote-control session in use or starting and no call in progress, and promote.yml's run ended in `success` at 23:03:28Z. Read after the roll: 24 agents online across the two new pods and none offline at 22:55:34Z, and 0 errors and 0 panics in their logs |
 | 2026-12-02 | F5, read once P1f is on, on the published 0.4.242 (AC5) | the lab Mac guest of the F5 row before P1f, halted since that read, was booted once P1f served (the row above), and root's daemon started at 22:57:29Z. Its version read 0.4.242 at every read, and no update ran. At that start, before the moved row's first connect of the boot, root's daemon asked for new credentials for the one moved enrollment. The first ask got no answer, as its request could not be sent (the updater's check just before it had failed a DNS lookup), and the key stayed for the next look. The next ask, a second later, was answered: new credentials were in use at 22:57:34Z, with no 404, no refusal and no `re-key: ending this connection` line, and the key order that followed was reported `rotated`. On the host, root's token for that label against the kept record (the person's kept config, by rule 1) read `different` and its generation `higher` (+1), its key epoch `higher` and its WireGuard secret `different`; the `rekey.json` entry read `done` and `Status` read `current`. Root's primary asked nothing, and its token against root's kept file read `equal`. The moved row was online from the 22:57:40Z poll and at each of the 178 polls from it to 23:15:38Z. The second start, at 23:00:10Z, past its gate, logged that it recorded no new credentials, as `rekey.json` is there, so what each moved enrollment gets was decided before; it asked nothing, and root's token and generation for that label read `equal` against the boot's read. The bounded database read that the row before P1f owed, made once at 23:14:31Z with its client outside the database's pod, read the token generation 1 on the moved row and 0 on root's primary and on the person's retired primary; a database read before P1f, at 20:00:30Z, had read 0 on all three. The guest was then halted from inside and kept. Not read here: F8, a re-key held by a live session |
+| 2026-12-02 | D4's count, read-only | one bounded read of the server's device rows at 20:00:30Z, in the same call as F5's database read before P1f, with its client outside the database's pod. It matched every Mac row, not removed, whose daemon last reported the Mac as one row (FR-157's `gui_worker.one_row`): two rows, both offline, both on 0.4.242 and, by their names, both of the lab Mac guest of the F5 rows, root's primary and the moved row. No Mac outside the lab read as one row. Neither row was online, so no Mac was read on the host. The count sees only a daemon that reports `gui_worker`, which the server has stored since FR-157 P2 (2026-11-27): a Mac made one row whose daemon is too old to report it, or whose last report came before the server stored it, is not in it |
