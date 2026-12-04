@@ -1831,8 +1831,7 @@ mod svc {
             DoorbellRequest::Health => health(),
             DoorbellRequest::Ring { request_id } => ring(request_id, limiter).await,
             DoorbellRequest::Cancel { request_id } => {
-                let found =
-                    valid_object_id(&request_id) && crate::exec::shared().cancel(&request_id).await;
+                let found = valid_object_id(&request_id) && cancel(&request_id).await;
                 info!(%request_id, found, "exec-service: cancel");
                 DoorbellReply::Cancelled { found }
             }
@@ -2064,6 +2063,12 @@ mod svc {
         // Masked out of whatever the command prints, as the agent token is.
         crate::exec::register_secret(&anchor.service_token);
         let request_id = claimed.request_id.clone();
+        // FR-163 P2 — withdrawable until it is answered, and never started
+        // when its caller's cancel came first.
+        let _withdrawal = crate::exec::shared().withdrawable(&request_id);
+        if cancelled_first(&anchor, &request_id).await {
+            return;
+        }
         let req = crate::exec::ExecRequest {
             request_id: claimed.request_id,
             shell: claimed.shell,
@@ -2192,6 +2197,63 @@ mod svc {
         super::store::store_anchor(&current)?;
         info!("exec-service: credential renewed");
         Ok(())
+    }
+
+    /// FR-163 P2 — the cancels the service took, by request id: each kept for
+    /// as long as a request may run (`exec_limits::MAX_TIMEOUT_MS`), at most
+    /// [`CANCELS_KEPT`] of them, the oldest dropped first. A command claimed
+    /// after its caller's cancel came never starts ([`cancelled_first`]).
+    static CANCELS: std::sync::Mutex<Vec<(String, std::time::Instant)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// The cancels [`CANCELS`] keeps at most.
+    const CANCELS_KEPT: usize = 256;
+
+    /// The cancels kept at `now`, those older than a request's run dropped.
+    fn cancels_at(
+        now: std::time::Instant,
+    ) -> std::sync::MutexGuard<'static, Vec<(String, std::time::Instant)>> {
+        let keep =
+            Duration::from_millis(roomler_ai_remote_control::models::exec_limits::MAX_TIMEOUT_MS);
+        let mut kept = CANCELS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.retain(|(_, at)| now.saturating_duration_since(*at) < keep);
+        kept
+    }
+
+    /// A caller's cancel, rung by the worker: kept first, so a command
+    /// claimed after it never starts; then a command between its claim and
+    /// its start is withdrawn (the engine looks once it records the run), and
+    /// one in flight is killed. Whether a run was found.
+    async fn cancel(request_id: &str) -> bool {
+        {
+            let now = std::time::Instant::now();
+            let mut kept = cancels_at(now);
+            if kept.len() >= CANCELS_KEPT {
+                kept.remove(0);
+            }
+            kept.push((request_id.to_string(), now));
+        }
+        let engine = crate::exec::shared();
+        let withdrawn = engine.withdraw(request_id);
+        engine.cancel(request_id).await || withdrawn
+    }
+
+    /// Whether `request_id`'s caller cancelled it before its run started:
+    /// then nothing starts, and its posted result says the caller cancelled
+    /// it. The run is withdrawable before this looks
+    /// ([`crate::exec::ExecEngine::withdrawable`]), so a cancel after the look
+    /// is the engine's to see.
+    async fn cancelled_first(anchor: &Anchor, request_id: &str) -> bool {
+        let first = cancels_at(std::time::Instant::now())
+            .iter()
+            .any(|(id, _)| id == request_id);
+        if first {
+            info!(%request_id, "exec-service: cancelled by the caller before it started");
+            post_result(anchor, request_id, &failed("cancelled by the caller"), None).await;
+        }
+        first
     }
 }
 
@@ -3236,6 +3298,74 @@ mod tests {
             head.starts_with("POST /api/agent/service/rpc/6ace07367d06cf41e19e54b0/result?tid="),
             "{head}"
         );
+    }
+
+    /// FR-163 P2 — a caller's cancel that reaches the service after its claim
+    /// and before its run stops the run: no process starts, and the result it
+    /// posts says the caller cancelled it. The post goes to a loopback
+    /// stand-in for the server, which answers at once.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_cancel_between_claim_and_run_stops_the_run() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if conn.read(&mut byte).await.unwrap() == 0 {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0u8; len];
+            conn.read_exact(&mut body).await.unwrap();
+            conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&body).into_owned()
+        });
+        let request_id = "6ace07367d06cf41e19e54c1";
+        let limiter = std::sync::Arc::new(tokio::sync::Mutex::new(RingLimiter::default()));
+        let cancel = DoorbellRequest::Cancel {
+            request_id: request_id.into(),
+        };
+        assert_eq!(
+            svc::handle(cancel, limiter).await,
+            DoorbellReply::Cancelled { found: false }
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("ran");
+        let mut anchor = anchor();
+        anchor.server = format!("http://127.0.0.1:{port}");
+        let claimed = Claimed {
+            request_id: request_id.into(),
+            shell: "cmd".into(),
+            command: format!("echo ran> \"{}\"", mark.display()),
+            timeout_ms: 60_000,
+            max_output_bytes: 0,
+            cwd: None,
+            caller: "test".into(),
+            run_as: "system".into(),
+        };
+        let runs = HeldRuns::default();
+        let held = runs.hold(std::time::Instant::now());
+        svc::run_and_post(anchor, claimed, crate::exec::RunAs::Daemon, "system", held).await;
+        let posted = tokio::time::timeout(std::time::Duration::from_secs(60), server)
+            .await
+            .expect("the result was never posted")
+            .unwrap();
+        assert!(posted.contains("cancelled by the caller"), "{posted}");
+        assert!(!mark.exists(), "the command never ran");
     }
 
     /// The one-time copy reads the anchor's first home through FR-94's
