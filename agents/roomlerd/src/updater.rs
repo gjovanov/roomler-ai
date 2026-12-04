@@ -73,14 +73,14 @@ pub const STARTUP_UPDATE_COOLDOWN: Duration = Duration::from_secs(300);
 /// rc.19, #3429: short-cycle interval when the auto-updater defers for
 /// live work (a session, SSH, an exec run, a transfer or a recording).
 /// Keeps checking every hour so the install fires shortly after the work
-/// ends, without waiting the full 24h CHECK_INTERVAL between checks.
+/// ends, without waiting the full 4 h [`CHECK_INTERVAL`] between checks.
 pub const TRANSFER_DEFER_RECHECK: Duration = Duration::from_secs(3600);
 
 /// rc.19: max number of consecutive defers before the auto-updater
 /// fires anyway. Prevents a power-user who uploads every few hours
 /// from indefinitely delaying security patches. 7 consecutive
-/// defers at 1h cadence = ~7h max delay window (after the original
-/// 24h interval elapsed); 7 at 24h = ~7 days.
+/// defers at 1h cadence = ~7h max delay window (after the 4 h
+/// [`CHECK_INTERVAL`] elapsed); 7 at 4 h = ~28 h.
 pub const MAX_CONSECUTIVE_DEFERS: u32 = 7;
 
 /// R5b — the network moved within this window ⇒ defer the periodic
@@ -992,7 +992,7 @@ async fn fetch_releases_from(url: &str) -> Result<GithubRelease> {
                 })
                 .unwrap_or(0);
             bail!(
-                "GitHub API returned 403 Forbidden — rate-limited (limit={limit}, remaining={remaining}, resets in {resets_in_secs}s). Multiple devices on one IP share the unauthenticated 60/hr quota; cadence has been bumped to 24h to stay under it."
+                "GitHub API returned 403 Forbidden — rate-limited (limit={limit}, remaining={remaining}, resets in {resets_in_secs}s). Multiple devices on one IP share the unauthenticated 60/hr quota; the check reads GitHub only when the update feed fails, and runs every 4 h by default."
             );
         }
         bail!("GitHub API returned {}", status);
@@ -3645,7 +3645,7 @@ pub async fn run_periodic(
         // operators verifying the storm fix in the field can grep the
         // log for "suppressed by recent-install cooldown" within the
         // 5-min window — the previous (0.1.62) ordering put the log
-        // *after* the 24h sleep, which made the suppression invisible
+        // *after* the 24h sleep (4 h since A5), which made the suppression invisible
         // until the next periodic wake-up. Field repro on operator
         // 2026-05-02: cooldown was working (no storm) but verification
         // by grep failed because the line hadn't been written yet.
@@ -6554,7 +6554,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_check_interval_default_is_24h() {
+    fn resolve_check_interval_default_is_the_builtin() {
         assert_eq!(
             resolve_check_interval_with(None, None),
             CHECK_INTERVAL,
@@ -9259,8 +9259,8 @@ mod tests {
         // TRANSFER_DEFER_RECHECK should be shorter than CHECK_INTERVAL
         // (the whole point — react faster when uploads finish).
         assert!(TRANSFER_DEFER_RECHECK < CHECK_INTERVAL);
-        // MAX_CONSECUTIVE_DEFERS at 1h cadence + 24h initial = at
-        // most ~31h between successful update fires for a
+        // MAX_CONSECUTIVE_DEFERS at 1h cadence + the 4 h CHECK_INTERVAL
+        // = at most ~11h between successful update fires for a
         // chronically-busy host. Bounded.
         assert!(MAX_CONSECUTIVE_DEFERS >= 3 && MAX_CONSECUTIVE_DEFERS <= 24);
     }

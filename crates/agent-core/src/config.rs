@@ -59,8 +59,8 @@ pub struct AgentConfig {
     #[serde(default)]
     pub encoder_preference: EncoderPreferenceChoice,
 
-    /// How often (hours) the auto-updater polls GitHub Releases.
-    /// `None` keeps the built-in default (24 h, see
+    /// How often (hours) the auto-updater runs the release check (the roomler.ai
+    /// proxy first, GitHub as the fallback). `None` keeps the built-in default (4 h, see
     /// `updater::CHECK_INTERVAL`). Override at launch via the
     /// `ROOMLERD_UPDATE_INTERVAL_H` env var. Setting this to a
     /// large value (e.g. 168 = weekly) is the recommended way to
