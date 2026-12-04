@@ -31,7 +31,7 @@
 //!   the channel goes, or when the task is dropped. The poller's end waits for
 //!   it and joins it ([`DesktopFollower::end`]) before writing its line. As it
 //!   ends, it goes back to the desktop it started on and closes the input
-//!   desktop's handle ([`desktop_rebind::HomeDesktop`]), which it would
+//!   desktop's handle ([`desktop_rebind::DesktopThread`]), which it would
 //!   otherwise keep open until the process exits, one handle a session.
 //!
 //! Every other worker polls in the task as before ([`PointerSource::Inline`]):
@@ -47,10 +47,10 @@
 //! one `SetThreadDesktop`, about a microsecond each, the rule input and capture
 //! follow. `try_change_desktop` rebinds even when the names match, because a
 //! Win+L cycle leaves the old handle with stale rights
-//! (`desktop_rebind.rs:180-191`).
+//! (`desktop_rebind.rs:182-193`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
-use super::desktop_rebind::{self, DesktopChange, HomeDesktop};
+use super::desktop_rebind::{self, DesktopChange, DesktopThread};
 use super::worker_role::WorkerRole;
 use crate::capture::cursor::{CursorTick, CursorTracker};
 use crate::capture::pace::{FLOOD_LINE_EVERY, LineEvery};
@@ -80,12 +80,6 @@ pub const END_WITHIN: Duration = Duration::from_secs(1);
 /// 125 a second.
 static REBIND_FAILED_LINE: LineEvery = LineEvery::new(FLOOD_LINE_EVERY);
 
-/// Whether this path has put the process on WinSta0.
-/// [`desktop_rebind::attach_to_winsta0`] opens a window-station handle it
-/// never closes, so this path calls it once a process, not once a session.
-/// Nothing moves the process off WinSta0 afterwards.
-static ON_WINSTA0: AtomicBool = AtomicBool::new(false);
-
 /// The thread's two moves, as a seam: the cells drive the thread with fakes.
 pub trait FollowPorts {
     /// Bind the calling thread to the input desktop
@@ -99,38 +93,28 @@ pub trait FollowPorts {
 /// The real moves: the input desktop, and the tracker, both on the thread.
 struct InputDesktop {
     tracker: CursorTracker,
-    /// The desktop the thread started on. The ports drop at the end of
-    /// [`serve`], on the thread, and this with them: the thread goes back to
-    /// it and closes the input desktop's handle (#4849). `None` when it could
-    /// not be read: that handle then stays open, as before.
-    _home: Option<HomeDesktop>,
+    /// The thread's start (#4858). The ports drop at the end of [`serve`], on
+    /// the thread, and this with them, LAST, as the last field: the tracker
+    /// first, then the thread goes back to the desktop it started on and
+    /// closes the input desktop's handle (#4849).
+    _desktop: DesktopThread,
 }
 
 impl InputDesktop {
-    /// Built on the thread. The process goes to WinSta0 first (the worker
-    /// starts on a noninteractive window station, `desktop_rebind`'s doc), so
-    /// the tracker's first USER call (`LoadCursorW`) connects this thread to
-    /// WinSta0's `Default` desktop, as any thread of the process that never
-    /// called `SetThreadDesktop`. The stock cursors it loads are session-wide
-    /// handles, the same on every desktop of the session. The home is read
-    /// last: the thread is connected by then, and its first rebind waits for
-    /// the first ask.
+    /// Built on the thread, which starts as every desktop thread of a
+    /// SYSTEM-context worker does ([`DesktopThread::start`]): the process
+    /// goes to WinSta0 (the worker starts on a noninteractive window station,
+    /// `desktop_rebind`'s doc), and this thread is connected to WinSta0's
+    /// `Default` desktop, as any thread of the process that never called
+    /// `SetThreadDesktop`, and takes it as its home before its first rebind,
+    /// which waits for the first ask. Then the tracker: the stock cursors it
+    /// loads are session-wide handles, the same on every desktop of the
+    /// session.
     fn on_this_thread() -> Self {
-        to_winsta0_once();
-        let tracker = CursorTracker::new();
-        let home = match HomeDesktop::here() {
-            Ok(home) => Some(home),
-            Err(e) => {
-                warn!(
-                    error = %e,
-                    "cursor poller: no desktop to go back to; the thread's desktop handle stays open as it ends (#4849)"
-                );
-                None
-            }
-        };
+        let desktop = DesktopThread::start();
         Self {
-            tracker,
-            _home: home,
+            tracker: CursorTracker::new(),
+            _desktop: desktop,
         }
     }
 }
@@ -142,22 +126,6 @@ impl FollowPorts for InputDesktop {
 
     fn poll(&mut self) -> Option<CursorTick> {
         self.tracker.poll()
-    }
-}
-
-/// [`desktop_rebind::attach_to_winsta0`], once a process from this path. A
-/// failure is not remembered, so the next thread tries again; meanwhile each
-/// rebind reports what it costs.
-fn to_winsta0_once() {
-    if ON_WINSTA0.load(Ordering::Acquire) {
-        return;
-    }
-    match desktop_rebind::attach_to_winsta0() {
-        Ok(()) => ON_WINSTA0.store(true, Ordering::Release),
-        Err(e) => warn!(
-            error = %e,
-            "cursor poller: attach_to_winsta0 failed; the input desktop may be out of reach (#4849)"
-        ),
     }
 }
 
@@ -698,65 +666,32 @@ mod tests {
     /// thread here builds the real ports, rebinds once and ends, as a cursor
     /// channel's thread does, and the process's handle count does not grow
     /// with them. Red with the leave removed: each thread leaves its bound
-    /// input desktop open, one handle a thread.
-    ///
-    /// The slack: a leak is one handle a thread, so `THREADS` a try, on every
-    /// try. A clean try reads 0, give or take what the cells running beside
-    /// this one open or close between its two reads, which can be more than
-    /// `THREADS`. Half of `THREADS` sits between the two, and a try over it is
-    /// taken again a moment later, up to `TRIES` times: a leak comes back on
-    /// every try, another cell's handles do not.
+    /// input desktop open, one handle a thread. The measure and its slack:
+    /// `desktop_rebind::handle_cell` (#4858), shared with the other desktop
+    /// threads' cells; the first thread pays WinSta0's one handle, and skips
+    /// the cell where the input desktop does not open for this test's user.
+    /// It counts alone, in a process of its own (`handle_cell::alone`).
     #[test]
     fn a_following_thread_closes_its_desktop_handle_as_it_ends() {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
-        const THREADS: u32 = 32;
-        const TRIES: usize = 10;
-        fn handle_count() -> u32 {
-            let mut count = 0;
-            // SAFETY: the pseudo-handle is always valid and `count` outlives
-            // the call.
-            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
-            count
-        }
+        super::desktop_rebind::handle_cell::alone(
+            module_path!(),
+            "a_following_thread_closes_its_desktop_handle_as_it_ends_alone",
+        );
+    }
+
+    #[test]
+    #[ignore = "a_following_thread_closes_its_desktop_handle_as_it_ends runs it in a process of its own"]
+    fn a_following_thread_closes_its_desktop_handle_as_it_ends_alone() {
+        use super::desktop_rebind::handle_cell;
         // One thread: the real ports built on it, one rebind, and its end,
         // where the ports drop, as at the end of `serve`.
-        fn one_thread() -> anyhow::Result<DesktopChange> {
+        handle_cell::does_not_grow("cursor threads", || {
             thread::spawn(|| {
                 let mut ports = InputDesktop::on_this_thread();
-                ports.rebind()
+                ports.rebind().map(drop)
             })
             .join()
             .expect("the thread")
-        }
-        // The first also pays what the process pays once (WinSta0's handle,
-        // `to_winsta0_once`), and tells whether this user reaches the input
-        // desktop at all, as `desktop_rebind`'s own handle cell asks.
-        if let Err(e) = one_thread() {
-            eprintln!("skipped: the input desktop does not open for this test's user: {e:#}");
-            return;
-        }
-        let mut grown = Vec::new();
-        for _ in 0..TRIES {
-            let before = handle_count();
-            let failed: Vec<String> = (0..THREADS)
-                .filter_map(|_| one_thread().err().map(|e| format!("{e:#}")))
-                .collect();
-            let grew = handle_count().saturating_sub(before);
-            assert!(
-                failed.is_empty(),
-                "a rebind failed after the first worked: {failed:?}"
-            );
-            eprintln!("{THREADS} threads: the handle count grew by {grew}");
-            if grew < THREADS / 2 {
-                return;
-            }
-            grown.push(grew);
-            // The next try reads another moment of the cells beside this one.
-            thread::sleep(Duration::from_millis(50));
-        }
-        panic!(
-            "over {THREADS} threads the handle count grew by {grown:?}, on each try: \
-             each thread left its desktop handle open"
-        );
+        });
     }
 }
