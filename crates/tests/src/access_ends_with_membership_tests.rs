@@ -508,14 +508,14 @@ async fn a_change_of_rights_through_another_pod_reaches_the_pod_that_holds_the_s
 }
 
 /// A pod that never hears about a change ends the session at its own re-check.
-/// Both pods of each pair drop the message a change sends (`access_bus_drop`,
-/// a test's switch), the device and the viewer are on pod 1, and the owner
-/// removes the member through pod 2. At the default period of 60 s the
-/// session is live 3 s on, so the message was dropped; with the period at
-/// 2 s, the session ends within FR-163's bound, with the same end.
+/// Both pods of each pair drop the message a change sends (`access_bus_drop`).
+/// The device and the viewer are on pod 1; the role is granted, and the member
+/// removed, through pod 2, so no pass a change queues runs on pod 1. At the
+/// default period of 60 s the session is live 3 s on, so the message was
+/// dropped; at a 2 s period, it ends within FR-163's bound, with the same end.
 #[tokio::test]
 async fn a_pod_that_drops_the_message_ends_the_session_at_its_recheck() {
-    /// A member's live session on pod 1, and their removal through pod 2: the
+    /// A member's live session on pod 1, granted and removed through pod 2: the
     /// device's socket, the viewer's and the session.
     async fn removed_through_pod_2(
         app1: &TestApp,
@@ -523,7 +523,7 @@ async fn a_pod_that_drops_the_message_ends_the_session_at_its_recheck() {
         slug: &str,
     ) -> (Ws, Ws, ObjectId) {
         let seeded = app1.seed_tenant(slug).await;
-        give_member(app1, &seeded, "controller", REMOTE_CONTROL).await;
+        give_member(app2, &seeded, "controller", REMOTE_CONTROL).await;
         let (agent_id, token) = enroll(app1, &seeded, slug).await;
         let mut agent = hello(app1, &token, &[], &[]).await;
         let (ctl, sid, _) =
