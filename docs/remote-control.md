@@ -7904,12 +7904,12 @@ to-activate, so the browser never sees a bait-and-switch.
   pointer on a thread of its own, `roomlerd-system-cursor`, one per
   cursor channel, beside its input and capture threads; the role is read
   once a session (`PointerSource::for_session`, `follows`,
-  `agents/roomlerd/src/system_context/cursor_follow.rs:309`, `:145`). Each
+  `agents/roomlerd/src/system_context/cursor_follow.rs:332`, `:168`). Each
   tick the task asks that thread for one poll
   (`agents/roomlerd/src/peer.rs:11864-11868`); the thread rebinds to the
   input desktop (`try_change_desktop`), reads the pointer there and
   answers (`serve`,
-  `agents/roomlerd/src/system_context/cursor_follow.rs:259`). The task
+  `agents/roomlerd/src/system_context/cursor_follow.rs:282`). The task
   keeps the cadence, the gate, the scale, the sends and `polls`, one per
   tick that reaches the poll. So the lock screen's pointer and a UAC
   prompt's reach the viewer. A rebind that fails reads as no pointer
@@ -7917,7 +7917,12 @@ to-activate, so the browser never sees a bait-and-switch.
   per 5 s), and the next poll rebinds again. The thread ends with its
   poller, whatever ends it, and is joined before the end line is written
   (`DesktopFollower::end`,
-  `agents/roomlerd/src/system_context/cursor_follow.rs:227`). Every other
+  `agents/roomlerd/src/system_context/cursor_follow.rs:250`). As it ends,
+  it goes back to the desktop it started on and closes the input
+  desktop's handle (`HomeDesktop`,
+  `agents/roomlerd/src/system_context/desktop_rebind.rs:239`), which it
+  would otherwise keep open until the worker exits, one a session in a
+  worker that serves sessions for days. Every other
   poller, a user-context worker's and every Linux or macOS agent's,
   reads in its task as before: a user-context worker cannot open the
   secure desktop, so there it still sends its one `cursor:hide`. The end
