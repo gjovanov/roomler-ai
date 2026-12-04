@@ -280,12 +280,13 @@ pub enum FloorBasis {
 }
 
 impl FloorBasis {
-    /// `None` for an assumed value, which is never stored.
+    /// `None` for an assumed value, which is never stored, and for a probe's,
+    /// which never sets a floor (FR-148 D39).
     pub fn of(basis: Basis) -> Option<Self> {
         match basis {
             Basis::Backlogged => Some(FloorBasis::Backlogged),
             Basis::AppLimited => Some(FloorBasis::AppLimited),
-            Basis::Assumed => None,
+            Basis::Assumed | Basis::Probe => None,
         }
     }
 
@@ -950,9 +951,11 @@ impl SessionMemory {
     }
 
     /// A delivery in a valid window. It raises the floor, and ends the record
-    /// only when it carries more than twice the record's rate.
+    /// only when it carries more than twice the record's rate. A probe's
+    /// reading is none: it reaches the shadow model's bracket alone (FR-148
+    /// P3-1), and no caller passes one.
     pub fn delivered(&mut self, bps: u32, basis: Basis, now: Instant) {
-        if bps == 0 || basis == Basis::Assumed {
+        if bps == 0 || matches!(basis, Basis::Assumed | Basis::Probe) {
             return;
         }
         self.measured = true;
@@ -1003,7 +1006,7 @@ impl SessionMemory {
         now: Instant,
     ) {
         match basis {
-            Basis::Assumed => {}
+            Basis::Assumed | Basis::Probe => {}
             Basis::AppLimited => self.delivered(bps, basis, now),
             Basis::Backlogged if bps > 0 => {
                 self.measured = true;

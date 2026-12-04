@@ -70,13 +70,18 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bson::oid::ObjectId;
+use webrtc::ice_transport::ice_candidate_pair::RTCIceCandidatePair;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::sctp::association::delivery::{Delivery, DeliveryClock};
 use webrtc::sctp::association::gauges::{GaugeReader, Gauges};
 
 use crate::encode::governor::{GateSkip, RateGovernor};
-use crate::encode::pipe::{Fall, MeasuredBy, PathNumber, PathRate, PathView, PushedBy, Ruled};
-use crate::media_inflight::{Bound, Budget, Over, Pass, PumpCount, SendWait, Shadow, WindowReport};
+use crate::encode::pipe::{
+    Fall, MeasuredBy, PathNumber, PathRate, PathView, ProbeReading, ProbeRow, PushedBy, Ruled,
+};
+use crate::media_inflight::{
+    Bound, Budget, Over, PairWatch, Pass, PumpCount, SendWait, Shadow, WindowReport,
+};
 use crate::media_probe::{Fence, ProbeState};
 
 /// A sample closes at the first heartbeat at least this long after the last.
@@ -348,6 +353,34 @@ pub fn path_rate(s: &Shadow) -> Option<PathRate> {
         loss: b.loss()?,
         ..PathRate::default()
     })
+}
+
+/// FR-148 P3-1 — the open-time train's reading as the shadow model's bracket
+/// takes it ([`ProbeReading`], [`crate::encode::pipe::PathModel::probed`]):
+/// its two rates, and the row its stop reads as (ruling R3). `delay` and
+/// `plateau` pushed back. `loss` pushed back only where a trial of the cap
+/// confirmed a delay rise before it (`trials.confirmed > 0`); otherwise it
+/// reads as a policer's drop, and moves no edge. That is a known gap: a
+/// policer's high edge waits for the reading to carry the losing round's
+/// offered rate, which `media_train` does not carry yet. Every other stop is a
+/// floor only.
+pub fn probe_reading(
+    reading: &crate::media_train::Reading,
+    trials: Option<crate::media_train::Trials>,
+) -> ProbeReading {
+    use crate::media_train::Stop;
+    let bps = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+    let row = match reading.stop {
+        Stop::Delay | Stop::Plateau => ProbeRow::PushedBack,
+        Stop::Loss if trials.is_some_and(|t| t.confirmed > 0) => ProbeRow::PushedBack,
+        Stop::Loss => ProbeRow::Policer,
+        Stop::Budget | Stop::Deadline | Stop::Ready | Stop::Stall => ProbeRow::FloorOnly,
+    };
+    ProbeReading {
+        low_bps: bps(reading.low_bps),
+        high_bps: reading.high_bps.map(bps),
+        row,
+    }
 }
 
 /// FR-148 D51 B4a-2 — the most the envelope's frame term adds to S, ms.
@@ -695,6 +728,17 @@ pub struct DeliverySampler {
     /// runs no train, under `off` every session, is master's behaviour, byte
     /// for byte.
     probe: Option<std::sync::Arc<ProbeState>>,
+    /// FR-148 P3-1 (R5) — whether the train's reading went to the shadow
+    /// model's bracket ([`Self::fold_reading`]): once a probe state.
+    folded: bool,
+    /// FR-148 P3-1 (R4) — the selected candidate pair as
+    /// [`Self::on_pair_check`] read it last, whatever the budget's mode: a
+    /// new one resets the bracket (C11, [`Self::on_pair`]).
+    pair: PairWatch<RTCIceCandidatePair>,
+    /// FR-148 P3-1 (C11) — [`Self::observe`] found a new association, not
+    /// the first: the heartbeat resets the bracket after the push-backs that
+    /// are due ([`Self::beat`]).
+    moved: bool,
 }
 
 impl DeliverySampler {
@@ -770,6 +814,9 @@ impl DeliverySampler {
             path_probe: crate::media_probe::Mode::Off,
             budget_switch: crate::media_inflight::Mode::Off,
             probe: None,
+            folded: false,
+            pair: PairWatch::default(),
+            moved: false,
         }
     }
 
@@ -777,12 +824,15 @@ impl DeliverySampler {
     /// train starts beside this pump (4b-8, `media_probe::start`): from here
     /// on the sampler reads its span before each sample (C1), hands it to the
     /// governor's fence at each pass (C5), and tells the budget at each step
-    /// whether it is open (C6), whose line then carries `train_held`.
+    /// whether it is open (C6), whose line then carries `train_held`. FR-148
+    /// P3-1: its reading goes to the shadow model's bracket once, at the
+    /// first heartbeat after its outcome ([`Self::fold_reading`]).
     pub fn hold_probe(&mut self, probe: std::sync::Arc<ProbeState>) {
         if let Some(b) = self.budget.as_mut() {
             b.note_train(false);
         }
         self.probe = Some(probe);
+        self.folded = false;
     }
 
     /// FR-148 P0 (4b-6, C1) — [`Self::observe`]'s guard: whether `now` is
@@ -898,7 +948,9 @@ impl DeliverySampler {
     /// entry's age at the open), writing [`MODEL_LINE`] when that is due.
     /// Never waits: before the association exists, or while its transport's
     /// slot is held, the clock and gauges it already has answer, or nothing
-    /// does. Off, it calls none of them.
+    /// does. Off, it calls none of them. FR-148 P3-1: the train's reading
+    /// goes to the shadow model's bracket once ([`Self::fold_reading`]), and
+    /// a new association resets the bracket (C11) after the push-backs due.
     pub fn heartbeat(
         &mut self,
         pc: &RTCPeerConnection,
@@ -907,26 +959,70 @@ impl DeliverySampler {
         seed_age: Option<Duration>,
     ) {
         if self.on {
-            let now = Instant::now();
-            self.beside_train(governor, now);
-            self.observe(
-                now,
+            self.beat(
+                Instant::now(),
                 session_id,
+                governor,
+                seed_age,
                 || pc.sctp().delivery_clock(),
                 || pc.sctp().gauges(),
             );
-            while let Some(read) = self.due_read(now) {
-                match read {
-                    SampleRead::Push(p) => {
-                        governor.on_sample_push_back(p.bps, p.by, now);
-                        if p.reread {
-                            governor.on_sample_ruled(Ruled::ReRead, now);
-                        }
+        }
+    }
+
+    /// [`Self::heartbeat`]'s pass at `now`, with the clock and the gauges as
+    /// [`Self::observe`] takes them.
+    fn beat(
+        &mut self,
+        now: Instant,
+        session_id: ObjectId,
+        governor: &mut RateGovernor,
+        seed_age: Option<Duration>,
+        clock: impl FnOnce() -> Option<DeliveryClock>,
+        gauges: impl FnOnce() -> Option<GaugeReader>,
+    ) {
+        self.beside_train(governor, now);
+        self.fold_reading(governor, now);
+        self.observe(now, session_id, clock, gauges);
+        while let Some(read) = self.due_read(now) {
+            match read {
+                SampleRead::Push(p) => {
+                    governor.on_sample_push_back(p.bps, p.by, now);
+                    if p.reread {
+                        governor.on_sample_ruled(Ruled::ReRead, now);
                     }
-                    SampleRead::Ramp => governor.on_sample_ruled(Ruled::Ramp, now),
                 }
+                SampleRead::Ramp => governor.on_sample_ruled(Ruled::Ramp, now),
             }
-            self.on_view(now, session_id, |t| governor.path_view(t, seed_age));
+        }
+        if std::mem::take(&mut self.moved) {
+            governor.note_path_moved();
+        }
+        self.on_view(now, session_id, |t| governor.path_view(t, seed_age));
+    }
+
+    /// FR-148 P3-1 (R5) — the open-time train's reading, to the shadow
+    /// model's bracket ([`RateGovernor::on_path_reading`]), classed by
+    /// [`probe_reading`]: once a probe state, at the first heartbeat that
+    /// finds the task's outcome. An end that is no stop carries no reading
+    /// and folds nothing, and `path_changed` folds nothing: its reading is
+    /// the old pair's (D31, C11). With no probe state, nothing.
+    fn fold_reading(&mut self, governor: &mut RateGovernor, now: Instant) {
+        if self.folded {
+            return;
+        }
+        let Some(probe) = self.probe.as_deref() else {
+            return;
+        };
+        let Some(end) = probe.outcome() else {
+            return;
+        };
+        self.folded = true;
+        if end == crate::media_probe::End::PathChanged {
+            return;
+        }
+        if let Some(reading) = probe.reading() {
+            governor.on_path_reading(probe_reading(&reading, probe.facts().trials), now);
         }
     }
 
@@ -987,7 +1083,10 @@ impl DeliverySampler {
         if let Some(fresh) = clock() {
             if !self.clock.as_ref().is_some_and(|c| c.same(&fresh)) {
                 // A first association, or a new one: no sample spans the two,
-                // and the gauges and the least were the old one's.
+                // and the gauges and the least were the old one's. FR-148
+                // P3-1 (C11): a new one's bracket starts over, a first one's
+                // has nothing to drop.
+                self.moved |= self.clock.is_some();
                 self.clock = Some(fresh);
                 self.base = None;
                 self.gauges = None;
@@ -1279,12 +1378,34 @@ impl DeliverySampler {
         governor.note_path_rate(rate);
     }
 
-    /// FR-148 D46 B1 — at the pumps' 5 s re-check of the transport: a new
-    /// selected candidate pair starts the budget's least over. Off, it reads
-    /// nothing.
-    pub async fn on_pair_check(&mut self, pc: &RTCPeerConnection) {
+    /// FR-148 D46 B1 — at the pumps' 5 s re-check of the transport: one read
+    /// of the selected candidate pair for [`Self::on_pair`]. FR-148 P3-1
+    /// (R4): the read is the delivery's, whatever the budget's mode; only
+    /// `ROOMLERD_PATH_MODEL=off`, P0's kill switch, reads nothing. The read
+    /// takes the ICE gatherer's agent slot for a clone, then loads the pair
+    /// the agent selected: no lock the agent holds, no stats walk.
+    pub async fn on_pair_check(&mut self, pc: &RTCPeerConnection, governor: &mut RateGovernor) {
+        if !self.on {
+            return;
+        }
+        let sctp = pc.sctp();
+        let dtls = sctp.transport();
+        let ice = dtls.ice_transport();
+        let pair = ice.get_selected_candidate_pair().await;
+        self.on_pair(pair, governor);
+    }
+
+    /// FR-148 P3-1 (R4) — the selected candidate pair, as the re-check read
+    /// it: a new one starts the budget's least over, if it exists
+    /// ([`Shadow::on_pair`], D46 B1), and resets the shadow model's bracket
+    /// (C11, [`RateGovernor::note_path_moved`]). A first pair is no change,
+    /// and none read keeps the last ([`PairWatch`]).
+    fn on_pair(&mut self, pair: Option<RTCIceCandidatePair>, governor: &mut RateGovernor) {
+        if self.pair.changed(pair.clone()) {
+            governor.note_path_moved();
+        }
         if let Some(b) = self.budget.as_mut() {
-            b.on_pair_check(pc).await;
+            b.on_pair(pair);
         }
     }
 
@@ -1700,6 +1821,19 @@ impl std::fmt::Display for FellShown {
     }
 }
 
+/// FR-148 P3-1 — an edge of the shadow model's bracket as the line writes it:
+/// `<bps>/<how>/<age>ms`, or `-` while there is none.
+struct EdgeShown(Option<PathNumber>);
+
+impl std::fmt::Display for EdgeShown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(n) => n.fmt(f),
+            None => f.write_str("-"),
+        }
+    }
+}
+
 /// Step 3's line. Each field is the heartbeat's field of the same name with
 /// its tag; `viewer_rx_bps` and `seed_bps` have none there, and the `model_`
 /// fields are the shadow model's. Their names and order are pinned by a test.
@@ -1734,6 +1868,12 @@ pub fn emit_model(session_id: ObjectId, v: &PathView) {
         // FR-148 D50 — the model's last fall: the floor before and after,
         // and how long ago; `-` while none has.
         model_fell = %FellShown(v.model_fell),
+        // FR-148 P3-1 — the model's bracket: the low edge, the highest rate
+        // carried clean, and the high edge, the lowest that pushed back while
+        // fresh, each with its provenance (`backlogged`, `app-limited` or
+        // `probe`) and age; `-` while there is none.
+        model_low_bps = %EdgeShown(v.model_low),
+        model_high_bps = %EdgeShown(v.model_high),
         "{MODEL_LINE}"
     );
 }
@@ -4501,6 +4641,10 @@ mod tests {
                 to_bps: 1_162_000,
                 age: Duration::from_millis(61_300),
             }),
+            // FR-148 P3-1: the P3 push-back set the high edge and lowered the
+            // low edge to its rate.
+            model_low: goodput,
+            model_high: goodput,
         }
     }
 
@@ -4545,6 +4689,9 @@ mod tests {
             "model_floor_push_back=-",
             "model_capacity_push_back=p3",
             "model_rule=hole/3400ms",
+            "model_fell=2131000->1162000/61300ms",
+            "model_low_bps=1162000/backlogged/800ms",
+            "model_high_bps=1162000/backlogged/800ms",
         ] {
             let at = rest
                 .find(want)
@@ -4569,10 +4716,13 @@ mod tests {
             "model_floor_push_back=-",
             "model_capacity_push_back=-",
             "model_rule=-",
+            "model_low_bps=-",
+            "model_high_bps=-",
         ] {
             assert!(idle.contains(want), "{want:?} is not in {idle:?}");
         }
-        // Its cost: at most one line a pump every LINE_EVERY.
+        // Its cost: at most one line a pump every LINE_EVERY. FR-148 P3-1:
+        // the bracket's two fields raised the bound from 800 bytes to 900.
         let per_hour = 3_600 / LINE_EVERY.as_secs();
         for (what, l) in [("busy", &out), ("idle", &idle)] {
             println!(
@@ -4580,7 +4730,33 @@ mod tests {
                 l.len(),
                 l.len() as u64 * per_hour
             );
-            assert!(l.len() < 800, "{} bytes: {l:?}", l.len());
+            assert!(l.len() < 900, "{} bytes: {l:?}", l.len());
+        }
+    }
+
+    /// FR-148 P3-1 — the line's two new fields, after `model_fell`: the
+    /// bracket's low and high edges with their provenance and age, a probe's
+    /// as `probe`; `-` while there is none, each on its own.
+    #[test]
+    fn the_model_line_writes_the_bracket() {
+        let view = PathView {
+            model_low: n(2_204_000, Basis::Probe, 38_100),
+            model_high: None,
+            ..busy_view()
+        };
+        let out = logged(|| emit_model(sid(), &view));
+        let want = "model_fell=2131000->1162000/61300ms \
+                    model_low_bps=2204000/probe/38100ms model_high_bps=-";
+        assert!(out.contains(want), "{want:?} is not in {out:?}");
+        let view = PathView {
+            model_high: n(2_731_000, Basis::Probe, 0),
+            ..idle_view()
+        };
+        let out = logged(|| emit_model(sid(), &view));
+        let want = "model_fell=- model_low_bps=- model_high_bps=2731000/probe/0ms";
+        assert!(out.contains(want), "{want:?} is not in {out:?}");
+        for field in ["model_low_bps=", "model_high_bps="] {
+            assert_eq!(out.matches(field).count(), 1, "{out:?}");
         }
     }
 
@@ -4640,7 +4816,7 @@ mod tests {
         let want = "model_rule=hole/3400ms model_fell=2131000->1162000/61300ms";
         assert!(busy.contains(want), "{want:?} is not in {busy:?}");
         assert_eq!(busy.matches("model_fell=").count(), 1, "{busy:?}");
-        assert!(busy.len() < 800, "{} bytes: {busy:?}", busy.len());
+        assert!(busy.len() < 900, "{} bytes: {busy:?}", busy.len());
         let idle = logged(|| emit_model(sid(), &idle_view()));
         let want = "model_rule=- model_fell=-";
         assert!(idle.contains(want), "{want:?} is not in {idle:?}");
@@ -4974,6 +5150,321 @@ mod tests {
             0
         );
         assert!(after.ack_delay_min.is_some(), "the line took it: {after:?}");
+    }
+
+    /// FR-148 P3-1 — a governor as a pump opens one, for the bracket's cells.
+    pub(crate) fn bracket_governor(t0: Instant) -> RateGovernor {
+        RateGovernor::new(
+            30,
+            2,
+            crate::encode::governor::GovernorFlags::default(),
+            8_000_000,
+            None,
+            t0,
+        )
+    }
+
+    /// FR-148 P3-1 — the shadow model's bracket as the governor's view gives
+    /// it at `t`.
+    pub(crate) fn bracket_of(g: &RateGovernor, t: Instant) -> (Option<u32>, Option<u32>) {
+        let v = g.path_view(t, None);
+        (v.model_low.map(|n| n.bps), v.model_high.map(|n| n.bps))
+    }
+
+    /// FR-148 P3-1 — the governor's view at `t` with the bracket left out:
+    /// what the bracket must never move.
+    fn without_bracket(g: &RateGovernor, t: Instant) -> (PathView, u32) {
+        let view = PathView {
+            model_low: None,
+            model_high: None,
+            ..g.path_view(t, None)
+        };
+        (view, g.applied_bps())
+    }
+
+    /// FR-148 P3-1 — a train's reading that pushed back at 2 Mbit/s with a
+    /// high edge at 2.4, as the model takes it.
+    pub(crate) const PUSHED_AT_2M: ProbeReading = ProbeReading {
+        low_bps: 2_000_000,
+        high_bps: Some(2_400_000),
+        row: ProbeRow::PushedBack,
+    };
+
+    /// FR-148 P3-1 — a selected candidate pair, told apart by its local port
+    /// (documentation addresses).
+    fn ice_pair(local_port: u16) -> RTCIceCandidatePair {
+        use webrtc::ice_transport::ice_candidate::RTCIceCandidate;
+        let candidate = |address: &str, port| RTCIceCandidate {
+            address: address.to_owned(),
+            port,
+            ..RTCIceCandidate::default()
+        };
+        RTCIceCandidatePair::new(
+            candidate("192.0.2.10", local_port),
+            candidate("198.51.100.20", 3478),
+        )
+    }
+
+    /// FR-148 P3-1 (R4) — the pair watch is the delivery's. Whatever the
+    /// budget's mode, the re-check's one read of the selected pair goes to the
+    /// sampler's own watch, whose change resets the shadow model's bracket
+    /// (C11), and, where a budget exists, to the budget's, which starts its
+    /// least over. A first pair is no change, the same pair again is none,
+    /// and no pair read keeps the last. Nothing else the governor answers
+    /// moves.
+    #[test]
+    fn a_new_pair_resets_the_bracket_whatever_the_budget_s_mode() {
+        let t0 = Instant::now();
+        let set = Some(Duration::from_millis(40));
+        for (mode, mut s) in [
+            ("off", DeliverySampler::new(true)),
+            ("shadow", DeliverySampler::new(true).with_budget()),
+            ("on", DeliverySampler::new(true).with_budget_on()),
+        ] {
+            let mut g = bracket_governor(t0);
+            g.on_path_reading(PUSHED_AT_2M, t0);
+            if let Some(b) = s.budget_mut() {
+                b.set_least(Duration::from_millis(40));
+            }
+            let least = |s: &mut DeliverySampler| s.budget_mut().map(|b| b.budget().least());
+            let held = (mode != "off").then_some(set);
+            for (what, pair) in [
+                ("a first pair", Some(ice_pair(50_000))),
+                ("the same pair", Some(ice_pair(50_000))),
+                ("no pair read", None),
+            ] {
+                s.on_pair(pair, &mut g);
+                let want = (Some(2_000_000), Some(2_400_000));
+                assert_eq!(bracket_of(&g, t0), want, "{mode}: {what}");
+                assert_eq!(least(&mut s), held, "{mode}: {what}");
+            }
+            let rest = without_bracket(&g, t0);
+            s.on_pair(Some(ice_pair(50_001)), &mut g);
+            assert_eq!(bracket_of(&g, t0), (None, None), "{mode}: a new pair");
+            assert_eq!(least(&mut s), (mode != "off").then_some(None), "{mode}");
+            assert_eq!(without_bracket(&g, t0), rest, "{mode}: nothing else");
+        }
+    }
+
+    /// FR-148 P3-1 — a train's reading as the task records it at its stop.
+    pub(crate) fn train_reading(
+        stop: crate::media_train::Stop,
+        low_bps: u64,
+        high_bps: Option<u64>,
+    ) -> crate::media_train::Reading {
+        crate::media_train::Reading {
+            low_bps,
+            high_bps,
+            stop,
+            floor_only: !stop.is_push_back(),
+            unit: crate::media_train::Unit::SctpPayloadBps,
+            rounds: 6,
+            written_bytes: 0,
+            wire_bytes: 0,
+            min_rtt: None,
+            ssthresh_at_start: 0,
+            fast_retransmits: 0,
+            t3_expiries: 0,
+            duration: Duration::ZERO,
+        }
+    }
+
+    /// FR-148 P3-1 (R5) — the heartbeat hands the train's reading to the
+    /// shadow model's bracket once a probe state, at the first heartbeat that
+    /// finds the task's outcome, and nothing before it. An end with no
+    /// reading hands nothing, and `path_changed` hands nothing: its reading is
+    /// the old pair's (D31, C11). The fold moves the bracket and nothing else
+    /// the governor answers.
+    #[test]
+    fn the_train_s_reading_is_folded_once_and_never_after_a_new_pair() {
+        use crate::media_probe::End;
+        use crate::media_train::{Stop, Trials};
+        let t0 = Instant::now();
+        let beat = |s: &mut DeliverySampler, g: &mut RateGovernor, ms| {
+            s.beat(at(t0, ms), sid(), g, None, || None, || None);
+        };
+        let delay = || Some(train_reading(Stop::Delay, 2_000_000, Some(2_400_000)));
+        let mut s = DeliverySampler::new(true);
+        let mut g = bracket_governor(t0);
+        s.hold_probe(Arc::new(ProbeState::default()));
+        beat(&mut s, &mut g, 0);
+        assert_eq!(bracket_of(&g, at(t0, 0)), (None, None), "no outcome yet");
+        let rest = without_bracket(&g, at(t0, 1_000));
+        let state = Arc::clone(s.held_probe().expect("the state"));
+        state.set_end(End::Stopped(Stop::Delay), delay(), Some(Trials::default()));
+        beat(&mut s, &mut g, 1_000);
+        let t = at(t0, 1_000);
+        assert_eq!(bracket_of(&g, t), (Some(2_000_000), Some(2_400_000)));
+        let low = g.path_view(t, None).model_low.expect("a low edge");
+        assert_eq!(low.word(), "probe");
+        assert_eq!(without_bracket(&g, t), rest, "nothing else moved");
+        // Once: after a new pair's reset the next heartbeats hand nothing.
+        g.note_path_moved();
+        beat(&mut s, &mut g, 2_000);
+        beat(&mut s, &mut g, 3_000);
+        assert_eq!(bracket_of(&g, at(t0, 3_000)), (None, None), "once");
+        // A new state's reading is its own.
+        let next = Arc::new(ProbeState::default());
+        next.set_end(End::Stopped(Stop::Delay), delay(), None);
+        s.hold_probe(next);
+        beat(&mut s, &mut g, 4_000);
+        let edges = bracket_of(&g, at(t0, 4_000));
+        assert_eq!(edges, (Some(2_000_000), Some(2_400_000)), "a new state");
+        for (end, reading) in [(End::PathChanged, delay()), (End::SessionEnd, None)] {
+            let mut s = DeliverySampler::new(true);
+            let mut g = bracket_governor(t0);
+            let state = Arc::new(ProbeState::default());
+            state.set_end(end, reading, Some(Trials::default()));
+            s.hold_probe(state);
+            beat(&mut s, &mut g, 0);
+            beat(&mut s, &mut g, 1_000);
+            assert_eq!(bracket_of(&g, at(t0, 1_000)), (None, None), "{end:?}");
+        }
+    }
+
+    /// FR-148 P3-1 (R3) — the row a train's reading is read as
+    /// ([`probe_reading`]): `delay` and `plateau` pushed back; `loss` pushed
+    /// back only after a trial of the cap confirmed a delay rise
+    /// (`trials.confirmed > 0`, D68's real queue), and is otherwise a
+    /// policer's signature, unknown trials read as none confirmed; every
+    /// other stop is a floor only. The rates go over as they are, one past
+    /// `u32` as its most. ⚠️ R3's known gap: a policer's reading moves no
+    /// edge, for the reading does not carry the offered rate of the round
+    /// that lost; the next step that changes `media_train` gives it.
+    #[test]
+    fn a_loss_is_a_push_back_only_after_a_confirmed_delay_rise() {
+        use crate::media_train::{Stop, Trials};
+        let confirmed = |n| {
+            Some(Trials {
+                confirmed: n,
+                engaged: n + 1,
+                ..Trials::default()
+            })
+        };
+        for (stop, trials, row) in [
+            (Stop::Delay, None, ProbeRow::PushedBack),
+            (Stop::Plateau, confirmed(0), ProbeRow::PushedBack),
+            (Stop::Loss, confirmed(1), ProbeRow::PushedBack),
+            (Stop::Loss, confirmed(0), ProbeRow::Policer),
+            (Stop::Loss, None, ProbeRow::Policer),
+            (Stop::Budget, confirmed(1), ProbeRow::FloorOnly),
+            (Stop::Deadline, None, ProbeRow::FloorOnly),
+            (Stop::Ready, None, ProbeRow::FloorOnly),
+            (Stop::Stall, None, ProbeRow::FloorOnly),
+        ] {
+            let reading = train_reading(stop, 2_000_000, Some(2_400_000));
+            let want = ProbeReading {
+                row,
+                ..PUSHED_AT_2M
+            };
+            assert_eq!(probe_reading(&reading, trials), want, "{stop:?} {trials:?}");
+        }
+        let big = probe_reading(&train_reading(Stop::Delay, 1 << 40, Some(1 << 41)), None);
+        assert_eq!((big.low_bps, big.high_bps), (u32::MAX, Some(u32::MAX)));
+        // Through the governor: the policer's moves nothing, the confirmed
+        // loss's sets both edges.
+        let t0 = Instant::now();
+        let mut g = bracket_governor(t0);
+        let lost = train_reading(Stop::Loss, 2_000_000, Some(2_400_000));
+        g.on_path_reading(probe_reading(&lost, confirmed(0)), t0);
+        assert_eq!(bracket_of(&g, t0), (None, None), "a policer");
+        g.on_path_reading(probe_reading(&lost, confirmed(2)), t0);
+        assert_eq!(bracket_of(&g, t0), (Some(2_000_000), Some(2_400_000)));
+    }
+
+    /// FR-148 P3-1 — D44's grid replayed through the bracket's rules: the 56
+    /// readings of the train's cells (`media_train::cells`) in the two runs of
+    /// the grid that closed 4a-3d (2026-11-27): each shape's rate in Mbit/s,
+    /// its base round trip in ms and its open path, `~` the four cells under
+    /// noise; the stop, the low edge and the high edge in Mbit/s as the cell
+    /// lines print them, and the trials confirmed. Each goes to a model of its
+    /// own through the heartbeat's classing, as each is a session's. C is the
+    /// shape's payload rate, x 1,200 / 1,228 (D42).
+    ///
+    /// Every push-back reading holds C by AC2's bar: its low edge 0.8 to 1.05
+    /// C, its high edge absent or at least 0.95 C. Every floor-only reading's
+    /// low edge is at most 1.2 C, P-b's bound, and only one passes AC2's 1.05:
+    /// run 2's 8/20/C, which stopped on its byte budget at 8.216 Mbit/s,
+    /// 1.051 C from the line's three decimals (1.052 C in the ruling). No
+    /// reading sets a floor (D39). P3-1 does not re-judge AC2.
+    #[test]
+    fn the_grid_s_readings_hold_c_by_ac2_s_bar() {
+        const GRID: &str = "\
+            1 0.4/20/C plateau 0.392 - 1\n1 0.4/250/C deadline 0.127 - 0\n\
+            1 0.4/250/C~ deadline 0.123 - 0\n1 0.4/80/C plateau 0.349 - 1\n\
+            1 2/20/C delay 2.033 - 1\n1 2/250/C deadline 0.172 - 0\n\
+            1 2/250/C~ deadline 0.171 - 0\n1 2/80/C deadline 1.903 - 0\n\
+            1 50/20/C budget 10.426 - 0\n1 50/250/C deadline 0.174 - 0\n\
+            1 50/80/C deadline 2.256 - 0\n1 8/20/C budget 8.008 - 0\n\
+            1 8/250/C deadline 0.175 - 0\n1 8/80/C deadline 2.174 - 0\n\
+            1 0.4/20/I plateau 0.395 - 1\n1 0.4/250/I budget 0.315 - 0\n\
+            1 0.4/250/I~ budget 0.313 - 0\n1 0.4/80/I plateau 0.386 0.389 1\n\
+            1 2/20/I delay 1.935 - 1\n1 2/250/I delay 1.940 - 0\n\
+            1 2/250/I~ delay 1.975 - 0\n1 2/80/I delay 1.974 - 0\n\
+            1 50/20/I budget 24.866 - 0\n1 50/250/I budget 2.513 - 0\n\
+            1 50/80/I budget 9.437 - 0\n1 8/20/I delay 7.594 - 0\n\
+            1 8/250/I budget 2.506 - 0\n1 8/80/I delay 8.177 - 0\n\
+            2 0.4/20/C plateau 0.399 - 1\n2 0.4/250/C deadline 0.125 - 0\n\
+            2 0.4/250/C~ deadline 0.124 - 0\n2 0.4/80/C budget 0.346 - 0\n\
+            2 2/20/C plateau 1.993 - 1\n2 2/250/C deadline 0.173 - 0\n\
+            2 2/250/C~ deadline 0.170 - 0\n2 2/80/C deadline 1.913 - 0\n\
+            2 50/20/C budget 11.128 - 0\n2 50/250/C deadline 0.174 - 0\n\
+            2 50/80/C deadline 2.317 - 0\n2 8/20/C budget 8.216 - 1\n\
+            2 8/250/C deadline 0.173 - 0\n2 8/80/C deadline 2.341 - 0\n\
+            2 0.4/20/I plateau 0.395 - 1\n2 0.4/250/I budget 0.318 - 0\n\
+            2 0.4/250/I~ budget 0.302 - 0\n2 0.4/80/I plateau 0.384 0.397 1\n\
+            2 2/20/I delay 2.008 - 0\n2 2/250/I delay 1.930 - 0\n\
+            2 2/250/I~ delay 1.864 - 0\n2 2/80/I delay 1.981 - 0\n\
+            2 50/20/I budget 26.225 - 0\n2 50/250/I budget 4.010 - 0\n\
+            2 50/80/I budget 9.626 - 0\n2 8/20/I delay 7.944 - 0\n\
+            2 8/250/I budget 3.955 - 0\n2 8/80/I delay 7.845 - 0";
+        use crate::encode::pipe::PathModel;
+        use crate::media_train::{Stop, Trials};
+        let bps = |mbit: &str| (mbit.parse::<f64>().expect("Mbit/s") * 1e6).round() as u64;
+        let t = Instant::now();
+        let (mut pushed, mut floor_only, mut over) = (0, 0, Vec::new());
+        for line in GRID.lines() {
+            let f: Vec<&str> = line.split(' ').collect();
+            let (run, cell, stop) = (f[0], f[1], f[2]);
+            let stop = match stop {
+                "delay" => Stop::Delay,
+                "plateau" => Stop::Plateau,
+                "budget" => Stop::Budget,
+                "deadline" => Stop::Deadline,
+                other => panic!("{other}"),
+            };
+            let high = (f[4] != "-").then(|| bps(f[4]));
+            let trials = Trials {
+                confirmed: f[5].parse().expect("confirmed"),
+                ..Trials::default()
+            };
+            let reading = probe_reading(&train_reading(stop, bps(f[3]), high), Some(trials));
+            let mut m = PathModel::default();
+            m.probed(reading, t);
+            let c = bps(cell.split('/').next().expect("a rate")) * 1_200 / 1_228;
+            let of_c = |n: Option<PathNumber>| n.map(|n| f64::from(n.bps) / c as f64);
+            let (low, high) = (of_c(m.low(t)).expect("a low edge"), of_c(m.high(t)));
+            let at = format!("run {run} {cell} {stop:?}: low {low:.3} C, high {high:?}");
+            assert_eq!(m.low(t).map(|n| n.word()), Some("probe"), "{at}");
+            assert_eq!((m.floor(t), m.capacity(t)), (None, None), "D39: {at}");
+            if stop.is_push_back() {
+                pushed += 1;
+                assert_eq!(reading.row, ProbeRow::PushedBack, "{at}");
+                assert!((0.8..=1.05).contains(&low), "AC2's bar: {at}");
+                assert!(high.is_none_or(|h| h >= 0.95), "AC2's bar: {at}");
+                assert_eq!(m.high(t).map(|n| n.bps), reading.high_bps, "{at}");
+            } else {
+                floor_only += 1;
+                assert_eq!(reading.row, ProbeRow::FloorOnly, "{at}");
+                assert!(low <= 1.2, "P-b's bound: {at}");
+                assert_eq!(high, None, "{at}");
+                if low > 1.05 {
+                    over.push(format!("run {run} {cell} {low:.3}"));
+                }
+            }
+        }
+        assert_eq!((pushed, floor_only), (21, 35));
+        assert_eq!(over, ["run 2 8/20/C 1.051"], "over AC2's 1.05");
     }
 }
 
@@ -6193,6 +6684,44 @@ pub(crate) mod shaped_link {
             .flatten()
             .min();
         assert_eq!(s.budget().least(), own, "the new association's own least");
+        for a in [&first, &second] {
+            let _ = a.close().await;
+        }
+        for v in [&first_viewer, &second_viewer] {
+            let _ = v.close().await;
+        }
+    }
+
+    /// FR-148 P3-1 (C11) — a new association resets the shadow model's
+    /// bracket at the heartbeat; a first one does not, since the train's span
+    /// hides the clock from the sampler until the train ends, so the first
+    /// association is read after the train's reading is folded. The same
+    /// association, and a held slot, keep it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_association_resets_the_bracket_and_a_first_does_not() {
+        use super::tests::{PUSHED_AT_2M, bracket_governor, bracket_of};
+        let w = rwnd(8_000_000);
+        let (a1, b1) = link(8_000_000);
+        let (first, first_viewer) = pair(Arc::new(a1), Arc::new(b1), w).await;
+        let (a2, b2) = link(8_000_000);
+        let (second, second_viewer) = pair(Arc::new(a2), Arc::new(b2), w).await;
+        let t0 = Instant::now();
+        let mut s = DeliverySampler::new(true);
+        let mut g = bracket_governor(t0);
+        g.on_path_reading(PUSHED_AT_2M, t0);
+        let want = (Some(2_000_000), Some(2_400_000));
+        let one = || Some(first.delivery_clock());
+        s.beat(t0, sid(), &mut g, None, one, || Some(first.gauges()));
+        assert_eq!(bracket_of(&g, t0), want, "a first association");
+        s.beat(at(t0, 1_000), sid(), &mut g, None, one, || None);
+        assert_eq!(bracket_of(&g, t0), want, "the same association");
+        s.beat(at(t0, 2_000), sid(), &mut g, None, || None, || None);
+        assert_eq!(bracket_of(&g, t0), want, "a held slot");
+        let two = || Some(second.delivery_clock());
+        s.beat(at(t0, 3_000), sid(), &mut g, None, two, || {
+            Some(second.gauges())
+        });
+        assert_eq!(bracket_of(&g, t0), (None, None), "a new association");
         for a in [&first, &second] {
             let _ = a.close().await;
         }
