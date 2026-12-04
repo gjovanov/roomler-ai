@@ -223,6 +223,10 @@ pub struct FleetState {
     /// nothing reads it in production.
     #[doc(hidden)]
     pub exec_access_passes: Arc<access::ExecAccessPasses>,
+    /// FR-163 P2 — the passes over the org's Fleet RPC calls that a change of
+    /// roles, rights or a device's exec allow-list asks for: one per org at a
+    /// time on this pod ([`access::roles_changed`]).
+    pub exec_org_passes: pass_queue::PassQueue<ObjectId>,
 }
 
 impl std::ops::Deref for FleetState {
@@ -400,6 +404,7 @@ impl Module for FleetState {
             releases_cache,
             internal_networks: Arc::new(internal_networks_from(settings)),
             exec_access_passes: Arc::new(access::ExecAccessPasses::default()),
+            exec_org_passes: pass_queue::PassQueue::new(pass_queue::PASS_DELAY),
             core,
         };
 

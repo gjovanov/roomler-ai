@@ -1043,14 +1043,15 @@ pub async fn set_policy(
         .update_exec_policy(tid, agent.id.unwrap_or_default(), &policy)
         .await;
     // FR-163 P2 — an allow-list write changes who may run commands on the
-    // device, so `org_roles_changed` fires right after the write is tried,
-    // whatever it answers: a write that answers an error may still have
-    // landed. A pass that finds nothing changed ends nothing.
+    // device, so fleet's own pass over the org's Fleet RPC calls is queued
+    // right after the write is tried, whatever it answers: a write that
+    // answers an error may still have landed. A pass that finds nothing
+    // changed ends nothing. None while `rc.device_access_ends` is off.
     let was = &agent.exec_policy;
     if policy.allowed_user_ids != was.allowed_user_ids
         || policy.allowed_role_ids != was.allowed_role_ids
     {
-        state.hooks.org_roles_changed(tid).await;
+        crate::access::roles_changed(&state, tid);
     }
     written?;
     info!(

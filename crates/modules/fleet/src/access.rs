@@ -407,15 +407,16 @@ pub(crate) async fn member_removed(state: &FleetState, tenant: ObjectId, user: O
     });
 }
 
-/// A change of roles or rights in the org: every call on its devices is
-/// decided again, on this pod, then on every other pod that holds one of its
-/// devices. Scheduled, never inline, one pass per org at a time on this pod
-/// (`passes`, [`PassQueue`]): every change is followed by a pass that started
-/// after it.
-pub(crate) fn roles_changed(state: &FleetState, passes: &PassQueue<ObjectId>, tenant: ObjectId) {
+/// A change of roles or rights in the org, or of a device's exec allow-list:
+/// every call on its devices is decided again, on this pod, then on every
+/// other pod that holds one of its devices. Scheduled, never inline, one pass
+/// per org at a time on this pod (`FleetState::exec_org_passes`,
+/// [`PassQueue`]): every change is followed by a pass that started after it.
+pub(crate) fn roles_changed(state: &FleetState, tenant: ObjectId) {
     if !state.settings.rc.device_access_ends {
         return;
     }
+    let passes = state.exec_org_passes.clone();
     let state = state.clone();
     passes.request(tenant, move |tenant| {
         let state = state.clone();

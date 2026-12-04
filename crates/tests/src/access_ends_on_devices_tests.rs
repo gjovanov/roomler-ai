@@ -461,3 +461,54 @@ async fn a_pod_that_drops_the_message_ends_the_call_at_its_recheck() {
     .await;
     device.stop().await;
 }
+
+/// With `rc.device_access_ends` off, an edit of a device's exec allow-list
+/// starts no pass of any module: the pod that holds the device is asked for
+/// none, neither fleet's nor remote's (`RemoteState::access_passes`). The
+/// control: a role edit through the same pod asks it for remote's pass.
+#[tokio::test]
+async fn with_the_switch_off_an_allow_list_edit_starts_no_pass() {
+    let _turn = TURN.lock().await;
+    let (app1, app2) = TestApp::spawn_pair(|s| s.rc.device_access_ends = false).await;
+    if !wait_bus(&app1, &app2).await {
+        eprintln!("skipping: no Redis available");
+        return;
+    }
+    let seeded = app1.seed_tenant("fr163p2off").await;
+    let role = member_runs_commands(&app2, &seeded).await;
+    let device = Device::enrol(&app1, &seeded, "fr163p2-off").await;
+    seen_from(&app2, ObjectId::parse_str(device.id()).unwrap()).await;
+    let remote_asked = || {
+        crate::rc_resume_ends_tests::remote(&app1)
+            .access_passes
+            .asked
+            .load(Ordering::SeqCst)
+    };
+    let before = remote_asked();
+
+    set_device_policy(
+        &app2,
+        &seeded,
+        device.id(),
+        json!({
+            "mode": "on",
+            "consent_mode": "auto",
+            "allowed_user_ids": [seeded.admin.id],
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(remote_asked(), before, "the edit asked for remote's pass");
+    assert_eq!(exec_passes(&app1).0, 0, "the edit asked for fleet's pass");
+
+    set_mask(&app2, &seeded, &role, permissions::VIEW_EXEC_AUDIT).await;
+    let deadline = Instant::now() + ENDS_WITHIN;
+    while remote_asked() == before {
+        assert!(
+            Instant::now() < deadline,
+            "the control: a role edit asks the device's pod for remote's pass"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    device.stop().await;
+}

@@ -38,27 +38,22 @@ use tracing::{error, warn};
 
 use crate::FleetState;
 use crate::access;
-use crate::pass_queue::{PASS_DELAY, PassQueue};
 
 /// The `alert` field of every log line about an enrollment key that a
 /// membership's end, or a use refused for it, could not revoke.
 pub(crate) const ALERT: &str = "membership_key_revoke";
 
-/// Fleet's [`MembershipLifecycle`]: the hook `Module::hooks` registers.
+/// Fleet's [`MembershipLifecycle`]: the hook `Module::hooks` registers. FR-163
+/// P2 — the passes a change of roles or rights asks for go to the pod's one
+/// queue per org (`FleetState::exec_org_passes`), the one an exec allow-list
+/// edit uses too.
 pub struct FleetMembershipHooks {
     pub state: FleetState,
-    /// FR-163 P2 — the passes over Fleet RPC calls a change of roles or
-    /// rights asks for: one per org at a time on this pod, [`PASS_DELAY`]
-    /// after the change ([`PassQueue`]).
-    passes: PassQueue<ObjectId>,
 }
 
 impl FleetMembershipHooks {
     pub fn new(state: FleetState) -> Self {
-        Self {
-            state,
-            passes: PassQueue::new(PASS_DELAY),
-        }
+        Self { state }
     }
 }
 
@@ -95,6 +90,6 @@ impl MembershipLifecycle for FleetMembershipHooks {
     /// FR-163 P2 — every Fleet RPC call on the org's devices is decided
     /// again, on this pod and then on the others: scheduled, never inline.
     async fn org_roles_changed(&self, tenant_id: ObjectId) {
-        access::roles_changed(&self.state, &self.passes, tenant_id);
+        access::roles_changed(&self.state, tenant_id);
     }
 }
