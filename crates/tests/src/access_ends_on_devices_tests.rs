@@ -241,6 +241,25 @@ fn exec_passes(app: &TestApp) -> (u64, u64) {
     )
 }
 
+/// `read`'s value once it has held for `held`: every pass a setup asked for
+/// has ended. Within FR-163's bound.
+async fn held_for(read: &impl Fn() -> u64, held: Duration) -> u64 {
+    let deadline = Instant::now() + ENDS_WITHIN;
+    let (mut value, mut since) = (read(), Instant::now());
+    while since.elapsed() < held {
+        assert!(
+            Instant::now() < deadline,
+            "within {ENDS_WITHIN:?}, the count never held for {held:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = read();
+        if now != value {
+            (value, since) = (now, Instant::now());
+        }
+    }
+    value
+}
+
 /// Waits, within FR-163's bound, until `app` has finished at least `recheck`
 /// re-checks of its own.
 async fn rechecks_reach(app: &TestApp, recheck: u64, what: &str) {
@@ -499,7 +518,9 @@ async fn a_removal_through_another_pod_ends_the_call_where_it_is_held() {
 /// With `rc.device_access_ends` off, an edit of a device's exec allow-list
 /// starts no pass of any module: the pod that holds the device is asked for
 /// none, neither fleet's nor remote's (`RemoteState::access_passes`). The
-/// control: a role edit through the same pod asks it for remote's pass.
+/// control: a role edit through the same pod asks it for remote's pass. The
+/// role the control edits is given once pod 2 sees the device, and the count
+/// is read once the pass that role asks pod 1 for has ended.
 #[tokio::test]
 async fn with_the_switch_off_an_allow_list_edit_starts_no_pass() {
     let _turn = TURN.lock().await;
@@ -509,7 +530,6 @@ async fn with_the_switch_off_an_allow_list_edit_starts_no_pass() {
         return;
     }
     let seeded = app1.seed_tenant("fr163p2off").await;
-    let role = member_runs_commands(&app2, &seeded).await;
     let device = Device::enrol(&app1, &seeded, "fr163p2-off").await;
     seen_from(&app2, ObjectId::parse_str(device.id()).unwrap()).await;
     let remote_asked = || {
@@ -518,7 +538,17 @@ async fn with_the_switch_off_an_allow_list_edit_starts_no_pass() {
             .asked
             .load(Ordering::SeqCst)
     };
-    let before = remote_asked();
+    let given = remote_asked();
+    let role = member_runs_commands(&app2, &seeded).await;
+    let deadline = Instant::now() + ENDS_WITHIN;
+    while remote_asked() == given {
+        assert!(
+            Instant::now() < deadline,
+            "the role given through pod 2 asks the device's pod for remote's pass"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let before = held_for(&remote_asked, Duration::from_secs(3)).await;
 
     set_device_policy(
         &app2,
