@@ -4536,7 +4536,7 @@ async fn media_pump_vp9_444_dc(
         // construction); the ceiling is the lever that matters.
         if last_transport_check.elapsed() >= TRANSPORT_RECHECK_INTERVAL {
             last_transport_check = std::time::Instant::now();
-            delivery.on_pair_check(&pc).await; // FR-148 D46
+            delivery.on_pair_check(&pc, &mut governor).await; // FR-148 D46, P3-1
             lanes.read(&pc).await; // FR-148 P4b-3: the class, under every override
             if !crate::encode::transport_is_constrained() {
                 let relay_now = current_pair_is_relay(&pc, session_id, constrained_transport).await;
@@ -7936,7 +7936,7 @@ async fn media_pump_ffmpeg_dc(
         // matter). Also refresh the browser stats badge on every flip.
         if last_transport_check.elapsed() >= TRANSPORT_RECHECK_INTERVAL {
             last_transport_check = std::time::Instant::now();
-            delivery.on_pair_check(&pc).await; // FR-148 D46
+            delivery.on_pair_check(&pc, &mut governor).await; // FR-148 D46, P3-1
             lanes.read(&pc).await; // FR-148 P4b-3: the class, under every override
             if !crate::encode::transport_is_constrained() {
                 // FR-65 — a stats read, not a free predicate: it walks the
