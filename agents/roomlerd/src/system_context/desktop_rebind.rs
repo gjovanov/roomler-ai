@@ -92,8 +92,8 @@ thread_local! {
     /// keep-busy, which reaches the 16.7M per-process limit in 3 days.
     ///
     /// `ManuallyDrop` because a thread still bound at exit can only fail
-    /// that close, and from a TLS destructor. The handle goes when the
-    /// process does, so the cost is one per thread rather than per call.
+    /// that close, and from a TLS destructor: the handle then goes with the
+    /// process, one a thread, unless the thread leaves it first ([`HomeDesktop`]).
     static BOUND_DESKTOP: RefCell<Option<ManuallyDrop<OwnedDesktop>>> =
         const { RefCell::new(None) };
 }
@@ -215,6 +215,84 @@ pub fn set_thread_desktop(desk: &OwnedDesktop) -> Result<()> {
         bail!("SetThreadDesktop failed: win32 error {err}");
     }
     Ok(())
+}
+
+/// #4849 — the desktop a thread started on, taken on that thread before its
+/// first [`try_change_desktop`]. As it drops, the thread leaves the desktop it
+/// is bound to (`BOUND_DESKTOP`) for this one, then closes the bound handle,
+/// which no thread of the process uses any more.
+///
+/// For a thread that ends while the process lives on. Such a thread ends still
+/// bound, so its bound handle stays open until the process exits: the cursor
+/// thread is one per cursor channel (`cursor_follow`'s `InputDesktop`), in a
+/// worker that serves sessions for days, so it kept one handle a session. The
+/// input thread needs none: the input arbiter holds its one injector for the
+/// life of the process (`input/arbiter.rs`, `global()`), so its one handle goes
+/// with the process. The capture thread is one per capture open
+/// (`capture_pump.rs`, `SystemContextCapture::primary`), so it ends while the
+/// process lives on too, and takes none.
+///
+/// The home is what `GetThreadDesktop` returns: the system assigns it, and it
+/// is never closed by us. If the move or the close fails: one WARN, and the
+/// handle stays, as before #4849. Not `Send` (it holds an `HDESK`), so it drops
+/// on the thread it was taken on, the one thread `SetThreadDesktop` moves.
+pub struct HomeDesktop {
+    home: windows_sys::Win32::System::StationsAndDesktops::HDESK,
+}
+
+impl HomeDesktop {
+    /// The calling thread's desktop. `Err` once the thread has rebound: its
+    /// desktop is then the bound one, which the drop must close, not go back to.
+    pub fn here() -> Result<Self> {
+        use windows_sys::Win32::System::StationsAndDesktops::GetThreadDesktop;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        if BOUND_DESKTOP.with_borrow(Option::is_some) {
+            bail!("the thread has already left the desktop it started on");
+        }
+        // SAFETY: reads of the calling thread only. The handle is the
+        // system's, and nothing here closes it.
+        let home = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+        if home.is_null() {
+            // SAFETY: GetLastError is a thread-local read.
+            let err = unsafe { GetLastError() };
+            bail!("GetThreadDesktop failed: win32 error {err}");
+        }
+        Ok(Self { home })
+    }
+}
+
+impl Drop for HomeDesktop {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::StationsAndDesktops::CloseDesktop;
+        // Nothing bound (no rebind ran, or none bound): the thread is home.
+        let Some(bound) = BOUND_DESKTOP.try_with(RefCell::take).ok().flatten() else {
+            return;
+        };
+        // SAFETY: `home` is the desktop the system gave this thread, and the
+        // system keeps it open.
+        if unsafe { SetThreadDesktop(self.home) } == 0 {
+            // SAFETY: GetLastError is a thread-local read.
+            let err = unsafe { GetLastError() };
+            tracing::warn!(
+                win32_error = err,
+                "desktop: a thread could not go back to the desktop it started on; its bound handle stays open (#4849)"
+            );
+            // Still bound to it: it waits where a later rebind closes it.
+            let _ = BOUND_DESKTOP.try_with(|b| *b.borrow_mut() = Some(bound));
+            return;
+        }
+        // No thread of the process is bound to it now, so it closes.
+        // SAFETY: we own the handle, and `bound` never drops it (it is a
+        // `ManuallyDrop`), so it is closed here once, or not at all.
+        if unsafe { CloseDesktop(bound.raw()) } == 0 {
+            // SAFETY: GetLastError is a thread-local read.
+            let err = unsafe { GetLastError() };
+            tracing::warn!(
+                win32_error = err,
+                "desktop: a thread's bound desktop handle did not close after it left it; it stays open (#4849)"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
