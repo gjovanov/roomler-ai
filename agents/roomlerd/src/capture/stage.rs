@@ -86,8 +86,8 @@ const MAX_MOTION: usize = 240;
 ///
 /// `pace_capture` is R4a's switch for the same session
 /// ([`super::pace::dc_capture_wait`]): the stage stands on it (`capture_stage`
-/// requires `capture_wait`), and it is false for a session R4a holds back, a
-/// Mac or a session on GPU frames, which therefore stays on the pump's clock.
+/// requires `capture_wait`). It is false for a session R4a holds back, a Mac or
+/// one on GPU frames that do not land (`pace::lands`): these keep the pump's clock.
 pub fn dc_capture_stage(paths: &MediaPaths, pace_capture: bool) -> bool {
     pace_capture && paths.is_new(MediaPath::CaptureStage)
 }
@@ -3378,7 +3378,10 @@ mod tests {
     /// pump reads it at its open (`dc_capture_wait`, then the GPU form's own
     /// reader), so it keeps its pump's own clock on the keys that put a
     /// session on the CPU form onto the stage. Built where a capture can hand
-    /// out GPU frames.
+    /// out GPU frames. FR-135 R17 PR 3 (T2a): so does one whose `cross_adapter`
+    /// is on where its frames do not land: outside the route's class, or in a
+    /// User worker (`pace::walk_in`, T17). Landed frames are the one GPU form
+    /// that enters (T2b).
     #[cfg(all(
         target_os = "windows",
         any(feature = "mf-encoder", feature = "wgc-capture")
@@ -3404,6 +3407,46 @@ mod tests {
             !dc_capture_stage(&both, gpu),
             "so it never enters the stage"
         );
+        let route = paths(None, Some("capture_wait,capture_stage,cross_adapter"));
+        let outside =
+            super::super::pace::with_class(false, || super::super::pace::dc_capture_wait(&route));
+        assert!(
+            !outside,
+            "cross_adapter on, outside the class: its GPU frames are the panel's, held back"
+        );
+        assert!(!dc_capture_stage(&route, outside));
+    }
+
+    /// FR-135 R17 PR 3 (T2b), red first: a session whose GPU frames land on
+    /// NVENC's adapter (`zero_copy` on, `cross_adapter` on, the SYSTEM worker
+    /// on a host in the route's class) waits in its capture and enters the
+    /// stage. Its capture hands out no GPU frame on the panel's device, the
+    /// one its wait locks (`pace::lands`).
+    #[cfg(all(
+        target_os = "windows",
+        any(feature = "mf-encoder", feature = "wgc-capture")
+    ))]
+    #[test]
+    fn a_session_on_landed_frames_enters_the_stage() {
+        use tunnel_core::env::test_env::{Saved, set};
+        let _knobs = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        // SAFETY: serialised by DENY_ENV_LOCK; the guard restores it.
+        unsafe { set("ZERO_COPY", "1") };
+        let route = paths(None, Some("capture_wait,capture_stage,cross_adapter"));
+        let landed =
+            super::super::pace::with_class(true, || super::super::pace::dc_capture_wait(&route));
+        assert!(landed, "landed frames: R4a does not hold the session back");
+        assert!(dc_capture_stage(&route, landed), "and it enters the stage");
+        let legacy = paths(
+            Some("cross_adapter"),
+            Some("capture_wait,capture_stage,cross_adapter"),
+        );
+        let held =
+            super::super::pace::with_class(true, || super::super::pace::dc_capture_wait(&legacy));
+        assert!(!held, "rc_media_legacy=cross_adapter: today's hold");
     }
 
     #[test]
@@ -3432,6 +3475,7 @@ mod tests {
             crate::capture::pace::Open {
                 paced: true,
                 copy_readback: true,
+                cross_adapter: false,
                 session: Some(session)
             }
         );

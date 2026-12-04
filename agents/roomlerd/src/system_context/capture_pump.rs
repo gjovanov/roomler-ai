@@ -489,9 +489,15 @@ fn worker_main(
     #[cfg(feature = "mf-encoder")]
     super::dxgi_util::log_adapters_and_outputs();
 
+    // FR-135 R17 PR 3 — what every DXGI backend below is built with: the
+    // session's open and, with its `cross_adapter` on, the route's home, made
+    // here on the thread it lives on and shared by each backend this worker
+    // builds. With the switch off there is no home.
+    let build = Build::new(open);
+
     // 3. Build the primary backend. Prefer DXGI; fall back to GDI if
     //    DXGI fails to initialise (no GPU, driver missing, etc.).
-    let mut backend = match build_initial_backend(open) {
+    let mut backend = match build_initial_backend(&build) {
         Ok(b) => b,
         Err(e) => {
             let _ = ready_tx.send(Err(e));
@@ -578,7 +584,7 @@ fn worker_main(
             start,
             &cmd,
             &readback,
-            open,
+            &build,
         );
         let took = cap_start.elapsed();
         worker_capture_us += took.as_micros() as u64;
@@ -624,14 +630,36 @@ fn worker_main(
     tracing::info!("system-context capture worker thread exiting (cmd channel closed)");
 }
 
+/// FR-135 R17 — what the worker builds each DXGI backend with: the session's
+/// open, and (PR 3) its `cross_adapter` route's home (`super::cross_adapter`).
+struct Build {
+    #[cfg_attr(
+        not(all(feature = "mf-encoder", feature = "scrap-capture")),
+        allow(dead_code)
+    )]
+    open: Open,
+    #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+    cross: Option<super::cross_adapter::Shared>,
+}
+
+impl Build {
+    fn new(open: Open) -> Self {
+        Self {
+            open,
+            #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+            cross: super::cross_adapter::home_for(&open),
+        }
+    }
+}
+
 #[cfg(feature = "scrap-capture")]
-fn build_initial_backend(open: Open) -> Result<ActiveBackend> {
+fn build_initial_backend(build: &Build) -> Result<ActiveBackend> {
     // Startup uses the retry-with-rebind builder so a transient E_ACCESSDENIED
     // (secure desktop up / session transition at the instant we build) doesn't
     // wrongly concede the fast DXGI path to GDI. The GDI re-climb path keeps
     // using the single-attempt `try_build_dxgi` (it must not block the
     // frame-serving thread).
-    if let Some(b) = build_dxgi_with_retry(open) {
+    if let Some(b) = build_dxgi_with_retry(build) {
         return Ok(ActiveBackend::Dxgi(b));
     }
     tracing::warn!(
@@ -684,7 +712,7 @@ const DXGI_SEAT_RETRY_BACKOFF: Duration = Duration::from_millis(40);
 /// scrap path is an exact-behaviour fallback if the direct backend hits an
 /// unexpected init error.
 #[cfg(feature = "scrap-capture")]
-fn attempt_build_dxgi(open: Open) -> Result<Box<dyn DxgiCapture>, BackendBail> {
+fn attempt_build_dxgi(build: &Build) -> Result<Box<dyn DxgiCapture>, BackendBail> {
     match desktop_rebind::try_change_desktop() {
         Ok(desktop_rebind::DesktopChange::Switched(name)) => {
             tracing::info!(%name, "attempt_build_dxgi: rebound input desktop before DXGI build");
@@ -696,11 +724,15 @@ fn attempt_build_dxgi(open: Open) -> Result<Box<dyn DxgiCapture>, BackendBail> {
     }
     #[cfg(feature = "mf-encoder")]
     {
-        direct_then_scrap(open.paced, || build_direct_dxgi(open), build_scrap_dxgi)
+        direct_then_scrap(
+            build.open.paced,
+            || build_direct_dxgi(build),
+            build_scrap_dxgi,
+        )
     }
     #[cfg(not(feature = "mf-encoder"))]
     {
-        let _ = open;
+        let _ = build;
         build_scrap_dxgi()
     }
 }
@@ -739,11 +771,12 @@ fn direct_then_scrap<T>(
 }
 
 /// The adapter-bound backend, the first rung. FR-135 R17 — with the session's
-/// `copy_readback` (`super::copy_readback`): nothing of it is made here, only
-/// the gate read.
+/// `copy_readback` (`super::copy_readback`) and (PR 3) its `cross_adapter`
+/// route home (`super::cross_adapter`): nothing of either is made here, only
+/// the gates read.
 #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
-fn build_direct_dxgi(open: Open) -> Result<Box<dyn DxgiCapture>, BackendBail> {
-    let b = DxgiDirectBackend::primary_with(open)?;
+fn build_direct_dxgi(build: &Build) -> Result<Box<dyn DxgiCapture>, BackendBail> {
+    let b = DxgiDirectBackend::primary_with(build.open, build.cross.clone())?;
     tracing::info!("system-context capture: backend=DXGI (direct, adapter-bound)");
     Ok(Box::new(b))
 }
@@ -766,8 +799,8 @@ fn build_scrap_dxgi() -> Result<Box<dyn DxgiCapture>, BackendBail> {
 /// output — the 5 s re-climb cadence is itself the retry. Init failures (incl.
 /// a recoverable `DesktopMismatch`) just stay on GDI until the next tick.
 #[cfg(feature = "scrap-capture")]
-fn try_build_dxgi(open: Open) -> Option<Box<dyn DxgiCapture>> {
-    match attempt_build_dxgi(open) {
+fn try_build_dxgi(build: &Build) -> Option<Box<dyn DxgiCapture>> {
+    match attempt_build_dxgi(build) {
         Ok(b) => Some(b),
         Err(BackendBail::DesktopMismatch) => {
             // Not logged at warn — the re-climb fires every 5 s and a desktop
@@ -802,8 +835,12 @@ fn try_build_dxgi(open: Open) -> Option<Box<dyn DxgiCapture>> {
 /// Returns `None` only when DXGI is genuinely unavailable (HardError) or still
 /// denied after the full retry budget — the caller then drops to GDI.
 #[cfg(feature = "scrap-capture")]
-fn build_dxgi_with_retry(open: Open) -> Option<Box<dyn DxgiCapture>> {
-    retry_dxgi_build(|| attempt_build_dxgi(open), build_scrap_dxgi, thread::sleep)
+fn build_dxgi_with_retry(build: &Build) -> Option<Box<dyn DxgiCapture>> {
+    retry_dxgi_build(
+        || attempt_build_dxgi(build),
+        build_scrap_dxgi,
+        thread::sleep,
+    )
 }
 
 /// [`build_dxgi_with_retry`]'s decisions, with the opens and the sleep passed
@@ -874,7 +911,7 @@ fn retry_dxgi_build<T>(
 }
 
 #[cfg(not(feature = "scrap-capture"))]
-fn build_initial_backend(_open: Open) -> Result<ActiveBackend> {
+fn build_initial_backend(_build: &Build) -> Result<ActiveBackend> {
     let gdi = GdiBackend::primary()
         .map_err(|e| anyhow!("GDI fallback init failed and DXGI not compiled in: {e}"))?;
     tracing::info!("system-context capture: backend=GDI (scrap-capture feature not compiled)");
@@ -946,10 +983,11 @@ fn capture_one_blocking(
     #[cfg_attr(not(feature = "scrap-capture"), allow(unused_variables))] cmd: &CaptureCmd,
     // FR-118 P0 — where a DXGI frame's measured readback is counted.
     #[cfg_attr(not(feature = "scrap-capture"), allow(unused_variables))] readback: &ReadbackTotals,
-    // FR-135 R17 — the open a re-climbed DXGI backend is built with: its
-    // `paced` is the request's (`cmd.pace` is `Some` exactly when it is), and
-    // its `copy_readback` the session's.
-    #[cfg_attr(not(feature = "scrap-capture"), allow(unused_variables))] open: Open,
+    // FR-135 R17 — what a re-climbed DXGI backend is built with: the open, whose
+    // `paced` is the request's (`cmd.pace` is `Some` exactly when it is) and
+    // whose `copy_readback` is the session's, and (PR 3) the session's
+    // `cross_adapter` route home.
+    #[cfg_attr(not(feature = "scrap-capture"), allow(unused_variables))] build: &Build,
 ) -> CaptureReply {
     // rc.108 — NON-PERMANENT GDI fallback. The doc-comment has claimed
     // since M3 A1 that "every successful GDI frame also re-tries DXGI"
@@ -964,7 +1002,7 @@ fn capture_one_blocking(
         && last_dxgi_reclimb.elapsed() >= DXGI_RECLIMB_INTERVAL
     {
         *last_dxgi_reclimb = Instant::now();
-        if let Some(b) = try_build_dxgi(open) {
+        if let Some(b) = try_build_dxgi(build) {
             tracing::info!(
                 kind = b.kind(),
                 "system-context capture: climbed back from GDI fallback to DXGI"
@@ -1385,6 +1423,13 @@ mod tests {
     /// with nothing else to say so. Read from the source, because `frame` needs a
     /// live duplication and no CI lane has one, and because this lane does not even
     /// compile `dxgi_direct.rs`.
+    ///
+    /// FR-135 R17 PR 3 (T16, red first): `cross_adapter` rides on the rule and
+    /// re-implements none of it. `read_acquired` takes the hold rule through
+    /// `cross_adapter::panel_gpu`, which is that rule and never in a session
+    /// the route claims, so a waiting capture still hands out no GPU frame,
+    /// and a claimed one none on the panel's adapter. Red: `gpu_frames` true
+    /// while waiting, or `panel_gpu` dropping either term.
     #[test]
     fn a_wait_keeps_the_frames_off_the_gpu() {
         let source = include_str!("dxgi_direct.rs");
@@ -1392,12 +1437,20 @@ mod tests {
         for link in [
             ".AcquireNextFrame(wait_ms, &mut frame_info, &mut resource)",
             "let gpu_frames = wait_ms == 0;",
-            "self.read_acquired(resource, gpu_frames)",
+            "self.read_acquired(resource, cross_adapter::panel_gpu(gpu_frames, self.claimed))",
             "if gpu_frames && let Some(f) = self.try_gpu_frame(&src)",
             // That `if` is the only way to a GPU frame.
             ".try_gpu_frame(",
         ] {
             assert_eq!(code.matches(link).count(), 1, "in dxgi_direct.rs: {link}");
+        }
+        let source = include_str!("cross_adapter.rs");
+        let code = source.split("mod tests {").next().unwrap();
+        for link in [
+            "pub(crate) fn panel_gpu(gpu_frames: bool, claimed: bool) -> bool {",
+            "gpu_frames && !claimed",
+        ] {
+            assert_eq!(code.matches(link).count(), 1, "in cross_adapter.rs: {link}");
         }
     }
 

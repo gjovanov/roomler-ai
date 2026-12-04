@@ -148,11 +148,37 @@ pub(crate) fn plan(
     if !proven(name) {
         return Err(Refused::because("unproven"));
     }
+    // FR-135 R17 PR 3 — a device the cross-adapter route lands its frames on
+    // carries the key that route was proven under: there, the cell's own
+    // `cross_adapter` verdict under that key is a proof too. The mark is read
+    // only once this process has made such a device.
+    if let Some(digest) = crate::capture::gpu_frame::landed_mark(&device) {
+        landed_proven(&digest, name)?;
+    }
     if is_nvenc(name) {
         NvencGpuInput::open(&device, width, height).map(GpuInput::Nvenc)
     } else {
         QsvGpuInput::open(&device, width, height).map(GpuInput::Qsv)
     }
+}
+
+/// FR-135 R17 PR 3 — a landed device's gate: `name`'s `cross_adapter` verdict,
+/// proven under the key `digest` names (`encode::gpu_cross::
+/// cross_adapter_cell_proven`), or this process is the probe child, whose job
+/// is proving it. A cell without it takes CPU frames (`unproven`), and the
+/// encoder reads that device's frames back for the rest of its life
+/// (`encoder::follow_capture_device`).
+fn landed_proven(digest: &str, name: &str) -> Result<(), Refused> {
+    if crate::encode::caps::in_probe_child() {
+        return Ok(());
+    }
+    let file = crate::encode::gpu_cross::load_current();
+    crate::encode::gpu_cross::cross_adapter_cell_proven(file.as_ref(), digest, name).map_err(
+        |why| Refused {
+            reason: "unproven",
+            detail: Some(format!("cross_adapter:{why}")),
+        },
+    )
 }
 
 /// FR-118 — an encoder's GPU input: QSV's derived pool (P2-2), or NVENC's
@@ -1315,6 +1341,53 @@ mod tests {
         unsafe { set("ZERO_COPY_DENY", "av1_nvenc:gpu") };
         assert_eq!(reason(Some(&warp), "av1_nvenc", false), "denied");
         // The pools themselves, the gate after the proof, have their own tests.
+    }
+
+    /// FR-135 R17 PR 3, T3, red first: a device the route lands frames on
+    /// carries the key its route was proven under, and there a cell the `gpu`
+    /// phase proved still takes CPU frames (`unproven`) without its own
+    /// `cross_adapter` verdict under that key. With it, the open goes on to the
+    /// pool, which refuses WARP as no NVIDIA adapter (`adapter_mismatch`). An
+    /// unmarked device reads no verdict at all.
+    #[test]
+    fn a_landed_frame_without_its_cell_s_verdict_reads_unproven() {
+        use crate::encode::gpu_cross::{self as verdict, Verdict};
+        use tunnel_core::env::test_env::{Saved, set};
+        let _guard = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        let _deny = Saved::cleared("ZERO_COPY_DENY");
+        // SAFETY: serialised by DENY_ENV_LOCK; the guards restore both.
+        unsafe {
+            set("ZERO_COPY", "1");
+            set("ZERO_COPY_DENY", "none");
+        }
+        /// The probe's list as it was, put back when the test ends.
+        struct Restore(Vec<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                install_proven(std::mem::take(&mut self.0));
+            }
+        }
+        let _restore = Restore(PROVEN.read().unwrap_or_else(|e| e.into_inner()).clone());
+        install_proven(vec!["hevc_nvenc".into()]);
+        let landed = gates_device();
+        let digest = verdict::key_digest(&verdict::tests::key());
+        crate::capture::gpu_frame::mark_landed(&landed, &digest).expect("SetPrivateData on WARP");
+        let other_cell = verdict::tests::route_file(&[("h264_nvenc", Verdict::Proven)]);
+        let its_cell = verdict::tests::route_file(&[("hevc_nvenc", Verdict::Proven)]);
+        let on = |file: Option<verdict::CrossFile>, device: &ID3D11Device| {
+            verdict::with_file(file, || gate(Some(device), "hevc_nvenc", false))
+        };
+        assert_eq!(on(Some(other_cell), &landed), "unproven");
+        assert_eq!(on(None, &landed), "unproven", "no verdict on disk");
+        assert_eq!(on(Some(its_cell.clone()), &landed), "adapter_mismatch");
+        assert_eq!(
+            on(None, &gates_device()),
+            "adapter_mismatch",
+            "an unmarked device: the gpu phase's proof alone, as before"
+        );
     }
 
     /// A WARP device for the gates: WARP needs no adapter, and it refuses

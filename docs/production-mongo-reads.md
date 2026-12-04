@@ -338,7 +338,7 @@ bash scripts/rc-path-report.sh --timeline --docker NAME --seed seed.ejson --tena
 
 A field a line does not carry prints `-`, never 0. The heartbeat is matched at the start of its
 message. The capture-timing line `system-context capture: worker-side scrap frame() timing
-(compare to pump heartbeat …)` (`agents/roomlerd/src/system_context/capture_pump.rs:594`) names
+(compare to pump heartbeat …)` (`agents/roomlerd/src/system_context/capture_pump.rs:600`) names
 "pump heartbeat" in its text but carries none of the heartbeat's fields. It is counted apart, and
 the code gives it no byte count. A query that matched "pump heartbeat" anywhere in the message
 printed `undefined` and NaN for it.

@@ -37,10 +37,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
     ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_FENCE_FLAG_NONE, D3D12_FENCE_FLAG_SHARED, D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER,
-    ID3D12Device, ID3D12Resource,
-};
+use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Device, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_WAIT_TIMEOUT,
@@ -50,7 +47,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::Interface;
 
 use super::d3d12::{
-    self, CopyQueue, CrossBuffer, D3d11Signal, Fence, Landing, Layout, Readback, Refusal, Step,
+    self, CopyQueue, D3d11Signal, Fence, Layout, NotLanded, Readback, Refusal, Route, Step,
 };
 use crate::encode::gpu_cross::trigger::{self, Host};
 use crate::encode::gpu_cross::{
@@ -627,7 +624,7 @@ impl Panel {
         let done = Fence::new(&self.device, D3D12_FENCE_FLAG_NONE)?;
         let copied = queue
             .run(
-                Some((self.ready.fence(), READY)),
+                &[(self.ready.fence(), READY)],
                 |list| readback.record(list, &self.surface),
                 (done.fence(), 1),
             )
@@ -655,13 +652,15 @@ impl Panel {
 struct Landed {
     device: ID3D11Device,
     pool: crate::capture::gpu_frame::TexturePool,
-    landing: Landing,
+    landing: ID3D11Texture2D,
 }
 
-/// `cross_adapter`'s copies: the panel's COPY queue copies the frame into a
-/// buffer in a cross-adapter heap; once the CPU sees that, the frame goes
-/// back; then the encoder adapter's COPY queue copies the buffer into the
-/// landing texture, which is compared with D3D11's `reference`.
+/// `cross_adapter`'s copies, on the route a session's capture lands its frames
+/// by (R17 PR 3, `d3d12::Route` and `d3d12::land`): the panel's COPY queue
+/// copies the frame into a buffer in a cross-adapter heap; once the CPU sees
+/// that, the frame goes back; then the encoder adapter's COPY queue copies the
+/// buffer into a texture of a landing pool, after the landing device's
+/// `released` signal. The landed texture is compared with D3D11's `reference`.
 fn carry(
     panel: &Panel,
     encoder_adapter: &IDXGIAdapter1,
@@ -672,58 +671,52 @@ fn carry(
 ) -> Result<Landed, Refusal> {
     let encoder = d3d12::device_on(encoder_adapter, Step::EncoderDevice)?;
     // The device the `gpu` phase proved NVENC's forms on, which a session's
-    // capture would hand its frames on: the first NVIDIA adapter, as the
-    // pair's own.
+    // capture lands its frames on: the first NVIDIA adapter, as the pair's
+    // own.
     let device = crate::capture::gpu_frame::device_on_vendor(verdict::NVIDIA)
         .ok_or_else(|| Refusal::new(Step::Landing, "no D3D11 device on the NVIDIA adapter"))?;
-    let pool = crate::capture::gpu_frame::TexturePool::new(&device)
-        .map_err(|e| Refusal::new(Step::Landing, e))?;
-    let layout = Layout::bgra(&panel.device, width, height);
-    let buffer = CrossBuffer::new(&panel.device, &encoder, layout)?;
-    let crossed = Fence::new(
-        &panel.device,
-        D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER,
-    )?;
-    let crossed_there = Fence::wrap(d3d12::open_fence(&panel.device, crossed.fence(), &encoder)?)?;
-    let landing = Landing::new(&device, &encoder, width, height)?;
-    let panel_queue = CopyQueue::new(&panel.device)?;
-    let encoder_queue = CopyQueue::new(&encoder)?;
-    let landed = Fence::new(&encoder, D3D12_FENCE_FLAG_NONE)?;
-    let copied = panel_queue
-        .run(
-            Some((panel.ready.fence(), READY)),
-            |list| buffer.record_in(list, &panel.surface),
-            (crossed.fence(), 1),
+    let pool = crate::capture::gpu_frame::TexturePool::with_maker(
+        &device,
+        d3d12::landing_maker(encoder.clone()),
+    )
+    .map_err(|e| Refusal::new(Step::Landing, e))?;
+    let released = D3d11Signal::new(&encoder, &device)?;
+    let mut released_at = 0;
+    let mut route = Route::new(&panel.device, &encoder)?;
+    let landed = route
+        .cross(
+            (panel.ready.fence(), READY),
+            &panel.surface,
+            (width, height),
+            FENCE_WAIT,
         )
-        .and_then(|()| crossed.wait(1, FENCE_WAIT))
+        .map_err(|refusal| NotLanded {
+            refusal,
+            texture: None,
+        })
         .and_then(|()| {
             // The CPU has seen the panel's copy: the frame can go back now.
             held.release();
-            encoder_queue.run(
-                Some((crossed_there.fence(), 1)),
-                |list| buffer.record_out(list, &landing),
-                (landed.fence(), 1),
-            )
-        })
-        .and_then(|()| landed.wait(1, FENCE_WAIT));
-    if let Err(refusal) = copied {
-        if refusal.in_flight() {
-            keep_until_exit((
-                encoder,
-                buffer,
-                crossed,
-                crossed_there,
-                landing,
-                panel_queue,
-                encoder_queue,
-                landed,
-                device,
-                pool,
-            ));
+            d3d12::Landed {
+                route: &mut route,
+                pool: &pool,
+                released: &released,
+                released_at: &mut released_at,
+                dims: (width, height),
+                within: FENCE_WAIT,
+            }
+            .land()
+        });
+    let landing = match landed {
+        Ok(texture) => texture,
+        Err(NotLanded { refusal, texture }) => {
+            if refusal.in_flight() {
+                keep_until_exit((route, texture, released, pool, device, encoder));
+            }
+            return Err(refusal);
         }
-        return Err(refusal);
-    }
-    let bytes = crate::capture::gpu_frame::read_texture(&device, landing.texture(), width, height)
+    };
+    let bytes = crate::capture::gpu_frame::read_texture(&device, &landing, width, height)
         .map_err(|e| Refusal::new(Step::Bytes, format!("the landed frame's readback: {e}")))?;
     same_rows(
         &bytes,
@@ -787,11 +780,7 @@ fn feed(cell: &str, landed: &Landed, width: u32, height: u32) -> anyhow::Result<
             height,
             stride: width * 4,
             pixel_format: PixelFormat::Bgra,
-            data: FrameData::Gpu(landed.pool.frame(
-                landed.landing.texture().clone(),
-                width,
-                height,
-            )),
+            data: FrameData::Gpu(landed.pool.frame(landed.landing.clone(), width, height)),
             monotonic_us: i * 16_667,
             monitor: 0,
             damage: Damage::Unknown,
@@ -834,6 +823,27 @@ pub(crate) fn copy_readback_proof(panel_luid: i64) -> Result<(), String> {
     }
     let file = verdict::path().and_then(|p| verdict::load(&p));
     verdict::copy_readback_proven(file.as_ref(), &CrossKey::for_pair(pair))
+}
+
+/// R17 PR 3, the route's gate: whether `cross_adapter` is proven for the pair
+/// whose panel is the adapter the arm is bound to (`panel_luid`), under this
+/// boot's key read now, as [`copy_readback_proof`] reads its own. `Ok` with the
+/// key's digest, the mark the landing device gets; `Err` says why not
+/// (`encode::gpu_cross::cross_adapter_route`'s words, `no_pair:<why>`,
+/// `adapter_moved`).
+pub(crate) fn cross_adapter_proof(panel_luid: i64) -> Result<String, String> {
+    let adapters = adapters().map_err(|why| format!("no_pair:{why}"))?;
+    let Some(pair) = verdict::pair_from(&adapters.seen) else {
+        return Err("no_pair:no hardware adapter owns the panel".into());
+    };
+    if !adapters
+        .seen
+        .iter()
+        .any(|s| s.owns_panel && s.luid == panel_luid)
+    {
+        return Err("adapter_moved".into());
+    }
+    verdict::cross_adapter_route(verdict::load_current().as_ref(), &CrossKey::for_pair(pair))
 }
 
 #[cfg(test)]
