@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 G ROX EOOD
+//! FR-163 P2 — a person's Fleet RPC call in flight ends with their membership
+//! of the device's org, their right to run commands there (`EXEC_DEVICE`), or
+//! their place on the device's exec allow-list, through real servers and the
+//! real `roomlerd` library on the device.
+//!
+//! The device runs a command that marks its start, sleeps past FR-163's bound
+//! and marks its finish. At a change that does not admit the caller, the call
+//! is answered within the bound, refused with the reason a new call would be
+//! (`no_permission` or `caller_not_allowed`, in its audit row), and the
+//! command ends on the device: its finish mark never appears. An edit that
+//! keeps the right leaves the command running, and a pod that never hears
+//! about a change ends the call at its own re-check.
+//!
+//! The cells take turns ([`TURN`]): every `roomlerd` in this process runs its
+//! commands on one engine, which runs a few at once.
+//!
+//! Every cell that needs two pods prints "skipping: no Redis available" and
+//! returns when the harness has no Redis.
+
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use bson::oid::ObjectId;
+use roomler_ai_db::models::role::permissions;
+use roomlerd::config::AgentConfig;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::access_ends_with_membership_tests::{hold_role, remove, role_with, set_mask};
+use crate::agent_exec_tests::{
+    audit_rows, enrol, set_device_policy, set_org_exec, spawn_agent, wait_online,
+};
+use crate::fixtures::seed::SeededTenant;
+use crate::fixtures::test_app::TestApp;
+use crate::rc_cross_pod_hangup_tests::seen_from;
+use crate::rc_resume_rejoin_tests::wait_bus;
+
+/// FR-163's bound on an end at a change.
+const ENDS_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long the device's command sleeps between its marks: past the bound, so
+/// a call answered within it was ended, not finished.
+const RUNS_FOR_SECS: u64 = 12;
+
+/// One cell at a time.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A device of `seeded`'s org that runs commands on its own say and its org's,
+/// with no question asked: its config, and its loop's stop and task.
+struct Device {
+    cfg: AgentConfig,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl Device {
+    async fn enrol(app: &TestApp, seeded: &SeededTenant, machine: &str) -> Self {
+        let mut cfg = enrol(app, seeded, machine).await;
+        cfg.exec_enabled = true;
+        let (stop, stop_rx) = watch::channel(false);
+        let task = spawn_agent(cfg.clone(), stop_rx);
+        wait_online(app, seeded, &cfg.agent_id).await;
+        set_org_exec(app, seeded, true).await;
+        set_device_policy(
+            app,
+            seeded,
+            &cfg.agent_id,
+            json!({ "mode": "on", "consent_mode": "auto" }),
+        )
+        .await;
+        Self { cfg, stop, task }
+    }
+
+    fn id(&self) -> &str {
+        &self.cfg.agent_id
+    }
+
+    async fn stop(self) {
+        let _ = self.stop.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+    }
+}
+
+/// The org's member holds `EXEC_DEVICE` through a role of its own: the role.
+async fn member_runs_commands(app: &TestApp, seeded: &SeededTenant) -> String {
+    let role = role_with(app, seeded, "runner", permissions::EXEC_DEVICE).await;
+    hold_role(app, seeded, &role, &seeded.member, true).await;
+    role
+}
+
+/// A command's two marks, in a folder of its own: written at its start, and
+/// after it slept [`RUNS_FOR_SECS`].
+struct Marks {
+    dir: tempfile::TempDir,
+}
+
+impl Marks {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().expect("a folder for the marks"),
+        }
+    }
+
+    fn started(&self) -> PathBuf {
+        self.dir.path().join("started")
+    }
+
+    fn finished(&self) -> PathBuf {
+        self.dir.path().join("finished")
+    }
+
+    /// The command, on the device's default shell.
+    fn command(&self) -> String {
+        let (start, finish) = (self.started(), self.finished());
+        if cfg!(windows) {
+            format!(
+                "Set-Content -Path '{}' -Value started; Start-Sleep -Seconds {RUNS_FOR_SECS}; \
+                 Set-Content -Path '{}' -Value finished",
+                start.display(),
+                finish.display()
+            )
+        } else {
+            format!(
+                "echo started > '{}'; sleep {RUNS_FOR_SECS}; echo finished > '{}'",
+                start.display(),
+                finish.display()
+            )
+        }
+    }
+}
+
+/// The member's call on the device, in flight, and the moment its command
+/// started there.
+struct InFlight {
+    call: JoinHandle<Value>,
+    started: Instant,
+    marks: Marks,
+}
+
+/// The member calls the device through `app`, and the command starts.
+async fn call_in_flight(app: &TestApp, seeded: &SeededTenant, device: &Device) -> InFlight {
+    let marks = Marks::new();
+    let req = app
+        .auth_post(
+            &format!(
+                "/api/tenant/{}/agent/{}/exec",
+                seeded.tenant_id,
+                device.id()
+            ),
+            &seeded.member.access_token,
+        )
+        .json(&json!({ "command": marks.command(), "timeout_ms": 30_000 }));
+    let call = tokio::spawn(async move {
+        let resp = req.send().await.expect("the exec route answers");
+        assert!(
+            resp.status().is_success(),
+            "a refusal is a 200 with an error body: {:?}",
+            resp.status()
+        );
+        resp.json::<Value>().await.expect("an exec answer")
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !marks.started().exists() {
+        assert!(
+            !call.is_finished(),
+            "the call was answered before its command started"
+        );
+        assert!(Instant::now() < deadline, "the command never started");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    InFlight {
+        call,
+        started: Instant::now(),
+        marks,
+    }
+}
+
+impl InFlight {
+    /// A change at `changed` ended the call: it is answered within FR-163's
+    /// bound, refused with `reason` in its audit row, and the command ended
+    /// on the device, so its finish mark never appears.
+    async fn ended(
+        self,
+        app: &TestApp,
+        seeded: &SeededTenant,
+        changed: Instant,
+        reason: &str,
+        what: &str,
+    ) {
+        let answer = tokio::time::timeout(ENDS_WITHIN.saturating_sub(changed.elapsed()), self.call)
+            .await
+            .unwrap_or_else(|_| panic!("{what}: the call is answered within {ENDS_WITHIN:?}"))
+            .expect("the call's task");
+        assert_eq!(
+            answer["error"],
+            json!("access to this device ended"),
+            "{what}: {answer}"
+        );
+        assert_eq!(answer["exit_code"], Value::Null, "{what}: {answer}");
+        let rows = audit_rows(app, seeded).await;
+        let row = rows
+            .iter()
+            .find(|r| r["request_id"] == answer["request_id"])
+            .unwrap_or_else(|| panic!("{what}: the call's audit row in {rows:?}"));
+        assert_eq!(row["denied"], json!(reason), "{what}: {row}");
+        assert_eq!(row["user_id"], json!(seeded.member.id), "{what}: {row}");
+
+        let after_its_finish = self.started + Duration::from_secs(RUNS_FOR_SECS + 2);
+        tokio::time::sleep_until(after_its_finish.into()).await;
+        assert!(
+            !self.marks.finished().exists(),
+            "{what}: the command ended on the device"
+        );
+    }
+
+    /// The call is still in flight: unanswered, and its command running.
+    fn running(&self, what: &str) {
+        assert!(!self.call.is_finished(), "{what}: the call is in flight");
+        assert!(
+            !self.marks.finished().exists(),
+            "{what}: the command is running"
+        );
+    }
+}
+
+/// The Fleet RPC passes `app` has finished: those another pod asked for, and
+/// its own re-checks.
+fn exec_passes(app: &TestApp) -> (u64, u64) {
+    let counted = &app.state.fleet().exec_access_passes;
+    (
+        counted.asked.load(Ordering::SeqCst),
+        counted.recheck.load(Ordering::SeqCst),
+    )
+}
+
+/// Waits, within FR-163's bound, until `app` has finished at least `recheck`
+/// re-checks of its own.
+async fn rechecks_reach(app: &TestApp, recheck: u64, what: &str) {
+    let deadline = Instant::now() + ENDS_WITHIN;
+    loop {
+        let (_, r) = exec_passes(app);
+        if r >= recheck {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: within {ENDS_WITHIN:?}, {r} of {recheck} re-checks"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A member removed from the org: their command on the org's device ends at
+/// once, refused `no_permission`.
+#[tokio::test]
+async fn a_removed_members_command_ends_at_once() {
+    let _turn = TURN.lock().await;
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("fr163p2removed").await;
+    member_runs_commands(&app, &seeded).await;
+    let device = Device::enrol(&app, &seeded, "fr163p2-removed").await;
+    let call = call_in_flight(&app, &seeded, &device).await;
+
+    let changed = Instant::now();
+    remove(&app, &seeded, &seeded.member).await;
+    call.ended(
+        &app,
+        &seeded,
+        changed,
+        "no_permission",
+        "the member removed",
+    )
+    .await;
+    device.stop().await;
+}
+
+/// A member whose role is taken back: their command ends, refused
+/// `no_permission`.
+#[tokio::test]
+async fn a_taken_role_ends_the_command() {
+    let _turn = TURN.lock().await;
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("fr163p2taken").await;
+    let role = member_runs_commands(&app, &seeded).await;
+    let device = Device::enrol(&app, &seeded, "fr163p2-taken").await;
+    let call = call_in_flight(&app, &seeded, &device).await;
+
+    let changed = Instant::now();
+    hold_role(&app, &seeded, &role, &seeded.member, false).await;
+    call.ended(
+        &app,
+        &seeded,
+        changed,
+        "no_permission",
+        "the role taken back",
+    )
+    .await;
+    device.stop().await;
+}
+
+/// A role whose permissions are edited to leave `EXEC_DEVICE` out: its
+/// holder's command ends, refused `no_permission`.
+#[tokio::test]
+async fn a_role_edited_without_the_right_ends_the_command() {
+    let _turn = TURN.lock().await;
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("fr163p2mask").await;
+    let role = member_runs_commands(&app, &seeded).await;
+    let device = Device::enrol(&app, &seeded, "fr163p2-mask").await;
+    let call = call_in_flight(&app, &seeded, &device).await;
+
+    let changed = Instant::now();
+    set_mask(&app, &seeded, &role, permissions::VIEW_EXEC_AUDIT).await;
+    call.ended(
+        &app,
+        &seeded,
+        changed,
+        "no_permission",
+        "the role's permissions edited",
+    )
+    .await;
+    device.stop().await;
+}
+
+/// The device's exec allow-list edited to name someone else: the member's
+/// command ends, refused `caller_not_allowed`.
+#[tokio::test]
+async fn an_allow_list_that_leaves_the_caller_out_ends_the_command() {
+    let _turn = TURN.lock().await;
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("fr163p2list").await;
+    member_runs_commands(&app, &seeded).await;
+    let device = Device::enrol(&app, &seeded, "fr163p2-list").await;
+    let call = call_in_flight(&app, &seeded, &device).await;
+
+    let changed = Instant::now();
+    set_device_policy(
+        &app,
+        &seeded,
+        device.id(),
+        json!({
+            "mode": "on",
+            "consent_mode": "auto",
+            "allowed_user_ids": [seeded.admin.id],
+        }),
+    )
+    .await;
+    call.ended(
+        &app,
+        &seeded,
+        changed,
+        "caller_not_allowed",
+        "the device's exec allow-list edited",
+    )
+    .await;
+    device.stop().await;
+}
+
+/// An edit of a role's permissions that keeps the right leaves the command
+/// running. The pod re-checks every second, and the call is read once the pod
+/// has finished two re-checks since the edit, so a whole pass decided it under
+/// the new permissions. The control: an edit that leaves the right out ends it.
+#[tokio::test]
+async fn an_edit_that_keeps_the_right_leaves_the_command_running() {
+    let _turn = TURN.lock().await;
+    let app = TestApp::spawn_with_settings(|s| s.rc.access_recheck_secs = 1).await;
+    let seeded = app.seed_tenant("fr163p2kept").await;
+    let role = member_runs_commands(&app, &seeded).await;
+    let device = Device::enrol(&app, &seeded, "fr163p2-kept").await;
+    let call = call_in_flight(&app, &seeded, &device).await;
+
+    let (_, rechecked) = exec_passes(&app);
+    let kept = permissions::EXEC_DEVICE | permissions::VIEW_EXEC_AUDIT;
+    set_mask(&app, &seeded, &role, kept).await;
+    rechecks_reach(&app, rechecked + 2, "an edit that keeps the right").await;
+    call.running("an edit that keeps the right");
+
+    let changed = Instant::now();
+    set_mask(&app, &seeded, &role, permissions::VIEW_EXEC_AUDIT).await;
+    call.ended(
+        &app,
+        &seeded,
+        changed,
+        "no_permission",
+        "an edit that leaves the right out",
+    )
+    .await;
+    device.stop().await;
+}
+
+/// A pod that never hears about a change ends the call at its own re-check.
+/// Both pods of each pair drop the message a change sends (`access_bus_drop`).
+/// The device is on pod 1 and the member calls it there; the member is removed
+/// through pod 2, so no pass a change queues runs on pod 1. At the default
+/// period of 60 s the command is running 3 s on, so the message was dropped;
+/// at a 1 s period, the call ends within FR-163's bound.
+#[tokio::test]
+async fn a_pod_that_drops_the_message_ends_the_call_at_its_recheck() {
+    /// The member's call on a device of pod 1, and the member removed through
+    /// pod 2: the device, the call and the moment of the removal.
+    async fn removed_through_pod_2(
+        app1: &TestApp,
+        app2: &TestApp,
+        seeded: &SeededTenant,
+        machine: &str,
+    ) -> (Device, InFlight, Instant) {
+        member_runs_commands(app2, seeded).await;
+        let device = Device::enrol(app1, seeded, machine).await;
+        seen_from(app2, ObjectId::parse_str(device.id()).unwrap()).await;
+        let call = call_in_flight(app1, seeded, &device).await;
+        let changed = Instant::now();
+        remove(app2, seeded, &seeded.member).await;
+        (device, call, changed)
+    }
+
+    let _turn = TURN.lock().await;
+    let begun = Instant::now();
+    let (held1, held2) = TestApp::spawn_pair(|s| s.rc.access_bus_drop = true).await;
+    let (app1, app2) = TestApp::spawn_pair(|s| {
+        s.rc.access_bus_drop = true;
+        s.rc.access_recheck_secs = 1;
+    })
+    .await;
+    if !wait_bus(&held1, &held2).await || !wait_bus(&app1, &app2).await {
+        eprintln!("skipping: no Redis available");
+        return;
+    }
+
+    let seeded = held1.seed_tenant("fr163p2drop60").await;
+    let (device, call, _) = removed_through_pod_2(&held1, &held2, &seeded, "fr163p2-drop60").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // The first re-check of a pod at the default period is 60 s after its
+    // start, so the reading counts only before then.
+    if begun.elapsed() < Duration::from_secs(55) {
+        call.running(
+            "at the default period the command is running 3 s on: the message was dropped",
+        );
+    }
+    // The command finishes on its own before the next one starts.
+    let _ = tokio::time::timeout(Duration::from_secs(RUNS_FOR_SECS + 10), call.call).await;
+    device.stop().await;
+
+    let seeded = app1.seed_tenant("fr163p2drop1").await;
+    let (device, call, changed) =
+        removed_through_pod_2(&app1, &app2, &seeded, "fr163p2-drop1").await;
+    call.ended(
+        &app1,
+        &seeded,
+        changed,
+        "no_permission",
+        "the pod's re-check",
+    )
+    .await;
+    device.stop().await;
+}

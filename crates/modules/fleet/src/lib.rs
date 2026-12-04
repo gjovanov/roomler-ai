@@ -61,6 +61,8 @@ use roomler_core::{
 };
 use tokio::sync::mpsc;
 
+/// FR-163 — what the access ends share, and the end of Fleet RPC calls.
+pub mod access;
 pub mod agent;
 pub mod agent_crash;
 pub mod agent_exec;
@@ -91,6 +93,8 @@ pub mod membership;
 pub mod nudge;
 pub mod pairing;
 pub mod pairing_notice;
+/// FR-163 — at most one pass per key at a time, and none lost.
+pub mod pass_queue;
 pub mod presence;
 pub mod releases;
 pub mod remote_config;
@@ -214,6 +218,11 @@ pub struct FleetState {
     /// FR-102 P3c — `growth.internal_networks`, parsed once at boot: a fetch
     /// from inside is counted as `internal` (`install_trace::count_fetch`).
     pub internal_networks: Arc<roomler_core::growth::InternalNetworks>,
+    /// FR-163 P2 — the passes over Fleet RPC calls this pod has finished
+    /// ([`access::ExecAccessPasses`]). The integration tests' counting seam;
+    /// nothing reads it in production.
+    #[doc(hidden)]
+    pub exec_access_passes: Arc<access::ExecAccessPasses>,
 }
 
 impl std::ops::Deref for FleetState {
@@ -390,6 +399,7 @@ impl Module for FleetState {
             exec_rate_limiter: Arc::new(RateLimiter::new()),
             releases_cache,
             internal_networks: Arc::new(internal_networks_from(settings)),
+            exec_access_passes: Arc::new(access::ExecAccessPasses::default()),
             core,
         };
 
@@ -458,6 +468,10 @@ impl Module for FleetState {
         // C-2/PR-1 — the owner-side idle-agent nudge handler (P7b, from the
         // host): cycles an agent's socket iff every holder reads it idle.
         nudge::register_bus_handler(&state);
+        // FR-163 P2 — the end of Fleet RPC calls a change does not admit:
+        // another pod's request, and this pod's own re-check.
+        access::wire_exec_recheck(&state);
+        access::spawn_exec_recheck(&state);
         Ok(state)
     }
 
@@ -471,9 +485,9 @@ impl Module for FleetState {
     /// cascade, never a holder of it.
     fn hooks(&self) -> roomler_core::Hooks {
         roomler_core::Hooks {
-            membership: Some(Arc::new(membership::FleetMembershipHooks {
-                state: self.clone(),
-            })),
+            membership: Some(Arc::new(membership::FleetMembershipHooks::new(
+                self.clone(),
+            ))),
             ..tenant_hooks::hooks(self)
         }
     }

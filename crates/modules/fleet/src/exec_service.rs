@@ -48,7 +48,7 @@ use roomler_core::{ApiError, extractors::auth::AuthUser, guards::require_permiss
 
 use crate::FleetState;
 use crate::auth_agent::AuthAgentService;
-use crate::hub::{ExecDelivery, StartedExec};
+use crate::hub::{ExecAnswer, ExecDelivery, StartedExec};
 
 /// Does a command for `agent` go through its SYSTEM service? Only a Windows
 /// device that an administrator anchored (the server's record), that is
@@ -463,6 +463,11 @@ const RESULT_POLL: Duration = Duration::from_millis(400);
 ///
 /// A worker socket that dies does NOT end the wait. The service runs without
 /// it, and its result still arrives through the row.
+///
+/// FR-163 P2 — an end of the person's access answers the caller through the
+/// waiter ([`ExecAnswer::Ended`]). A result read from the row takes the
+/// waiter first, as the device's answer does, so the caller hears exactly
+/// one of the two.
 pub(crate) async fn await_service_result(
     state: &FleetState,
     mut started: StartedExec,
@@ -476,15 +481,35 @@ pub(crate) async fn await_service_result(
     loop {
         tokio::select! {
             r = &mut started.rx, if waiter_open => match r {
-                Ok(outcome) => match settle_waiter_answer(state, tenant_id, request_id).await {
-                    Settled::Answer => return Ok(outcome),
-                    Settled::Row(row_outcome) => return Ok(row_outcome),
-                    Settled::Running => waiter_open = false,
-                },
+                Ok(ExecAnswer::Result(outcome)) => {
+                    match settle_waiter_answer(state, tenant_id, request_id).await {
+                        Settled::Answer => return Ok(outcome),
+                        Settled::Row(row_outcome) => return Ok(row_outcome),
+                        Settled::Running => waiter_open = false,
+                    }
+                }
+                Ok(ExecAnswer::Ended(reason)) => return Err(HubError::AccessEnded(reason)),
                 Err(_) => waiter_open = false,
             },
             () = tokio::time::sleep(RESULT_POLL) => {
                 match state.exec_pending.outcome(request_id).await {
+                    Ok(Some(outcome)) if waiter_open => {
+                        // The row's result takes the waiter, as the device's
+                        // answer would. When something else took it first,
+                        // what it sent is in the receiver at once: an end is
+                        // the answer, and a result defers to the row's.
+                        let delivered = state.rc_hub.deliver_exec_result(
+                            agent_id,
+                            request_id,
+                            outcome.clone(),
+                        );
+                        if delivered == ExecDelivery::Unknown
+                            && let Ok(ExecAnswer::Ended(reason)) = (&mut started.rx).await
+                        {
+                            return Err(HubError::AccessEnded(reason));
+                        }
+                        return Ok(outcome);
+                    }
                     Ok(Some(outcome)) => return Ok(outcome),
                     Ok(None) => {}
                     Err(e) => warn!(%request_id, %e, "fleet-rpc: result poll failed"),

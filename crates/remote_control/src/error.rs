@@ -59,6 +59,12 @@ pub enum Error {
     #[error("no result from device {0} within the deadline")]
     ExecTimeout(String),
 
+    /// Fleet RPC, FR-163 P2 — the caller's access to the device ended while
+    /// it waited for the result: it is answered with the reason a new call
+    /// would be refused with.
+    #[error("access to this device ended")]
+    AccessEnded(crate::models::ExecDenyReason),
+
     // Server-only (P3e Phase 3): the driver error can only arise from the
     // `server`-gated audit/hub paths, and carrying the variant unconditionally
     // is what dragged mongodb into every agent-side binary.
