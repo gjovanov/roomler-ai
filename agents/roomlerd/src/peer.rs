@@ -11869,6 +11869,12 @@ fn attach_control_handler(
 /// ([`crate::capture::cursor::PosGate`]). It ends with the session, when the
 /// channel closes, or when a `cursor:pos` send fails, and then logs one INFO
 /// line with what it sent.
+///
+/// #4849 — on a SYSTEM-context worker each poll runs on a thread that
+/// rebinds to the input desktop first, so the lock screen's and UAC's
+/// pointer reaches the viewer
+/// ([`crate::system_context::cursor_follow`]); every other worker polls
+/// in this task, as before.
 fn attach_cursor_handler(
     dc: Arc<RTCDataChannel>,
     session_id: bson::oid::ObjectId,
@@ -11889,10 +11895,17 @@ fn attach_cursor_handler(
     // data-channel message, is built in `capture::cursor::shape_message`.
     use crate::capture::cursor::PosSend;
 
+    // #4849 — where this session's pointer is read, decided once a session
+    // from the worker's role: a thread that follows the input desktop on a
+    // SYSTEM-context worker, this task anywhere else.
+    #[cfg(all(target_os = "windows", feature = "system-context"))]
+    let mut source = crate::system_context::cursor_follow::PointerSource::for_session();
+
     tokio::spawn(async move {
         // Wait for the DC to be open before starting the pump — a
         // just-constructed RTCDataChannel hasn't completed the SCTP
         // handshake yet.
+        #[cfg(not(all(target_os = "windows", feature = "system-context")))]
         let mut tracker = crate::capture::cursor::CursorTracker::new();
         // rc.38 — bumped 33 ms (30 Hz) → 8 ms (125 Hz) after the field-test host
         // field test 2026-05-17 surfaced sluggish cursor tracking even
@@ -11950,7 +11963,16 @@ fn attach_cursor_handler(
                 continue;
             }
             polls += 1;
-            let pointer = match tracker.poll() {
+            // #4849 — a following source's poll is an ask to its thread, so
+            // the session's end is heard while the answer is awaited.
+            #[cfg(all(target_os = "windows", feature = "system-context"))]
+            let tick = tokio::select! {
+                _ = session_end.cancelled() => break "session_end",
+                tick = source.poll() => tick,
+            };
+            #[cfg(not(all(target_os = "windows", feature = "system-context")))]
+            let tick = tracker.poll();
+            let pointer = match tick {
                 Some(tick) => {
                     if let Some(shape) = &tick.shape {
                         // #4207: `shape_message` scales a bitmap down until the
@@ -12017,7 +12039,18 @@ fn attach_cursor_handler(
                 None => {}
             }
         };
+        // #4849 — a following source's thread is gone (joined, or said to be
+        // late) before the line is written. Elsewhere: no follow, zeros.
+        #[cfg(all(target_os = "windows", feature = "system-context"))]
+        let crate::system_context::cursor_follow::FollowEnd {
+            desktop_follow,
+            desktop_switches,
+            rebind_failed,
+        } = source.end().await;
+        #[cfg(not(all(target_os = "windows", feature = "system-context")))]
+        let (desktop_follow, desktop_switches, rebind_failed) = (false, 0u64, 0u64);
         // #4679 — one line a session: the device's side of the channel's rate.
+        // Field reads parse it by name: new fields go at the end (#4849).
         info!(
             %session_id,
             ran_ms = started.elapsed().as_millis() as u64,
@@ -12028,6 +12061,9 @@ fn attach_cursor_handler(
             shape_send_failed,
             hides_sent,
             why,
+            desktop_follow,
+            desktop_switches,
+            rebind_failed,
             "cursor poller: ended (#4679)"
         );
     })
@@ -17252,6 +17288,113 @@ mod session_end_tests {
             "the channel is still held: {} of {attached}",
             Arc::strong_count(&dc)
         );
+    }
+}
+
+/// #4849 — the real cursor poller over a real channel, its pointer read on a
+/// thread that follows the input desktop, the thread's ports faked
+/// (`system_context::cursor_follow::fakes`): what the viewer hears, and
+/// that the thread ends with the poller, whatever ends it.
+#[cfg(all(test, target_os = "windows", feature = "system-context"))]
+mod cursor_follow_tests {
+    use super::files_channel_tests::Pair;
+    use super::*;
+    use crate::system_context::cursor_follow::fakes::{FakePorts, Seen, pointer};
+    use crate::system_context::cursor_follow::{END_WITHIN, PointerSource, test_hook};
+    use crate::system_context::desktop_rebind::DesktopChange;
+    use serde_json::json;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+
+    /// The poller, attached as `on_data_channel` attaches it, with a
+    /// following source on fake ports that answer `rebinds` in turn and read
+    /// a pointer at (10, 20), image 7. Returns the pair, the poller, the
+    /// device's end of the channel, and what the ports saw.
+    async fn following_poller(
+        rebinds: Vec<Result<DesktopChange, &'static str>>,
+    ) -> (Pair, JoinHandle<()>, Arc<RTCDataChannel>, Seen) {
+        let (seen, ports) = FakePorts::factory(rebinds, Some(pointer()));
+        test_hook::place(PointerSource::open(true, ports));
+        let slot = Arc::new(Mutex::new(None));
+        let attached = slot.clone();
+        let pair = Pair::open_with("cursor", move |dc, session_end| {
+            let dims = Arc::new(AtomicU64::new(0));
+            let poller = attach_cursor_handler(
+                dc.clone(),
+                bson::oid::ObjectId::new(),
+                dims.clone(),
+                dims,
+                session_end.clone(),
+            );
+            *attached.lock().unwrap() = Some((poller, dc));
+        })
+        .await;
+        let (poller, device) = slot.lock().unwrap().take().expect("the poller");
+        (pair, poller, device, seen)
+    }
+
+    fn shown() -> serde_json::Value {
+        json!({"t": "cursor:pos", "id": 7, "x": 10, "y": 20})
+    }
+
+    /// The viewer gets the pointer the thread reads, and the session's end
+    /// ends the thread before the poller's line: the ports are gone by the
+    /// time the poller is. Red when the thread does not stop.
+    #[tokio::test]
+    async fn a_following_poller_shows_the_pointer_and_its_thread_ends_with_the_session() {
+        let (mut pair, poller, _device, seen) = following_poller(vec![]).await;
+        assert_eq!(pair.heard(1).await, [shown()]);
+        assert!(!poller.is_finished(), "the poller ended on its own");
+        let started = std::time::Instant::now();
+        pair.end_session();
+        tokio::time::timeout(Duration::from_secs(2), poller)
+            .await
+            .expect("the poller outlived its session")
+            .expect("the poller panicked");
+        assert!(seen.dropped(), "the thread outlived its session");
+        assert!(started.elapsed() < END_WITHIN, "{:?}", started.elapsed());
+        pair.close().await;
+    }
+
+    /// The channel going ends the poller and its thread, the session still
+    /// live. Red when the thread does not stop.
+    #[tokio::test]
+    async fn a_following_pollers_thread_ends_when_its_channel_goes() {
+        let (mut pair, poller, device, seen) = following_poller(vec![]).await;
+        assert_eq!(pair.heard(1).await, [shown()]);
+        device.close().await.expect("close");
+        tokio::time::timeout(Duration::from_secs(2), poller)
+            .await
+            .expect("the poller ran on after its channel went")
+            .expect("the poller panicked");
+        assert!(seen.dropped(), "the thread outlived its channel");
+        pair.close().await;
+    }
+
+    /// Two failed rebinds read as no pointer: the viewer hears one
+    /// `cursor:hide`, as before #4849 on the secure desktop, and the next
+    /// rebind that succeeds (here onto `Winlogon`) shows the pointer again.
+    /// Red when a failed rebind ends the thread: the pointer stays hidden.
+    #[tokio::test]
+    async fn a_failed_rebind_hides_the_pointer_once_and_the_poller_shows_it_again() {
+        let (mut pair, poller, _device, seen) = following_poller(vec![
+            Ok(DesktopChange::Unchanged),
+            Err("no input desktop"),
+            Err("no input desktop"),
+            Ok(DesktopChange::Switched("Winlogon".into())),
+        ])
+        .await;
+        assert_eq!(
+            pair.heard(3).await,
+            [shown(), json!({"t": "cursor:hide"}), shown()]
+        );
+        pair.end_session();
+        tokio::time::timeout(Duration::from_secs(2), poller)
+            .await
+            .expect("the poller outlived its session")
+            .expect("the poller panicked");
+        assert!(seen.dropped(), "the thread outlived its session");
+        pair.close().await;
     }
 }
 
