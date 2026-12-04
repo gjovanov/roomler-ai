@@ -104,6 +104,16 @@ enrollment token lives 10 minutes and a cloned Windows VM boots about 3 h ahead,
 check refused tokens the server would accept and enforced nothing. Any new check of a time the server
 issued follows the same rule (#3511, and #3522 for the SSH grant).
 
+⚠️ **Every request the wizard sends has a bound, and the one builder sets it (#4815).**
+`wizard_shared::http::builder` takes a `Bound` (the whole request, and its connect phase), and it is
+the only place either wizard crate builds a reqwest client or sets a timeout: `request_gate.rs` parses
+both crates and fails on either anywhere else. A new request states its own bound in a `const` beside
+it; there is no unbounded `Bound`, and a request that truly must not time out would have to add one,
+by name, with its reason. The enroll's client had none, and a network that accepted the connection and
+never answered left the step on its hourglass with no words and no Retry. An enroll that ran out after
+its request was sent (`!reqwest::Error::is_connect()`) may have spent its single-use token, and its
+words say so; one that ran out connecting sent nothing (`docs/installation.md`, #4815).
+
 ⚠️ **WebView2's browser process runs as the session's user, not as the wizard.** Under
 over-the-shoulder credentials an elevated wizard is the administrator and its browser
 the standard user, so the data folder must be one that user can open

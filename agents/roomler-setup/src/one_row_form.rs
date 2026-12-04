@@ -263,9 +263,8 @@ async fn release_for(server: &str) -> Release {
         "{}/api/agent/latest-release",
         crate::features::origin(server)
     );
-    let client = match wizard_shared::http::builder()
+    let client = match wizard_shared::http::builder(crate::features::FETCH_BOUND)
         .user_agent(crate::proxy::USER_AGENT)
-        .timeout(crate::features::FETCH_TIMEOUT)
         .build()
     {
         Ok(client) => client,

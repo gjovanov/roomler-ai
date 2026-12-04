@@ -37,13 +37,15 @@
 use std::time::Duration;
 
 use serde::Serialize;
+use wizard_shared::http::Bound;
 
 use crate::role::HostOs;
 
-/// How long one fetch may take, connect included. The Welcome page waits on
-/// it before it can offer a daemon card, so it is short; a server that does
-/// not answer in time offers no card, like a server that answers nothing.
-pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one fetch may take, its connect phase as long as the whole. The
+/// Welcome page waits on it before it can offer a daemon card, so it is short;
+/// a server that does not answer in time offers no card, like a server that
+/// answers nothing.
+pub const FETCH_BOUND: Bound = Bound::new(Duration::from_secs(5), Duration::from_secs(5));
 
 /// The route, under the server's origin.
 pub const ROUTE: &str = "/api/setup/features";
@@ -254,9 +256,8 @@ pub fn tells_the_servers_clock(
 /// answer in the log.
 pub async fn ask(server: &str) -> Asked {
     let url = features_url(server);
-    let client = match reqwest::Client::builder()
+    let client = match wizard_shared::http::builder(FETCH_BOUND)
         .user_agent(crate::proxy::USER_AGENT)
-        .timeout(FETCH_TIMEOUT)
         .build()
     {
         Ok(client) => client,
@@ -307,9 +308,8 @@ pub async fn ask(server: &str) -> Asked {
 pub async fn fetch(server: &str) -> anyhow::Result<SetupFeatures> {
     use anyhow::Context as _;
     let url = features_url(server);
-    let client = wizard_shared::http::builder()
+    let client = wizard_shared::http::builder(FETCH_BOUND)
         .user_agent(crate::proxy::USER_AGENT)
-        .timeout(FETCH_TIMEOUT)
         .build()
         .context("no HTTP client")?;
     let resp = client

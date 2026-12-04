@@ -57,6 +57,10 @@ pub mod proxy;
 /// FR-141 P3 (D2-A) — a Mac that is one row already gets no install and no
 /// pairing: the root daemon says so over its person socket.
 pub mod reinstall_guard;
+/// #4815 — the gate on how the wizard builds an HTTP client: by the one
+/// builder, which takes a bound.
+#[cfg(test)]
+mod request_gate;
 pub mod role;
 /// FR-129 B1 (F3) — the running root daemon's own word on which device it is
 /// (Linux: its person socket), asked before a system-scope enroll.
