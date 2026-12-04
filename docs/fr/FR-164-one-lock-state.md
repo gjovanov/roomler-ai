@@ -6,11 +6,13 @@ is built on `fr164-one-lock-state`. P2, the field reads, follows on an agent rel
 
 ## Goal
 
-Every part of the agent that asks whether the console is locked gets its answer from one place: the console session's
-own lock state, as Windows reports it for that session (WTS). The input desktop's name stays the answer to a different
-question, whether input reaches the desktop this process is attached to, and it answers the lock question only when
-the session's own state cannot be read. The idle reading that decides `lock_on_end = auto` counts a person's input,
-never the agent's own.
+Every part of the agent that asks whether the console is locked gets its answer from one place: the lock state of the
+session the device shows, as Windows reports it for that session (WTS). That session is the daemon's own, or the
+console's for a daemon in session 0, by the daemon's one definition of the screen's session. A per-user install used
+over Remote Desktop so reads the session it runs in, not the one at the console, which belongs to someone else then.
+The input desktop's name stays the answer to a different question, whether input reaches the desktop this process is
+attached to, and it answers the lock question only when the session's own state cannot be read. The idle reading that
+decides `lock_on_end = auto` counts a person's input, never the agent's own.
 
 - One function answers, and the answer names the reading that gave it: `source=wts`, `source=desktop`, or
   `source=none` when neither could.
@@ -39,41 +41,45 @@ The architecture this FR changes, read on master `727a52b16`:
 flowchart TD
     Q["console_lock(caller)"] --> K{"lock_from_session on?"}
     K -- "off: the kill switch" --> B["the reading this caller had before FR-164<br/>(Caller::before)"]
-    K -- "on: the default" --> W{"WTS: the console session's own lock state"}
+    K -- "on: the default" --> W{"WTS: the lock state of the session the device shows"}
     W -- "locked or unlocked" --> RW["the answer, source=wts"]
-    W -- "no console session, a failed query, unknown" --> N{"can the input desktop's name answer here?<br/>this process on WinSta0, and the probe did not fail"}
+    W -- "no session to ask, a failed query, unknown" --> N{"can the input desktop's name answer here?<br/>this process on WinSta0, and the probe did not fail"}
     N -- "yes" --> RD["the answer, source=desktop"]
     N -- "no" --> RN["no answer, source=none<br/>(each caller's own rule, D3)"]
 ```
 
-`console_lock(caller)` (`agents/roomlerd/src/lock_state.rs:417`) answers the lock question for every
-caller. Its precedence is one pure function over stand-ins, `answer` (`:372`):
+`console_lock(caller)` (`agents/roomlerd/src/lock_state.rs:485`) answers the lock question for every
+caller. Its precedence is one pure function over stand-ins, `answer` (`:439`):
 
-1. **The session's own state first.** WTS's lock state for the console session (`win::session_lock_probe`,
-   `:843`), whatever this process's window station. Locked or unlocked is the answer, `source=wts`.
-2. **The input desktop's name only when WTS cannot answer:** no session on the console, a failed query, or a state WTS
-   reports as unknown. The name answers in its place only where it can (D3): this process is on the interactive window
-   station (`win::on_interactive_station`, `:812`), and the probe did not fail (`Desktop::says`,
-   `:483`). A refusal to open the input desktop still reads locked. The answer says `source=desktop`.
-3. **Otherwise no answer** (`ConsoleLock::neither`, `:223`): `source=none`, and each caller acts by its own
+1. **The session's own state first.** WTS's lock state for the session the device shows (`win::session_lock_probe`,
+   `lock_state.rs:948`), whatever this process's window station. One pure function picks that session,
+   `session_to_ask` (`lock_state.rs:365`), over the daemon's one definition, `localapi::screen_session`
+   (`crates/localapi/src/lib.rs:2826`): this process's own session when it is not session 0, else the console's.
+   Locked or unlocked is the answer, `source=wts`.
+2. **The input desktop's name only when WTS cannot answer:** no session to ask (this process's own session could not
+   be read, or a daemon in session 0 finds no session on the console), a failed query, or a state WTS reports as
+   unknown. The name answers in its place only where it can (D3): this process is on the interactive window
+   station (`win::on_interactive_station`, `lock_state.rs:913`), and the probe did not fail (`Desktop::says`,
+   `:551`). A refusal to open the input desktop still reads locked. The answer says `source=desktop`.
+3. **Otherwise no answer** (`ConsoleLock::neither`, `lock_state.rs:236`): `source=none`, and each caller acts by its own
    rule (D3, the caller table's last column).
 
-The answer, `ConsoleLock` (`:187`), carries the state and its source (`LockSource`,
-`:148`), and the words a decision line prints.
+The answer, `ConsoleLock` (`lock_state.rs:200`), carries the state and its source (`LockSource`,
+`:158`), and the words a decision line prints.
 
 **The desktop question keeps its probe** (D5). Three callers ask "locked, or is input on a desktop this process cannot
 reach", by their own documentation: keep busy, presence (and through it display match) and `lock_on_end`'s `auto`.
-They read `console_lock_or_secure_desktop(caller)` (`:580`): the lock from `console_lock`, and the input
+They read `console_lock_or_secure_desktop(caller)` (`lock_state.rs:648`): the lock from `console_lock`, and the input
 desktop's name only when the console reads unlocked from the session's own state. A UAC prompt or Ctrl+Alt+Del then
 reads `secure_desktop`, `source=desktop`. The input desktop is read at most once for both questions.
 
-**The capture path's monitor carries both readings** (D1). Each poll is an `Observed` (`:603`): the
+**The capture path's monitor carries both readings** (D1). Each poll is an `Observed` (`lock_state.rs:671`): the
 desktop question as it always read it, and the lock question. Each consumer reads the row its own question needs (the
 monitor's table below).
 
 **Off Windows** the session's own state is a Mac's lock hint, read through the same function
-(`nowin::session_lock_probe`, `:912`, FR-97 P2d-1); Linux answers nothing there, and its callers read
-logind themselves, as before. The monitor reads nothing off Windows (`observe`, `:699`), so a Mac's hint
+(`nowin::session_lock_probe`, `lock_state.rs:1037`, FR-97 P2d-1); Linux answers nothing there, and its callers read
+logind themselves, as before. The monitor reads nothing off Windows (`observe`, `:767`), so a Mac's hint
 never paints the overlay or holds input (`docs/remote-control.md` §5.1d).
 
 ### The caller table
@@ -83,13 +89,17 @@ Every caller that asks "is the console locked": what its own documentation says 
 
 | Caller | Reads at | Its question | Before FR-164 | Now | `source=none` |
 |---|---|---|---|---|---|
-| `lock_on_end`'s `auto` (FR-99) | `lock_on_end.rs:301`, through presence (`presence.rs:519`) | locked or on the secure desktop (`lock_on_end.rs:49`), and nobody at the computer | the input desktop's name; the raw idle clock | `console_lock_or_secure_desktop`; the idle from presence's tracker (`found_from`, `lock_on_end.rs:253`) | read as locked, so the end locks; the line says `lock=unknown source=none` |
+| `lock_on_end`'s `auto` (FR-99) | `lock_on_end.rs:391`, through presence (`presence.rs:519`) | locked or on the secure desktop (`lock_on_end.rs:49`), and nobody at the computer | the input desktop's name; the raw idle clock | `console_lock_or_secure_desktop`; the idle from presence's tracker (`found_from`, `lock_on_end.rs:344`) | read as locked, so the end locks; the line says `lock=unknown source=none` |
 | keep busy's gate (FR-92) | `keep_busy/host_win.rs:86` | the lock screen or a secure desktop (`keep_busy/host_win.rs:82`) | the input desktop's name | `console_lock_or_secure_desktop` (`session_of`, `keep_busy/host_win.rs:52`) | waits: reason `no_session` when WTS reports no console session, else `locked` |
 | presence's sampler (FR-108) | `presence.rs:345` | the secure desktop is up: locked, or the logon screen (`presence.rs:18`, `:72`) | the input desktop's name | `console_lock_or_secure_desktop` | `Locked` (`decided`, `presence.rs:504`); the tracker records no lock (`lock_seen`, `:363`) |
 | display match (FR-108) | through presence (`display_match.rs:1700`) | presence's | presence's | presence's | refuses as `locked`, and waits for the unlock |
-| consent's notice, `rc:consent.pending{host_locked}` (FR-34) | `signaling.rs:5772` | the console is locked | WTS, then the input desktop's name (FR-34 P3b) | `console_lock` | no notice: it is advisory |
-| the cross-adapter trigger (FR-135 R17) | `system_context/gpu_cross.rs:435` | the console is locked, then its own desktop question | WTS alone | `console_lock`, then its own desktop question, unchanged | waits, in its own words: `the console's lock cannot be read (source=none)` |
-| the capture path's monitor (M3's Z-path) | `lock_state.rs:1025`, started at `peer.rs:1191` | both questions, a row each (D1) | the input desktop's name | both readings, in `Observed` | a User worker holds on its desktop reading (a probe error stays locked); the SystemContext arm holds nothing and shows no chip |
+| consent's notice, `rc:consent.pending{host_locked}` (FR-34) | `signaling.rs:5772` | the console is locked | WTS about the console session, then the input desktop's name (FR-34 P3b) | `console_lock` | no notice: it is advisory |
+| the cross-adapter trigger (FR-135 R17) | `system_context/gpu_cross.rs:435` | the console is locked, then its own desktop question | WTS about the console session alone | `console_lock`, then its own desktop question, unchanged | waits, in its own words: `the console's lock cannot be read (source=none)` |
+| the capture path's monitor (M3's Z-path) | `lock_state.rs:1160`, started at `peer.rs:1191` | both questions, a row each (D1) | the input desktop's name | both readings, in `Observed` | a User worker holds on its desktop reading (a probe error stays locked); the SystemContext arm holds nothing and shows no chip |
+
+Every caller that asks WTS now asks it about the session the device shows. Under the kill switch consent's notice and
+the cross-adapter trigger ask it about the console session again, as they did before FR-164 (`Reading::asks`,
+`lock_state.rs:336`).
 
 Not callers: the code that binds capture and input to the input desktop asks the desktop question through
 `win_service::desktop`, never through `lock_state`: `system_context/desktop_rebind.rs`, `system_context/capture_pump.rs`,
@@ -100,23 +110,32 @@ the cross-adapter child's own bind, and the capture smoke test. Off Windows the 
 
 | Row | Reads | User worker | SystemContext arm | Where |
 |---|---|---|---|---|
-| 7a the "Host locked" overlay | `Observed::holds` (`lock_state.rs:618`) | the console locked, or input not on its desktop, a failed probe included | never: its capture follows the input desktop | `peer.rs:3142`, `:4925` |
+| 7a the "Host locked" overlay | `Observed::holds` (`lock_state.rs:686`) | the console locked, or input not on its desktop, a failed probe included | never: its capture follows the input desktop | `peer.rs:3142`, `:4925` |
 | 7b the input hold | `holds` | the same | never: its input follows the input desktop | `peer.rs:10876`; its first line names `source=` (`:10889`) |
-| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:650`) | an edge of either reading | an edge of either reading | `peer.rs:3138`, `:4921`, `:9391` (`encode/kf_policy.rs:233`) |
-| 7d `rc:host_locked`, the viewer's chip | `chip` (`lock_state.rs:625`) | what holds it | the console's lock alone | `peer.rs:1484`, `:1488` |
-| 7e display match's re-decision | `presence_released_since` (`lock_state.rs:666`) | the falling edge of what presence reads: the console locked, or input not on this worker's desktop | the same | `peer.rs:1496`, `display_match.rs:1619` |
+| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:718`) | an edge of either reading | an edge of either reading | `peer.rs:3138`, `:4921`, `:9391` (`encode/kf_policy.rs:233`) |
+| 7d `rc:host_locked`, the viewer's chip | `chip` (`lock_state.rs:693`) | what holds it | the console's lock alone | `peer.rs:1484`, `:1488` |
+| 7e display match's re-decision | `presence_released_since` (`lock_state.rs:734`) | the falling edge of what presence reads: the console locked, or input not on this worker's desktop | the same | `peer.rs:1496`, `display_match.rs:1619` |
 
-The arm is read inside `lock_state` (`system_arm`, `lock_state.rs:683`), as `peer.rs` reads it. The
+The arm is read inside `lock_state` (`system_arm`, `lock_state.rs:751`), as `peer.rs` reads it. The
 monitor's lines keep their words and fields, and add `console=` and `source=` (`lock_state: monitor starting`,
-`:1049`; `lock_state: transition observed`, `:1086`).
+`lock_state.rs:1191`; `lock_state: transition observed`, `:1233`).
 
 **The one visible change:** under SystemContext a UAC prompt no longer shows the locked chip. The viewer sees the
 prompt itself, as before.
 
+**No reading on a runtime thread.** Each of the monitor's reads, the first one included, runs through
+`spawn_blocking` (`read_off_runtime`, `lock_state.rs:1251`): it asks WTS, a call into the session manager that can
+answer slowly while sessions change, and a runtime worker thread must not wait on it. A read that does not return
+reads as a failed probe, D1's row for a probe error (`failed_read`, `lock_state.rs:808`), with one WARN for a
+run of them, and the monitor goes on. `lock_on_end`'s `auto` reads the same way at a session's start: the signalling
+loop awaits the reading before the session goes live (`read_start`, `lock_on_end.rs:237`; `signaling.rs:6204`),
+and the session's start takes it and records the decision synchronously (`session_started`,
+`lock_on_end.rs:322`), so no end can come between the reading and the record.
+
 ### A person's idle time (AC3)
 
 `auto`'s "nobody at the computer" is presence's tracker: no person's input for `UNATTENDED_AFTER` (`unattended`,
-`lock_on_end.rs:266`). The tracker leaves out the controller's injected input and keep busy's own moves
+`lock_on_end.rs:356`). The tracker leaves out the controller's injected input and keep busy's own moves
 (`Tracker::observe`, `presence.rs:126`), so neither counts as a person's. Presence starts before
 keep busy when the daemon starts (`app.rs:5478`), so the tracker's first reading, which it counts as a
 person's, comes before any move of keep busy's. No person's input known is never an empty chair, as before.
@@ -125,7 +144,7 @@ person's, comes before any move of keep busy's. No person's input known is never
 
 | Line | Adds |
 |---|---|
-| `lock_on_end: decided at the session's start` (`lock_on_end.rs:242`) | `lock=` (`locked`, `secure_desktop`, `unlocked` or `unknown`) and `source=` (`wts`, `desktop`, `hint` or `none`); `-` for a policy that reads nothing |
+| `lock_on_end: decided at the session's start` (`lock_on_end.rs:334`) | `lock=` (`locked`, `secure_desktop`, `unlocked` or `unknown`) and `source=` (`wts`, `desktop`, `hint` or `none`); `-` for a policy that reads nothing |
 | `keep-busy: state` (`keep_busy/mod.rs:709`) | `lock=` and `source=` from the gate's last reading |
 | `display-match: not switched`, `display-match: switched host display mode`, `display-match: the screen is handed back` (`display_match.rs:1432`, `:1445`, `:1692`) | `lock=` and `source=` of presence's reading; `-` when the decision read none |
 | consent's `consent prompt on a LOCKED host` (`signaling.rs:5772`) | `source=` |
@@ -135,10 +154,14 @@ person's, comes before any move of keep busy's. No person's input known is never
 
 ### The guard
 
-Every raw probe is private to `lock_state`, in its module `win` (`lock_state.rs:773`,
-`:843`). A test, `no_code_outside_lock_state_reads_a_raw_probe` (`:1739`), reads every source file
-of the crate but `lock_state.rs`, with comments left out, and fails on the name of a raw probe or of the WTS session
-query anywhere in them. It has no allowlist.
+Every raw probe is private to `lock_state`, in its module `win` (`lock_state.rs:874`,
+`:948`), and so are the pure functions that read their answers (`classify`, `classify_session_flags`,
+`lock_state.rs:111`, `:146`), so the compiler holds every path to them. A test,
+`no_code_outside_lock_state_reads_a_raw_probe` (`:2342`), reads every source file of the crate but `lock_state.rs`,
+and each file a `#[path]` pulls in from outside `src`, with comments left out, and fails on the name of a raw probe,
+of the WTS session query or of its session flags anywhere in them. A `//` or a `/*` inside a string or a character
+literal starts no comment (`the_guard_reads_a_comment_only_outside_a_literal`, `lock_state.rs:2303`). It has no
+allowlist.
 
 ### The kill switch: `lock_from_session` (D4)
 
@@ -149,41 +172,47 @@ query anywhere in them. It has no allowlist.
   that (`crates/remote_control/src/models.rs:10886`). It is not on the person socket's list. On the daemon's own
   endpoint only the console person may set it, as for `lock_on_end` (`crates/localapi/src/lib.rs:3748`).
 - **`ROOMLERD_LOCK_FROM_SESSION` wins when set** (`0`, `false`, `no` or `off` switch it off). One pure function resolves
-  the switch: the variable, then the key, then on (`from_session_setting`, `lock_state.rs:323`). The variable
+  the switch: the variable, then the key, then on (`from_session_setting`, `lock_state.rs:389`). The variable
   is read directly at each seed, not through the config bridge, whose values are read once at start, so a set made
   since never reads stale. It reaches only a process whose own environment carries it: on Windows a per-user worker
   does not inherit the service's environment (#3814), so the key is what a lab or field read sets.
 - **Live.** The start seeds it (`app.rs:5473`), and a local `ConfigSet` of the key re-seeds it
   (`localapi_state.rs:1752`). Only a set of that key does, by equality, as `files_dir`'s rule (#2886): a hand
   edit of the file is picked up at the next start, as every key's is. A change is logged (`adopt_from_session`,
-  `lock_state.rs:335`).
-- **Its reach:** each caller reads exactly what it read before (`Caller::before`, `lock_state.rs:285`): the
-  input desktop's name for `lock_on_end`, keep busy, presence and every row of the monitor; WTS, then the name, for
-  consent's notice; WTS alone for the cross-adapter trigger. The idle source stays presence's tracker: it is not the
-  lock question.
+  `lock_state.rs:401`).
+- **Its reach:** each caller reads exactly what it read before (`Caller::before`, `lock_state.rs:298`): the
+  input desktop's name for `lock_on_end`, keep busy, presence and every row of the monitor; WTS about the console
+  session, then the name, for consent's notice; WTS about the console session alone for the cross-adapter trigger. The
+  idle source stays presence's tracker: it is not the lock question.
 
 ### Tests
 
 | Cell | Where | Shows |
 |---|---|---|
-| `the_session_s_own_state_answers_before_the_desktop_name` | `lock_state.rs:1316` | AC1: WTS answers first, `source=wts`, whatever the name would say |
-| `the_desktop_name_answers_only_when_the_session_s_state_cannot` | `lock_state.rs:1346` | AC1: each fallback, `source=desktop` |
-| `neither_answers_off_the_interactive_station_or_after_a_failed_probe` | `lock_state.rs:1372` | AC1, D3: `source=none` |
-| `the_kill_switch_gives_each_caller_the_reading_it_had`, `under_the_switch_every_row_reads_the_desktop_name` | `lock_state.rs:1425`, `:1699` | D4's reach |
-| `the_switch_reads_the_environment_then_the_device_then_on` | `lock_state.rs:1464` | D4: the variable and the key, every row |
-| `the_system_arm_never_holds_and_its_chip_reads_the_lock_alone`, `an_edge_of_either_reading_keyframes_in_both_arms`, `a_request_refused_on_a_secure_desktop_is_decided_again_when_it_is_gone`, `the_monitor_reads_what_presence_reads` | `lock_state.rs:1608`, `:1627`, `:1653`, `:1673` | D1's rows |
+| `the_session_s_own_state_answers_before_the_desktop_name` | `lock_state.rs:1539` | AC1: WTS answers first, `source=wts`, whatever the name would say |
+| `the_desktop_name_answers_only_when_the_session_s_state_cannot` | `lock_state.rs:1569` | AC1: each fallback, `source=desktop` |
+| `neither_answers_off_the_interactive_station_or_after_a_failed_probe` | `lock_state.rs:1595` | AC1, D3: `source=none` |
+| `wts_is_asked_about_the_session_the_device_shows` | `lock_state.rs:1699` | AC1: WTS is asked about the session the device shows, its own or, from session 0, the console's; no session to ask reads as no console, an own session it cannot read as unread |
+| `under_the_switch_consent_asks_about_the_console_session` | `lock_state.rs:1742` | D4's reach: consent's notice and the cross-adapter trigger ask about the console session, as before |
+| `the_kill_switch_gives_each_caller_the_reading_it_had`, `under_the_switch_every_row_reads_the_desktop_name` | `lock_state.rs:1648`, `:2017` | D4's reach |
+| `the_switch_reads_the_environment_then_the_device_then_on` | `lock_state.rs:1782` | D4: the variable and the key, every row |
+| `the_system_arm_never_holds_and_its_chip_reads_the_lock_alone`, `an_edge_of_either_reading_keyframes_in_both_arms`, `a_request_refused_on_a_secure_desktop_is_decided_again_when_it_is_gone`, `the_monitor_reads_what_presence_reads` | `lock_state.rs:1926`, `:1945`, `:1971`, `:1991` | D1's rows |
+| `the_monitor_s_first_read_runs_off_the_runtime_s_threads`, `a_poll_s_reading_runs_off_the_runtime_s_threads` | `lock_state.rs:2094`, `:2103` | no reading on a runtime thread: a stand-in probe waits at a gate only a task on a one-thread runtime opens |
+| `a_reading_that_panics_is_a_failed_probe_and_the_monitor_goes_on`, `a_failed_reading_is_the_probe_error_row` | `lock_state.rs:2113`, `:2149` | D1 for a reading that did not return |
 | `lock_edge_fires_on_either_reading` | `encode/kf_policy.rs:451` | D1 row 7c in the FFmpeg pump's gate |
-| `auto_finds_a_lock_a_secure_desktop_or_a_lock_it_cannot_read` | `lock_on_end.rs:433` | D3, D5 for `auto` |
-| `keep_busy_s_moves_alone_leave_the_console_unattended` | `lock_on_end.rs:453` | AC3 |
+| `auto_finds_a_lock_a_secure_desktop_or_a_lock_it_cannot_read` | `lock_on_end.rs:523` | D3, D5 for `auto` |
+| `keep_busy_s_moves_alone_leave_the_console_unattended` | `lock_on_end.rs:543` | AC3 |
+| `auto_s_start_reads_the_lock_off_the_runtime_s_threads`, `a_sessions_start_is_taken_once` | `lock_on_end.rs:716`, `:672` | `auto`'s reading at a session's start, off the runtime's threads and nothing under `never` or `always`; taken once by the session's start |
 | `keep_busy_waits_on_a_lock_or_a_secure_desktop`, `keep_busy_waits_when_nothing_answers` | `keep_busy/host_win.rs:191`, `:206` | D3, D5 for keep busy |
 | `a_lock_a_secure_desktop_or_no_answer_reads_locked` | `presence.rs:648` | D3, D5 for presence |
-| `no_code_outside_lock_state_reads_a_raw_probe` | `lock_state.rs:1739` | AC2: the guard |
-| `off_windows_the_monitor_reads_nothing` | `lock_state.rs:1725` | AC6: off Windows the monitor reads nothing |
+| `no_code_outside_lock_state_reads_a_raw_probe` | `lock_state.rs:2342` | AC2: the guard |
+| `the_guard_reads_a_comment_only_outside_a_literal` | `lock_state.rs:2303` | AC2: the guard's reader of comments, strings and `#[path]` |
+| `off_windows_the_monitor_reads_nothing` | `lock_state.rs:2043` | AC6: off Windows the monitor reads nothing |
 | `config_set_lock_from_session_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4747` | D4: live, and only a set of the key moves it |
 | `lock_from_session_set_echo_clear` | `crates/agent-core/src/config_surface.rs:3982` | D4: the key on the surface |
 | `only_the_console_user_sets_how_the_lock_is_read` | `crates/localapi/src/lib.rs:13216` | D4: the console gate |
 
-The callers' cells read stand-ins of each source (`lock_state::stand_in`, `lock_state.rs:1101`), never a
+The callers' cells read stand-ins of each source (`lock_state::stand_in`, `lock_state.rs:1279`), never a
 live probe.
 
 ## Phases
@@ -231,7 +260,9 @@ live probe.
   with the reason `no_session` ("nobody is signed in") only when WTS reports no console session, where that is true,
   and with `locked` otherwise; display match refuses, as locked; consent shows no notice, since it is advisory; the cross-adapter
   trigger waits, in its own words; the monitor in a User worker holds on its desktop reading, and under SystemContext
-  holds nothing while its keyframe edges still follow the desktop reading. Off Windows nothing changes.
+  holds nothing while its keyframe edges still follow the desktop reading. The secure-desktop question (D5) reads this
+  process's own input desktop on any window station, as before FR-164: off `WinSta0` a good probe never sees a secure
+  desktop, and a failed probe reads as one. Off Windows nothing changes.
 - **D4, the kill switch.** Ruled: `lock_from_session`, a device-only live tribool, set at the device as `lock_on_end`
   is, never pushed, and set on the daemon's own endpoint only by the console person (the console gate, as
   `lock_on_end`'s). The variable wins and is read directly, not through the config bridge, and only a set of the key
@@ -258,6 +289,11 @@ FR-34 (#917: the consent notice, and the WTS probe), FR-92 (#1942: keep busy), F
 presence), FR-99 (#2091: `lock_on_end`), FR-97 P2d-1 (a Mac's lock hint), FR-135 R17 (the cross-adapter trigger).
 
 ## Field log
+
+Open read for P2: what WTS reports as the lock state of a session that shows the logon screen with nobody signed in,
+as the console session does on a client edition once a Remote Desktop connection has moved the person's session off
+it. A service install's worker sits in the console session and asks about that session then; locked, unlocked and
+unknown each read as the caller table says, and P2 reads which one Windows gives.
 
 | Date | Version | Read | Result |
 |---|---|---|---|

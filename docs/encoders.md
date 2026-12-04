@@ -714,8 +714,8 @@ In the SYSTEM worker, at a consented session's start
   (`wanted`, `agents/roomlerd/src/encode/gpu_cross/trigger.rs:50`);
 - on a thread of its own, which the session never waits for;
 - on `Default`. Once a second it reads the console's lock as every part of the agent reads it
-  (`lock_state::console_lock`, FR-164: the console session's own state through WTS first, the
-  input desktop's name only where WTS cannot answer), then the input desktop's name
+  (`lock_state::console_lock`, FR-164: the session the device shows, its own state through WTS first,
+  the input desktop's name only where WTS cannot answer), then the input desktop's name
   (`OpenInputDesktop` with `GENERIC_READ`, then its name and `CloseDesktop`, nothing bound), and
   waits while either says otherwise or neither can read the lock (`console_on_default`,
   `agents/roomlerd/src/system_context/gpu_cross.rs:435`).
