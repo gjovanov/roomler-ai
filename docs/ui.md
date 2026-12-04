@@ -203,9 +203,9 @@ refs: `mediaPlan`, `mediaStop`, `mediaSilent`, `mediaDataArrived`, `viewerHz`.
 
 | On the page | `data-testid` | When | Says |
 |---|---|---|---|
-| Overlay | `rc-media-stop` | The plan carries `stopped` | "This device could not open a video encoder. It tried h264_nvenc, h264_amf and h264_vulkan.", the device's word, and the backend's own words. The list spans the session's opens, so a failed rebuild lists the cell it ran on, and the words hold for that too |
+| Overlay | `rc-media-stop` | The plan carries `stopped` | "This device could not open a video encoder. It tried h264_nvenc, h264_amf and h264_vulkan.", the device's word, and the backend's own words. The list spans the session's opens, so a failed rebuild lists the cell it ran on, and the words hold for that too. The capture's arrows (`kind: "capture"`, FR-135 R17) are not cells, and the words never name one |
 | Overlay | `rc-media-silent` | A plan, no `stopped`, never painted, 6 s (`nextMediaSilent`) | "This device is set to send H.265 over the data channel, and no frame has arrived." With a decode worker's byte count above zero (`mediaDataArrived`), "Data has arrived, and no picture has decoded from it." instead, because that is not a device that sent nothing. This overlay is what a page has on the two pumps that are not instrumented |
-| Stats pill | `rc-media-ladder` | The plan has at least one step down | The last arrow and the count, every arrow on hover |
+| Stats pill | `rc-media-ladder` | The plan has at least one arrow | The last arrow and the count, every arrow on hover, the capture's included |
 
 - **The overlays sit below `rc.mediaUnavailable` and `rc.mediaWaiting`**, because
   those name a cause and a fix, and above "waiting for agent to publish a video

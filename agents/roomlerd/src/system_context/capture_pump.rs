@@ -67,7 +67,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 use crate::capture::gate::SlotFirst;
-use crate::capture::pace::{FLOOD_LINE_EVERY, LineEvery, floor_remaining};
+use crate::capture::pace::{FLOOD_LINE_EVERY, LineEvery, Open, floor_remaining};
 use crate::capture::{DownscalePolicy, Frame, PixelFormat, ScreenCapture};
 
 use super::desktop_rebind;
@@ -305,9 +305,15 @@ impl SystemContextCapture {
     /// Spawn the worker thread + initialise DXGI (or GDI fallback).
     /// Surfaces init failures synchronously via a ready-ack channel —
     /// if both DXGI and GDI fail at startup the caller decides how to
-    /// degrade (typically falls back to `NoopCapture`). `paced`: see the
-    /// module's "Pace".
-    pub fn primary(target_fps: u32, _downscale: DownscalePolicy, paced: bool) -> Result<Self> {
+    /// degrade (typically falls back to `NoopCapture`). `open`: its `paced`, see
+    /// the module's "Pace"; its `copy_readback`, `super::copy_readback`.
+    pub fn primary(
+        target_fps: u32,
+        _downscale: DownscalePolicy,
+        open: impl Into<Open>,
+    ) -> Result<Self> {
+        let open = open.into();
+        let paced = open.paced;
         let (ready_tx, ready_rx) = std_mpsc::channel::<WorkerReady>();
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<CaptureCmd>();
         let readback = Arc::new(ReadbackTotals::default());
@@ -316,7 +322,7 @@ impl SystemContextCapture {
         thread::Builder::new()
             .name("roomlerd-system-capture".into())
             .spawn(move || {
-                worker_main(ready_tx, cmd_rx, worker_readback, paced);
+                worker_main(ready_tx, cmd_rx, worker_readback, open);
             })
             .map_err(|e| anyhow!("spawning system-context capture thread: {e}"))?;
 
@@ -410,7 +416,7 @@ fn worker_main(
     ready_tx: std_mpsc::Sender<WorkerReady>,
     cmd_rx: std_mpsc::Receiver<CaptureCmd>,
     readback: Arc<ReadbackTotals>,
-    paced: bool,
+    open: Open,
 ) {
     // 1. Bootstrap window-station attachment. Skipped under user-mode
     //    test runs (already on WinSta0); idempotent on the real
@@ -464,7 +470,7 @@ fn worker_main(
 
     // 3. Build the primary backend. Prefer DXGI; fall back to GDI if
     //    DXGI fails to initialise (no GPU, driver missing, etc.).
-    let mut backend = match build_initial_backend(paced) {
+    let mut backend = match build_initial_backend(open) {
         Ok(b) => b,
         Err(e) => {
             let _ = ready_tx.send(Err(e));
@@ -548,6 +554,7 @@ fn worker_main(
             start,
             &cmd,
             &readback,
+            open,
         );
         let took = cap_start.elapsed();
         worker_capture_us += took.as_micros() as u64;
@@ -593,13 +600,13 @@ fn worker_main(
 }
 
 #[cfg(feature = "scrap-capture")]
-fn build_initial_backend(paced: bool) -> Result<ActiveBackend> {
+fn build_initial_backend(open: Open) -> Result<ActiveBackend> {
     // Startup uses the retry-with-rebind builder so a transient E_ACCESSDENIED
     // (secure desktop up / session transition at the instant we build) doesn't
     // wrongly concede the fast DXGI path to GDI. The GDI re-climb path keeps
     // using the single-attempt `try_build_dxgi` (it must not block the
     // frame-serving thread).
-    if let Some(b) = build_dxgi_with_retry(paced) {
+    if let Some(b) = build_dxgi_with_retry(open) {
         return Ok(ActiveBackend::Dxgi(b));
     }
     tracing::warn!(
@@ -652,7 +659,7 @@ const DXGI_SEAT_RETRY_BACKOFF: Duration = Duration::from_millis(40);
 /// scrap path is an exact-behaviour fallback if the direct backend hits an
 /// unexpected init error.
 #[cfg(feature = "scrap-capture")]
-fn attempt_build_dxgi(paced: bool) -> Result<Box<dyn DxgiCapture>, BackendBail> {
+fn attempt_build_dxgi(open: Open) -> Result<Box<dyn DxgiCapture>, BackendBail> {
     match desktop_rebind::try_change_desktop() {
         Ok(desktop_rebind::DesktopChange::Switched(name)) => {
             tracing::info!(%name, "attempt_build_dxgi: rebound input desktop before DXGI build");
@@ -664,11 +671,11 @@ fn attempt_build_dxgi(paced: bool) -> Result<Box<dyn DxgiCapture>, BackendBail> 
     }
     #[cfg(feature = "mf-encoder")]
     {
-        direct_then_scrap(paced, build_direct_dxgi, build_scrap_dxgi)
+        direct_then_scrap(open.paced, || build_direct_dxgi(open), build_scrap_dxgi)
     }
     #[cfg(not(feature = "mf-encoder"))]
     {
-        let _ = paced;
+        let _ = open;
         build_scrap_dxgi()
     }
 }
@@ -706,10 +713,12 @@ fn direct_then_scrap<T>(
     }
 }
 
-/// The adapter-bound backend, the first rung.
+/// The adapter-bound backend, the first rung. FR-135 R17 — with the session's
+/// `copy_readback` (`super::copy_readback`): nothing of it is made here, only
+/// the gate read.
 #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
-fn build_direct_dxgi() -> Result<Box<dyn DxgiCapture>, BackendBail> {
-    let b = DxgiDirectBackend::primary()?;
+fn build_direct_dxgi(open: Open) -> Result<Box<dyn DxgiCapture>, BackendBail> {
+    let b = DxgiDirectBackend::primary_with(open)?;
     tracing::info!("system-context capture: backend=DXGI (direct, adapter-bound)");
     Ok(Box::new(b))
 }
@@ -732,8 +741,8 @@ fn build_scrap_dxgi() -> Result<Box<dyn DxgiCapture>, BackendBail> {
 /// output — the 5 s re-climb cadence is itself the retry. Init failures (incl.
 /// a recoverable `DesktopMismatch`) just stay on GDI until the next tick.
 #[cfg(feature = "scrap-capture")]
-fn try_build_dxgi(paced: bool) -> Option<Box<dyn DxgiCapture>> {
-    match attempt_build_dxgi(paced) {
+fn try_build_dxgi(open: Open) -> Option<Box<dyn DxgiCapture>> {
+    match attempt_build_dxgi(open) {
         Ok(b) => Some(b),
         Err(BackendBail::DesktopMismatch) => {
             // Not logged at warn — the re-climb fires every 5 s and a desktop
@@ -768,12 +777,8 @@ fn try_build_dxgi(paced: bool) -> Option<Box<dyn DxgiCapture>> {
 /// Returns `None` only when DXGI is genuinely unavailable (HardError) or still
 /// denied after the full retry budget — the caller then drops to GDI.
 #[cfg(feature = "scrap-capture")]
-fn build_dxgi_with_retry(paced: bool) -> Option<Box<dyn DxgiCapture>> {
-    retry_dxgi_build(
-        || attempt_build_dxgi(paced),
-        build_scrap_dxgi,
-        thread::sleep,
-    )
+fn build_dxgi_with_retry(open: Open) -> Option<Box<dyn DxgiCapture>> {
+    retry_dxgi_build(|| attempt_build_dxgi(open), build_scrap_dxgi, thread::sleep)
 }
 
 /// [`build_dxgi_with_retry`]'s decisions, with the opens and the sleep passed
@@ -844,7 +849,7 @@ fn retry_dxgi_build<T>(
 }
 
 #[cfg(not(feature = "scrap-capture"))]
-fn build_initial_backend(_paced: bool) -> Result<ActiveBackend> {
+fn build_initial_backend(_open: Open) -> Result<ActiveBackend> {
     let gdi = GdiBackend::primary()
         .map_err(|e| anyhow!("GDI fallback init failed and DXGI not compiled in: {e}"))?;
     tracing::info!("system-context capture: backend=GDI (scrap-capture feature not compiled)");
@@ -884,12 +889,12 @@ fn backend_name(b: &ActiveBackend) -> &'static str {
 ///   HardError — `media_pump`'s idle-keepalive path covers the gap.
 /// * `Err(e)` on terminal failure (SessionGone or GDI also failing) —
 ///   `media_pump` will rebuild the pump.
-// Eleven parameters, and they are the loop state this single capture iteration
-// both reads and advances (three counters, two timers, a delivered flag). A
-// struct would only move the same fields behind one name while the caller
-// still threads every one of them through `media_pump`, so the allow buys
-// clarity nothing. Never surfaced before because the module is behind
-// `system-context` and that lane could not compile at all.
+// Twelve parameters, and they are the loop state this single capture iteration
+// both reads and advances (three counters, two timers, a delivered flag), and
+// the open it rebuilds with. A struct would only move the same fields behind
+// one name while the caller still threads every one of them through
+// `media_pump`, so the allow buys clarity nothing. Never surfaced before because
+// the module is behind `system-context` and that lane could not compile at all.
 #[allow(clippy::too_many_arguments)]
 fn capture_one_blocking(
     backend: &mut ActiveBackend,
@@ -916,6 +921,10 @@ fn capture_one_blocking(
     #[cfg_attr(not(feature = "scrap-capture"), allow(unused_variables))] cmd: &CaptureCmd,
     // FR-118 P0 — where a DXGI frame's measured readback is counted.
     #[cfg_attr(not(feature = "scrap-capture"), allow(unused_variables))] readback: &ReadbackTotals,
+    // FR-135 R17 — the open a re-climbed DXGI backend is built with: its
+    // `paced` is the request's (`cmd.pace` is `Some` exactly when it is), and
+    // its `copy_readback` the session's.
+    #[cfg_attr(not(feature = "scrap-capture"), allow(unused_variables))] open: Open,
 ) -> CaptureReply {
     // rc.108 — NON-PERMANENT GDI fallback. The doc-comment has claimed
     // since M3 A1 that "every successful GDI frame also re-tries DXGI"
@@ -930,7 +939,7 @@ fn capture_one_blocking(
         && last_dxgi_reclimb.elapsed() >= DXGI_RECLIMB_INTERVAL
     {
         *last_dxgi_reclimb = Instant::now();
-        if let Some(b) = try_build_dxgi(cmd.pace.is_some()) {
+        if let Some(b) = try_build_dxgi(open) {
             tracing::info!(
                 kind = b.kind(),
                 "system-context capture: climbed back from GDI fallback to DXGI"

@@ -58,8 +58,8 @@ use crate::encode::gpu_cross::{
 };
 use crate::media_paths::MediaPaths;
 
-/// How long the CPU waits on one copy's fence. The route's own rule, in PR 3,
-/// is 100 ms a frame; a proof run once at a session's start allows more.
+/// How long the CPU waits on one copy's fence. A session's readback allows 100 ms
+/// a frame (`super::copy_readback::FENCE_BOUND`); a proof run once allows more.
 const FENCE_WAIT: Duration = Duration::from_secs(1);
 /// How long the child waits for the duplication's first frame.
 const FRAME_WAIT: Duration = Duration::from_secs(5);
@@ -122,7 +122,7 @@ pub(crate) fn key_now() -> Result<Option<CrossKey>, String> {
     Ok(verdict::pair_from(&adapters()?.seen).map(CrossKey::for_pair))
 }
 
-fn luid(l: LUID) -> i64 {
+pub(crate) fn luid(l: LUID) -> i64 {
     (i64::from(l.HighPart) << 32) | i64::from(l.LowPart)
 }
 
@@ -300,11 +300,11 @@ fn can_tell(reference: &[u8]) -> Result<(), NotTried> {
     }
 }
 
-/// N1: `carry` is skipped after a `fence_late` or a `fence` refusal
-/// ([`Refusal::in_flight`]), and every cell takes that refusal: nothing more
-/// goes on that device. A `fence` refusal skips it wherever it was raised, since
-/// the step does not say whether the copy was submitted: a transient one costs
-/// `carry`'s verdict (PR 2 makes it exact). After any other, `carry` runs.
+/// N1: `carry` is skipped after a refusal that came once the readback's copy was
+/// submitted ([`Refusal::in_flight`]: `fence_late`, or a `fence` at `done`'s
+/// signal or its wait), and every cell takes that refusal: nothing more goes on
+/// that device. A `fence` refused before the submission (the D3D11 signal, the
+/// queue's wait on it) leaves the device idle, and `carry` runs, as after any other.
 fn carry_after(readback: &Result<(), Refusal>) -> Result<(), Refusal> {
     match readback {
         Err(refusal) if refusal.in_flight() => Err(refusal.clone()),
@@ -312,11 +312,11 @@ fn carry_after(readback: &Result<(), Refusal>) -> Result<(), Refusal> {
     }
 }
 
-/// Keep `objects` until this process exits (N1). After a fence refused or late
-/// ([`Refusal::in_flight`]) a copy may still read or write them, and D3D12
-/// leaves their lifetimes to us: freed under the copy, they can fault the GPU,
-/// an engine reset beside the live session. The child prints its verdicts and
-/// exits right after, so the leak lasts that long.
+/// Keep `objects` until this process exits (N1). After a refusal that came once
+/// a copy was submitted ([`Refusal::in_flight`]) the copy may still read or write
+/// them, and D3D12 leaves their lifetimes to us: freed under the copy, they can
+/// fault the GPU, an engine reset beside the live session. The child prints its
+/// verdicts and exits right after, so the leak lasts that long.
 fn keep_until_exit<T>(objects: T) {
     std::mem::forget(objects);
 }
@@ -814,12 +814,35 @@ fn feed(_cell: &str, _landed: &Landed, _width: u32, _height: u32) -> anyhow::Res
     anyhow::bail!("this build has no FFmpeg encoders")
 }
 
+/// R17 PR 2, the DXGI-direct arm's gate: whether `copy_readback` is proven
+/// for the adapter the arm is bound to (`panel_luid`), under this boot's key
+/// read now. The adapters are walked again, so a panel that moved to another
+/// adapter since the arm opened, or a key that changed, reads as unproven.
+/// `Err` says why not (`encode::gpu_cross::copy_readback_proven`'s words, or
+/// `no_pair:<why>`, `adapter_moved`).
+pub(crate) fn copy_readback_proof(panel_luid: i64) -> Result<(), String> {
+    let adapters = adapters().map_err(|why| format!("no_pair:{why}"))?;
+    let Some(pair) = verdict::pair_from(&adapters.seen) else {
+        return Err("no_pair:no hardware adapter owns the panel".into());
+    };
+    if !adapters
+        .seen
+        .iter()
+        .any(|s| s.owns_panel && s.luid == panel_luid)
+    {
+        return Err("adapter_moved".into());
+    }
+    let file = verdict::path().and_then(|p| verdict::load(&p));
+    verdict::copy_readback_proven(file.as_ref(), &CrossKey::for_pair(pair))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A readback's refusals, by class (N1): those after which its copy may
-    /// still run, and those that leave the panel's device idle.
+    /// A readback's refusals, by class (N1): the steps refused once its copy
+    /// was submitted, after which it may still run, and those that are always
+    /// refused before, which leave the panel's device idle.
     const IN_FLIGHT: [Step; 2] = [Step::FenceLate, Step::Fence];
     const IDLE: [Step; 9] = [
         Step::Runtime,
@@ -837,11 +860,26 @@ mod tests {
         Refusal::new(step, "at 0, waiting for 1, after 1000 ms")
     }
 
+    /// `step` refused once the copy was submitted.
+    fn submitted(step: Step) -> Refusal {
+        refused(step).after_submit()
+    }
+
+    /// PR 1's review, nit 1, red first: a `fence` refused before the readback's
+    /// copy was submitted leaves the panel's device idle, so `carry` runs.
+    /// Before, a `fence` refusal skipped it wherever it was raised.
+    #[test]
+    fn carry_runs_after_a_fence_refused_before_submission() {
+        let before = refused(Step::Fence);
+        assert_eq!(carry_after(&Err(before.clone())), Ok(()));
+        let after = before.after_submit();
+        assert_eq!(carry_after(&Err(after.clone())), Err(after));
+    }
+
     /// N1, red first: `carry` is skipped after a `fence_late` or a `fence`
-    /// refusal, and every cell takes that refusal. A `fence` refusal skips it
-    /// wherever it was raised, since the step does not say whether the copy was
-    /// submitted: a transient one costs a verdict (PR 2 makes it exact). After
-    /// any other refusal, `bytes` included, `carry` runs.
+    /// refused once the readback's copy was submitted, and every cell takes that
+    /// refusal. After any refusal before the submission, `fence` and `bytes`
+    /// included, `carry` runs.
     #[test]
     fn carry_is_skipped_only_while_the_readback_may_still_run() {
         assert_eq!(
@@ -851,27 +889,28 @@ mod tests {
         );
         for step in IN_FLIGHT {
             assert_eq!(
-                carry_after(&Err(refused(step))),
-                Err(refused(step)),
+                carry_after(&Err(submitted(step))),
+                Err(submitted(step)),
                 "{}",
                 step.wire()
             );
         }
         assert_eq!(carry_after(&Ok(())), Ok(()), "proven");
-        for step in IDLE {
+        for step in IDLE.into_iter().chain(IN_FLIGHT) {
             assert_eq!(carry_after(&Err(refused(step))), Ok(()), "{}", step.wire());
         }
     }
 
     /// N1, red first: what a copy uses is kept until the child exits only
-    /// after a fence refused or late, the readback's and `carry`'s alike
-    /// (`keep_until_exit`); on every other refusal nothing is in flight.
+    /// after a fence refused or late once the copy was submitted, the
+    /// readback's and `carry`'s alike (`keep_until_exit`); on every other
+    /// refusal nothing is in flight.
     #[test]
     fn only_a_fence_refused_or_late_keeps_what_the_copy_uses() {
         for step in IN_FLIGHT {
-            assert!(refused(step).in_flight(), "{}", step.wire());
+            assert!(submitted(step).in_flight(), "{}", step.wire());
         }
-        for step in IDLE {
+        for step in IDLE.into_iter().chain(IN_FLIGHT) {
             assert!(!refused(step).in_flight(), "{}", step.wire());
         }
     }

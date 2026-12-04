@@ -3633,6 +3633,14 @@ The first two print their lines:
 cargo test -p roomlerd --lib media_probe::line_tests -- --nocapture --test-threads=1
 ```
 
+**Where the line is read.** The path report reads it per session: ran, skip lines only or no
+line, the skip lines by `why`, and for each ran line the estimate (with D42's factor on TURN over
+UDP alone), the hand-off, the window and the acknowledgements, and the yield against O29's bar
+([production-mongo-reads.md §8](production-mongo-reads.md#8-fr-148s-path-report)). The path
+timeline prints it in its session's time order, places the span back from the line's time, and
+prints the delivery lines' budget fields beside it (D86;
+[§8a](production-mongo-reads.md#8a-one-devices-window-line-by-line---timeline)).
+
 #### The first frame after a train, measured
 
 FR-148 P0, step 4b-4's third part (#3953): what the lowering and the restore above buy the

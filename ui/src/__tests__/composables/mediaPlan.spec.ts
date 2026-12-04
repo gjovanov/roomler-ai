@@ -18,6 +18,8 @@ import {
 import { deadAirNotice, parseControlInbound } from '@/composables/useRemoteControl'
 
 const step = (from: string, to: string, why = 'because') => ({ from, to, why, at_ms: 1 })
+/** FR-135 R17 — an arrow the capture wrote, as the device marks it. */
+const captureStep = (from: string, to: string, why = 'because') => ({ ...step(from, to, why), kind: 'capture' })
 
 describe('FR-135 R2: rc:media-plan on the wire', () => {
   it('reads the agent\'s first message, which has only what it knows', () => {
@@ -47,14 +49,20 @@ describe('FR-135 R2: rc:media-plan on the wire', () => {
       input: { form: 'cpu', reason: 'no_gpu_cell' },
       fps: { asked: 144, granted: 120, reason: 'refresh' },
       capture: { arm: 'wgc', form: 'gpu' },
-      ladder: [{ from: 'hevc_qsv', to: 'hevc_nvenc', why: 'no adapter', at_ms: 12 }],
+      ladder: [
+        { from: 'hevc_qsv', to: 'hevc_nvenc', why: 'no adapter', at_ms: 12 },
+        { from: 'map', to: 'copy_readback', why: 'gpu_cross:proven', at_ms: 30, kind: 'capture' },
+      ],
       stopped: { why: 'encoder_fault', detail: 'gone' },
     })
     expect(plan?.cell).toBe('hevc_nvenc:yuv444')
     expect(plan?.input).toEqual({ form: 'cpu', reason: 'no_gpu_cell' })
     expect(plan?.fps).toEqual({ asked: 144, granted: 120, reason: 'refresh' })
     expect(plan?.capture).toEqual({ arm: 'wgc', form: 'gpu' })
-    expect(plan?.ladder).toEqual([{ from: 'hevc_qsv', to: 'hevc_nvenc', why: 'no adapter', at_ms: 12 }])
+    expect(plan?.ladder).toEqual([
+      { from: 'hevc_qsv', to: 'hevc_nvenc', why: 'no adapter', at_ms: 12 },
+      { from: 'map', to: 'copy_readback', why: 'gpu_cross:proven', at_ms: 30, kind: 'capture' },
+    ])
     expect(plan?.stopped).toEqual({ why: 'encoder_fault', detail: 'gone' })
   })
 
@@ -126,7 +134,13 @@ describe('FR-135 R2: what the page says', () => {
   it('counts cells, not the other arrows on the ladder', () => {
     const copy = describeMediaStop({
       stopped: { why: 'no_encoder', detail: '' },
-      ladder: [step('144 fps', '60 fps'), step('gpu', 'cpu'), step('h264_qsv', 'none')],
+      ladder: [
+        step('144 fps', '60 fps'),
+        step('gpu', 'cpu'),
+        captureStep('map', 'copy_readback', 'gpu_cross:proven'),
+        captureStep('copy_readback', 'map', 'surface_open'),
+        step('h264_qsv', 'none'),
+      ],
     })
     expect(copy?.body).toBe('It tried h264_qsv.')
   })
@@ -160,6 +174,16 @@ describe('FR-135 R2: what the page says', () => {
       ladder: [step('a:yuv420', 'b:yuv420'), step('b:yuv420', 'a:yuv420'), step('a:yuv420', 'none')],
     })
     expect(copy?.body).toBe('a:yuv420 failed and would not restart.')
+  })
+
+  // FR-135 R17: a capture arrow to `none` after the fault's own arrow is the
+  // capture's, so the words still name the cell.
+  it('names the cell that failed, not a capture arrow to none after it', () => {
+    const copy = describeMediaStop({
+      stopped: { why: 'encoder_fault', detail: 'gone' },
+      ladder: [step('h264_qsv:yuv420', 'none'), captureStep('scrap', 'none', 'no display')],
+    })
+    expect(copy?.body).toBe('h264_qsv:yuv420 failed and would not restart.')
   })
 
   it('names no cell when a full ladder dropped the fault\'s own arrow', () => {

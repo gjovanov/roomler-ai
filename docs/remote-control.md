@@ -502,7 +502,7 @@ AC23's case, TURN blackholed: the hold ran to its bound, and the session opened 
 INFO per-session ICE path detected (adaptive bitrate) session_id=<id> relay=false local_typ=Host local_proto=Udp local_addr=100.64.0.12:50123 remote_typ=Relay remote_proto=Udp remote_addr=100.64.0.9:50200 waited_ms=0 opening=route route=mesh-relayed hold_ms=2500 hold_exit=bound
 ```
 
-`route` is the agent's read of the pair and, on the mesh, the overlay's carrier to the remote's peer, in the carrier record's words (`path_route`, `carrier_rank.rs:324`): `native` (off the mesh, no relay), `turn` (off the mesh, a relay at either end), `mesh-direct`, `mesh-relayed` (TURN or DERP), `mesh-org`, and `mesh-unknown` when the overlay cannot say. Under every other value the line is the one above, byte for byte (the cell `the_path_line_names_the_route_under_route_only`). The readers match it by its message and read its fields by name (`scripts/rc-path-report.cjs:366`, `rc-path-timeline.cjs:368`, `rc-shadow-report.cjs:124`), so the added fields change nothing for them. The carrier line keeps its words (D21), with one field added last since FR-148 AC33, `viewer_relay`; under `route` it decides "rides the overlay" by the same predicate. Beside it, one `session carrier reconciled (FR-148 P4)` line names each change that the viewer's report of its own leg makes to the recorded carrier, on the same pair, and both scripts read it as no path change (`scripts/rc-path-report.cjs:969`, `rc-path-timeline.cjs:1065`) ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)).
+`route` is the agent's read of the pair and, on the mesh, the overlay's carrier to the remote's peer, in the carrier record's words (`path_route`, `carrier_rank.rs:324`): `native` (off the mesh, no relay), `turn` (off the mesh, a relay at either end), `mesh-direct`, `mesh-relayed` (TURN or DERP), `mesh-org`, and `mesh-unknown` when the overlay cannot say. Under every other value the line is the one above, byte for byte (the cell `the_path_line_names_the_route_under_route_only`). The readers match it by its message and read its fields by name (`scripts/rc-path-report.cjs:367`, `rc-path-timeline.cjs:368`, `rc-shadow-report.cjs:124`), so the added fields change nothing for them. The carrier line keeps its words (D21), with one field added last since FR-148 AC33, `viewer_relay`; under `route` it decides "rides the overlay" by the same predicate. Beside it, one `session carrier reconciled (FR-148 P4)` line names each change that the viewer's report of its own leg makes to the recorded carrier, on the same pair, and both scripts read it as no path change (`scripts/rc-path-report.cjs:969`, `rc-path-timeline.cjs:1065`) ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)).
 
 **The path line and the carrier record can name different pairs, as built.** The path line names the pair the pump opened on, which is the first selection (`path_detected`, `agents/roomlerd/src/carrier_rank.rs:264`). The carrier record reads the pair again after its 2 s settle (`observe`, `agents/roomlerd/src/session_carrier.rs:892`), because the controlling browser nominates each better pair as its check passes. In one lab session on 0.4.240 the agent selected four pairs in 520 ms, so its path line named the first and its carrier record the fourth. The agent's `selected pair changed: <from> -> <to>` lines, at WARN, name every move between the two (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:441`). For the pair the session settled on, read the carrier record, and after it any `session carrier reconciled` line: that line keeps the record's pair and changes only its carrier, by the viewer's report ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)). For the pair whose type fixed the pump's constrained flag at its opening, read the path line.
 
@@ -848,7 +848,7 @@ supervisor reads who to tell on its own thread and sends one
 (`sessions_told_via`, `virtual_desktop.rs:513`), so it never waits on a
 channel. Only where the device's plan is the virtual desktop
 (`capture::sessions_capture_the_virtual_desktop`,
-`agents/roomlerd/src/capture/mod.rs:1669`); under an explicit `drm_capture` or
+`agents/roomlerd/src/capture/mod.rs:1720`); under an explicit `drm_capture` or
 `portal_capture` arm, and with `ROOMLERD_VIRTUAL_DESKTOP_TELL_SESSIONS=0`,
 nobody is told. **The viewer keeps that notice until the person connects
 again, even if frames reach the session later** (a follower promoted, a
@@ -891,7 +891,7 @@ one hold. It fails closed: `x11`, an arm this build does not know, a payload
 without the field and one that is not JSON all read as an X client, and so
 does a pipeline whose owner published nothing yet. Whether an arm reads an X
 server is decided in one place with no wildcard
-(`CaptureArm::reads_an_x_server`, `agents/roomlerd/src/capture/mod.rs:777`), and
+(`CaptureArm::reads_an_x_server`, `agents/roomlerd/src/capture/mod.rs:828`), and
 the test `media_share::tests::every_capture_arm_is_decided_on_or_off_x_and_what_is_unknown_fails_closed`
 walks every arm: a new `CaptureArm` does not compile until it is decided
 there and beside the tests' list (`media_share.rs:2187-2196`). A refused
@@ -917,7 +917,7 @@ here.
 outside every login session, the root LaunchDaemon in session 0, has no window
 server and never will, so it can never capture. The classifier always named
 that case `no_display` (`classify_capture_failure`,
-`agents/roomlerd/src/capture/mod.rs:2756`), but it asked only after the open had
+`agents/roomlerd/src/capture/mod.rs:2807`), but it asked only after the open had
 failed, and there the open took 30 s to fail. Read on the released 0.4.200 on a
 supervised lab Mac in FR-43's black-row layout (one root enrollment, no
 per-user config), with one viewer on the daemon's row:
@@ -931,8 +931,8 @@ per-user config), with one viewer on the daemon's row:
 Every re-created session waited the same 30 s, so each notice reached a session
 already gone, and the page blamed the network
 ([FR-43](fr/FR-43-macos-single-enrollment.md), the black rows). `scrap_open`
-(`agents/roomlerd/src/capture/mod.rs:5101`) now asks `tcc::has_gui_session`
-first, through `open_in_session` (`agents/roomlerd/src/capture/mod.rs:5117`).
+(`agents/roomlerd/src/capture/mod.rs:5157`) now asks `tcc::has_gui_session`
+first, through `open_in_session` (`agents/roomlerd/src/capture/mod.rs:5173`).
 Where it answers no, nothing runs that waits on a window server: TCC's
 preflight and request (`agents/roomlerd/src/capture/scrap_backend.rs:112`), the
 display wake (`agents/roomlerd/src/capture/scrap_backend.rs:162`) and
@@ -981,7 +981,7 @@ sequenceDiagram
 
 A one-row Mac's root daemon that serves a session itself, so with no screen
 worker in it, names no row in its `no_display` sentence
-(`mac_no_display_hint`, `agents/roomlerd/src/capture/mod.rs:933`): "This
+(`mac_no_display_hint`, `agents/roomlerd/src/capture/mod.rs:984`): "This
 roomlerd runs as a system daemon, which has no desktop session and therefore
 no screen to capture. On this Mac the screen is captured by the screen worker
 of the person signed in at it, and none served this session. Reconnect once
@@ -1007,7 +1007,7 @@ drives: the offer is the worker's when one attached during the consent wait,
 the root's when none did, and a session whose offer the root took never crosses
 after. The sentence:
 `capture::wayland_reason_tests::a_one_row_macs_no_display_hint_sends_the_viewer_to_no_row`
-(`agents/roomlerd/src/capture/mod.rs:4386`), and the files channel's:
+(`agents/roomlerd/src/capture/mod.rs:4442`), and the files channel's:
 `peer::files_channel_tests::a_one_row_macs_declined_files_channel_names_no_row`
 (`agents/roomlerd/src/peer.rs:17821`).
 
@@ -1980,7 +1980,7 @@ that reports the same input form costs nothing.
 | `capture` | `encoder_opened` | The capture backend as it names itself, and the frames' form when the encoder opened |
 | `input` | the pump's heartbeat | `gpu` or `cpu`, with the encoder's own reason |
 | `fps` | the grant, when the answer moves, or without `fps-high` `encoder_opened` (the FFmpeg data-channel pump only) | `granted`, plus `asked` and `reason` when an ask was refused. Without `fps-high`, `granted` is the rate the encoder opened at, which an `rc.l4` record carries as `target_fps` (FR-135 N2). A reopen at a new rate moves it, with no arrow |
-| `ladder` | every step down | `{from, to, why, at_ms}`. A cell that lost to the next, GPU form to CPU form, asked to granted. At most 24, and `stopped` still says how it ended |
+| `ladder` | every step down, and each move of the capture's | `{from, to, why, at_ms}`, and `kind: "capture"` on an arrow the capture wrote (FR-135 R17, below), absent on every other. A cell that lost to the next, GPU form to CPU form, asked to granted, one capture form to another. At most 24, of which the capture's are at most 4, and `stopped` still says how it ended |
 | `stopped` | the pump, on its way out | `no_encoder` or `encoder_fault`, and the backend's own words, one line of at most 160 characters |
 | `legacy` | session start | FR-135 §7.1 — the media paths this session runs on their OLD code because `rc_media_legacy` says so, listed or implied by a path they stand on. Absent when no key sent one back |
 | `refused` | session start | FR-135 §7.1 — `rc_media_canary` entries this session did not honour, as `path:why` (`legacy`, `not_built`, `requires:<path>`). Absent when none |
@@ -1988,9 +1988,23 @@ that reports the same input form costs nothing.
 
 ⚠️ **Three of those arrows are written by one pump.** The FFmpeg data-channel pump is
 the only one instrumented. An RTP or VP9 session carries the plan's start and nothing
-after it, on purpose: FR-135's ratchet stops those pumps growing, and their fault
-ladders arrive with their stages (R8, R11). So a viewer on one of them learns less,
-never something wrong.
+its pump writes after it, on purpose: FR-135's ratchet stops those pumps growing, and
+their fault ladders arrive with their stages (R8, R11). So a viewer on one of them
+learns less, never something wrong.
+
+⚠️ **The capture's arrows carry `kind: "capture"`, and name no cell** (FR-135 R17). The
+capture writes them, not a pump, through `media_plan::capture_step`
+([`media_plan.rs:341-356`](../agents/roomlerd/src/media_plan.rs#L341-L356)). In this build
+they are the SYSTEM arm's readback moving between `map` and `copy_readback`
+([below](#the-system-arms-readback-through-the-copy-queue-fr-135-r17)), so a VP9
+DataChannel session carries them too. Every other arrow has no `kind`, and its wire is as
+before. A viewer shows a capture arrow in the stats pill and its hover, and leaves it out
+of the cells a stop names: the cells a `no_encoder` stop tried, and the cell an
+`encoder_fault` names, read from the last arrow that is not the capture's
+([`mediaPlan.ts:148-184`](../ui/src/composables/mediaPlan.ts#L148-L184)). It matches
+`kind` by equality. A page loaded before that viewer still lists `map` or `copy_readback`
+among the cells a `no_encoder` stop tried, until it reloads. With `copy_readback` on
+canary only, those are neo16's sessions.
 
 ⚠️ **The arrows come from a recording, not from the pump's error.** The cascade keeps
 one failure in the error it returns, which on a guest read `no vulkan device opened on
@@ -2080,7 +2094,8 @@ flowchart LR
 | `media_plan` | R2 | yes | new |
 | `capture_wait` | R4a | yes | old. On with `rc_media_canary=capture_wait` ([§5.1g](#the-datachannel-pumps-wait-behind-capture_wait-fr-135-r4a)) |
 | `capture_stage`, `zero_copy_shared`, `dc_sink`, `sctp_rto`, `encode_stage`, `cell_table`, `rtp_sink`, `recording_door`, `high_refresh` | R4b to R12 | not yet | old |
-| `cross_adapter`, `copy_readback` | R17 | the proof only | old. Either one in `rc_media_canary` runs the proof ([below](#the-cross-adapter-proof-fr-135-r17)) |
+| `cross_adapter` | R17 | the proof only | old. In `rc_media_canary` it runs the proof ([below](#the-cross-adapter-proof-fr-135-r17)) |
+| `copy_readback` | R17 | the proof, and the SYSTEM arm's readback through the COPY queue ([below](#the-system-arms-readback-through-the-copy-queue-fr-135-r17)) | old. In `rc_media_canary` it runs the proof, and the readback where the proof passed |
 
 Some paths stand on others (`capture_wait` under `capture_stage`, both and `dc_sink`
 under `encode_stage` and `high_refresh`, `encode_stage` under `rtp_sink`), so an old
@@ -2096,8 +2111,10 @@ on the panel's adapter, where NVENC refuses them. R17 copies the frame across wi
 D3D12 ([encoders.md](encoders.md#the-gpu-cross-phase-one-frame-across-two-adapters-fr-135-r17)).
 Its two media paths are `copy_readback`, the panel adapter's COPY-queue readback, and
 `cross_adapter`, the copy to the NVIDIA adapter that NVENC then takes. In this build
-the new code is the proof only; the readback (PR 2) and the route (PR 3) come later
-under the same names. Whatever either key says, no frame a session sends changes.
+`copy_readback` also reads the SYSTEM arm's CPU frames back through the COPY queue where
+the proof passed ([below](#the-system-arms-readback-through-the-copy-queue-fr-135-r17)).
+`cross_adapter` is still the proof only, and the route (PR 3) comes later under the same
+name: whatever it says, no frame a session sends changes.
 
 - `rc_media_canary` naming either one lets a consented session in the SYSTEM worker
   run the `gpu-cross` probe child: on a thread of its own that the session never waits
@@ -2114,9 +2131,141 @@ Both directions are additive:
 
 | Agent | Viewer, server | What happens |
 |---|---|---|
-| R17 | any viewer today | `parseMediaPlan` ([`mediaPlan.ts:42-70`](../ui/src/composables/mediaPlan.ts#L42-L70)) builds the plan from the fields it knows, so `gpu_cross` is dropped and the page reads as before. No viewer reads it yet |
+| R17 | any viewer today | `parseMediaPlan` ([`mediaPlan.ts:48-84`](../ui/src/composables/mediaPlan.ts#L48-L84)) builds the plan from the fields it knows, so `gpu_cross` is dropped and the page reads as before. No viewer reads it yet |
 | Older | an R17 name in either key | The agent ignores a name it does not know and logs it once ([`media_paths.rs:15-17`](../agents/roomlerd/src/media_paths.rs#L15-L17)). The server checks only a list's shape ([`remote_config.rs:327-333`](../crates/modules/fleet/src/remote_config.rs#L327-L333)), so pushing `rc_media_legacy=cross_adapter` to any agent passes |
 | R17 | a key with neither name | No child, no `gpu_cross`, no D3D12: the session is as before |
+
+#### The SYSTEM arm's readback through the COPY queue (FR-135 R17)
+
+In a SYSTEM worker the DXGI-direct arm reads each native frame to the CPU with D3D11:
+`CopyResource` into a staging texture, then `Map`, both on the panel adapter's 3D engine.
+With `copy_readback` on, and its proof passed for the panel's adapter, the arm reads those
+frames through that adapter's D3D12 COPY queue instead
+([`copy_readback.rs`](../agents/roomlerd/src/system_context/copy_readback.rs)). S2b's bench read that
+readback on neo16's Radeon at 120 in 2.59 / 4.33 ms p50 / p90 at 119.9/s, where `Map` read
+5.81 / 9.46 at 111/s, and it left the 3D engine alone; R17's own read on neo16 is AC24
+([FR-135 §6.3](fr/FR-135-one-rc-media-pipeline.md#system-on-an-amd-panel--nvidia-the-cross-adapter-copy-d5--b)).
+
+```mermaid
+sequenceDiagram
+    participant A as the arm (capture thread)
+    participant C as D3D11 context
+    participant Q as COPY queue (panel's adapter)
+    participant P as the backend's pool
+    A->>A: AcquireNextFrame: the frame is held
+    A->>C: Signal(ready, n), Flush
+    A->>Q: Wait(ready, n), CopyTextureRegion into the READBACK buffer, Signal(done, n)
+    A->>A: wait for done to reach n, at most 100 ms
+    alt seen in time
+        A->>A: the frame's damage, then ReleaseFrame
+        A->>P: a buffer of the frame's size
+        A->>A: the rows out, without the buffer's row padding
+        Note over A,P: FrameData::Pooled: the buffer goes back when the frame drops
+    else not seen (fence_late)
+        A->>A: ReleaseFrame, and the frame is dropped
+        Note over A,Q: the copy may still run, so what it uses is kept until done passes
+    end
+```
+
+**When it runs.** Each DataChannel pump's capture open carries the session's
+`copy_readback` and the session's id
+([`pace.rs:110-120`](../agents/roomlerd/src/capture/pace.rs#L110-L120), one changed line
+at each of the five opens). The arm reads the verdict for the adapter its device is on at
+each open, each `reset` included
+([`copy_readback.rs:337-358`](../agents/roomlerd/src/system_context/copy_readback.rs#L337-L358)),
+under this boot's key
+([`gpu_cross.rs:823-837`](../agents/roomlerd/src/system_context/gpu_cross.rs#L823-L837),
+[`gpu_cross.rs:816-834`](../agents/roomlerd/src/encode/gpu_cross.rs#L816-L834)).
+
+| `copy_readback` | The verdict for the panel's adapter, under this boot's key | A native BGRA8 frame |
+|---|---|---|
+| off: the default, or sent back by `rc_media_legacy` | never read | `Map`: today's calls, in today's order, into today's buffer |
+| on | none or another format's (`no_verdict`), another key's (`stale_key`), `refused:…`, `could_not_try:…`, or the panel on another adapter (`adapter_moved`, `no_pair:…`) | `Map` |
+| on | proven | the COPY queue |
+
+These keep D3D11 whatever the switch says: a scaled box, whose VideoProcessor reads it
+back first; an FP16 desktop; GPU frames; the scrap rung; GDI; WGC; and the RTP pump,
+whose open carries no readback.
+
+**The move (D19's C1).** A session whose own `gpu-cross` child still runs starts on `Map`.
+The worker counts the verdicts it writes
+([`gpu_cross.rs:808-810`](../agents/roomlerd/src/encode/gpu_cross.rs#L808-L810)). A
+capture on `Map` reads that count before each native frame, and reads the verdict again
+only when the count moved. A proven verdict moves that frame onto the COPY queue, with
+no reopen, because its frames are CPU frames either way
+([`copy_readback.rs:196-212`](../agents/roomlerd/src/system_context/copy_readback.rs#L196-L212)).
+With the switch off, nothing is read and nothing moves.
+
+| State | What the arm does | What the session says |
+|---|---|---|
+| on, proven at the open | the COPY queue from the first frame. Where a session starts is no move | the open's line, `form=copy_readback` |
+| on, no proof at the open | `Map`, with the count read before each frame | the open's line, `form=map` and why |
+| the verdict written during the session | the COPY queue from the next frame | a ladder entry `map` to `copy_readback`, why `gpu_cross:proven`, and the move's line |
+| a step refused before the copy was submitted: the D3D12 device, the queue, a fence, the surface's open, the READBACK buffer | this frame by `Map`, then `Map` for `VP_RETRY_AFTER` (60 s), then the COPY queue again | the refusal's warn line, naming the step. Ladder entries `copy_readback` to `map` (why: the step) and, a minute later, `map` to `copy_readback` (why: `retry`) |
+| a step refused after it: the fence not seen within 100 ms (`fence_late`), or a `fence` at the queue's signal or at the CPU's wait | the frame is released and dropped, and the next frame's damage reads `Unknown`. What the copy uses is kept until its fence passes, and no copy starts beside it. Then as above | as above, with `in_flight=true` |
+| a `reset`: `ACCESS_LOST`, a mode change, a lock | the device the D3D12 objects were made on is kept, with them; each new duplication's surface is opened again; the verdict is read again | a ladder entry only if the read moved it, such as `copy_readback` to `map`, why `gpu_cross:stale_key` |
+| a fall to GDI, then the re-climb | GDI drops the backend, and the objects with it. The re-climb's DXGI backend reads the verdict at its open and makes them at its first frame | the open's line, again |
+
+The refusals and their retry:
+[`copy_readback.rs:448-472`](../agents/roomlerd/src/system_context/copy_readback.rs#L448-L472),
+[`copy_readback.rs:225-246`](../agents/roomlerd/src/system_context/copy_readback.rs#L225-L246).
+
+**What lives where.** The D3D12 objects are a device on the panel's adapter, a COPY queue,
+a fence the D3D11 context signals, a fence the queue signals, the READBACK buffer, and
+the duplication's surfaces opened in D3D12. They are made at the first native BGRA8 frame
+the gate lets through, never at an open, a `reset`, or a GDI re-climb that hands out no
+frame
+([`copy_readback.rs:397-443`](../agents/roomlerd/src/system_context/copy_readback.rs#L397-L443)).
+That is also when the worker loads `d3d12.dll`, from System32, the first time it asks
+([encoders.md](encoders.md#the-gpu-cross-phase-one-frame-across-two-adapters-fr-135-r17)).
+They are the backend's: `reset` keeps the device they were made on, and them with it
+([`dxgi_direct.rs:1393-1421`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1393-L1421)).
+A fall to GDI drops the backend and them, and the next DXGI backend makes them again at
+its first frame. A backend dropped while a refused copy still runs waits for that copy at
+most 1 s, then leaves what it uses unfreed rather than free it under the copy
+([`copy_readback.rs:611-620`](../agents/roomlerd/src/system_context/copy_readback.rs#L611-L620)).
+
+**The buffers come back.** Each copied frame's rows go into a buffer of the backend's
+pool, as `FrameData::Pooled`, and the buffer goes back to the pool when the frame's last
+clone drops ([`cpu_pool.rs:76-87`](../agents/roomlerd/src/capture/cpu_pool.rs#L76-L87)).
+The pool keeps at most three free buffers of the frame's size (`POOL_KEEP`): up to about
+100 MB at 3840×2160, in the SYSTEM worker, and only while a session runs with the readback
+on. A new size empties it, and a buffer of the old size is let go
+([`cpu_pool.rs:46-53`](../agents/roomlerd/src/capture/cpu_pool.rs#L46-L53)). `Map`'s
+frames keep their own buffer, `FrameData::Cpu`. The recorder draws the pointer into a
+frame through `cpu_mut`
+([`pointer.rs:174`](../agents/roomlerd/src/recording/pointer.rs#L174),
+[`:206`](../agents/roomlerd/src/recording/pointer.rs#L206)), which takes the buffer when
+it is the frame's last holder and copies it otherwise
+([`cpu_pool.rs:102-107`](../agents/roomlerd/src/capture/cpu_pool.rs#L102-L107)). A
+recorded session's pool then makes a new buffer at a later frame, which is what today's
+`Map` path pays at every frame.
+
+**What a session says.**
+
+| Where | Says |
+|---|---|
+| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `map` or `copy_readback`, and `why` is `gpu_cross:proven`, `retry`, the step refused, or `gpu_cross:<why not>`. At most 4 a session ([`media_plan.rs:341-356`](../agents/roomlerd/src/media_plan.rs#L341-L356)), so a step refused at every retry, two moves a minute, cannot fill the 24 the session's other steps need. Written by the capture, so a VP9 DataChannel session carries them too ([§5.1h](#51h-a-session-says-what-it-got-fr-135-r2)) |
+| `capture_backend`, the plan's `capture` | `dxgi-direct` and `cpu` on both forms |
+| `avg_readback_ms` (the DataChannel heartbeat) | the same span on both forms: from the readback's start, with the frame held, to its last row in CPU memory. The damage and the release are outside it on both ([`dxgi_direct.rs:1226-1249`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1226-L1249)) |
+| the SYSTEM worker's log | the lines below |
+
+| Line | When | Fields |
+|---|---|---|
+| `DXGI-direct: copy_readback is on for this session (FR-135 R17): its CPU frames are read by this form` | each backend's open, with the switch on | `form`, `why` |
+| `DXGI-direct: copy_readback made its COPY queue on the panel's adapter` | the first frame through it, on each backend | `width`, `height` |
+| `DXGI-direct: copy_readback moved this session's CPU frames` | each move | `from`, `to`, `why`, `after_ms` |
+| `DXGI-direct: copy_readback refused at a step: Map until the retry` (warn) | each refusal, those past the ladder's 4 included | `step`, `refusal`, `in_flight`, `retry_s` |
+| `DXGI-direct: copy_readback's objects live across the rebuild, on the device it kept` | a `reset` after the objects were made | |
+| `DXGI-direct: copy_readback's refused copy still runs; what it uses is left unfreed` (warn) | a backend dropped with a refused copy still running after 1 s | `wait_ms` |
+
+Both directions are additive:
+
+| roomlerd | Viewer | What happens |
+|---|---|---|
+| R17 PR 2, `copy_readback` on | this one | the arrows show in the stats pill and its hover. A stop's words leave them out of the cells they name: the cells a `no_encoder` stop tried, and the cell an `encoder_fault` names ([`mediaPlan.ts:148-184`](../ui/src/composables/mediaPlan.ts#L148-L184)) |
+| R17 PR 2, `copy_readback` on | a page loaded before this viewer, until it reloads | the same, except that a `no_encoder` stop after a move lists `map` or `copy_readback` among the cells it tried, and an `encoder_fault` whose last arrow is a move names no cell. With `copy_readback` on canary only, those are neo16's sessions |
+| older, or `copy_readback` off | any | no capture arrow: as before |
 
 ### 5.2 Encoder selection
 

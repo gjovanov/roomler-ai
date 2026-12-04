@@ -4148,7 +4148,7 @@ async fn media_pump_vp9_444_dc(
     let mut capturer = capture::open_async(
         target_fps,
         downscale,
-        pace_capture,
+        capture::pace::dc_open(pace_capture, &media_paths, session_id),
         media_waiting_hook(session_id, control_dc.clone()),
     )
     .await;
@@ -4815,7 +4815,7 @@ async fn media_pump_vp9_444_dc(
                 capturer = capture::open_async(
                     target_fps,
                     downscale,
-                    pace_capture,
+                    capture::pace::dc_open(pace_capture, &media_paths, session_id),
                     shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
                 )
                 .await;
@@ -6994,7 +6994,7 @@ async fn media_pump_ffmpeg_dc(
     let mut capturer = capture::open_async(
         target_fps,
         downscale,
-        pace_capture,
+        capture::pace::dc_open(pace_capture, &media_paths, session_id),
         shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
     )
     .await;
@@ -7990,7 +7990,7 @@ async fn media_pump_ffmpeg_dc(
                             capturer = capture::open_async(
                                 target_fps,
                                 downscale,
-                                pace_capture,
+                                capture::pace::dc_open(pace_capture, &media_paths, session_id),
                                 shared_media_waiting_hook(
                                     session_id,
                                     control_dc.clone(),
@@ -8724,7 +8724,7 @@ async fn media_pump_ffmpeg_dc(
                 capturer = capture::open_async(
                     target_fps,
                     downscale,
-                    pace_capture,
+                    capture::pace::dc_open(pace_capture, &media_paths, session_id),
                     shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
                 )
                 .await;
