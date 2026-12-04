@@ -499,7 +499,7 @@ The bullets below describe the design *once #888 lands*:
 **Rate limiting.** ⚠️ `handle_overlay_relay_request` has **none** —
 `crates/modules/network/src/overlay.rs` contains zero `RateLimiter` references. Both
 precedents this FR claims equivalence with do enforce one, deliberately after the identity
-gates so refusals are attributable: `crates/modules/fleet/src/agent_exec.rs:383` (30/min)
+gates so refusals are attributable: `crates/modules/fleet/src/agent_exec.rs:386` (30/min)
 and `crates/modules/network/src/routes/agent_ssh.rs:422` (20/min). `CLAUDE.md` recorded why
 when this was written (the text is now `docs/security-baseline.md:581-583`):
 *"The HTTP `tower_governor` is per-IP and never saw the device-originated

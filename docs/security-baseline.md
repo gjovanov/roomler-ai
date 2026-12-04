@@ -352,8 +352,8 @@ admitted ends with it, on every pod.** The spec is
 
 | Gate | The rule | Where |
 |---|---|---|
-| a remote-control request, and a resume (the device's claim, the viewer's rejoin) | the owner is admitted only while a member of the device's org; an owner who is not one is answered as any non-member is | `owner_admitted`, `crates/modules/remote/src/access.rs:95`; the request, `crates/modules/remote/src/controller.rs:924`; the resume, `:1245` |
-| the owner's consent (`email`, `push`, the email of `prompt_then_email`) | the owner is asked only while a member; otherwise the device's on-host prompt asks. Nothing is sent to an owner who is not a member, and their link answers 404 whatever its state and decides nothing | `consent_route`, `crates/modules/remote/src/access.rs:107`; `crates/modules/fleet/src/consent_consumer.rs:127`; `crates/modules/fleet/src/consent.rs:52` |
+| a remote-control request, and a resume (the device's claim, the viewer's rejoin) | the owner is admitted only while a member of the device's org; an owner who is not one is answered as any non-member is | `owner_admitted`, `crates/modules/remote/src/access.rs:67`; the request, `crates/modules/remote/src/controller.rs:924`; the resume, `:1247` |
+| the owner's consent (`email`, `push`, the email of `prompt_then_email`) | the owner is asked only while a member; otherwise the device's on-host prompt asks. Nothing is sent to an owner who is not a member, and their link answers 404 whatever its state and decides nothing | `consent_route`, `crates/modules/remote/src/access.rs:79`; `crates/modules/fleet/src/consent_consumer.rs:127`; `crates/modules/fleet/src/consent.rs:52` |
 | a tunnel grant that names a person (`UserId`) | the originator's owner matches only while a member of the org whose policies decide, read on each forward | `forward_subject`, `crates/modules/network/src/tunnel.rs:1535` |
 | an overlay rule that names a person (`UserId`) | a node matches through its owner only while the owner is a member of the compile's org | `counted`, `crates/modules/network/src/overlay.rs:3734` |
 | a tunnel client, on every path that asks | admitted only while its owner is a member of its org, read at each call | `tunnel_admission::admission`, `crates/modules/network/src/tunnel_admission.rs:91` ([below](#a-tunnel-client-ends-with-its-owners-membership)) |
@@ -363,24 +363,24 @@ admitted ends with it, on every pod.** The spec is
 - **A live remote-control session ends at a change.** A removal from the org, a role
   given or taken, a role's permissions edited, and a device's allow-list or owner
   edited each have the sessions on the org's devices decided again (`AccessHooks`,
-  `crates/modules/remote/src/access.rs:362`), on the pod that holds each one: a pod
+  `crates/modules/remote/src/access.rs:253`), on the pod that holds each one: a pod
   decides the sessions its own hub holds, and asks every other pod that holds one of
   the org's devices to do the same (`PodBus` `rc.access_recheck`). A session the
   decision does not admit ends, both ends told `rc:terminate` `admin_terminated` with
-  the limit `access_ended` (`end_for_access`, `crates/modules/fleet/src/hub/access.rs:66`).
+  the limit `access_ended` (`end_for_access`, `crates/modules/fleet/src/hub/access.rs:71`).
 - **Each pod re-checks its own sessions** every `rc.access_recheck_secs` (60 s) from
-  the database (`spawn_recheck`, `crates/modules/remote/src/access.rs:333`), so a
+  the database (`spawn_recheck`, `crates/modules/remote/src/access.rs:224`), so a
   session ends within that period even when the message about a change never reached
   its pod.
 - ⚠️ **A read that fails decides nothing.** A re-check or a resume whose read fails
   leaves the session as it is until the next decision; a request whose membership or
   role read fails is refused as one whose access could not be checked, never as a person
-  without the right (`member_bits`, `crates/modules/remote/src/controller.rs:1368`); a
+  without the right (`member_bits`, `crates/modules/remote/src/controller.rs:1370`); a
   tunnel client's is answered as a row read that fails. A session
   request is refused when its device's row is gone or cannot be read (`device_read`,
-  `crates/modules/remote/src/controller.rs:1348`). An owner's consent keeps the device's
+  `crates/modules/remote/src/controller.rs:1350`). An owner's consent keeps the device's
   mode when the owner's membership could not be read (`consent_route`,
-  `crates/modules/remote/src/access.rs:107`).
+  `crates/modules/remote/src/access.rs:79`).
 - **The lines.** Every refusal and every end writes one INFO line, `rc access refused`
   or `rc access ended`, with `user`, `agent`, `session` and `cause`
   (`member_removed`, `right_removed` or `recheck`).

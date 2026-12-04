@@ -71,9 +71,9 @@ next decision, and a role taken back or deleted stops counting there.
 | `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1466`) | a tunnel policy's `RoleId` subjects ([tunnels.md](tunnels.md#who-a-forward-is-matched-as-3635)) | every forward, when a live policy names a role | no roles, WARN |
 | `CompileRoles` (`crates/modules/network/src/overlay.rs:2775`) | the overlay ACL's `RoleId` sources: netmap shaping, the DERP allow table, org-relay grants; and whether the node's owner counts for `UserId` sources (FR-163) | every compile: the org's role ids in one query, kept for the nodes it resolves, intersected with each node owner's row; no row, no owner and no roles | shaping: no owner and no roles, WARN; a relay grant: refused; the relay reconcile: no decision for that member |
 | `resolve_session_authz` (`crates/modules/remote/src/controller.rs:1055`) | a device's remote-control allow-list (`access_policy.allowed_role_ids`) | every session request | the request is refused as one whose access could not be checked (`internal`, FR-163), never as a person off the allow-list |
-| `access_decision` (`controller.rs:1274`), which `resume_gate` and the access re-check run (FR-163) | the same allow-list when a session resumes, at each pod's re-check and at a change of rights | every resume, re-check and change | a resume is refused, and the viewer's redial runs the whole gate; a re-check or a change decides nothing |
+| `access_decision` (`controller.rs:1276`), which `resume_gate` and the access re-check run (FR-163) | the same allow-list when a session resumes, at each pod's re-check and at a change of rights | every resume, re-check and change | a resume is refused, and the viewer's redial runs the whole gate; a re-check or a change decides nothing |
 | `authorize` gate 3 (`crates/modules/network/src/routes/agent_ssh.rs:259`) | `ssh_policy.allowed_role_ids` | every SSH request, when the list names a role | no roles, WARN |
-| `authorize` gate 3 (`crates/modules/fleet/src/agent_exec.rs:317`) | `exec_policy.allowed_role_ids` | every exec request, when the list names a role | no roles, WARN |
+| `authorize` gate 3 (`crates/modules/fleet/src/agent_exec.rs:319`) | `exec_policy.allowed_role_ids` | every exec request, when the list names a role | no roles, WARN |
 
 Two readers only show or notify. The members list keeps each row to the org's roles
 with one roles query per listing (`list_members`, `crates/api/src/routes/user.rs:119`),
@@ -102,8 +102,8 @@ a change of roles re-fans the org ([below](#the-overlay-on-a-role-change)).
 Owning a device is no permission bit. It admits the owner to their device only while
 they are a member of the device's org, at every gate that admits a person to a device:
 a remote-control request and a resume (`owner_admitted`,
-`crates/modules/remote/src/access.rs:95`), the owner's consent (`consent_route`,
-`:107`), a tunnel grant or an overlay rule that names the owner (`UserId`), and the
+`crates/modules/remote/src/access.rs:67`), the owner's consent (`consent_route`,
+`:79`), a tunnel grant or an overlay rule that names the owner (`UserId`), and the
 owner's tunnel clients. An owner who is not a member is answered as any non-member
 is: no mask, no role and no ownership. A change of membership or of rights, a
 removal, a role given or taken, a role's permissions edited, or a device's allow-list
@@ -123,7 +123,7 @@ of a grant, never the lookup.
 | add a member with roles, `POST …/member` | `INVITE_MEMBERS` | 404, the same two checks (`TenantDao::add_member`, `tenant.rs:532`) |
 | create an invite, `POST …/invite`, `…/invite/batch` | `INVITE_MEMBERS` | 404, `check_grant_roles` |
 | redeem an invite, `POST /api/invite/{code}/accept` or registering with its code | the invitee | the invite's roles the org still has (`redeemed_role_ids`, `crates/api/src/routes/invite.rs:166`). If none is left, 409 `conflict` and nothing is spent: the inviter sends a new invite. An invite that names no role gives `member` |
-| a device's remote-control, exec or SSH allow-list: `PUT …/agent/{aid}`, `…/exec-policy`, `…/ssh-policy` | `MANAGE_AGENTS` | 400 `bad_request` `Unknown role id: <hex>` (`guards::require_org_roles`, `crates/core/src/guards.rs:71`; called at `crates/modules/fleet/src/agent.rs:2110`, `crates/modules/fleet/src/agent_exec.rs:1002`, `crates/modules/network/src/routes/agent_ssh.rs:1012`) |
+| a device's remote-control, exec or SSH allow-list: `PUT …/agent/{aid}`, `…/exec-policy`, `…/ssh-policy` | `MANAGE_AGENTS` | 400 `bad_request` `Unknown role id: <hex>` (`guards::require_org_roles`, `crates/core/src/guards.rs:71`; called at `crates/modules/fleet/src/agent.rs:2110`, `crates/modules/fleet/src/agent_exec.rs:1021`, `crates/modules/network/src/routes/agent_ssh.rs:1012`) |
 | a tunnel policy's `RoleId` subject, `POST`/`PUT …/tunnel-policy` | `MANAGE_AGENTS` | 400, the same guard (`crates/modules/network/src/routes/tunnel.rs:1161`, `:1245`) |
 | an overlay ACL rule's `RoleId` source, `POST`/`PUT …/overlay-acl` | `MANAGE_AGENTS` | 400, the same guard (`crates/modules/network/src/routes/overlay_policy.rs:203`, `:262`) |
 

@@ -34,22 +34,22 @@ The rule this FR guarantees, and the paths it covers:
 
 - **Sessions.** Owning a device admits its owner only while the owner is a member of the device's org, and an owner
   who is not one is answered as any non-member is. The rule is one pure function, `owner_admitted`
-  (`crates/modules/remote/src/access.rs:95`), over the membership read. It decides a new request
+  (`crates/modules/remote/src/access.rs:67`), over the membership read. It decides a new request
   (`resolve_session_authz`, `crates/modules/remote/src/controller.rs:799`; the owner at `:924`) and a resume
-  (`access_decision`, `:1192`; the owner at `:1245`), which the device's claim and the viewer's rejoin run through
-  `resume_gate` (`:1177`). A refusal that is the person's names its cause on `ResumeGate::Deny` (`:1132`). A
+  (`access_decision`, `:1194`; the owner at `:1247`), which the device's claim and the viewer's rejoin run through
+  `resume_gate` (`:1179`). A refusal that is the person's names its cause on `ResumeGate::Deny` (`:1134`). A
   membership read that fails admits no owner and decides nothing. A request is refused as one whose access could
-  not be checked, as for the device's row below, never as a person without the right (`member_bits`, `:1368`, read
-  at `:967`; the controller's roles likewise, `:1057`). A resume decides nothing (`ResumeGate::Unknown`, `:1136`),
+  not be checked, as for the device's row below, never as a person without the right (`member_bits`, `:1370`, read
+  at `:967`; the controller's roles likewise, `:1057`). A resume decides nothing (`ResumeGate::Unknown`, `:1138`),
   as for any read of the resume gate that fails.
 - **The device's row.** A session request is refused when its device's row is gone or cannot be read, and a read
-  that fails decides nothing (`device_read`, `crates/modules/remote/src/controller.rs:1348`, read at `:833`). A row
+  that fails decides nothing (`device_read`, `crates/modules/remote/src/controller.rs:1350`, read at `:833`). A row
   that is gone, removed or never there, gets the answer a device the hub does not hold gets: `agent_offline`, in
   that error's own words. A read that fails gets `internal` with the sentence "Your access to this device could not
-  be checked just now. Try again in a moment." (`GateRefusal`, `:1291`), and the server's line names what failed.
+  be checked just now. Try again in a moment." (`GateRefusal`, `:1293`), and the server's line names what failed.
 - **Owner consent.** A mode that asks the owner (`email`, `push`, and the email of `prompt_then_email`) asks them only
-  while they are a member of the device's org (`consent_route`, `access.rs:107`, read per request by
-  `consent_mode_for`, `:133`, from `controller.rs:956`). Otherwise the device's on-host prompt asks, as `prompt` does:
+  while they are a member of the device's org (`consent_route`, `access.rs:79`, read per request by
+  `consent_mode_for`, `:105`, from `controller.rs:956`). Otherwise the device's on-host prompt asks, as `prompt` does:
   every device row names an owner, so the prompt is the one other party to ask. Only a read that answers "not a
   member" does so. A read that fails decides nothing: the device's mode stands, with one WARN line, and the consumer
   and the link read the membership again. The consumer that sends the owner's request reads the membership when it
@@ -108,25 +108,26 @@ flowchart LR
 ```
 
 - **The hooks.** The remote module implements `org_member_removed` and `org_roles_changed`
-  (`AccessHooks`, `crates/modules/remote/src/access.rs:362`, the module's hooks at
+  (`AccessHooks`, `crates/modules/remote/src/access.rs:253`, the module's hooks at
   `crates/modules/remote/src/lib.rs:418`). A removal decides the person's sessions on the org's devices at once
-  (`access.rs:397`); a roles change schedules a pass over every session on the org's devices (`access.rs:423`): one
+  (`access.rs:288`); a roles change schedules a pass over every session on the org's devices (`access.rs:321`): one
   pass per org at a time on each pod, 750 ms after the change, so changes that land during the wait join it and
-  those that land during the pass cost exactly one more (`PassQueue`, `crates/modules/remote/src/pass_queue.rs:35`).
+  those that land during the pass cost exactly one more (`PassQueue`, `crates/modules/fleet/src/pass_queue.rs:36`).
   Neither returns an error: what a pod could not end is its re-check's.
-- **Every pod.** Each pod decides the sessions its own hub holds (`recheck_here`, `access.rs:186`), and asks every
-  other pod that holds a socket of one of the org's devices to do the same (`ask_other_pods`, `:258`; the answer,
-  `wire_recheck`, `:288`). A pod asked answers at once and queues its pass the same way, one per org, person and
-  cause, and that pass decides its own sessions alone. The org's devices are read by id alone, with a projection
+- **Every pod.** Each pod decides the sessions its own hub holds (`recheck_here`, `access.rs:149`), and asks every
+  other pod that holds a socket of one of the org's devices to do the same (`ask_other_pods`,
+  `crates/modules/fleet/src/access.rs:158`; the answer, `wire_recheck`, `crates/modules/remote/src/access.rs:190`).
+  A pod asked answers at once and queues its pass the same way, one per org, person and cause, and that pass decides
+  its own sessions alone. The org's devices are read by id alone, with a projection
   (`AgentDao::live_ids_for_tenant`, `crates/services/src/dao/agent.rs:473`). A pod that does not answer is logged
   with `alert = rc_access_unreached`.
 - **The re-check.** Every `rc.access_recheck_secs` (D2: 60 s) each pod decides every session its hub holds again,
-  from the database (`spawn_recheck`, `access.rs:333`), so a session ends even when the message about a change never
+  from the database (`spawn_recheck`, `access.rs:224`), so a session ends even when the message about a change never
   reached its pod. A read that fails decides nothing; the session stands until the next pass.
 - **The end.** The hub lists the sessions a person controls as a member (`access_holders`,
-  `crates/modules/fleet/src/hub/access.rs:46`: every session but an external one, FR-52, in any phase) and ends one
-  only while it names the same person and device (`end_for_access`, `:66`): both ends told `rc:terminate` with
-  `admin_terminated` and the limit `access_ended` (`:30`), which the audit's `session_ended` carries too, and the
+  `crates/modules/fleet/src/hub/access.rs:51`: every session but an external one, FR-52, in any phase) and ends one
+  only while it names the same person and device (`end_for_access`, `:71`): both ends told `rc:terminate` with
+  `admin_terminated` and the limit `access_ended` (`:35`), which the audit's `session_ended` carries too, and the
   end written fenced at the number the hub holds.
 - **The triggers.** `org_roles_changed` fires at every write of who holds which role, at a change of a role's
   permissions (`crates/api/src/routes/role.rs:229`), and at a change of a device's owner or allow-list
@@ -135,7 +136,7 @@ flowchart LR
   (`crates/modules/network/src/membership.rs:110`).
 - **The lines.** Every refusal and every end writes one INFO line, `rc access refused` or `rc access ended`, with
   `user`, `agent`, `session` when there is one, and `cause` = `member_removed` | `right_removed` | `recheck`
-  (`refused`, `crates/modules/remote/src/access.rs:156`; `ended`, `:173`).
+  (`refused`, `crates/modules/remote/src/access.rs:128`; `ended`, `crates/modules/fleet/src/access.rs:103`).
 
 ### Kill switches
 
@@ -172,7 +173,7 @@ variable and no file sets it.
 | `a_tunnel_client_is_admitted_only_while_its_owner_is_a_member` | the forward, the open, the renewal, the roster, the upgrade and the 60 s check refuse the client with the owner's reason; a member's client is served past its check |
 
 A cell that reads a session after a pass waits on the pod's passes, counted by kind as each ends: its re-checks
-and the passes another pod asked for (`AccessPasses`, `crates/modules/remote/src/access.rs:353`, on
+and the passes another pod asked for (`AccessPasses`, `crates/modules/remote/src/access.rs:244`, on
 `RemoteState::access_passes`). It is a test's seam; nothing reads it in production.
 
 ### P2: what ends on the devices (design; D4-D10 open)
@@ -200,7 +201,7 @@ flowchart LR
 
 | What | Where the server finds it | How it ends | On the device |
 |---|---|---|---|
-| An exec call in flight | its waiter, on the pod that holds the device's socket (`ExecWaiter`, `crates/modules/fleet/src/hub.rs:4017`), which gains the org and the person | the waiter is answered at once with `no_permission` or `caller_not_allowed`, existing reasons, so every pod reads the audit row; `rc:rpc.cancel` (`hub.rs:3496`) ends the process; a command routed to the SYSTEM service has its pending row withdrawn | `rc:rpc.cancel` (`agents/roomlerd/src/signaling.rs:7337`) ends the request at any point before its result: a question that waits on the person at the device is withdrawn, and nothing runs after it |
+| An exec call in flight | its waiter, on the pod that holds the device's socket (`ExecWaiter`, `crates/modules/fleet/src/hub.rs:4025`), which gains the org and the person | the waiter is answered at once with `no_permission` or `caller_not_allowed`, existing reasons, so every pod reads the audit row; `rc:rpc.cancel` (`hub.rs:3504`) ends the process; a command routed to the SYSTEM service has its pending row withdrawn | `rc:rpc.cancel` (`agents/roomlerd/src/signaling.rs:7357`) ends the request at any point before its result: a question that waits on the person at the device is withdrawn, and nothing runs after it |
 | An SSH session | the granted `ssh_audit` rows (`crates/modules/network/src/routes/agent_ssh.rs:354`) whose session can be live, read through the `{tenant_id, user_id, at}` and `{agent_id, at}` indexes (`crates/modules/network/src/lib.rs:938-939`) | `rc:ssh.revoke {grant_ids}` to the device, once per connection (D8); a grant that waits for the SYSTEM service has its `ssh_pending` row withdrawn | each session a named grant authenticated ends, and a named grant not yet redeemed is dropped and refused if it arrives again (#3558's rule for a copy); a worker passes the revoke to its SYSTEM service (FR-105) |
 | An open forward | a flow table on each pod: a flow is recorded when the gate allows it (`crates/modules/network/src/tunnel.rs:1756-1760`) and dropped at its close, its reject or its session's end | `rc:tunnel.tcp.end` or `rc:tunnel.udp.end {session_id, flow_id}` to the exit, and to a device that opened the flow | a cancel per flow beside the session's (`FlowCanceller`, `crates/tunnel-core/src/forward.rs:530`), on every transport; the exit's close carries `server_terminated` |
 
@@ -209,7 +210,7 @@ flowchart LR
   `PassQueue`, which moves to fleet with `Cause` and the lookup of the other pods (re-exported where P1 has them).
   Every `rc.access_recheck_secs` each pod runs both passes from the database.
 - **The triggers.** P1's, and an edit of a device's exec or SSH allow-list (`set_policy`,
-  `crates/modules/fleet/src/agent_exec.rs:948`; `crates/modules/network/src/routes/agent_ssh.rs:935`), which fires
+  `crates/modules/fleet/src/agent_exec.rs:967`; `crates/modules/network/src/routes/agent_ssh.rs:935`), which fires
   `org_roles_changed` when its allowed users or roles change.
 - **The wire.** New `ServerMsg` tags `rc:ssh.revoke`, `rc:tunnel.tcp.end` and `rc:tunnel.udp.end` (and
   `rc:tunnel.flows`, D6), each sent only to a connection whose `AgentCaps.rpc` holds its verb, `ssh-revoke` or

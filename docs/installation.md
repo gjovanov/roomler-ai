@@ -3006,8 +3006,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:8809`](../agents/roomlerd/src/signaling.rs#L8809)), built
-into the caps by one function ([`:8875`](../agents/roomlerd/src/signaling.rs#L8875)).
+`rc_*` floor ([`signaling.rs:8834`](../agents/roomlerd/src/signaling.rs#L8834)), built
+into the caps by one function ([`:8900`](../agents/roomlerd/src/signaling.rs#L8900)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
@@ -4002,7 +4002,7 @@ flowchart TD
   where the service reads none, since a value the service reads is the one
   handed on. A Fleet RPC command for as long as
   it runs, 5 min at most, counted by the exec engine for each run
-  (`agents/roomlerd/src/exec.rs:2350`); a command an SSH session runs
+  (`agents/roomlerd/src/exec.rs:2400`); a command an SSH session runs
   belongs to that connection and is not counted twice. On a Windows device
   anchored for SYSTEM exec (FR-94), a command the `Roomler` service runs for
   the worker, from its claim until its result is posted, which the worker asks
@@ -4383,9 +4383,9 @@ what `Busy` reads at that look:
 | one look, the download, the gate again, the install | `look_at_push`, `:3953`; `push_ends`, `:4093`; `keep_waiting`, `:4117` |
 | the periodic gate and its cap | `periodic_gate_with`, `:4207`; `decide_defer`, `:187` |
 | D6's backstop | `WedgeClock::due`, `:4673`; the quiet control path, `moved_within`, `:6296` |
-| the report | `report`, `:4702`; `update_wait_word`, `:4709`; on the caps, `agents/roomlerd/src/signaling.rs:9012` |
+| the report | `report`, `:4702`; `update_wait_word`, `:4709`; on the caps, `agents/roomlerd/src/signaling.rs:9037` |
 | the record behind `done` | `record_push`, `agents/roomlerd/src/updater.rs:4809`; `done_word`, `:4865` |
-| the verb | `update_wait_verb`, `:4901`; `advertises_update_wait`, `:4924`; on the caps, `agents/roomlerd/src/signaling.rs:8998` |
+| the verb | `update_wait_verb`, `:4901`; `advertises_update_wait`, `:4924`; on the caps, `agents/roomlerd/src/signaling.rs:9023` |
 | the switch | `UPDATE_DEADLINE`, `crates/tunnel-core/src/env.rs:305`; handed on with `LIVE_WORK_SWITCHES`, `:333` |
 
 - **The push.** A frame with no number reads as 900 s (Decision 12:
@@ -5004,7 +5004,7 @@ What a console stream is, by the way a binary runs:
 | Windows: the per-user daemon | `NUL` ([above](#what-the-per-user-scheduled-task-runs-3292)) | not read |
 | Windows: the SystemContext worker | a console with no window | no console layer at all ([#3438](#what-the-system-workers-console-carries-3438)), unchanged |
 | Windows: the service host; the companion and the wizard started from Explorer or at sign-in | no console | nothing is written |
-| a command run by Fleet RPC (`roomler exec`) | a pipe (`agents/roomlerd/src/exec.rs:2397`) | plain |
+| a command run by Fleet RPC (`roomler exec`) | a pipe (`agents/roomlerd/src/exec.rs:2447`) | plain |
 | the DERP relay at a PoP (`docker compose`, no `tty:`) or in a pod | a pipe | plain |
 | any of these with `NO_COLOR` set to a value | | plain |
 
