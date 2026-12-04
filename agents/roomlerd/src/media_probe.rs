@@ -494,7 +494,7 @@ impl Link for PeerLink {
 
     async fn pair(&self) -> Option<RTCIceCandidatePair> {
         // D31, R13: one of the two pair reads, the connection upgraded for
-        // it alone, as `on_pair_check` reads the pair (`media_inflight`).
+        // it alone, as `on_pair_check` reads the pair (`media_delivery`).
         let dtls = self.pc.upgrade()?.sctp().transport();
         dtls.ice_transport().get_selected_candidate_pair().await
     }
@@ -1108,6 +1108,16 @@ impl ProbeState {
         inner.first_write = Some(first);
         inner.span_end = end.map(|at| (at, SpanEnd::Drained));
         inner.facts.reset = reset;
+    }
+
+    /// A task's end as a cell outside this module sets one (FR-148 P3-1):
+    /// the outcome, the machine's reading and the trials at the stop.
+    #[cfg(test)]
+    pub(crate) fn set_end(&self, end: End, reading: Option<Reading>, trials: Option<Trials>) {
+        let mut inner = self.lock();
+        inner.outcome = Some(end);
+        inner.reading = reading;
+        inner.facts.trials = trials;
     }
 }
 

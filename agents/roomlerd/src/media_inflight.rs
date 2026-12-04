@@ -1896,16 +1896,10 @@ impl Shadow {
         pass.sheds(over)
     }
 
-    /// The pumps' 5 s re-read of the selected candidate pair: a new pair
-    /// starts the least over. Takes no handler slot.
-    pub async fn on_pair_check(&mut self, pc: &RTCPeerConnection) {
-        let sctp = pc.sctp();
-        let dtls = sctp.transport();
-        let ice = dtls.ice_transport();
-        let pair = ice.get_selected_candidate_pair().await;
-        self.on_pair(pair);
-    }
-
+    /// The selected candidate pair, as the delivery sampler reads it at the
+    /// pumps' 5 s re-check (`DeliverySampler::on_pair_check`, FR-148 P3-1:
+    /// one read feeds this and the sampler's own watch): a new pair starts
+    /// the least over.
     pub fn on_pair(&mut self, pair: Option<RTCIceCandidatePair>) {
         if self.pair.changed(pair) {
             self.budget.reset_least();

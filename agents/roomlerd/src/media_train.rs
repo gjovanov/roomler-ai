@@ -3679,3 +3679,9 @@ mod machine {
         t
     }
 }
+
+/// FR-148 P3-2 (D94) — the machine run beside a running stream: [`Train`]'s
+/// own helpers, driven through a step of the mode's own, with the end that
+/// lowers the window and turns the pacer off. Nothing calls it yet: P3-3's
+/// scheduler starts it.
+pub mod beside;
