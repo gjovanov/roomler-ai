@@ -521,14 +521,32 @@ async fn a_removal_through_another_pod_ends_the_call_where_it_is_held() {
 /// control: a role edit through the same pod asks it for remote's pass. The
 /// role the control edits is given once pod 2 sees the device, and the count
 /// is read once the pass that role asks pod 1 for has ended.
+///
+/// The pods differ on purpose. Pod 1, which holds the device, has the switch
+/// on, so it runs and counts every fleet pass another pod asks it for. Pod 2,
+/// which takes every change in this cell, has it off. Pod 1's count of fleet
+/// passes asked then stays 0, from the cell's start to its end, only while
+/// pod 2's own switch keeps each of those changes from asking for one.
 #[tokio::test]
 async fn with_the_switch_off_an_allow_list_edit_starts_no_pass() {
     let _turn = TURN.lock().await;
-    let (app1, app2) = TestApp::spawn_pair(|s| s.rc.device_access_ends = false).await;
+    let (app1, app2) = TestApp::spawn_pair(|s| {
+        s.rc.device_access_ends = s
+            .app
+            .pod_id
+            .as_deref()
+            .is_some_and(|pod| pod.starts_with("testpod1-"));
+    })
+    .await;
     if !wait_bus(&app1, &app2).await {
         eprintln!("skipping: no Redis available");
         return;
     }
+    assert!(
+        app1.state.settings.rc.device_access_ends && !app2.state.settings.rc.device_access_ends,
+        "pod 1 has the switch on and pod 2 has it off"
+    );
+    let fleet_asked = || exec_passes(&app1).0;
     let seeded = app1.seed_tenant("fr163p2off").await;
     let device = Device::enrol(&app1, &seeded, "fr163p2-off").await;
     seen_from(&app2, ObjectId::parse_str(device.id()).unwrap()).await;
@@ -549,6 +567,11 @@ async fn with_the_switch_off_an_allow_list_edit_starts_no_pass() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let before = held_for(&remote_asked, Duration::from_secs(3)).await;
+    assert_eq!(
+        fleet_asked(),
+        0,
+        "the role given through pod 2 asked for fleet's pass"
+    );
 
     set_device_policy(
         &app2,
@@ -563,7 +586,7 @@ async fn with_the_switch_off_an_allow_list_edit_starts_no_pass() {
     .await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(remote_asked(), before, "the edit asked for remote's pass");
-    assert_eq!(exec_passes(&app1).0, 0, "the edit asked for fleet's pass");
+    assert_eq!(fleet_asked(), 0, "the edit asked for fleet's pass");
 
     set_mask(&app2, &seeded, &role, permissions::VIEW_EXEC_AUDIT).await;
     let deadline = Instant::now() + ENDS_WITHIN;
@@ -574,5 +597,10 @@ async fn with_the_switch_off_an_allow_list_edit_starts_no_pass() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert_eq!(
+        held_for(&fleet_asked, Duration::from_secs(3)).await,
+        0,
+        "the control asked for fleet's pass"
+    );
     device.stop().await;
 }
