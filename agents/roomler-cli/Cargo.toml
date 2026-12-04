@@ -28,6 +28,14 @@ roomler-ai-tunnel-core = { path = "../../crates/tunnel-core" }
 # default-features = false drops the `server` half (Mongo audit DAO + Hub) —
 # agent-side code only needs the wire/model/permission surface (P3e Phase 3).
 roomler-ai-remote-control = { path = "../../crates/remote_control", default-features = false }
+# The daemon's shared crate, for two things. On every OS it reads the facts a
+# tunnel client's own id is bound to (FR-159, `machine`): the host name and
+# the machine id on Linux, the root half's hardware facts on macOS, the
+# computer name and the `MachineGuid` on Windows. On Linux it also names a
+# command's own folders (#3866, `appdirs::own_folders`): root's are its own
+# beneath `/root`, whatever `HOME` it was given. Default features only; never
+# `overlay-l3`/`overlay-netstack`.
+roomler-node-core = { path = "../../crates/agent-core" }
 
 # Async + networking
 tokio = { workspace = true }
@@ -108,12 +116,6 @@ libc = "0.2"
 flate2 = "1"
 tar = "0.4"
 tempfile = { workspace = true }
-
-# #3866 — on Linux a command's own folders come from the daemon's shared crate
-# (`appdirs::own_folders`): root's are its own beneath `/root`, whatever `HOME`
-# it was given. Default features only; never `overlay-l3`/`overlay-netstack`.
-[target.'cfg(target_os = "linux")'.dependencies]
-roomler-node-core = { path = "../../crates/agent-core" }
 
 # build.rs embeds a Windows VERSIONINFO resource into roomler.exe. See
 # agents/roomlerd/Cargo.toml for why this is embed-resource rather than
