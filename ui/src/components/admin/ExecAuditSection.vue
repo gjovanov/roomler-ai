@@ -101,9 +101,9 @@
                   {{ ranAsLabel(e) }}
                 </v-chip>
               </td>
-              <!-- The identity it ran as, spelled out: on a desktop that is
-                   the chip's title, which a finger never reaches. -->
-              <td v-if="xs && ranAsLabel(e)" data-label="Ran as" class="stack-detail">
+              <!-- The identity it ran as, or an ended call was sent to, spelled
+                   out: on a desktop that is the chip's title, which a finger never reaches. -->
+              <td v-if="xs && ranAsLabel(e)" :data-label="e.denied ? 'Sent as' : 'Ran as'" class="stack-detail">
                 {{ ranAsTitle(e) }}
               </td>
             </tr>
@@ -177,9 +177,9 @@ function ranAsLabel(e: ExecAuditEntry): string | null {
 }
 
 function ranAsTitle(e: ExecAuditEntry): string {
-  return e.ran_as === 'system'
-    ? "Ran as SYSTEM through the device's service"
-    : "Ran through the device's service as the signed-in user"
+  const how = e.denied && e.ran_as ? 'Sent to run' : 'Ran' // FR-163: an ended call may not have run
+  if (e.ran_as === 'system') return `${how} as SYSTEM through the device's service`
+  return `${how} through the device's service as the signed-in user`
 }
 
 const deviceNames = computed(() => {

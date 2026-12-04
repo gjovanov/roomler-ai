@@ -237,6 +237,28 @@ describe('the exec audit on a phone (FR-116 P3d)', () => {
     expect(summaries[1]).not.toContain('access ended')
   })
 
+  it('says an ended call was sent to run as its identity, never that it ran as it (FR-163)', async () => {
+    const ended = {
+      ...execEntry(0, 'long-job'),
+      exit_code: null,
+      denied: 'no_permission',
+      ran_as: 'system',
+      duration_ms: 120_000,
+    } as ExecAuditEntry
+    serve([], [ended])
+    const desk = execAt(1300)
+    await flushPromises()
+    const chips = desk.get('td[data-label="Result"]').findAll('.v-chip')
+    expect(chips.map((c) => c.text())).toEqual(['access ended (no permission)', 'SYSTEM'])
+    expect(chips[1].attributes('title')).toBe("Sent to run as SYSTEM through the device's service")
+    expect(desk.get('tbody tr').html()).not.toContain('Ran as')
+    serve([], [ended])
+    const phone = execAt(360)
+    await flushPromises()
+    expect(phone.get('td[data-label="Sent as"]').text()).toBe("Sent to run as SYSTEM through the device's service")
+    expect(phone.get('tbody tr').html()).not.toContain('Ran as')
+  })
+
   it('offers no toggle on a wider screen, where the whole command is in its title', async () => {
     serve([], [execEntry(0, long)])
     const w = execAt(1300)
