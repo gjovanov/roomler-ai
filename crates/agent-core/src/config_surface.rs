@@ -550,7 +550,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Standard,
         live: false,
         kind: "string",
-        description: "Hours between self-update checks (1-8760). Empty = built-in default (24 h).",
+        description: "Hours between self-update checks (1-8760). Empty = built-in default (4 h).",
     },
     KeyMeta {
         key: "localapi_pipe_pool",

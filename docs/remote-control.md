@@ -9061,7 +9061,7 @@ after a 2 s idle timeout dials a new one. CI runs it on Linux
 config field + `ROOMLER_AGENT_UPDATE_INTERVAL_H` env var override.
 Pure resolver `resolve_check_interval_with(env_value, cfg_value)`
 extracted so tests don't race on process env. Defaults to the
-existing 24 h built-in.
+existing 24 h built-in (4 h since A5, 2026-08-02: `updater::CHECK_INTERVAL`).
 
 **Post-install watcher** (`agents/roomlerd/src/post_install.rs`):
 new hidden CLI subcommand `roomler-agent post-install-watch

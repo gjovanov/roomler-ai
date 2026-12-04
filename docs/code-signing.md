@@ -285,8 +285,8 @@ gh workflow run release-agent.yml -f version=<v> -f publish_release=false -f sig
 > (warn with the same message it would fail with) so the rehearsal can see it.
 
 Do **not** rehearse with throwaway `agent-v*` tags: a tag push publishes a
-non-prerelease Release that the field fleet's 6-hourly `/releases/latest`
-poll picks up immediately. `installer-smoke.yml` additionally runs the
+non-prerelease Release that the field fleet's next update check picks up (the
+roomler.ai feed, every 4 h by default). `installer-smoke.yml` additionally runs the
 payload-signing step in `local` mode on every master push once the
 `WIN_TEST_PFX_*` secrets exist — free permanent regression coverage.
 
