@@ -551,10 +551,10 @@ async fn a_pod_that_drops_the_message_ends_the_session_at_its_recheck() {
     // The first re-check of a pod at the default period is 60 s after its
     // start, so the reading counts only before then.
     if started.elapsed() < Duration::from_secs(55) {
-        assert!(
-            held1.state.fleet().rc_hub.session_snapshot(held).is_some(),
-            "at the default period the session is live 3 s on: the message was dropped"
-        );
+        let live = held1.state.fleet().rc_hub.session_snapshot(held).is_some();
+        let r = row(&held1, held).await;
+        let what = "at the default period the session is live 3 s on: the message was dropped";
+        assert!(live, "{what}: {r}");
     }
 
     let (mut agent, mut ctl, sid) = removed_through_pod_2(&app1, &app2, "fr163drop2").await;
