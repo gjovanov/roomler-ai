@@ -7904,12 +7904,12 @@ to-activate, so the browser never sees a bait-and-switch.
   pointer on a thread of its own, `roomlerd-system-cursor`, one per
   cursor channel, beside its input and capture threads; the role is read
   once a session (`PointerSource::for_session`, `follows`,
-  `agents/roomlerd/src/system_context/cursor_follow.rs:332`, `:168`). Each
+  `agents/roomlerd/src/system_context/cursor_follow.rs:300`, `:136`). Each
   tick the task asks that thread for one poll
   (`agents/roomlerd/src/peer.rs:11864-11868`); the thread rebinds to the
   input desktop (`try_change_desktop`), reads the pointer there and
   answers (`serve`,
-  `agents/roomlerd/src/system_context/cursor_follow.rs:282`). The task
+  `agents/roomlerd/src/system_context/cursor_follow.rs:250`). The task
   keeps the cadence, the gate, the scale, the sends and `polls`, one per
   tick that reaches the poll. So the lock screen's pointer and a UAC
   prompt's reach the viewer. A rebind that fails reads as no pointer
@@ -7917,12 +7917,9 @@ to-activate, so the browser never sees a bait-and-switch.
   per 5 s), and the next poll rebinds again. The thread ends with its
   poller, whatever ends it, and is joined before the end line is written
   (`DesktopFollower::end`,
-  `agents/roomlerd/src/system_context/cursor_follow.rs:250`). As it ends,
-  it goes back to the desktop it started on and closes the input
-  desktop's handle (`HomeDesktop`,
-  `agents/roomlerd/src/system_context/desktop_rebind.rs:239`), which it
-  would otherwise keep open until the worker exits, one a session in a
-  worker that serves sessions for days. Every other
+  `agents/roomlerd/src/system_context/cursor_follow.rs:218`). As it ends,
+  it closes the input desktop's handle, as every desktop thread of such a
+  worker does (the rule below). Every other
   poller, a user-context worker's and every Linux or macOS agent's,
   reads in its task as before: a user-context worker cannot open the
   secure desktop, so there it still sends its one `cursor:hide`. The end
@@ -7932,6 +7929,43 @@ to-activate, so the browser never sees a bait-and-switch.
   UAC prompt, then each move between `Winlogon` and `Default`) and
   `rebind_failed`; a poller that does not follow writes `false`, `0` and
   `0`.
+  **Every desktop thread of a SYSTEM-context worker starts one way, and
+  closes its desktop handle as it ends (#4849, #4858):** the worker starts
+  on the SCM's noninteractive window station, so a thread that works on
+  the input desktop puts the process on `WinSta0` and binds itself to the
+  input desktop (`try_change_desktop`). Nothing else closes the handle it
+  bound, so a thread that ended while the worker lived on kept it open
+  until the worker exited, and each capture open and each layout change
+  also opened, and kept, one more `WinSta0` handle. Four threads do this,
+  and each starts with `DesktopThread::start`
+  (`agents/roomlerd/src/system_context/desktop_rebind.rs:349`):
+
+  | Thread | One per | Starts in |
+  |---|---|---|
+  | `roomlerd-system-capture` | capture open | `worker_main`, `agents/roomlerd/src/system_context/capture_pump.rs:441` |
+  | `roomlerd-layout-set` | `rc:layout.set` | `spawn_set_layout`, `agents/roomlerd/src/input/layout.rs:366` |
+  | `roomlerd-system-input` | process | `SystemContextInjector::new`, `agents/roomlerd/src/input/system_context_backend.rs:117` |
+  | `roomlerd-system-cursor` | cursor channel | `InputDesktop::on_this_thread`, `agents/roomlerd/src/system_context/cursor_follow.rs:113` |
+
+  `DesktopThread::start` puts the process on `WinSta0` once a process,
+  whichever thread comes first; a failure is tried again by the next
+  caller (`attach_to_winsta0`,
+  `agents/roomlerd/src/system_context/desktop_rebind.rs:128`). It then
+  connects the thread to a desktop (`IsGUIThread`, `:392`) and takes that
+  desktop as the thread's home (`HomeDesktop`, `:241`). The thread
+  rebinds as before and holds what `start` returned to its end. It
+  declares it first, so it drops last, after the capture backend, the
+  `Enigo` or the tracker that works on that desktop. As it drops, the
+  thread goes back home and closes the handle of the desktop it was bound
+  to (`agents/roomlerd/src/system_context/desktop_rebind.rs:266-302`).
+  The cursor thread's ports hold it as their last field, since fields drop
+  in order (`agents/roomlerd/src/system_context/cursor_follow.rs:100`). A
+  step that fails logs one WARN naming the thread, and the thread carries
+  on as before. The
+  `gpu-cross` proof's child binds on its own: a one-thread process that
+  exits after its one run. The cells count each thread kind's handles in
+  a process of their own (`handle_cell::alone`), since beside the other
+  tests a leak of one handle a run once read as none.
 - **Clipboard DC** (0.1.32): thread-pinned `arboard::Clipboard` worker;
   JSON protocol `clipboard:read` / `clipboard:write` /
   `clipboard:content` / `clipboard:error` with `req_id` round-trip
