@@ -490,12 +490,18 @@ pub(crate) async fn await_service_result(
                         // The service runs it, so the row's result is the
                         // answer: the waiter the worker's answer took is
                         // parked again, for the row's result or an end.
-                        Settled::Running => state.rc_hub.park_service_exec_again(
-                            &mut started,
-                            agent_id,
-                            tenant_id,
-                            user_id,
-                        ),
+                        Settled::Running => {
+                            state.rc_hub.park_service_exec_again(
+                                &mut started,
+                                agent_id,
+                                tenant_id,
+                                user_id,
+                            );
+                            state
+                                .exec_access_passes
+                                .parked_again
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                     }
                 }
                 Ok(ExecAnswer::Ended(reason)) => return Err(HubError::AccessEnded(reason)),

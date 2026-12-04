@@ -1414,11 +1414,33 @@ async fn a_commands_result_reaches_its_caller_from_its_targets_service_route() {
     assert!(out["stdout"].as_str().unwrap().contains("HOST-C"), "{out}");
 }
 
+/// How many callers `app` has parked again on a command its device's SYSTEM
+/// service claimed (`ExecAccessPasses::parked_again`).
+fn parked_again(app: &TestApp) -> u64 {
+    app.state
+        .fleet()
+        .exec_access_passes
+        .parked_again
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Waits, within 10 s, until `app` has parked callers again `n` times in all.
+async fn parked_again_reaches(app: &TestApp, n: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while parked_again(app) < n {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "within 10 s, the caller is parked again on the row the service claimed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// FR-163 P2 — a command the device's SYSTEM service claimed, whose worker
 /// answered first (the doorbell went unanswered), ends with its caller's
-/// access. The member is removed while their call waits on the row: they are
-/// answered within FR-163's bound that access to the device ended, and the
-/// device is told to cancel the command.
+/// access. The member is removed once their call is parked again on the row:
+/// they are answered within FR-163's bound that access to the device ended,
+/// and the device is told to cancel the command.
 #[tokio::test]
 async fn a_claimed_command_whose_worker_gave_up_still_ends_with_its_callers_access() {
     use crate::access_ends_with_membership_tests::{hold_role, remove, role_with};
@@ -1449,13 +1471,14 @@ async fn a_claimed_command_whose_worker_gave_up_still_ends_with_its_callers_acce
     let frame = read_until(&mut ws, "rc:rpc.exec").await.expect("frame");
     let request_id = frame["request_id"].as_str().unwrap().to_string();
     assert_eq!(claim(&app, &service, &request_id).await.status(), 200);
+    let parked = parked_again(&app);
     worker_answers(
         &mut ws,
         &request_id,
         "the service did not answer the doorbell",
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    parked_again_reaches(&app, parked + 1).await;
     assert!(
         !exec.is_finished(),
         "the service runs it: the caller waits on the row"

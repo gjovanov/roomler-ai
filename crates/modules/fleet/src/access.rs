@@ -495,8 +495,10 @@ pub(crate) fn spawn_exec_recheck(state: &FleetState) {
 }
 
 /// FR-163 — the exec passes this pod has finished, by kind, each counted as
-/// it ends. The integration tests' counting seam: a cell asserts after a
-/// whole pass rather than after a fixed wait. Nothing reads it in production.
+/// it ends, and the callers it parked again on a command its device's SYSTEM
+/// service claimed, each counted once parked. The integration tests' counting
+/// seam: a cell asserts after a whole pass, or once a caller is parked again,
+/// rather than after a fixed wait. Nothing reads it in production.
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct ExecAccessPasses {
@@ -504,6 +506,9 @@ pub struct ExecAccessPasses {
     pub recheck: AtomicU64,
     /// The passes another pod's message asked for ([`wire_exec_recheck`]).
     pub asked: AtomicU64,
+    /// The callers parked again on a row the service claimed
+    /// ([`crate::exec_service::await_service_result`]).
+    pub parked_again: AtomicU64,
 }
 
 #[cfg(test)]
