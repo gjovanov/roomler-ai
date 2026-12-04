@@ -683,12 +683,17 @@ pub struct DeliverySampler {
     /// FR-148 P0 (4b-7) — the open-time train's switch as this pump read it
     /// ([`Self::path_probe`] answers it beside the path model's).
     path_probe: crate::media_probe::Mode,
+    /// FR-148 P0 (4b-8) — the in-flight budget's switch as this pump read it,
+    /// for the train's line ([`Self::budget_switch`]): `budget` is `None`
+    /// when the switch is off, and when this sampler is.
+    budget_switch: crate::media_inflight::Mode,
     /// FR-148 P0 (4b-6) — the open-time train's state, from its start
     /// ([`Self::hold_probe`]): while its span is open this sampler starts no
     /// sample and takes nothing (C1), the governor's fence keeps the span
     /// out of the shadow model and the path memory (C5), and the budget's
-    /// verdicts are counted apart (C6). `None`, as every session has until
-    /// 4b-8, is master's behaviour, byte for byte.
+    /// verdicts are counted apart (C6). `None`, as every session has that
+    /// runs no train, under `off` every session, is master's behaviour, byte
+    /// for byte.
     probe: Option<std::sync::Arc<ProbeState>>,
 }
 
@@ -701,7 +706,9 @@ impl DeliverySampler {
         let mode = mode();
         let mut sampler = Self::new(mode.samples());
         sampler.mode = mode;
-        sampler.budget = Shadow::for_pump(crate::media_inflight::mode(), sampler.on).map(Box::new);
+        let budget = crate::media_inflight::mode();
+        sampler.budget = Shadow::for_pump(budget, sampler.on).map(Box::new);
+        sampler.budget_switch = budget;
         sampler.deadline = std::sync::Arc::new(crate::media_deadline::Counters::new(
             crate::media_deadline::mode(),
         ));
@@ -720,6 +727,21 @@ impl DeliverySampler {
     /// `shadow` never turns it on (`media_probe::Mode::beside`).
     pub fn path_probe(&self) -> crate::media_probe::Mode {
         self.path_probe.beside(self.mode)
+    }
+
+    /// FR-148 P0 (4b-8) — the open-time train's switch as this pump read it,
+    /// before the path model's force: the leader's `media_probe::start`
+    /// returns at once where it reads `off`, and writes `path_model_off`
+    /// where it reads `open` and [`Self::path_probe`] answers `off`.
+    pub fn path_probe_as_read(&self) -> crate::media_probe::Mode {
+        self.path_probe
+    }
+
+    /// FR-148 P0 (4b-8) — the in-flight budget's switch as this pump read it,
+    /// whatever the path model's: the train's line carries it (C6), and the
+    /// leader skips the train where it is `on` on a relay (ruling Q6).
+    pub fn budget_switch(&self) -> crate::media_inflight::Mode {
+        self.budget_switch
     }
 
     pub fn new(on: bool) -> Self {
@@ -746,15 +768,16 @@ impl DeliverySampler {
                 crate::media_deadline::Mode::Off,
             )),
             path_probe: crate::media_probe::Mode::Off,
+            budget_switch: crate::media_inflight::Mode::Off,
             probe: None,
         }
     }
 
     /// FR-148 P0 (4b-6) — the open-time train's state, handed over when the
-    /// train starts beside this pump (4b-8): from here on the sampler reads
-    /// its span before each sample (C1), hands it to the governor's fence at
-    /// each pass (C5), and tells the budget at each step whether it is open
-    /// (C6), whose line then carries `train_held`.
+    /// train starts beside this pump (4b-8, `media_probe::start`): from here
+    /// on the sampler reads its span before each sample (C1), hands it to the
+    /// governor's fence at each pass (C5), and tells the budget at each step
+    /// whether it is open (C6), whose line then carries `train_held`.
     pub fn hold_probe(&mut self, probe: std::sync::Arc<ProbeState>) {
         if let Some(b) = self.budget.as_mut() {
             b.note_train(false);
@@ -831,6 +854,7 @@ impl DeliverySampler {
     #[cfg(test)]
     pub(crate) fn with_budget(mut self) -> Self {
         self.budget = Shadow::for_pump(crate::media_inflight::Mode::Shadow, self.on).map(Box::new);
+        self.budget_switch = crate::media_inflight::Mode::Shadow;
         self
     }
 
@@ -839,7 +863,30 @@ impl DeliverySampler {
     #[cfg(test)]
     pub(crate) fn with_budget_on(mut self) -> Self {
         self.budget = Shadow::for_pump(crate::media_inflight::Mode::On, self.on).map(Box::new);
+        self.budget_switch = crate::media_inflight::Mode::On;
         self
+    }
+
+    /// FR-148 P0 (4b-8) — a sampler whose pump read `ROOMLERD_PATH_PROBE` as
+    /// `mode`.
+    #[cfg(test)]
+    pub(crate) fn with_path_probe(mut self, mode: crate::media_probe::Mode) -> Self {
+        self.path_probe = mode;
+        self
+    }
+
+    /// FR-148 P0 (4b-8) — a sampler whose pump read
+    /// `ROOMLERD_VIDEO_DEADLINE` as `mode`.
+    #[cfg(test)]
+    pub(crate) fn with_deadline(mut self, mode: crate::media_deadline::Mode) -> Self {
+        self.deadline = std::sync::Arc::new(crate::media_deadline::Counters::new(mode));
+        self
+    }
+
+    /// FR-148 P0 (4b-8) — the train's state this sampler holds, if any.
+    #[cfg(test)]
+    pub(crate) fn held_probe(&self) -> Option<&std::sync::Arc<ProbeState>> {
+        self.probe.as_ref()
     }
 
     /// The pump's one call, at its heartbeat: read the association's clock and
@@ -1109,7 +1156,16 @@ impl DeliverySampler {
     /// that takes it) and writes [`OPEN_LINE`]; every later call returns at
     /// once. Never waits: a transport whose slot is held reads as no gauges.
     /// Off, it reads and writes nothing.
+    ///
+    /// FR-148 P0 (4b-8) — it is the train's seam too: where this sampler holds
+    /// a train's state ([`Self::hold_probe`]), the hand-off comes first
+    /// ([`ProbeState::handoff`]), before the message reaches the send task.
+    /// It takes no lock of the association's and never waits, and every call
+    /// after the first reads one flag. With no state, nothing more.
     pub fn on_media_write(&mut self, pc: &RTCPeerConnection, session_id: ObjectId, pump: Pump) {
+        if let Some(probe) = self.probe.as_deref() {
+            probe.handoff();
+        }
         self.on_first_write(session_id, pump, || pc.sctp().gauges());
     }
 
