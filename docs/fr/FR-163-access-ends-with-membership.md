@@ -176,7 +176,7 @@ A cell that reads a session after a pass waits on the pod's passes, counted by k
 and the passes another pod asked for (`AccessPasses`, `crates/modules/remote/src/access.rs:244`, on
 `RemoteState::access_passes`). It is a test's seam; nothing reads it in production.
 
-### P2: what ends on the devices (design; D4-D10 open)
+### P2: what ends on the devices (design; D4-D10 decided)
 
 At P1's changes and at each pod's re-check, P2 ends the person's exec calls in flight, their SSH sessions on the
 org's devices, and the open forwards that no tunnel policy covers any longer. The decision is the person's (D7): a
@@ -220,8 +220,9 @@ flowchart LR
   commit of its own.
 - **The lines.** Every end writes one INFO line in P1's form, `rc access ended` with `user`, `agent` and `cause`,
   naming what ended: `exec_request`, `ssh_grant`, or `flow` with `proto` and `dst`.
-- **The switch (D4).** Proposed: `rc.device_access_ends`, default `true`, beside `rc.access_ends`; off, nothing in
-  this section ends. On a device, `ROOMLERD_ACCESS_ENDS=0` withdraws both verbs.
+- **The switch (D4).** `rc.device_access_ends`, default `true`, beside `rc.access_ends`; off, nothing in this
+  section ends. On a device, `ROOMLERD_ACCESS_ENDS=0` withdraws both verbs at each announcement. A cancel that
+  withdraws a command still waiting on the device's person has no switch.
 
 #### P2 tests (planned)
 
@@ -249,7 +250,7 @@ Each PR is green on its own and carries its docs; one agent release carries the 
 | Phase | What | Kill switch |
 |---|---|---|
 | P1 | server only: the admission rule at every gate, the ends at a change, each pod's re-check, the lines, and the docs (`docs/security-baseline.md`, `docs/permissions.md`, `docs/remote-control.md`) | `rc.access_ends` (the ends only) |
-| P2 | an agent release: at a change, the exec calls and SSH sessions it leaves uncovered end, and the forwards it leaves uncovered close ([above](#p2-what-ends-on-the-devices-design-d4-d10-open)); SSH's 12 h ceiling (#3511) stays; and its docs (`docs/fleet-rpc.md`, `docs/roomler-ssh.md`, `docs/tunnels.md`) | `rc.device_access_ends` (proposed, D4) |
+| P2 | an agent release: at a change, the exec calls and SSH sessions it leaves uncovered end, and the forwards it leaves uncovered close ([above](#p2-what-ends-on-the-devices-design-d4-d10-decided)); SSH's 12 h ceiling (#3511) stays; and its docs (`docs/fleet-rpc.md`, `docs/roomler-ssh.md`, `docs/tunnels.md`) | `rc.device_access_ends` (D4) |
 
 ## Acceptance criteria
 
@@ -292,18 +293,31 @@ Each PR is green on its own and carries its docs; one agent release carries the 
   tunnel grants that name a person, and the owner's consent. A tunnel client acts for its owner, so it is admitted
   only while its owner is a member of its org, on every path that asks; the removal also ends the person's tunnel
   clients in the org (`end_tunnel_clients_of`, `crates/modules/network/src/membership.rs:100`).
-- **D4, P2's switch.** Open. Recommended: `rc.device_access_ends`, and `ROOMLERD_ACCESS_ENDS` on a device. The
-  alternative is `rc.access_ends` for both phases.
-- **D5, the rule a forward answers to.** Open. Recommended: a flow lives while the forward gate admits it, so a
-  policy deleted or narrowed, a quarantined exit or a deleted origin also end it at the next pass. The alternative
-  answers only to the person's membership and roles.
-- **D6, a kept session that resumes on another pod.** Open. Recommended: its exit reports its live flows after the
-  claim (`rc:tunnel.flows`), and that pod decides them as its own.
-- **D7, what the person's decision reads.** Open. Recommended: the person's membership, the feature's right and
-  their place on the device's allow-list. The alternative also decides the org's and the device's own switches.
-- **D8, how often a device is told.** Open. Recommended: once per connection of the device.
-- **D9, the steps.** Open. Recommended: the three PRs above, with the pass machinery in fleet.
-- **D10, the names.** Open: the verbs, the tags and the bus classes above.
+- **D4, P2's switch.** Decided: `rc.device_access_ends` (default `true`) beside `rc.access_ends`, so P2 is turned
+  off without turning P1 off; on a device, `ROOMLERD_ACCESS_ENDS=0` withdraws `ssh-revoke` and `tunnel-flow-end` at
+  each announcement. A cancel that withdraws a command still waiting on the device's person has no switch.
+- **D5, the rule a forward answers to.** Decided: one rule, a flow lives while the forward gate admits it. A pass
+  decides on durable state read from the database only: the origin's and the exit's rows (deleted, quarantined),
+  the org's live policies, the owner's membership and roles, and the subject match. It never ends a flow for
+  transient state: a socket's presence or absence, a kept session's hold or resume window, the exit's presence, a
+  rate limit or a cache miss. A read that fails decides nothing for the flows that need it. A policy write fires no
+  pass of its own; the periodic pass decides its flows again.
+- **D6, a kept session that resumes on another pod.** Decided: after `rc:tunnel.resumed`, an exit with the verb
+  sends `rc:tunnel.flows {session_id, flows}`. The server takes it as input that can only end flows: it records the
+  reported flows for the next decision and admits nothing on its word, the report is capped by the session's own
+  flow limit, and a flow it names that does not belong to that session's originator and exit is dropped. A server
+  that does not know the tag skips the frame.
+- **D7, what the person's decision reads.** Decided: the person only: their membership of the device's org, the
+  feature's right (`EXEC_DEVICE` or `SSH_DEVICE`; `ADMINISTRATOR` holds every bit) and their place on the device's
+  allow-list for the feature. The org's switch, the device's mode, its shells and the origin's `can_originate` are
+  not decided again.
+- **D8, how often a device is told.** Decided: once per connection of the device, by a connection serial on the
+  hub's entry. The device's revoke and flow end are idempotent, and a new connection is told again.
+- **D9, the steps.** Decided: three PRs in order, each green on its own and each merged before the next starts:
+  PR-1 exec, with the pass machinery moved to fleet and re-exported by remote; PR-2 SSH; PR-3 forwards.
+- **D10, the names.** Decided: the verbs `ssh-revoke` and `tunnel-flow-end`, each matched by equality (`ssh`
+  matches neither, and neither matches `ssh` or `ssh-consent`); the tags `rc:ssh.revoke`, `rc:tunnel.tcp.end`,
+  `rc:tunnel.udp.end` and `rc:tunnel.flows`; the bus classes `rc.exec_access_recheck` and `net.access_recheck`.
 
 ## Out of scope
 
