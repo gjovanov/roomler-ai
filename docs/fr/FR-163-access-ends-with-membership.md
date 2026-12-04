@@ -210,7 +210,7 @@ flowchart LR
   `PassQueue`, which moves to fleet with `Cause` and the lookup of the other pods (re-exported where P1 has them).
   Every `rc.access_recheck_secs` each pod runs both passes from the database.
 - **The triggers.** P1's, and an edit of a device's exec or SSH allow-list (`set_policy`,
-  `crates/modules/fleet/src/agent_exec.rs:967`; `crates/modules/network/src/routes/agent_ssh.rs:935`), which fires
+  `crates/modules/fleet/src/agent_exec.rs:980`; `crates/modules/network/src/routes/agent_ssh.rs:935`), which fires
   `org_roles_changed` when its allowed users or roles change.
 - **The wire.** New `ServerMsg` tags `rc:ssh.revoke`, `rc:tunnel.tcp.end` and `rc:tunnel.udp.end` (and
   `rc:tunnel.flows`, D6), each sent only to a connection whose `AgentCaps.rpc` holds its verb, `ssh-revoke` or

@@ -206,9 +206,9 @@ holds it lists its calls without a read (`exec_holders`,
 
 | What changes | Where and when the calls are decided | Which calls |
 |---|---|---|
-| a removal from the org | at once on the pod that took the removal (`member_removed`, [`access.rs:392`](../crates/modules/fleet/src/access.rs#L392)); every other pod that holds a socket of one of the org's devices is asked over `PodBus` (`rc.exec_access_recheck`), answers at once and runs its pass 750 ms later (`wire_exec_recheck`, [`access.rs:441`](../crates/modules/fleet/src/access.rs#L441)) | the person's, on the org's devices |
+| a removal from the org | at once on the pod that took the removal (`member_removed`, [`access.rs:392`](../crates/modules/fleet/src/access.rs#L392)); every other pod that holds a socket of one of the org's devices is asked over `PodBus` (`rc.exec_access_recheck`), answers at once and runs its pass 750 ms later (`wire_exec_recheck`, [`access.rs:442`](../crates/modules/fleet/src/access.rs#L442)) | the person's, on the org's devices |
 | a role given or taken, a role's permissions edited, a device's allow-list or owner edited, or a device's exec allow-list edited in its users or roles ([`agent_exec.rs:1040`](../crates/modules/fleet/src/agent_exec.rs#L1040)) | one pass per org at a time on each pod, 750 ms after the change (`roles_changed`, [`access.rs:415`](../crates/modules/fleet/src/access.rs#L415)) | every call on the org's devices |
-| every `rc.access_recheck_secs` (60 s) | each pod's own pass, from the database (`spawn_exec_recheck`, [`access.rs:478`](../crates/modules/fleet/src/access.rs#L478)) | every call its hub holds |
+| every `rc.access_recheck_secs` (60 s) | each pod's own pass, from the database (`spawn_exec_recheck`, [`access.rs:479`](../crates/modules/fleet/src/access.rs#L479)) | every call its hub holds |
 
 A pass reads the person's membership and roles and the device's row from the
 database (`decision_for`, [`access.rs:286`](../crates/modules/fleet/src/access.rs#L286)).
@@ -220,14 +220,14 @@ An end (`end_call`, [`access.rs:329`](../crates/modules/fleet/src/access.rs#L329
 1. answers the caller at once, refused with the reason a new call would get:
    `no_permission` (not a member, or no `EXEC_DEVICE`) or `caller_not_allowed`
    (the allow-list), in the call's audit row, with "access to this device ended"
-   ([`agent_exec.rs:586`](../crates/modules/fleet/src/agent_exec.rs#L586)). The
+   ([`agent_exec.rs:590`](../crates/modules/fleet/src/agent_exec.rs#L590)). The
    end and the device's answer each take the call's waiter in one step
    (`end_exec_for_access`,
    [`hub/access.rs:119`](../crates/modules/fleet/src/hub/access.rs#L119)):
    whichever takes it answers the caller, and only it. The caller of a command
    for the device's SYSTEM service is answered the same way, through its wait
    (`await_service_result`,
-   [`exec_service.rs:491`](../crates/modules/fleet/src/exec_service.rs#L491));
+   [`exec_service.rs:501`](../crates/modules/fleet/src/exec_service.rs#L501));
 2. withdraws a command for the device's SYSTEM service from its queue
    (`exec_pending.cancel`), so a claim after the end does not start it;
 3. tells the device `rc:rpc.cancel`, which ends the command at whatever point it
@@ -646,7 +646,7 @@ run the command as root:
 
 | Where | What is checked | Source |
 |---|---|---|
-| The policy `PUT` | `console_user` off Windows needs the agent's stored `console-user` word | [`agent_exec.rs:1000`](../crates/modules/fleet/src/agent_exec.rs#L1000) |
+| The policy `PUT` | `console_user` off Windows needs the agent's stored `console-user` word | [`agent_exec.rs:1013`](../crates/modules/fleet/src/agent_exec.rs#L1013) |
 | Every command (`authorize`) | the connection on this pod advertises `console-user`, else `run_as_unavailable` | [`agent_exec.rs:374`](../crates/modules/fleet/src/agent_exec.rs#L374) |
 | The push itself | the hub refuses a frame carrying `run_as` to a connection without the word, whoever the caller | [`hub.rs:3424`](../crates/modules/fleet/src/hub.rs#L3424) |
 | The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7087`](../agents/roomlerd/src/signaling.rs#L7087) |

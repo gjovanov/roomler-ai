@@ -4637,9 +4637,9 @@ sequenceDiagram
   since a run was handed to it holds nothing and says 0, and nothing is
   counted twice.
 - **Held from the claim until the result is posted.** The service takes the
-  hold before it claims (`agents/roomlerd/src/exec_service.rs:1964`) and lets
+  hold before it claims (`agents/roomlerd/src/exec_service.rs:1963`) and lets
   it go once the result is posted, or given up on
-  (`agents/roomlerd/src/exec_service.rs:2084`): an update between the
+  (`agents/roomlerd/src/exec_service.rs:2089`): an update between the
   command's end and the post would leave the caller without its answer too. A
   ring for a command the server never queued is counted only while its claim
   is in flight, and the server refuses it there.
