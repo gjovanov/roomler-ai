@@ -5337,6 +5337,14 @@ pub(crate) mod shaped_link {
             self
         }
 
+        /// FR-148 P3-2 — this end's packets that start their serialisation at
+        /// or after `at` go at `to_bps`, for good ([`Shaper::step`]): a
+        /// capacity step up or down.
+        pub(crate) fn with_step(mut self, at: Instant, to_bps: u64) -> Self {
+            self.out.step = Some((at, to_bps));
+            self
+        }
+
         /// The packets this end's policer dropped.
         pub(crate) fn policed(&self) -> u64 {
             self.out
@@ -5556,6 +5564,49 @@ pub(crate) mod shaped_link {
     /// else: the agent's end first.
     pub(crate) fn shaped(bps: u64, one_way: Duration, queue: Duration) -> (ShapedConn, ShapedConn) {
         shaped_dropping(bps, one_way, queue, 0, None)
+    }
+
+    /// FR-148 P3-2 — as [`shaped`], and the agent's direction drops every
+    /// `drop_every`-th packet that carries a full DATA chunk, as a lossy
+    /// carrier loses it.
+    pub(crate) fn shaped_lossy(
+        bps: u64,
+        one_way: Duration,
+        queue: Duration,
+        drop_every: u64,
+    ) -> (ShapedConn, ShapedConn) {
+        shaped_dropping(bps, one_way, queue, drop_every, None)
+    }
+
+    /// FR-148 P3-2 — as [`shaped`], with `outages` on both directions
+    /// ([`Outages`]): the link neither serializes nor delivers in one, and
+    /// drains what queued in it at its rate after it.
+    pub(crate) fn shaped_outaged(
+        bps: u64,
+        one_way: Duration,
+        queue: Duration,
+        outages: Outages,
+    ) -> (ShapedConn, ShapedConn) {
+        let (a_out, b_inbox) = out_direction(bps, one_way, queue, outages);
+        let (b_out, a_inbox) = out_direction(bps, one_way, queue, outages);
+        let (a, b): (SocketAddr, SocketAddr) = (
+            "10.0.0.1:5000".parse().unwrap(),
+            "10.0.0.2:5000".parse().unwrap(),
+        );
+        (
+            ShapedConn {
+                out: a_out,
+                inbox: Mutex::new(a_inbox),
+                local: a,
+                remote: b,
+            },
+            ShapedConn {
+                out: b_out,
+                inbox: Mutex::new(b_inbox),
+                local: b,
+                remote: a,
+            },
+        )
     }
 
     /// As [`shaped`], with `noise` on both directions, each its own draws.
