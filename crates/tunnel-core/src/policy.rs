@@ -45,7 +45,10 @@ pub enum Principal {
 /// [`evaluate`].
 #[derive(Debug, Clone)]
 pub struct ResolvedSubject {
-    pub user_id: ObjectId,
+    /// The person a `UserId` subject matches: the originator's owner. FR-163 —
+    /// `None` when the owner is not a member of the org whose policies decide,
+    /// so no `UserId` subject matches.
+    pub user_id: Option<ObjectId>,
     pub role_ids: Vec<ObjectId>,
     pub principal: Principal,
 }
@@ -124,7 +127,7 @@ pub fn evaluate(
 pub fn subject_matches(subjects: &[PolicySubject], req: &ResolvedSubject) -> bool {
     subjects.iter().any(|s| match s {
         PolicySubject::AllUsers => true,
-        PolicySubject::UserId { user_id } => *user_id == req.user_id,
+        PolicySubject::UserId { user_id } => req.user_id == Some(*user_id),
         PolicySubject::RoleId { role_id } => req.role_ids.contains(role_id),
         // Id-specific subjects discriminate on the principal KIND: a
         // `TunnelClientId` subject only matches a tunnel-client principal, an
@@ -310,8 +313,8 @@ pub use roomler_ai_remote_control::models::{
 #[derive(Debug, Clone)]
 pub struct OverlaySource {
     pub node_id: ObjectId,
-    /// Owner of the backing agent / tunnel client. `None` when the backing row
-    /// is gone — such a node then matches only `AllNodes` / `NodeId` rules.
+    /// The backing agent's / tunnel client's owner while a member of the org
+    /// (FR-163), else `None`: the node then matches only `AllNodes` / `NodeId`.
     pub owner_user_id: Option<ObjectId>,
     pub role_ids: Vec<ObjectId>,
 }
@@ -598,10 +601,41 @@ mod tests {
 
     fn subject(user_id: ObjectId) -> ResolvedSubject {
         ResolvedSubject {
-            user_id,
+            user_id: Some(user_id),
             role_ids: vec![],
             principal: Principal::TunnelClient(ObjectId::new()),
         }
+    }
+
+    /// FR-163 — a subject whose owner is not a member of the policies' org
+    /// (`user_id: None`) matches no `UserId` subject, its owner's included,
+    /// and still matches the subjects that do not name a person.
+    #[test]
+    fn a_subject_with_no_counted_owner_matches_no_user_subject() {
+        let owner = ObjectId::new();
+        let agent = ObjectId::new();
+        let uncounted = ResolvedSubject {
+            user_id: None,
+            role_ids: vec![],
+            principal: Principal::Agent(agent),
+        };
+        assert!(!subject_matches(
+            &[PolicySubject::UserId { user_id: owner }],
+            &uncounted
+        ));
+        assert!(subject_matches(&[PolicySubject::AllUsers], &uncounted));
+        assert!(subject_matches(
+            &[PolicySubject::AgentId { agent_id: agent }],
+            &uncounted
+        ));
+        let counted = ResolvedSubject {
+            user_id: Some(owner),
+            ..uncounted
+        };
+        assert!(subject_matches(
+            &[PolicySubject::UserId { user_id: owner }],
+            &counted
+        ));
     }
 
     #[test]
@@ -710,7 +744,7 @@ mod tests {
             vec![rule(HostPattern::Exact("db".into()), 5432, 5432)],
         );
         let req = ResolvedSubject {
-            user_id: ObjectId::new(),
+            user_id: Some(ObjectId::new()),
             role_ids: vec![role_b, role_a],
             principal: Principal::TunnelClient(ObjectId::new()),
         };
@@ -729,7 +763,7 @@ mod tests {
             vec![rule(HostPattern::Exact("db".into()), 5432, 5432)],
         );
         let req = ResolvedSubject {
-            user_id: ObjectId::new(),
+            user_id: Some(ObjectId::new()),
             role_ids: vec![],
             principal: Principal::TunnelClient(cid),
         };
@@ -742,7 +776,7 @@ mod tests {
     /// tunnel (the P3b-2 case). `user_id` is the agent's owner.
     fn agent_subject(owner_user_id: ObjectId, agent_id: ObjectId) -> ResolvedSubject {
         ResolvedSubject {
-            user_id: owner_user_id,
+            user_id: Some(owner_user_id),
             role_ids: vec![],
             principal: Principal::Agent(agent_id),
         }
@@ -797,7 +831,7 @@ mod tests {
             vec![rule(HostPattern::Exact("db".into()), 5432, 5432)],
         );
         let req = ResolvedSubject {
-            user_id: ObjectId::new(),
+            user_id: Some(ObjectId::new()),
             role_ids: vec![],
             principal: Principal::TunnelClient(shared),
         };

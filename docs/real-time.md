@@ -274,7 +274,7 @@ seat they hold in a call of that org or room goes at once, on whichever pod serv
 When no word of it reaches that pod, the pod finds it by its own seat check, within 40 s
 ([below](#the-pod-serving-a-call-checks-its-own-seats)).
 The membership's owner tells `conference` through core's `MembershipLifecycle` hook
-(`crates/core/src/hooks.rs:251`), after the membership row is gone, so nothing can be
+(`crates/core/src/hooks.rs:253`), once the membership row is gone, so nothing can be
 admitted on it again while the seats are withdrawn. A room deleted mid-call ends every
 membership of it at once, and so its whole call
 ([below](#a-room-deleted-mid-call-ends-its-call)).
@@ -592,7 +592,7 @@ every membership of it at once: `cascade_delete` (`dao/room.rs:348`) removes the
 document and its `room_members` rows, and the call sessions those rows held go with them.
 The call running in the room ends with them, for everyone in it, on whichever pod serves
 it. `chat` tells `conference` through `MembershipLifecycle::room_removed`
-(`crates/core/src/hooks.rs:286`) once the room is gone
+(`crates/core/src/hooks.rs:288`) once the room is gone
 (`crates/modules/chat/src/room.rs:393`).
 
 ```mermaid
@@ -662,7 +662,7 @@ sequenceDiagram
   answered late, and nothing failed (`RoomClose::Owner` with no seats); a claim that still
   names it, as a crashed pod's does until its record runs out, is pruned and stays a
   failure. Every holder of `room_removed` runs even when one before it fails
-  (`crates/core/src/hooks.rs:451`), and the error names each failure. A stats record that
+  (`crates/core/src/hooks.rs:455`), and the error names each failure. A stats record that
   does not close behind the reconcile or a guard of a join or a start is closed by the stats
   rollup's orphan sweep as `stale_reset` within 15 minutes (`maintenance.rs:63`
   `close_orphaned_call_state`, each cycle at `crates/api/src/stats_rollup.rs:633`).
@@ -1146,7 +1146,7 @@ first Ping one period in, and say why in their own two lines
   within one period of `rc.presence_sweep_secs` (30 s by default, never under 5 s) and
   5 s more, whatever the token rotation says (#4704). Once a period the pod reads the
   rows of the device sockets it holds, on the primary in one query
-  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1646`),
+  (`AgentDao::row_liveness_on_the_primary`, `crates/services/src/dao/agent.rs:1667`),
   and each entry takes its verdict (`verdict`,
   `crates/modules/fleet/src/generation_check.rs:232`). A removed row's connection is told
   the removal's `rc:goodbye AgentDeleted` and ends `by=removed` 5 s on, through the step
@@ -1159,7 +1159,7 @@ first Ping one period in, and say why in their own two lines
   fails ends nothing, a row of another tenant is left as it is with a warning, and an end
   takes the entry only while it holds the connection the round read. The presence
   writes match only a row a registration admits, live and not quarantined
-  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1694`): the hello's, the
+  (`AgentDao::admitted`, `crates/services/src/dao/agent.rs:1715`): the hello's, the
   teardown's `Offline`, `mark_status`, a pod's shutdown and the heartbeat's `Online`. So
   none of them changes the `status` of a removed or a quarantined row; the heartbeat
   writes its other fields on such a row as on any other. `rc.row_liveness_check`
@@ -1707,7 +1707,7 @@ so in any order of a removal and a registration the device's connection ends the
 
 The hello's write of the row comes before step 1 (`socket.rs:189-206`). It matches only a row
 that is live and not quarantined (`AgentDao::update_hello`,
-`crates/services/src/dao/agent.rs:628`), so on a removed or quarantined row it writes nothing,
+`crates/services/src/dao/agent.rs:649`), so on a removed or quarantined row it writes nothing,
 and step 2 reads such a row as it was.
 
 **The grep.** Since #4402 a pod's log is plain text; a log written before that roll carries
@@ -1774,7 +1774,7 @@ person `act` ends the idle seat open longest for one page more
 |---|---|---|---|---|
 | `device` | `ws_upgrade_agent` (`crates/modules/fleet/src/socket.rs:1965`, `:2065`) | the device | waiting (`admit`, `crates/core/src/ws/budget.rs:637`) | once its hello is read (`hello_under_budget`, `crates/modules/fleet/src/socket.rs:2257`) |
 | `person` | `ws_upgrade_user` (`crates/api/src/ws/handler.rs:146`, `:226`) | the signed-in user | at work, as its page's seat (`admit_person`, `crates/core/src/ws/budget.rs:772`) | from its first frame |
-| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:3258`, `:3319`) | the tunnel client | waiting (`admit`) | once its session is in the pod's table (`enter_session`, `crates/modules/network/src/tunnel/budget.rs:142`), or once the overlay admits its client's join over it (`after_join`, `crates/modules/network/src/tunnel/budget.rs:179`) |
+| `tunnel_client` | `ws_upgrade_tunnel_client` (`crates/modules/network/src/tunnel.rs:3316`, `:3377`) | the tunnel client | waiting (`admit`) | once its session is in the pod's table (`enter_session`, `crates/modules/network/src/tunnel/budget.rs:142`), or once the overlay admits its client's join over it (`after_join`, `crates/modules/network/src/tunnel/budget.rs:179`) |
 | `relay` | `admit` (`crates/modules/network/src/derp.rs:364`, `:487`) | the device, as a role of its own | waiting (`admit`) | once its registration frame is read and admitted, ahead of the write of its registration (`registers`, `crates/modules/network/src/derp.rs:780`) |
 
 ```mermaid
@@ -1811,10 +1811,10 @@ stateDiagram-v2
   device's is `ROOMLER__WS__SOCKET_BUDGET_DEVICE`, 4 by default and never under 4. A tunnel
   client's is `ROOMLER__WS__SOCKET_BUDGET_TUNNEL_CLIENT`: unset by default, which counts its
   sockets against no number, and never under 8 (`WS_SOCKET_BUDGET_TUNNEL_CLIENT_FLOOR`,
-  `crates/config/src/settings.rs:1810`), since each forward and SOCKS5 process holds a
+  `crates/config/src/settings.rs:1840`), since each forward and SOCKS5 process holds a
   socket and they all dial again at once after a roll. A device's on the relay is
   `ROOMLER__WS__SOCKET_BUDGET_RELAY`: unset by default, and never under 4
-  (`WS_SOCKET_BUDGET_RELAY_FLOOR`, `crates/config/src/settings.rs:1822`). At `shadow` the
+  (`WS_SOCKET_BUDGET_RELAY_FLOOR`, `crates/config/src/settings.rs:1852`). At `shadow` the
   number decides which sockets the record marks. At `act` it decides which are ended:
   for each socket over the number, the oldest that still waits, and never the one just
   let in.
@@ -1861,7 +1861,7 @@ stateDiagram-v2
   while it waits as well: in its loop (`crates/modules/network/src/tunnel.rs:384`), in the
   read of each frame (`:409`), and ahead of each wait of its start, where it asks and
   never cuts a wait already begun: the upgrade asks once the read of the client's row has
-  answered, ahead of the socket's task (`:3399`), and the task asks ahead of its presence
+  answered, ahead of the socket's task (`:3470`), and the task asks ahead of its presence
   (`:200`) and ahead of the read of the client's row for its audit (`:205`). Each of
   those gives back what the socket took by then, its permit and, past the presence, its
   presence seat, and writes nothing.
@@ -1957,7 +1957,7 @@ stateDiagram-v2
   that predates its client's removal, get `rc:tunnel.revoked` and the close frame 4003
   from the upgrade. The read of the client's row that decides it does not hear the
   budget's end, and the budget's end is asked once that read has answered and neither
-  goodbye was due (`crates/modules/network/src/tunnel.rs:3399`).
+  goodbye was due (`crates/modules/network/src/tunnel.rs:3470`).
 - **The level a pod runs at is the setting's** (`from_setting`,
   `crates/core/src/ws/budget.rs:591`, read at `crates/api/src/state.rs:524`). The build's
   ceiling is `act` since P1, because a device's waiting socket hears its end and closes.
@@ -2024,7 +2024,7 @@ stateDiagram-v2
   a bound for any page.
 - **The ceiling is a number of seats** (`ROOMLER__WS__SOCKET_BUDGET_PERSON`, unset by
   default and never under 8: `person_seats_at_most`,
-  `crates/config/src/settings.rs:1860`). With no number, nothing is held against one.
+  `crates/config/src/settings.rs:1890`). With no number, nothing is held against one.
 - **At `act`, one page more than the ceiling is let in**, and the seat open longest that
   carries no call and no session ends for it (`idle_seat`,
   `crates/core/src/ws/budget.rs:406`). Its page reads the line
@@ -2061,8 +2061,8 @@ stateDiagram-v2
 | Work on the seat | Where its mark is set | Who keeps it | What drops it |
 |---|---|---|---|
 | a call | `media:join`, after `admit_join` and before placement (`crates/modules/conference/src/ws_media.rs:180`); kept once the join took (`:216`) | the conference module, one for each connection in a call (`call_marks`, `crates/modules/conference/src/lib.rs:96`) | the connection's `media:leave` of that room (`ws_media.rs:241`), its socket's close (`on_closed`, `:86`), a later join of it that took |
-| a remote-control session this pod's hub holds | `rc:session.request` (`crates/modules/remote/src/controller.rs:188`), `rc:session.rejoin` (`crates/modules/remote/src/rejoin.rs:258`), an external-access session (`crates/modules/remote/src/extauth.rs:1140`) | the hub, beside the session, while that connection is its viewer (`Hub::keep_mark`, `crates/modules/fleet/src/hub.rs:1604`, from `dispatch_marked`, `:3705`), also once the session leaves the hub for its device's claim | the session's end (`end_removed`, `:2846`), its viewer's socket's end (`unregister_controller`, `:1576`), a rejoin on another connection, a request on the same connection that replaces a session kept for its device's claim (`Hub::end_replaced`, `crates/modules/fleet/src/hub/hold.rs:290`) |
-| a remote-control session a hub on another pod holds | the same frames; a request holds its one mark through the probe and the relay (`controller.rs:289`, `relay::dispatch`, `crates/modules/remote/src/relay.rs:879`) | the remote module, one for each connection, beside its sender (`rc_relay_marks`, `crates/modules/remote/src/lib.rs:116`), kept once the frame was relayed, and when no answer came back from the owner (`controller.rs:355`, `:390`, `rejoin.rs:352`, `extauth.rs:1152`, over `keep_relayed`, `crates/modules/remote/src/seat.rs:55`) | the connection's end (`forward_conn_closed`, `crates/modules/remote/src/relay.rs:538`), or the next end of any connection once its sender has closed (`connection_closed`, `seat.rs:67`) |
+| a remote-control session this pod's hub holds | `rc:session.request` (`crates/modules/remote/src/controller.rs:184`), `rc:session.rejoin` (`crates/modules/remote/src/rejoin.rs:258`), an external-access session (`crates/modules/remote/src/extauth.rs:1140`) | the hub, beside the session, while that connection is its viewer (`Hub::keep_mark`, `crates/modules/fleet/src/hub.rs:1604`, from `dispatch_marked`, `:3705`), also once the session leaves the hub for its device's claim | the session's end (`end_removed`, `:2846`), its viewer's socket's end (`unregister_controller`, `:1576`), a rejoin on another connection, a request on the same connection that replaces a session kept for its device's claim (`Hub::end_replaced`, `crates/modules/fleet/src/hub/hold.rs:290`) |
+| a remote-control session a hub on another pod holds | the same frames; a request holds its one mark through the probe and the relay (`controller.rs:285`, `relay::dispatch`, `crates/modules/remote/src/relay.rs:879`) | the remote module, one for each connection, beside its sender (`rc_relay_marks`, `crates/modules/remote/src/lib.rs:116`), kept once the frame was relayed, and when no answer came back from the owner (`controller.rs:351`, `:386`, `rejoin.rs:359`, `extauth.rs:1152`, over `keep_relayed`, `crates/modules/remote/src/seat.rs:55`) | the connection's end (`forward_conn_closed`, `crates/modules/remote/src/relay.rs:538`), or the next close of another connection once its sender has closed (`connection_closed`, `seat.rs:67`) |
 | a remote-control session held for its device's claim, while a rejoin is answered `rc:session.detached` | `rc:session.rejoin` (`rejoin.rs:258`) | the remote module, as above, for as long as the answer says the session is held (`answer_held`, `crates/modules/remote/src/rejoin.rs:235`) | as above |
 
 A session a hub on another pod holds keeps its page's seat marked until that page's

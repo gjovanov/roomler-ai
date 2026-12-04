@@ -69,9 +69,9 @@ next decision, and a role taken back or deleted stops counting there.
 |---|---|---|---|
 | `get_member_permissions` (`tenant.rs:724`) | the permission mask behind `require_permission` and every gate that asks for a bit | every request | the request fails; no mask is guessed. No membership row is `not_a_member` |
 | `forward_role_ids` (`crates/modules/network/src/tunnel.rs:1466`) | a tunnel policy's `RoleId` subjects ([tunnels.md](tunnels.md#who-a-forward-is-matched-as-3635)) | every forward, when a live policy names a role | no roles, WARN |
-| `CompileRoles` (`crates/modules/network/src/overlay.rs:2775`) | the overlay ACL's `RoleId` sources: netmap shaping, the DERP allow table, org-relay grants | every compile: the org's role ids in one query, kept for the nodes it resolves, intersected with each node owner's row | shaping: no roles, WARN; a relay grant: refused; the relay reconcile: no decision for that member |
-| `resolve_session_authz` (`crates/modules/remote/src/controller.rs:1023`) | a device's remote-control allow-list (`access_policy.allowed_role_ids`) | every session request | no roles, WARN |
-| `resume_gate` (`controller.rs:1218`) | the same allow-list when a session resumes | every resume | the resume is refused, and the viewer's redial runs the whole gate |
+| `CompileRoles` (`crates/modules/network/src/overlay.rs:2775`) | the overlay ACL's `RoleId` sources: netmap shaping, the DERP allow table, org-relay grants; and whether the node's owner counts for `UserId` sources (FR-163) | every compile: the org's role ids in one query, kept for the nodes it resolves, intersected with each node owner's row; no row, no owner and no roles | shaping: no owner and no roles, WARN; a relay grant: refused; the relay reconcile: no decision for that member |
+| `resolve_session_authz` (`crates/modules/remote/src/controller.rs:1055`) | a device's remote-control allow-list (`access_policy.allowed_role_ids`) | every session request | the request is refused as one whose access could not be checked (`internal`, FR-163), never as a person off the allow-list |
+| `access_decision` (`controller.rs:1274`), which `resume_gate` and the access re-check run (FR-163) | the same allow-list when a session resumes, at each pod's re-check and at a change of rights | every resume, re-check and change | a resume is refused, and the viewer's redial runs the whole gate; a re-check or a change decides nothing |
 | `authorize` gate 3 (`crates/modules/network/src/routes/agent_ssh.rs:259`) | `ssh_policy.allowed_role_ids` | every SSH request, when the list names a role | no roles, WARN |
 | `authorize` gate 3 (`crates/modules/fleet/src/agent_exec.rs:317`) | `exec_policy.allowed_role_ids` | every exec request, when the list names a role | no roles, WARN |
 
@@ -79,7 +79,7 @@ Two readers only show or notify. The members list keeps each row to the org's ro
 with one roles query per listing (`list_members`, `crates/api/src/routes/user.rs:119`),
 so the role chips show what counts. Who is told that a device was paired, or that
 someone from outside came near a device (FR-52), comes from `members_with_permission`
-(`tenant.rs:814`), the same fold over the org's own roles.
+(`tenant.rs:817`), the same fold over the org's own roles.
 
 ⚠️ **No roles is a refusal for role entries, and nothing else.** A user who is not a
 member, a read that fails and a row whose ids the org no longer has all give an
@@ -97,6 +97,20 @@ resolves every node of the org and the set is the same for all of them; a query 
 node would multiply on the busiest path. The compile is still the point of use, and
 a change of roles re-fans the org ([below](#the-overlay-on-a-role-change)).
 
+### Owning a device counts only for a member (FR-163)
+
+Owning a device is no permission bit. It admits the owner to their device only while
+they are a member of the device's org, at every gate that admits a person to a device:
+a remote-control request and a resume (`owner_admitted`,
+`crates/modules/remote/src/access.rs:95`), the owner's consent (`consent_route`,
+`:107`), a tunnel grant or an overlay rule that names the owner (`UserId`), and the
+owner's tunnel clients. An owner who is not a member is answered as any non-member
+is: no mask, no role and no ownership. A change of membership or of rights, a
+removal, a role given or taken, a role's permissions edited, or a device's allow-list
+or owner edited, has the org's live remote-control sessions decided again on every
+pod
+([security-baseline.md](security-baseline.md#access-ends-with-the-membership-or-the-right-it-rests-on-fr-163)).
+
 ### Who may write a role id
 
 Every write that stores a role id accepts only the org's own roles, **for every
@@ -110,7 +124,7 @@ of a grant, never the lookup.
 | create an invite, `POST …/invite`, `…/invite/batch` | `INVITE_MEMBERS` | 404, `check_grant_roles` |
 | redeem an invite, `POST /api/invite/{code}/accept` or registering with its code | the invitee | the invite's roles the org still has (`redeemed_role_ids`, `crates/api/src/routes/invite.rs:166`). If none is left, 409 `conflict` and nothing is spent: the inviter sends a new invite. An invite that names no role gives `member` |
 | a device's remote-control, exec or SSH allow-list: `PUT …/agent/{aid}`, `…/exec-policy`, `…/ssh-policy` | `MANAGE_AGENTS` | 400 `bad_request` `Unknown role id: <hex>` (`guards::require_org_roles`, `crates/core/src/guards.rs:71`; called at `crates/modules/fleet/src/agent.rs:2110`, `crates/modules/fleet/src/agent_exec.rs:1002`, `crates/modules/network/src/routes/agent_ssh.rs:1012`) |
-| a tunnel policy's `RoleId` subject, `POST`/`PUT …/tunnel-policy` | `MANAGE_AGENTS` | 400, the same guard (`crates/modules/network/src/routes/tunnel.rs:1153`, `:1237`) |
+| a tunnel policy's `RoleId` subject, `POST`/`PUT …/tunnel-policy` | `MANAGE_AGENTS` | 400, the same guard (`crates/modules/network/src/routes/tunnel.rs:1161`, `:1245`) |
 | an overlay ACL rule's `RoleId` source, `POST`/`PUT …/overlay-acl` | `MANAGE_AGENTS` | 400, the same guard (`crates/modules/network/src/routes/overlay_policy.rs:203`, `:262`) |
 
 A role named by a member-row write is an object the request resolves in the org,
@@ -143,20 +157,24 @@ The overlay ACL is compiled into each node's netmap, the DERP allow table and th
 org-relay grants, so a change of who holds which role reaches the nodes when they
 are recompiled. Every write that changes it (assign, unassign, delete, adding a
 member, an invite's redemption, registration with an invite) calls
-`HookRegistry::org_roles_changed` (`crates/core/src/hooks.rs:423`) after its write.
+`HookRegistry::org_roles_changed` (`crates/core/src/hooks.rs:427`) after its write,
+as do an edit of a role's permissions (`crates/api/src/routes/role.rs:229`) and of a
+device's allow-list or owner (`crates/modules/fleet/src/agent.rs:2129`, `:2179`), which change
+what a role or a device admits (FR-163). A removal from the org re-fans it too
+(`crates/modules/network/src/membership.rs:110`).
 The network module's hook (`crates/modules/network/src/membership.rs:85`) re-fans the
 org 750 ms later, and only while the org's overlay ACL is `warn` or `enforce`
 (`refan_for_role_change`, `crates/modules/network/src/routes/overlay_policy.rs:346`):
 under `off` a role shapes nothing. The request never waits for the re-fan.
 
-⚠️ **One re-fan per org at a time** (`RefanQueue`, `membership.rs:133`). A re-fan
+⚠️ **One re-fan per org at a time** (`RefanQueue`, `membership.rs:136`). A re-fan
 reads on the order of N² rows for an org of N nodes, so runs that overlapped for one
 org would multiply on a shared pod. A change that arrives while a re-fan waits out
 the 750 ms joins it. Changes that arrive while one runs only mark one more run owed:
 the run in progress finishes, then exactly one more starts, whatever the number of
 changes. The mark is cleared before a run reads anything, so every change is
 followed by a run that started after it. A worker that
-panics clears its org's mark as it unwinds (`WorkerMark`, `membership.rs:203`), so
+panics clears its org's mark as it unwinds (`WorkerMark`, `membership.rs:206`), so
 the next change starts a new one.
 
 ## 2 · The managed roles

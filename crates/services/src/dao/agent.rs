@@ -465,6 +465,27 @@ impl AgentDao {
             .await
     }
 
+    /// FR-163 — the ids of every non-tombstoned device in the tenant, and
+    /// nothing else of their rows: for a reader that needs only the ids (the
+    /// remote module finding the pods that hold one of an org's devices). A
+    /// projection over the raw document, as [`Self::enrollments_for_tenants`]
+    /// reads.
+    pub async fn live_ids_for_tenant(&self, tenant_id: ObjectId) -> DaoResult<Vec<ObjectId>> {
+        use futures::TryStreamExt;
+        let coll = self.base.collection().clone_with_type::<Document>();
+        let mut cursor = coll
+            .find(doc! { "tenant_id": tenant_id, "deleted_at": null })
+            .projection(doc! { "_id": 1 })
+            .await?;
+        let mut out = Vec::new();
+        while let Some(d) = cursor.try_next().await? {
+            if let Ok(id) = d.get_object_id("_id") {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
     /// FR-88 P1a — `(tenant_id, created_at)` of every device ever enrolled
     /// in any of `tenant_ids`, tombstones included: the activation view asks
     /// whether an org enrolled a device within a window, and a device that

@@ -12,7 +12,7 @@ use roomler_ai_services::{
     EmailService, PushService,
     dao::{
         agent::AgentDao, consent_request::ConsentRequestDao, notification::NotificationDao,
-        push_subscription::PushSubscriptionDao, user::UserDao,
+        push_subscription::PushSubscriptionDao, tenant::TenantDao, user::UserDao,
     },
 };
 use roomler_core::ws::{redis_pubsub::RedisPubSub, storage::WsStorage};
@@ -36,6 +36,9 @@ pub struct ConsentConsumerDeps {
     pub notifications: Arc<NotificationDao>,
     pub ws_storage: Arc<WsStorage>,
     pub redis_pubsub: Option<Arc<RedisPubSub>>,
+    /// FR-163 — the owner's membership of the device's org: nothing goes to
+    /// an owner who is not a member.
+    pub tenants: Arc<TenantDao>,
 }
 
 /// P4 — persist an in-app Notification for the device owner and push it over
@@ -117,6 +120,17 @@ pub async fn handle_consent_event(
     let agent = deps.agents.base.find_by_id(ev.agent_id).await?;
     let owner_id = agent.owner_user_id;
     let device_name = agent.name.clone();
+
+    // FR-163 — nothing goes to an owner who is not a member of the device's
+    // org: no request, no link, no notice. A read that fails sends nothing
+    // either (the caller logs it).
+    if !deps.tenants.is_member(ev.tenant_id, owner_id).await? {
+        tracing::info!(
+            session = %ev.session_id, agent = %ev.agent_id, owner = %owner_id,
+            "owner-consent notification not sent: the device's owner is not a member of its organization"
+        );
+        return Ok(());
+    }
 
     // Phase 5 — break-glass NOTICE: an admin already forced the session, so this
     // is informational (no approval, no ConsentRequest). Tell the owner their

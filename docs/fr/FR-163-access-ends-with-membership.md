@@ -1,0 +1,236 @@
+# FR-163: A person's access ends with their membership or their right, on every pod
+
+**Issue:** [#4835](https://github.com/gjovanov/roomler-ai/issues/4835) · **Status:** claimed 2026-12-03. P1 (server
+only, with its docs) is being built on `fix/fr163-access-ends-with-membership`.
+
+## Goal
+
+When a person leaves an org, or loses a right in it, every access that rested on that membership or that right ends
+on every pod. Nothing waits for a session's own end.
+
+- Their live remote-control sessions end: view, control, input, files, clipboard and audio ride the session.
+- Their SSH sessions and exec calls end (P2, an agent release).
+- Nothing new opens on a right they do not hold. Owning a device counts only while the owner is a member of the
+  device's org, at every gate that admits a person to a device, and a tunnel client acts for its owner only while
+  that owner is a member of its org.
+
+## Evidence
+
+The rule this FR guarantees, and the paths it covers:
+
+| Path | Who it admits |
+|---|---|
+| a new remote-control session (`rc:session.request`) | the device's owner only while a member of its org; a member with the right otherwise |
+| a resume: the device's claim, the viewer's rejoin (FR-138) | the same decision, read again at the resume |
+| a live remote-control session | the same decision, read again at every change and at each pod's re-check |
+| an overlay ACL rule that names a person (`UserId`) | a node through its owner only while that owner is a member |
+| a tunnel grant that names a person (`UserId`) | a forward through its originator's owner only while that owner is a member, decided at each forward |
+| the owner's consent (`email`, `push`, `prompt_then_email`) | sent to the owner, and counted from them, only while the owner is a member |
+| a tunnel client: its socket, its opens and forwards, its HTTP routes | the client only while its row admits its token and its owner is a member of its org, read at each call |
+
+## Design
+
+### The admission rule, at every gate (no kill switch)
+
+- **Sessions.** Owning a device admits its owner only while the owner is a member of the device's org, and an owner
+  who is not one is answered as any non-member is. The rule is one pure function, `owner_admitted`
+  (`crates/modules/remote/src/access.rs:95`), over the membership read. It decides a new request
+  (`resolve_session_authz`, `crates/modules/remote/src/controller.rs:799`; the owner at `:924`) and a resume
+  (`access_decision`, `:1192`; the owner at `:1245`), which the device's claim and the viewer's rejoin run through
+  `resume_gate` (`:1177`). A refusal that is the person's names its cause on `ResumeGate::Deny` (`:1132`). A
+  membership read that fails admits no owner and decides nothing. A request is refused as one whose access could
+  not be checked, as for the device's row below, never as a person without the right (`member_bits`, `:1368`, read
+  at `:967`; the controller's roles likewise, `:1057`). A resume decides nothing (`ResumeGate::Unknown`, `:1136`),
+  as for any read of the resume gate that fails.
+- **The device's row.** A session request is refused when its device's row is gone or cannot be read, and a read
+  that fails decides nothing (`device_read`, `crates/modules/remote/src/controller.rs:1348`, read at `:833`). A row
+  that is gone, removed or never there, gets the answer a device the hub does not hold gets: `agent_offline`, in
+  that error's own words. A read that fails gets `internal` with the sentence "Your access to this device could not
+  be checked just now. Try again in a moment." (`GateRefusal`, `:1291`), and the server's line names what failed.
+- **Owner consent.** A mode that asks the owner (`email`, `push`, and the email of `prompt_then_email`) asks them only
+  while they are a member of the device's org (`consent_route`, `access.rs:107`, read per request by
+  `consent_mode_for`, `:133`, from `controller.rs:956`). Otherwise the device's on-host prompt asks, as `prompt` does:
+  every device row names an owner, so the prompt is the one other party to ask. Only a read that answers "not a
+  member" does so. A read that fails decides nothing: the device's mode stands, with one WARN line, and the consumer
+  and the link read the membership again. The consumer that sends the owner's request reads the membership when it
+  handles the event, and sends nothing to an owner who is not a member: no request row, no link, no notice
+  (`crates/modules/fleet/src/consent_consumer.rs:127`). A link counts only while its recipient is a member, read
+  when it is used, right after its token is found (`crates/modules/fleet/src/consent.rs:52`). A link that does not
+  count is answered as one that is not there, whatever its state (waiting, decided or expired), and decides nothing.
+- **Tunnel grants.** A `UserId` subject matches the originator's owner only while that owner is a member of the org
+  whose policies decide (`forward_subject`, `crates/modules/network/src/tunnel.rs:1511`; the read at `:1535`). The
+  membership is read on each forward, on whichever pod serves it, and only when a live policy names the owner
+  (`names_person`, `:1497`): at most one more indexed read per forward. A read that fails refuses that forward alone,
+  never the socket (`:1718`), as an origin read that fails does (#4749). A subject with no counted owner matches no
+  `UserId` subject (`crates/tunnel-core/src/policy.rs:130`). The FR-158 claim builds the same subject, and a read
+  that fails refuses the claim (`crates/modules/network/src/tunnel_resume.rs:2004`).
+- **Overlay rules.** A `UserId` selector matches a node through its owner only while that owner is a member of the
+  compile's org, and `RoleId` selectors see only the roles held there (`counted`,
+  `crates/modules/network/src/overlay.rs:3734`; the selector, `crates/tunnel-core/src/policy.rs:378`). The
+  membership comes from the read each compile already makes per node for its roles (`member_roles`,
+  `overlay.rs:2792`, through `TenantDao::member_live_role_ids_in`, `crates/services/src/dao/tenant.rs:799`, which
+  answers `None` for a non-member), so the rule adds no read. Both source builders apply it. The strict one,
+  `try_overlay_source_of` (`overlay.rs:2727`), answers a read that fails with its error, and a relay grant that asks
+  it is refused. The netmap's, `overlay_source_of` (`:2817`), logs a read that fails and matches that node by
+  `AllNodes` and `NodeId` rules alone in that compile. A removal re-fans the org's overlay
+  (`crates/modules/network/src/membership.rs:110`), and `org_roles_changed` recompiles it.
+- **Tunnel clients.** A tunnel client acts for its owner, so it is admitted only while its row admits its token and
+  its owner is a member of its org: one rule, `tunnel_admission::admission`
+  (`crates/modules/network/src/tunnel_admission.rs:91`), with the membership read at each call. Every path that asks
+  whether a tunnel client may act asks it: the upgrade (`crates/modules/network/src/tunnel.rs:3425`), the 60 s check
+  (`spawn_revocation_check`, `:2711`), each `rc:tunnel.open` (`open_refusal`, `:2456`), each forward's origin check
+  (`forward_rows`, `:1868`), and the HTTP routes, the renewal and the agent roster (`accepted_tunnel_client`,
+  `crates/modules/network/src/routes/tunnel.rs:582`). A client refused for its owner gets what a client refused for
+  its row gets, with the reason `tunnel client's owner is not a member of its organization`
+  (`tunnel_admission.rs:78`): `rc:tunnel.revoked` and close 4003 at the upgrade, `rc:tunnel.revoked` and the close
+  at the 60 s check, `origin_revoked` at an open, `origin refused: <reason>` at a forward, and 401 on the HTTP routes. It adds no wire
+  value: a released client stops on the frame, the code and the status whatever their text, as it does for its row
+  (`rc:tunnel.revoked` and `origin_revoked` through `tunnel_core::refusal::refused_for_good`,
+  `crates/tunnel-core/src/refusal.rs:89`; a 401 at the renewal, `agents/roomler-cli/src/credential.rs:186`). The
+  way back is the owner's membership: a re-enrolment keeps a live row's owner. Each refusal writes one INFO
+  line, `tunnel client refused`, with `cause` = `member_removed` (`tunnel_admission.rs:105`). A membership read that
+  fails is answered as a row read that fails, on each path: the upgrade drops the socket with no frame and the client
+  dials again, the 60 s check keeps the socket and reads again at its next tick, an open is answered
+  `origin_lookup_failed` and retried, a forward is refused, and the HTTP routes answer 500.
+
+### What ends at a change (kill switch `rc.access_ends`)
+
+```mermaid
+flowchart LR
+    W["a write: member removed · role given or taken · role's mask edited · device allow-list or owner edited"] --> H["core.hooks"]
+    H --> R["remote: decide again, on this pod"]
+    R --> B["PodBus rc.access_recheck → every other pod holding one of the org's devices"]
+    H --> N["network: re-fan the org's overlay"]
+    T["each pod, every 60 s"] --> R2["decide again every session its hub holds"]
+    R --> E["Hub::end_for_access"]
+    B --> E
+    R2 --> E
+```
+
+- **The hooks.** The remote module implements `org_member_removed` and `org_roles_changed`
+  (`AccessHooks`, `crates/modules/remote/src/access.rs:362`, the module's hooks at
+  `crates/modules/remote/src/lib.rs:418`). A removal decides the person's sessions on the org's devices at once
+  (`access.rs:397`); a roles change schedules a pass over every session on the org's devices (`access.rs:423`): one
+  pass per org at a time on each pod, 750 ms after the change, so changes that land during the wait join it and
+  those that land during the pass cost exactly one more (`PassQueue`, `crates/modules/remote/src/pass_queue.rs:35`).
+  Neither returns an error: what a pod could not end is its re-check's.
+- **Every pod.** Each pod decides the sessions its own hub holds (`recheck_here`, `access.rs:186`), and asks every
+  other pod that holds a socket of one of the org's devices to do the same (`ask_other_pods`, `:258`; the answer,
+  `wire_recheck`, `:288`). A pod asked answers at once and queues its pass the same way, one per org, person and
+  cause, and that pass decides its own sessions alone. The org's devices are read by id alone, with a projection
+  (`AgentDao::live_ids_for_tenant`, `crates/services/src/dao/agent.rs:473`). A pod that does not answer is logged
+  with `alert = rc_access_unreached`.
+- **The re-check.** Every `rc.access_recheck_secs` (D2: 60 s) each pod decides every session its hub holds again,
+  from the database (`spawn_recheck`, `access.rs:333`), so a session ends even when the message about a change never
+  reached its pod. A read that fails decides nothing; the session stands until the next pass.
+- **The end.** The hub lists the sessions a person controls as a member (`access_holders`,
+  `crates/modules/fleet/src/hub/access.rs:46`: every session but an external one, FR-52, in any phase) and ends one
+  only while it names the same person and device (`end_for_access`, `:66`): both ends told `rc:terminate` with
+  `admin_terminated` and the limit `access_ended` (`:30`), which the audit's `session_ended` carries too, and the
+  end written fenced at the number the hub holds.
+- **The triggers.** `org_roles_changed` fires at every write of who holds which role, at a change of a role's
+  permissions (`crates/api/src/routes/role.rs:229`), and at a change of a device's owner or allow-list
+  (`crates/modules/fleet/src/agent.rs:2129`, `:2179`): right after that write is tried, whatever the edit answers
+  after it, a later field's refusal or the write's own error included. A removal also re-fans the org's overlay
+  (`crates/modules/network/src/membership.rs:110`).
+- **The lines.** Every refusal and every end writes one INFO line, `rc access refused` or `rc access ended`, with
+  `user`, `agent`, `session` when there is one, and `cause` = `member_removed` | `right_removed` | `recheck`
+  (`refused`, `crates/modules/remote/src/access.rs:156`; `ended`, `:173`).
+
+### Kill switches
+
+| Switch | Default | Turns off |
+|---|---|---|
+| `rc.access_ends` (`crates/config/src/settings.rs:1262`) | `true` | the ends at a change and at the re-check |
+| `rc.access_recheck_secs` (`:1268`) | `60` | (the period, not a switch) |
+
+The admission rule at every gate has no switch. `rc.access_bus_drop` (`:1274`) is a test's: `serde(skip)`, so no
+variable and no file sets it.
+
+### Tests
+
+- Unit: `owner_admitted` and `consent_route` (`access.rs`), the resume decision's cause and the request's device and
+  membership reads (`controller.rs`), the
+  tunnel subject (`policy.rs`; `names_person`, `tunnel.rs`), the overlay source (`overlay.rs`), the tunnel-client
+  admission (`tunnel_admission.rs`), and the switch, the period and the test's seam (`settings.rs`).
+- Integration (`crates/tests/src/access_ends_with_membership_tests.rs`), on real servers and real sockets:
+
+| Cell | Shows |
+|---|---|
+| `a_removed_members_live_session_ends_at_once` | a removed member's session ends within 10 s, both ends told; another person's session is left as it is |
+| `a_removal_through_another_pod_ends_the_session_where_it_is_held` | the same, with the removal made through a second pod sharing Redis |
+| `a_change_of_rights_ends_the_session_it_does_not_admit` | the role taken, the role's mask edited, the device's allow-list edited, the device handed to someone else, also in an edit refused for a field after the owner; at the default period, so each end is the change's |
+| `an_edit_that_keeps_the_right_leaves_the_session_as_it_is` | a mask edit that keeps the right leaves the session live after two of the pod's re-checks at 1 s; one that leaves it out ends it |
+| `a_change_of_rights_through_another_pod_reaches_the_pod_that_holds_the_session` | a mask edit made through a second pod: one that keeps the right leaves the session live after a pass the message asked for and two re-checks; one that leaves it out ends it |
+| `a_pod_that_drops_the_message_ends_the_session_at_its_recheck` | a pod that drops the change message ends the session at its re-check |
+| `an_owner_who_is_not_a_member_is_refused_as_a_non_member_is` | the owner's session ends at the removal, and the next request is refused as a non-member's is |
+| `consent_that_asks_the_owner_asks_them_only_while_they_are_a_member` | email consent asks the owner while a member, and the device's prompt otherwise |
+| `a_consent_link_counts_only_while_its_recipient_is_a_member` | the link of a person who is not a member answers 404 as a link that is not there, whatever its state (waiting, decided or expired), and decides nothing; a member's links answer by their state |
+| `nothing_goes_to_an_owner_who_is_not_a_member` | an approval asked of an owner who is not a member, and a break-glass notice to them, leave no request row, no mail and no notification; while they are a member, both reach them |
+| `a_grant_naming_a_person_forwards_for_their_device_while_they_are_a_member` | the next forward under that grant is refused; a grant to the device and one to all users forward |
+| `an_overlay_rule_naming_a_person_matches_their_device_while_they_are_a_member` | the removal tells the device its peer is gone, and its next join reaches nothing |
+| `a_tunnel_client_is_admitted_only_while_its_owner_is_a_member` | the forward, the open, the renewal, the roster, the upgrade and the 60 s check refuse the client with the owner's reason; a member's client is served past its check |
+
+A cell that reads a session after a pass waits on the pod's passes, counted by kind as each ends: its re-checks
+and the passes another pod asked for (`AccessPasses`, `crates/modules/remote/src/access.rs:353`, on
+`RemoteState::access_passes`). It is a test's seam; nothing reads it in production.
+
+## Phases
+
+| Phase | What | Kill switch |
+|---|---|---|
+| P1 | server only: the admission rule at every gate, the ends at a change, each pod's re-check, the lines, and the docs (`docs/security-baseline.md`, `docs/permissions.md`, `docs/remote-control.md`) | `rc.access_ends` (the ends only) |
+| P2 | an agent release: at a change, the SSH sessions and exec calls it leaves uncovered end, and the forwards a change leaves uncovered close; SSH's 12 h ceiling (#3511) stays the backstop; and its docs | to be set by P2 |
+
+## Acceptance criteria
+
+- [ ] P1 integration tests:
+  - [ ] A removed member's live remote-control session ends within 10 s, with the viewer and the device on one pod,
+    and on two pods.
+  - [ ] The same holds for a member whose role loses the control right, for a role's mask edit, and for an edit of
+    the device's allow-list or owner.
+  - [ ] An owner who is not a member of the device's org is refused a new session, as any non-member is.
+  - [ ] The org's overlay access rules are refreshed at the removal.
+  - [ ] The consent, tunnel and overlay gates admit an owner only while a member.
+  - [ ] A tunnel client is admitted only while its owner is a member of its org, on every path that asks.
+  - [ ] Every existing remote-control, exec, SSH and tunnel cell stays green.
+- [ ] P1: when a pod misses the change message, the session still ends within the re-check period. A test drops the
+  message to show this.
+- [ ] P1 field, after a promote: the reads D1 names.
+- [ ] P2: SSH sessions and exec calls end at the change, and the forwards it leaves uncovered close. An integration
+  test with an in-process agent shows it, the change ships in an agent release, and a field read shows it there.
+- [ ] Docs: `docs/security-baseline.md`, `docs/permissions.md` and `docs/remote-control.md` state the rule, with
+  `file:line` anchors.
+
+## Open decisions
+
+- **D1, where the field read runs.** Open (the coordinator's). Recommended: a throwaway org on production with a
+  second identity, on the operator's word; its rows are removed after the read.
+- **D2, the re-check period.** Decided: 60 s.
+- **D3, what a removed person owns.** Decided: their devices stay in the org, their rows unchanged, and ownership
+  counts only while the owner is a member, at every gate: remote-control sessions, overlay rules that name a person,
+  tunnel grants that name a person, and the owner's consent. A tunnel client acts for its owner, so it is admitted
+  only while its owner is a member of its org, on every path that asks; the removal also ends the person's tunnel
+  clients in the org (`end_tunnel_clients_of`, `crates/modules/network/src/membership.rs:100`).
+
+## Out of scope
+
+- Ending a person's login in every org at once (a token epoch): the known issue "user sessions are irrevocable".
+- A shorter SSH ceiling.
+- SSH keys that a device keeps in its own config.
+- Fewer reads per pass: a pass reads the device, the org and the membership of each session; one read per org and
+  pass is later work.
+- One membership read per forward: a tunnel client's forward reads its owner's membership in its admission and again
+  for its subject; reading it once is later work.
+- A database error on the request path answers `internal`, which the viewer does not retry in a reconnect cycle; a
+  retryable answer for every read on that path is later work.
+
+## Related
+
+#3511 (SSH's ceiling), FR-27 (host consent), FR-52 (external access, which has gates of its own), FR-138 (the resume),
+FR-158 (the tunnel claim), FR-162 (a socket budget per identity).
+
+## Field log
+
+| Date | Version | Read | Result |
+|---|---|---|---|

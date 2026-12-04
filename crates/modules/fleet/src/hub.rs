@@ -4094,6 +4094,12 @@ impl CancelReason {
     ];
 }
 
+// FR-163 — the hub's half of "access ends with membership": the sessions a
+// person controls as a member, and the end of one the remote module's
+// decision refuses. At the end of the file so no anchor above moves.
+mod access;
+pub use access::{AccessHolder, LIMIT_ACCESS_ENDED};
+
 // ────────────────────────────────────────────────────────────────────────────
 // Tests
 // ────────────────────────────────────────────────────────────────────────────

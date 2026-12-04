@@ -794,13 +794,16 @@ impl TenantDao {
     /// [`Self::member_live_role_ids`] against a role set read once for the
     /// org ([`Self::org_role_ids`]): the member's row in `org`'s tenant, kept
     /// to the ids that set holds. The same rule, one query fewer per member.
+    /// FR-163 — `None` when the user has no row there: not a member, so a
+    /// rule that names the user does not match through them either.
     pub async fn member_live_role_ids_in(
         &self,
         org: &OrgRoleIds,
         user_id: ObjectId,
-    ) -> DaoResult<Vec<ObjectId>> {
-        let listed = self.listed_role_ids(org.tenant_id, user_id).await?;
-        Ok(org.live_among(listed))
+    ) -> DaoResult<Option<Vec<ObjectId>>> {
+        let row = doc! { "tenant_id": org.tenant_id, "user_id": user_id };
+        let member = self.members.find_one(row).await?;
+        Ok(member.map(|m| org.live_among(m.role_ids)))
     }
 
     /// FR-129 A1 — every member holding `flag` in `tenant_id`, in two

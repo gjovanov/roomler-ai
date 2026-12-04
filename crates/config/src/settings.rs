@@ -1249,10 +1249,37 @@ pub struct RcSettings {
     /// and every config file. The integration tests set it short.
     #[serde(skip)]
     pub derp_ping_every: Option<std::time::Duration>,
+    /// FR-163 — end a live remote session whose controller's membership of
+    /// the device's org, or right to control the device, does not admit
+    /// them: at a removal from the org; at a change of roles, of a role's
+    /// permissions, or of the device's allow-list or owner; on the pod that
+    /// holds the session; and at that pod's re-check every
+    /// `access_recheck_secs`. Default **true**. `false` is the kill switch:
+    /// none of these ends a session. Who a new session, a resume, an overlay
+    /// rule, a tunnel grant, a tunnel client or an owner's consent admits
+    /// does not depend on it. Env: `ROOMLER__RC__ACCESS_ENDS`.
+    #[serde(default = "default_true")]
+    pub access_ends: bool,
+    /// FR-163 — how often each pod re-checks its live remote sessions against
+    /// the memberships and rights in the database, in seconds (D2). Default
+    /// **60**. Read only while `access_ends` is on.
+    /// Env: `ROOMLER__RC__ACCESS_RECHECK_SECS`.
+    #[serde(default = "default_access_recheck_secs")]
+    pub access_recheck_secs: u64,
+    /// FR-163 — a test's: this pod drops the message another pod sends it
+    /// at a change, so only its own re-check can end the session.
+    /// `serde(skip)`, as for `derp_ping_every`: never in the environment or
+    /// a config file.
+    #[serde(skip)]
+    pub access_bus_drop: bool,
 }
 
 fn default_agent_token_ttl_secs() -> u64 {
     365 * 24 * 60 * 60
+}
+
+fn default_access_recheck_secs() -> u64 {
+    60
 }
 
 fn default_control_ws_handover() -> String {
@@ -1299,6 +1326,9 @@ impl Default for RcSettings {
             row_liveness_check: true,
             update_wait: true,
             derp_ping_every: None,
+            access_ends: true,
+            access_recheck_secs: default_access_recheck_secs(),
+            access_bus_drop: false,
         }
     }
 }
@@ -1992,6 +2022,8 @@ impl Settings {
             .set_default("rc.control_ws_handover", "shadow")?
             .set_default("rc.row_liveness_check", true)?
             .set_default("rc.update_wait", true)?
+            .set_default("rc.access_ends", true)?
+            .set_default("rc.access_recheck_secs", 60)?
             .set_default("s3.enabled", false)?
             .set_default("s3.endpoint", "http://localhost:9000")?
             .set_default("s3.access_key", "minioadmin")?
@@ -2718,5 +2750,54 @@ mod agent_token_rotation_tests {
             (s.rc.agent_token_rotation, s.rc.token_generation_check),
             (false, true)
         );
+    }
+}
+
+#[cfg(test)]
+mod access_ends_tests {
+    use super::{RcSettings, Settings};
+    use config::{Config, File, FileFormat, Map};
+
+    fn read(rc: &RcSettings) -> (bool, u64, bool) {
+        (rc.access_ends, rc.access_recheck_secs, rc.access_bus_drop)
+    }
+
+    /// FR-163 — the ends are on, the re-check runs every 60 s, and the test
+    /// seam is off, in the struct's default and in the loader's.
+    #[test]
+    fn the_ends_are_on_and_the_seam_is_off_by_default() {
+        assert_eq!(read(&RcSettings::default()), (true, 60, false));
+        let s = Settings::load_from(Config::builder()).expect("the defaults alone load");
+        assert_eq!(read(&s.rc), (true, 60, false));
+    }
+
+    /// A deployment's variables and files set the kill switch and the
+    /// period, and never the test seam: `access_bus_drop` is read from
+    /// neither, and a source that names it still loads.
+    #[test]
+    fn a_deployment_sets_the_switch_and_the_period_and_never_the_seam() {
+        let vars = Map::from([
+            ("ROOMLER__RC__ACCESS_ENDS".to_string(), "false".to_string()),
+            (
+                "ROOMLER__RC__ACCESS_RECHECK_SECS".to_string(),
+                "5".to_string(),
+            ),
+            (
+                "ROOMLER__RC__ACCESS_BUS_DROP".to_string(),
+                "true".to_string(),
+            ),
+        ]);
+        let s = Settings::load_from(
+            Config::builder().add_source(Settings::environment().source(Some(vars))),
+        )
+        .expect("the defaults and the variables load");
+        assert_eq!(read(&s.rc), (false, 5, false));
+
+        let file = "[rc]\naccess_ends = false\naccess_recheck_secs = 7\naccess_bus_drop = true\n";
+        let s = Settings::load_from(
+            Config::builder().add_source(File::from_str(file, FileFormat::Toml)),
+        )
+        .expect("the defaults and the file load");
+        assert_eq!(read(&s.rc), (false, 7, false));
     }
 }

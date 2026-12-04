@@ -415,12 +415,12 @@ async fn recv_any(ws: &mut Ws, wait: Duration) -> Option<Value> {
 /// Discard everything queued until the socket is quiet: an ACL edit or a
 /// role change re-fans every node, and those frames must not be read as the
 /// answer to what comes next.
-async fn settle(ws: &mut Ws) {
+pub(crate) async fn settle(ws: &mut Ws) {
     while recv_any(ws, Duration::from_millis(1_500)).await.is_some() {}
 }
 
 /// (Re-)join the overlay and return the netmap that answers it.
-async fn join(ws: &mut Ws, seed: u8) -> Value {
+pub(crate) async fn join(ws: &mut Ws, seed: u8) -> Value {
     settle(ws).await;
     let msg = json!({
         "t": "rc:overlay.join",
@@ -445,7 +445,7 @@ async fn join(ws: &mut Ws, seed: u8) -> Value {
     }
 }
 
-fn peer_ids(netmap: &Value) -> BTreeSet<String> {
+pub(crate) fn peer_ids(netmap: &Value) -> BTreeSet<String> {
     netmap["peers"]
         .as_array()
         .unwrap()
@@ -456,7 +456,12 @@ fn peer_ids(netmap: &Value) -> BTreeSet<String> {
 
 /// The first `rc:overlay.netmap_delta` within `wait` that removes `node`
 /// (`removed`), or upserts it (`!removed`).
-async fn delta_for(ws: &mut Ws, node: &str, removed: bool, wait: Duration) -> Option<Value> {
+pub(crate) async fn delta_for(
+    ws: &mut Ws,
+    node: &str,
+    removed: bool,
+    wait: Duration,
+) -> Option<Value> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -482,7 +487,7 @@ async fn delta_for(ws: &mut Ws, node: &str, removed: bool, wait: Duration) -> Op
     }
 }
 
-async fn node_id_of(app: &TestApp, seeded: &SeededTenant, machine_id: &str) -> String {
+pub(crate) async fn node_id_of(app: &TestApp, seeded: &SeededTenant, machine_id: &str) -> String {
     app.state
         .network()
         .overlay_nodes
