@@ -585,7 +585,7 @@ pub async fn dispatch(
                 // waited (`crate::access`): refused with the reason a new call
                 // would be, and the command ended on the device. The row also
                 // names the identity it was sent to and how long it was out,
-                // so it reads as a call that reached the device
+                // so it reads as a call that was sent to the device
                 // (`ExecAuditEvent::ran_as`), never as a refusal at the gates.
                 Err(HubError::AccessEnded(reason)) => {
                     audit.ran_as = Some(sent_as.to_string());

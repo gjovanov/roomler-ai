@@ -215,7 +215,7 @@ describe('the exec audit on a phone (FR-116 P3d)', () => {
     expect(desk.find('td[data-label="Ran as"]').exists()).toBe(false)
   })
 
-  it('reads "access ended" before the gate on a call that reached the device, and the gate alone on a refusal (FR-163)', async () => {
+  it('reads "access ended" before the gate on a call that was sent to the device, and the gate alone on a refusal (FR-163)', async () => {
     const ended = {
       ...execEntry(0, 'long-job'),
       exit_code: null,

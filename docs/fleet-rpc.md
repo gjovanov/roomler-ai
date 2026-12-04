@@ -228,7 +228,7 @@ An end (`end_call`, [`access.rs:329`](../crates/modules/fleet/src/access.rs#L329
    holds that reason in `denied`, with `ran_as`, the identity the command was
    sent to, and `duration_ms`, the time from the push to the end
    ([`agent_exec.rs:590`](../crates/modules/fleet/src/agent_exec.rs#L590)). A row
-   with both `denied` and `ran_as` set is a call that reached the device and
+   with both `denied` and `ran_as` set is a call that was sent to the device and
    ended before its result: the command may have run until the device stopped
    it. The admin list reads it as "access ended", the gate's label after it. The
    end and the device's answer each take the call's waiter in one step
@@ -237,12 +237,18 @@ An end (`end_call`, [`access.rs:329`](../crates/modules/fleet/src/access.rs#L329
    whichever takes it answers the caller, and only it. The caller of a command
    for the device's SYSTEM service is answered the same way, through its wait
    (`await_service_result`,
-   [`exec_service.rs:501`](../crates/modules/fleet/src/exec_service.rs#L501)).
+   [`exec_service.rs:513`](../crates/modules/fleet/src/exec_service.rs#L513)).
    When the service claimed the command and the worker answered first, the
    caller waits for the row's result, parked again for its person on that device
    (`park_service_exec_again`,
    [`hub/access.rs:144`](../crates/modules/fleet/src/hub/access.rs#L144)), so a
-   pass still ends the call;
+   pass still ends the call. It is parked again once
+   ([`exec_service.rs:495`](../crates/modules/fleet/src/exec_service.rs#L495)).
+   A pass that runs between the worker's answer and that re-park finds no call
+   to end, and the next pass or the periodic re-check (`rc.access_recheck_secs`)
+   ends it. After a second worker answer the call is not parked again
+   ([`exec_service.rs:510`](../crates/modules/fleet/src/exec_service.rs#L510)),
+   and it then ends at the row's result or its deadline;
 2. withdraws a command for the device's SYSTEM service from its queue
    (`exec_pending.cancel`), so a claim after the withdrawal does not start it;
 3. tells the device `rc:rpc.cancel`, which ends the command at whatever point it
@@ -251,7 +257,13 @@ An end (`end_call`, [`access.rs:329`](../crates/modules/fleet/src/access.rs#L329
    sends it. A device that is away at that moment, or connected to another pod,
    runs the command to its own limit (at most 5 min, `exec_limits::MAX_TIMEOUT_MS`,
    [`models.rs:1918`](../crates/remote_control/src/models.rs#L1918)), and its
-   late result is dropped.
+   late result is dropped. The waiter is parked just before the call is sent
+   (`exec_on_agent`, [`hub.rs:3429-3438`](../crates/modules/fleet/src/hub.rs#L3429);
+   `start_exec`, [`hub.rs:3479-3486`](../crates/modules/fleet/src/hub.rs#L3479)),
+   so an end that lands in that instant can send its cancel first. A worker that
+   does not hold the request then runs the command to its own limit. On the
+   SYSTEM service path the row's withdrawal comes first (item 2), so the claim
+   fails.
 
 ```mermaid
 sequenceDiagram
