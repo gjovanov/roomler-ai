@@ -30,7 +30,7 @@ fn echo_hello() -> &'static str {
 /// Spawn the agent signalling loop, mirroring `run_cmd`'s wiring. Local copy
 /// rather than a shared helper because this module needs to vary the config
 /// (`exec_enabled`) per test, which is the whole point of gate 4.
-fn spawn_agent(
+pub(crate) fn spawn_agent(
     cfg: AgentConfig,
     stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
@@ -88,7 +88,7 @@ fn spawn_agent(
     })
 }
 
-async fn enrol(
+pub(crate) async fn enrol(
     app: &TestApp,
     seeded: &crate::fixtures::seed::SeededTenant,
     machine_id: &str,
@@ -121,7 +121,11 @@ async fn enrol(
 
 /// Wait for the agent's row to report online — the exec push needs a live WS,
 /// not just an enrolled row.
-async fn wait_online(app: &TestApp, seeded: &crate::fixtures::seed::SeededTenant, agent_id: &str) {
+pub(crate) async fn wait_online(
+    app: &TestApp,
+    seeded: &crate::fixtures::seed::SeededTenant,
+    agent_id: &str,
+) {
     for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let row: Value = app
@@ -142,7 +146,11 @@ async fn wait_online(app: &TestApp, seeded: &crate::fixtures::seed::SeededTenant
     panic!("agent never came online");
 }
 
-async fn set_org_exec(app: &TestApp, seeded: &crate::fixtures::seed::SeededTenant, on: bool) {
+pub(crate) async fn set_org_exec(
+    app: &TestApp,
+    seeded: &crate::fixtures::seed::SeededTenant,
+    on: bool,
+) {
     let resp = app
         .auth_put(
             &format!("/api/tenant/{}/exec-settings", seeded.tenant_id),
@@ -159,7 +167,7 @@ async fn set_org_exec(app: &TestApp, seeded: &crate::fixtures::seed::SeededTenan
     );
 }
 
-async fn set_device_policy(
+pub(crate) async fn set_device_policy(
     app: &TestApp,
     seeded: &crate::fixtures::seed::SeededTenant,
     agent_id: &str,
@@ -205,7 +213,10 @@ async fn run_exec(
     resp.json().await.unwrap()
 }
 
-async fn audit_rows(app: &TestApp, seeded: &crate::fixtures::seed::SeededTenant) -> Vec<Value> {
+pub(crate) async fn audit_rows(
+    app: &TestApp,
+    seeded: &crate::fixtures::seed::SeededTenant,
+) -> Vec<Value> {
     let body: Value = app
         .auth_get(
             &format!("/api/tenant/{}/exec-audit", seeded.tenant_id),

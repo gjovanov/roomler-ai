@@ -2087,6 +2087,9 @@ mod unix_priv {
 pub struct ExecEngine {
     sem: Arc<Semaphore>,
     inflight: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    /// FR-163 P2 — the Fleet RPC requests a cancel withdraws before they run
+    /// ([`Withdrawal`]), by request id.
+    withdrawals: Arc<Withdrawals>,
 }
 
 impl Default for ExecEngine {
@@ -2100,6 +2103,7 @@ impl ExecEngine {
         Self {
             sem: Arc::new(Semaphore::new(exec_limits::MAX_CONCURRENT_PER_AGENT)),
             inflight: Mutex::new(HashMap::new()),
+            withdrawals: Arc::default(),
         }
     }
 
@@ -2114,6 +2118,46 @@ impl ExecEngine {
             }
             None => false,
         }
+    }
+
+    /// FR-163 P2 — make the Fleet RPC request `request_id` withdrawable from
+    /// now until the returned [`Withdrawal`] drops: a cancel for it
+    /// ([`Self::withdraw`]) then ends it at whatever point it has reached.
+    /// Taken before the device's person is asked, and held until the request
+    /// is answered.
+    pub fn withdrawable(&self, request_id: &str) -> Withdrawal {
+        let token = tokio_util::sync::CancellationToken::new();
+        self.withdrawals
+            .map()
+            .insert(request_id.to_string(), token.clone());
+        Withdrawal {
+            withdrawals: self.withdrawals.clone(),
+            request_id: request_id.to_string(),
+            token,
+        }
+    }
+
+    /// FR-163 P2 — `rc:rpc.cancel`'s first step: withdraw `request_id` if it
+    /// has not run yet. Synchronous, so it is done before anything the cancel
+    /// spawns: a run that registers after the cancel looked for it still
+    /// sees the withdrawal ([`Self::run_fed`]). Returns whether the request
+    /// was withdrawable.
+    pub fn withdraw(&self, request_id: &str) -> bool {
+        match self.withdrawals.map().get(request_id) {
+            Some(token) => {
+                token.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `request_id` was withdrawn ([`Self::withdraw`]).
+    fn withdrawn(&self, request_id: &str) -> bool {
+        self.withdrawals
+            .map()
+            .get(request_id)
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
     }
 
     /// Run one command to completion (or timeout / cancel). Its stdin is
@@ -2168,6 +2212,12 @@ impl ExecEngine {
             .lock()
             .await
             .insert(req.request_id.clone(), cancel_tx);
+        // FR-163 P2 — a cancel that looked for the run before the insert above
+        // withdrew it first ([`Self::withdraw`]): nothing starts.
+        if self.withdrawn(&req.request_id) {
+            self.inflight.lock().await.remove(&req.request_id);
+            return ExecOutcome::failed("cancelled by the caller");
+        }
 
         info!(
             request_id = %req.request_id,
@@ -2561,6 +2611,44 @@ impl ExecEngine {
             duration_ms: 0,
             error,
         }
+    }
+}
+
+/// FR-163 P2 — the Fleet RPC requests a cancel may still withdraw, by request
+/// id: each with the token [`ExecEngine::withdraw`] fires.
+#[derive(Default)]
+struct Withdrawals(std::sync::Mutex<HashMap<String, tokio_util::sync::CancellationToken>>);
+
+impl Withdrawals {
+    /// The map, held for one operation at a time, never across an await.
+    fn map(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, tokio_util::sync::CancellationToken>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// FR-163 P2 — a Fleet RPC request a cancel may withdraw, from before the
+/// device's person is asked until it is answered
+/// ([`ExecEngine::withdrawable`]). Dropping it ends that.
+pub struct Withdrawal {
+    withdrawals: Arc<Withdrawals>,
+    request_id: String,
+    token: tokio_util::sync::CancellationToken,
+}
+
+impl Withdrawal {
+    /// Whether a cancel withdrew the request.
+    pub fn is_withdrawn(&self) -> bool {
+        self.token.is_cancelled()
+    }
+}
+
+impl Drop for Withdrawal {
+    fn drop(&mut self) {
+        self.withdrawals.map().remove(&self.request_id);
     }
 }
 
@@ -3243,6 +3331,51 @@ mod tests {
         );
         assert!(out.duration_ms < 10_000, "took {}ms", out.duration_ms);
         assert!(!eng.cancel("cancel-me").await, "should be deregistered");
+    }
+
+    /// FR-163 P2 — a request a cancel withdrew before its run registered
+    /// never starts: the run answers that the caller cancelled it, and
+    /// nothing ran. After its answer, a cancel withdraws nothing.
+    #[tokio::test]
+    async fn a_withdrawn_request_never_starts() {
+        let eng = engine();
+        let mut r = req(echo_hello());
+        r.request_id = "withdrawn-first".into();
+        let withdrawal = eng.withdrawable("withdrawn-first");
+        assert!(eng.withdraw("withdrawn-first"));
+        assert!(withdrawal.is_withdrawn());
+
+        let out = eng.run(r, &Redactor::default()).await;
+        assert_eq!(out.error.as_deref(), Some("cancelled by the caller"));
+        assert!(
+            out.stdout.is_empty() && out.exit_code.is_none(),
+            "nothing ran: {out:?}"
+        );
+        assert!(
+            !eng.cancel("withdrawn-first").await,
+            "nothing is left in flight"
+        );
+        drop(withdrawal);
+        assert!(
+            !eng.withdraw("withdrawn-first"),
+            "answered: nothing to withdraw"
+        );
+    }
+
+    /// FR-163 P2 — a withdrawable request that no cancel withdrew runs as
+    /// any other, and a name that is no request's withdraws nothing.
+    #[tokio::test]
+    async fn a_request_no_cancel_withdrew_runs() {
+        let eng = engine();
+        let mut r = req(echo_hello());
+        r.request_id = "kept".into();
+        let withdrawal = eng.withdrawable("kept");
+        assert!(!eng.withdraw("someone-else"));
+
+        let out = eng.run(r, &Redactor::default()).await;
+        assert!(out.error.is_none(), "error was {:?}", out.error);
+        assert!(out.stdout.contains("hello"), "stdout was {:?}", out.stdout);
+        assert!(!withdrawal.is_withdrawn());
     }
 
     #[tokio::test]

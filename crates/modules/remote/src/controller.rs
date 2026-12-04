@@ -1093,6 +1093,8 @@ pub fn error_code(e: &roomler_ai_remote_control::Error) -> &'static str {
         // "update the agent" vs "the device stopped answering".
         ExecUnsupported(_) => "exec_unsupported",
         ExecTimeout(_) => "exec_timeout",
+        // FR-163 P2 — a Fleet RPC caller whose access ended.
+        AccessEnded(_) => "permission_denied",
         Mongo(_) => "internal",
         Bson(_) => "internal",
         Json(_) => "internal",

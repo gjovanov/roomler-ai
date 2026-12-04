@@ -31,15 +31,19 @@
 //!
 //! `rc.access_ends` is the kill switch of the ends (the hooks and the
 //! re-check). The admission rule does not depend on it.
+//!
+//! The cause, the line of an end, the pods a change is asked of and the
+//! queue of passes are fleet's (`roomler_ai_mod_fleet::access`), shared with
+//! fleet's own end of Fleet RPC calls; [`Cause`] and [`PassQueue`] are
+//! re-exported here.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bson::oid::ObjectId;
-use roomler_ai_mod_fleet::hub::AccessHolder;
+use roomler_ai_mod_fleet::access::{Ended, ask_other_pods, ended, recheck_asked};
 use roomler_ai_remote_control::models::ConsentMode;
 use roomler_ai_services::dao::base::DaoError;
 use roomler_core::MembershipLifecycle;
@@ -49,45 +53,13 @@ use crate::RemoteState;
 use crate::controller::{ResumeGate, access_decision};
 use crate::pass_queue::{PASS_DELAY, PassQueue};
 
+pub use roomler_ai_mod_fleet::access::Cause;
+
 /// The `PodBus` class a pod asks another with: "decide again the sessions you
 /// hold on this org's devices" (`tenant_id`, optionally narrowed to one
 /// controller, `user_id`, with the change's `cause`). Answered at once, with
 /// the pass queued ([`wire_recheck`]).
 pub(crate) const ACCESS_RECHECK: &str = "rc.access_recheck";
-
-/// The `alert` field of the line about a pod a change could not reach.
-const ALERT_UNREACHED: &str = "rc_access_unreached";
-
-/// What an access refusal or end answers to: the `cause` field of its line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Cause {
-    /// The person is not a member of the device's org.
-    MemberRemoved,
-    /// The person is a member without the right to control the device: the
-    /// permission, or a place on the device's allow-list.
-    RightRemoved,
-    /// A pod's periodic re-check found the session not admitted.
-    Recheck,
-}
-
-impl Cause {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Cause::MemberRemoved => "member_removed",
-            Cause::RightRemoved => "right_removed",
-            Cause::Recheck => "recheck",
-        }
-    }
-
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "member_removed" => Some(Cause::MemberRemoved),
-            "right_removed" => Some(Cause::RightRemoved),
-            "recheck" => Some(Cause::Recheck),
-            _ => None,
-        }
-    }
-}
 
 /// FR-163 — owning the device admits its owner only while the owner is a
 /// member of the device's org. `member` is the membership read: `Ok` for a
@@ -169,15 +141,6 @@ pub(crate) fn refused(
     }
 }
 
-/// The INFO line of an end.
-fn ended(h: &AccessHolder, cause: Cause, why: &str) {
-    info!(
-        user = %h.controller_user_id, agent = %h.agent_id, session = %h.session_id.to_hex(),
-        cause = cause.as_str(), %why,
-        "rc access ended"
-    );
-}
-
 /// One pass over the sessions this pod's hub holds: those on `tenant`'s
 /// devices when it is `Some`, and only `user`'s when that is. Each is decided
 /// from the database ([`access_decision`], the decision a resume runs). A
@@ -199,7 +162,13 @@ pub(crate) async fn recheck_here(
             ResumeGate::Allow { .. } => {}
             ResumeGate::Deny(why, _) => {
                 if hub.end_for_access(&h) {
-                    ended(&h, cause, &why);
+                    ended(
+                        h.controller_user_id,
+                        h.agent_id,
+                        Ended::Session(h.session_id),
+                        cause,
+                        &why,
+                    );
                     ended_here += 1;
                 }
             }
@@ -211,73 +180,6 @@ pub(crate) async fn recheck_here(
         }
     }
     ended_here
-}
-
-/// The pods other than this one that hold the socket of one of `tenant`'s
-/// devices: the ones whose hub may hold a session on them. Read from the
-/// devices' presence records, for the ids of the org's live devices (read
-/// alone, with a projection). Empty without Redis (one pod).
-async fn other_pods(state: &RemoteState, tenant: ObjectId) -> Vec<String> {
-    let Some(redis) = state.redis_pubsub.as_ref() else {
-        return Vec::new();
-    };
-    let ids = match state.fleet.agents.live_ids_for_tenant(tenant).await {
-        Ok(ids) => ids,
-        Err(e) => {
-            warn!(%tenant, %e, alert = ALERT_UNREACHED,
-                "rc access: the org's devices could not be read; the other pods' re-checks end what the change does not admit");
-            return Vec::new();
-        }
-    };
-    let hexes: Vec<String> = ids.iter().map(|id| id.to_hex()).collect();
-    let records = match redis.agent_presence_get_many(&hexes).await {
-        Ok(records) => records,
-        Err(e) => {
-            warn!(%tenant, %e, alert = ALERT_UNREACHED,
-                "rc access: the devices' presence could not be read; the other pods' re-checks end what the change does not admit");
-            return Vec::new();
-        }
-    };
-    let me = state.pod.pod_id.as_str();
-    let pods: HashSet<String> = records
-        .into_iter()
-        .flatten()
-        .filter_map(|raw| roomler_core::cluster::directory::OwnerRecord::parse(&raw))
-        .map(|r| r.pod_id)
-        .filter(|pod| !pod.is_empty() && pod != me)
-        .collect();
-    let mut pods: Vec<String> = pods.into_iter().collect();
-    pods.sort();
-    pods
-}
-
-/// Ask every other pod that holds one of `tenant`'s devices to run
-/// [`recheck_here`] for the change: each answers at once and queues the pass
-/// ([`wire_recheck`]). A pod that does not answer is logged, and its own
-/// re-check is the floor.
-async fn ask_other_pods(
-    state: &RemoteState,
-    tenant: ObjectId,
-    user: Option<ObjectId>,
-    cause: Cause,
-) {
-    let Some(bus) = state.cluster_bus.clone() else {
-        return;
-    };
-    let body = serde_json::json!({
-        "tenant_id": tenant.to_hex(),
-        "user_id": user.map(|u| u.to_hex()),
-        "cause": cause.as_str(),
-    });
-    for pod in other_pods(state, tenant).await {
-        if let Err(e) = bus.request(&pod, ACCESS_RECHECK, body.clone()).await {
-            warn!(
-                %tenant, user = ?user.map(|u| u.to_hex()), %pod, %e,
-                cause = cause.as_str(), alert = ALERT_UNREACHED,
-                "rc access: a pod holding a device of the org did not answer; its own re-check ends what the change does not admit"
-            );
-        }
-    }
 }
 
 /// Answer [`ACCESS_RECHECK`] on this pod's bus. Called once, at the module's
@@ -300,18 +202,7 @@ pub(crate) fn wire_recheck(state: &RemoteState) {
             if state.settings.rc.access_bus_drop {
                 return Err("dropped".to_string());
             }
-            let oid = |key: &str| {
-                body.get(key)
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| ObjectId::parse_str(s).ok())
-            };
-            let tenant = oid("tenant_id").ok_or_else(|| "bad tenant_id".to_string())?;
-            let user = oid("user_id");
-            let cause = body
-                .get("cause")
-                .and_then(|v| v.as_str())
-                .and_then(Cause::parse)
-                .ok_or_else(|| "bad cause".to_string())?;
+            let (tenant, user, cause) = recheck_asked(&body)?;
             if !state.settings.rc.access_ends {
                 return Ok(serde_json::json!({ "queued": false }));
             }
@@ -411,7 +302,14 @@ impl MembershipLifecycle for AccessHooks {
         .await;
         let state = self.state.clone();
         tokio::spawn(async move {
-            ask_other_pods(&state, tenant_id, Some(user_id), Cause::MemberRemoved).await;
+            ask_other_pods(
+                &state.fleet,
+                ACCESS_RECHECK,
+                tenant_id,
+                Some(user_id),
+                Cause::MemberRemoved,
+            )
+            .await;
         });
         Ok(())
     }
@@ -429,7 +327,14 @@ impl MembershipLifecycle for AccessHooks {
             let state = state.clone();
             async move {
                 recheck_here(&state, Some(tenant), None, Cause::RightRemoved).await;
-                ask_other_pods(&state, tenant, None, Cause::RightRemoved).await;
+                ask_other_pods(
+                    &state.fleet,
+                    ACCESS_RECHECK,
+                    tenant,
+                    None,
+                    Cause::RightRemoved,
+                )
+                .await;
             }
         });
     }
@@ -483,13 +388,5 @@ mod tests {
             assert_eq!(consent_route(mode, &Ok(true)), mode);
             assert_eq!(consent_route(mode, &failed()), mode);
         }
-    }
-
-    #[test]
-    fn a_cause_reads_back_as_it_is_written() {
-        for cause in [Cause::MemberRemoved, Cause::RightRemoved, Cause::Recheck] {
-            assert_eq!(Cause::parse(cause.as_str()), Some(cause));
-        }
-        assert_eq!(Cause::parse("ssh"), None);
     }
 }
