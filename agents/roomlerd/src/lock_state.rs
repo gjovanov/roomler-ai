@@ -50,9 +50,11 @@
 //! fire WTS_SESSION_LOCK but DOES switch the input desktop.
 //!
 //! **FR-164 — one lock state.** "Is the console locked" has ONE answer for
-//! every caller: [`console_lock`]. It reads the console session's own lock
-//! state from WTS first, and the input desktop's name only when WTS cannot
-//! answer, and the answer says which one answered ([`LockSource`]). The input
+//! every caller: [`console_lock`]. It reads the lock state of the session this
+//! device shows from WTS first ([`session_to_ask`]: the daemon's own session,
+//! or the console's for the service in session 0), and the input desktop's
+//! name only when WTS cannot answer, and the answer says which one answered
+//! ([`LockSource`]). The input
 //! desktop's name answers a different question: does input reach the desktop
 //! this process reads from, which a UAC prompt or another secure desktop
 //! changes too; and its answer depends on the caller's window station (FR-34
@@ -102,7 +104,11 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
 ///     failure than falsely-unlocked.
 ///   - `desktop_name`: when access succeeded, the name returned
 ///     (e.g. `"Default"`). Empty string when access failed.
-pub fn classify(access_ok: bool, desktop_name: &str) -> LockState {
+///
+/// Private (FR-164): it answers for the input desktop's probe, which only
+/// this module reads, so the compiler holds every path to it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn classify(access_ok: bool, desktop_name: &str) -> LockState {
     if !access_ok {
         return LockState::Locked;
     }
@@ -133,7 +139,11 @@ pub fn classify(access_ok: bool, desktop_name: &str) -> LockState {
 /// ⚠️ On **Windows 7 / Server 2008 R2** the LOCK/UNLOCK meanings are
 /// REVERSED (a documented Microsoft defect). The fleet is Win10/11; if
 /// that ever changes, gate this on the OS build before trusting it.
-pub fn classify_session_flags(flags: i32) -> Option<LockState> {
+///
+/// Private (FR-164), as [`classify`] is: only this module's WTS probe reads
+/// the flags.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn classify_session_flags(flags: i32) -> Option<LockState> {
     match flags {
         0 => Some(LockState::Locked),   // WTS_SESSIONSTATE_LOCK
         1 => Some(LockState::Unlocked), // WTS_SESSIONSTATE_UNLOCK
@@ -146,8 +156,8 @@ pub fn classify_session_flags(flags: i32) -> Option<LockState> {
 /// FR-164 — which reading answered "is the console locked".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockSource {
-    /// The console session's own lock state, as Windows reports it for that
-    /// session (WTS: `WTSSessionInfoEx`'s session flags).
+    /// The lock state of the session this device shows, as Windows reports it
+    /// for that session (WTS: `WTSSessionInfoEx`'s session flags).
     Wts,
     /// The input desktop's name: read only when the session's own state
     /// cannot answer, or under the kill switch ([`adopt_from_session`]).
@@ -169,7 +179,9 @@ impl LockSource {
     }
 }
 
-/// What the console session's own lock state said.
+/// What the session's own lock state said: the session this device shows
+/// ([`session_to_ask`]), or the console session where a caller's reading
+/// before FR-164 asked that one ([`Asked`]).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Session {
@@ -177,7 +189,8 @@ enum Session {
     Is(LockState),
     /// No session is attached to the console.
     NoConsole,
-    /// The state could not be read: the query failed, or it is unknown.
+    /// The state could not be read: the query failed, or it is unknown, or
+    /// this process's own session could not be read.
     Unread,
 }
 
@@ -307,6 +320,59 @@ fn reading_for(caller: Caller, from_session: bool) -> Reading {
     }
 }
 
+/// FR-164 — which session's own lock state a reading asks WTS about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// The session this device shows ([`session_to_ask`]).
+    Screen,
+    /// The console session: what the consent notice and the cross-adapter
+    /// trigger asked before FR-164, which the kill switch gives back.
+    Console,
+}
+
+impl Reading {
+    /// The session this reading asks WTS about; `None` for the input
+    /// desktop's name alone, which asks none.
+    fn asks(self) -> Option<Asked> {
+        match self {
+            Reading::SessionFirst => Some(Asked::Screen),
+            Reading::SessionThenName | Reading::SessionOnly => Some(Asked::Console),
+            Reading::DesktopName => None,
+        }
+    }
+}
+
+/// What WTS is asked about, once the sessions are read.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToAsk {
+    /// This session's own lock state.
+    Session(u32),
+    /// This process's own session could not be read: the state reads as
+    /// unread, and the input desktop's name answers where D3 lets it.
+    Unread,
+    /// No session is attached to the console (for a process in session 0).
+    NoConsole,
+}
+
+/// Pure: the session WTS is asked about, from this process's own session and
+/// the console's. `Screen` is the session this device shows, by the daemon's
+/// one definition (`localapi::screen_session`): its own session when that is
+/// not session 0 (a worker, or a per-user install, over Remote Desktop too,
+/// where the console holds someone else's session), else the console's (the
+/// service in session 0). `Console` is the console session.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn session_to_ask(asked: Asked, own: Option<u32>, console: Option<u32>) -> ToAsk {
+    match asked {
+        Asked::Screen => match tunnel_core::localapi::screen_session(own, console) {
+            Some(session) => ToAsk::Session(session),
+            None if own.is_none() => ToAsk::Unread,
+            None => ToAsk::NoConsole,
+        },
+        Asked::Console => console.map_or(ToAsk::NoConsole, ToAsk::Session),
+    }
+}
+
 /// FR-164's kill switch (`lock_from_session`): on, the default, every caller
 /// reads the session's own state first; off, each reads what it read before
 /// ([`Caller`]). Set only by [`adopt_from_session`].
@@ -367,22 +433,23 @@ struct NameSays {
 }
 
 /// Pure: the lock question's precedence over stand-ins. `session` is the
-/// console session's own state; `name` is the input desktop's name, read
-/// only when the reading needs it.
+/// session's own state, asked about the session the reading names
+/// ([`Reading::asks`]); `name` is the input desktop's name, read only when
+/// the reading needs it.
 fn answer(
     reading: Reading,
     session_source: LockSource,
-    session: impl FnOnce() -> Session,
+    session: impl FnOnce(Asked) -> Session,
     name: impl FnOnce() -> NameSays,
 ) -> ConsoleLock {
-    if reading == Reading::DesktopName {
+    let Some(asked) = reading.asks() else {
         return ConsoleLock {
             answer: Some((name().before, LockSource::Desktop)),
             session: None,
             fell_back: false,
         };
-    }
-    let said = session();
+    };
+    let said = session(asked);
     if let Session::Is(state) = said {
         return ConsoleLock {
             answer: Some((state, session_source)),
@@ -409,8 +476,9 @@ fn answer(
 }
 
 /// FR-164 — THE answer to "is the console locked", for every caller: the
-/// console session's own lock state first (WTS on Windows, the lock hint on
-/// a Mac), and the input desktop's name only when that cannot answer. Off
+/// lock state of the session this device shows first (WTS on Windows, the
+/// lock hint on a Mac), and the input desktop's name only when that cannot
+/// answer. Off
 /// Windows the input desktop's name never answers (there is no secure
 /// desktop to name), and on Linux nothing here does: its callers read
 /// logind's hint themselves.
@@ -699,37 +767,70 @@ fn system_arm() -> bool {
 fn observe(system: bool) -> (Observed, String) {
     #[cfg(target_os = "windows")]
     {
-        let read = win::input_desktop_probe();
-        let console = answer(
-            Caller::Monitor.reading(),
-            SESSION_SOURCE,
-            win::session_lock_probe,
-            || read.says(win::on_interactive_station),
-        );
-        let seen = Observed {
-            desktop: read.state(),
-            console,
+        observed_from(
             system,
-        };
-        (seen, read.name().to_string())
+            &win::input_desktop_probe(),
+            win::session_lock_probe,
+            win::on_interactive_station,
+        )
     }
     #[cfg(not(target_os = "windows"))]
     {
-        // Off Windows the monitor reads nothing: no secure desktop hides the
-        // screen, and a Mac's lock hint must never paint the overlay or hold
-        // input there.
-        let seen = Observed {
-            desktop: LockState::Unlocked,
-            console: ConsoleLock::UNREAD,
-            system,
-        };
-        (seen, "Default".to_string())
+        nothing_observed(system)
     }
+}
+
+/// Pure: one poll's row from one read of the input desktop (`read`) and the
+/// session's own state (`session`, asked after the desktop, as the probes
+/// always ran), with the name the read reported.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn observed_from(
+    system: bool,
+    read: &Desktop,
+    session: impl FnOnce(Asked) -> Session,
+    on_interactive_station: impl FnOnce() -> bool,
+) -> (Observed, String) {
+    let console = answer(Caller::Monitor.reading(), SESSION_SOURCE, session, || {
+        read.says(on_interactive_station)
+    });
+    let seen = Observed {
+        desktop: read.state(),
+        console,
+        system,
+    };
+    (seen, read.name().to_string())
+}
+
+/// FR-164 — what a poll reads when its read did not return (its probe
+/// panicked): D1's row for a failed probe of the input desktop, with nothing
+/// read of the session, so a User worker holds, as on a probe error, and the
+/// SystemContext arm holds nothing. Off Windows the monitor reads nothing.
+fn failed_read(system: bool) -> (Observed, String) {
+    #[cfg(target_os = "windows")]
+    {
+        observed_from(system, &Desktop::ProbeError, |_| Session::Unread, || false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        nothing_observed(system)
+    }
+}
+
+/// Off Windows the monitor reads nothing: no secure desktop hides the screen,
+/// and a Mac's lock hint must never paint the overlay or hold input there.
+#[cfg(not(target_os = "windows"))]
+fn nothing_observed(system: bool) -> (Observed, String) {
+    let seen = Observed {
+        desktop: LockState::Unlocked,
+        console: ConsoleLock::UNREAD,
+        system,
+    };
+    (seen, "Default".to_string())
 }
 
 #[cfg(target_os = "windows")]
 mod win {
-    use super::{Desktop, Session, classify_session_flags};
+    use super::{Asked, Desktop, Session, ToAsk, classify_session_flags, session_to_ask};
     use crate::win_service::desktop;
 
     /// One read of the input desktop from this process: the desktop
@@ -820,11 +921,13 @@ mod win {
                 .is_ok_and(|name| name.eq_ignore_ascii_case("WinSta0"))
     }
 
-    /// The console session's own lock state, via **WTS**, independent of
-    /// the caller's window station. [`Session::NoConsole`] when no session
-    /// is attached to the console; [`Session::Unread`] when the query fails
-    /// or the OS reports `WTS_SESSIONSTATE_UNKNOWN`, so the caller can fall
-    /// back.
+    /// A session's own lock state, via **WTS**, independent of the caller's
+    /// window station: the session this device shows, or the console
+    /// session for a reading that asked that one before FR-164
+    /// ([`session_to_ask`]). [`Session::NoConsole`] when no session is
+    /// attached to the console where one is needed; [`Session::Unread`] when
+    /// this process's own session cannot be read, the query fails, or the OS
+    /// reports `WTS_SESSIONSTATE_UNKNOWN`, so the caller can fall back.
     ///
     /// **FR-34 P3b — why this exists.** The input desktop's probe
     /// ([`input_desktop_probe`]) classifies via `OpenInputDesktop`, whose
@@ -838,21 +941,22 @@ mod win {
     /// so `OpenInputDesktop` there classifies `Unlocked` no matter what
     /// the interactive session is doing. On a perMachine/SYSTEM host the
     /// old consent probe therefore could NEVER report Locked. WTS asks
-    /// the OS about the console session directly, from any station.
-    /// FR-164 makes it the first reading of every caller.
-    pub(super) fn session_lock_probe() -> Session {
+    /// the OS about a session directly, from any station.
+    /// FR-164 makes it the first reading of every caller, asked about the
+    /// session this device shows: for a per-user install used over Remote
+    /// Desktop that is its own session, not the one at the console.
+    pub(super) fn session_lock_probe(asked: Asked) -> Session {
         use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::System::RemoteDesktop::{
-            WTS_CURRENT_SERVER_HANDLE, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW,
-            WTSQuerySessionInformationW, WTSSessionInfoEx,
+            WTS_CURRENT_SERVER_HANDLE, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
+            WTSSessionInfoEx,
         };
 
-        // 0xFFFFFFFF = no session currently attached to the console
-        // (headless / pre-login) — nothing to report a lock for.
-        let session_id = unsafe { WTSGetActiveConsoleSessionId() };
-        if session_id == u32::MAX {
-            return Session::NoConsole;
-        }
+        let session_id = match session_to_ask(asked, own_session(), console_session()) {
+            ToAsk::Session(session) => session,
+            ToAsk::Unread => return Session::Unread,
+            ToAsk::NoConsole => return Session::NoConsole,
+        };
 
         let mut buffer: *mut u16 = std::ptr::null_mut();
         let mut bytes: u32 = 0;
@@ -895,6 +999,26 @@ mod win {
         unsafe { WTSFreeMemory(buffer as *mut core::ffi::c_void) };
         result.map_or(Session::Unread, Session::Is)
     }
+
+    /// The session this process runs in, `None` when it cannot be read.
+    fn own_session() -> Option<u32> {
+        use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        let mut session = 0u32;
+        // SAFETY: `session` is a valid out-pointer for the call, and the id
+        // is this process's own.
+        let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+        (ok != 0).then_some(session)
+    }
+
+    /// The session attached to the console, `None` when there is none
+    /// (`0xFFFFFFFF`: headless, or between sessions).
+    fn console_session() -> Option<u32> {
+        use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+        // SAFETY: no arguments, no preconditions.
+        let session = unsafe { WTSGetActiveConsoleSessionId() };
+        (session != u32::MAX).then_some(session)
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -908,8 +1032,9 @@ mod nowin {
     /// panel is out of sight behind a locked screen, as Windows' is on the
     /// secure desktop, so the controller is told to unlock first. Nothing
     /// outside a GUI session (the root half) and with `ROOMLERD_LOCK_HINT=0`.
-    /// Linux answers nothing here: its callers read logind themselves.
-    pub(super) fn session_lock_probe() -> Session {
+    /// Linux answers nothing here: its callers read logind themselves. A
+    /// Mac's daemon reads its own session, whichever one a reading asks.
+    pub(super) fn session_lock_probe(_asked: super::Asked) -> Session {
         #[cfg(target_os = "macos")]
         if super::lock_hint_enabled()
             && let Some(locked) = super::mac_locked_hint()
@@ -1014,6 +1139,14 @@ pub const LOCK_SCREEN_INPUT: &str = if cfg!(target_os = "linux") {
 /// keyframe edges each read the row they need. A transition is either reading
 /// moving.
 ///
+/// FR-164 — every read, the first one included, runs through
+/// `spawn_blocking` ([`read_off_runtime`]): it asks WTS, a call into the
+/// session manager, which can answer slowly while sessions change (a
+/// sign-in, a lock or an unlock, a user switch, a Remote Desktop connect),
+/// and a runtime worker thread must not wait on it. A read that does not
+/// return (its probe panicked) reads as a failed probe ([`failed_read`]),
+/// and the monitor goes on.
+///
 /// ⚠️ The task ends when `until` is cancelled — the SESSION's end
 /// (#1738). Dropping the returned `JoinHandle` does NOT stop it: tokio
 /// detaches a task whose handle is dropped, it never aborts one. The
@@ -1022,25 +1155,34 @@ pub const LOCK_SCREEN_INPUT: &str = if cfg!(target_os = "linux") {
 /// only when the SENDER — owned by this task — drops. Before #1738 the
 /// host-locked emitter was exactly such a consumer, so every session
 /// left its monitor and its emitter polling for the life of the daemon.
-pub fn spawn_monitor(
-    until: tokio_util::sync::CancellationToken,
+/// A read in flight does not hold the end up: the task ends at once, and
+/// the read's answer is dropped when it comes.
+pub async fn spawn_monitor(
+    until: &tokio_util::sync::CancellationToken,
 ) -> (
     tokio::sync::watch::Receiver<Observed>,
     tokio::task::JoinHandle<()>,
 ) {
-    spawn_monitor_every(POLL_INTERVAL, until)
+    spawn_monitor_with(POLL_INTERVAL, until.clone(), system_arm(), observe).await
 }
 
-/// [`spawn_monitor`] at `interval` (the tests poll fast).
-fn spawn_monitor_every(
+/// [`spawn_monitor`] at `interval`, each read through `probe` (the tests poll
+/// fast, and stand a probe in).
+async fn spawn_monitor_with<P>(
     interval: Duration,
     until: tokio_util::sync::CancellationToken,
+    system: bool,
+    probe: P,
 ) -> (
     tokio::sync::watch::Receiver<Observed>,
     tokio::task::JoinHandle<()>,
-) {
-    let system = system_arm();
-    let (initial, initial_name) = observe(system);
+)
+where
+    P: Fn(bool) -> (Observed, String) + Send + Sync + 'static,
+{
+    let probe = std::sync::Arc::new(probe);
+    let mut failing = false;
+    let (initial, initial_name) = read_off_runtime(&probe, system, &mut failing).await;
     tracing::info!(
         state = ?initial.desktop,
         desktop = %initial_name,
@@ -1074,8 +1216,13 @@ fn spawn_monitor_every(
             // bugs by showing whether the probe saw "Default" (so
             // the bug is downstream) or "Winlogon"/other (so the
             // probe IS the bug). FR-164 — and the console's lock, with
-            // the reading that gave it.
-            let (current, observed_name) = observe(system);
+            // the reading that gave it, read off the runtime's threads; the
+            // session's end does not wait for a read in flight.
+            let (current, observed_name) = tokio::select! {
+                biased;
+                _ = until.cancelled() => return,
+                read = read_off_runtime(&probe, system, &mut failing) => read,
+            };
             if current.desktop != last.desktop || current.console.state() != last.console.state() {
                 tracing::info!(
                     from = ?last.desktop,
@@ -1096,18 +1243,49 @@ fn spawn_monitor_every(
     (rx, handle)
 }
 
+/// FR-164 — one of the monitor's reads, through `spawn_blocking`, so a slow
+/// answer from WTS parks a thread of the blocking pool, never a runtime
+/// worker thread. A read whose probe panicked reads as [`failed_read`];
+/// `failing` keeps that to one WARN for a run of such reads, and the next
+/// read that returns ends the run.
+async fn read_off_runtime<P>(
+    probe: &std::sync::Arc<P>,
+    system: bool,
+    failing: &mut bool,
+) -> (Observed, String)
+where
+    P: Fn(bool) -> (Observed, String) + Send + Sync + 'static,
+{
+    let probe = std::sync::Arc::clone(probe);
+    match tokio::task::spawn_blocking(move || probe(system)).await {
+        Ok(read) => {
+            *failing = false;
+            read
+        }
+        Err(e) => {
+            if !std::mem::replace(failing, true) {
+                tracing::warn!(
+                    error = %e,
+                    "lock_state: a lock reading did not return; read as a failed probe until one does"
+                );
+            }
+            failed_read(system)
+        }
+    }
+}
+
 /// FR-164 — readings as each source gives them, for the callers' cells.
 #[cfg(test)]
 pub(crate) mod stand_in {
     use super::*;
 
-    /// The console session's own state answered (WTS), and input is on
+    /// The session's own state answered (WTS), and input is on
     /// `Default`.
     pub(crate) fn wts(state: LockState) -> LockedOrSecure {
         let lock = answer(
             Reading::SessionFirst,
             LockSource::Wts,
-            || Session::Is(state),
+            |_| Session::Is(state),
             || unreachable!("the session's own state answered"),
         );
         locked_or_secure(lock, || true)
@@ -1119,7 +1297,7 @@ pub(crate) mod stand_in {
         let lock = answer(
             Reading::SessionFirst,
             LockSource::Wts,
-            || Session::Is(LockState::Unlocked),
+            |_| Session::Is(LockState::Unlocked),
             || unreachable!("the session's own state answered"),
         );
         locked_or_secure(lock, || false)
@@ -1136,10 +1314,55 @@ pub(crate) mod stand_in {
         let lock = answer(
             Reading::SessionFirst,
             LockSource::Wts,
-            || said,
+            |_| said,
             || Desktop::ProbeError.says(|| true),
         );
         locked_or_secure(lock, || true)
+    }
+
+    /// How long a stand-in probe waits at a [`Gate`].
+    pub(crate) const WITHIN: Duration = Duration::from_secs(5);
+
+    /// FR-164 — a gate a stand-in probe waits at until a task on the runtime
+    /// lets it through. On a current-thread runtime no task can run while a
+    /// probe holds the runtime's one thread, so a probe read there is never
+    /// let through: the cells that read it fail when a lock reading runs on
+    /// a runtime thread instead of the blocking pool.
+    pub(crate) struct Gate {
+        arrived: tokio::sync::mpsc::UnboundedSender<()>,
+        through: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Gate {
+        /// A gate, and the task on this runtime that lets each probe through
+        /// as it arrives.
+        pub(crate) fn kept_by_a_task() -> (Gate, tokio::task::JoinHandle<()>) {
+            let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let (let_through, through) = std::sync::mpsc::channel::<()>();
+            let keeper = tokio::spawn(async move {
+                while arrivals.recv().await.is_some() {
+                    if let_through.send(()).is_err() {
+                        return;
+                    }
+                }
+            });
+            let gate = Gate {
+                arrived,
+                through: std::sync::Mutex::new(through),
+            };
+            (gate, keeper)
+        }
+
+        /// The probe's side: arrive, and wait. `true` when a task let it
+        /// through within [`WITHIN`].
+        pub(crate) fn wait(&self) -> bool {
+            let _ = self.arrived.send(());
+            self.through
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .recv_timeout(WITHIN)
+                .is_ok()
+        }
     }
 }
 
@@ -1200,7 +1423,7 @@ mod tests {
     async fn the_monitor_ends_with_its_session_even_while_a_consumer_waits() {
         const TICK: Duration = Duration::from_millis(10);
         let until = tokio_util::sync::CancellationToken::new();
-        let (rx, monitor) = spawn_monitor_every(TICK, until.clone());
+        let (rx, monitor) = spawn_monitor_with(TICK, until.clone(), system_arm(), observe).await;
         // The host-locked emitter's shape: parked on `changed()`, which
         // only ends when the sender (the monitor's) drops.
         let mut waiting = rx.clone();
@@ -1234,7 +1457,7 @@ mod tests {
     async fn the_monitor_also_ends_when_every_receiver_is_gone() {
         const TICK: Duration = Duration::from_millis(10);
         let until = tokio_util::sync::CancellationToken::new();
-        let (rx, monitor) = spawn_monitor_every(TICK, until);
+        let (rx, monitor) = spawn_monitor_with(TICK, until, system_arm(), observe).await;
         drop(rx);
         tokio::time::timeout(TICK * 50, monitor)
             .await
@@ -1282,12 +1505,12 @@ mod tests {
         panic!("the input desktop's name was read where the session's own state answers")
     }
 
-    /// The lock question as the console session's own state answers it.
+    /// The lock question as the session's own state answers it.
     fn session_says(state: LockState) -> ConsoleLock {
         answer(
             Reading::SessionFirst,
             LockSource::Wts,
-            || Session::Is(state),
+            |_| Session::Is(state),
             name_not_asked,
         )
     }
@@ -1297,7 +1520,7 @@ mod tests {
         answer(
             Reading::SessionFirst,
             LockSource::Wts,
-            || Session::Unread,
+            |_| Session::Unread,
             || Desktop::ProbeError.says(|| true),
         )
     }
@@ -1310,7 +1533,7 @@ mod tests {
         }
     }
 
-    /// AC1 — the console session's own state answers first, whatever the
+    /// AC1 — the session's own state answers first, whatever the
     /// input desktop's name would say, and the answer names its source.
     #[test]
     fn the_session_s_own_state_answers_before_the_desktop_name() {
@@ -1333,7 +1556,7 @@ mod tests {
         let hint = answer(
             Reading::SessionFirst,
             LockSource::Hint,
-            || Session::Is(LockState::Locked),
+            |_| Session::Is(LockState::Locked),
             name_not_asked,
         );
         assert_eq!(hint.source_word(), "hint");
@@ -1354,7 +1577,7 @@ mod tests {
                 let got = answer(
                     Reading::SessionFirst,
                     LockSource::Wts,
-                    || said,
+                    |_| said,
                     || desktop.says(|| true),
                 );
                 assert_eq!(got.state(), Some(want), "{said:?} {desktop:?}");
@@ -1380,7 +1603,7 @@ mod tests {
                 let got = answer(
                     Reading::SessionFirst,
                     LockSource::Wts,
-                    || said,
+                    |_| said,
                     || desktop.says(|| on_station),
                 );
                 assert_eq!(got.state(), None, "{said:?} {desktop:?} {on_station}");
@@ -1457,6 +1680,101 @@ mod tests {
         assert_eq!(reading_for(Caller::GpuCross, false), Reading::SessionOnly);
     }
 
+    const ALL_CALLERS: [Caller; 6] = [
+        Caller::LockOnEnd,
+        Caller::KeepBusy,
+        Caller::Presence,
+        Caller::Monitor,
+        Caller::Consent,
+        Caller::GpuCross,
+    ];
+
+    /// FR-164 — WTS is asked about the session this device shows, by the
+    /// daemon's one definition (`localapi::screen_session`): a per-user
+    /// install used over Remote Desktop asks its own session, not the one at
+    /// the console; the service in session 0 asks the console's. No session
+    /// to ask reads as no console, and an own session that cannot be read as
+    /// unread, so the input desktop's name answers where it can (D3).
+    #[test]
+    fn wts_is_asked_about_the_session_the_device_shows() {
+        for (own, console, want) in [
+            (Some(3), Some(1), ToAsk::Session(3)),
+            (Some(1), Some(1), ToAsk::Session(1)),
+            (Some(0), Some(1), ToAsk::Session(1)),
+            (Some(0), None, ToAsk::NoConsole),
+            (None, Some(1), ToAsk::Unread),
+            (None, None, ToAsk::Unread),
+        ] {
+            assert_eq!(
+                session_to_ask(Asked::Screen, own, console),
+                want,
+                "own {own:?}, console {console:?}"
+            );
+        }
+        // Every caller's FR-164 reading hands the probe the screen's session:
+        // with its own session 3 and the console's 1, WTS is asked about 3.
+        for caller in ALL_CALLERS {
+            let mut asked = None;
+            let got = answer(
+                reading_for(caller, true),
+                LockSource::Wts,
+                |a| {
+                    asked = Some(a);
+                    Session::Is(LockState::Locked)
+                },
+                name_not_asked,
+            );
+            assert_eq!(asked, Some(Asked::Screen), "{caller:?}");
+            assert_eq!(
+                asked.map(|a| session_to_ask(a, Some(3), Some(1))),
+                Some(ToAsk::Session(3)),
+                "{caller:?}"
+            );
+            assert_eq!(got.source_word(), "wts", "{caller:?}");
+        }
+    }
+
+    /// FR-164 — under the kill switch each caller asks what it asked before:
+    /// the consent notice and the cross-adapter trigger ask WTS about the
+    /// console session, as before FR-164, whatever session this device
+    /// shows; the others do not ask WTS.
+    #[test]
+    fn under_the_switch_consent_asks_about_the_console_session() {
+        for caller in [Caller::Consent, Caller::GpuCross] {
+            let mut asked = None;
+            answer(
+                reading_for(caller, false),
+                LockSource::Wts,
+                |a| {
+                    asked = Some(a);
+                    Session::Unread
+                },
+                || Desktop::Named("Default".into()).says(|| true),
+            );
+            assert_eq!(asked, Some(Asked::Console), "{caller:?}");
+        }
+        for (own, console, want) in [
+            (Some(3), Some(1), ToAsk::Session(1)),
+            (Some(0), Some(1), ToAsk::Session(1)),
+            (None, Some(1), ToAsk::Session(1)),
+            (Some(3), None, ToAsk::NoConsole),
+        ] {
+            assert_eq!(
+                session_to_ask(Asked::Console, own, console),
+                want,
+                "own {own:?}, console {console:?}"
+            );
+        }
+        for caller in [
+            Caller::LockOnEnd,
+            Caller::KeepBusy,
+            Caller::Presence,
+            Caller::Monitor,
+        ] {
+            assert_eq!(reading_for(caller, false).asks(), None, "{caller:?}");
+        }
+    }
+
     /// The kill switch resolves in one place: the environment when set, then
     /// the device's `lock_from_session`, then on. Every row of the table: the
     /// variable unset, on and off, against the key true, false and unset.
@@ -1493,7 +1811,7 @@ mod tests {
     /// notice and the cross-adapter trigger read what each read before.
     #[test]
     fn under_the_switch_each_caller_reads_as_it_did_before() {
-        let wts_not_asked = || -> Session { panic!("WTS was asked under the kill switch") };
+        let wts_not_asked = |_: Asked| -> Session { panic!("WTS was asked under the kill switch") };
         for (desktop, want) in [
             (Desktop::Named("Default".into()), LockState::Unlocked),
             (Desktop::Named("Winlogon".into()), LockState::Locked),
@@ -1509,7 +1827,7 @@ mod tests {
         let got = answer(
             Reading::SessionThenName,
             LockSource::Wts,
-            || Session::Unread,
+            |_| Session::Unread,
             || Desktop::ProbeError.says(|| false),
         );
         assert_eq!(got.state(), Some(LockState::Locked));
@@ -1518,7 +1836,7 @@ mod tests {
         let got = answer(
             Reading::SessionOnly,
             LockSource::Wts,
-            || Session::Unread,
+            |_| Session::Unread,
             name_not_asked,
         );
         assert_eq!(got.state(), None);
@@ -1553,7 +1871,7 @@ mod tests {
         let by_name = answer(
             Reading::SessionFirst,
             LockSource::Wts,
-            || Session::Unread,
+            |_| Session::Unread,
             || Desktop::Named("Default".into()).says(|| true),
         );
         assert_eq!(locked_or_secure(by_name, not_asked).held(), Some(false));
@@ -1629,7 +1947,7 @@ mod tests {
         let by_name = answer(
             Reading::SessionFirst,
             LockSource::Wts,
-            || Session::Unread,
+            |_| Session::Unread,
             || Desktop::Named("Default".into()).says(|| true),
         );
         for system in [false, true] {
@@ -1682,7 +2000,7 @@ mod tests {
                 let console = answer(
                     Reading::DesktopName,
                     LockSource::Wts,
-                    || unreachable!("WTS is not asked under the kill switch"),
+                    |_| unreachable!("WTS is not asked under the kill switch"),
                     || desktop.says(|| false),
                 );
                 assert_eq!(
@@ -1697,7 +2015,7 @@ mod tests {
     /// in both arms, as before FR-164.
     #[test]
     fn under_the_switch_every_row_reads_the_desktop_name() {
-        let wts_not_asked = || -> Session { panic!("WTS was asked under the kill switch") };
+        let wts_not_asked = |_: Asked| -> Session { panic!("WTS was asked under the kill switch") };
         for (desktop, want) in [
             (Desktop::Named("Winlogon".into()), true),
             (Desktop::AccessDenied, true),
@@ -1729,12 +2047,297 @@ mod tests {
         assert_eq!(name, "Default");
     }
 
+    /// A stand-in probe's calm reading: input on `Default`, the session
+    /// unlocked.
+    fn calm(system: bool) -> (Observed, String) {
+        let row = seen(
+            system,
+            LockState::Unlocked,
+            session_says(LockState::Unlocked),
+        );
+        (row, "Default".to_string())
+    }
+
+    /// The monitor on a stand-in probe whose read `n` (0: the first read, 1:
+    /// the first poll) waits at a gate that only a task on this runtime
+    /// opens: whether that read was let through.
+    async fn the_gated_read_is_let_through(n: usize) -> bool {
+        const TICK: Duration = Duration::from_millis(10);
+        let (gate, keeper) = stand_in::Gate::kept_by_a_task();
+        let (said, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let probe = move |system: bool| {
+            if reads.fetch_add(1, Ordering::Relaxed) == n {
+                let _ = said.send(gate.wait());
+            }
+            calm(system)
+        };
+        let until = tokio_util::sync::CancellationToken::new();
+        let (_rx, monitor) = spawn_monitor_with(TICK, until.clone(), false, probe).await;
+        let through = tokio::time::timeout(stand_in::WITHIN * 2, heard.recv())
+            .await
+            .expect("the gated read ran")
+            .expect("it says whether it was let through");
+        until.cancel();
+        tokio::time::timeout(stand_in::WITHIN, monitor)
+            .await
+            .expect("the monitor ends with its session")
+            .unwrap();
+        keeper.abort();
+        through
+    }
+
+    /// FR-164 — the monitor's first read runs off the runtime's threads: it
+    /// asks WTS, a call into the session manager, and a slow answer must
+    /// park no runtime worker thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_monitor_s_first_read_runs_off_the_runtime_s_threads() {
+        assert!(
+            the_gated_read_is_let_through(0).await,
+            "the monitor's first read ran on a runtime thread: no other task could run while it waited"
+        );
+    }
+
+    /// FR-164 — and so does each poll's reading.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_poll_s_reading_runs_off_the_runtime_s_threads() {
+        assert!(
+            the_gated_read_is_let_through(1).await,
+            "a poll's reading ran on a runtime thread: no other task could run while it waited"
+        );
+    }
+
+    /// FR-164 — a reading whose probe panicked is a failed probe's (D1), and
+    /// the monitor goes on: the next reading that returns is sent as usual.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reading_that_panics_is_a_failed_probe_and_the_monitor_goes_on() {
+        const TICK: Duration = Duration::from_millis(20);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let probe = move |system: bool| {
+            if reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                panic!("a stand-in probe that panics");
+            }
+            calm(system)
+        };
+        let until = tokio_util::sync::CancellationToken::new();
+        let (mut rx, monitor) = spawn_monitor_with(TICK, until.clone(), false, probe).await;
+        assert_eq!(*rx.borrow(), calm(false).0);
+        tokio::time::timeout(stand_in::WITHIN, rx.changed())
+            .await
+            .expect("the failed reading is a transition")
+            .unwrap();
+        let failed = *rx.borrow();
+        assert_eq!(failed.desktop, failed_read(false).0.desktop, "{failed:?}");
+        assert_eq!(failed.holds(), cfg!(target_os = "windows"), "{failed:?}");
+        tokio::time::timeout(stand_in::WITHIN, rx.changed())
+            .await
+            .expect("the monitor polls on after it")
+            .unwrap();
+        assert_eq!(*rx.borrow(), calm(false).0);
+        assert!(!monitor.is_finished());
+        until.cancel();
+        tokio::time::timeout(stand_in::WITHIN, monitor)
+            .await
+            .expect("the monitor ends with its session")
+            .unwrap();
+    }
+
+    /// FR-164 — a failed reading is D1's row for a failed probe on Windows: a
+    /// User worker holds on its desktop reading, and the SystemContext arm
+    /// holds nothing. Off Windows the monitor reads nothing.
+    #[test]
+    fn a_failed_reading_is_the_probe_error_row() {
+        let (user, name) = failed_read(false);
+        let (system, _) = failed_read(true);
+        assert!(!system.holds(), "{system:?}");
+        if cfg!(target_os = "windows") {
+            assert!(
+                user.holds() && user.chip() && user.desktop_locked(),
+                "{user:?}"
+            );
+            assert_eq!(user.hold_source(), "desktop");
+            assert_eq!(name, "<probe-error>");
+        } else {
+            assert!(!user.holds() && !user.chip(), "{user:?}");
+            assert_eq!(name, "Default");
+        }
+    }
+
+    /// Each line of a Rust source with its comments left out: `//` to the end
+    /// of the line, and `/* */` (nested, across lines), but only outside a
+    /// string, a raw string or a character literal, which are kept as code
+    /// is. A lifetime or a label is code.
+    fn code_lines(text: &str) -> Vec<String> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum In {
+            Code,
+            Str,
+            Raw(usize),
+            Block(usize),
+            Line,
+        }
+        let c: Vec<char> = text.chars().collect();
+        let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let before = |k: usize| k.checked_sub(1).map(|j| c[j]);
+        // An `r` that opens a raw string: no identifier ends at it, or only
+        // a `b` or a `c` prefix does.
+        let raw_prefix = |k: usize| match before(k) {
+            None => true,
+            Some('b' | 'c') => before(k - 1).is_none_or(|p| !ident(p)),
+            Some(p) => !ident(p),
+        };
+        let mut lines = vec![String::new()];
+        let mut state = In::Code;
+        let mut i = 0;
+        while i < c.len() {
+            let ch = c[i];
+            let next = c.get(i + 1).copied();
+            if ch == '\n' {
+                lines.push(String::new());
+                if state == In::Line {
+                    state = In::Code;
+                }
+                i += 1;
+                continue;
+            }
+            let out = lines.last_mut().expect("a line");
+            match state {
+                In::Line => {}
+                In::Block(depth) => {
+                    if ch == '/' && next == Some('*') {
+                        state = In::Block(depth + 1);
+                        i += 1;
+                    } else if ch == '*' && next == Some('/') {
+                        state = if depth == 1 {
+                            In::Code
+                        } else {
+                            In::Block(depth - 1)
+                        };
+                        i += 1;
+                    }
+                }
+                In::Str => {
+                    out.push(ch);
+                    if ch == '\\' {
+                        // The escaped character, unless the escape ends the
+                        // line (a continuation): the line break stays one.
+                        if let Some(n) = next.filter(|&n| n != '\n') {
+                            out.push(n);
+                            i += 1;
+                        }
+                    } else if ch == '"' {
+                        state = In::Code;
+                    }
+                }
+                In::Raw(hashes) => {
+                    out.push(ch);
+                    let closes = ch == '"'
+                        && c.get(i + 1..i + 1 + hashes)
+                            .is_some_and(|s| s.iter().all(|&h| h == '#'));
+                    if closes {
+                        out.extend(&c[i + 1..i + 1 + hashes]);
+                        i += hashes;
+                        state = In::Code;
+                    }
+                }
+                In::Code => {
+                    if ch == '/' && next == Some('/') {
+                        state = In::Line;
+                        i += 1;
+                    } else if ch == '/' && next == Some('*') {
+                        state = In::Block(1);
+                        i += 1;
+                    } else if ch == '"' {
+                        out.push(ch);
+                        state = In::Str;
+                    } else if ch == 'r' && raw_prefix(i) {
+                        let hashes = c[i + 1..].iter().take_while(|&&h| h == '#').count();
+                        if c.get(i + 1 + hashes) == Some(&'"') {
+                            out.extend(&c[i..i + 2 + hashes]);
+                            i += 1 + hashes;
+                            state = In::Raw(hashes);
+                        } else {
+                            out.push(ch);
+                        }
+                    } else if ch == '\'' {
+                        // A character literal is kept whole, so a quote or a
+                        // slash inside it is no delimiter; a lifetime or a
+                        // label has no closing quote.
+                        let len = if next == Some('\\') {
+                            c.get(i + 3..)
+                                .and_then(|s| s.iter().position(|&q| q == '\'' || q == '\n'))
+                                .map(|p| p + 4)
+                        } else if next.is_some_and(|n| n != '\n') && c.get(i + 2) == Some(&'\'') {
+                            Some(3)
+                        } else {
+                            None
+                        };
+                        match len {
+                            Some(n) if c.get(i + n - 1) == Some(&'\'') => {
+                                out.extend(&c[i..i + n]);
+                                i += n - 1;
+                            }
+                            _ => out.push(ch),
+                        }
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            }
+            i += 1;
+        }
+        lines
+    }
+
+    /// The path of a `#[path = "…"]` on a line of code.
+    fn path_attribute(code: &str) -> Option<&str> {
+        let rest = code.split_once("#[path")?.1.trim_start();
+        let rest = rest.strip_prefix('=')?.trim_start().strip_prefix('"')?;
+        rest.split_once('"').map(|(path, _)| path)
+    }
+
+    /// The guard's reader: a `//` or a `/*` starts a comment only outside a
+    /// string, a raw string or a character literal; block comments nest and
+    /// span lines, and so does a string; a `#[path]` names its file.
+    #[test]
+    fn the_guard_reads_a_comment_only_outside_a_literal() {
+        let text = r##"let a = "//"; b(); // c
+x /* d /* e */ f */ y
+let r = r#"// ""#; z; '"'; '\''; w // v
+let s = "one
+two // "; t(); // u
+fn f<'a>(_: &'a str) {} /* open
+still */ g();"##;
+        assert_eq!(
+            code_lines(text),
+            [
+                r#"let a = "//"; b(); "#,
+                "x  y",
+                r##"let r = r#"// ""#; z; '"'; '\''; w "##,
+                r#"let s = "one"#,
+                r#"two // "; t(); "#,
+                "fn f<'a>(_: &'a str) {} ",
+                " g();",
+            ]
+        );
+        assert_eq!(
+            path_attribute(r#"#[path = "../../x/src/y.rs"]"#),
+            Some("../../x/src/y.rs")
+        );
+        assert_eq!(path_attribute("mod y;"), None);
+    }
+
     /// FR-164 AC2 — the guard: no code outside this module names a raw probe
-    /// of the console's lock. Every caller asks [`console_lock`] or
-    /// [`console_lock_or_secure_desktop`], or reads the monitor, so they all
-    /// get one answer. A call planted anywhere else in the crate turns this
-    /// red with its file and line. The names are assembled at run time, so
-    /// this file's own text cannot match; comments are not code.
+    /// of the console's lock, the WTS session query or its session flags.
+    /// Every caller asks [`console_lock`] or [`console_lock_or_secure_desktop`],
+    /// or reads the monitor, so they all get one answer. The probes and the
+    /// pure classifiers are private, so the compiler holds every path to them,
+    /// a brace or a glob import included; this holds the names. It reads every
+    /// source of the crate but this file, and each file a `#[path]` pulls in
+    /// from outside `src`, with comments left out: a `//` or a `/*` inside a
+    /// string or a character literal starts no comment ([`code_lines`]). A
+    /// name planted anywhere else turns this red with its file and line. The
+    /// names are assembled at run time, so this file's own text cannot match.
     #[test]
     fn no_code_outside_lock_state_reads_a_raw_probe() {
         let banned: Vec<String> = [
@@ -1746,6 +2349,8 @@ mod tests {
             ["classify_session", "_flags"],
             ["WTSSession", "InfoEx"],
             ["WTSINFO", "EXW"],
+            ["WTSINFOEX_", "LEVEL1_W"],
+            ["Session", "Flags"],
         ]
         .iter()
         .map(|p| p.concat())
@@ -1765,15 +2370,30 @@ mod tests {
             }
         }
         assert!(files.len() > 100, "the scan reached the crate's sources");
+        let inside = src.canonicalize().expect("the crate's sources");
         let mut found = Vec::new();
-        for path in &files {
-            let text = std::fs::read_to_string(path).expect("a readable source");
-            for (i, line) in text.lines().enumerate() {
-                let code = line.split("//").next().unwrap_or("");
+        let mut i = 0;
+        while i < files.len() {
+            let path = files[i].clone();
+            i += 1;
+            let text = std::fs::read_to_string(&path).expect("a readable source");
+            for (n, code) in code_lines(&text).iter().enumerate() {
                 for b in &banned {
                     if code.contains(b.as_str()) {
-                        let rel = path.strip_prefix(&src).unwrap_or(path);
-                        found.push(format!("{}:{}: {b}", rel.display(), i + 1));
+                        let rel = path.strip_prefix(&src).unwrap_or(&path);
+                        found.push(format!("{}:{}: {b}", rel.display(), n + 1));
+                    }
+                }
+                // A file a `#[path]` pulls in from outside `src` is compiled
+                // into this crate too (FR-150's launcher ends, in the tests),
+                // so it is read as one of its own.
+                if let Some(to) = path_attribute(code) {
+                    let target = path.parent().expect("a source's folder").join(to);
+                    let target = target
+                        .canonicalize()
+                        .unwrap_or_else(|e| panic!("{}: #[path = {to:?}]: {e}", path.display()));
+                    if !target.starts_with(&inside) && !files.contains(&target) {
+                        files.push(target);
                     }
                 }
             }

@@ -6199,9 +6199,9 @@ async fn handle_server_msg(
             // Disconnect the desktop companion shows. Deferred to here from
             // request time so it never shows while consent is still pending —
             // "Being viewed by X" is only true once pixels actually flow.
-            // FR-99 P3b — the device's lock ask first: `show_session_full`
-            // takes the lock decision, and the ask is part of it.
-            crate::lock_on_end::set_session_ask(session_id, lock_ask);
+            // FR-99 P3b, FR-164 — the start first, with the device's lock ask
+            // and `auto`'s reading off the runtime: `show_session_full` takes it.
+            crate::lock_on_end::read_start(session_id, lock_ask).await;
             indicator.show_session_full(
                 session_id,
                 banner_name,

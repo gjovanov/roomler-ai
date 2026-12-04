@@ -81,8 +81,8 @@ impl Host for WinHost {
         // The worker exists only while a console session does, so the only
         // question is the lock screen / secure desktop. Under SystemContext
         // the injector COULD drive Winlogon — keep-busy never does.
-        // FR-164 — the lock from the console session's own state, the secure
-        // desktop from the input desktop.
+        // FR-164 — the lock from the own state of the session this device
+        // shows, the secure desktop from the input desktop.
         let read = lock_state::console_lock_or_secure_desktop(lock_state::Caller::KeepBusy);
         self.lock = (read.state_word(), read.source_word());
         session_of(read)

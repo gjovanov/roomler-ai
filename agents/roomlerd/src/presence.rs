@@ -339,8 +339,8 @@ fn last_input_tick() -> Option<u32> {
 
 /// One reading into the tracker: the idle clock and the lock state. Returns
 /// the lock as read, so a caller decides on one reading. FR-164 — the lock
-/// from the console session's own state, a secure desktop from the input
-/// desktop (`lock_state::console_lock_or_secure_desktop`, as `caller`).
+/// from the own state of the session this device shows, a secure desktop from
+/// the input desktop (`lock_state::console_lock_or_secure_desktop`, as `caller`).
 #[cfg(target_os = "windows")]
 fn sample(caller: crate::lock_state::Caller) -> crate::lock_state::LockedOrSecure {
     let read = crate::lock_state::console_lock_or_secure_desktop(caller);

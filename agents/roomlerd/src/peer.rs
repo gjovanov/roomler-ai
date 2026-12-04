@@ -1188,7 +1188,7 @@ impl AgentPeer {
         // every task that races the token. The guard makes that leak
         // impossible, not merely absent (found in review); disarmed at the end.
         let construction_guard = session_end.clone().drop_guard();
-        let (lock_state_rx, _lock_state_monitor) = lock_state::spawn_monitor(session_end.clone());
+        let (lock_state_rx, _lock_state_monitor) = lock_state::spawn_monitor(&session_end).await;
 
         // Route data channels by label. `input` goes to the OS injector;
         // `control` parses rc:* JSON (quality preference, etc.);
