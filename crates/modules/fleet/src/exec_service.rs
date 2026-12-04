@@ -468,7 +468,8 @@ const RESULT_POLL: Duration = Duration::from_millis(400);
 /// waiter ([`ExecAnswer::Ended`]). A result read from the row takes the
 /// waiter first, as the device's answer does, so the caller hears exactly
 /// one of the two. While the caller waits on a row the service claimed,
-/// `user_id`'s waiter is parked again, so a pass can still end the call.
+/// `user_id`'s waiter is parked again, once, so a pass can still end the
+/// call. A later worker answer leaves it waiting on the row alone.
 pub(crate) async fn await_service_result(
     state: &FleetState,
     mut started: StartedExec,
@@ -480,6 +481,7 @@ pub(crate) async fn await_service_result(
 ) -> Result<ExecOutcome, HubError> {
     let deadline_at = tokio::time::Instant::now() + deadline;
     let mut waiter_open = true;
+    let mut parked_again = false;
     loop {
         tokio::select! {
             r = &mut started.rx, if waiter_open => match r {
@@ -490,7 +492,7 @@ pub(crate) async fn await_service_result(
                         // The service runs it, so the row's result is the
                         // answer: the waiter the worker's answer took is
                         // parked again, for the row's result or an end.
-                        Settled::Running => {
+                        Settled::Running if !parked_again => {
                             state.rc_hub.park_service_exec_again(
                                 &mut started,
                                 agent_id,
@@ -501,7 +503,11 @@ pub(crate) async fn await_service_result(
                                 .exec_access_passes
                                 .parked_again
                                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            parked_again = true;
                         }
+                        // Once only: after a second worker answer the call
+                        // waits on the row, to its result or its deadline.
+                        Settled::Running => waiter_open = false,
                     }
                 }
                 Ok(ExecAnswer::Ended(reason)) => return Err(HubError::AccessEnded(reason)),

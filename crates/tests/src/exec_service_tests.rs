@@ -1495,3 +1495,71 @@ async fn a_claimed_command_whose_worker_gave_up_still_ends_with_its_callers_acce
         .expect("the device is told to cancel the command");
     assert_eq!(cancel["request_id"], json!(request_id), "{cancel}");
 }
+
+/// FR-163 P2 — a caller waiting on a row the device's SYSTEM service claimed
+/// is parked again once at most. The worker answers a second time after the
+/// caller was parked again: the caller is not parked again and is not
+/// answered by it, and the service's result, posted next, answers the caller
+/// with the row's outcome.
+#[tokio::test]
+async fn a_caller_waiting_on_a_claimed_row_is_parked_again_once() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("fr163p2once").await;
+    let (agent_id, agent_token) = enroll_windows(&app, &seeded, "m-fr163-once", "HOST-O").await;
+    let mut ws = connect_agent(&app, &agent_token, "HOST-O", &["exec", "exec-system"]).await;
+    wait_agent_online(&app, &seeded, &agent_id).await;
+    set_org_exec(&app, &seeded, json!({ "remote_exec_enabled": true })).await;
+    set_device_policy(&app, &seeded, &agent_id).await;
+    let service = anchor(&app, &seeded, &agent_id, "HOST-O").await;
+
+    let exec = spawn_exec(&app, &seeded, &agent_id, "hostname");
+    let frame = read_until(&mut ws, "rc:rpc.exec").await.expect("frame");
+    let request_id = frame["request_id"].as_str().unwrap().to_string();
+    assert_eq!(claim(&app, &service, &request_id).await.status(), 200);
+    let parked = parked_again(&app);
+    worker_answers(
+        &mut ws,
+        &request_id,
+        "the service did not answer the doorbell",
+    )
+    .await;
+    parked_again_reaches(&app, parked + 1).await;
+
+    worker_answers(
+        &mut ws,
+        &request_id,
+        "the service did not answer the doorbell",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        parked_again(&app),
+        parked + 1,
+        "a second worker answer does not park the caller again"
+    );
+    assert!(
+        !exec.is_finished(),
+        "a second worker answer does not answer the caller"
+    );
+
+    let posted = post_result(
+        &app,
+        &service,
+        &request_id,
+        json!({ "exit_code": 0, "stdout": "HOST-O\r\n", "ran_as": "system" }),
+    )
+    .await;
+    assert_eq!(posted.status(), 200);
+    let out = tokio::time::timeout(Duration::from_secs(10), exec)
+        .await
+        .expect("the service's result should resolve the caller")
+        .unwrap();
+    assert_eq!(out["error"], Value::Null, "{out}");
+    assert_eq!(out["exit_code"], json!(0), "{out}");
+    assert!(out["stdout"].as_str().unwrap().contains("HOST-O"), "{out}");
+    assert_eq!(
+        parked_again(&app),
+        parked + 1,
+        "the caller was parked again once in all"
+    );
+}
