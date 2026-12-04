@@ -2365,6 +2365,8 @@ impl RateGovernor {
             model_capacity_by: model.capacity_by(now),
             model_ruled: self.belief.ruled(now),
             model_fell: model.fell(now),
+            model_low: model.low(now),
+            model_high: model.high(now),
         }
     }
 
@@ -2401,6 +2403,23 @@ impl RateGovernor {
     /// train.
     pub fn note_path_probe(&mut self, start: Instant, end: Option<Instant>, burst: bool) {
         self.belief.note_probe(start, end, burst);
+    }
+
+    /// FR-148 P3-1 — the open-time train's reading, once, at the first
+    /// heartbeat after its stop, as the delivery sampler that holds its state
+    /// classes it: to the shadow model's bracket alone
+    /// ([`super::pipe::Pipe::observe_probe`]). Never the floor (D39), never
+    /// the capacity, the pair memory or a rate: the sibling of
+    /// [`Self::note_path_probe`], in plain values.
+    pub fn on_path_reading(&mut self, reading: super::pipe::ProbeReading, now: Instant) {
+        self.belief.observe_probe(reading, now);
+    }
+
+    /// FR-148 P3-1 (C11) — the delivery sampler saw a new selected candidate
+    /// pair or a new association: the shadow model's bracket starts over
+    /// ([`super::pipe::Pipe::note_moved`]). Nothing else moves.
+    pub fn note_path_moved(&mut self) {
+        self.belief.note_moved();
     }
 
     /// FR-148 P0 (4b-6, C5) — the windows the train's fence kept out, for the

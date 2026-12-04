@@ -827,6 +827,20 @@ impl Pipe {
         self.model.remembered(bps, now);
     }
 
+    /// FR-148 P3-1 — a probe's reading, for the shadow model's bracket alone
+    /// ([`PathModel::probed`]). This type's own numbers, the model's floor and
+    /// capacity, and the pair memory do not move.
+    pub fn observe_probe(&mut self, reading: ProbeReading, now: Instant) {
+        self.model.probed(reading, now);
+    }
+
+    /// FR-148 P3-1 (C11) — a new selected pair or a new association: the
+    /// shadow model's bracket starts over ([`PathModel::moved`]). Nothing
+    /// else moves.
+    pub fn note_moved(&mut self) {
+        self.model.moved();
+    }
+
     /// FR-148 P1 — the pair memory's side of this session.
     pub fn memory(&self) -> &super::pair_memory::SessionMemory {
         &self.memory
@@ -849,7 +863,7 @@ impl Pipe {
     }
 }
 
-/// FR-148 §4.1 — how a path number was obtained. Three classes and no more: a
+/// FR-148 §4.1 — how a path number was obtained. Four classes and no more: a
 /// stalled window is evidence about stalls and is never one of them (FR-71's
 /// classifier and FR-79's gate say which windows those are).
 ///
@@ -866,6 +880,11 @@ pub enum Basis {
     AppLimited,
     /// Nobody measured it: a prior, a stand-in, a default, a computed ramp.
     Assumed,
+    /// FR-148 P3-1 — measured by a train sent on purpose: the open-time
+    /// train's reading (P0's step 4), and from P3 a probe in a session. It
+    /// moves the bracket's edges and never sets or raises a floor (D39,
+    /// [`PathModel::raise`]). Only [`PathModel::probed`] writes it.
+    Probe,
 }
 
 impl Basis {
@@ -885,6 +904,7 @@ impl Basis {
             Basis::Backlogged => "backlogged",
             Basis::AppLimited => "app-limited",
             Basis::Assumed => "assumed",
+            Basis::Probe => "probe",
         }
     }
 }
@@ -923,7 +943,7 @@ impl PathNumber {
         }
     }
 
-    /// `backlogged`, `app-limited`, `assumed` or `remembered`.
+    /// `backlogged`, `app-limited`, `assumed`, `probe` or `remembered`.
     pub fn word(&self) -> &'static str {
         if self.remembered {
             "remembered"
@@ -974,6 +994,30 @@ impl std::fmt::Display for PathNumber {
 /// over it, closes a run; nothing else does. With no clock (the pair memory,
 /// the budget off, the opening rate standing in) the law is the damped one,
 /// byte for byte.
+///
+/// FR-148 P3-1 — the bracket (§4.1): a low edge, the highest rate carried
+/// clean, and a high edge, the lowest rate that pushed back. Nothing reads
+/// them but the `path model` line. They sit beside the floor and the
+/// capacity, which keep the law above byte for byte whatever the bracket
+/// does (`the_bracket_changes_no_number_the_plan_reads`):
+///
+/// | input | low edge | high edge |
+/// |---|---|---|
+/// | a delivery, of either measured class | raised to it | cleared when under the low edge (D70) |
+/// | a push-back, backlogged: a window's or a P1 or P3 sample's | lowered to it when it stood above | set to it, as the capacity is |
+/// | a push-back, application-limited | raised to it, as a delivery | as a delivery |
+/// | a probe that pushed back ([`ProbeRow::PushedBack`]) | the reading's low edge, raised or lowered to it | a high edge under that low edge cleared; the reading's own, unless a fresh lower one stands |
+/// | a floor-only probe ([`ProbeRow::FloorOnly`]) | raised to the reading's low edge | cleared when under the low edge (D70) |
+/// | a policer's signature ([`ProbeRow::Policer`]) | never moved | never moved (R3's gap) |
+/// | the pair memory's seed, anything assumed | never moved | never moved |
+/// | a new pair or association (C11, [`Self::moved`]) | reset | reset |
+///
+/// The bracket never inverts: after any input the low edge is at most the
+/// high edge, the newer evidence winning (R2). The high edge ages on
+/// [`CAPACITY_TTL`], as the capacity does; the low edge has no age limit, as
+/// the floor has none. A probe never sets or raises the floor (D39,
+/// [`Self::raise`]): a probe-raised low edge becomes floor only when the
+/// stream later carries it in a window of its own.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PathModel {
     floor: Option<Held>,
@@ -987,6 +1031,62 @@ pub struct PathModel {
     run: Option<Instant>,
     /// FR-148 D50 — the last fall, for the `path model` line.
     fell: Option<Fell>,
+    /// FR-148 P3-1 — the bracket's low edge: the highest rate carried clean.
+    low: Option<Edge>,
+    /// FR-148 P3-1 — the bracket's high edge: the lowest rate that pushed
+    /// back. Beside the capacity, never in its place: the two differ in a
+    /// probe's high edge, in C11's reset and in a delivery's refutation (R2),
+    /// and only `path_probe=follow` will read this one (R1).
+    high: Option<Edge>,
+}
+
+/// FR-148 P3-1 — an edge of the bracket: the rate, how it was read
+/// (`backlogged`, `app-limited` or `probe`), and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Edge {
+    bps: u32,
+    basis: Basis,
+    at: Instant,
+}
+
+impl Edge {
+    /// The edge as the `path model` line writes it, read at `now`.
+    fn number(self, now: Instant) -> PathNumber {
+        PathNumber::new(self.bps, self.basis, now.saturating_duration_since(self.at))
+    }
+
+    /// Read within [`CAPACITY_TTL`], as the capacity is.
+    fn fresh(self, now: Instant) -> bool {
+        now.duration_since(self.at) <= CAPACITY_TTL
+    }
+}
+
+/// FR-148 P3-1 — which of the bracket's probe rows a reading is, from how the
+/// train stopped. The reader that knows the train classes it
+/// (`media_delivery`); this module reads no train.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeRow {
+    /// It stopped on push-back: `delay`, `plateau`, or `loss` after a delay
+    /// rise the train confirmed (R3).
+    PushedBack,
+    /// It ended before the path pushed back: `budget`, `deadline`, or an
+    /// event (`ready`, `stall`, a yield). Its low edge is only a floor.
+    FloorOnly,
+    /// It stopped on `loss` with no confirmed delay rise first: a policer's
+    /// signature, whose burst may pass the policer's rate (R3).
+    Policer,
+}
+
+/// FR-148 P3-1 — a probe's reading as the bracket takes it, in plain values:
+/// SCTP payload, bit/s (D42).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeReading {
+    /// Its low edge: the best whole round's delivery.
+    pub low_bps: u32,
+    /// Its high edge: the rate offered in the round that pushed back, when
+    /// one did with a standing queue.
+    pub high_bps: Option<u32>,
+    pub row: ProbeRow,
 }
 
 /// FR-148 D50 — a fall as the model keeps it: when, and the floor before and
@@ -1090,9 +1190,14 @@ struct Held {
 
 impl PathModel {
     /// A delivery: it raises the floor, whichever measured class it is.
+    ///
+    /// FR-148 P3-1 — and the bracket's low edge, as a rate carried clean
+    /// ([`Self::carried`]). A probe's low edge comes this way too
+    /// ([`Self::probed`]), and [`Self::raise`] refuses it the floor (D39).
     pub fn delivered(&mut self, bps: u32, basis: Basis, now: Instant) {
         if bps > 0 && basis != Basis::Assumed {
             self.raise(bps, basis, false, now);
+            self.carried(bps, basis, now);
         }
     }
 
@@ -1121,6 +1226,7 @@ impl PathModel {
         }
         self.capacity = Some((bps, now));
         self.capacity_by = Some(by);
+        self.pushed(bps, now);
         let Some(f) = self.floor else {
             return;
         };
@@ -1220,11 +1326,16 @@ impl PathModel {
             return;
         }
         match basis {
-            Basis::Assumed => {}
-            Basis::AppLimited => self.raise(bps, basis, false, now),
+            // FR-148 P3-1 — no window carries a probe's class.
+            Basis::Assumed | Basis::Probe => {}
+            Basis::AppLimited => {
+                self.raise(bps, basis, false, now);
+                self.carried(bps, basis, now);
+            }
             Basis::Backlogged => {
                 self.capacity = Some((bps, now));
                 self.capacity_by = None;
+                self.pushed(bps, now);
                 let set = |bps| Held {
                     bps,
                     basis,
@@ -1248,7 +1359,14 @@ impl PathModel {
     }
 
     /// FR-148 D50 — a reading that raises the floor closes a run.
+    ///
+    /// FR-148 P3-1 (D39) — a probe never sets or raises the floor: this, the
+    /// one place the model's floor rises, refuses it. A burst moves an edge,
+    /// never the floor.
     fn raise(&mut self, bps: u32, basis: Basis, remembered: bool, now: Instant) {
+        if basis == Basis::Probe {
+            return;
+        }
         if self.floor.is_none_or(|f| bps > f.bps) {
             self.run = None;
             self.floor = Some(Held {
@@ -1301,6 +1419,123 @@ impl PathModel {
     pub fn offer(&self, now: Instant) -> Option<PathNumber> {
         self.floor(now).filter(|f| !f.remembered)
     }
+
+    /// FR-148 P3-1 — a rate carried clean, `basis` its class: the low edge
+    /// rises to it, and then [`Self::refute`].
+    fn carried(&mut self, bps: u32, basis: Basis, now: Instant) {
+        if self.low.is_none_or(|low| bps > low.bps) {
+            self.low = Some(Edge {
+                bps,
+                basis,
+                at: now,
+            });
+        }
+        self.refute();
+    }
+
+    /// FR-148 P3-1 (R2, D70) — a claim is tested by delivery: a high edge
+    /// under the low edge is cleared, fresh or stale, whatever raised the low
+    /// edge. With [`Self::lowered`], the reason the bracket never inverts.
+    fn refute(&mut self) {
+        if let (Some(low), Some(high)) = (self.low, self.high)
+            && high.bps < low.bps
+        {
+            self.high = None;
+        }
+    }
+
+    /// FR-148 P3-1 (R2) — a push-back whose own low is `bps`: under the low
+    /// edge it is the newer evidence of what the path carries, and the low
+    /// edge is lowered to it.
+    fn lowered(&mut self, bps: u32, basis: Basis, now: Instant) {
+        if self.low.is_some_and(|low| bps < low.bps) {
+            self.low = Some(Edge {
+                bps,
+                basis,
+                at: now,
+            });
+        }
+    }
+
+    /// FR-148 P3-1 — a backlogged push-back, a window's or a delivery
+    /// sample's: the high edge is set to it, as the capacity is, and the low
+    /// edge is lowered to it where it stood above.
+    fn pushed(&mut self, bps: u32, now: Instant) {
+        self.high = Some(Edge {
+            bps,
+            basis: Basis::Backlogged,
+            at: now,
+        });
+        self.lowered(bps, Basis::Backlogged, now);
+    }
+
+    /// FR-148 P3-1 — a probe's reading, by its row ([`ProbeRow`]); the
+    /// open-time train's is folded once, at its stop
+    /// ([`Pipe::observe_probe`]). It moves the bracket and nothing else: never
+    /// the floor (D39), never the capacity. A reading whose low edge is 0
+    /// moves nothing, as a window that delivered nothing does not.
+    ///
+    /// - **Pushed back.** Its low edge is a rate carried clean, as a delivery
+    ///   ([`Self::delivered`], whose raise refuses a probe), so a high edge
+    ///   under it is refuted first; and it is a push-back, the newer
+    ///   evidence, so a low edge above it is lowered to it (R2). Its high
+    ///   edge then competes with what remains: a fresh lower one stands, and
+    ///   one past [`CAPACITY_TTL`] is replaced.
+    /// - **Floor-only.** Its low edge as a delivery: the low edge rises to
+    ///   it, and a high edge under it is refuted (D70).
+    /// - **A policer's signature.** Nothing moves (R3). ⚠️ A known gap: the
+    ///   row's high edge is the rate offered in the round that lost, and the
+    ///   reading does not carry it yet. The next step that changes the train
+    ///   (`media_train`) gives it, and completes the row.
+    pub fn probed(&mut self, reading: ProbeReading, now: Instant) {
+        let low = reading.low_bps;
+        if low == 0 {
+            return;
+        }
+        match reading.row {
+            ProbeRow::Policer => {}
+            ProbeRow::FloorOnly => self.delivered(low, Basis::Probe, now),
+            ProbeRow::PushedBack => {
+                self.delivered(low, Basis::Probe, now);
+                self.lowered(low, Basis::Probe, now);
+                if let Some(bps) = reading.high_bps.filter(|&high| high >= low) {
+                    let stands = self
+                        .high
+                        .is_some_and(|high| high.bps < bps && high.fresh(now));
+                    if !stands {
+                        self.high = Some(Edge {
+                            bps,
+                            basis: Basis::Probe,
+                            at: now,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// FR-148 P3-1 (C11) — a new selected pair or a new association: a
+    /// reading belongs to the association and the pair that measured it, so
+    /// both edges go. The floor and the capacity stay, as master's law has
+    /// them (R1).
+    pub fn moved(&mut self) {
+        self.low = None;
+        self.high = None;
+    }
+
+    /// FR-148 P3-1 — the bracket's low edge, with how it was read and how
+    /// old it is.
+    pub fn low(&self, now: Instant) -> Option<PathNumber> {
+        self.low.map(|edge| edge.number(now))
+    }
+
+    /// FR-148 P3-1 — the bracket's high edge, while it is fresh
+    /// ([`CAPACITY_TTL`], as [`Self::capacity`] reads).
+    pub fn high(&self, now: Instant) -> Option<PathNumber> {
+        self.high
+            .filter(|edge| edge.fresh(now))
+            .map(|edge| edge.number(now))
+    }
 }
 
 /// FR-148 P0 — every path number a session's heartbeat carries, each tagged,
@@ -1343,6 +1578,12 @@ pub struct PathView {
     /// FR-148 D50 — the model's last fall: the floor before and after, and
     /// how long ago ([`PathModel::fell`]); `None` while none has.
     pub model_fell: Option<Fall>,
+    /// FR-148 P3-1 — the model's bracket: its low edge, the highest rate
+    /// carried clean, and its high edge, the lowest that pushed back, while
+    /// fresh ([`PathModel::low`], [`PathModel::high`]); `None` while there is
+    /// none.
+    pub model_low: Option<PathNumber>,
+    pub model_high: Option<PathNumber>,
 }
 
 #[cfg(test)]
@@ -2533,7 +2774,7 @@ mod tests {
                 return;
             }
             match basis {
-                Basis::Assumed => {}
+                Basis::Assumed | Basis::Probe => {}
                 Basis::AppLimited => self.raise(bps, basis, false, now),
                 Basis::Backlogged => {
                     self.capacity = Some((bps, now));
@@ -2803,5 +3044,634 @@ mod tests {
             falls > 1_000 && damped > 1_000,
             "{falls} falls, {damped} damped steps"
         );
+    }
+
+    /// FR-148 P3-1 — a probe's reading, for the cells below.
+    fn probe(low_bps: u32, high_bps: Option<u32>, row: ProbeRow) -> ProbeReading {
+        ProbeReading {
+            low_bps,
+            high_bps,
+            row,
+        }
+    }
+
+    /// FR-148 P3-1 — the bracket's two edges, as read at `now`.
+    fn bracket(m: &PathModel, now: Instant) -> (Option<u32>, Option<u32>) {
+        (m.low(now).map(|n| n.bps), m.high(now).map(|n| n.bps))
+    }
+
+    const ROWS: [ProbeRow; 3] = [ProbeRow::PushedBack, ProbeRow::FloorOnly, ProbeRow::Policer];
+
+    /// FR-148 P3-1 (D39) — a probe never sets or raises the floor, whatever
+    /// its row, on a model with no floor and on one whose floor its low edge
+    /// passes: a burst moves an edge, never the floor. Its low edge moves the
+    /// bracket's, as `probe`; a policer's moves nothing (R3). The floor rises
+    /// to that rate when the stream itself carries it.
+    #[test]
+    fn a_probe_never_sets_or_raises_the_floor() {
+        let t = t0();
+        for row in ROWS {
+            let mut m = PathModel::default();
+            m.probed(probe(4_000_000, Some(4_800_000), row), t);
+            assert_eq!(m.floor(t), None, "{row:?}: no floor from a probe");
+            assert_eq!(m.capacity(t), None, "{row:?}: nor a capacity");
+            assert_eq!(m.offer(t), None, "{row:?}: nothing to offer");
+            let mut m = PathModel::default();
+            m.delivered(1_000_000, Basis::Backlogged, t);
+            m.probed(probe(4_000_000, Some(4_800_000), row), t);
+            let floor = PathNumber::new(1_000_000, Basis::Backlogged, Duration::ZERO);
+            assert_eq!(m.floor(t), Some(floor), "{row:?}: the stream's floor");
+            assert_eq!(m.offer(t), Some(floor), "{row:?}");
+            let low = m.low(t).expect("a low edge");
+            let want = match row {
+                ProbeRow::Policer => (1_000_000, "backlogged"),
+                _ => (4_000_000, "probe"),
+            };
+            assert_eq!((low.bps, low.word()), want, "{row:?}");
+        }
+        let mut m = PathModel::default();
+        m.probed(probe(4_000_000, None, ProbeRow::FloorOnly), t);
+        m.delivered(4_000_000, Basis::Backlogged, t);
+        assert_eq!(m.floor(t).map(|f| f.bps), Some(4_000_000), "carried");
+    }
+
+    /// FR-148 P3-1 — an application-limited sample, a delivery or a
+    /// push-back, raises the low edge to what it carried and never lowers an
+    /// edge: under the low edge it moves neither, and it never sets or lowers
+    /// the high edge. Above the high edge it refutes it, as any delivery does
+    /// (R2, D70).
+    #[test]
+    fn an_application_limited_sample_never_lowers_an_edge() {
+        let t = t0();
+        let mut m = PathModel::default();
+        m.delivered(3_000_000, Basis::AppLimited, t);
+        m.pushed_back(4_000_000, Basis::Backlogged, t);
+        assert_eq!(bracket(&m, t), (Some(3_000_000), Some(4_000_000)));
+        for bps in [500_000, 2_999_999, 3_000_000] {
+            m.delivered(bps, Basis::AppLimited, t);
+            m.pushed_back(bps, Basis::AppLimited, t);
+            assert_eq!(bracket(&m, t), (Some(3_000_000), Some(4_000_000)), "{bps}");
+        }
+        m.pushed_back(3_500_000, Basis::AppLimited, t);
+        assert_eq!(bracket(&m, t), (Some(3_500_000), Some(4_000_000)));
+        assert_eq!(m.low(t).map(|n| n.word()), Some("app-limited"));
+        m.delivered(4_200_000, Basis::AppLimited, t);
+        assert_eq!(bracket(&m, t), (Some(4_200_000), None), "refuted");
+    }
+
+    /// FR-148 P3-1 — a backlogged push-back, a window's or a delivery
+    /// sample's, P1 or P3, sets the high edge to its rate, as it sets the
+    /// capacity; over the low edge it leaves the low edge, and under it it
+    /// lowers the low edge to its rate (R2: a push-back is the newer
+    /// evidence of what the path carries).
+    #[test]
+    fn a_backlogged_push_back_under_the_low_edge_lowers_it() {
+        let t = t0();
+        for push in ["a window's", "a P1 sample's", "a P3 sample's"] {
+            let push_back = |m: &mut PathModel, bps| match push {
+                "a window's" => m.pushed_back(bps, Basis::Backlogged, t),
+                "a P1 sample's" => m.sample_pushed_back(bps, PushedBy::P1, t),
+                _ => m.sample_pushed_back(bps, PushedBy::P3, t),
+            };
+            let mut m = PathModel::default();
+            m.delivered(3_000_000, Basis::Backlogged, t);
+            assert_eq!(bracket(&m, t), (Some(3_000_000), None), "{push}");
+            push_back(&mut m, 3_600_000);
+            assert_eq!(bracket(&m, t), (Some(3_000_000), Some(3_600_000)), "{push}");
+            push_back(&mut m, 2_000_000);
+            assert_eq!(bracket(&m, t), (Some(2_000_000), Some(2_000_000)), "{push}");
+            assert_eq!(m.low(t).map(|n| n.word()), Some("backlogged"), "{push}");
+            assert_eq!(m.capacity(t).map(|c| c.bps), Some(2_000_000), "{push}");
+        }
+    }
+
+    /// FR-148 P3-1 (D70) — a floor-only probe's low edge is a rate the path
+    /// carried, a claim tested by delivery: it raises the low edge, and a
+    /// high edge under it, fresh or stale, is refuted and cleared. One at or
+    /// over it stands. Its own high edge, if it has one, is no high edge.
+    #[test]
+    fn a_floor_only_probe_refutes_a_high_edge_below_its_low_edge() {
+        let t = t0();
+        let mut m = PathModel::default();
+        m.pushed_back(2_000_000, Basis::Backlogged, t);
+        m.probed(probe(2_500_000, None, ProbeRow::FloorOnly), t);
+        assert_eq!(bracket(&m, t), (Some(2_500_000), None), "refuted");
+        m.pushed_back(3_000_000, Basis::Backlogged, t);
+        m.probed(probe(3_000_000, Some(9_000_000), ProbeRow::FloorOnly), t);
+        assert_eq!(bracket(&m, t), (Some(3_000_000), Some(3_000_000)));
+        assert_eq!(m.low(t).map(|n| n.word()), Some("probe"));
+        let late = t + CAPACITY_TTL + Duration::from_secs(1);
+        m.probed(probe(3_500_000, None, ProbeRow::FloorOnly), late);
+        assert_eq!(bracket(&m, late), (Some(3_500_000), None));
+        assert!(m.high.is_none(), "a stale one too: {:?}", m.high);
+    }
+
+    /// FR-148 P3-1 — a probe that stopped on push-back (`delay`, `plateau`,
+    /// or `loss` after a confirmed delay rise). Its low edge is a rate carried
+    /// and a push-back both: the bracket's low edge goes to it, raised or
+    /// lowered (R2), after a high edge under it is refuted. Its high edge then
+    /// competes with what remains: a fresh lower one stands; a higher, an
+    /// equal or a stale one is replaced. Without a high edge of its own it
+    /// leaves the high edge as the refutation left it.
+    #[test]
+    fn a_probe_that_pushed_back_sets_both_edges() {
+        let t = t0();
+        let pushed = |low, high| probe(low, high, ProbeRow::PushedBack);
+        let mut m = PathModel::default();
+        m.probed(pushed(2_000_000, Some(2_400_000)), t);
+        assert_eq!(bracket(&m, t), (Some(2_000_000), Some(2_400_000)));
+        assert_eq!(m.high(t).map(|n| n.word()), Some("probe"));
+        m.probed(pushed(2_100_000, Some(2_600_000)), t);
+        assert_eq!(bracket(&m, t), (Some(2_100_000), Some(2_400_000)), "stands");
+        m.probed(pushed(2_100_000, Some(2_300_000)), t);
+        assert_eq!(bracket(&m, t), (Some(2_100_000), Some(2_300_000)), "lower");
+        let t1 = t + Duration::from_secs(1);
+        m.probed(pushed(2_100_000, Some(2_300_000)), t1);
+        let high = m.high(t1).expect("a high edge");
+        assert_eq!((high.bps, high.age), (2_300_000, Duration::ZERO), "renewed");
+        let late = t1 + CAPACITY_TTL + Duration::from_secs(1);
+        m.probed(pushed(2_100_000, Some(2_900_000)), late);
+        assert_eq!(
+            bracket(&m, late),
+            (Some(2_100_000), Some(2_900_000)),
+            "stale"
+        );
+        m.probed(pushed(1_500_000, None), late);
+        assert_eq!(
+            bracket(&m, late),
+            (Some(1_500_000), Some(2_900_000)),
+            "lowered"
+        );
+        m.probed(pushed(3_200_000, Some(3_500_000)), late);
+        assert_eq!(
+            bracket(&m, late),
+            (Some(3_200_000), Some(3_500_000)),
+            "refuted"
+        );
+        m.probed(pushed(3_800_000, None), late);
+        assert_eq!(bracket(&m, late), (Some(3_800_000), None));
+        assert_eq!((m.floor(late), m.capacity(late)), (None, None), "D39");
+    }
+
+    /// FR-148 P3-1 (R3) — a probe that stopped on `loss` with no confirmed
+    /// delay rise before it is a policer's signature: its burst may pass the
+    /// policer's rate, so its low edge is no rate the path carries. Nothing
+    /// moves: the low edge keeps its value, and the high edge, the floor and
+    /// the capacity theirs. ⚠️ A known gap, not a silent one: the row's high
+    /// edge is the rate offered in the round that lost, which the reading does
+    /// not carry yet; the next step that changes the train (`media_train`)
+    /// gives it, and completes the row.
+    #[test]
+    fn a_policer_moves_no_edge() {
+        let t = t0();
+        let mut m = PathModel::default();
+        m.probed(probe(5_000_000, Some(6_000_000), ProbeRow::Policer), t);
+        assert_eq!(bracket(&m, t), (None, None), "on nothing");
+        m.delivered(1_000_000, Basis::Backlogged, t);
+        m.pushed_back(3_000_000, Basis::Backlogged, t);
+        let read = |m: &PathModel| (m.low(t), m.high(t), m.floor(t), m.capacity(t));
+        let before = read(&m);
+        assert_eq!(bracket(&m, t), (Some(1_000_000), Some(3_000_000)));
+        for (low, high) in [
+            (5_000_000, Some(6_000_000)),
+            (500_000, None),
+            (2_000_000, Some(2_500_000)),
+        ] {
+            m.probed(probe(low, high, ProbeRow::Policer), t);
+            assert_eq!(read(&m), before, "{low}");
+        }
+    }
+
+    /// FR-148 P3-1 (C11) — a reading belongs to the association and the pair
+    /// that measured it: a new one resets both edges, whoever set them. The
+    /// floor, the capacity, the samples that set them, the last fall and the
+    /// offer stay, as master's law has them.
+    #[test]
+    fn a_new_pair_or_association_resets_both_edges() {
+        let t = t0();
+        let mut p = Pipe::default();
+        p.observe_delivered(2_000_000, Basis::Backlogged, t);
+        p.observe_capacity(2_500_000, Basis::Backlogged, t);
+        p.observe_probe(probe(2_200_000, Some(2_400_000), ProbeRow::PushedBack), t);
+        assert_eq!(bracket(p.model(), t), (Some(2_200_000), Some(2_400_000)));
+        let read = |p: &Pipe| {
+            let m = p.model();
+            let numbers = (m.floor(t), m.capacity(t), m.fell(t), m.offer(t));
+            (numbers, m.floor_by(), m.capacity_by(t), p.floor_bps(t))
+        };
+        let before = read(&p);
+        p.note_moved();
+        assert_eq!(bracket(p.model(), t), (None, None));
+        assert_eq!(read(&p), before);
+        p.observe_delivered(1_000_000, Basis::AppLimited, t);
+        assert_eq!(
+            bracket(p.model(), t),
+            (Some(1_000_000), None),
+            "starts over"
+        );
+    }
+
+    /// FR-148 P3-1 — the high edge ages on [`CAPACITY_TTL`], as the capacity
+    /// does, a probe's too: read within it, it stands with its age; past it,
+    /// it reads as none. The low edge has no age limit, as the floor has none.
+    #[test]
+    fn the_high_edge_ages_on_the_capacity_ttl() {
+        let t = t0();
+        let mut m = PathModel::default();
+        m.delivered(1_000_000, Basis::Backlogged, t);
+        m.pushed_back(2_000_000, Basis::Backlogged, t);
+        let at_ttl = t + CAPACITY_TTL;
+        let high = m.high(at_ttl).expect("fresh at the TTL");
+        assert_eq!((high.bps, high.age), (2_000_000, CAPACITY_TTL));
+        assert_eq!(m.capacity(at_ttl).map(|c| c.bps), Some(2_000_000));
+        let past = at_ttl + Duration::from_millis(1);
+        assert_eq!((m.high(past), m.capacity(past)), (None, None));
+        let hour = past + Duration::from_secs(3_600);
+        assert_eq!(m.low(hour).map(|n| n.bps), Some(1_000_000), "no age limit");
+        m.probed(
+            probe(1_500_000, Some(1_800_000), ProbeRow::PushedBack),
+            past,
+        );
+        let fresh = past + CAPACITY_TTL;
+        assert_eq!(m.high(fresh).map(|n| n.bps), Some(1_800_000));
+        assert_eq!(m.high(fresh + Duration::from_millis(1)), None);
+    }
+
+    /// FR-148 P3-1 (R5) — the pair memory's seed opens the floor and never the
+    /// bracket: it is another association's reading (C11). Nothing assumed
+    /// moves an edge, no window carries a probe's class, and a reading whose
+    /// low edge is 0 is no evidence.
+    #[test]
+    fn the_seed_and_an_assumed_value_move_no_edge() {
+        let t = t0();
+        let mut p = Pipe::default();
+        p.remember(1_250_000, t);
+        assert_eq!(p.model().floor(t).map(|f| f.bps), Some(1_250_000));
+        let mut m = *p.model();
+        assert_eq!(bracket(&m, t), (None, None), "the seed");
+        m.delivered(3_000_000, Basis::Assumed, t);
+        m.pushed_back(3_000_000, Basis::Assumed, t);
+        m.pushed_back(3_000_000, Basis::Probe, t);
+        for row in ROWS {
+            m.probed(probe(0, Some(3_000_000), row), t);
+        }
+        assert_eq!(bracket(&m, t), (None, None));
+        assert_eq!(m.floor(t).map(|f| f.bps), Some(1_250_000));
+    }
+
+    /// FR-148 P3-1 (R2) — the bracket never inverts. Over a mixed sequence of
+    /// every row (deliveries and push-backs of each class, with a clock or
+    /// none, delivery samples' push-backs, seeds, probe readings of each row
+    /// with a high edge or none, and new pairs), rates over six decades with
+    /// zeros and repeats and steps from none to past [`CAPACITY_TTL`]: after
+    /// every step the low edge is at most the high edge whenever both exist,
+    /// as held and as read. The refutation and the lowering both ran.
+    #[test]
+    fn the_bracket_never_inverts() {
+        let mut next = rng(0x510E_527F_ADE6_82D1);
+        let mut t = t0();
+        let mut m = PathModel::default();
+        let mut last = 0;
+        let (mut both, mut refuted, mut lowered) = (0u32, 0u32, 0u32);
+        for step in 0..100_000 {
+            let bps = draw_bps(&mut next, last);
+            last = bps;
+            t += match next() % 16 {
+                0 => CAPACITY_TTL + Duration::from_millis(next() % 5_000),
+                1 => Duration::ZERO,
+                _ => Duration::from_millis(next() % 3_000),
+            };
+            let basis = BASES[(next() % 3) as usize];
+            let clock = (!next().is_multiple_of(3)).then(|| draw_bps(&mut next, bps));
+            let (low, high) = (m.low, m.high);
+            let moved = next().is_multiple_of(64);
+            match next() % 6 {
+                _ if moved => m.moved(),
+                0 => m.delivered(bps, basis, t),
+                1 => m.pushed_back_clocked(bps, basis, clock, t),
+                2 => m.sample_pushed_back_clocked(bps, PushedBy::P3, clock, t),
+                3 if next().is_multiple_of(64) => m.remembered(bps, t),
+                3 => m.sample_pushed_back(bps, PushedBy::P1, t),
+                _ => m.probed(probe(bps, clock, ROWS[(next() % 3) as usize]), t),
+            }
+            if let (Some(low), Some(high)) = (m.low, m.high) {
+                assert!(low.bps <= high.bps, "step {step}: {low:?} over {high:?}");
+                both += 1;
+            }
+            if let (Some(low), Some(high)) = (m.low(t), m.high(t)) {
+                assert!(
+                    low.bps <= high.bps,
+                    "step {step}, as read: {low:?} {high:?}"
+                );
+            }
+            if !moved {
+                refuted += u32::from(high.is_some() && m.high.is_none());
+                lowered += u32::from(low.is_some_and(|a| m.low.is_some_and(|b| b.bps < a.bps)));
+            }
+        }
+        assert!(
+            both > 10_000 && refuted > 1_000 && lowered > 1_000,
+            "{both} steps with both edges, {refuted} refuted, {lowered} lowered"
+        );
+    }
+
+    /// FR-148 P3-1 — master's shadow model (`PathModel` at `727a52b16`): its
+    /// code verbatim, doc comments left out, but for one arm, where
+    /// `Basis::Probe`, which no input of master's carries, joins
+    /// `Basis::Assumed` so that the match is whole. The pin reads the model
+    /// against it.
+    #[derive(Default)]
+    struct MasterModel {
+        floor: Option<Held>,
+        capacity: Option<(u32, Instant)>,
+        capacity_by: Option<PushedBy>,
+        run: Option<Instant>,
+        fell: Option<Fell>,
+    }
+
+    impl MasterModel {
+        fn delivered(&mut self, bps: u32, basis: Basis, now: Instant) {
+            if bps > 0 && basis != Basis::Assumed {
+                self.raise(bps, basis, false, now);
+            }
+        }
+
+        fn sample_pushed_back(&mut self, bps: u32, by: PushedBy, now: Instant) {
+            self.sample_pushed_back_clocked(bps, by, None, now);
+        }
+
+        fn sample_pushed_back_clocked(
+            &mut self,
+            bps: u32,
+            by: PushedBy,
+            clock: Option<u32>,
+            now: Instant,
+        ) {
+            if bps == 0 {
+                return;
+            }
+            self.capacity = Some((bps, now));
+            self.capacity_by = Some(by);
+            let Some(f) = self.floor else {
+                return;
+            };
+            if bps < f.bps {
+                self.floor = Some(Held {
+                    bps: self.under_floor(f.bps, bps, clock, now),
+                    basis: Basis::Backlogged,
+                    remembered: false,
+                    at: now,
+                    by: Some(by),
+                });
+            } else {
+                self.run = None;
+            }
+        }
+
+        fn under_floor(&mut self, floor: u32, bps: u32, clock: Option<u32>, now: Instant) -> u32 {
+            let open = self
+                .run
+                .filter(|&first| now.saturating_duration_since(first) <= CAPACITY_TTL);
+            match (open, clock.filter(|&clock| clock < floor)) {
+                (Some(_), Some(clock)) => {
+                    let to = bps.max(clock);
+                    self.run = None;
+                    self.fell = Some(Fell {
+                        at: now,
+                        from: floor,
+                        to,
+                    });
+                    to
+                }
+                _ => {
+                    self.run = Some(open.unwrap_or(now));
+                    super::super::rate_memory::damp(floor, bps)
+                }
+            }
+        }
+
+        fn fell(&self, now: Instant) -> Option<Fall> {
+            self.fell.map(|f| Fall {
+                from_bps: f.from,
+                to_bps: f.to,
+                age: now.saturating_duration_since(f.at),
+            })
+        }
+
+        fn floor_by(&self) -> Option<PushedBy> {
+            self.floor.and_then(|f| f.by)
+        }
+
+        fn capacity_by(&self, now: Instant) -> Option<PushedBy> {
+            self.capacity(now).and(self.capacity_by)
+        }
+
+        fn remembered(&mut self, bps: u32, now: Instant) {
+            if bps > 0 {
+                self.raise(bps, Basis::AppLimited, true, now);
+            }
+        }
+
+        fn pushed_back(&mut self, bps: u32, basis: Basis, now: Instant) {
+            self.pushed_back_clocked(bps, basis, None, now);
+        }
+
+        fn pushed_back_clocked(
+            &mut self,
+            bps: u32,
+            basis: Basis,
+            clock: Option<u32>,
+            now: Instant,
+        ) {
+            if bps == 0 {
+                return;
+            }
+            match basis {
+                Basis::Assumed | Basis::Probe => {}
+                Basis::AppLimited => self.raise(bps, basis, false, now),
+                Basis::Backlogged => {
+                    self.capacity = Some((bps, now));
+                    self.capacity_by = None;
+                    let set = |bps| Held {
+                        bps,
+                        basis,
+                        remembered: false,
+                        at: now,
+                        by: None,
+                    };
+                    match self.floor {
+                        Some(f) if bps < f.bps => {
+                            let to = self.under_floor(f.bps, bps, clock, now);
+                            self.floor = Some(set(to));
+                        }
+                        Some(f) if bps <= f.bps => self.run = None,
+                        _ => {
+                            self.run = None;
+                            self.floor = Some(set(bps));
+                        }
+                    }
+                }
+            }
+        }
+
+        fn raise(&mut self, bps: u32, basis: Basis, remembered: bool, now: Instant) {
+            if self.floor.is_none_or(|f| bps > f.bps) {
+                self.run = None;
+                self.floor = Some(Held {
+                    bps,
+                    basis,
+                    remembered,
+                    at: now,
+                    by: None,
+                });
+            }
+        }
+
+        fn floor(&self, now: Instant) -> Option<PathNumber> {
+            self.floor.map(|f| PathNumber {
+                bps: f.bps,
+                basis: f.basis,
+                remembered: f.remembered,
+                age: now.saturating_duration_since(f.at),
+            })
+        }
+
+        fn capacity(&self, now: Instant) -> Option<PathNumber> {
+            self.capacity
+                .filter(|(_, at)| now.duration_since(*at) <= CAPACITY_TTL)
+                .map(|(bps, at)| {
+                    PathNumber::new(bps, Basis::Backlogged, now.saturating_duration_since(at))
+                })
+        }
+
+        fn stand_in(&self, assumed: Option<PathNumber>, now: Instant) -> Option<PathNumber> {
+            let assumed = assumed?;
+            match self.floor(now) {
+                Some(floor) if floor.bps >= assumed.bps => Some(floor),
+                _ => Some(assumed),
+            }
+        }
+
+        fn offer(&self, now: Instant) -> Option<PathNumber> {
+            self.floor(now).filter(|f| !f.remembered)
+        }
+    }
+
+    /// FR-148 P3-1 — every number master's model gives, read at `now`, is
+    /// master's: what the governor's `path model` view and the pair memory
+    /// read (the plan reads the pair memory's under `path_model = on`).
+    fn same_as_master(
+        m: &PathModel,
+        master: &MasterModel,
+        now: Instant,
+        assumed: Option<PathNumber>,
+        pass: &str,
+        step: u32,
+    ) {
+        let at = format!("{pass}, step {step}");
+        assert_eq!(m.floor(now), master.floor(now), "floor, {at}");
+        assert_eq!(m.capacity(now), master.capacity(now), "capacity, {at}");
+        let stand_in = (m.stand_in(assumed, now), master.stand_in(assumed, now));
+        assert_eq!(stand_in.0, stand_in.1, "stand-in, {at}");
+        assert_eq!(m.floor_by(), master.floor_by(), "floor_by, {at}");
+        let by = (m.capacity_by(now), master.capacity_by(now));
+        assert_eq!(by.0, by.1, "capacity_by, {at}");
+        assert_eq!(m.fell(now), master.fell(now), "fell, {at}");
+        assert_eq!(m.offer(now), master.offer(now), "offer, {at}");
+    }
+
+    /// FR-148 P3-1 — the pin: the bracket changes no number the plan reads.
+    /// The model beside master's ([`MasterModel`]) over 100,000 inputs:
+    /// deliveries and window push-backs of each class, with the in-flight
+    /// budget's clock or none, delivery samples' push-backs, P1 or P3, with a
+    /// clock or none, and seeds; rates over six decades with zeros and
+    /// repeats, steps from none to past [`CAPACITY_TTL`]. After each input,
+    /// and at a random later moment, every number master's model gives is
+    /// master's ([`same_as_master`]). First with no train reading and no new
+    /// pair, as every session runs under `path_probe=off`; then with probe
+    /// readings of each row and new pairs among the inputs, which move the
+    /// bracket and nothing else.
+    #[test]
+    fn the_bracket_changes_no_number_the_plan_reads() {
+        for (probes, seed) in [
+            (false, 0xBB67_AE85_84CA_A73B),
+            (true, 0x3C6E_F372_FE94_F82B),
+        ] {
+            let pass = if probes {
+                "with probes and new pairs"
+            } else {
+                "without a probe"
+            };
+            let mut next = rng(seed);
+            let mut t = t0();
+            let (mut m, mut master) = (PathModel::default(), MasterModel::default());
+            let mut last = 0;
+            let (mut falls, mut probed, mut moves) = (0u32, 0u32, 0u32);
+            for step in 0..100_000 {
+                let bps = draw_bps(&mut next, last);
+                last = bps;
+                t += match next() % 16 {
+                    0 => CAPACITY_TTL + Duration::from_millis(next() % 5_000),
+                    1 => Duration::ZERO,
+                    _ => Duration::from_millis(next() % 3_000),
+                };
+                let basis = BASES[(next() % 3) as usize];
+                let clock = (!next().is_multiple_of(3)).then(|| draw_bps(&mut next, bps));
+                let by = if next().is_multiple_of(2) {
+                    PushedBy::P1
+                } else {
+                    PushedBy::P3
+                };
+                let fell = master.fell(t);
+                match next() % if probes { 8 } else { 6 } {
+                    0 | 1 => {
+                        m.delivered(bps, basis, t);
+                        master.delivered(bps, basis, t);
+                    }
+                    2 => {
+                        m.pushed_back_clocked(bps, basis, clock, t);
+                        master.pushed_back_clocked(bps, basis, clock, t);
+                    }
+                    3 => {
+                        m.sample_pushed_back_clocked(bps, by, clock, t);
+                        master.sample_pushed_back_clocked(bps, by, clock, t);
+                    }
+                    4 if next().is_multiple_of(64) => {
+                        m.remembered(bps, t);
+                        master.remembered(bps, t);
+                    }
+                    4 => {
+                        m.pushed_back(bps, basis, t);
+                        master.pushed_back(bps, basis, t);
+                    }
+                    5 => {
+                        m.sample_pushed_back(bps, by, t);
+                        master.sample_pushed_back(bps, by, t);
+                    }
+                    6 => {
+                        m.probed(probe(bps, clock, ROWS[(next() % 3) as usize]), t);
+                        probed += u32::from(m.low(t).is_some_and(|l| l.basis == Basis::Probe));
+                    }
+                    _ => {
+                        m.moved();
+                        moves += 1;
+                    }
+                }
+                falls += u32::from(master.fell(t) != fell);
+                let assumed = (!next().is_multiple_of(4)).then(|| {
+                    PathNumber::new(draw_bps(&mut next, bps), Basis::Assumed, Duration::ZERO)
+                });
+                same_as_master(&m, &master, t, assumed, pass, step);
+                let later = t + Duration::from_millis(next() % 70_000);
+                same_as_master(&m, &master, later, assumed, pass, step);
+            }
+            assert!(falls > 1_000, "{falls} falls");
+            if probes {
+                assert!(
+                    probed > 5_000 && moves > 5_000,
+                    "{probed} probed, {moves} moves"
+                );
+            }
+        }
     }
 }
