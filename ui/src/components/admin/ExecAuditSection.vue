@@ -205,6 +205,9 @@ function userName(id: string): string {
 }
 
 function resultLabel(e: ExecAuditEntry): string {
+  // FR-163 — a refusal that names an identity is a call that was sent to the
+  // device and ended before its result: the command may have run.
+  if (e.denied && e.ran_as) return `access ended (${DENY_LABEL[e.denied] ?? e.denied})`
   if (e.denied) return DENY_LABEL[e.denied] ?? e.denied
   if (e.exit_code === 0) return 'ok'
   return `exit ${e.exit_code ?? '?'}`

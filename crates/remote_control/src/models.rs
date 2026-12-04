@@ -5917,13 +5917,18 @@ pub struct ExecAuditEvent {
     /// The command verbatim, as submitted.
     pub command: String,
     pub at: DateTime,
-    /// `None` when the request never ran (see [`Self::denied`]) or the agent
-    /// failed to report one.
+    /// `None` when the request never ran (see [`Self::denied`]), when it ended
+    /// before its result, or the agent failed to report one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// How long the command ran; on a call that ended before its result, the
+    /// time from its push to the device to its end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
-    /// Refusal reason; `None` = the command ran.
+    /// Refusal reason; `None` = the command ran. With [`Self::ran_as`] set
+    /// too, the call was sent to the device and ended before its result
+    /// (FR-163, the caller's access ended): the command may have run until
+    /// the device stopped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denied: Option<ExecDenyReason>,
     /// Redacted, truncated output sample (both streams, capped).
@@ -5943,8 +5948,8 @@ pub struct ExecAuditEvent {
     /// - `worker` (the agent's own process, as before FR-94: root under
     ///   systemd, the signed-in user on an attended Windows install).
     ///
-    /// `None` on a refusal, and on every row written before FR-94. The
-    /// device's own report rides in the outcome beside it.
+    /// `None` on a refusal at the gates, and on every row written before
+    /// FR-94. The device's own report rides in the outcome beside it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_as: Option<String>,
 }

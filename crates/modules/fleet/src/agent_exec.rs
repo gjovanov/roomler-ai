@@ -213,8 +213,8 @@ pub struct ExecAuditRow {
     pub output_sha256: String,
     pub output_bytes: u64,
     pub truncated: bool,
-    /// FR-94 — `system` / `console_user` / `worker`; absent on a refusal and
-    /// on rows written before FR-94.
+    /// FR-94 — `system` / `console_user` / `worker`; absent on a refusal at
+    /// the gates and on rows written before FR-94 (`ExecAuditEvent::ran_as`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ran_as: Option<String>,
 }
@@ -493,6 +493,18 @@ pub async fn dispatch(
             if consent_mode != roomler_ai_remote_control::models::ConsentMode::Auto {
                 deadline += CONSENT_GRACE;
             }
+            // FR-94 — the server's own routing decision: the identity the
+            // row names for a command sent to the device. The device's claim
+            // about its identity rides in `outcome.ran_as`. FR-97 P5a — a
+            // daemon told to drop to the person at its screen runs it as
+            // `console_user`.
+            let sent_as = if via_service || as_person {
+                run_as.wire()
+            } else {
+                "worker"
+            };
+            // FR-163 P2 — how long an ended call was out, for its row.
+            let pushed_at = std::time::Instant::now();
             let result = if via_service {
                 run_via_service(
                     state,
@@ -523,18 +535,7 @@ pub async fn dispatch(
             };
             match result {
                 Ok(outcome) => {
-                    // FR-94 — the server's own routing decision. The device's
-                    // claim about its identity rides in `outcome.ran_as`.
-                    // FR-97 P5a — and a daemon told to drop to the person at
-                    // its screen ran it as `console_user`.
-                    audit.ran_as = Some(
-                        if via_service || as_person {
-                            run_as.wire()
-                        } else {
-                            "worker"
-                        }
-                        .to_string(),
-                    );
+                    audit.ran_as = Some(sent_as.to_string());
                     audit.exit_code = outcome.exit_code;
                     audit.duration_ms = Some(outcome.duration_ms);
                     audit.truncated = outcome.truncated;
@@ -582,8 +583,14 @@ pub async fn dispatch(
                 ),
                 // FR-163 P2 — the caller's access to the device ended while it
                 // waited (`crate::access`): refused with the reason a new call
-                // would be, and the command ended on the device.
+                // would be, and the command ended on the device. The row also
+                // names the identity it was sent to and how long it was out,
+                // so it reads as a call that reached the device
+                // (`ExecAuditEvent::ran_as`), never as a refusal at the gates.
                 Err(HubError::AccessEnded(reason)) => {
+                    audit.ran_as = Some(sent_as.to_string());
+                    audit.duration_ms =
+                        Some(u64::try_from(pushed_at.elapsed().as_millis()).unwrap_or(u64::MAX));
                     deny(audit, reason, HubError::AccessEnded(reason).to_string())
                 }
                 Err(e) => deny(audit, ExecDenyReason::Offline, e.to_string()),

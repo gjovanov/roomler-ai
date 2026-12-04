@@ -208,6 +208,10 @@ impl InFlight {
             .unwrap_or_else(|| panic!("{what}: the call's audit row in {rows:?}"));
         assert_eq!(row["denied"], json!(reason), "{what}: {row}");
         assert_eq!(row["user_id"], json!(seeded.member.id), "{what}: {row}");
+        // The row of a call that reached the device names the identity it was
+        // sent to and how long it was out, as no refusal at the gates does.
+        assert_eq!(row["ran_as"], json!("worker"), "{what}: {row}");
+        assert!(row["duration_ms"].is_u64(), "{what}: {row}");
 
         let after_its_finish = self.started + Duration::from_secs(RUNS_FOR_SECS + 2);
         tokio::time::sleep_until(after_its_finish.into()).await;
