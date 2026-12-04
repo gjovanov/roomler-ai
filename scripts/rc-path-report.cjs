@@ -1791,13 +1791,20 @@ class PathReport {
 //     the stop, on either side), the gauges at the stop, and `span_ms`.
 //   - READ 2, the window and the acknowledgements: `rwnd_start`, `rwnd_min`,
 //     `ssthresh_at_start`, `acks`, `ack_gap_max_ms`, `step_gap_max_ms`; and the
-//     yield's `control_wait_max_ms` against its bar, YIELD_AFTER_MS plus the
-//     least round trip, judged at the steps (FR-148 O29, `yieldBarOf`): `past`
-//     where it waited longer than the bar at the line's `min_rtt_ms` allows,
-//     a step late included, `within` where it did not, each certain under the
-//     fields' rounding, and `cannot tell` in the 2 ms between. Past says the
-//     least stood higher while control waited, or the wait began before the
-//     first SACK; the line holds no earlier least.
+//     yield's `control_wait_max_ms` against D87's bar (`yieldBarOf`):
+//     YIELD_AFTER_MS plus `control_wait_least_ms`, the least the rule held at
+//     the step before the one that read the longest stand, a step's gap
+//     allowed: `past` where it waited longer than that allows, `within` where
+//     it did not, each certain under the fields' rounding, and `cannot tell`
+//     in the 2 ms between. `control_wait_least_ms=none`: no SACK had set a
+//     least by that read, so a stand under YIELD_AFTER_MS reads within and a
+//     longer one `no bar: before the first SACK (O29)`. A line from before
+//     4b-10 carries no such least (TRAIN_4B10): it is judged against its
+//     `min_rtt_ms`, the least at the stop, as before, and each verdict says it
+//     is a lead. Beside the verdict, the fall (`control_wait_least_ms` less
+//     `min_rtt_ms`) and `control_found_ms`; and per agent, the ran sessions
+//     whose train held control's channel from its start, found it later, or
+//     never.
 //   The line names no address: each value is a number, a tuple of counts, a
 //   word of its field's closed set (TRAIN_WORDS) or the session's id, which
 //   prints as its last 6 hex. TRAIN_ONLY leave the database from the train's
@@ -1842,13 +1849,19 @@ const TRAIN_NAMES = [
   'first_frame_after_ms',
   'others_bytes',
   'control_wait_max_ms',
+  'control_wait_least_ms',
+  'control_found_ms',
   'budget',
   'lane',
   'acks',
   'ack_gap_max_ms',
   'step_gap_max_ms',
   'span_ms',
+  'first_write_ago_ms',
 ];
+/** The three fields step 4b-10 added: a line written before it carries the
+ *  other forty alone. */
+const TRAIN_4B10 = ['control_wait_least_ms', 'control_found_ms', 'first_write_ago_ms'];
 /** The skip line's names in their order. */
 const TRAIN_SKIP_NAMES = ['session_id', 'pump', 'entry', 'ran', 'why', 'carrier', 'budget', 'lane'];
 /** Every name the report reads: the ran line's, and `why` after `ran`. */
@@ -1969,30 +1982,75 @@ function d42Of(f) {
   return { factor: D42.factor, lowBps: wire(f.low_bps), highBps: wire(f.high_bps) };
 }
 
+/** The words a verdict on a line from before 4b-10 carries: its bar is the
+ *  least at the stop, the lowest the run held. */
+const LEAD = 'a lead: the line holds no earlier least';
+/** The verdict on a stand read before any SACK set a least (FR-148 O29). */
+const NO_BAR = 'no bar: before the first SACK (O29)';
+
 /**
- * The yield's bar against `control_wait_max_ms` (FR-148 O29). The rule stops
- * the train once control's buffered amount stood above 0 without falling for
- * YIELD_AFTER_MS plus the least round trip, read at the steps, so a wait it
- * judged can run a step's gap past its bar. The line holds the least at the
- * stop (`min_rtt_ms`), which only falls, and the longest gap between two steps
- * (`step_gap_max_ms`; `none` for one step). Each is whole milliseconds rounded
- * down: `past` when the wait certainly exceeds YIELD_AFTER_MS + min_rtt + the
- * gap, `within` when it certainly does not, `cannot tell` between.
+ * The yield's bar against `control_wait_max_ms` (FR-148 D87, O29). The rule
+ * stops the train once control's buffered amount stood above 0 without
+ * falling for YIELD_AFTER_MS plus the least round trip, read at the steps. A
+ * step takes a lower least before the rule judges with it, so the longest
+ * stand is at most YIELD_AFTER_MS, the least the rule held at the step before
+ * the one that read it (`control_wait_least_ms`, since 4b-10) and one step's
+ * gap (`step_gap_max_ms`; `none` for one step): D87's bar, exact. Each field
+ * is whole milliseconds rounded down: `past` when the wait certainly exceeds
+ * the bar, `within` when it certainly does not, `cannot tell` between. Where
+ * no SACK had set a least by that read (`control_wait_least_ms=none`), a
+ * stand under YIELD_AFTER_MS is within every bar, and a longer one has no bar
+ * (O29's first-round case). A line from before 4b-10 holds only the least at
+ * the stop (`min_rtt_ms`), which only falls, so its bar is the lowest the run
+ * held: it is judged against that, as before 4b-10, and its verdict is a lead
+ * (LEAD).
  */
 function yieldBarOf(f) {
   const cw = f.control_wait_max_ms;
-  const rtt = f.min_rtt_ms;
+  const exact = f.control_wait_least_ms !== undefined;
+  const least = exact ? f.control_wait_least_ms : f.min_rtt_ms;
   const gap = f.step_gap_max_ms;
   // A field the line does not carry leaves nothing to judge.
-  if (cw === undefined || rtt === undefined || gap === undefined) return { verdict: '–' };
+  if (cw === undefined || least === undefined || gap === undefined) return { verdict: '–' };
   if (typeof cw !== 'number') return { verdict: 'no control channel read' };
-  if (typeof rtt !== 'number') return { verdict: 'no least round trip' };
+  if (exact && typeof least !== 'number') return cw <= YIELD_AFTER_MS - 1 ? { verdict: 'within', exact, noLeast: true } : { verdict: NO_BAR, exact };
+  if (typeof least !== 'number') return { verdict: 'no least round trip' };
   const g = typeof gap === 'number' ? gap : 0;
-  const barMs = YIELD_AFTER_MS + rtt;
+  const barMs = YIELD_AFTER_MS + least;
   // The wait, the least and the gap each lost up to 1 ms to the rounding; a
   // gap of `none` is exactly 0.
   const verdict = cw >= barMs + g + (typeof gap === 'number' ? 2 : 1) ? 'past' : cw <= barMs + g - 1 ? 'within' : 'cannot tell';
-  return { barMs, gapMs: typeof gap === 'number' ? gap : null, verdict };
+  return { barMs, gapMs: typeof gap === 'number' ? gap : null, verdict, exact };
+}
+
+/** The yield's verdict as its cell prints it: the bar and the step's gap,
+ *  and on a line from before 4b-10 the words LEAD. */
+function yieldCell(y) {
+  if (y.noLeast) return `within (no least before it; every bar is ${YIELD_AFTER_MS} ms or more)`;
+  if (y.barMs === undefined) return y.verdict;
+  return `${y.verdict} (bar ${y.barMs} ms, step gap ${y.gapMs === null ? 'none' : y.gapMs + ' ms'}${y.exact ? '' : '; ' + LEAD})`;
+}
+
+/** How far the least fell from the step before the longest stand to the
+ *  stop: `control_wait_least_ms` less `min_rtt_ms`, in whole milliseconds.
+ *  `none` where either is none, `–` where the line carries neither. */
+function fallOf(f) {
+  const before = f.control_wait_least_ms;
+  const stop = f.min_rtt_ms;
+  if (before === undefined || stop === undefined) return '–';
+  if (typeof before !== 'number' || typeof stop !== 'number') return 'none';
+  return before - stop;
+}
+
+/** Where a ran line's train found the session's control channel (4b-10):
+ *  `start` where it held it from its start (`control_found_ms=0`), `later`
+ *  (above 0), `never` (`none`), or `unsaid` where the line does not say, as
+ *  one from before 4b-10 does not. */
+function controlFoundOf(f) {
+  const v = f.control_found_ms;
+  if (v === null) return 'never';
+  if (typeof v !== 'number') return 'unsaid';
+  return v === 0 ? 'start' : 'later';
 }
 
 /** `others_bytes` as a share of `written`, or null where there is none. */
@@ -2016,7 +2074,7 @@ function trainOut(rep, rows, labels) {
     const s = x.s;
     const k = s.agent || '';
     let a = byAgent.get(k);
-    if (!a) byAgent.set(k, (a = { agent: agentName(s.agent, labels), sessions: 0, ran: 0, skipOnly: 0, noLine: 0, without: [] }));
+    if (!a) byAgent.set(k, (a = { agent: agentName(s.agent, labels), sessions: 0, ran: 0, skipOnly: 0, noLine: 0, control: { start: 0, later: 0, never: 0, unsaid: 0 }, without: [] }));
     a.sessions++;
     totals.read++;
     const t = s.train;
@@ -2029,6 +2087,9 @@ function trainOut(rep, rows, labels) {
     if (t.ran) {
       a.ran++;
       totals.ran++;
+      // Where its train found control's channel (4b-10), by its first ran line.
+      const first = t.lines.find((l) => l.fields.ran === true);
+      a.control[first ? controlFoundOf(first.fields) : 'unsaid']++;
     } else {
       a.skipOnly++;
       totals.skipOnly++;
@@ -2039,7 +2100,8 @@ function trainOut(rep, rows, labels) {
     }
     for (const l of t.lines) {
       const at = { at: iso(l.at), agent: a.agent, session: last6(s.sid) };
-      if (l.fields.ran === true) runs.push(Object.assign(at, { fields: l.fields, shapedBps: d42Of(l.fields), yieldBar: yieldBarOf(l.fields), othersShare: othersShareOf(l.fields) }));
+      if (l.fields.ran === true)
+        runs.push(Object.assign(at, { fields: l.fields, shapedBps: d42Of(l.fields), yieldBar: yieldBarOf(l.fields), fall: fallOf(l.fields), othersShare: othersShareOf(l.fields) }));
       else skipLines.push(Object.assign(at, { fields: l.fields }));
     }
   }
@@ -2053,7 +2115,7 @@ function trainOut(rep, rows, labels) {
     replays: read.replays,
     beyondKept: read.beyond,
     sessions: totals,
-    agents: wrote.map((a) => ({ agent: a.agent, sessions: a.sessions, ran: a.ran, skipOnly: a.skipOnly, noLine: a.noLine })),
+    agents: wrote.map((a) => ({ agent: a.agent, sessions: a.sessions, ran: a.ran, skipOnly: a.skipOnly, noLine: a.noLine, control: a.control })),
     otherAgents: { agents: others.length, sessions: others.reduce((n, a) => n + a.sessions, 0) },
     skips: trainWhyOrder([...whyLines.keys()]).map((why) => ({ why, known: TRAIN_WORDS.why.indexOf(why) >= 0, lines: whyLines.get(why), sessions: whySessions.get(why) })),
     skipLines: skipLines.sort(inOrder),
@@ -2129,14 +2191,24 @@ function trainSection(T) {
     });
     L.push('**Ran: the hand-off (read 5).**', '');
     rows(['reset', 'reset_refusal', 'losses_after_stop', 'cwnd_at_handoff', 'first_frame_after_ms', 'inflight_at_stop', 'pending_at_stop', 'fast_retransmits', 't3_expiries', 'span_ms']);
-    L.push(`**Ran: the window and the acknowledgements (read 2), and the yield.** The bar is ${YIELD_AFTER_MS} ms (YIELD_AFTER) plus \`min_rtt_ms\`, judged at the steps (FR-148 O29).`, '');
-    rows(['rwnd_start', 'rwnd_min', 'ssthresh_at_start', 'acks', 'ack_gap_max_ms', 'step_gap_max_ms', 'min_rtt_ms', 'control_wait_max_ms'], {
-      head: ['Against the bar'],
-      cells: (x) => {
-        const y = x.yieldBar;
-        return [y.barMs === undefined ? y.verdict : `${y.verdict} (bar ${y.barMs} ms, step gap ${y.gapMs === null ? 'none' : y.gapMs + ' ms'})`];
-      },
+    L.push(
+      `**Ran: the window and the acknowledgements (read 2), and the yield.** The bar is ${YIELD_AFTER_MS} ms (YIELD_AFTER) plus \`control_wait_least_ms\`, the least the rule held at the step before the one that read the longest stand, a step's gap allowed (FR-148 D87). ` +
+        `A line from before 4b-10 does not carry that least: it is judged against \`min_rtt_ms\`, the least at the stop, and its verdict is a lead. ` +
+        "Beside it, the fall, `control_wait_least_ms` less `min_rtt_ms`: how far the least fell from the step before the longest stand to the stop; and `control_found_ms`, when the train first held the session's control channel (0: from its start).",
+      '',
+    );
+    rows(['rwnd_start', 'rwnd_min', 'ssthresh_at_start', 'acks', 'ack_gap_max_ms', 'step_gap_max_ms', 'min_rtt_ms', 'control_wait_max_ms', 'control_wait_least_ms'], {
+      head: ['Against the bar', 'The fall', 'control_found_ms'],
+      cells: (x) => [yieldCell(x.yieldBar), String(x.fall), trainCell(x.fields, 'control_found_ms')],
     });
+    L.push(
+      "**Control's channel, per agent** (4b-10): the ran sessions whose train held the session's control channel from its start (`control_found_ms=0`), found it later (above 0) or never (`none`), and those whose line, from before 4b-10, does not say.",
+      '',
+      '| Agent | Ran | Found at the start | Found later | Never found | Line does not say |',
+      '|---|---|---|---|---|---|',
+    );
+    for (const a of T.agents) if (a.ran) L.push(`| ${a.agent} | ${a.ran} | ${a.control.start} | ${a.control.later} | ${a.control.never} | ${a.control.unsaid} |`);
+    L.push('');
     L.push('**Ran: the rest of the line.**', '');
     rows(['pump', 'entry', 'provenance', 'unit', 'open_path', 'message_len', 'wire_bytes', 'trials', 'budget', 'lane']);
   }
@@ -3458,12 +3530,15 @@ const TRAIN_FULL = {
   first_frame_after_ms: '219',
   others_bytes: '2404',
   control_wait_max_ms: '12',
+  control_wait_least_ms: '84',
+  control_found_ms: '3',
   budget: 'shadow',
   lane: 'off',
   acks: '57',
   ack_gap_max_ms: '41',
   step_gap_max_ms: '2',
   span_ms: '1576',
+  first_write_ago_ms: '1587',
 };
 
 /** One `path train (FR-148 P0, 4b)` line as `emit_train` writes it: with
@@ -3476,6 +3551,12 @@ function fxTrain(ms, sid, o) {
   return fxLine(ms, TRAIN_LINE, names.map((k) => [k, k === 'session_id' ? sid : v[k]]));
 }
 
+/** A ran line as an agent from before step 4b-10 writes it, the lab's lines
+ *  of 4b-8 and 4b-9 among them: `fxTrain`'s, without TRAIN_4B10. */
+function fxTrainBefore4b10(ms, sid, o) {
+  return TRAIN_4B10.reduce((l, k) => l.replace(new RegExp(` ${k}=\\S+`), ''), fxTrain(ms, sid, o));
+}
+
 /**
  * The open-time train's line (FR-148 P0, 4b), on agent c0a009, from
  * 2026-11-17 15:00Z, a session a minute:
@@ -3486,7 +3567,12 @@ function fxTrain(ms, sid, o) {
  *   frame 2 ms before the stop), f90007 `stall` (nothing acknowledged, so
  *   no least round trip) and f90008 none (`send_failed`, no reading); and
  *   f90009 / f9000a a `yield` within and past its bar, f9000b
- *   `path_changed`, f9000c `first_frame_first` with nothing written;
+ *   `path_changed`, f9000c `first_frame_first` with nothing written,
+ *   f9000d a `yield` whose stand was read before any SACK set a least (no
+ *   bar, O29) and f9000e a `yield` past its bar on a line from before 4b-10
+ *   (a lead); control's channel found later by f90001, f90005 and f9000a,
+ *   never by f90008 and f9000c, unsaid by f9000e, and from the start by the
+ *   rest;
  * - a skip line for each `Why` the agent writes, the ten skips and the seven
  *   ends before the first write, and one word this build does not know
  *   (f90023): f90011 a follower at two joins, f90014 a follower that
@@ -3516,68 +3602,79 @@ function trainFixtures() {
       'f90002',
       { carrier: 'turn_tcp', stop: 'plateau', low_bps: '2400000', high_bps: '2880000', rwnd_min: '1048576', min_rtt_ms: '120', rounds: '5', duration_ms: '960', written: '86400', wire_bytes: '88416' },
       { trials: '(1,1,1,1,0,0,1)', inflight_at_stop: '12000', pending_at_stop: '0', losses_after_stop: '(0,0)', reset: 'restored', reset_refusal: 'none', first_frame_after_ms: '35', others_bytes: '9600' },
-      { control_wait_max_ms: '0', acks: '31', ack_gap_max_ms: '120', step_gap_max_ms: '3', span_ms: '1340' },
+      { control_wait_max_ms: '0', control_wait_least_ms: 'none', control_found_ms: '0', acks: '31', ack_gap_max_ms: '120', step_gap_max_ms: '3', span_ms: '1340', first_write_ago_ms: '1349' },
     ],
     [
       'f90003',
       { stop: 'loss', low_bps: '5702400', high_bps: '6842880', min_rtt_ms: '64', duration_ms: '1010', message_len: '1188', written: '95040', wire_bytes: '97280', fast_retransmits: '2' },
-      { losses_after_stop: '(1,0)', reset_refusal: 'busy', first_frame_after_ms: '140', others_bytes: '1188', control_wait_max_ms: '20', acks: '49', ack_gap_max_ms: '33', span_ms: '1490' },
+      { losses_after_stop: '(1,0)', reset_refusal: 'busy', first_frame_after_ms: '140', others_bytes: '1188', control_wait_max_ms: '20', control_wait_least_ms: '66', control_found_ms: '0', acks: '49', ack_gap_max_ms: '33', span_ms: '1490', first_write_ago_ms: '1502' },
     ],
     [
       'f90004',
       { carrier: 'direct', stop: 'budget', low_bps: '12000000', high_bps: 'none', floor_only: 'true', min_rtt_ms: '18', rounds: '9', duration_ms: '402', written: '600000', wire_bytes: '614000' },
       { trials: '(1,1,0,1,0,0,2)', inflight_at_stop: '48000', pending_at_stop: '7200', losses_after_stop: '(0,0)', reset_refusal: 'none', first_frame_after_ms: '61', others_bytes: '0' },
-      { control_wait_max_ms: '0', acks: '212', ack_gap_max_ms: '19', step_gap_max_ms: '1', span_ms: '930' },
+      { control_wait_max_ms: '0', control_wait_least_ms: 'none', control_found_ms: '0', acks: '212', ack_gap_max_ms: '19', step_gap_max_ms: '1', span_ms: '930', first_write_ago_ms: '936' },
     ],
     [
       'f90005',
       { carrier: 'turn_tls', stop: 'deadline', low_bps: '1600000', high_bps: 'none', floor_only: 'true', min_rtt_ms: '140', rounds: '4', duration_ms: '2000', written: '384000', wire_bytes: '392960' },
       { losses_after_stop: '(0,0)', reset: 'skipped_busy', cwnd_at_handoff: '17520', first_frame_after_ms: '8', others_bytes: '4800' },
-      { control_wait_max_ms: '0', acks: '88', ack_gap_max_ms: '160', step_gap_max_ms: '4', span_ms: '2412' },
+      { control_wait_max_ms: '0', control_wait_least_ms: 'none', control_found_ms: '412', acks: '88', ack_gap_max_ms: '160', step_gap_max_ms: '4', span_ms: '2412', first_write_ago_ms: '2420' },
     ],
     [
       'f90006',
       { stop: 'ready', low_bps: '3600000', high_bps: 'none', floor_only: 'true', min_rtt_ms: '77', rounds: '3', duration_ms: '298', written: '134400', wire_bytes: '137536' },
       { losses_after_stop: '(0,0)', cwnd_at_handoff: '8760', reset: 'skipped_busy', reset_refusal: 'pending', first_frame_after_ms: '-2', others_bytes: '0' },
-      { control_wait_max_ms: '0', acks: '21', ack_gap_max_ms: '40', span_ms: '1610' },
+      { control_wait_max_ms: '0', control_wait_least_ms: 'none', control_found_ms: '0', acks: '21', ack_gap_max_ms: '40', span_ms: '1610', first_write_ago_ms: '1611' },
     ],
     [
       'f90007',
       { stop: 'stall', low_bps: '0', high_bps: 'none', floor_only: 'true', rwnd_start: 'none', rwnd_min: 'none', min_rtt_ms: 'none', rounds: '1', duration_ms: '232', written: '24000', wire_bytes: '24560' },
       { trials: '(0,0,0,0,0,0,0)', inflight_at_stop: '24000', pending_at_stop: '0', cwnd_at_handoff: 'none', reset: 'gave_up', reset_refusal: 'recovery', first_frame_after_ms: 'none', others_bytes: '0' },
-      { control_wait_max_ms: '0', acks: '0', ack_gap_max_ms: 'none', step_gap_max_ms: '5', span_ms: '5000' },
+      { control_wait_max_ms: '0', control_wait_least_ms: 'none', control_found_ms: '0', acks: '0', ack_gap_max_ms: 'none', step_gap_max_ms: '5', span_ms: '5000', first_write_ago_ms: '5232' },
     ],
     [
       'f90008',
       noReading,
       noStop,
       { end: 'send_failed', open_path: 'cookie_echo', rwnd_start: 'none', rwnd_min: 'none', written: '2400', wire_bytes: '2456', trials: '(0,0,0,0,0,0,0)', first_frame_after_ms: 'none', others_bytes: 'none' },
-      { control_wait_max_ms: 'none', acks: '0', ack_gap_max_ms: 'none', step_gap_max_ms: 'none', span_ms: '0' },
+      { control_wait_max_ms: 'none', control_wait_least_ms: 'none', control_found_ms: 'none', acks: '0', ack_gap_max_ms: 'none', step_gap_max_ms: 'none', span_ms: '0', first_write_ago_ms: '6' },
     ],
     [
       'f90009',
       { end: 'yield', stop: 'ready', low_bps: '4800000', high_bps: 'none', floor_only: 'true', min_rtt_ms: '82', rounds: '4', duration_ms: '402', written: '240000', wire_bytes: '245600' },
-      { losses_after_stop: '(0,0)', reset_refusal: 'none', first_frame_after_ms: '96', others_bytes: '1200', control_wait_max_ms: '183', acks: '30', ack_gap_max_ms: '50', span_ms: '1880' },
+      { losses_after_stop: '(0,0)', reset_refusal: 'none', first_frame_after_ms: '96', others_bytes: '1200', control_wait_max_ms: '183', control_wait_least_ms: '83', control_found_ms: '0', acks: '30', ack_gap_max_ms: '50', span_ms: '1880', first_write_ago_ms: '1893' },
     ],
     [
       'f9000a',
       { end: 'yield', stop: 'ready', low_bps: '4800000', high_bps: 'none', floor_only: 'true', min_rtt_ms: '82', rounds: '4', duration_ms: '402', written: '240000', wire_bytes: '245600' },
-      { losses_after_stop: '(0,0)', reset_refusal: 'none', first_frame_after_ms: '96', others_bytes: '1200', control_wait_max_ms: '226', acks: '30', ack_gap_max_ms: '50', span_ms: '1880' },
+      { losses_after_stop: '(0,0)', reset_refusal: 'none', first_frame_after_ms: '96', others_bytes: '1200', control_wait_max_ms: '226', control_wait_least_ms: '83', control_found_ms: '312', acks: '30', ack_gap_max_ms: '50', span_ms: '1880', first_write_ago_ms: '1893' },
     ],
-    ['f9000b', { end: 'path_changed', reset: 'restored', reset_refusal: 'none' }],
+    ['f9000b', { end: 'path_changed', reset: 'restored', reset_refusal: 'none', control_found_ms: '0' }],
     [
       'f9000c',
       noReading,
       noStop,
       { end: 'first_frame_first', rwnd_start: 'none', rwnd_min: 'none', written: '0', wire_bytes: '0', trials: 'none', first_frame_after_ms: 'none', others_bytes: 'none' },
-      { control_wait_max_ms: 'none', acks: '0', ack_gap_max_ms: 'none', step_gap_max_ms: 'none', span_ms: '0' },
+      { control_wait_max_ms: 'none', control_wait_least_ms: 'none', control_found_ms: 'none', acks: '0', ack_gap_max_ms: 'none', step_gap_max_ms: 'none', span_ms: '0', first_write_ago_ms: '2' },
+    ],
+    [
+      'f9000d',
+      { end: 'yield', stop: 'ready', low_bps: '2400000', high_bps: 'none', floor_only: 'true', min_rtt_ms: '82', rounds: '2', duration_ms: '330', written: '60000', wire_bytes: '61400' },
+      { losses_after_stop: '(0,0)', reset_refusal: 'none', first_frame_after_ms: '12', others_bytes: '0', control_wait_max_ms: '240', control_wait_least_ms: 'none', control_found_ms: '0', acks: '4', ack_gap_max_ms: '90', step_gap_max_ms: '3', span_ms: '1460', first_write_ago_ms: '1470' },
+    ],
+    [
+      'f9000e',
+      { end: 'yield', stop: 'ready', low_bps: '4800000', high_bps: 'none', floor_only: 'true', min_rtt_ms: '82', rounds: '4', duration_ms: '402', written: '240000', wire_bytes: '245600' },
+      { losses_after_stop: '(0,0)', reset_refusal: 'none', first_frame_after_ms: '96', others_bytes: '1200', control_wait_max_ms: '226', acks: '30', ack_gap_max_ms: '50', span_ms: '1880', before4b10: true },
     ],
   ];
   const carriers = { turn_tcp: { relayTransport: 'tcp' }, turn_tls: { relayTransport: 'tls' }, direct: { carrier: 'direct', relay: false, constrained: false, relayTransport: 'none' } };
   ran.forEach(([tail, ...parts], k) => {
     const o = Object.assign({}, ...parts);
     pump(tail, k, carriers[o.carrier] || {});
-    train(tail, at(k) + 3900, o);
+    if (o.before4b10) out.push([agent, fxTrainBefore4b10(at(k) + 3900, sid(tail), o)]);
+    else train(tail, at(k) + 3900, o);
   });
   // f90001's line uploaded twice.
   out.push(out.find(([, l]) => l.indexOf(TRAIN_LINE) >= 0));
@@ -4178,11 +4275,11 @@ function selfTest() {
   const TR = rt.train;
   const tRun = (sid6) => TR.runs.find((x) => x.session === sid6) || { fields: {}, shapedBps: {}, yieldBar: {} };
   ok(
-    TR.linesRead === 32 &&
+    TR.linesRead === 34 &&
       TR.replays === 1 &&
-      JSON.stringify(TR.sessions) === JSON.stringify({ read: 31, ran: 12, skipOnly: 18, noLine: 1 }) &&
-      JSON.stringify(TR.agents) === JSON.stringify([{ agent: 'c0a009', sessions: 31, ran: 12, skipOnly: 18, noLine: 1 }]),
-    'the train: 32 lines, the one uploaded twice once; of the 31 sessions read, 12 ran, 18 skipped only and 1 has no line',
+      JSON.stringify(TR.sessions) === JSON.stringify({ read: 33, ran: 14, skipOnly: 18, noLine: 1 }) &&
+      JSON.stringify(TR.agents.map(({ control, ...a }) => a)) === JSON.stringify([{ agent: 'c0a009', sessions: 33, ran: 14, skipOnly: 18, noLine: 1 }]),
+    'the train: 34 lines, the one uploaded twice once; of the 33 sessions read, 14 ran, 18 skipped only and 1 has no line',
     [TR.linesRead, TR.replays, TR.sessions, TR.agents],
   );
   const whyOf = (w) => TR.skips.find((x) => x.why === w) || {};
@@ -4241,12 +4338,15 @@ function selfTest() {
         first_frame_after_ms: 219,
         others_bytes: 2404,
         control_wait_max_ms: 12,
+        control_wait_least_ms: 84,
+        control_found_ms: 3,
         budget: 'shadow',
         lane: 'off',
         acks: 57,
         ack_gap_max_ms: 41,
         step_gap_max_ms: 2,
         span_ms: 1576,
+        first_write_ago_ms: 1587,
       }),
     "the agent test's own ran line reads back whole: every field named as the line names it, in its order, a number, a tuple of counts or a word",
     tRun('f90001').fields,
@@ -4254,7 +4354,7 @@ function selfTest() {
   const f8 = tRun('f90008').fields;
   const fc = tRun('f9000c').fields;
   ok(
-    ['stop', 'low_bps', 'high_bps', 'floor_only', 'unit', 'min_rtt_ms', 'losses_after_stop', 'cwnd_at_handoff', 'others_bytes', 'control_wait_max_ms', 'step_gap_max_ms'].every((k) => f8[k] === null) &&
+    ['stop', 'low_bps', 'high_bps', 'floor_only', 'unit', 'min_rtt_ms', 'losses_after_stop', 'cwnd_at_handoff', 'others_bytes', 'control_wait_max_ms', 'control_wait_least_ms', 'control_found_ms', 'step_gap_max_ms'].every((k) => f8[k] === null) &&
       f8.end === 'send_failed' &&
       f8.written === 2400 &&
       f8.acks === 0 &&
@@ -4286,22 +4386,57 @@ function selfTest() {
     "D42's factor on TURN over UDP alone, each edge divided by 0.925 and a floor's missing high edge left none; no factor on a carrier it states none for, on another packet, or with no reading",
     TR.runs.map((x) => [x.session, x.shapedBps]),
   );
-  const bar = (cw, gap) => yieldBarOf({ control_wait_max_ms: cw, min_rtt_ms: 82, step_gap_max_ms: gap }).verdict;
+  // D87's bar, exact since 4b-10: 100 ms plus the least the rule held at the
+  // step before the longest stand's read, a step's gap allowed.
+  const bar = (cw, gap, least = 83) => yieldBarOf({ control_wait_max_ms: cw, control_wait_least_ms: least, min_rtt_ms: 82, step_gap_max_ms: gap });
   ok(
     tRun('f90009').yieldBar.verdict === 'within' &&
-      tRun('f90009').yieldBar.barMs === 182 &&
+      tRun('f90009').yieldBar.barMs === 183 &&
       tRun('f9000a').yieldBar.verdict === 'past' &&
-      tRun('f90007').yieldBar.verdict === 'no least round trip' &&
+      tRun('f9000a').yieldBar.barMs === 183 &&
       tRun('f90008').yieldBar.verdict === 'no control channel read' &&
-      [183, 184, 185, 186].map((cw) => bar(cw, 2)).join() === 'within,cannot tell,cannot tell,past' &&
-      [181, 182, 183].map((cw) => bar(cw, null)).join() === 'within,cannot tell,past' &&
-      bar(400, undefined) === '–',
-    "the yield's longest control wait against 100 ms plus the least: within and past only where no rounding of the three fields can turn it, a step's gap allowed",
+      [184, 185, 186, 187].map((cw) => bar(cw, 2).verdict).join() === 'within,cannot tell,cannot tell,past' &&
+      [182, 183, 184].map((cw) => bar(cw, null).verdict).join() === 'within,cannot tell,past' &&
+      bar(400, undefined).verdict === '–',
+    "D87's bar, exact: the yield's longest control wait against 100 ms plus control_wait_least_ms, the least the rule held at the step before the one that read it; within and past only where no rounding of the three fields can turn it, a step's gap allowed",
     TR.runs.map((x) => [x.session, x.yieldBar]),
+  );
+  ok(
+    tRun('f9000d').yieldBar.verdict === NO_BAR &&
+      tRun('f90007').yieldBar.verdict === 'within' &&
+      tRun('f90007').yieldBar.noLeast === true &&
+      bar(99, 2, null).verdict === 'within' &&
+      bar(100, 2, null).verdict === NO_BAR &&
+      yieldCell(bar(99, 2, null)) === `within (no least before it; every bar is ${YIELD_AFTER_MS} ms or more)`,
+    'a stand read before any SACK set a least (control_wait_least_ms=none): under 100 ms within every bar, and a longer one has no bar (O29)',
+    [tRun('f9000d').yieldBar, tRun('f90007').yieldBar],
+  );
+  const lead = (o) => yieldBarOf(Object.assign({ control_wait_max_ms: 226, min_rtt_ms: 82, step_gap_max_ms: 2 }, o));
+  ok(
+    tRun('f9000e').yieldBar.verdict === 'past' &&
+      tRun('f9000e').yieldBar.barMs === 182 &&
+      tRun('f9000e').yieldBar.exact === false &&
+      TRAIN_4B10.every((k) => !(k in tRun('f9000e').fields)) &&
+      yieldCell(tRun('f9000e').yieldBar) === `past (bar 182 ms, step gap 2 ms; ${LEAD})` &&
+      [183, 184, 185, 186].map((cw) => lead({ control_wait_max_ms: cw }).verdict).join() === 'within,cannot tell,cannot tell,past' &&
+      lead({ min_rtt_ms: null }).verdict === 'no least round trip' &&
+      yieldCell(tRun('f9000a').yieldBar) === 'past (bar 183 ms, step gap 2 ms)',
+    `a line from before 4b-10, with no control_wait_least_ms, is judged as before, against 100 ms plus min_rtt_ms, the least at the stop, and its verdict says ${LEAD}`,
+    [tRun('f9000e').yieldBar, tRun('f9000e').fields],
+  );
+  ok(
+    tRun('f90001').fall === 3 &&
+      tRun('f9000a').fall === 1 &&
+      tRun('f9000d').fall === 'none' &&
+      tRun('f90008').fall === 'none' &&
+      tRun('f9000e').fall === '–' &&
+      JSON.stringify(TR.agents[0].control) === JSON.stringify({ start: 8, later: 3, never: 2, unsaid: 1 }),
+    "beside the verdict, the fall from the least before the longest stand to the stop's; and per agent, the ran sessions whose train held control's channel from its start, found it later or never, and those whose line does not say",
+    [TR.runs.map((x) => [x.session, x.fall]), TR.agents],
   );
   const mdT = render(rt);
   const tRows = [
-    '| c0a009 | 31 | 12 | 18 | 1 |',
+    '| c0a009 | 33 | 14 | 18 | 1 |',
     '| follower | 3 | 2 |',
     '| quiet_hours (not a word of this build) | 1 | 1 |',
     '| 2026-11-17 15:17:00Z | c0a009 | f90012 | vp9_444 | vp9-444-dc | open | unknown | shadow | off |',
@@ -4309,14 +4444,30 @@ function selfTest() {
     '| 2026-11-17 15:01:03Z | c0a009 | f90002 | turn_tcp | stopped | plateau | 2400000 | 2880000 | false | no factor stated for turn_tcp | 120 | 5 | 960 | 86400 | 9600 (11.1 %, over 5 %) |',
     '| 2026-11-17 15:07:03Z | c0a009 | f90008 | turn_udp | send_failed | none | none | none | none | no reading | none | none | none | 2400 | none |',
     '| 2026-11-17 15:06:03Z | c0a009 | f90007 | gave_up | recovery | (0,1) | none | none | 24000 | 0 | 0 | 0 | 5000 |',
-    '| 2026-11-17 15:09:03Z | c0a009 | f9000a | 1048576 | 921600 | 1048576 | 30 | 50 | 2 | 82 | 226 | past (bar 182 ms, step gap 2 ms) |',
     '| 2026-11-17 15:34:00Z | c0a009 | f90020 |',
   ];
   const mdLines = mdT.split('\n');
   ok(
-    tRows.every((row) => mdLines.indexOf(row) >= 0) && /^32 `path train \(FR-148 P0, 4b\)` lines: of the 31 sessions read, 12 ran, 18 skipped only and 1 has no line; 1 line repeated/m.test(mdT),
-    "the section renders: per agent, by why, each skip line, the ran tables (D42's column, others_bytes' share, the yield's verdict), and the session with no line",
+    tRows.every((row) => mdLines.indexOf(row) >= 0) && /^34 `path train \(FR-148 P0, 4b\)` lines: of the 33 sessions read, 14 ran, 18 skipped only and 1 has no line; 1 line repeated/m.test(mdT),
+    "the section renders: per agent, by why, each skip line, the ran tables (D42's column, others_bytes' share), and the session with no line",
     tRows.filter((row) => mdLines.indexOf(row) < 0),
+  );
+  // 4b-10's columns: the least before the longest stand, the verdict against
+  // D87's exact bar or a lead's, the fall and when control was found; and the
+  // per-agent count of where control was found.
+  const yRows = [
+    '| Time | Agent | Session | rwnd_start | rwnd_min | ssthresh_at_start | acks | ack_gap_max_ms | step_gap_max_ms | min_rtt_ms | control_wait_max_ms | control_wait_least_ms | Against the bar | The fall | control_found_ms |',
+    '| 2026-11-17 15:09:03Z | c0a009 | f9000a | 1048576 | 921600 | 1048576 | 30 | 50 | 2 | 82 | 226 | 83 | past (bar 183 ms, step gap 2 ms) | 1 | 312 |',
+    '| 2026-11-17 15:12:03Z | c0a009 | f9000d | 1048576 | 921600 | 1048576 | 4 | 90 | 3 | 82 | 240 | none | no bar: before the first SACK (O29) | none | 0 |',
+    '| 2026-11-17 15:13:03Z | c0a009 | f9000e | 1048576 | 921600 | 1048576 | 30 | 50 | 2 | 82 | 226 | – | past (bar 182 ms, step gap 2 ms; a lead: the line holds no earlier least) | – | – |',
+    '| 2026-11-17 15:06:03Z | c0a009 | f90007 | none | none | 1048576 | 0 | none | 5 | none | 0 | none | within (no least before it; every bar is 100 ms or more) | none | 0 |',
+    '| Agent | Ran | Found at the start | Found later | Never found | Line does not say |',
+    '| c0a009 | 14 | 8 | 3 | 2 | 1 |',
+  ];
+  ok(
+    yRows.every((row) => mdLines.indexOf(row) >= 0),
+    "the yield renders with 4b-10's fields: control_wait_least_ms, the verdict against D87's bar, O29's case or a lead's, the fall and control_found_ms beside it, and per agent where control was found",
+    yRows.filter((row) => mdLines.indexOf(row) < 0),
   );
   const oldLine = runPairs([[FX.trainAgent, fxTrain(Date.parse('2026-11-18T10:00:00Z'), hex24('f148', 'f9fe01'), {}).replace(/ (acks|ack_gap_max_ms|step_gap_max_ms)=\S+/g, '')]]).train.runs[0];
   ok(
@@ -4326,7 +4477,7 @@ function selfTest() {
       trainCell(oldLine.fields, 'ack_gap_max_ms') === '–' &&
       oldLine.yieldBar.verdict === '–' &&
       oldLine.fields.span_ms === 1576,
-    'a field the line does not carry reads –, never none and never 0, and leaves the yield unjudged (no version of the line lacks one: it has carried its forty since the first)',
+    'a field the line does not carry reads –, never none and never 0, and leaves the yield unjudged (a line made for the test: every version carries these three, and one from before 4b-10 lacks only its own three, as read above)',
     oldLine,
   );
   const many = runPairs(
@@ -4357,10 +4508,11 @@ function selfTest() {
   const proj = pipelineFor({})[4].$project.f;
   const trainCond = JSON.stringify({ $regexMatch: { input: '$lines.msg', regex: LINES.train.source } });
   ok(
-    TRAIN_ONLY.length === 38 &&
+    TRAIN_ONLY.length === 41 &&
+      TRAIN_4B10.every((k) => TRAIN_ONLY.indexOf(k) >= 0) &&
       TRAIN_ONLY.every((k) => FIELDS.indexOf(k) < 0 && JSON.stringify(proj[k]) === `{"$cond":[${trainCond},"$lines.fields.${k}","$$REMOVE"]}`) &&
       ['session_id', 'carrier', 'span_ms'].every((k) => proj[k] === '$lines.fields.' + k),
-    "the fleet read's projection: each of the train's own 38 fields leaves only where the message is the train's, and its other 3 are FIELDS",
+    "the fleet read's projection: each of the train's own 41 fields leaves only where the message is the train's, 4b-10's three among them, and its other 3 are FIELDS",
     TRAIN_ONLY.filter((k) => JSON.stringify(proj[k]).indexOf(trainCond) < 0),
   );
   // The storedRan types: `%` fields are text, `ran` a bool and `written` an Int64.
@@ -4409,7 +4561,7 @@ function selfTest() {
   );
   ok(rAll.flags.f1.below === 11 && rAll.flags.f1.judged === 19 && rAll.flags.f2.raised === 1 && rAll.flags.f3.raised === 1, 'the two sets read together', [rAll.flags.f1, rAll.flags.f2, rAll.flags.f3]);
   ok(
-    rAll.train.linesRead === 32 && rAll.train.replays === 1 && rAll.train.sessions.read === rAll.sessions.length + 17 && rAll.train.otherAgents.agents === 8,
+    rAll.train.linesRead === 34 && rAll.train.replays === 1 && rAll.train.sessions.read === rAll.sessions.length + 17 && rAll.train.otherAgents.agents === 8,
     "the train's lines are among the fixtures the projection is proven on below, beside 8 agents that wrote none",
     [rAll.train.linesRead, rAll.train.sessions, rAll.train.otherAgents],
   );
@@ -4640,6 +4792,26 @@ function selfTest() {
     );
     const yieldAfter = /pub const YIELD_AFTER: Duration = Duration::from_millis\((\d+)\);/.exec(probe);
     ok(yieldAfter && Number(yieldAfter[1]) === YIELD_AFTER_MS, "YIELD_AFTER_MS matches media_probe.rs's YIELD_AFTER", yieldAfter && yieldAfter[1]);
+    // 4b-10: what the per-agent count reads. `control_found_ms=0` is the
+    // train's start: the tally sets it to zero where the start's read held a
+    // channel, and the step that finds one later records its time, asking
+    // only while the train holds none.
+    ok(
+      probe.includes('control_found: control.then_some(Duration::ZERO),') &&
+        probe.includes('        if control.is_none() {\n            control = link.control();\n            if control.is_some() {\n                tally.found_control(t0.elapsed());') &&
+        /fn found_control\(&mut self, at: Duration\) \{\n\s+if self\.waits\.is_none\(\) \{\n\s+self\.waits = Some\(Waits::default\(\)\);\n\s+self\.control_found = Some\(at\);/.test(probe) &&
+        probe.includes('control_found_ms = %OrNone(train.control_found.map(whole_ms)),'),
+      "control_found_ms is 0 where the train's start held control's channel, and otherwise the time of the step that found it, each step asking only while the train holds none",
+    );
+    // And what D87's bar reads: the least the rule held at the step before
+    // the read that saw the longest stand.
+    ok(
+      /fn step\([\s\S]*?\) \{\n\s+self\.least_before = self\.least;/.test(probe) &&
+        /if waits\.most != most \{\n\s+self\.wait_least = before;\n\s+\}/.test(probe) &&
+        probe.includes('control_wait_least: facts.control_wait_least,') &&
+        probe.includes('control_wait_least_ms = %OrNone(train.control_wait_least.map(whole_ms)),'),
+      "control_wait_least_ms is the least the yield's rule held at the step before the read that saw the longest stand: D87's bar",
+    );
     const mtu = /pub\(crate\) const INITIAL_MTU: u32 = (\d+);/.exec(repo('crates/vendored/webrtc-sctp/src/association/mod.rs'));
     const overhead = /pub\(crate\) const PACKET_OVERHEAD: u64 = (\d+) \+ (\d+);/.exec(repo('agents/roomlerd/src/media_train.rs'));
     ok(
