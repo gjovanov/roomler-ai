@@ -111,6 +111,13 @@ or owner edited, has the org's live remote-control sessions decided again on eve
 pod
 ([security-baseline.md](security-baseline.md#access-ends-with-the-membership-or-the-right-it-rests-on-fr-163)).
 
+The same changes, and an edit of a device's exec allow-list, have the org's Fleet RPC
+calls in flight decided again, on the pod that holds each, for the person who asked: a
+call ends when they are not a member of the device's org, do not hold `EXEC_DEVICE`
+there, or are not on the device's exec allow-list, the rules a new call's gates 2 and 3
+run (`the_right`, `crates/modules/fleet/src/access.rs:219`; `the_allow_list`, `:249`;
+[fleet-rpc.md](fleet-rpc.md#a-call-in-flight-ends-with-its-callers-access-fr-163)).
+
 ### Who may write a role id
 
 Every write that stores a role id accepts only the org's own roles, **for every
@@ -158,9 +165,11 @@ org-relay grants, so a change of who holds which role reaches the nodes when the
 are recompiled. Every write that changes it (assign, unassign, delete, adding a
 member, an invite's redemption, registration with an invite) calls
 `HookRegistry::org_roles_changed` (`crates/core/src/hooks.rs:427`) after its write,
-as do an edit of a role's permissions (`crates/api/src/routes/role.rs:229`) and of a
-device's allow-list or owner (`crates/modules/fleet/src/agent.rs:2129`, `:2179`), which change
-what a role or a device admits (FR-163). A removal from the org re-fans it too
+as do an edit of a role's permissions (`crates/api/src/routes/role.rs:229`), of a
+device's allow-list or owner (`crates/modules/fleet/src/agent.rs:2129`, `:2179`) and of
+its exec allow-list when its users or roles change
+(`crates/modules/fleet/src/agent_exec.rs:1040`), which change what a role or a device
+admits (FR-163). A removal from the org re-fans it too
 (`crates/modules/network/src/membership.rs:110`).
 The network module's hook (`crates/modules/network/src/membership.rs:85`) re-fans the
 org 750 ms later, and only while the org's overlay ACL is `warn` or `enforce`

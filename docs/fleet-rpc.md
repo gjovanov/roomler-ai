@@ -108,12 +108,19 @@ answered:
 only for its target. The check and the removal are one step (`remove_if` in
 `ExecWaiters::deliver`, [`hub.rs:4090`](../crates/modules/fleet/src/hub.rs#L4090)),
 and every other answer leaves the waiter where it is: the target's own answer,
-or the guard at the caller's deadline
+an end of the caller's access
+([below](#a-call-in-flight-ends-with-its-callers-access-fr-163)), or the guard at
+the caller's deadline
 ([`hub.rs:758`](../crates/modules/fleet/src/hub.rs#L758)), removes it, as for a
 command nobody answers. A cancel resolves its caller the same way: the device
 answers `rc:rpc.cancel` with an `rc:rpc.result` carrying `error`
-([`hub.rs:3501`](../crates/modules/fleet/src/hub.rs#L3501)). What each caller
-does with the delivery:
+([`hub.rs:3501`](../crates/modules/fleet/src/hub.rs#L3501)), at whatever point
+the command has reached. A question still waiting on the device's person is
+withdrawn and its panel taken down, a command approved and not started does not
+start, and a running one is killed with its process tree (`withdraw_exec`,
+[`signaling.rs:9921`](../agents/roomlerd/src/signaling.rs#L9921), then
+`ExecEngine::cancel`, [`exec.rs:2113`](../agents/roomlerd/src/exec.rs#L2113)).
+What each caller does with the delivery:
 
 | `ExecDelivery` | What it means | The read loop | The service route |
 |---|---|---|---|
@@ -180,6 +187,70 @@ Design notes worth keeping:
 - **`can_originate`** must be set on a device before its CLI may drive commands
   at *other* devices. Without it, compromising any enrolled laptop would
   inherit its owner's exec rights fleet-wide.
+
+### A call in flight ends with its caller's access (FR-163)
+
+A call is decided again while it waits on its device, for the person who asked,
+by the rules a new call's gates 2 and 3 run: it ends when that person is not a
+member of the device's org, does not hold `EXEC_DEVICE` there (`ADMINISTRATOR`
+holds every bit), or is not on the device's exec allow-list, by its users or by
+its roles. `authorize` and the decision share the two rules, `the_right`
+([`access.rs:219`](../crates/modules/fleet/src/access.rs#L219)) and
+`the_allow_list` ([`access.rs:249`](../crates/modules/fleet/src/access.rs#L249)).
+Gate 1, the device's mode and shells, the device a command came from and
+`exec_require_system` are not decided again. Each parked call holds the device's
+org and the person who asked (`ExecCall`,
+[`hub.rs:4033`](../crates/modules/fleet/src/hub.rs#L4033)), so the pod that
+holds it lists its calls without a read (`exec_holders`,
+[`hub/access.rs:93`](../crates/modules/fleet/src/hub/access.rs#L93)).
+
+| What changes | Where and when the calls are decided | Which calls |
+|---|---|---|
+| a removal from the org | at once on the pod that took the removal (`member_removed`, [`access.rs:392`](../crates/modules/fleet/src/access.rs#L392)); every other pod that holds a socket of one of the org's devices is asked over `PodBus` (`rc.exec_access_recheck`), answers at once and runs its pass 750 ms later (`wire_exec_recheck`, [`access.rs:441`](../crates/modules/fleet/src/access.rs#L441)) | the person's, on the org's devices |
+| a role given or taken, a role's permissions edited, a device's allow-list or owner edited, or a device's exec allow-list edited in its users or roles ([`agent_exec.rs:1040`](../crates/modules/fleet/src/agent_exec.rs#L1040)) | one pass per org at a time on each pod, 750 ms after the change (`roles_changed`, [`access.rs:415`](../crates/modules/fleet/src/access.rs#L415)) | every call on the org's devices |
+| every `rc.access_recheck_secs` (60 s) | each pod's own pass, from the database (`spawn_exec_recheck`, [`access.rs:478`](../crates/modules/fleet/src/access.rs#L478)) | every call its hub holds |
+
+A pass reads the person's membership and roles and the device's row from the
+database (`decision_for`, [`access.rs:286`](../crates/modules/fleet/src/access.rs#L286)).
+A read that fails decides nothing: the call stands until the next pass, and a
+WARN names it.
+
+An end (`end_call`, [`access.rs:329`](../crates/modules/fleet/src/access.rs#L329)):
+
+1. answers the caller at once, refused with the reason a new call would get:
+   `no_permission` (not a member, or no `EXEC_DEVICE`) or `caller_not_allowed`
+   (the allow-list), in the call's audit row, with "access to this device ended"
+   ([`agent_exec.rs:586`](../crates/modules/fleet/src/agent_exec.rs#L586)). The
+   end and the device's answer each take the call's waiter in one step
+   (`end_exec_for_access`,
+   [`hub/access.rs:119`](../crates/modules/fleet/src/hub/access.rs#L119)):
+   whichever takes it answers the caller, and only it. The caller of a command
+   for the device's SYSTEM service is answered the same way, through its wait
+   (`await_service_result`,
+   [`exec_service.rs:491`](../crates/modules/fleet/src/exec_service.rs#L491));
+2. withdraws a command for the device's SYSTEM service from its queue
+   (`exec_pending.cancel`), so a claim after the end does not start it;
+3. tells the device `rc:rpc.cancel`, which ends the command at whatever point it
+   has reached ([above](#transport)).
+
+```mermaid
+sequenceDiagram
+    participant C as Caller
+    participant P as Pod that holds the call
+    participant D as Device
+    Note over P: a change of membership or rights, or the re-check
+    P->>P: decide the person: member, EXEC_DEVICE, the exec allow-list
+    P-->>C: refused: no_permission or caller_not_allowed
+    P->>D: rc:rpc.cancel
+    D->>D: withdraw the question, or do not start, or kill the run
+```
+
+Each end writes one INFO line, `rc access ended`, with `user`, `agent`,
+`exec_request`, `cause` and `why` (`ended`,
+[`access.rs:103`](../crates/modules/fleet/src/access.rs#L103)). A command sent
+to several devices at once parks one call per device, and each is decided on its
+own. `rc.device_access_ends` (default `true`) is the kill switch: off, nothing in
+this section ends a call. Who a new call admits does not depend on it.
 
 ## Privilege
 

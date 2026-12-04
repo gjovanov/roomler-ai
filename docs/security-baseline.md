@@ -372,8 +372,18 @@ admitted ends with it, on every pod.** The spec is
   the database (`spawn_recheck`, `crates/modules/remote/src/access.rs:224`), so a
   session ends within that period even when the message about a change never reached
   its pod.
+- **A Fleet RPC call in flight ends at a change.** The same changes, and an edit of a
+  device's exec allow-list, have the org's calls in flight decided again for the
+  person who asked, on the pod that holds each, and so does each pod's re-check: a
+  member of the device's org, holding `EXEC_DEVICE` there, and on the device's exec
+  allow-list, by the rules a new call's gates 2 and 3 run (`the_right`, `the_allow_list`,
+  `crates/modules/fleet/src/access.rs:219`, `:249`). A call the decision does not admit
+  is answered at once, refused `no_permission` or `caller_not_allowed`, and its command
+  ends on the device (`end_call`, `crates/modules/fleet/src/access.rs:329`;
+  [fleet-rpc.md](fleet-rpc.md#a-call-in-flight-ends-with-its-callers-access-fr-163)).
 - ⚠️ **A read that fails decides nothing.** A re-check or a resume whose read fails
-  leaves the session as it is until the next decision; a request whose membership or
+  leaves the session as it is until the next decision, and a pass leaves a Fleet RPC
+  call as it is until the next pass; a request whose membership or
   role read fails is refused as one whose access could not be checked, never as a person
   without the right (`member_bits`, `crates/modules/remote/src/controller.rs:1370`); a
   tunnel client's is answered as a row read that fails. A session
@@ -382,14 +392,18 @@ admitted ends with it, on every pod.** The spec is
   mode when the owner's membership could not be read (`consent_route`,
   `crates/modules/remote/src/access.rs:79`).
 - **The lines.** Every refusal and every end writes one INFO line, `rc access refused`
-  or `rc access ended`, with `user`, `agent`, `session` and `cause`
-  (`member_removed`, `right_removed` or `recheck`).
-- **Kill switch:** `rc.access_ends` (`crates/config/src/settings.rs:1262`, default
-  `true`) turns off the ends at a change and the re-check, never a gate's rule.
+  or `rc access ended`, with `user`, `agent`, `session` (a Fleet RPC call's:
+  `exec_request`), `cause` (`member_removed`, `right_removed` or `recheck`) and `why`.
+- **Kill switches:** `rc.access_ends` (`crates/config/src/settings.rs:1262`, default
+  `true`) turns off the ends of sessions at a change and the re-check, and
+  `rc.device_access_ends` (`:1287`, default `true`) those of Fleet RPC calls; neither
+  turns off a gate's rule.
 - **The devices a removed person owns stay in the org**, their rows unchanged
   (FR-163 D3): removing one stays a device manager's decision.
 
-`crates/tests/src/access_ends_with_membership_tests.rs` pins each gate and each end.
+`crates/tests/src/access_ends_with_membership_tests.rs` pins each gate and each end of a
+session, and `crates/tests/src/access_ends_on_devices_tests.rs` each end of a Fleet RPC
+call.
 
 ### A tunnel policy is a grant: `MANAGE_AGENTS`, reads included
 
