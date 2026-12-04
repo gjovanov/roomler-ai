@@ -26,7 +26,7 @@
 use bson::oid::ObjectId;
 use roomler_ai_remote_control::models::{EndReason, ExecDenyReason, ExecOutcome};
 
-use super::{EndWrite, Hub};
+use super::{EndWrite, ExecCall, Hub, StartedExec};
 
 /// The `limit` an access end names, beside the reason `admin_terminated`, on
 /// both ends' `rc:terminate` and in the audit's `session_ended`: what tells
@@ -131,6 +131,28 @@ impl Hub {
         // still ends on the device.
         let _ = waiter.tx.send(ExecAnswer::Ended(reason));
         true
+    }
+
+    /// FR-163 P2 — park `started`'s caller again on its request, for the same
+    /// person on the same device of the same org, the device's SYSTEM service
+    /// running the command: a caller that waits on the row once the service
+    /// claimed the command and the worker's answer took the first waiter
+    /// ([`crate::exec_service::await_service_result`]). Every later pass
+    /// lists the call ([`Self::exec_holders`]) and can end it, and the row's
+    /// result takes this waiter as it takes the first. `started`'s guard,
+    /// keyed by the same request, removes it on every exit.
+    pub fn park_service_exec_again(
+        &self,
+        started: &mut StartedExec,
+        agent_id: ObjectId,
+        tenant_id: ObjectId,
+        user_id: ObjectId,
+    ) {
+        let call = ExecCall::new(agent_id, tenant_id, user_id, true);
+        started.rx = self
+            .inner
+            .exec_waiters
+            .park(started._guard.request_id.clone(), call);
     }
 }
 

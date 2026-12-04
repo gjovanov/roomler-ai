@@ -9811,4 +9811,59 @@ mod tests {
         );
         assert!(matches!(started.rx.await, Ok(ExecAnswer::Result(_))));
     }
+
+    /// The caller of a command the device's SYSTEM service claimed, whose
+    /// first waiter the worker's answer took, is parked again: a pass lists
+    /// the call and its end answers the caller; or the row's result takes it
+    /// as it took the first; and a caller that leaves takes it along.
+    #[tokio::test]
+    async fn a_service_call_parked_again_is_listed_and_ends() {
+        let hub = test_hub().await;
+        let org = ObjectId::new();
+        let (device, _rx, _tx, _c) = exec_device(&hub, org);
+        let me = ObjectId::new();
+        let worker_gave_up = |id: &str| {
+            let mut started = hub
+                .start_exec(device, org, me, id.into(), exec_msg(id))
+                .expect("pushed");
+            assert_eq!(
+                hub.deliver_exec_result(device, id, said("gave up")),
+                ExecDelivery::Resolved
+            );
+            assert!(matches!(started.rx.try_recv(), Ok(ExecAnswer::Result(_))));
+            assert!(hub.exec_holders(Some(org)).is_empty());
+            hub.park_service_exec_again(&mut started, device, org, me);
+            started
+        };
+
+        let started = worker_gave_up("req-p1");
+        let holder = hub.exec_holders(Some(org)).pop().expect("parked again");
+        assert_eq!(
+            holder,
+            ExecHolder {
+                request_id: "req-p1".into(),
+                agent_id: device,
+                tenant_id: org,
+                user_id: me,
+                via_service: true,
+            }
+        );
+        assert!(hub.end_exec_for_access(&holder, ExecDenyReason::NoPermission));
+        assert!(matches!(
+            started.rx.await,
+            Ok(ExecAnswer::Ended(ExecDenyReason::NoPermission))
+        ));
+
+        let started = worker_gave_up("req-p2");
+        assert_eq!(
+            hub.deliver_exec_result(device, "req-p2", said("ran")),
+            ExecDelivery::Resolved
+        );
+        assert!(matches!(started.rx.await, Ok(ExecAnswer::Result(_))));
+
+        let started = worker_gave_up("req-p3");
+        assert_eq!(hub.exec_holders(Some(org)).len(), 1);
+        drop(started);
+        assert!(hub.exec_holders(Some(org)).is_empty());
+    }
 }

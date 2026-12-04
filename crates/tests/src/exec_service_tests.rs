@@ -1413,3 +1413,62 @@ async fn a_commands_result_reaches_its_caller_from_its_targets_service_route() {
     assert_eq!(out["exit_code"], json!(0), "{out}");
     assert!(out["stdout"].as_str().unwrap().contains("HOST-C"), "{out}");
 }
+
+/// FR-163 P2 — a command the device's SYSTEM service claimed, whose worker
+/// answered first (the doorbell went unanswered), ends with its caller's
+/// access. The member is removed while their call waits on the row: they are
+/// answered within FR-163's bound that access to the device ended, and the
+/// device is told to cancel the command.
+#[tokio::test]
+async fn a_claimed_command_whose_worker_gave_up_still_ends_with_its_callers_access() {
+    use crate::access_ends_with_membership_tests::{hold_role, remove, role_with};
+    use roomler_ai_db::models::role::permissions;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("fr163p2claimed").await;
+    let role = role_with(&app, &seeded, "runner", permissions::EXEC_DEVICE).await;
+    hold_role(&app, &seeded, &role, &seeded.member, true).await;
+    let (agent_id, agent_token) = enroll_windows(&app, &seeded, "m-fr163-cl", "HOST-E").await;
+    let mut ws = connect_agent(&app, &agent_token, "HOST-E", &["exec", "exec-system"]).await;
+    wait_agent_online(&app, &seeded, &agent_id).await;
+    set_org_exec(&app, &seeded, json!({ "remote_exec_enabled": true })).await;
+    set_device_policy(&app, &seeded, &agent_id).await;
+    let service = anchor(&app, &seeded, &agent_id, "HOST-E").await;
+
+    let req = app
+        .auth_post(
+            &format!("/api/tenant/{}/agent/{}/exec", seeded.tenant_id, agent_id),
+            &seeded.member.access_token,
+        )
+        .json(&json!({ "command": "whoami", "timeout_ms": 20_000 }));
+    let exec = tokio::spawn(async move {
+        let resp = req.send().await.unwrap();
+        assert!(resp.status().is_success(), "exec: {:?}", resp.status());
+        resp.json::<Value>().await.unwrap()
+    });
+    let frame = read_until(&mut ws, "rc:rpc.exec").await.expect("frame");
+    let request_id = frame["request_id"].as_str().unwrap().to_string();
+    assert_eq!(claim(&app, &service, &request_id).await.status(), 200);
+    worker_answers(
+        &mut ws,
+        &request_id,
+        "the service did not answer the doorbell",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !exec.is_finished(),
+        "the service runs it: the caller waits on the row"
+    );
+
+    remove(&app, &seeded, &seeded.member).await;
+    let out = tokio::time::timeout(Duration::from_secs(10), exec)
+        .await
+        .expect("the caller is answered within FR-163's bound")
+        .unwrap();
+    assert_eq!(out["error"], json!("access to this device ended"), "{out}");
+    let cancel = read_until(&mut ws, "rc:rpc.cancel")
+        .await
+        .expect("the device is told to cancel the command");
+    assert_eq!(cancel["request_id"], json!(request_id), "{cancel}");
+}

@@ -467,12 +467,14 @@ const RESULT_POLL: Duration = Duration::from_millis(400);
 /// FR-163 P2 — an end of the person's access answers the caller through the
 /// waiter ([`ExecAnswer::Ended`]). A result read from the row takes the
 /// waiter first, as the device's answer does, so the caller hears exactly
-/// one of the two.
+/// one of the two. While the caller waits on a row the service claimed,
+/// `user_id`'s waiter is parked again, so a pass can still end the call.
 pub(crate) async fn await_service_result(
     state: &FleetState,
     mut started: StartedExec,
     tenant_id: ObjectId,
     agent_id: ObjectId,
+    user_id: ObjectId,
     request_id: &str,
     deadline: Duration,
 ) -> Result<ExecOutcome, HubError> {
@@ -485,7 +487,15 @@ pub(crate) async fn await_service_result(
                     match settle_waiter_answer(state, tenant_id, request_id).await {
                         Settled::Answer => return Ok(outcome),
                         Settled::Row(row_outcome) => return Ok(row_outcome),
-                        Settled::Running => waiter_open = false,
+                        // The service runs it, so the row's result is the
+                        // answer: the waiter the worker's answer took is
+                        // parked again, for the row's result or an end.
+                        Settled::Running => state.rc_hub.park_service_exec_again(
+                            &mut started,
+                            agent_id,
+                            tenant_id,
+                            user_id,
+                        ),
                     }
                 }
                 Ok(ExecAnswer::Ended(reason)) => return Err(HubError::AccessEnded(reason)),

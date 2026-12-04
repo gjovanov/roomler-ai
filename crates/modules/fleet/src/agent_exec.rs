@@ -698,7 +698,13 @@ async fn run_via_service(
         }
     };
     crate::exec_service::await_service_result(
-        state, started, tenant_id, agent_id, request_id, deadline,
+        state,
+        started,
+        tenant_id,
+        agent_id,
+        caller.user_id,
+        request_id,
+        deadline,
     )
     .await
 }
