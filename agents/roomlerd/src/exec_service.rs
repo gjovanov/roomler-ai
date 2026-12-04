@@ -3347,13 +3347,16 @@ mod tests {
         let mark = dir.path().join("ran");
         let mut anchor = anchor();
         anchor.server = format!("http://127.0.0.1:{port}");
+        // The mark is written where the command starts, by a relative name,
+        // so the command line holds no quoted path and a run that starts
+        // leaves the mark.
         let claimed = Claimed {
             request_id: request_id.into(),
             shell: "cmd".into(),
-            command: format!("echo ran> \"{}\"", mark.display()),
+            command: "echo ran> ran".into(),
             timeout_ms: 60_000,
             max_output_bytes: 0,
-            cwd: None,
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
             caller: "test".into(),
             run_as: "system".into(),
         };
