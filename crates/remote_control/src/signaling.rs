@@ -3101,6 +3101,19 @@ pub enum ServerMsg {
         via_service: bool,
     },
 
+    /// FR-163 P2 — pushed to the **target** with the grants the server's
+    /// access decision refuses: the person each was minted for is not a
+    /// member of the device's org, does not hold `SSH_DEVICE` there, or is
+    /// not on the device's SSH allow-list. The device ends every session a
+    /// named grant admitted, and drops a named grant no session has redeemed
+    /// yet. One frame carries every grant of the device a pass refuses. Sent
+    /// only to a connection advertising [`crate::models::RpcCap::SshRevoke`].
+    #[serde(rename = "rc:ssh.revoke")]
+    SshRevoke {
+        /// Ids from [`Self::SshGrant`]'s `grant_id`.
+        grant_ids: Vec<String>,
+    },
+
     /// Answer to a device-originated [`ClientMsg::SshRequest`] — the
     /// `roomler ssh` CLI leg. Carries where to connect, or why not.
     #[serde(rename = "rc:ssh.response")]
@@ -9767,5 +9780,34 @@ mod fr138_wire_tests {
                 .collect::<Vec<_>>(),
             vec![Owner::Remote]
         );
+    }
+}
+
+/// FR-163 P2 — `rc:ssh.revoke`'s shape. At the end of the file so no anchor
+/// above moves.
+#[cfg(test)]
+mod fr163_ssh_revoke_wire_tests {
+    use super::*;
+
+    /// The tag and the one field are a compatibility surface: a device reads
+    /// exactly these.
+    #[test]
+    fn the_revoke_names_its_grants_under_its_tag() {
+        let ids = vec![
+            "507f1f77bcf86cd799439011".to_string(),
+            "507f1f77bcf86cd799439012".to_string(),
+        ];
+        let v = serde_json::to_value(ServerMsg::SshRevoke {
+            grant_ids: ids.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({ "t": "rc:ssh.revoke", "grant_ids": ids })
+        );
+        match serde_json::from_value::<ServerMsg>(v).unwrap() {
+            ServerMsg::SshRevoke { grant_ids } => assert_eq!(grant_ids, ids),
+            other => panic!("wrong variant: {other:?}"),
+        }
     }
 }
