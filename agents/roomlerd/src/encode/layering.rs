@@ -361,7 +361,8 @@ mod tests {
     /// The VP9 pump's wiring, which no cell reaches: it hands its lanes' switch
     /// to every encoder it builds, frames every packet through
     /// [`record_bytes`], and its four shed arms ask through [`on_shed`]. The
-    /// pump's other key-frame asks (a scene change, and the lock's two) stay.
+    /// pump's other key-frame asks stay: a scene change, and the lock's edge
+    /// (FR-164 D1: one ask at an edge of either reading).
     /// FR-148 P4b-6 step 6e — and it tells its lanes whether its pipeline has
     /// a follower on every pass, from the count it takes under the same lock
     /// as its pipeline's key frame requests, before the pass's encode: the
@@ -384,7 +385,7 @@ mod tests {
         assert_eq!(body.matches("frame_video_bytes(").count(), 0);
         let ask = "crate::encode::layering::on_shed(&keyframe_requested, session_id, ";
         assert_eq!(body.matches(ask).count(), 4, "the four shed arms");
-        assert_eq!(body.matches("keyframe_requested.store(true").count(), 3);
+        assert_eq!(body.matches("keyframe_requested.store(true").count(), 2);
         let followed = concat!(
             "let (shared_kf, followers) = pipeline.take_keyframe_requested_counted();\n",
             "        lanes.followed(followers > 0);"

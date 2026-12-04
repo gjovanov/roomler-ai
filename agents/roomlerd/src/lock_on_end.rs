@@ -228,16 +228,43 @@ fn tracker() -> &'static Tracker {
 pub fn session_started(session: ObjectId) {
     let ask = take_session_ask(&session);
     let policy = effective_policy(device_policy(), ask);
-    let found = if policy == LockOnEnd::Auto {
+    // FR-164 — with the lock reading's words: what was read (`locked`,
+    // `secure_desktop`, `unlocked`, `unknown`) and which reading answered
+    // (`source=wts|desktop|hint|none`); `-` when nothing was read.
+    let (found, lock, source) = if policy == LockOnEnd::Auto {
         probe_found()
     } else {
-        Found::default()
+        (Found::default(), "-", "-")
     };
     if policy != LockOnEnd::Never {
         info!(%session, ?policy, ?ask, locked = found.locked, unattended = found.unattended,
+            lock = %lock, source = %source,
             locks_at_end = wants_lock(policy, found), "lock_on_end: decided at the session's start");
     }
     tracker().started(session, policy, found);
+}
+
+/// FR-164 — what `auto` found, from one lock reading and presence's tracker.
+/// The lock as every caller reads it: locked, or input on a secure desktop
+/// (`lock_state::console_lock_or_secure_desktop`); when nothing could answer
+/// (D3), as locked, so the end locks. Nobody at the computer: no PERSON's
+/// input for [`UNATTENDED_AFTER`] ([`unattended`]).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn found_from(lock: crate::lock_state::LockedOrSecure, person_ms_ago: Option<u64>) -> Found {
+    Found {
+        locked: lock.held().unwrap_or(true),
+        unattended: unattended(person_ms_ago),
+    }
+}
+
+/// FR-164 AC3 — nobody at the computer: presence's tracker last saw a
+/// person's input at least [`UNATTENDED_AFTER`] ago. The session's idle clock
+/// moves for the controller's injections and for keep busy's own moves too;
+/// the tracker explains those, so neither is a person here. No person's input
+/// known (the idle clock could not be read) is never an empty chair.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn unattended(person_ms_ago: Option<u64>) -> bool {
+    person_ms_ago.is_some_and(|ago| ago >= UNATTENDED_AFTER.as_millis() as u64)
 }
 
 /// The session ended, by whatever path. Locks when this was the last live
@@ -266,22 +293,22 @@ pub fn session_aborted(session: ObjectId) {
 
 // ── The platform ────────────────────────────────────────────────────────────
 
+/// What `auto` found at the start, with the lock reading's words. FR-164 —
+/// one reading through presence: the lock as every caller reads it, and the
+/// idle from presence's tracker, which tells a person's input from the
+/// machine's (AC3).
 #[cfg(target_os = "windows")]
-fn probe_found() -> Found {
-    use windows_sys::Win32::System::SystemInformation::GetTickCount;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-    let locked = crate::lock_state::probe_lock_state() == crate::lock_state::LockState::Locked;
-    let mut lii = LASTINPUTINFO {
-        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-        dwTime: 0,
-    };
-    // SAFETY: a stack LASTINPUTINFO with cbSize set, as the API requires.
-    // Both ticks are the same 32-bit millisecond counter, so the wrapping
-    // difference is the idle time even across a wrap.
-    let unattended = unsafe { GetLastInputInfo(&mut lii) } != 0
-        && u64::from(unsafe { GetTickCount() }.wrapping_sub(lii.dwTime))
-            >= UNATTENDED_AFTER.as_millis() as u64;
-    Found { locked, unattended }
+fn probe_found() -> (Found, &'static str, &'static str) {
+    match crate::presence::read_as(crate::lock_state::Caller::LockOnEnd) {
+        Some(r) => (
+            found_from(r.lock, r.person_ms_ago),
+            r.lock.state_word(),
+            r.lock.source_word(),
+        ),
+        // Presence samples on every Windows host; nothing read is nothing
+        // found.
+        None => (Found::default(), "-", "-"),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -325,8 +352,8 @@ pub(crate) fn linux_session_hint(id: &str, property: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn probe_found() -> Found {
-    match linux_active_session() {
+fn probe_found() -> (Found, &'static str, &'static str) {
+    let found = match linux_active_session() {
         Some(id) => Found {
             locked: linux_session_hint(&id, "LockedHint"),
             unattended: linux_session_hint(&id, "IdleHint"),
@@ -336,7 +363,10 @@ fn probe_found() -> Found {
             locked: false,
             unattended: true,
         },
-    }
+    };
+    // FR-164 — logind's hint answered.
+    let lock = crate::lock_state::LockedOrSecure::hint(found.locked);
+    (found, lock.state_word(), lock.source_word())
 }
 
 #[cfg(target_os = "linux")]
@@ -357,8 +387,8 @@ fn lock_now() -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-fn probe_found() -> Found {
-    Found::default()
+fn probe_found() -> (Found, &'static str, &'static str) {
+    (Found::default(), "-", "-")
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -394,6 +424,67 @@ mod tests {
         assert!(wants_lock(Auto, LOCKED));
         assert!(wants_lock(Auto, AWAY));
         assert!(!wants_lock(Auto, HERE));
+    }
+
+    /// FR-164 (D5) — `auto` finds the screen locked when the console session
+    /// reports a lock, and when input is on a secure desktop while it reads
+    /// unlocked; when nothing could answer (D3), as locked, so the end locks.
+    #[test]
+    fn auto_finds_a_lock_a_secure_desktop_or_a_lock_it_cannot_read() {
+        use crate::lock_state::{LockState, stand_in};
+        let recent = Some(1_000);
+        for (read, locked) in [
+            (stand_in::wts(LockState::Locked), true),
+            (stand_in::secure_desktop(), true),
+            (stand_in::nothing(false), true),
+            (stand_in::nothing(true), true),
+            (stand_in::wts(LockState::Unlocked), false),
+        ] {
+            let found = found_from(read, recent);
+            assert_eq!(found.locked, locked, "{read:?}");
+            assert_eq!(wants_lock(LockOnEnd::Auto, found), locked, "{read:?}");
+        }
+    }
+
+    /// FR-164 AC3 — `auto`'s idle is presence's: keep busy's own moves keep
+    /// the session's idle clock moving, and still leave the console
+    /// unattended; a person's input inside the window does not.
+    #[test]
+    fn keep_busy_s_moves_alone_leave_the_console_unattended() {
+        use crate::lock_state::{LockState, stand_in};
+        use crate::presence::Tracker;
+        let minute = 60_000u32;
+        let mut t = Tracker::default();
+        // The first reading is a person's.
+        t.observe(1_000, &[]);
+        // Keep busy moves the pointer once a minute for six minutes.
+        let mut tick = 1_000;
+        for _ in 0..6 {
+            tick += minute;
+            t.observe(tick, &[None, Some(tick)]);
+        }
+        let now = tick + 10;
+        let unlocked = stand_in::wts(LockState::Unlocked);
+        let found = found_from(unlocked, t.person_ms_ago(now));
+        assert!(found.unattended && !found.locked, "{found:?}");
+        assert!(wants_lock(LockOnEnd::Auto, found));
+        // Half a minute later a person touches the input: no machine input
+        // explains it. A minute after that, someone is at the computer.
+        t.observe(tick + minute / 2, &[None, Some(tick)]);
+        let found = found_from(unlocked, t.person_ms_ago(tick + minute / 2 + minute));
+        assert!(!found.unattended, "{found:?}");
+        assert!(!wants_lock(LockOnEnd::Auto, found));
+    }
+
+    /// FR-164 AC3 — the window's edge, and no person's input known: never an
+    /// empty chair.
+    #[test]
+    fn unattended_is_a_persons_input_older_than_the_window() {
+        let window = UNATTENDED_AFTER.as_millis() as u64;
+        assert!(unattended(Some(window)));
+        assert!(unattended(Some(window + 1)));
+        assert!(!unattended(Some(window - 1)));
+        assert!(!unattended(None));
     }
 
     #[test]

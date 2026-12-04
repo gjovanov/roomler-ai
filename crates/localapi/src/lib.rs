@@ -3740,6 +3740,20 @@ pub const CONSOLE_PERSON_KEYS: &[ConsoleKey] = &[
         person_socket: &["lock_on_end"],
         why_not_person_socket: "",
     },
+    // FR-164 — how this device reads its console's lock, and its kill
+    // switch: set at the device, as `lock_on_end` is, never pushed, and on
+    // the daemon's own endpoint by the console person, who can already set
+    // `lock_on_end`. Kept off the person socket.
+    ConsoleKey {
+        keys: KeyMatch::Exact("lock_from_session"),
+        fr: "FR-164",
+        refusal: "only the person at this device's screen can change how it reads whether \
+                  its screen is locked",
+        person_socket: &[],
+        why_not_person_socket: "how the device reads its console's lock, a kill switch for \
+                                every part that reads it, not the person's own screen or \
+                                session: on a root-mode install it stays root's",
+    },
     // FR-108 — whether a controller's display match may switch this
     // console's display mode: it is the console person whose screen would
     // change.
@@ -4360,8 +4374,9 @@ where
                 Ok(Request::ConfigGet) => state.config_entries().await,
                 // The keys that are the console person's call — where their
                 // recordings and incoming files land (FR-85, FR-84 D4), keep
-                // busy (FR-92), privacy mode and lock on end (FR-99), display
-                // match (FR-108), the browser check (FR-100 P1c), what a
+                // busy (FR-92), privacy mode and lock on end (FR-99), how the
+                // console's lock is read (FR-164), display match (FR-108),
+                // the browser check (FR-100 P1c), what a
                 // session may use (FR-101 P2b), the TLS escape (FR-101 P1b),
                 // external access (FR-52) — are ONE table, `CONSOLE_PERSON_KEYS`
                 // (#2871), each refused in its own words to anyone but that
@@ -10029,6 +10044,11 @@ mod tests {
                  when a remote session ends",
             ),
             (
+                "lock_from_session",
+                "only the person at this device's screen can change how it reads whether its \
+                 screen is locked",
+            ),
+            (
                 "display_match",
                 "only the person at this device's screen can change whether a remote session \
                  may switch this display",
@@ -10903,6 +10923,10 @@ mod tests {
             ("keep_busy_enabled", "FR-92", true),
             ("privacy_mode_allowed", "FR-99", true),
             ("lock_on_end", "FR-99 P3", true),
+            // Console-gated on the daemon's own endpoint, and NOT the
+            // person's on a root-mode install: how the device reads its
+            // console's lock is the device's.
+            ("lock_from_session", "FR-164", false),
             ("display_match", "FR-108", true),
             ("peer_auth", "FR-100 P1c", true),
             ("rc_clipboard", "FR-101 P2b", true),
@@ -13178,6 +13202,44 @@ mod tests {
             let r = ask(
                 me,
                 r#"{"t":"config_set","d":{"key":"lock_on_end","value":"auto"}}"#,
+            )
+            .await;
+            assert!(!is_console_refusal(&r), "{r:?}");
+        }
+    }
+
+    /// FR-164 — how this device reads its console's lock is set at the
+    /// device, by the console person, as `lock_on_end` is: an unidentified
+    /// peer is refused in the key's own words, set AND clear, on the exact key
+    /// only, and the console person's set is applied.
+    #[tokio::test]
+    async fn only_the_console_user_sets_how_the_lock_is_read() {
+        for line in [
+            r#"{"t":"config_set","d":{"key":"lock_from_session","value":"false"}}"#,
+            r#"{"t":"config_set","d":{"key":"lock_from_session"}}"#,
+        ] {
+            let r = ask(ClientPeer::UNKNOWN, line).await;
+            assert!(
+                matches!(&r, Response::Error { message } if message.starts_with(AT_THE_SCREEN) && message.contains("whether its screen is locked")),
+                "{line} → {r:?}"
+            );
+        }
+        let r = ask(
+            ClientPeer::UNKNOWN,
+            r#"{"t":"config_set","d":{"key":"lock_from_session_x","value":"false"}}"#,
+        )
+        .await;
+        assert!(!is_console_refusal(&r), "{r:?}");
+        let me = ClientPeer {
+            session_id: screen_session(own_session_id(), console_session_id()),
+            uid: own_uid(),
+            system_account: None,
+            ..ClientPeer::UNKNOWN
+        };
+        if me.is_console_user() {
+            let r = ask(
+                me,
+                r#"{"t":"config_set","d":{"key":"lock_from_session","value":"true"}}"#,
             )
             .await;
             assert!(!is_console_refusal(&r), "{r:?}");

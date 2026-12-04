@@ -427,11 +427,21 @@ fn proven_nvenc() -> Vec<String> {
 /// Until the session's capture or input thread attaches this process to
 /// `WinSta0`, the worker sits on the service's window station, whose own
 /// `Default` that read returns whatever the console shows (`lock_state.rs`,
-/// FR-34 P3b). So a lock WTS reports, which holds from any station, also
-/// reads as a wait. The child reads its own desktop again before it tries.
+/// FR-34 P3b). So the console's lock is asked first, as every caller asks it
+/// (FR-164, `lock_state::console_lock`: WTS, which holds from any station,
+/// then the desktop's name where WTS cannot answer): a lock reads as a wait,
+/// and so does a lock neither can read. The child reads its own desktop
+/// again before it tries.
 fn console_on_default() -> Result<(), String> {
-    if crate::lock_state::probe_lock_state_service() == Some(crate::lock_state::LockState::Locked) {
-        return Err("the console is locked".into());
+    let lock = crate::lock_state::console_lock(crate::lock_state::Caller::GpuCross);
+    if lock.is_locked() {
+        return Err(format!(
+            "the console is locked (source={})",
+            lock.source_word()
+        ));
+    }
+    if lock.neither() {
+        return Err("the console's lock cannot be read (source=none)".into());
     }
     // No thread is bound to this handle, so it closes when it drops.
     let desktop = crate::win_service::desktop::open_input_desktop()
