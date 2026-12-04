@@ -84,6 +84,8 @@ use webrtc::sctp_transport::RTCSctpTransport;
 use crate::media_inflight::PairWatch;
 use crate::media_train::{DEADLINE, Pace, Pacing, Reading, Step, Stop, Train, Trials, Unit};
 
+pub mod session;
+
 pub use self::one_exit::run;
 
 /// The step loop's tick: a step each millisecond, as 4a's runner steps.
@@ -536,6 +538,9 @@ struct Inner {
     refusal: Option<RestoreRefusal>,
     /// The task has ended: a hand-off after it records nothing for the line.
     over: bool,
+    /// FR-148 P3-3 — the session's probes after the open: the terms the
+    /// sampler publishes, the latest probe's span, and its reading.
+    session: session::Shared,
 }
 
 /// What the task records for the train's line (C11), each fact complete once
@@ -858,6 +863,18 @@ impl ProbeState {
     /// its end. It never waits, and takes no lock but the state's own.
     pub fn fence(&self, now: Instant) -> Option<Fence> {
         let inner = self.lock();
+        // FR-148 P3-3 — a session probe's span, once one wrote, is the latest:
+        // the readers fence it as they fence the train's. No burst: the
+        // stream ran beside it all along.
+        if let Some(span) = inner.session.span {
+            let bound = span.start + SPAN;
+            let end = span.end.or_else(|| (now >= bound).then_some(bound));
+            return Some(Fence {
+                start: span.start,
+                end,
+                burst: false,
+            });
+        }
         let start = inner.first_write?;
         let bound = start + SPAN;
         let end = inner
@@ -866,6 +883,79 @@ impl ProbeState {
             .or_else(|| (now >= bound).then_some(bound));
         let burst = matches!(inner.facts.reset, Some(Reset::Lowered | Reset::SkippedBusy));
         Some(Fence { start, end, burst })
+    }
+
+    /// FR-148 P3-3 (D94, the lending rule) — the target a session probe's
+    /// span lends the in-flight budget at `now`: its latest round's, while the
+    /// span is open; `None` outside one, and always for the open-time train.
+    pub fn lent(&self, now: Instant) -> Option<u64> {
+        let inner = self.lock();
+        let span = inner.session.span?;
+        let open = span.end.is_none_or(|end| now < end) && now < span.start + SPAN;
+        open.then_some(span.lent_bps)
+    }
+
+    /// FR-148 P3-3 — the sampler's terms at its heartbeat, for the task.
+    pub fn publish(&self, terms: session::Terms) {
+        self.lock().session.terms = Some(terms);
+    }
+
+    /// The terms the sampler published last.
+    pub fn terms(&self) -> Option<session::Terms> {
+        self.lock().session.terms
+    }
+
+    /// FR-148 P3-3 — a session probe's reading the sampler has not folded,
+    /// taken: the sampler folds each once.
+    pub fn take_session_reading(&self) -> Option<crate::media_train::beside::Probed> {
+        self.lock().session.reading.take()
+    }
+
+    /// FR-148 P3-3 — how the sampler's fold of the last reading moved the
+    /// bracket: the task's interval reads it.
+    pub fn note_moved(&self, moved: session::Moved) {
+        self.lock().session.moved = Some(moved);
+    }
+
+    fn take_moved(&self) -> Option<session::Moved> {
+        self.lock().session.moved.take()
+    }
+
+    fn note_session_reading(&self, probed: crate::media_train::beside::Probed) {
+        self.lock().session.reading = Some(probed);
+    }
+
+    /// The cells' seam: a session span as the task opens, lends and closes it.
+    pub(crate) fn open_session_span(&self, at: Instant, lent_bps: u64) {
+        self.lock().session.span = Some(session::Span {
+            start: at,
+            end: None,
+            lent_bps,
+        });
+    }
+
+    pub(crate) fn lend_session_span(&self, lent_bps: u64) {
+        if let Some(span) = self
+            .lock()
+            .session
+            .span
+            .as_mut()
+            .filter(|s| s.end.is_none())
+        {
+            span.lent_bps = lent_bps;
+        }
+    }
+
+    pub(crate) fn close_session_span(&self, at: Instant) {
+        if let Some(span) = self
+            .lock()
+            .session
+            .span
+            .as_mut()
+            .filter(|s| s.end.is_none())
+        {
+            span.end = Some(at);
+        }
     }
 
     /// FR-148 P0 (D35, R18) — whether the train and the first frame met: the
@@ -1196,14 +1286,25 @@ mod one_exit {
     /// `life` is the session's: [`Lifetime::new`] makes it, and the pump
     /// holds its guard.
     pub async fn run<L: Link>(link: L, state: Arc<ProbeState>, life: Lifetime) -> End {
+        run_keeping(&link, &state, &life).await.0
+    }
+
+    /// FR-148 P3-3 — [`run`], answering `rc-probe` too, where the train
+    /// opened it: the session's probes after it write on the same channel.
+    pub(super) async fn run_keeping<L: Link>(
+        link: &L,
+        state: &Arc<ProbeState>,
+        life: &Lifetime,
+    ) -> (End, Option<L::Writer>) {
+        let (link, state, life) = (link, state.as_ref(), life);
         let mut paced = Paced(None);
         let mut probe = None;
         let mut window = None;
         let mut tallied = None;
         let (end, reading) = train(
-            &link,
-            &state,
-            &life,
+            link,
+            state,
+            life,
             &mut paced,
             &mut probe,
             &mut window,
@@ -1216,10 +1317,10 @@ mod one_exit {
             tally.stop(meters.acks());
             state.note_tally(tally);
         }
-        let end = exit(&state, &life, paced, window.as_ref(), end, reading).await;
-        let followed = settle(&link, &state, &life, probe.as_ref(), window.as_ref(), end).await;
+        let end = exit(state, life, paced, window.as_ref(), end, reading).await;
+        let followed = settle(link, state, life, probe.as_ref(), window.as_ref(), end).await;
         state.finish(followed);
-        end
+        (end, probe)
     }
 
     /// The one exit. Its order is the code's, not a convention: it reads the
@@ -2314,14 +2415,19 @@ fn signed_ms(offset: Offset) -> i64 {
     sign * i64::try_from(size.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// The open-time train's switch (D37): `ROOMLERD_PATH_PROBE`, or the config
+/// The probe ladder's switch (D37, D94): `ROOMLERD_PATH_PROBE`, or the config
 /// key `path_probe`. `off`, the default, creates no channel, no task and no
 /// line. Under `open` each session entry point that runs no train writes its
-/// skip line ([`skip`], 4b-7), and 4b-8's leader pump runs the train.
+/// skip line ([`skip`], 4b-7), and 4b-8's leader pump runs the train. FR-148
+/// P3-3: `session` includes `open`, and the probe task goes on after the
+/// first frame on both data-channel pumps (`media_probe::session`): probes
+/// fill the shadow model's bracket, and nothing reads it. Its kill value is
+/// `open`. `follow` joins the ladder with P3-4, its first reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Off,
     Open,
+    Session,
 }
 
 impl Mode {
@@ -2329,7 +2435,13 @@ impl Mode {
         match self {
             Mode::Off => "off",
             Mode::Open => "open",
+            Mode::Session => "session",
         }
+    }
+
+    /// FR-148 P3-3 — probes run in a session after its open: `session`.
+    pub fn probes(self) -> bool {
+        self == Mode::Session
     }
 
     /// The switch as a pump runs it, beside the path model's (ruling Q8):
@@ -2351,12 +2463,14 @@ pub fn mode() -> Mode {
     mode_of(tunnel_core::env::node_env("PATH_PROBE").as_deref())
 }
 
-/// `open` as written; unset or any other value is `off`: `OPEN`, D37's
-/// retired `train`, and any word a later build adds to the probe ladder
-/// (R25).
+/// `open` and `session` as written; unset or any other value is `off`:
+/// `OPEN`, D37's retired `train`, and any word a later build adds to the
+/// probe ladder (R25), `follow` among them until P3-4 reads it. An agent
+/// before P3-3 reads `session` as `off` the same way.
 pub fn mode_of(value: Option<&str>) -> Mode {
     match value {
         Some("open") => Mode::Open,
+        Some("session") => Mode::Session,
         _ => Mode::Off,
     }
 }
@@ -2465,14 +2579,32 @@ pub async fn start(
     }
     let (carrier, _) = crate::media_deadline::class_now(pc).await;
     let ctx = context(carrier);
-    if let Some(why) = leader_skip(&ctx, entry.stats_new, constrained) {
-        emit_train(&TrainLine::skipped(ctx, why));
-        return Probe::default();
-    }
+    let session = sampler.path_probe() == Mode::Session;
+    let train = match leader_skip(&ctx, entry.stats_new, constrained) {
+        // FR-148 P3-3 — the budget acting on a relay skips the train, as on
+        // master, and no probe after it: the span lends the budget its
+        // target (D94), so a session probe runs there.
+        Some(Why::BudgetOn) if session => {
+            emit_train(&TrainLine::skipped(ctx, Why::BudgetOn));
+            false
+        }
+        Some(why) => {
+            emit_train(&TrainLine::skipped(ctx, why));
+            return Probe::default();
+        }
+        None => true,
+    };
     let link = PeerLink::new(pc).with_control_slot(control);
     let state = Arc::new(ProbeState::default());
     let (life, guard) = Lifetime::new(&entry.session_end);
-    tokio::spawn(train_then_line(link, Arc::clone(&state), life, ctx));
+    tokio::spawn(train_then_line(
+        link,
+        Arc::clone(&state),
+        life,
+        ctx,
+        train,
+        session,
+    ));
     sampler.hold_probe(Arc::clone(&state));
     Probe {
         state: Some(state),
@@ -2519,15 +2651,85 @@ fn leader_skip(ctx: &LineContext, stats_new: bool, constrained: bool) -> Option<
 /// once [`run`] has returned (D72): the skip line of an end before the first
 /// write, the ran line otherwise. The line is built and written with no wait
 /// between, so its `first_write_ago_ms` runs to its own write (4b-10).
+///
+/// FR-148 P3-3 — under `session` the task goes on as the session's probe
+/// task ([`session::run`]) on the train's `rc-probe`, and with no train
+/// where the budget acting on a relay skipped it (`train` false).
 async fn train_then_line<L: Link>(
     link: L,
     state: Arc<ProbeState>,
     life: Lifetime,
     ctx: LineContext,
+    train: bool,
+    session: bool,
 ) {
-    run(link, Arc::clone(&state), life).await;
-    if let Some(line) = TrainLine::of(ctx, &state) {
-        emit_train(&line);
+    let mut writer = None;
+    if train {
+        let (_, kept) = one_exit::run_keeping(&link, &state, &life).await;
+        if let Some(line) = TrainLine::of(ctx, &state) {
+            emit_train(&line);
+        }
+        writer = kept;
+    }
+    if session && life.ended().is_none() {
+        session::run(&link, &state, &life, &ctx, writer).await;
+    }
+}
+
+/// FR-148 P3-3 (D36) — the VP9-444 pump's one call, after its sampler: the
+/// session's probe task with no train, under `session` only. It opens
+/// `rc-probe` at its first probe. Under `off` and `open` it returns at once
+/// and reads nothing (the wrapper's `vp9_444` skip line stands); under
+/// `session` a leader's skip but `budget_on` writes the probe's own skip
+/// line (`path probe`, `ran=false`, its `why` the train's word) and starts
+/// nothing. The task ends with the pump: the guard in the answer is its only
+/// end.
+pub async fn start_session(
+    session_id: bson::oid::ObjectId,
+    pc: &Arc<RTCPeerConnection>,
+    control: &Arc<ControlSlot>,
+    sampler: &mut crate::media_delivery::DeliverySampler,
+) -> Probe {
+    if sampler.path_probe() != Mode::Session {
+        return Probe::default();
+    }
+    let (carrier, _) = crate::media_deadline::class_now(pc).await;
+    let ctx = LineContext {
+        session_id,
+        pump: crate::media_delivery::Pump::Vp9444Dc,
+        entry: EntryKind::Open,
+        carrier,
+        budget: sampler.budget_switch(),
+        lane: sampler.deadline().mode(),
+    };
+    match leader_skip(&ctx, true, false) {
+        None | Some(Why::BudgetOn) => {}
+        Some(why) => {
+            session::emit(&session::ProbeLine {
+                session_id,
+                pump: ctx.pump,
+                wants: session::WantSet::default(),
+                interval: session::INTERVAL_MIN,
+                form: session::LineForm::Skipped(session::Why::Entry(why.word())),
+            });
+            return Probe::default();
+        }
+    }
+    let link = PeerLink::new(pc).with_control_slot(control);
+    let state = Arc::new(ProbeState::default());
+    let (life, guard) = Lifetime::new(&CancellationToken::new());
+    tokio::spawn(train_then_line(
+        link,
+        Arc::clone(&state),
+        life,
+        ctx,
+        false,
+        true,
+    ));
+    sampler.hold_probe(Arc::clone(&state));
+    Probe {
+        state: Some(state),
+        _ends_with_the_pump: Some(guard),
     }
 }
 
@@ -7412,7 +7614,7 @@ mod tests {
             let session_end = CancellationToken::new();
             let (life, _pump) = Lifetime::new(&session_end);
             let link = StandLink(Arc::new(stand(Path::Instant)));
-            let task = train_then_line(link, Arc::clone(&state), life, ctx());
+            let task = train_then_line(link, Arc::clone(&state), life, ctx(), true, false);
             let ((), out) = logged_async(task).await;
             let first = state.first_write().expect("the first write");
             let ago = first.elapsed();
@@ -8652,12 +8854,15 @@ mod switch {
     use super::*;
     use crate::media_delivery::Pump;
 
-    /// D37 and R25: only `open` reads `open`. Unset, `off`, D37's retired
-    /// `train`, the siblings' `on` and `shadow`, `OPEN`, and `open` with a
-    /// space beside it each read `off`, as will a word a later build adds.
+    /// D37 and R25: only `open` reads `open`, and FR-148 P3-3's `session`
+    /// reads `session`. Unset, `off`, D37's retired `train`, the siblings'
+    /// `on` and `shadow`, `OPEN`, `open` with a space beside it, and
+    /// `follow`, which P3-4 adds with its first reader, each read `off`, as
+    /// will a word a later build adds.
     #[test]
-    fn mode_of_reads_only_off_and_open() {
+    fn mode_of_reads_only_off_open_and_session() {
         assert_eq!(mode_of(Some("open")), Mode::Open);
+        assert_eq!(mode_of(Some("session")), Mode::Session);
         for value in [
             None,
             Some("off"),
@@ -8668,15 +8873,52 @@ mod switch {
             Some("Open"),
             Some(" open"),
             Some("open "),
+            Some("SESSION"),
+            Some("session "),
+            Some("follow"),
             Some(""),
             Some("1"),
         ] {
             assert_eq!(mode_of(value), Mode::Off, "{value:?}");
         }
-        for mode in [Mode::Off, Mode::Open] {
+        for mode in [Mode::Off, Mode::Open, Mode::Session] {
             assert_eq!(mode_of(Some(mode.word())), mode, "{mode:?}");
         }
-        assert_eq!([Mode::Off.word(), Mode::Open.word()], ["off", "open"]);
+        assert_eq!(
+            [Mode::Off.word(), Mode::Open.word(), Mode::Session.word()],
+            ["off", "open", "session"]
+        );
+        assert!(Mode::Session.probes() && !Mode::Open.probes() && !Mode::Off.probes());
+    }
+
+    /// FR-148 P3-3, R25: master's parser before P3-3, copied verbatim, reads
+    /// `session` as `off`, the safe direction: an agent that has not taken
+    /// this build runs no train and no probe where the key says `session`.
+    #[test]
+    fn an_older_mode_of_reads_session_as_off() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Older {
+            Off,
+            Open,
+        }
+        fn older_mode_of(value: Option<&str>) -> Older {
+            match value {
+                Some("open") => Older::Open,
+                _ => Older::Off,
+            }
+        }
+        assert_eq!(older_mode_of(Some("session")), Older::Off);
+        assert_eq!(older_mode_of(Some("follow")), Older::Off);
+        assert_eq!(older_mode_of(Some("open")), Older::Open);
+        // The copy is master's: the build's own parser agrees on every word
+        // master knew.
+        for value in [None, Some("off"), Some("open"), Some("train"), Some("")] {
+            let ours = match mode_of(value) {
+                Mode::Open => Older::Open,
+                Mode::Off | Mode::Session => Older::Off,
+            };
+            assert_eq!(ours, older_mode_of(value), "{value:?}");
+        }
     }
 
     /// `src` with every space taken out, and a comma before a closing paren
@@ -9273,7 +9515,8 @@ mod leader {
     /// C9, D36: the FFmpeg data-channel pump is the one that starts a train:
     /// one call in `peer.rs`, in its body, none in the dispatcher, the
     /// wrappers or the VP9-444 pump; and no pump hands a sampler a train's
-    /// state but through it.
+    /// state but through it, or, since FR-148 P3-3, through the VP9-444 pump's
+    /// `start_session`, which starts the session's probes with no train.
     #[test]
     fn only_the_ffmpeg_pump_starts_a_train() {
         let src = include_str!("peer.rs").replace("\r\n", "\n");
@@ -9298,7 +9541,18 @@ mod leader {
         let code = &own[..own
             .find("\n#[cfg(test)]\nmod line_tests")
             .expect("the tests")];
-        assert_eq!(code.matches(hold).count(), 1, "start's one hand-over");
+        // FR-148 P3-3: and the VP9-444 pump's probe task, with no train.
+        assert_eq!(
+            code.matches(hold).count(),
+            2,
+            "start's and start_session's hand-overs"
+        );
+        let vp9 = squeezed(&peer_fn("media_pump_vp9_444_dc"));
+        assert_eq!(
+            vp9.matches("crate::media_probe::start_session(").count(),
+            1,
+            "{vp9}"
+        );
         let body = &code[code.find("\npub async fn start(").expect("start")..];
         let body = &body[..body.find("\n}\n").expect("its end")];
         assert!(body.contains("sampler.hold_probe(Arc::clone(&state));"));
@@ -9422,7 +9676,14 @@ mod leader {
         let (life, _pump) = Lifetime::new(&session_end);
         let state = Arc::new(ProbeState::default());
         let ctx = context(CarrierClass::Direct);
-        let task = train_then_line(PeerLink::new(&device), Arc::clone(&state), life, ctx);
+        let task = train_then_line(
+            PeerLink::new(&device),
+            Arc::clone(&state),
+            life,
+            ctx,
+            true,
+            false,
+        );
         let ((), out) = logged_async(task).await;
         assert_eq!(state.outcome(), Some(End::SessionEnd));
         let want = skip_line(
@@ -9463,7 +9724,7 @@ mod leader {
         let body = squeezed(&body[..body.find("\n}\n").expect("its end")]);
         assert!(body.contains(
             "let(life,guard)=Lifetime::new(&entry.session_end);\
-             tokio::spawn(train_then_line(link,Arc::clone(&state),life,ctx));"
+             tokio::spawn(train_then_line(link,Arc::clone(&state),life,ctx,train,session));"
         ));
         let local = ["task", "_local!"].concat();
         assert!(

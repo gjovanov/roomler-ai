@@ -771,7 +771,7 @@ Verified against `origin/master`, 2026-08-28.
 
 **Config keys** — four wiring points each, per the contract at
 `crates/agent-core/src/config_surface.rs:294-299`: field on `AgentConfig`; `const KEYS` entry
-(`config_surface.rs:300`); getter + setter arms; and `env_bridge_bools` (`config.rs:3387`),
+(`config_surface.rs:300`); getter + setter arms; and `env_bridge_bools` (`config.rs:3390`),
 whose return type is `[(&'static str, Option<bool>); 98]` (`54` when this was written) —
 **a fixed-size array whose length must be bumped** — with
 `env_bridge_pairs_have_surface_parity` enforcing the pairing.

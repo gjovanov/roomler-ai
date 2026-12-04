@@ -236,6 +236,10 @@ pub struct Probed {
     /// The offered rate of the round that ended it: the closed round that
     /// pushed back, or the round in progress at the stop.
     pub round_offered_bps: u64,
+    /// FR-148 P3-3 (R3) — at a `loss` end, the rate offered in the round
+    /// that lost (`round_offered_bps`): a policer's high edge, the least that
+    /// pushed back. `None` at every other end.
+    pub lost_at_bps: Option<u64>,
     /// Fast retransmissions and T3-rtx expiries during the probe.
     pub fast_retransmits: u64,
     pub t3_expiries: u64,
@@ -647,6 +651,7 @@ impl Beside {
             least: self.least(),
             queue: self.queue,
             round_offered_bps: round_offered * 8,
+            lost_at_bps: (ended == Ended::Stop(Stop::Loss)).then_some(round_offered * 8),
             fast_retransmits: gauges
                 .fast_retransmits
                 .saturating_sub(start.fast_retransmits),

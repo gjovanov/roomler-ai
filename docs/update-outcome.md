@@ -418,7 +418,7 @@ can name a person.
   settle asks for a read (`refresh_soon`, `app.rs:6037`).
 - ⚠️ **`rolled_back` compares like for like.** `last_known_good_version` is
   written only by the clean-run promotion (`record_clean_run_at`,
-  `crates/agent-core/src/config.rs:2723`), from the running daemon's own
+  `crates/agent-core/src/config.rs:2726`), from the running daemon's own
   `CARGO_PKG_VERSION`, so the raw stored string, trimmed, is compared with the
   running version: never a parsed version, never the shown form. The mark
   alone says nothing, because it is saved before the rollback runs and a

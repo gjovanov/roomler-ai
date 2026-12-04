@@ -1493,8 +1493,8 @@ const KEYS: &[KeyMeta] = &[
         group: Group::VideoRate,
         tier: Tier::Advanced,
         live: false,
-        kind: "enum:off|open",
-        description: "FR-148 P0 - the open-time train's switch, for a remote-desktop session on a data-channel pump (VP9 4:4:4 or FFmpeg): `off` (empty; the default: no train, no channel and no line, as before) or `open` (a session entry point that runs no train writes one `path train` line saying why: a session that joins another's FFmpeg pipeline as a follower, and a VP9 4:4:4 session. A later build also runs the train beside the open of a session that leads its FFmpeg pipeline). `path_model = off` keeps the train from running. Env: ROOMLERD_PATH_PROBE (a set variable wins). This device only: never pushable. Restart required.",
+        kind: "enum:off|open|session",
+        description: "FR-148 P0 and P3 - the path probe's switch, for a remote-desktop session on a data-channel pump (VP9 4:4:4 or FFmpeg): `off` (empty; the default: no train, no probe, no channel and no line, as before), `open` (the open-time train beside the open of a session that leads its FFmpeg pipeline, and one `path train` line for a session entry point that runs no train, saying why) or `session` (FR-148 P3-3: `open`, and after the first frame short probes on both data-channel pumps while the plan wants a rate the path has not shown it carries and the stream has room; each writes one `path probe` line and moves only the shadow path model's bracket, so no rate, frame rate or geometry changes; probes need `inflight_budget` other than `off`). `path_model = off` keeps the train and every probe from running. A daemon before P3-3 reads `session` as `off`. Env: ROOMLERD_PATH_PROBE (a set variable wins). This device only: never pushable. Restart required.",
     },
     KeyMeta {
         key: "relay_max_kbps",
@@ -6371,15 +6371,25 @@ mod path_probe_surface_tests {
         apply(&mut cfg, "path_probe", Some("")).unwrap();
         assert_eq!(cfg.path_probe, None, "blank clears to the default");
         assert_eq!(crate::config::env_fallbacks(&cfg).get("PATH_PROBE"), None);
-        for bad in ["train", "on", "shadow", "1", "true", "open,off", "opened"] {
+        // FR-148 P3-3: `follow` joins the key with P3-4, its first reader.
+        for bad in [
+            "train", "on", "shadow", "1", "true", "open,off", "opened", "follow",
+        ] {
             assert!(
                 apply(&mut cfg, "path_probe", Some(bad)).is_err(),
                 "{bad:?} must be refused"
             );
             assert_eq!(cfg.path_probe, None, "{bad:?} left the key as it was");
         }
+        apply(&mut cfg, "path_probe", Some("session")).unwrap();
+        assert_eq!(cfg.path_probe.as_deref(), Some("session"));
+        apply(&mut cfg, "path_probe", Some("")).unwrap();
         let meta = KEYS.iter().find(|m| m.key == "path_probe").unwrap();
         assert!(!meta.live, "read at start: a restart applies it");
-        assert_eq!(meta.kind, "enum:off|open");
+        assert_eq!(meta.kind, "enum:off|open|session");
+        assert!(
+            meta.description.contains("reads `session` as `off`"),
+            "R25: the description says what an older agent reads"
+        );
     }
 }

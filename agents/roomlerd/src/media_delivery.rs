@@ -360,10 +360,10 @@ pub fn path_rate(s: &Shadow) -> Option<PathRate> {
 /// its two rates, and the row its stop reads as (ruling R3). `delay` and
 /// `plateau` pushed back. `loss` pushed back only where a trial of the cap
 /// confirmed a delay rise before it (`trials.confirmed > 0`); otherwise it
-/// reads as a policer's drop, and moves no edge. That is a known gap: a
-/// policer's high edge waits for the reading to carry the losing round's
-/// offered rate, which `media_train` does not carry yet. Every other stop is a
-/// floor only.
+/// reads as a policer's drop. FR-148 P3-3 closes R3's gap: the reading
+/// carries the rate offered in the round that lost (`lost_at_bps`), which
+/// sets a policer's high edge, the least that pushed back, while its low edge
+/// moves nothing. Every other stop is a floor only.
 pub fn probe_reading(
     reading: &crate::media_train::Reading,
     trials: Option<crate::media_train::Trials>,
@@ -380,7 +380,38 @@ pub fn probe_reading(
         low_bps: bps(reading.low_bps),
         high_bps: reading.high_bps.map(bps),
         row,
+        lost_at_bps: reading.lost_at_bps.map(bps),
     }
+}
+
+/// FR-148 P3-3 — a probe in a session's reading (`media_train::beside`), as
+/// the shadow model's bracket takes it, through the same rows as the train's
+/// ([`probe_reading`]): `delay` and `plateau` pushed back; `loss` pushed back
+/// only where a round's least delay stood [`crate::media_train::STANDING`]
+/// over the least before it (`Probed::queue`: the probe engages no trial of
+/// a cap), and is a policer's signature otherwise; every other end, an event
+/// among them, is a floor only. `None` for a void reading: a carrier move
+/// during the probe, whose rounds ran on two paths (C11).
+pub fn beside_reading(p: &crate::media_train::beside::Probed) -> Option<ProbeReading> {
+    use crate::media_train::Stop;
+    use crate::media_train::beside::Ended;
+    if p.void {
+        return None;
+    }
+    let bps = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+    let rose = p.queue.is_some_and(|q| q >= crate::media_train::STANDING);
+    let row = match p.ended {
+        Ended::Stop(Stop::Delay | Stop::Plateau) => ProbeRow::PushedBack,
+        Ended::Stop(Stop::Loss) if rose => ProbeRow::PushedBack,
+        Ended::Stop(Stop::Loss) => ProbeRow::Policer,
+        Ended::Stop(_) | Ended::Event(_) => ProbeRow::FloorOnly,
+    };
+    Some(ProbeReading {
+        low_bps: bps(p.low_bps),
+        high_bps: p.high_bps.map(bps),
+        row,
+        lost_at_bps: p.lost_at_bps.map(bps),
+    })
 }
 
 /// FR-148 D51 B4a-2 — the most the envelope's frame term adds to S, ms.
@@ -739,6 +770,9 @@ pub struct DeliverySampler {
     /// the first: the heartbeat resets the bracket after the push-backs that
     /// are due ([`Self::beat`]).
     moved: bool,
+    /// FR-148 P3-3 — under `session`, the facts the probe task's terms read
+    /// between heartbeats; `None` under `off` and `open`, master's.
+    watch: Option<Box<crate::media_probe::session::Watch>>,
 }
 
 impl DeliverySampler {
@@ -757,7 +791,31 @@ impl DeliverySampler {
             crate::media_deadline::mode(),
         ));
         sampler.path_probe = crate::media_probe::mode();
+        sampler.watch_session();
         sampler
+    }
+
+    /// FR-148 P3-3 — a sampler whose pump probes in the session keeps the
+    /// probe task's facts between heartbeats.
+    fn watch_session(&mut self) {
+        self.watch = (self.path_probe() == crate::media_probe::Mode::Session)
+            .then(|| Box::new(crate::media_probe::session::Watch::default()));
+    }
+
+    /// FR-148 P3-3 — the pump's facts at its heartbeat that the probe task's
+    /// terms read ([`crate::media_probe::session::Plan`]). Nothing under `off`
+    /// and `open`.
+    pub fn note_plan(&mut self, plan: crate::media_probe::session::Plan) {
+        if let Some(w) = self.watch.as_mut() {
+            w.note_plan(plan);
+        }
+    }
+
+    /// FR-148 P3-3 (R6) — a key frame entered the send queue.
+    pub fn note_key_frame(&mut self) {
+        if let Some(w) = self.watch.as_mut() {
+            w.note_key_frame(tokio::time::Instant::now());
+        }
     }
 
     /// FR-148 P1 — the switch as this pump read it.
@@ -817,6 +875,7 @@ impl DeliverySampler {
             folded: false,
             pair: PairWatch::default(),
             moved: false,
+            watch: None,
         }
     }
 
@@ -872,6 +931,8 @@ impl DeliverySampler {
         let fence = probe.fence(at);
         if let Some(b) = self.budget.as_mut() {
             b.note_train(fence.is_some_and(|f| f.inside(at)));
+            // FR-148 P3-3 (D94) — a session probe's span lends its target.
+            b.lend(probe.lent(at));
         }
         fence
     }
@@ -922,6 +983,7 @@ impl DeliverySampler {
     #[cfg(test)]
     pub(crate) fn with_path_probe(mut self, mode: crate::media_probe::Mode) -> Self {
         self.path_probe = mode;
+        self.watch_session();
         self
     }
 
@@ -983,7 +1045,16 @@ impl DeliverySampler {
     ) {
         self.beside_train(governor, now);
         self.fold_reading(governor, now);
-        self.observe(now, session_id, clock, gauges);
+        self.fold_session(governor, now);
+        let sample = self.observe(now, session_id, clock, gauges);
+        if let (Some(s), Some(w)) = (sample, self.watch.as_mut()) {
+            let standing = s
+                .queue
+                .and_then(|q| q.standing_ms)
+                .map(Duration::from_millis);
+            let at = tokio::time::Instant::from_std(now);
+            w.note_sample(at, s.class == Class::AppLimited, standing, s.bytes);
+        }
         while let Some(read) = self.due_read(now) {
             match read {
                 SampleRead::Push(p) => {
@@ -997,8 +1068,82 @@ impl DeliverySampler {
         }
         if std::mem::take(&mut self.moved) {
             governor.note_path_moved();
+            if let Some(w) = self.watch.as_mut() {
+                w.note_carrier(tokio::time::Instant::from_std(now));
+            }
         }
         self.on_view(now, session_id, |t| governor.path_view(t, seed_age));
+        self.publish_terms(governor, session_id, now);
+    }
+
+    /// FR-148 P3-3 — a session probe's reading, to the shadow model's bracket
+    /// as the train's goes ([`RateGovernor::on_path_reading`], classed by
+    /// [`beside_reading`]): once each, at the first heartbeat after the task
+    /// left it. The edges before and after give the task its verdict
+    /// ([`crate::media_probe::session::Moved`]); a void reading folds nothing.
+    fn fold_session(&mut self, governor: &mut RateGovernor, now: Instant) {
+        let Some(probe) = self.probe.as_deref() else {
+            return;
+        };
+        let Some(probed) = probe.take_session_reading() else {
+            return;
+        };
+        let edges = |g: &RateGovernor| {
+            let v = g.path_view(now, None);
+            let bps = |n: Option<PathNumber>| n.map(|n| u64::from(n.bps));
+            (bps(v.model_low), bps(v.model_high))
+        };
+        let moved = match beside_reading(&probed) {
+            Some(reading) => {
+                let before = edges(governor);
+                governor.on_path_reading(reading, now);
+                crate::media_probe::session::Moved::of(before, edges(governor))
+            }
+            None => crate::media_probe::session::Moved::None,
+        };
+        probe.note_moved(moved);
+    }
+
+    /// FR-148 P3-3 — the probe task's terms at this heartbeat (§2.1), from
+    /// what this sampler, its budget and the governor read, published into
+    /// the probe state. Nothing under `off` and `open`.
+    fn publish_terms(&mut self, governor: &RateGovernor, session_id: ObjectId, now: Instant) {
+        let (Some(w), Some(probe)) = (self.watch.as_mut(), self.probe.as_deref()) else {
+            return;
+        };
+        let at = tokio::time::Instant::from_std(now);
+        let read = self.budget.as_deref().map(|s| {
+            let b = s.budget();
+            crate::media_probe::session::BudgetRead {
+                rate_bps: b.rate_bps(),
+                least: b.least(),
+                held_lately: b.held_lately(),
+                stalled: b.stalled(),
+                loss: b.loss(),
+            }
+        });
+        let view = governor.path_view(now, None);
+        let bps = |n: Option<PathNumber>| n.map(|n| u64::from(n.bps));
+        let (count, last_close, struggling_at) = governor.viewer_windows();
+        let beat = crate::media_probe::session::Beat {
+            budget_on: self.budget_switch != crate::media_inflight::Mode::Off,
+            measured: self.least_ms.is_some(),
+            applied_bps: governor.applied_bps(),
+            low_bps: bps(view.model_low),
+            high: view.model_high.map(|n| (u64::from(n.bps), n.age)),
+            floor_bps: bps(view.model_floor),
+            windows: Some((
+                count,
+                tokio::time::Instant::from_std(last_close),
+                struggling_at.map(tokio::time::Instant::from_std),
+            )),
+            asks: crate::session_telemetry::counters(session_id)
+                .keyframe_asks()
+                .0,
+            span_end: probe.fence(at).map(|f| f.end),
+            frame: self.largest.bytes(now),
+        };
+        probe.publish(w.terms(at, read.unwrap_or_default(), beat));
     }
 
     /// FR-148 P3-1 (R5) — the open-time train's reading, to the shadow
@@ -1346,6 +1491,28 @@ impl DeliverySampler {
         self.framed(governor, marked);
     }
 
+    /// [`Self::heartbeat`] on the association's own handles, as the session
+    /// probe harness's closed-loop pump holds them (FR-148 P3-3).
+    #[cfg(test)]
+    pub(crate) fn heartbeat_with(
+        &mut self,
+        session_id: ObjectId,
+        governor: &mut RateGovernor,
+        clock: &DeliveryClock,
+        gauges: &GaugeReader,
+    ) {
+        if self.on {
+            self.beat(
+                Instant::now(),
+                session_id,
+                governor,
+                None,
+                || Some(clock.clone()),
+                || Some(gauges.clone()),
+            );
+        }
+    }
+
     /// The step's end: a stall it marked goes to the governor's shadow model
     /// and drops the push-backs inside their settle, and its rate follows.
     fn framed(&mut self, governor: &mut RateGovernor, marked: bool) {
@@ -1403,6 +1570,9 @@ impl DeliverySampler {
     fn on_pair(&mut self, pair: Option<RTCIceCandidatePair>, governor: &mut RateGovernor) {
         if self.pair.changed(pair.clone()) {
             governor.note_path_moved();
+            if let Some(w) = self.watch.as_mut() {
+                w.note_carrier(tokio::time::Instant::now());
+            }
         }
         if let Some(b) = self.budget.as_mut() {
             b.on_pair(pair);
@@ -3099,6 +3269,101 @@ mod tests {
         assert_eq!((n.shed, n.went), (0, 0));
         let w = s.budget_mut().unwrap().take_window();
         assert_eq!((w.acted, w.acted_stalled), ((90, 90), 23), "{w:?}");
+    }
+
+    /// FR-148 P3-3 (D94, the lending rule; the merge gate) — a session probe's
+    /// span lends its target to the in-flight budget, sized at the most of its
+    /// rate and the target, and a hold inside a span is no capacity fact.
+    /// Under `on`, on a relay, the passes of the cell below (2 Mbit/s
+    /// acknowledged, a megabyte out), 2 ms apart for 4 s inside an open span:
+    /// - lent 80 Mbit/s, the stream offering no more than the target: no pass
+    ///   holds, nothing is heard, and the opener's ramp goes on;
+    /// - lent 4 Mbit/s, under what the stream offers: the budget holds,
+    ///   counted apart (`train_held`), and the governor hears none of it.
+    ///
+    /// With the lending removed (the sampler lends nothing), the first arm
+    /// holds and the governor hears it: the ramp ends.
+    #[test]
+    fn a_span_lends_its_target_and_no_hold_inside_it_is_heard() {
+        for (lent, holds) in [(80_000_000_u64, false), (4_000_000, true)] {
+            let t0 = Instant::now();
+            let mut s = DeliverySampler::new(true).with_budget_on();
+            let probe = std::sync::Arc::new(ProbeState::default());
+            probe.open_session_span(tokio::time::Instant::from_std(t0), lent);
+            s.hold_probe(std::sync::Arc::clone(&probe));
+            let mut governor = RateGovernor::new(
+                30,
+                2,
+                crate::encode::governor::GovernorFlags::default(),
+                8_000_000,
+                None,
+                t0,
+            );
+            let floor = crate::encode::MIN_BITRATE_BPS;
+            let _ = governor.pre_encode_tick(3_000_000, floor, true, 2, t0);
+            let g = Gauges {
+                max_payload: 1_200,
+                cwnd: 1_048_576,
+                ssthresh: 1_048_576,
+                rwnd: 131_072,
+                inflight_bytes: 1_000_000,
+                pending_bytes: 131_072,
+                ack_delay: Some(Duration::from_millis(60)),
+                ack_delay_min: Some(Duration::from_millis(60)),
+                ..Gauges::default()
+            };
+            let (mut shut, mut heard) = (0u32, 0u32);
+            for ms in (0..4_000u64).step_by(2) {
+                let now = at(t0, ms);
+                let _ = s.gate_reading(now, ms * 250, g, 2_000_000, true, false);
+                if s.shuts() {
+                    shut += 1;
+                    let skip = s.on_skip(false, |skip| {
+                        heard += 1;
+                        let at_pass = match skip {
+                            GateSkip::Backpressure(_) => GateSkip::Backpressure(now),
+                            GateSkip::BudgetHold(_) => GateSkip::BudgetHold(now),
+                        };
+                        governor.on_gate_skip(at_pass)
+                    });
+                    assert!(skip.is_none(), "lent {lent}, at {ms} ms: nothing moved");
+                }
+            }
+            assert_eq!(heard, 0, "lent {lent}: no hold inside the span is heard");
+            assert!(
+                !governor.slow_start_congested(),
+                "lent {lent}: the opener's ramp goes on"
+            );
+            assert_eq!(shut > 0, holds, "lent {lent}: {shut} passes held");
+            let w = s.budget_mut().unwrap().take_window();
+            assert_eq!(
+                w.train_held.is_some_and(|(held, _)| held > 0),
+                holds,
+                "lent {lent}: the holds counted apart, {w:?}"
+            );
+        }
+    }
+
+    /// FR-148 P3-3 — under `off` and `open` the sampler keeps no terms and a
+    /// span lends nothing: the budget is master's. A span the open-time train
+    /// opened (no session span) lends nothing under any switch.
+    #[test]
+    fn off_and_open_keep_no_terms_and_lend_nothing() {
+        use crate::media_probe::Mode;
+        for mode in [Mode::Off, Mode::Open, Mode::Session] {
+            let s = DeliverySampler::new(true)
+                .with_budget_on()
+                .with_path_probe(mode);
+            assert_eq!(s.watch.is_some(), mode == Mode::Session, "{mode:?}");
+        }
+        let probe = ProbeState::default();
+        let at = tokio::time::Instant::now();
+        assert_eq!(probe.lent(at), None, "no session span");
+        probe.open_session_span(at, 4_000_000);
+        assert_eq!(probe.lent(at), Some(4_000_000));
+        probe.close_session_span(at + Duration::from_millis(5));
+        assert_eq!(probe.lent(at + Duration::from_millis(5)), None, "closed");
+        assert_eq!(probe.lent(at + Duration::from_millis(4)), Some(4_000_000));
     }
 
     /// FR-148 D51 B4a-1 (C2) — the budget's holds leave the target and the
@@ -5188,6 +5453,7 @@ mod tests {
         low_bps: 2_000_000,
         high_bps: Some(2_400_000),
         row: ProbeRow::PushedBack,
+        lost_at_bps: None,
     };
 
     /// FR-148 P3-1 — a selected candidate pair, told apart by its local port
@@ -5266,6 +5532,7 @@ mod tests {
             fast_retransmits: 0,
             t3_expiries: 0,
             duration: Duration::ZERO,
+            lost_at_bps: None,
         }
     }
 
@@ -5328,9 +5595,9 @@ mod tests {
     /// (`trials.confirmed > 0`, D68's real queue), and is otherwise a
     /// policer's signature, unknown trials read as none confirmed; every
     /// other stop is a floor only. The rates go over as they are, one past
-    /// `u32` as its most. ⚠️ R3's known gap: a policer's reading moves no
-    /// edge, for the reading does not carry the offered rate of the round
-    /// that lost; the next step that changes `media_train` gives it.
+    /// `u32` as its most. FR-148 P3-3 closed R3's gap: the policer row
+    /// carries the rate offered in the round that lost, and it sets the high
+    /// edge alone.
     #[test]
     fn a_loss_is_a_push_back_only_after_a_confirmed_delay_rise() {
         use crate::media_train::{Stop, Trials};
@@ -5370,6 +5637,19 @@ mod tests {
         assert_eq!(bracket_of(&g, t0), (None, None), "a policer");
         g.on_path_reading(probe_reading(&lost, confirmed(2)), t0);
         assert_eq!(bracket_of(&g, t0), (Some(2_000_000), Some(2_400_000)));
+        // FR-148 P3-3 (R3): the rate offered in the round that lost reaches
+        // the reading, and a policer's sets the high edge alone.
+        let policed = crate::media_train::Reading {
+            lost_at_bps: Some(2_200_000),
+            ..lost
+        };
+        assert_eq!(
+            probe_reading(&policed, confirmed(0)).lost_at_bps,
+            Some(2_200_000)
+        );
+        let mut g = bracket_governor(t0);
+        g.on_path_reading(probe_reading(&policed, confirmed(0)), t0);
+        assert_eq!(bracket_of(&g, t0), (None, Some(2_200_000)), "a policer");
     }
 
     /// FR-148 P3-1 — D44's grid replayed through the bracket's rules: the 56

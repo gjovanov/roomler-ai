@@ -578,6 +578,13 @@ pub struct Budget {
     /// out.
     train: Option<bool>,
     train_holds: u64,
+    /// FR-148 P3-3 (D94, the lending rule) — the target a session probe's
+    /// open span lends the budget, bit/s, as the caller last said
+    /// ([`Self::lend`]): while it lends, the budget is sized at the most of
+    /// its own rate and this, and a hold is never heard ([`Pass`]). `None`
+    /// outside such a span, and always for the open-time train, whose span
+    /// lends nothing: master's sizing.
+    lent: Option<u64>,
     last_acked: Option<u64>,
     still: Option<Still>,
     /// FR-148 D46 — the stall classifier: its thresholds, the release being
@@ -708,6 +715,7 @@ impl Budget {
             ramp_holds: 0,
             train: None,
             train_holds: 0,
+            lent: None,
             last_acked: None,
             still: None,
             classifier,
@@ -750,7 +758,7 @@ impl Budget {
         if self.measured {
             self.first_measured.get_or_insert(t);
         }
-        let budget = self.size(rate, &r.gauges);
+        let budget = self.size(self.lent_to(rate), &r.gauges);
         let still = self.still_age(t);
         self.mark = read || still.is_some();
         self.still_now = still.is_some();
@@ -883,6 +891,32 @@ impl Budget {
     /// open, and a verdict now is the train's.
     pub fn in_train(&self) -> bool {
         self.train == Some(true)
+    }
+
+    /// FR-148 P3-3 (D94, the lending rule) — the caller's word before a step,
+    /// with [`Self::note_train`]'s: the target, bit/s, that a session probe's
+    /// open span lends the budget, or `None`. Only a step inside the span
+    /// reads it ([`Self::lends`]).
+    pub fn lend(&mut self, target_bps: Option<u64>) {
+        self.lent = target_bps;
+    }
+
+    /// FR-148 P3-3 — a session probe's span is open and lends its target:
+    /// the budget is sized at the most of its rate and that target, and a
+    /// hold now is the span's, counted apart (C6) and never heard.
+    pub fn lends(&self) -> bool {
+        self.in_train() && self.lent.is_some()
+    }
+
+    /// FR-148 P3-3 — the rate the budget is sized at: its own, or while a
+    /// span lends, the most of its own and the span's target. The rate law
+    /// and every reader of [`Self::rate_bps`] keep the budget's own: the
+    /// lending moves the size alone.
+    fn lent_to(&self, rate: Option<u64>) -> Option<u64> {
+        match self.lent.filter(|_| self.in_train()) {
+            Some(lent) => Some(rate.map_or(lent, |r| r.max(lent))),
+            None => rate,
+        }
     }
 
     /// FR-148 D46 B3 — the budget was asked about a pass it acts on.
@@ -1561,6 +1595,10 @@ pub struct Pass {
     /// The hold shut the pass by itself: the send channel and the followers
     /// let it through ([`Self::shuts`]).
     alone: bool,
+    /// FR-148 P3-3 (D94, the lending rule) — the step ran inside a session
+    /// probe's span that lent the budget its target ([`Budget::lends`]): a
+    /// hold then is the span's, counted apart (C6), and no capacity fact.
+    lent: bool,
 }
 
 impl Pass {
@@ -1612,9 +1650,18 @@ impl Pass {
     /// which the governor hears as a capacity fact and not as a decrease:
     /// outside FR-35's opener grace, a hold that shut the pass by itself
     /// outside a still span. One in a still span, a stall of the carrier, is
-    /// neither (D46).
+    /// neither (D46). FR-148 P3-3 (D94, the lending rule): nor is one inside
+    /// a session probe's span, whose padding is in what the budget counts
+    /// out: heard, it would end the opener's ramp and feed FR-63's shadow a
+    /// skip the probe made.
     pub fn hears_hold(&self, grace: bool) -> bool {
-        !grace && self.held() && !self.stalled()
+        !grace && self.held() && !self.stalled() && !self.lent
+    }
+
+    /// FR-148 P3-3 — the step ran inside a session probe's span that lent
+    /// the budget its target.
+    pub fn lent(&self) -> bool {
+        self.lent
     }
 
     /// Whether the VP9-444 watermark arm sheds a frame `over` its mark: as
@@ -1866,6 +1913,7 @@ impl Shadow {
             stalled: holds && self.budget.stalled(),
             byte_gate,
             alone: false,
+            lent: self.budget.lends(),
         }
     }
 
@@ -1884,6 +1932,13 @@ impl Shadow {
     /// open-time train, whose span is open or not ([`Budget::note_train`]).
     pub fn note_train(&mut self, open: bool) {
         self.budget.note_train(open);
+    }
+
+    /// FR-148 P3-3 (D94, the lending rule) — before a step, with
+    /// [`Self::note_train`]: the target a session probe's open span lends
+    /// ([`Budget::lend`]).
+    pub fn lend(&mut self, target_bps: Option<u64>) {
+        self.budget.lend(target_bps);
     }
 
     /// FR-148 D46 B3 — the VP9-444 watermark arm for `pass`
