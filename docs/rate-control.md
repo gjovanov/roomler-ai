@@ -3905,7 +3905,7 @@ write's bound, what is left of D38's 2.5 s, and a read past it ends the train `s
 `video-bytes` (`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:483-525`), and the pacer
 holds every stream's new data while it is on, so a control message waits behind every chunk of
 the probe's queued before it, and a cap on trial can hold it about 900 ms (D68). Neither the
-pacer nor the queue lets control pass: the task times it instead. At each step it reads
+pacer nor the queue lets control pass: the task times it instead. At each step, once it holds control's channel, it reads
 control's buffered amount and keeps how long the amount has stood above 0 without falling
 (`Waits::read`, `agents/roomlerd/src/media_probe.rs:1885`). The stand starts at the read that
 saw the amount rise from 0, or fall and stay above 0. A rise keeps it, since a message written
