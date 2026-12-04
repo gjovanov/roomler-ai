@@ -1757,6 +1757,9 @@ impl AgentPeer {
             no_video.clone(),
             carrier_ready_tx,
             media_paths,
+            // FR-148 P0 step 4b-8 — the session's end, for the open-time
+            // train's task, which the FFmpeg leader pump starts.
+            session_end.clone(),
         ));
 
         // FR-93 P5h — told when this computer goes to sleep.
@@ -2417,6 +2420,7 @@ async fn media_pump(
     // FR-135 §7.1 — which media paths this session runs (`stats` among them),
     // decided once at the session's open.
     media_paths: crate::media_paths::MediaPaths,
+    session_end: tokio_util::sync::CancellationToken,
 ) {
     // `stats_now` is consumed only by the two DC pumps; keep the other
     // builds warning-clean.
@@ -2498,6 +2502,7 @@ async fn media_pump(
                     rc_sessions,
                     stats_now,
                     media_paths.clone(),
+                    session_end,
                 )
                 .await;
             }
@@ -2544,6 +2549,7 @@ async fn media_pump(
                     rc_sessions,
                     stats_now,
                     media_paths.clone(),
+                    session_end,
                 )
                 .await;
             }
@@ -2587,6 +2593,7 @@ async fn media_pump(
                     rc_sessions,
                     stats_now,
                     media_paths.clone(),
+                    session_end,
                 )
                 .await;
             }
@@ -2668,6 +2675,7 @@ async fn media_pump(
                         rc_sessions,
                         stats_now,
                         media_paths.clone(),
+                        session_end,
                     )
                     .await;
                 }
@@ -2718,12 +2726,12 @@ async fn media_pump(
     // on_data_channel callback unconditionally stashes any DC named
     // `video-bytes` for forward-compat with future agent builds.
     let _ = &video_bytes_dc;
-    // rc.87 — control_dc is only consumed by the DC video pumps
-    // (HEVC/VP9 FFmpeg paths) for the `rc:video-info` send. The legacy
-    // WebRTC-track pump below doesn't use it; silence unused on builds
-    // that fall through here (no ffmpeg-encoder feature, or webrtc
-    // transport).
-    let _ = &control_dc;
+    // rc.87 — control_dc is only consumed by the DC video pumps (for the
+    // `rc:video-info` send), and FR-148 P0's session_end by the FFmpeg ones
+    // (the open-time train). The WebRTC-track pump below uses neither;
+    // silence unused on builds that fall through here (no ffmpeg-encoder
+    // feature, or webrtc transport).
+    let _ = (&control_dc, &session_end);
     // Capture downscale policy mirrors the encoder preference. When the
     // HW encoder is in play (or will be, on Auto + Windows), we want
     // native-resolution frames; the HW path handles 4K fine and any
@@ -3849,6 +3857,10 @@ async fn run_ffmpeg_dc_session(
     stats_now: mpsc::Sender<bson::oid::ObjectId>,
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
+    // FR-148 P0 step 4b-8 — the session's end, which the leader pump's
+    // open-time train takes in its `media_probe::Entry` (no global map, no
+    // task-local: the pumps thread their per-session properties).
+    session_end: tokio_util::sync::CancellationToken,
 ) {
     // P7 — chroma-discriminated hard-profile label (HEVC only; every other
     // codec ignores the flag).
@@ -3889,9 +3901,18 @@ async fn run_ffmpeg_dc_session(
                 }
                 crate::media_share::DetachReason::Spilled => {
                     info!(%session_id, codec = codec.label(), "P5: spilled from shared pipeline — starting own pump");
+                    entry = crate::media_probe::EntryKind::Spilled;
                 }
             }
         }
+        // FR-148 P0 step 4b-8 — the leader pump's entry: the session's end,
+        // how the session reached the pump, and its stats path.
+        let leader = crate::media_probe::Entry {
+            session_end,
+            session_id,
+            kind: entry,
+            stats_new: media_paths.is_new(crate::media_paths::MediaPath::Stats),
+        };
         return media_pump_ffmpeg_dc(
             codec,
             session_id,
@@ -3911,6 +3932,7 @@ async fn run_ffmpeg_dc_session(
             rc_sessions,
             stats_now,
             media_paths,
+            leader,
         )
         .await;
     }
@@ -6734,6 +6756,7 @@ async fn media_pump_ffmpeg_dc(
     stats_now: mpsc::Sender<bson::oid::ObjectId>,
     // FR-135 §7.1 — see `media_pump`.
     media_paths: crate::media_paths::MediaPaths,
+    entry: crate::media_probe::Entry,
 ) {
     use crate::encode::VideoEncoder;
 
@@ -6815,6 +6838,8 @@ async fn media_pump_ffmpeg_dc(
     // and follows a mid-session renomination (see the block at the loop top).
     let mut constrained = detect_constrained_transport(&pc, session_id).await;
     let lanes = crate::media_deadline::Pump::start(session_id, &pc, delivery.deadline()).await;
+    let probe =
+        crate::media_probe::start(entry, &pc, &control_dc, &mut delivery, constrained).await;
     let mut last_transport_check = std::time::Instant::now();
     // FR-35 P2 / FR-148 P1 — the pair memories (`media_pair_memory`): today's
     // seeds the opening as before, unless the switch is `on` and the path
@@ -9724,7 +9749,7 @@ async fn media_pump_ffmpeg_dc(
             // 2026-09-08 — every opener there had a 0 ms worst wait).
             let target = measured.unwrap_or(0).min(rate_hi_bps.max(1));
             if constrained {
-                pair_memory.opener_measured(target);
+                let skipped = crate::media_probe::opener_measured(&probe, &pair_memory, target);
                 info!(
                     %session_id,
                     codec_label,
@@ -9735,6 +9760,7 @@ async fn media_pump_ffmpeg_dc(
                     growth_target_bps = target,
                     grace_soft_stalls,
                     grace_bp_skips,
+                    opener_skipped = skipped.map(tracing::field::display),
                     "FR-35 opener grace over — the opening burst sized the pair memory's next step"
                 );
             }

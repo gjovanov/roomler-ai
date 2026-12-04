@@ -282,8 +282,15 @@ pub async fn rejoin(state: &RemoteState, v: Viewer<'_>, session_id: ObjectId) {
                     debug!(session = %session_id.to_hex(), %e, "rc:session.rejoin: not held here any more; reading the row");
                 }
             },
-            ResumeGate::Deny(why) => {
-                info!(session = %session_id.to_hex(), user = %v.user_id, %why, "rc:session.rejoin: the viewer may no longer control the device");
+            ResumeGate::Deny(why, cause) => {
+                match cause {
+                    Some(cause) => {
+                        crate::access::refused(v.user_id, p.agent_id, Some(session_id), cause, &why)
+                    }
+                    None => {
+                        info!(session = %session_id.to_hex(), user = %v.user_id, %why, "rc:session.rejoin: the viewer may not control the device")
+                    }
+                }
                 hub.refuse_rejoin(session_id, v.user_id, v.tx, EndReason::AdminTerminated);
                 state.rejoin_gates.forget(session_id, v.user_id);
                 return;
@@ -381,8 +388,15 @@ async fn run_gate(
 ) -> Option<bool> {
     match resume_gate(state, v.user_id, row.tenant_id, row.agent_id).await {
         ResumeGate::Allow { .. } => Some(true),
-        ResumeGate::Deny(why) => {
-            info!(session = %session_id.to_hex(), user = %v.user_id, %why, "rc:session.rejoin: the viewer may no longer control the device");
+        ResumeGate::Deny(why, cause) => {
+            match cause {
+                Some(cause) => {
+                    crate::access::refused(v.user_id, row.agent_id, Some(session_id), cause, &why)
+                }
+                None => {
+                    info!(session = %session_id.to_hex(), user = %v.user_id, %why, "rc:session.rejoin: the viewer may not control the device")
+                }
+            }
             crate::row_end::revoked(state, row).await;
             let _ = v.tx.try_send(end(session_id, EndReason::AdminTerminated));
             state.rejoin_gates.forget(session_id, v.user_id);

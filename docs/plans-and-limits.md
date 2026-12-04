@@ -281,7 +281,7 @@ org anything. `Core::plans_sold` (`crates/core/src/state.rs:141`) is true only w
 hosted `saas` module is compiled in and switched on (`crates/api/src/state.rs:341`); the
 published self-host image and the compose build both leave it out. With it false,
 `roomler_core::quota` refuses nothing and counts nothing (`crates/core/src/quota.rs:49`), and
-the session cap (`crates/modules/remote/src/controller.rs:898`) and the meeting sweep
+the session cap (`crates/modules/remote/src/controller.rs:896`) and the meeting sweep
 (`crates/modules/conference/src/meeting_cap.rs:104`) stand down.
 
 ⚠️ Until FR-115 found it, nothing exempted a self-hosted server: the device cap had always

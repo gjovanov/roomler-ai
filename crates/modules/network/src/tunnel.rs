@@ -55,7 +55,7 @@ use tunnel_core::policy::{
 use tunnel_core::transport::{TRANSPORT_QUIC_V1, TRANSPORT_WEBRTC_DC_V1};
 
 use crate::NetworkState;
-use crate::tunnel_admission::{self, Refusal};
+use crate::tunnel_admission::{self, NotAdmitted, Refusal};
 use axum::{extract::WebSocketUpgrade, response::Response};
 use roomler_ai_mod_fleet::agent::{TunnelClientSeat, TunnelClientSockets};
 use roomler_core::cluster::directory::{
@@ -162,7 +162,7 @@ const END_CLOSE_WITHIN: Duration = Duration::from_secs(5);
 ///
 /// `admitted_gen` is the generation of the token the upgrade admitted the
 /// socket with: the 60 s check and each `rc:tunnel.open` apply the upgrade's
-/// rule with it ([`tunnel_admission::refusal`]).
+/// rule with it ([`tunnel_admission::admission`]).
 ///
 /// FR-162 P3 — `waits` holds the socket's place in the socket budget. The
 /// socket waits until its session is in the pod's table or the overlay admits
@@ -888,7 +888,7 @@ pub struct Originator {
     pub conn_id: String,
     /// #4749 — the token generation the originating tunnel-client socket was
     /// admitted at, which the forward gate's origin check hands the admission
-    /// rule ([`tunnel_admission::refusal`]), as the socket's opens and its 60 s
+    /// rule ([`tunnel_admission::admission`]), as the socket's opens and its 60 s
     /// check do. 0 for an agent, whose row fleet's rule judges without one.
     pub admitted_gen: u32,
 }
@@ -1491,17 +1491,30 @@ where
     }
 }
 
+/// FR-163 — does a live policy name `owner` in a `UserId` subject? Only then
+/// can the owner's membership change what a forward is granted, so only then
+/// is it read.
+fn names_person(policies: &[TunnelPolicy], owner: ObjectId) -> bool {
+    policies.iter().filter(|p| p.deleted_at.is_none()).any(|p| {
+        p.subjects
+            .iter()
+            .any(|s| matches!(s, PolicySubject::UserId { user_id } if *user_id == owner))
+    })
+}
+
 /// The subject a forward's policies are matched against. FR-158 P2b: the
 /// claim that resumes a kept session builds the same one
 /// ([`crate::tunnel_resume`]), so a claim is admitted by what admits a
-/// forward.
+/// forward. `Err` when the owner's membership, which a `UserId` subject
+/// naming the owner needs, could not be read: the caller refuses that
+/// forward, or that claim, and nothing else.
 pub(crate) async fn forward_subject(
     state: &NetworkState,
     policies: &[TunnelPolicy],
     policy_tenant: ObjectId,
     owner: ObjectId,
     principal: Principal,
-) -> ResolvedSubject {
+) -> Result<ResolvedSubject, roomler_ai_services::dao::base::DaoError> {
     let origin = match principal {
         Principal::TunnelClient(id) | Principal::Agent(id) => id,
     };
@@ -1514,18 +1527,29 @@ pub(crate) async fn forward_subject(
         origin,
     )
     .await;
-    ResolvedSubject {
-        // `UserId` subjects match the originator's owner: the person who
-        // enrolled the tunnel client, or the device's owner, read when the
-        // device's socket connected.
-        user_id: owner,
+    // `UserId` subjects match the originator's owner: the person who enrolled
+    // the tunnel client, or the device's owner, read when the device's socket
+    // connected. FR-163 — only while that owner is a member of
+    // `policy_tenant`, read now, on this forward, when a live policy names
+    // the owner: one indexed read.
+    let user_id = if names_person(policies, owner) {
+        state
+            .tenants
+            .is_member(policy_tenant, owner)
+            .await?
+            .then_some(owner)
+    } else {
+        Some(owner)
+    };
+    Ok(ResolvedSubject {
+        user_id,
         role_ids,
         // Subject-agnostic (P3b-2): a tunnel-client WS carries
         // `Principal::TunnelClient`, an agent driving the client role over
         // its own WS carries `Principal::Agent`. The ACL evaluator
         // discriminates the id-specific subjects on the principal kind.
         principal,
-    }
+    })
 }
 
 /// FR-158 P2b — a forward request a kept session held while its exit was
@@ -1678,14 +1702,26 @@ async fn handle_forward_request(
         }
     };
 
-    let subject = forward_subject(
+    let subject = match forward_subject(
         state,
         &policies,
         policy_tenant,
         orig.owner_user_id,
         orig.principal,
     )
-    .await;
+    .await
+    {
+        Ok(subject) => subject,
+        // FR-163 — the owner's membership, which a `UserId` subject naming
+        // the owner needs, could not be read: this forward is refused, and
+        // nothing else.
+        Err(e) => {
+            warn!(origin = %orig.log_id(), %flow_id, %e, "tunnel forward: the owner's membership could not be read");
+            let why = "the owner's membership could not be read";
+            refuse_for_its_origin(state, proto, orig, s, flow_id, dst_host, dst_port, why).await;
+            return;
+        }
+    };
 
     let result = check_forward_request(
         orig.tenant_id,
@@ -1857,13 +1893,20 @@ async fn forward_rows(
                     .find_any_in_tenant(orig.tenant_id, client)
             );
             let origin = match client_row {
-                Ok(row) => match tunnel_admission::refusal(
+                Ok(row) => match tunnel_admission::admission(
+                    &state.tenants,
                     &row,
                     orig.admitted_gen,
                     state.fleet.settings.rc.token_generation_check,
-                ) {
-                    None => OriginRow::Admitted,
-                    Some(refusal) => OriginRow::Refused(refusal.reason()),
+                )
+                .await
+                {
+                    Ok(None) => OriginRow::Admitted,
+                    Ok(Some(refusal)) => OriginRow::Refused(refusal.reason()),
+                    Err(e) => {
+                        warn!(tunnel_client_id = %client, %e, "tunnel forward: the tunnel client's owner's membership could not be read; the forward is refused");
+                        OriginRow::Unreadable
+                    }
                 },
                 Err(e) => {
                     warn!(tunnel_client_id = %client, %e, "tunnel forward: the tunnel client's row could not be read; the forward is refused");
@@ -2398,39 +2441,48 @@ async fn signal_end(
 /// #4574 — the socket loop's answer to a tunnel client's `rc:tunnel.open`,
 /// ahead of [`handle_tunnel_open`]: `Some((code, message))` for the `rc:error`
 /// that refuses it, `None` to hand it on. Each open asks the admission rule,
-/// [`tunnel_admission::refusal`], on the client's row read for this open,
+/// [`tunnel_admission::admission`], on the client's row read for this open,
 /// deleted or not (`find_any_in_tenant`, as the 60 s check reads it: a
-/// tombstone is an answer), with the generation the socket was admitted at.
+/// tombstone is an answer), with the generation the socket was admitted at,
+/// and on its owner's membership, read for this open (FR-163).
 /// One rule answers every path that asks whether a tunnel client may act, as
 /// step 3b of [`handle_tunnel_open`] does for an agent origin.
 /// - the rule refuses: `origin_revoked` and the rule's reason. The clients'
 ///   classifier, `tunnel_core::refusal::refused_for_good`, reads that code as
 ///   it reads `rc:tunnel.revoked`, a refusal that cannot heal, comparing the
 ///   code with `==`, never an error's text.
-/// - the row cannot be read: `origin_lookup_failed`, which the classifier does not
-///   name, so the open is retried: a database wobble never ends a healthy client's route.
+/// - the row or the membership cannot be read: `origin_lookup_failed`, which the classifier does
+///   not name, so the open is retried: a database wobble never ends a healthy client's route.
 async fn open_refusal(
     state: &NetworkState,
     tenant_id: ObjectId,
     tunnel_client_id: ObjectId,
     admitted_gen: u32,
 ) -> Option<(&'static str, String)> {
-    match state
+    let admission = match state
         .tunnel_clients
         .find_any_in_tenant(tenant_id, tunnel_client_id)
         .await
     {
         Ok(client) => {
-            let refusal = tunnel_admission::refusal(
+            tunnel_admission::admission(
+                &state.tenants,
                 &client,
                 admitted_gen,
                 state.fleet.settings.rc.token_generation_check,
-            )?;
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
+    match admission {
+        Ok(refusal) => {
+            let refusal = refusal?;
             info!(%tunnel_client_id, reason = refusal.reason(), "tunnel open refused by the admission rule");
             Some(("origin_revoked", refusal.reason().to_string()))
         }
         Err(e) => {
-            warn!(%tunnel_client_id, %e, "tunnel open refused: the tunnel client's row could not be read");
+            warn!(%tunnel_client_id, %e, "tunnel open refused: the tunnel client's row or its owner's membership could not be read");
             Some((
                 "origin_lookup_failed",
                 "originating tunnel client could not be read; retry the open".to_string(),
@@ -2673,24 +2725,30 @@ fn spawn_revocation_check(
         loop {
             tick.tick().await;
             // ANY, deliberately (#1829): this read's job IS the tombstone.
-            // The upgrade's rule, `tunnel_admission::refusal`, decides
+            // The upgrade's rule, `tunnel_admission::admission`, decides
             // between the heartbeat arm and the typed `rc:tunnel.revoked`
-            // kick below, while the `Err` arm means "row unreadable" and
-            // keeps the socket OPEN (a Mongo blip must not revoke a healthy
-            // fleet). A LIVE lookup would fold a removal into that `Err` arm
+            // kick below, while the `Err` arm means "row unreadable" (or the
+            // owner's membership, FR-163) and keeps the socket OPEN (a Mongo
+            // blip must not revoke a healthy fleet): the next check reads
+            // again. A LIVE lookup would fold a removal into that `Err` arm
             // — and a deleted client would never be kicked, for as long as
             // its session lived.
-            let admission = state
+            let admission = match state
                 .tunnel_clients
                 .find_any_in_tenant(tenant_id, tunnel_client_id)
                 .await
-                .map(|c| {
-                    tunnel_admission::refusal(
+            {
+                Ok(c) => {
+                    tunnel_admission::admission(
+                        &state.tenants,
                         &c,
                         admitted_gen,
                         state.fleet.settings.rc.token_generation_check,
                     )
-                });
+                    .await
+                }
+                Err(e) => Err(e),
+            };
             match admission {
                 Ok(None) => {
                     let _ = state.tunnel_clients.touch_heartbeat(tunnel_client_id).await;
@@ -3330,7 +3388,7 @@ pub fn ws_upgrade_tunnel_client(
         // Connect-time revocation check. The periodic re-check (every 60 s)
         // is `spawn_revocation_check`, which `handle_tunnel_client_socket`
         // starts, and each `rc:tunnel.open` is asked by `open_refusal`. All
-        // three apply one rule, `tunnel_admission::refusal`, as the client's
+        // three apply one rule, `tunnel_admission::admission`, as the client's
         // HTTP routes do (`routes::tunnel::accepted_tunnel_client`).
         //
         // ANY, deliberately (#1829): the tombstone is what this read is FOR.
@@ -3361,21 +3419,34 @@ pub fn ws_upgrade_tunnel_client(
                 return;
             }
         };
-        let refusal = tunnel_admission::refusal(
+        // FR-163 — a membership read that fails is answered as a row read
+        // that fails: the socket is dropped with no frame, and the client
+        // dials again.
+        let refusal = match tunnel_admission::admission(
+            &state.tenants,
             &client,
             token_gen,
             state.fleet.settings.rc.token_generation_check,
-        );
+        )
+        .await
+        {
+            Ok(refusal) => refusal,
+            Err(e) => {
+                warn!(%tunnel_client_id, %e, "tunnel-client owner's membership could not be read on WS connect");
+                return;
+            }
+        };
         // Every refusal but the generation's is told its own reason, with the
         // deleted row's close, so a refusal added to the rule is never admitted.
-        if let Some(row_refusal) = refusal.filter(|r| !matches!(r, Refusal::Generation(_))) {
+        let generation = |r: &NotAdmitted| matches!(r, NotAdmitted::Row(Refusal::Generation(_)));
+        if let Some(row_refusal) = refusal.filter(|r| !generation(r)) {
             // rc.53: mirror of the agent refusal path. Tunnel-clients
             // have their own taxonomy (`ServerMsg::TunnelRevoked`) and
             // the periodic re-check in `handle_tunnel_client_socket`
             // already emits it on mid-session revocation — extend the
             // same notification to the connect-time refusal so the CLI
             // logs "tunnel revoked" instead of opaque socket close.
-            info!(%tunnel_client_id, reason = row_refusal.reason(), "tunnel-client is quarantined or deleted; refusing WS with rc:tunnel.revoked");
+            info!(%tunnel_client_id, reason = row_refusal.reason(), "tunnel-client refused by the admission rule; refusing WS with rc:tunnel.revoked");
             let revoked = roomler_ai_remote_control::signaling::ServerMsg::TunnelRevoked {
                 reason: row_refusal.reason().into(),
             };
@@ -3385,7 +3456,7 @@ pub fn ws_upgrade_tunnel_client(
         // FR-103 — a token minted before this client was removed and
         // re-enrolled. To the CLI that is a revoked credential: it stops and
         // says to re-enroll, which is exactly the remedy.
-        if let Some(Refusal::Generation(reason)) = refusal {
+        if let Some(NotAdmitted::Row(Refusal::Generation(reason))) = refusal {
             info!(%tunnel_client_id, reason, row_gen = client.token_gen, "tunnel-client token predates its removal; refusing WS with rc:tunnel.revoked");
             let revoked = roomler_ai_remote_control::signaling::ServerMsg::TunnelRevoked {
                 reason: reason.into(),
@@ -4857,6 +4928,31 @@ mod tests {
         )
     }
 
+    /// FR-163 — the owner's membership is read for a forward only when a
+    /// live policy names the owner in a `UserId` subject: a deleted policy,
+    /// another person's subject or a role's never asks for it.
+    #[test]
+    fn only_a_live_policy_naming_the_owner_asks_for_the_owners_membership() {
+        let owner = ObjectId::new();
+        let naming = policy(vec![PolicySubject::UserId { user_id: owner }], 9000);
+        assert!(names_person(std::slice::from_ref(&naming), owner));
+        let other = policy(
+            vec![PolicySubject::UserId {
+                user_id: ObjectId::new(),
+            }],
+            9000,
+        );
+        assert!(!names_person(
+            &[other, policy(vec![role(ObjectId::new())], 9000)],
+            owner
+        ));
+        let deleted = TunnelPolicy {
+            deleted_at: Some(bson::DateTime::now()),
+            ..naming
+        };
+        assert!(!names_person(&[deleted], owner));
+    }
+
     /// Run `f` with every WARN+ event captured; return its value and the text.
     fn capture_warns<T>(f: impl FnOnce() -> T) -> (T, String) {
         capture(tracing::Level::WARN, f)
@@ -4922,7 +5018,7 @@ mod tests {
         let (held, calls) = resolve(&policies, Ok(vec![other, ops]));
         assert_eq!((held.clone(), calls), (vec![other, ops], 1));
         let holder = ResolvedSubject {
-            user_id: ObjectId::new(),
+            user_id: Some(ObjectId::new()),
             role_ids: held,
             principal: Principal::TunnelClient(ObjectId::new()),
         };
@@ -4973,7 +5069,7 @@ mod tests {
         );
 
         let subject = ResolvedSubject {
-            user_id: person,
+            user_id: Some(person),
             role_ids: roles,
             principal: Principal::Agent(origin),
         };

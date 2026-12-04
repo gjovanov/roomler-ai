@@ -63,13 +63,44 @@ pub fn unverified_times(token: &str) -> Option<(i64, Option<i64>)> {
         exp: Option<i64>,
         iat: Option<i64>,
     }
+    let times: Times = unverified_claims(token)?;
+    Some((times.exp?, times.iat))
+}
+
+/// FR-159 — a token's `sub`, read WITHOUT verifying it, as
+/// [`unverified_times`] reads `exp`. A tunnel client's token names its row
+/// there. For naming the row an enrollment leaves behind, never for trusting
+/// anything. `None` when the token is not a JWT or names no subject.
+pub fn unverified_subject(token: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Subject {
+        sub: Option<String>,
+    }
+    let subject: Subject = unverified_claims(token)?;
+    subject.sub.filter(|sub| !sub.is_empty())
+}
+
+/// A JWT's claims, decoded WITHOUT verifying the signature.
+fn unverified_claims<T: serde::de::DeserializeOwned>(token: &str) -> Option<T> {
     let mut parts = token.split('.');
     let (_header, payload, _signature) = (parts.next()?, parts.next()?, parts.next()?);
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload.trim_end_matches('='))
         .ok()?;
-    let times: Times = serde_json::from_slice(&bytes).ok()?;
-    Some((times.exp?, times.iat))
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// A token's shape around `claims`, with no valid signature, for this crate's
+/// tests. Built at run time, because the secret scanner reads a literal of
+/// this shape as a live credential.
+#[cfg(test)]
+pub(crate) fn shaped_token(claims: serde_json::Value) -> String {
+    let enc = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    format!(
+        "{}.{}.sig",
+        enc(br#"{"alg":"HS256"}"#),
+        enc(claims.to_string().as_bytes())
+    )
 }
 
 /// What [`renew_if_due`] did. The caller carries on whichever it was: a
@@ -235,5 +266,18 @@ mod tests {
             None
         );
         assert_eq!(unverified_times("not-a-jwt"), None);
+    }
+
+    /// FR-159 — the row a token names, read as its times are.
+    #[test]
+    fn a_subject_is_read_without_verifying() {
+        let row = "6650a1b2c3d4e5f6a7b8c9d0";
+        let t = shaped_token(serde_json::json!({ "sub": row, "exp": 42 }));
+        assert_eq!(unverified_subject(&t).as_deref(), Some(row));
+        let none = shaped_token(serde_json::json!({ "exp": 42 }));
+        assert_eq!(unverified_subject(&none), None);
+        let empty = shaped_token(serde_json::json!({ "sub": "" }));
+        assert_eq!(unverified_subject(&empty), None);
+        assert_eq!(unverified_subject("not-a-jwt"), None);
     }
 }

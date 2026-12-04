@@ -323,7 +323,7 @@ const KNOWN: &[KnownRow] = &[
     ),
     (
         "agents/roomler-cli/src/config.rs",
-        "default_config_path",
+        "tunnel_dirs",
         Build::Macos,
         &["ProjectDirs::from"],
         Row::Tracked(

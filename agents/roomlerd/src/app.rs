@@ -6050,10 +6050,10 @@ async fn run_cmd(
         }
     });
 
-    // Background auto-updater — checks GitHub Releases on startup and
-    // every `update_check_interval_h` hours (default 24, configurable
-    // via the AgentConfig field or `ROOMLERD_UPDATE_INTERVAL_H`
-    // env var). Writes to `shutdown_tx` when a newer version is
+    // Background auto-updater — the release check (the roomler.ai proxy first,
+    // GitHub as the fallback) on startup and every `update_check_interval_h` hours
+    // (default 4, `updater::CHECK_INTERVAL`; configurable via the AgentConfig field or
+    // `ROOMLERD_UPDATE_INTERVAL_H` env var). Writes to `shutdown_tx` when a newer version is
     // downloaded and the installer is spawned, so the signalling task
     // tears down cleanly before the running binary gets overwritten.
     // Disable entirely with `ROOMLERD_AUTO_UPDATE=0` for air-

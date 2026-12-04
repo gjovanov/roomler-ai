@@ -90,7 +90,7 @@ token at enrollment either way.
   clock, so a wall-clock step does not move it. It is used for 5
   minutes by either clock; after that the check asks the server again
   (`agents/roomler-setup/src/server_clock.rs:112`).
-- **The verdict** (`agents/roomler-setup/src/commands.rs:614`, `judge_expiry`):
+- **The verdict** (`agents/roomler-setup/src/commands.rs:608`, `judge_expiry`):
 
 | The server's clock | Expired by the server's clock | Expired by this computer's clock only | Neither |
 |---|---|---|---|
@@ -127,7 +127,7 @@ it takes (`Steps::started`, `agents/roomler-setup/src/steps.rs:377`): on Windows
 preflight, resolve, download, verify, package, enroll
 (`agents/roomler-setup/src/orchestrator_agent.rs:216`); for the tunnel client
 preflight, resolve, download, verify, extract, integrate, enroll
-(`agents/roomler-setup/src/orchestrator_tunnel.rs:81`); on Linux and macOS
+(`agents/roomler-setup/src/orchestrator_tunnel.rs:82`); on Linux and macOS
 preflight, package, the person's steps
 (`agents/roomler-setup/src/orchestrator_unix.rs:115`). The begin and end marks
 the opt-in diagnostics already record move the rows (`Steps::begin`,
@@ -163,12 +163,12 @@ panels of their own. The daemon's and the companion's downloads are separate
 rows. No row names an MSI flavour: `AssetResolving` is drawn nowhere, and the
 preflight says what is installed here already and what the install does to it,
 in a person's words (`label_existing`, `orchestrator_agent.rs:1799`,
-`orchestrator_unix.rs:1577`; `orchestrator_tunnel.rs:412`), for example
+`orchestrator_unix.rs:1577`; `orchestrator_tunnel.rs:451`), for example
 "Roomler is installed for the whole computer (version 0.4.207): this install
 replaces it". A switch to the other kind is the switch's warning row to say.
 Done lists every warning the run raised, each once (`Steps::warnings`,
 `steps.rs:479`, into `DoneReport.warnings`,
-`agents/roomler-setup/src/commands.rs:751`; `renderDone`, `app.js:1934`): the
+`agents/roomler-setup/src/commands.rs:745`; `renderDone`, `app.js:1934`): the
 anchor's note there carries only its manual command.
 
 **The failure.** An error site hands over the error itself (`.or_fail(code)`
@@ -4240,18 +4240,18 @@ sequenceDiagram
 ```
 
 The deadline the frame carries (`push_deadline`,
-`crates/modules/fleet/src/agent.rs:2408`):
+`crates/modules/fleet/src/agent.rs:2424`):
 
 | The body's `deadline_secs` | `rc.update_wait` | The frame's `deadline_secs` |
 |---|---|---|
-| absent: a script, a release's push, a page older than P2a | on | 900, 15 min (`PUSH_DEADLINE_DEFAULT_SECS`, `:2397`) |
+| absent: a script, a release's push, a page older than P2a | on | 900, 15 min (`PUSH_DEADLINE_DEFAULT_SECS`, `:2413`) |
 | `0` | on | 0: install at once, over live work; a daemon from P2b still waits out a network move or an install in flight (W4) |
 | 1 to 25200 | on | as asked |
-| over 25200 | on | 25200, 7 h (`PUSH_DEADLINE_MAX_SECS`, `:2402`): the periodic budget, seven defers of an hour. Whichever budget ends first installs, so a longer deadline buys nothing |
+| over 25200 | on | 25200, 7 h (`PUSH_DEADLINE_MAX_SECS`, `:2418`): the periodic budget, seven defers of an hour. Whichever budget ends first installs, so a longer deadline buys nothing |
 | anything | off | 0: every push at once, as before P2a |
 
 Each target's result (`TriggerUpdateResult`,
-`crates/modules/fleet/src/agent.rs:2329`; `Push::to`, `:2448`), and the line
+`crates/modules/fleet/src/agent.rs:2345`; `Push::to`, `:2464`), and the line
 the page shows for it (`pushLine`, `ui/src/utils/updateWait.ts:125`):
 
 | `delivered` | `waits` | `push_id`, `deadline_secs` | The page's line |
@@ -4278,8 +4278,8 @@ The device's word for the push (`UpdateWaitWord`,
 
 | What | Where |
 |---|---|
-| the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2475`; `trigger_agents_update`, `:2569` |
-| one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2419` |
+| the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2491`; `trigger_agents_update`, `:2585` |
+| one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2435` |
 | the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2836` |
 | the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1291`, matched by equality (`has_rpc`, `:1474`) |
 | the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1242` |
@@ -4852,6 +4852,11 @@ precisely so corporate networks can allow-list `roomler.ai` instead of
   no installer touches `HKLM\SOFTWARE\Roomler`, so an upgrade keeps it too.
   `roomlerd anchor remove` (elevated) before the uninstall takes the anchor out
   ([`fleet-rpc.md`](fleet-rpc.md#where-the-anchor-lives-3737)).
+  `install.ps1 -Uninstall` also removes the tunnel client's folder under
+  `%LOCALAPPDATA%\roomler`, except its `config` folder, which holds the
+  client's enrollment: its config and its own id (FR-159). A reinstall is then
+  the same client; deleting that folder removes the enrollment from the machine
+  ([tunnel-install.md](tunnel-install.md#the-clients-own-id-fr-159)).
 - **Linux and macOS** (FR-97 P6d): one command, whatever put Roomler there —
   this script, the `.deb`, the companion's `.rpm`, the tarball, the `.pkg`, the
   tunnel CLI. Every step acts only on what is present, so it also works on a
@@ -4958,7 +4963,7 @@ follows the same rule: its note is in
 | `roomlerd`, every verb | stdout | `crates/agent-core/src/logging.rs:224`, given to the console layer in both branches of `init` (`console_layer`, `:1331`) | `roomler_node_core::logging::colour` (`crates/agent-core/src/logging.rs:1310`) |
 | the companion | stderr | `agents/roomler-desktop/src/desktop_log.rs:143` | the same function |
 | the Setup wizard | stderr | `agents/roomler-setup/src/main.rs:77` | the same function, as `roomlerd::logging::colour` |
-| the CLI: `roomler`, and `roomlerd cli` behind the `roomler` shim | stdout | `agents/roomler-cli/src/cli.rs:1109` | a copy (`agents/roomler-cli/src/cli.rs:1510`) |
+| the CLI: `roomler`, and `roomlerd cli` behind the `roomler` shim | stdout | `agents/roomler-cli/src/cli.rs:1109` | a copy (`agents/roomler-cli/src/cli.rs:1579`) |
 | the DERP relay | stdout | `crates/derp-relay/src/main.rs:925` | a copy (`crates/derp-relay/src/main.rs:1650`) |
 | the server | stdout | `crates/api/src/main.rs:27` | `crates/api/src/logging.rs:58` |
 
@@ -5027,6 +5032,6 @@ start-up uses, into a buffer, under a scoped subscriber, and finds no ESC with c
 and the codes with colour on: the daemon's compact layer on stdout and through the
 log-file branch's filtered writer, #3230 (`crates/agent-core/src/logging.rs:2706`,
 `:2711`, `:2717`), the companion (`agents/roomler-desktop/src/desktop_log.rs:333`), the
-CLI (`agents/roomler-cli/src/cli.rs:2207`) and the relay
+CLI (`agents/roomler-cli/src/cli.rs:2340`) and the relay
 (`crates/derp-relay/src/main.rs:2732`). The wizard's binary has no tests (`test = false`,
 the UAC naming rule), so its chain is read, not run.

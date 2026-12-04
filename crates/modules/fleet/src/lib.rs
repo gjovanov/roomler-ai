@@ -333,6 +333,7 @@ impl Module for FleetState {
                 notifications: core.notifications.clone(),
                 ws_storage: core.ws_storage.clone(),
                 redis_pubsub: core.redis_pubsub.clone(),
+                tenants: core.tenants.clone(),
             },
         );
 

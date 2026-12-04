@@ -572,11 +572,13 @@ pub async fn list_tenant_agents(
 
 /// FR-103 — the tunnel-client twin of fleet's `accepted_agent`: the row the
 /// claims name, refused with 401 and the rule's reason when the tunnel-client
-/// admission rule ([`tunnel_admission::refusal`]), asked with the token's
-/// generation, refuses it. It is the rule the tunnel-client socket applies at its
-/// upgrade, at every 60 s check and at each `rc:tunnel.open`. A lookup FAILURE
-/// is a 500, never a 401: a database wobble must not tell a healthy client its
-/// credential is dead. `NotFound` is the authoritative "no such client".
+/// admission rule ([`tunnel_admission::admission`]: the row and its owner's
+/// membership, FR-163), asked with the token's generation, refuses it. It is
+/// the rule the tunnel-client socket applies at its upgrade, at every 60 s
+/// check and at each `rc:tunnel.open`. A lookup FAILURE, of the row or of the
+/// membership, is a 500, never a 401: a database wobble must not tell a
+/// healthy client its credential is dead. `NotFound` is the authoritative "no
+/// such client".
 async fn accepted_tunnel_client(
     state: &NetworkState,
     sub: &str,
@@ -597,14 +599,20 @@ async fn accepted_tunnel_client(
             }
             other => ApiError::Internal(format!("tunnel-client lookup: {other}")),
         })?;
-    if let Some(refusal) = tunnel_admission::refusal(
+    match tunnel_admission::admission(
+        &state.tenants,
         &client,
         generation,
         state.fleet.settings.rc.token_generation_check,
-    ) {
-        return Err(ApiError::Unauthorized(refusal.reason().to_string()));
+    )
+    .await
+    {
+        Ok(None) => Ok(client),
+        Ok(Some(refusal)) => Err(ApiError::Unauthorized(refusal.reason().to_string())),
+        Err(e) => Err(ApiError::Internal(format!(
+            "tunnel-client owner's membership: {e}"
+        ))),
     }
-    Ok(client)
 }
 
 /// FR-103 — what `POST /api/tunnel-client/renew` answers.

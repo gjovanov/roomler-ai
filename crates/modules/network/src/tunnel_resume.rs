@@ -1991,14 +1991,21 @@ async fn admitted(state: &NetworkState, row: &TunnelSessionRecord, owner: Object
             return false;
         }
     };
-    let subject = crate::tunnel::forward_subject(
+    let subject = match crate::tunnel::forward_subject(
         state,
         &policies,
         row.tenant_id,
         owner,
         Principal::Agent(row.client.id),
     )
-    .await;
+    .await
+    {
+        Ok(subject) => subject,
+        Err(e) => {
+            warn!(session = %row.id, %e, "tunnel claim: the owner's membership could not be read; refused");
+            return false;
+        }
+    };
     tunnel_core::policy::admits_any(&policies, &subject, row.exit.agent_id)
 }
 

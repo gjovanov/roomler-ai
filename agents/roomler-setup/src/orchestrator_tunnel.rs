@@ -16,7 +16,8 @@
 //! Owns the 6-step pipeline:
 //!
 //!   1. Preflight: detect existing tunnel-client install (probe the
-//!      config.toml at the platform-default path).
+//!      config.toml at the platform-default path, and on Windows at the
+//!      old place FR-159 D6 moves it from; the probe moves nothing).
 //!   2. Resolve archive metadata via `/api/tunnel/installer/<platform>/health`.
 //!   3. Stream archive bytes to `%TEMP%` with progress emits.
 //!   4. Verify SHA256.
@@ -311,6 +312,25 @@ async fn run_install_inner(
     // FR-101 P1b — the token travels over TLS, as `roomler enroll` sends it:
     // a remote `http://` is posted to, and saved, as `https://`.
     let server = roomler_cli::config::enrollment_server_url(&server);
+    // FR-159 D6 — where the config is written, once a Windows config left in
+    // the old place has moved, and the config's own place, beside which the
+    // id is kept: on Windows the local app-data folder.
+    let settled = roomler_cli::config::settled_config()
+        .context("resolve the tunnel config's path")
+        .or_fail(ErrorCode::ConfigWrite)?;
+    if let Some(message) = settled.warning.clone() {
+        emit(on_event, ProgressEvent::PreflightWarning { message });
+    }
+    let id_home = roomler_cli::config::default_config_path()
+        .context("resolve the tunnel config's path")
+        .or_fail(ErrorCode::ConfigWrite)?;
+    let before = roomler_cli::config::read_file(&settled.path);
+    // FR-159 — the request's two ids, from the function `roomler enroll`
+    // takes them from.
+    let ids = roomler_cli::identity::enroll_ids(&id_home, &device_name);
+    for message in ids.notes.iter().cloned() {
+        emit(on_event, ProgressEvent::PreflightWarning { message });
+    }
     // The wizard's own crate version is the closest stand-in for the
     // CLI's wire-reported "client_version" — by build-time both
     // crates share workspace.version so the value is consistent.
@@ -318,12 +338,31 @@ async fn run_install_inner(
         &server,
         &token,
         &device_name,
+        &ids.machine_id,
+        ids.instance_id.as_deref(),
         env!("CARGO_PKG_VERSION"),
         crate::proxy::USER_AGENT,
     )
     .await
     .map_err(|e| steps.fail(enroll_error_code(&e), e))?;
-    let config_path = write_config(&result, None)
+    let sent_id = ids.instance_id.is_some();
+    tracing::info!(
+        instance_id_sent = sent_id,
+        keyed_by = result.keyed_by.as_deref().unwrap_or("-"),
+        "tunnel client enrolled"
+    );
+    if let Some(line) = roomler_cli::identity::keyed_note(sent_id, result.keyed_by.as_deref()) {
+        tracing::info!("{line}");
+    }
+    if let Some(message) = roomler_cli::identity::left_behind(
+        ids.made_new,
+        result.keyed_by.as_deref(),
+        before.as_ref(),
+        &result.tunnel_client_id,
+    ) {
+        emit(on_event, ProgressEvent::PreflightWarning { message });
+    }
+    let config_path = write_config(&result, &settled.path)
         .context("write config")
         .or_fail(ErrorCode::ConfigWrite)?;
     emit(
@@ -367,23 +406,22 @@ async fn run_install_inner(
     })
 }
 
-/// Persist the enroll result to the tunnel CLI's config path. Returns
-/// the path written so the orchestrator can surface it in the Done
-/// step. Thin `roomler_cli`-coupled half of enrollment (the HTTP
+/// Persist the enroll result to the tunnel CLI's config at `path`.
+/// Returns the path written so the orchestrator can surface it in the
+/// Done step. Thin `roomler_cli`-coupled half of enrollment (the HTTP
 /// half lives in `wizard_shared::tunnel_enroll` — the shared core
 /// stays free of the tunnel dep).
 ///
-/// `override_path` lets unit tests redirect the write to a tempdir
-/// without touching the operator's real %APPDATA% layout.
-fn write_config(result: &EnrollResult, override_path: Option<&Path>) -> anyhow::Result<PathBuf> {
+/// The orchestrator passes `roomler_cli::config::settled_config`'s path;
+/// unit tests pass a tempdir's, leaving the operator's real folders alone.
+fn write_config(result: &EnrollResult, path: &Path) -> anyhow::Result<PathBuf> {
     let cfg = roomler_cli::config::TunnelConfig {
         server_url: result.server_url.clone(),
         tunnel_client_token: result.tunnel_client_token.clone(),
         machine_name: result.machine_name.clone(),
         allow_plaintext_server: false,
     };
-    let path =
-        roomler_cli::config::save(&cfg, override_path).context("writing tunnel config.toml")?;
+    let path = roomler_cli::config::save(&cfg, Some(path)).context("writing tunnel config.toml")?;
     Ok(path)
 }
 
@@ -408,29 +446,25 @@ fn check_cancel() -> Result<(), Failure> {
 }
 
 /// The preflight row's words: whether the tunnel client is enrolled here
-/// already (its config is there), and that this install replaces it.
+/// already (its config is there), and that this install replaces it. A
+/// probe: it looks in both of FR-159 D6's places and moves nothing.
 fn detect_existing_install_label() -> String {
-    let not_yet = || "The tunnel client is not installed here yet".to_string();
-    let Ok(path) = roomler_cli::config::default_config_path() else {
-        return not_yet();
+    let Some(path) = roomler_cli::config::found_config_path() else {
+        return "The tunnel client is not installed here yet".to_string();
     };
-    if path.exists() {
-        match std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| toml::from_str::<roomler_cli::config::TunnelConfig>(&s).ok())
-        {
-            Some(cfg) => format!(
-                "The tunnel client is installed here, enrolled as “{}”: this install replaces it",
-                cfg.machine_name
-            ),
-            None => format!(
-                "A tunnel client's config is here but cannot be read ({}): this install \
-                 replaces it",
-                path.display()
-            ),
-        }
-    } else {
-        not_yet()
+    match std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| toml::from_str::<roomler_cli::config::TunnelConfig>(&s).ok())
+    {
+        Some(cfg) => format!(
+            "The tunnel client is installed here, enrolled as “{}”: this install replaces it",
+            cfg.machine_name
+        ),
+        None => format!(
+            "A tunnel client's config is here but cannot be read ({}): this install \
+             replaces it",
+            path.display()
+        ),
     }
 }
 
@@ -529,8 +563,9 @@ mod tests {
             tunnel_client_token: "tok".to_string(),
             server_url: "https://roomler.ai".to_string(),
             machine_name: "lap".to_string(),
+            keyed_by: None,
         };
-        let written = write_config(&r, Some(&path)).unwrap();
+        let written = write_config(&r, &path).unwrap();
         assert_eq!(written, path);
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(contents.contains("server_url"));
@@ -561,8 +596,8 @@ mod tests {
 
     #[test]
     fn detect_existing_install_label_returns_clean_or_installed() {
-        // Test box may have a real %APPDATA%\roomler\roomler-tunnel\
-        // config.toml from a prior run; we can't unconditionally
+        // Test box may have a real tunnel config, in either of FR-159 D6's
+        // places, from a prior run; we can't unconditionally
         // assert "not installed" here. The contract is just "returns a
         // person's words" — and the value falls into the small set of
         // expected prefixes.
