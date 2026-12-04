@@ -3261,7 +3261,7 @@ flowchart TD
   N -- "not in 100 ms" --> NS["no_snapshot"]
   N -- "the association gone" --> G
   N -- yes --> P["the pacer on"]
-  P --> S["a step: rc-probe's buffered amount, then control's,<br/>then the hand-off, the gauges and the clock"]
+  P --> S["a step: rc-probe's buffered amount, the ask for<br/>control's channel while none is held, then control's<br/>amount, then the hand-off, the gauges and the clock"]
   S -- "rc-probe's read past<br/>what is left of 2.5 s" --> ST
   S -- "a stop: delay, plateau, loss, budget,<br/>deadline, stall, ready (the hand-off,<br/>or control stuck: yield)" --> PB["the pair read again, within 100 ms:<br/>a new pair is path_changed"]
   PB --> X
@@ -3872,7 +3872,7 @@ the leader pump", below); under `off`, the default, nothing a session sends or r
 The machine is unchanged: the task reads more at each step and hands the machine what it read.
 
 **A step's reads, in order** (`train`, `agents/roomlerd/src/media_probe.rs:1301`): `rc-probe`'s
-buffered amount (`:1408`), then control's (`:1426`), then, with no await between them, the
+buffered amount (`:1408`), then, while it holds no channel of control's, an ask for one that never waits (`:1418`, 4b-10), then control's buffered amount (`:1426`), then, with no await between them, the
 hand-off (`:1441`), the SACK count (`:1444`, 4b-5b), the gauges and the clock (`:1445-1446`). The
 adapter and the tally take them (`:1448-1449`), and the machine steps on what the adapter gives
 it, with `ready` set by the hand-off or by a stuck control message (`:1452`). The count is read at

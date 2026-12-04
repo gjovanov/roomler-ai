@@ -459,7 +459,7 @@ What the lines cannot tell:
   `span_ms` and its own time, and no time of the span's. The timeline places the span back from
   the line's time (Train, above), on the premise that the line is written once the task's `run`
   has returned; a line written later puts the span earlier than placed. Since 4b-10 the line's
-  `first_write_ago_ms` places the span to the millisecond, on the agent's own clock. A delivery
+  `first_write_ago_ms` places the span to the millisecond, on the agent's own clock. The age is monotonic and the line's time is the wall clock's, so a wall-clock step between the first write and the line moves the span by that step (FR-148 D93). A delivery
   line whose `train_held` counts a verdict outside every span placed says so on its `budget` row,
   and the session's summary counts it.
 - **The model's push-back, rule and fall, on an agent before FR-148 D46 B2, D48 (#4191) and D50
