@@ -462,6 +462,40 @@ async fn a_pod_that_drops_the_message_ends_the_call_at_its_recheck() {
     device.stop().await;
 }
 
+/// A removal through another pod ends the call where it is held. The device
+/// is on pod 1 and the member calls it there; the member is removed through
+/// pod 2, whose message reaches pod 1, and pod 1's pass ends the call within
+/// FR-163's bound, well inside its own re-check's period.
+#[tokio::test]
+async fn a_removal_through_another_pod_ends_the_call_where_it_is_held() {
+    let _turn = TURN.lock().await;
+    let (app1, app2) = TestApp::spawn_pair(|s| s.rc.access_recheck_secs = 600).await;
+    if !wait_bus(&app1, &app2).await {
+        eprintln!("skipping: no Redis available");
+        return;
+    }
+    let seeded = app1.seed_tenant("fr163p2bus").await;
+    member_runs_commands(&app2, &seeded).await;
+    let device = Device::enrol(&app1, &seeded, "fr163p2-bus").await;
+    seen_from(&app2, ObjectId::parse_str(device.id()).unwrap()).await;
+    let call = call_in_flight(&app1, &seeded, &device).await;
+
+    let changed = Instant::now();
+    remove(&app2, &seeded, &seeded.member).await;
+    call.ended(
+        &app1,
+        &seeded,
+        changed,
+        "no_permission",
+        "a removal through another pod",
+    )
+    .await;
+    let (asked, rechecked) = exec_passes(&app1);
+    assert!(asked >= 1, "pod 1 ran the pass pod 2 asked for");
+    assert_eq!(rechecked, 0, "and no re-check of its own");
+    device.stop().await;
+}
+
 /// With `rc.device_access_ends` off, an edit of a device's exec allow-list
 /// starts no pass of any module: the pod that holds the device is asked for
 /// none, neither fleet's nor remote's (`RemoteState::access_passes`). The
