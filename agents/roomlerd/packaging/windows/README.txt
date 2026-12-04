@@ -106,11 +106,11 @@ in the environment of `service install` registers the task as before.
 
 Auto-update
 -----------
-On every start and every 6 hours, roomlerd checks GitHub Releases
-for a newer version. If one is available, it downloads the MSI and
-spawns `msiexec` to install it, then exits so the installer can
-overwrite the binary. The Scheduled Task registered by
-`service install` relaunches the new version on the next login.
+On every start and every 4 hours, roomlerd checks roomler.ai's release
+feed (GitHub as the fallback) for a newer version. If one is available,
+it downloads the MSI and spawns `msiexec` to install it, then exits so
+the installer can overwrite the binary. The Scheduled Task registered
+by `service install` relaunches the new version on the next login.
 
 Disable for air-gapped deployments with:
 
