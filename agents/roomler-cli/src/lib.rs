@@ -21,6 +21,9 @@ pub mod config;
 /// `roomlerd` shares.
 pub mod credential;
 pub mod forward;
+/// FR-159 — a tunnel client's own id, and the two ids an enrollment sends:
+/// `roomler enroll` and the setup wizard's tunnel role both take them here.
+pub mod identity;
 /// Thin-client read verbs (`status`/`peers`/`flows`) over the daemon LocalAPI.
 pub mod localclient;
 pub mod mesh;

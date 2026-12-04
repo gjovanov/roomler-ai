@@ -9,8 +9,8 @@
 //! reads the rate from SCTP's acknowledgements. This module is the reading's
 //! core and nothing more: [`Train::step`] takes a reading of the
 //! association's acknowledgement clock and gauges and the time, and answers
-//! "write n bytes" or "stopped, and this is the reading". No session runs it
-//! yet (FR-148 P0's step 4b wires it in, behind a switch); the cells below
+//! "write n bytes" or "stopped, and this is the reading". Under the switch
+//! `open` the leader pump runs it (FR-148 P0's step 4b-8); the cells below
 //! drive it over the real vendored SCTP through `media_delivery`'s shaped
 //! link. While a train runs, its writer keeps the association's pacer on
 //! ([`Pacing`]), steered after every step to what [`Train::pace`] answers,

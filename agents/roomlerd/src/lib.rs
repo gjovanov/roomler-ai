@@ -169,10 +169,10 @@ pub mod media_paths;
 /// step it took down from there.
 pub mod media_plan;
 /// FR-148 P0 step 4b — the open-time train's task beside a session, every way
-/// it ends, and its switch, read at each entry point. No session runs it yet.
+/// it ends, and its switch; under `open` the leader pump runs it (4b-8).
 pub mod media_probe;
 /// FR-148 P0 step 4a — the open-time train's reading, as a pure state
-/// machine over SCTP's acknowledgement clock and gauges. No session runs it.
+/// machine over SCTP's acknowledgement clock and gauges, which that task steps.
 pub mod media_train;
 /// FR-135 R0 — one data-channel pump's window of media numbers: the
 /// heartbeat's new fields and the session's summary.

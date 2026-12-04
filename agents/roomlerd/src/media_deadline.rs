@@ -418,7 +418,7 @@ pub fn class_of(
 /// The class of the pair selected now, and whether it is off the mesh (FR-148
 /// P4b-3b: where the viewer's report counts): `unknown` and not, while none
 /// is. On the pump's own path: a prflx remote's read waits for nothing (#3259).
-async fn class_now(pc: &RTCPeerConnection) -> (CarrierClass, bool) {
+pub(crate) async fn class_now(pc: &RTCPeerConnection) -> (CarrierClass, bool) {
     let Some((pair, relay, rides)) =
         crate::session_carrier::nominated_pair(pc, Duration::ZERO, Duration::ZERO).await
     else {

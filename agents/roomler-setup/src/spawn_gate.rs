@@ -45,6 +45,10 @@ const DAEMON_FILES: &[&str] = &[
     "agents/roomlerd/src/win_service/environment.rs",
     "agents/roomlerd/src/win_service/system_context_attempt.rs",
     "agents/roomler-cli/src/config.rs",
+    // FR-159: the tunnel role's two ids, today's hash and the client's own id.
+    "agents/roomler-cli/src/identity.rs",
+    "agents/roomler-cli/src/cli.rs",
+    "agents/roomler-cli/src/credential.rs",
     "crates/agent-core/src/appdirs.rs",
     "crates/agent-core/src/config.rs",
     "crates/agent-core/src/config_surface.rs",

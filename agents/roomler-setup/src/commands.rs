@@ -507,24 +507,18 @@ pub async fn cmd_relaunch_elevated(
     }
 }
 
-/// The legacy tunnel wizard's config.toml probe, verbatim: resolve
-/// the platform-default path, read + TOML-parse best-effort for the
+/// The legacy tunnel wizard's config.toml probe: find the config (FR-159
+/// D6: the platform-default path, else on Windows the old place it is
+/// moved from, moving nothing), read + TOML-parse best-effort for the
 /// machine_name.
 fn probe_tunnel_install() -> TunnelDetect {
-    let Ok(path) = roomler_cli::config::default_config_path() else {
+    let Some(path) = roomler_cli::config::found_config_path() else {
         return TunnelDetect {
             installed: false,
             machine_name: None,
             config_path: None,
         };
     };
-    if !path.exists() {
-        return TunnelDetect {
-            installed: false,
-            machine_name: None,
-            config_path: None,
-        };
-    }
     let machine_name = std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| toml::from_str::<roomler_cli::config::TunnelConfig>(&s).ok())
@@ -1186,6 +1180,21 @@ fn open_in_browser(app: &tauri::AppHandle, url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FR-159 D1 — a tunnel client's id is bound to the computer name of the
+    /// type this wizard pre-fills as a device's name, read by agent-core
+    /// through `GetComputerNameExW` as the `gethostname` crate reads it here.
+    /// Never printed: the name is this machine's, and a CI log is public.
+    #[cfg(windows)]
+    #[test]
+    fn the_id_binds_the_computer_name_this_wizard_prefills() {
+        let prefilled = gethostname::gethostname().into_string().ok();
+        let bound = roomler_node_core::machine::read_windows_facts()
+            .computer_name
+            .ok();
+        assert!(prefilled.is_some(), "the wizard reads no name here");
+        assert!(bound == prefilled, "the two reads name the computer apart");
+    }
 
     /// FR-141 P2 — the one-row form as a server with the switch off leaves
     /// it: every detect before P2 read this.
