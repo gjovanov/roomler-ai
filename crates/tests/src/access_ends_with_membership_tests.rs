@@ -74,7 +74,7 @@ async fn uncapped() -> TestApp {
 }
 
 /// The owner removes `user` from the org, through the route people use.
-async fn remove(app: &TestApp, seeded: &SeededTenant, user: &SeededUser) {
+pub(crate) async fn remove(app: &TestApp, seeded: &SeededTenant, user: &SeededUser) {
     let (status, body) = call(
         app,
         "DELETE",
@@ -132,7 +132,12 @@ async fn hand_device(app: &TestApp, seeded: &SeededTenant, agent_id: ObjectId, o
 }
 
 /// A role carrying `mask`, minted by the org's owner: its id.
-async fn role_with(app: &TestApp, seeded: &SeededTenant, name: &str, mask: u64) -> String {
+pub(crate) async fn role_with(
+    app: &TestApp,
+    seeded: &SeededTenant,
+    name: &str,
+    mask: u64,
+) -> String {
     let (status, role) = call(
         app,
         "POST",
@@ -146,7 +151,7 @@ async fn role_with(app: &TestApp, seeded: &SeededTenant, name: &str, mask: u64) 
 }
 
 /// The owner gives `user` the role (`held`), or takes it back.
-async fn hold_role(
+pub(crate) async fn hold_role(
     app: &TestApp,
     seeded: &SeededTenant,
     role: &str,
@@ -169,7 +174,7 @@ async fn hold_role(
 }
 
 /// The owner sets the role's permissions to `mask`.
-async fn set_mask(app: &TestApp, seeded: &SeededTenant, role: &str, mask: u64) {
+pub(crate) async fn set_mask(app: &TestApp, seeded: &SeededTenant, role: &str, mask: u64) {
     let (status, body) = call(
         app,
         "PUT",

@@ -215,6 +215,50 @@ describe('the exec audit on a phone (FR-116 P3d)', () => {
     expect(desk.find('td[data-label="Ran as"]').exists()).toBe(false)
   })
 
+  it('reads "access ended" before the gate on a call that was sent to the device, and the gate alone on a refusal (FR-163)', async () => {
+    const ended = {
+      ...execEntry(0, 'long-job'),
+      exit_code: null,
+      denied: 'no_permission',
+      ran_as: 'worker',
+      duration_ms: 120_000,
+    } as ExecAuditEntry
+    const refused = { ...execEntry(1, 'long-job'), exit_code: null, denied: 'no_permission' } as ExecAuditEntry
+    serve([], [ended, refused])
+    const desk = execAt(1300)
+    await flushPromises()
+    const results = desk.findAll('td[data-label="Result"]').map((td) => td.text())
+    expect(results).toEqual(['access ended (no permission)', 'no permission'])
+    serve([], [ended, refused])
+    const phone = execAt(360)
+    await flushPromises()
+    const summaries = phone.findAll('[data-testid="audit-row-toggle"]').map((b) => b.text())
+    expect(summaries[0]).toContain('access ended (no permission)')
+    expect(summaries[1]).not.toContain('access ended')
+  })
+
+  it('says an ended call was sent to run as its identity, never that it ran as it (FR-163)', async () => {
+    const ended = {
+      ...execEntry(0, 'long-job'),
+      exit_code: null,
+      denied: 'no_permission',
+      ran_as: 'system',
+      duration_ms: 120_000,
+    } as ExecAuditEntry
+    serve([], [ended])
+    const desk = execAt(1300)
+    await flushPromises()
+    const chips = desk.get('td[data-label="Result"]').findAll('.v-chip')
+    expect(chips.map((c) => c.text())).toEqual(['access ended (no permission)', 'SYSTEM'])
+    expect(chips[1].attributes('title')).toBe("Sent to run as SYSTEM through the device's service")
+    expect(desk.get('tbody tr').html()).not.toContain('Ran as')
+    serve([], [ended])
+    const phone = execAt(360)
+    await flushPromises()
+    expect(phone.get('td[data-label="Sent as"]').text()).toBe("Sent to run as SYSTEM through the device's service")
+    expect(phone.get('tbody tr').html()).not.toContain('Ran as')
+  })
+
   it('offers no toggle on a wider screen, where the whole command is in its title', async () => {
     serve([], [execEntry(0, long)])
     const w = execAt(1300)

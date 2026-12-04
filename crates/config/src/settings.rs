@@ -1260,9 +1260,10 @@ pub struct RcSettings {
     /// does not depend on it. Env: `ROOMLER__RC__ACCESS_ENDS`.
     #[serde(default = "default_true")]
     pub access_ends: bool,
-    /// FR-163 — how often each pod re-checks its live remote sessions against
-    /// the memberships and rights in the database, in seconds (D2). Default
-    /// **60**. Read only while `access_ends` is on.
+    /// FR-163 — how often each pod re-checks its live remote sessions, and
+    /// its Fleet RPC calls in flight, against the memberships and rights in
+    /// the database, in seconds (D2). Default **60**. Read while
+    /// `access_ends` or `device_access_ends` is on.
     /// Env: `ROOMLER__RC__ACCESS_RECHECK_SECS`.
     #[serde(default = "default_access_recheck_secs")]
     pub access_recheck_secs: u64,
@@ -1272,6 +1273,18 @@ pub struct RcSettings {
     /// a config file.
     #[serde(skip)]
     pub access_bus_drop: bool,
+    /// FR-163 P2 — end a Fleet RPC call in flight whose caller's membership
+    /// of the device's org, right to run commands there (`EXEC_DEVICE`), or
+    /// place on the device's exec allow-list does not admit them: at a
+    /// removal from the org; at a change of roles, of a role's permissions,
+    /// or of the device's exec allow-list; on the pod that holds the call;
+    /// and at that pod's re-check every `access_recheck_secs`. The caller is
+    /// answered `no_permission` or `caller_not_allowed`, and the device is
+    /// told to cancel the command. Default **true**. `false` is the kill
+    /// switch: none of these ends a call. Who a new call admits does not
+    /// depend on it. Env: `ROOMLER__RC__DEVICE_ACCESS_ENDS`.
+    #[serde(default = "default_true")]
+    pub device_access_ends: bool,
 }
 
 fn default_agent_token_ttl_secs() -> u64 {
@@ -1329,6 +1342,7 @@ impl Default for RcSettings {
             access_ends: true,
             access_recheck_secs: default_access_recheck_secs(),
             access_bus_drop: false,
+            device_access_ends: true,
         }
     }
 }
@@ -2024,6 +2038,7 @@ impl Settings {
             .set_default("rc.update_wait", true)?
             .set_default("rc.access_ends", true)?
             .set_default("rc.access_recheck_secs", 60)?
+            .set_default("rc.device_access_ends", true)?
             .set_default("s3.enabled", false)?
             .set_default("s3.endpoint", "http://localhost:9000")?
             .set_default("s3.access_key", "minioadmin")?
@@ -2799,5 +2814,34 @@ mod access_ends_tests {
         )
         .expect("the defaults and the file load");
         assert_eq!(read(&s.rc), (false, 7, false));
+    }
+
+    /// FR-163 P2 — the ends of Fleet RPC calls are on in the struct's default
+    /// and in the loader's, and a deployment's variable or file turns them
+    /// off without touching the switch of the session ends.
+    #[test]
+    fn the_device_ends_are_on_by_default_and_a_deployment_turns_them_off() {
+        assert!(RcSettings::default().device_access_ends);
+        let s = Settings::load_from(Config::builder()).expect("the defaults alone load");
+        assert!(s.rc.device_access_ends);
+
+        let vars = Map::from([(
+            "ROOMLER__RC__DEVICE_ACCESS_ENDS".to_string(),
+            "false".to_string(),
+        )]);
+        let s = Settings::load_from(
+            Config::builder().add_source(Settings::environment().source(Some(vars))),
+        )
+        .expect("the defaults and the variable load");
+        assert!(!s.rc.device_access_ends);
+        assert!(s.rc.access_ends, "the session ends keep their own switch");
+
+        let file = "[rc]\ndevice_access_ends = false\n";
+        let s = Settings::load_from(
+            Config::builder().add_source(File::from_str(file, FileFormat::Toml)),
+        )
+        .expect("the defaults and the file load");
+        assert!(!s.rc.device_access_ends);
+        assert!(s.rc.access_ends);
     }
 }
