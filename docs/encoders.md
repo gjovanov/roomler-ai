@@ -764,8 +764,28 @@ would write.
 |---|---|---|
 | `--source` | `duplicate` | `stand-in` proves on a texture of the child's own, shared as the duplication's is: the pipeline, never a verdict (a stand-in's file reads as none) |
 | `--fault <step>` | none | the child aborts as it starts that step: `0xC0000409` on Windows, a fault by `is_fault`'s list. The child's inputs travel as ONE variable, `ROOMLERD_CAPS_CROSS_INPUT` (JSON: the cells, the source, the fault), which the parent builds from the cells and these flags, and the child reads once. Every spawn removes the one it inherits, and the daemon's trigger builds it with no fault and no source, so a service whose environment carries one plants nothing |
-| `--cells` | `av1_nvenc,h264_nvenc,hevc_nvenc` | the NVENC cells to carry the frame to, or `none`. The child reads `zero_copy` as a session's does, so on a host with it unset each cell opens on CPU frames and is refused (`it opened on CPU frames (default_off)`), a cell a session never carries to (above); `ROOMLERD_ZERO_COPY=1` on the run proves the form |
+| `--cells` | `av1_nvenc,h264_nvenc,hevc_nvenc` | the NVENC cells to carry the frame to, or `none`. The child reads `zero_copy` from its environment alone here, not from the device's config (below), so without `ROOMLERD_ZERO_COPY=1` in the diagnostic's environment each cell opens on CPU frames and is refused (`it opened on CPU frames (default_off)`), a cell a session never carries to (above); with it, the run proves the form |
 | `--write <path>` | nothing written | where to write the verdict file; never the daemon's own directory, which only a session writes: the folder of its `gpu-cross.json`, or the service's data root, `roomler` below the machine's `ProgramData` as `appdirs` names it, never a variable |
+
+**`zero_copy` when the diagnostic runs by hand.** Set `ROOMLERD_ZERO_COPY=1` in the
+diagnostic's own environment to prove a `cross_adapter` form, even on a device whose config
+turns `zero_copy` on. The diagnostic loads no config (its dispatch,
+`agents/roomlerd/src/app.rs:2158-2168`), unlike `encoder-smoke`, `capture-smoke` and
+`input-smoke`, which publish the device's config-backed knobs first (`publish_config_for_smoke`,
+`agents/roomlerd/src/app.rs:7549`). A child gets the config's switches only from the fallbacks
+its parent registered (`config_fallbacks_for_child`, `crates/tunnel-core/src/env.rs:70-77`), so
+this child gets none and reads only the environment it inherits from the diagnostic. Without the
+variable, `zero_copy` reads as unset and no cell is listed (`zero_copy_admits`,
+`agents/roomlerd/src/capture/mod.rs:200-207`; `DEFAULT_CELLS` is empty, `:158`), so every
+`cross_adapter` form is refused as `default_off`, while `copy_readback` still proves.
+
+The service's own runs are not affected. Its SYSTEM worker starts as `run`
+(`agents/roomlerd/src/win_service/mod.rs:664-670`), which registers its config's fallbacks at
+start (`agents/roomlerd/src/app.rs:4331-4339`), and the session-start trigger spawns its child
+through the same `child_command`, which hands them on as `ROOMLERD_*` variables, an operator's
+variable still winning (`agents/roomlerd/src/encode/caps.rs:1498`). Read on neo16 on 0.4.244:
+without the variable the diagnostic refused all three `cross_adapter` forms as `default_off` and
+proved `copy_readback`; with it, every form proved, as the service's own run had (#4812).
 
 ### The device is online while its first probe runs (#3439)
 
